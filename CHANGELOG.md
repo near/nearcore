@@ -4,6 +4,8 @@
 
 ### Protocol Changes
 
+* Upgraded the contract runtime to Wasmtime 48.0.5.
+
 ### Non-protocol Changes
 
 * Raised the minimum supported Rust version to 1.100.0. Building `nearcore` from source now requires a Rust 1.100.0 toolchain.
