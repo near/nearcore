@@ -470,6 +470,7 @@ impl TryFrom<&ParameterTable> for RuntimeConfig {
                     .map_err(InvalidConfigError::InvalidYaml)?,
                 fix_contract_loading_cost: params.get(Parameter::FixContractLoadingCost)?,
                 fix_contract_loading_error: params.get(Parameter::FixContractLoadingError)?,
+                wasmtime_48: params.get(Parameter::Wasmtime48)?,
                 universal_accounts: params.get(Parameter::UniversalAccounts)?,
                 canonical_universal_state_init: params
                     .get(Parameter::CanonicalUniversalStateInit)?,
