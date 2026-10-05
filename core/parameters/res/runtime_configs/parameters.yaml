@@ -364,6 +364,7 @@ max_yield_payload_size: 1_024 # bytes
 # Contract runtime configuration
 fix_contract_loading_cost: false
 fix_contract_loading_error: false
+wasmtime48: false
 vm_kind: Wasmtime
 universal_accounts: false
 canonical_universal_state_init: false
