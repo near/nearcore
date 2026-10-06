@@ -758,10 +758,9 @@ pub enum Cost {
     ContractCompileEmpty,
     /// Raw precompilation cost of a module with only an empty exported main.
     ContractCompileMinimal,
-    /// Raw precompilation cost with configurable constant-initialized globals.
+    /// Highest average precompilation cost across the zero-initialized globals sweep.
     AdversarialCompileManyGlobals,
-    /// Invocation cost with configurable globals (default: 50k zero-initialized globals).
-    /// Exposes unbounded per-call Wasmtime global re-initialization not covered by gas.
+    /// Highest average cached invocation cost across the zero-initialized globals sweep.
     AdversarialLoadManyGlobals,
     /// Invocation cost with 50k active data segments.
     /// Exposes unbounded per-call data-segment initialization not covered by gas.

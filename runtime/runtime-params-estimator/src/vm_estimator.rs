@@ -165,17 +165,6 @@ pub(crate) fn adversarial_compile_max_blocks(metric: GasMetric, vm_kind: VMKind)
     compile_single_contract_cost(metric, vm_kind, &code)
 }
 
-pub(crate) fn adversarial_load_many_globals(
-    metric: GasMetric,
-    vm_kind: VMKind,
-    count: u32,
-    warmup_iters: usize,
-    iters: usize,
-) -> GasCost {
-    let code = near_test_contracts::contract_with_num_globals(count);
-    measure_instantiation_overhead(metric, vm_kind, &code, warmup_iters, iters)
-}
-
 pub(crate) fn adversarial_load_many_data_segments(
     metric: GasMetric,
     vm_kind: VMKind,

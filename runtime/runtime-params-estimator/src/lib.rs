@@ -781,7 +781,7 @@ fn adversarial_compile_max_blocks(ctx: &mut EstimatorContext) -> GasCost {
     vm_estimator::adversarial_compile_max_blocks(ctx.config.metric, ctx.config.vm_kind)
 }
 
-/// Average fresh-cache precompilations, excluding the requested warmup samples.
+/// Average fresh-cache pre-compilations, excluding the requested warmup samples.
 fn repeated_compile_cost(ctx: &EstimatorContext, code: &[u8]) -> GasCost {
     let iters = ctx.config.iter_per_block;
     assert!(iters > 0, "compilation measurements require --iters > 0");
@@ -807,18 +807,39 @@ fn contract_compile_minimal(ctx: &mut EstimatorContext) -> GasCost {
 }
 
 fn adversarial_compile_many_globals(ctx: &mut EstimatorContext) -> GasCost {
-    let code = near_test_contracts::contract_with_num_globals(ctx.config.globals_count);
-    repeated_compile_cost(ctx, &code)
+    measure_globals(ctx, Cost::AdversarialCompileManyGlobals, repeated_compile_cost)
 }
 
 fn adversarial_load_many_globals(ctx: &mut EstimatorContext) -> GasCost {
-    vm_estimator::adversarial_load_many_globals(
-        ctx.config.metric,
-        ctx.config.vm_kind,
-        ctx.config.globals_count,
-        ctx.config.warmup_iters_per_block,
-        ctx.config.iter_per_block,
-    )
+    measure_globals(ctx, Cost::AdversarialLoadManyGlobals, measure_cached_load)
+}
+
+fn measure_globals(
+    ctx: &EstimatorContext,
+    cost: Cost,
+    measure: fn(&EstimatorContext, &[u8]) -> GasCost,
+) -> GasCost {
+    let store = RuntimeConfigStore::new();
+    let limits = &store.get_config(PROTOCOL_VERSION).wasm_config.limit_config;
+    let limit = u32::try_from(limits.max_globals_per_contract.expect("missing globals limit"))
+        .expect("globals limit exceeds u32");
+    let measure_count = |count| {
+        let code = near_test_contracts::contract_with_num_globals(count);
+        let average = measure(ctx, &code);
+        if ctx.config.debug {
+            eprintln!("{cost} with {count} globals: {} gas ({average:?})", average.to_gas());
+        }
+        average
+    };
+
+    // Keep the historical 50k workload for comparisons, and always include the limit once.
+    [0, 1, 100, 1_000, 10_000, 50_000]
+        .into_iter()
+        .filter(|&count| count < limit)
+        .chain(iter::once(limit))
+        .map(measure_count)
+        .max()
+        .unwrap()
 }
 
 fn adversarial_load_many_data_segments(ctx: &mut EstimatorContext) -> GasCost {
@@ -847,7 +868,7 @@ fn adversarial_compile_many_element_segments(ctx: &mut EstimatorContext) -> GasC
 
 fn adversarial_load_many_element_segments(ctx: &mut EstimatorContext) -> GasCost {
     let code = many_element_segments_benchmark_contract();
-    measure_element_load(ctx, &code)
+    measure_cached_load(ctx, &code)
 }
 
 fn adversarial_compile_fallback_elements<const SEGMENTS: u32, const ENTRIES_PER_SEGMENT: u32>(
@@ -861,10 +882,10 @@ fn adversarial_load_fallback_elements<const SEGMENTS: u32, const ENTRIES_PER_SEG
     ctx: &mut EstimatorContext,
 ) -> GasCost {
     let code = near_test_contracts::fallback_elements_contract(SEGMENTS, ENTRIES_PER_SEGMENT);
-    measure_element_load(ctx, &code)
+    measure_cached_load(ctx, &code)
 }
 
-fn measure_element_load(ctx: &EstimatorContext, code: &[u8]) -> GasCost {
+fn measure_cached_load(ctx: &EstimatorContext, code: &[u8]) -> GasCost {
     vm_estimator::measure_instantiation_overhead(
         ctx.config.metric,
         ctx.config.vm_kind,
