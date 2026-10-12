@@ -186,25 +186,9 @@ pub(crate) fn adversarial_load_many_data_segments(
     measure_instantiation_overhead(metric, vm_kind, &code, warmup_iters, iters)
 }
 
-pub(crate) fn adversarial_load_many_element_segments(
-    metric: GasMetric,
-    vm_kind: VMKind,
-    warmup_iters: usize,
-    iters: usize,
-) -> GasCost {
-    let store = RuntimeConfigStore::new();
-    let limits = &store.get_config(PROTOCOL_VERSION).wasm_config.limit_config;
-    // Each segment contains one entry.
-    let segments = 10_000_u64
-        .min(limits.max_element_segments_per_contract.unwrap_or(u64::MAX))
-        .min(limits.max_element_segment_entries_per_contract.unwrap_or(u64::MAX));
-    let code = near_test_contracts::many_element_segments_contract(segments as u32);
-    measure_instantiation_overhead(metric, vm_kind, &code, warmup_iters, iters)
-}
-
 /// Warm the compile cache, then measure N invocations (instantiation + trivial execution).
 /// The function body is a bare `end`, so execution cost is negligible.
-fn measure_instantiation_overhead(
+pub(crate) fn measure_instantiation_overhead(
     metric: GasMetric,
     vm_kind: VMKind,
     contract_bytes: &[u8],

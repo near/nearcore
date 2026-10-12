@@ -766,9 +766,22 @@ pub enum Cost {
     /// Invocation cost with 50k active data segments.
     /// Exposes unbounded per-call data-segment initialization not covered by gas.
     AdversarialLoadManyDataSegments,
-    /// Invocation cost with up to 10k active element segments, subject to protocol limits.
-    /// Exposes per-call table-initialization work not covered by gas.
+    /// Precompilation of up to 10k active element segments with one function index each.
+    AdversarialCompileManyElementSegments,
+    /// Cached invocation of the same protocol-limited workload using a precomputed table image.
     AdversarialLoadManyElementSegments,
+    /// Precompilation of 1,000 segments with one `ref.func` expression each.
+    AdversarialCompileSparseFallbackElements,
+    /// Cached invocation with 1,000 single-entry fallback segments.
+    AdversarialLoadSparseFallbackElements,
+    /// Precompilation of one segment with 10,000 `ref.func` expressions.
+    AdversarialCompileFullTableFallbackElements,
+    /// Cached invocation with one fallback segment filling the whole table.
+    AdversarialLoadFullTableFallbackElements,
+    /// Precompilation at both limits: 1,000 segments of 10 `ref.func` expressions.
+    AdversarialCompileFallbackElements,
+    /// Cached invocation of the same fallback element-initialization workload.
+    AdversarialLoadFallbackElements,
     /// Wasm instruction cost for float ops, including NaN Canonicalization cost.
     OpFloat,
     /// Wasm instruction cost for integer ops.

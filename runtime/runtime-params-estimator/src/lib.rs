@@ -338,7 +338,23 @@ static ALL_COSTS: &[(Cost, fn(&mut EstimatorContext) -> GasCost)] = &[
     (Cost::AdversarialCompileManyGlobals, adversarial_compile_many_globals),
     (Cost::AdversarialLoadManyGlobals, adversarial_load_many_globals),
     (Cost::AdversarialLoadManyDataSegments, adversarial_load_many_data_segments),
+    (Cost::AdversarialCompileManyElementSegments, adversarial_compile_many_element_segments),
     (Cost::AdversarialLoadManyElementSegments, adversarial_load_many_element_segments),
+    (
+        Cost::AdversarialCompileSparseFallbackElements,
+        adversarial_compile_fallback_elements::<1_000, 1>,
+    ),
+    (Cost::AdversarialLoadSparseFallbackElements, adversarial_load_fallback_elements::<1_000, 1>),
+    (
+        Cost::AdversarialCompileFullTableFallbackElements,
+        adversarial_compile_fallback_elements::<1, 10_000>,
+    ),
+    (
+        Cost::AdversarialLoadFullTableFallbackElements,
+        adversarial_load_fallback_elements::<1, 10_000>,
+    ),
+    (Cost::AdversarialCompileFallbackElements, adversarial_compile_fallback_elements::<1_000, 10>),
+    (Cost::AdversarialLoadFallbackElements, adversarial_load_fallback_elements::<1_000, 10>),
     (Cost::FunctionCallPerStorageByte, function_call_per_storage_byte),
     (Cost::GasMeteringBase, gas_metering_base),
     (Cost::GasMeteringOp, gas_metering_op),
@@ -814,10 +830,45 @@ fn adversarial_load_many_data_segments(ctx: &mut EstimatorContext) -> GasCost {
     )
 }
 
+fn many_element_segments_benchmark_contract() -> Vec<u8> {
+    let store = RuntimeConfigStore::new();
+    let limits = &store.get_config(PROTOCOL_VERSION).wasm_config.limit_config;
+    // Each segment contains one entry, so both limits can cap the segment count.
+    let segments = 10_000_u64
+        .min(limits.max_element_segments_per_contract.unwrap_or(u64::MAX))
+        .min(limits.max_element_segment_entries_per_contract.unwrap_or(u64::MAX));
+    near_test_contracts::many_element_segments_contract(segments as u32)
+}
+
+fn adversarial_compile_many_element_segments(ctx: &mut EstimatorContext) -> GasCost {
+    let code = many_element_segments_benchmark_contract();
+    repeated_compile_cost(ctx, &code)
+}
+
 fn adversarial_load_many_element_segments(ctx: &mut EstimatorContext) -> GasCost {
-    vm_estimator::adversarial_load_many_element_segments(
+    let code = many_element_segments_benchmark_contract();
+    measure_element_load(ctx, &code)
+}
+
+fn adversarial_compile_fallback_elements<const SEGMENTS: u32, const ENTRIES_PER_SEGMENT: u32>(
+    ctx: &mut EstimatorContext,
+) -> GasCost {
+    let code = near_test_contracts::fallback_elements_contract(SEGMENTS, ENTRIES_PER_SEGMENT);
+    repeated_compile_cost(ctx, &code)
+}
+
+fn adversarial_load_fallback_elements<const SEGMENTS: u32, const ENTRIES_PER_SEGMENT: u32>(
+    ctx: &mut EstimatorContext,
+) -> GasCost {
+    let code = near_test_contracts::fallback_elements_contract(SEGMENTS, ENTRIES_PER_SEGMENT);
+    measure_element_load(ctx, &code)
+}
+
+fn measure_element_load(ctx: &EstimatorContext, code: &[u8]) -> GasCost {
+    vm_estimator::measure_instantiation_overhead(
         ctx.config.metric,
         ctx.config.vm_kind,
+        code,
         ctx.config.warmup_iters_per_block,
         ctx.config.iter_per_block,
     )
