@@ -13,3 +13,6 @@ max_receipt_total_input_size: {old: 4_294_967_295, new: 4_194_944}
 # - meta transactions: meter the inner delegate signature verification compute on
 #   the receiver shard instead of the signer shard.
 fix_ml_dsa_cost_charging: { old: false, new: true }
+
+max_element_segment_entries_per_contract: { new: 10_000 }
+max_element_segments_per_contract: { new: 1_000 }
