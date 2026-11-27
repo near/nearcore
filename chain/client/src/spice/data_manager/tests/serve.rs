@@ -286,6 +286,7 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
         }
     };
     while block.header().epoch_id() == &next_epoch_id {
+        set_final_execution_head(&chain.chain_store.store(), &block);
         chain.clear_data(&gc_config).unwrap();
         assert_eq!(chain.chain_store.tail(), prev_epoch_start - 1, "gc lags the head");
         let served = server.requested_parts(&producer, &requested_item(&id, ordinals(&[0])));
@@ -307,6 +308,7 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
     ) {
         assert!(block.header().height() < max_height, "gc never collected the proof");
         block = produce_spice_block_certifying_parent(&mut chain, &block);
+        set_final_execution_head(&chain.chain_store.store(), &block);
         chain.clear_data(&gc_config).unwrap();
     }
     let served = server.requested_parts(&producer, &requested_item(&id, ordinals(&[0])));
