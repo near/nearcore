@@ -99,9 +99,11 @@ fn test_split_storage_archival_node_sync() {
     let validator_result = env.validator_mut().view_client_actor().handle(early_block_req.clone());
     assert_matches!(validator_result, Err(GetBlockError::UnknownBlock { .. }));
 
-    // The primary archival has GC'd the early partial chunks from hot storage,
-    // and cold storage does not keep them. So it must rebuild the parts that
-    // the second archival requests from DBCol::Chunks.
+    // archival2 will fetch the early chunks from the primary archival as parts.
+    // The primary can serve parts from its in-memory cache (recent heights only),
+    // from DBCol::PartialChunks, or by rebuilding them from DBCol::Chunks.
+    // Check that GC removed the PartialChunks rows (cold storage never has them),
+    // so the primary must use the rebuild path.
     let early_block = env.archival_node_mut().view_client_actor().handle(early_block_req.clone());
     let early_chunk_hashes: Vec<CryptoHash> =
         early_block.unwrap().chunks.iter().map(|chunk| chunk.chunk_hash).collect();
@@ -126,7 +128,7 @@ fn test_split_storage_archival_node_sync() {
         "restarted archival should have block at height {test_height}"
     );
 
-    // Confirm the restarted archival has the early chunks the validator GC'd.
+    // Confirm the restarted archival got the early chunks through the rebuild path.
     for chunk_hash in &early_chunk_hashes {
         let chunk_req = GetChunk::ChunkHash(ChunkHash(*chunk_hash));
         let chunk_result =
