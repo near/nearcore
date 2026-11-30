@@ -38,19 +38,29 @@ const INDEXER: &str = "indexer";
 /// Error occurs in case of failed data fetch
 #[derive(Debug)]
 pub enum FailedToFetchData {
-    String(String),
+    /// Retrying the same height may succeed: an actor was busy, or the data is
+    /// not loaded yet (node still catching up, epoch data missing after a
+    /// restart; see #15867).
+    Retriable(String),
+    /// Retrying cannot help: the data is provably absent from this node's
+    /// storage. E.g. a receipt whose `DBCol::Receipts` row was wiped by
+    /// `fork-network`, or a shard layout that has no index for the shard.
+    NonRetriable(String),
+}
+
+impl FailedToFetchData {
+    pub fn is_retriable(&self) -> bool {
+        matches!(self, Self::Retriable(_))
+    }
 }
 
 impl From<AsyncSendError> for FailedToFetchData {
     fn from(async_send_error: AsyncSendError) -> Self {
         match async_send_error {
-            AsyncSendError::Closed => FailedToFetchData::String("Actor is closed".to_string()),
-            AsyncSendError::Timeout => {
-                FailedToFetchData::String("Actor send timed out".to_string())
-            }
-            AsyncSendError::Dropped => {
-                FailedToFetchData::String("Actor send was dropped".to_string())
-            }
+            // The actor is gone; the node is shutting down. More attempts won't bring it back.
+            AsyncSendError::Closed => Self::NonRetriable("Actor is closed".to_string()),
+            AsyncSendError::Timeout => Self::Retriable("Actor send timed out".to_string()),
+            AsyncSendError::Dropped => Self::Retriable("Actor send was dropped".to_string()),
         }
     }
 }
@@ -124,9 +134,9 @@ pub async fn build_streamer_message(
         let ChunkView { transactions, author, header, receipts: chunk_prev_outgoing_receipts } =
             chunk;
 
-        let outcomes = shards_outcomes
-            .remove(&header.shard_id)
-            .ok_or_else(|| FailedToFetchData::String("missing shard execution outcomes".into()))?;
+        let outcomes = shards_outcomes.remove(&header.shard_id).ok_or_else(|| {
+            FailedToFetchData::Retriable("missing shard execution outcomes".into())
+        })?;
         let outcome_count = outcomes.len();
         let outcome_order: Vec<CryptoHash> =
             outcomes.iter().map(|o| o.execution_outcome.id).collect();
@@ -175,7 +185,7 @@ pub async fn build_streamer_message(
             let Some(receipt) = receipt else {
                 // A receipt-execution outcome must have its receipt. A `None` here is
                 // unexpected; return an error so the streamer handles the error.
-                return Err(FailedToFetchData::String(format!(
+                return Err(FailedToFetchData::NonRetriable(format!(
                     "missing receipt for execution outcome {} in block {}",
                     execution_outcome.id, block.header.hash,
                 )));
@@ -191,7 +201,7 @@ pub async fn build_streamer_message(
         let shard_index = protocol_config_view
             .shard_layout
             .get_shard_index(header.shard_id)
-            .map_err(|e| FailedToFetchData::String(e.to_string()))?;
+            .map_err(|e| FailedToFetchData::NonRetriable(e.to_string()))?;
 
         // Add receipt_execution_outcomes into corresponding indexer shard
         indexer_shards[shard_index].receipt_execution_outcomes = receipt_execution_outcomes;
@@ -322,7 +332,7 @@ impl IndexerViewClientFetcher {
         self.sender
             .send_async(GetBlock(BlockId::Hash(hash).into()))
             .await?
-            .map_err(|err| FailedToFetchData::String(err.to_string()))
+            .map_err(|err| FailedToFetchData::Retriable(err.to_string()))
     }
 
     pub async fn fetch_latest_block(
@@ -333,7 +343,7 @@ impl IndexerViewClientFetcher {
         self.sender
             .send_async(GetBlock(BlockReference::Finality(finality)))
             .await?
-            .map_err(|err| FailedToFetchData::String(err.to_string()))
+            .map_err(|err| FailedToFetchData::Retriable(err.to_string()))
     }
 
     pub async fn fetch_block_by_height(
@@ -344,7 +354,7 @@ impl IndexerViewClientFetcher {
         match self.sender.send_async(GetBlock(BlockId::Height(height).into())).await? {
             Ok(block) => Ok(Some(block)),
             Err(GetBlockError::UnknownBlock { .. }) => Ok(None),
-            Err(err) => Err(FailedToFetchData::String(err.to_string())),
+            Err(err) => Err(FailedToFetchData::Retriable(err.to_string())),
         }
     }
 
@@ -364,7 +374,7 @@ impl IndexerViewClientFetcher {
             let cares_about_shard = shard_tracker
                 .cares_about_shard_checked(&block.header.prev_hash, chunk.shard_id)
                 .map_err(|err| {
-                    FailedToFetchData::String(format!(
+                    FailedToFetchData::Retriable(format!(
                         "failed to determine shard tracking for shard {} at block {}: {err}",
                         chunk.shard_id, block.header.hash,
                     ))
@@ -390,7 +400,7 @@ impl IndexerViewClientFetcher {
             .sender
             .send_async(GetProtocolConfig(BlockReference::from(BlockId::Hash(block_hash))))
             .await?
-            .map_err(|err| FailedToFetchData::String(err.to_string()))?)
+            .map_err(|err| FailedToFetchData::Retriable(err.to_string()))?)
     }
 
     async fn fetch_outcomes(
@@ -401,7 +411,7 @@ impl IndexerViewClientFetcher {
         self.sender
             .send_async(GetExecutionOutcomesForBlock { block_hash })
             .await?
-            .map_err(FailedToFetchData::String)
+            .map_err(FailedToFetchData::Retriable)
     }
 
     async fn fetch_outcomes_with_receipts(
@@ -452,7 +462,7 @@ impl IndexerViewClientFetcher {
         self.sender
             .send_async(GetStateChangesWithCauseInBlockForTrackedShards { block_hash, epoch_id })
             .await?
-            .map_err(|err| FailedToFetchData::String(err.to_string()))
+            .map_err(|err| FailedToFetchData::Retriable(err.to_string()))
     }
 
     async fn fetch_single_chunk(
@@ -464,7 +474,7 @@ impl IndexerViewClientFetcher {
         self.sender
             .send_async(GetChunk::BlockHash(block_hash, shard_id))
             .await?
-            .map_err(|err| FailedToFetchData::String(err.to_string()))
+            .map_err(|err| FailedToFetchData::Retriable(err.to_string()))
     }
 
     async fn fetch_receipt_by_id(
@@ -475,7 +485,7 @@ impl IndexerViewClientFetcher {
         self.sender
             .send_async(GetReceipt { receipt_id })
             .await?
-            .map_err(|err| FailedToFetchData::String(err.to_string()))
+            .map_err(|err| FailedToFetchData::Retriable(err.to_string()))
     }
 
     async fn fetch_processed_receipt_ids(
@@ -487,7 +497,7 @@ impl IndexerViewClientFetcher {
         self.sender
             .send_async(GetProcessedReceiptIds { block_hash, shard_id })
             .await?
-            .map_err(|err| FailedToFetchData::String(err.to_string()))
+            .map_err(|err| FailedToFetchData::Retriable(err.to_string()))
     }
 }
 
@@ -519,13 +529,10 @@ fn convert_signed_transaction_sir_into_local_receipt(
         );
         return Ok(None);
     };
-    let actions: Vec<_> = tx
-        .actions
-        .iter()
-        .cloned()
-        .map(Action::try_from)
-        .collect::<Result<_, _>>()
-        .map_err(|error| FailedToFetchData::String(format!("invalid local action: {error}")))?;
+    let actions: Vec<_> =
+        tx.actions.iter().cloned().map(Action::try_from).collect::<Result<_, _>>().map_err(
+            |error| FailedToFetchData::NonRetriable(format!("invalid local action: {error}")),
+        )?;
     let cost = calculate_tx_cost(
         &tx.receiver_id,
         &tx.signer_id,
@@ -535,7 +542,7 @@ fn convert_signed_transaction_sir_into_local_receipt(
         gas_price,
     )
     .map_err(|error| {
-        FailedToFetchData::String(format!("invalid local transaction cost: {error}"))
+        FailedToFetchData::NonRetriable(format!("invalid local transaction cost: {error}"))
     })?;
     // Use empty actions here and clone actions from transactions later.
     // Note that we cannot just pass `actions` here since conversion
@@ -556,4 +563,23 @@ fn convert_signed_transaction_sir_into_local_receipt(
     };
     actions.clone_from(&tx.actions);
     Ok(Some(receipt_view))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FailedToFetchData;
+    use near_async::messaging::AsyncSendError;
+
+    #[test]
+    fn is_retriable() {
+        assert!(FailedToFetchData::Retriable("busy".to_string()).is_retriable());
+        assert!(!FailedToFetchData::NonRetriable("gone".to_string()).is_retriable());
+    }
+
+    #[test]
+    fn from_async_send_error() {
+        assert!(!FailedToFetchData::from(AsyncSendError::Closed).is_retriable());
+        assert!(FailedToFetchData::from(AsyncSendError::Timeout).is_retriable());
+        assert!(FailedToFetchData::from(AsyncSendError::Dropped).is_retriable());
+    }
 }
