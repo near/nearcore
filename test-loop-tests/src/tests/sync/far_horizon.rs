@@ -351,9 +351,7 @@ fn test_far_horizon_restart_during_header_sync() {
         .node_state_builder()
         .account_id(&new_account)
         .config_modifier(|config| {
-            // TODO(spice-test): track a shard, so the execution checks cover this node. The test
-            // network delivers spice data over direct links only, so with a single peer this node
-            // misses the other producers' receipt proofs and stops executing.
+            config.tracked_shards_config = TrackedShardsConfig::AllShards;
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
         })
         .build();
@@ -425,9 +423,7 @@ fn test_far_horizon_restart_during_state_sync() {
         .node_state_builder()
         .account_id(&new_account)
         .config_modifier(|config| {
-            // TODO(spice-test): track a shard, so the execution checks cover this node. The test
-            // network delivers spice data over direct links only, so with a single peer this node
-            // misses the other producers' receipt proofs and stops executing.
+            config.tracked_shards_config = TrackedShardsConfig::AllShards;
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
         })
         .build();
@@ -492,9 +488,7 @@ fn test_far_horizon_restart_during_block_sync() {
         .node_state_builder()
         .account_id(&new_account)
         .config_modifier(|config| {
-            // TODO(spice-test): track a shard, so the execution checks cover this node. The test
-            // network delivers spice data over direct links only, so with a single peer this node
-            // misses the other producers' receipt proofs and stops executing.
+            config.tracked_shards_config = TrackedShardsConfig::AllShards;
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
         })
         .build();
@@ -679,8 +673,7 @@ fn test_far_horizon_staking_state() {
     // accounts don't meet the validator seat price and their locked balance
     // returns to 0 at the epoch boundary.
     verify_balances_on_synced_node(&env.test_loop.data, &env.node_datas, new_node_idx, &accounts);
-    // TODO(spice-test): the test network delivers spice data over direct links only, so with a
-    // single peer this node misses the other producers' receipt proofs and stops executing.
+    assert_execution_kept_up(&env);
     assert_certification_kept_up(&env);
 }
 
@@ -722,9 +715,7 @@ fn test_far_horizon_tx_during_sync() {
         .node_state_builder()
         .account_id(&new_account)
         .config_modifier(|config| {
-            // TODO(spice-test): track a shard, so the execution checks cover this node. The test
-            // network delivers spice data over direct links only, so with a single peer this node
-            // misses the other producers' receipt proofs and stops executing.
+            config.tracked_shards_config = TrackedShardsConfig::AllShards;
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
         })
         .build();

@@ -2,7 +2,7 @@
 //! network handler that applies them.
 
 use crate::setup::env::TestLoopEnv;
-use crate::setup::peer_manager_actor::{HandlerResult, TestLoopNetworkSharedState};
+use crate::setup::peer_manager_actor::HandlerResult;
 use crate::setup::state::{NETWORK_DELAY, NodeExecutionData};
 use near_async::messaging::CanSend as _;
 use near_async::test_loop::data::TestLoopData;
@@ -123,17 +123,11 @@ impl TestLoopEnv {
                 .map(|n| (n.account_id.clone(), n.spice_data_distributor_sender.clone()))
                 .collect();
         }
-        let network = self.shared_state.network_shared_state.clone();
         for node in &self.node_datas {
             if !state.wiring.lock().installed_for.insert(node.identifier.clone()) {
                 continue;
             }
-            install_spice_partial_data_fault_handler(
-                &mut self.test_loop.data,
-                node,
-                state.clone(),
-                network.clone(),
-            );
+            install_spice_partial_data_fault_handler(&mut self.test_loop.data, node, state.clone());
         }
         (state.faults.clone(), state.observed)
     }
@@ -143,7 +137,6 @@ fn install_spice_partial_data_fault_handler(
     data: &mut TestLoopData,
     node: &NodeExecutionData,
     state: SpicePartialDataFaultState,
-    network: TestLoopNetworkSharedState,
 ) {
     let me = node.account_id.clone();
     let peer_actor = data.get_mut(&node.peer_manager_sender.actor_handle());
@@ -172,7 +165,7 @@ fn install_spice_partial_data_fault_handler(
     }));
 
     let accesses_state = state.clone();
-    let accesses_sender = me.clone();
+    let accesses_sender = me;
     peer_actor.register_override_handler(Box::new(move |request| -> HandlerResult {
         let NetworkRequests::SpiceChunkContractAccesses(_, _) = &request else {
             return HandlerResult::Unhandled(request);
@@ -228,15 +221,13 @@ fn install_spice_partial_data_fault_handler(
 
         // The peer manager would deliver a rewritten request, but it cannot delay one or turn one
         // request into two, which is what the delay and equivocate faults need. So these messages
-        // go out from here, which skips the routing — including its severed-link check, redone
-        // below.
+        // go out from here, to every recipient: spice data is routed past severed links.
         // TODO(spice-data-distribution): count what each recipient is handed, so a test can assert
         // on delivery directly instead of inferring it from whether the recipient endorsed.
         let delay = NETWORK_DELAY + delay.unwrap_or(Duration::ZERO);
-        let reachable = network.reachable_from(&me, recipients);
         let recipient_actors: Vec<_> = {
             let wiring = state.wiring.lock();
-            reachable
+            recipients
                 .iter()
                 .filter_map(|recipient| wiring.senders.get(recipient))
                 .map(|actor| actor.clone().with_delay(delay))

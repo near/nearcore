@@ -181,8 +181,7 @@ fn slow_test_early_kickout_far_horizon_observer() {
 
     assert_far_horizon_sync_sequence(&sync_history.borrow());
     verify_balances_on_synced_node(&env.test_loop.data, &env.node_datas, new_node_idx, &accounts);
-    // TODO(spice-test): the test network delivers spice data over direct links only, so with a
-    // single peer this node misses the other producers' receipt proofs and stops executing.
+    assert_execution_kept_up(&env);
     assert_certification_kept_up(&env);
 }
 
