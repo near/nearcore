@@ -5,6 +5,9 @@ pub(super) use wasmtime_48 as wasmtime;
 // Shared code with other wasmtime versions
 #[path = "wasmtime_runner/implementation.rs"]
 mod implementation;
+#[cfg(test)]
+#[path = "wasmtime_runner/test_logic.rs"]
+pub(crate) mod test_logic;
 
 const WASMTIME_VERSION: WasmtimeVersion = WasmtimeVersion::V48;
 
