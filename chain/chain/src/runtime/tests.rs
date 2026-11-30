@@ -4746,3 +4746,34 @@ fn test_view_external_call_storage_error_is_internal() {
     let viewed = ViewExternalCallError::refused_before_run(InvalidTxError::Expired);
     assert!(matches!(viewed, ViewExternalCallError::Refused(_, _)));
 }
+
+#[test]
+fn test_protocol_config_gas_price_bounds_on_prod_genesis() {
+    let genesis_min_gas_price = Balance::from_yoctonear(1_000_000_000);
+    let genesis_max_gas_price = Balance::from_millinear(10);
+    let genesis = near_chain_configs::test_genesis::TestGenesisBuilder::new()
+        .protocol_version(near_primitives::version::PROD_GENESIS_PROTOCOL_VERSION)
+        .gas_prices(genesis_min_gas_price, genesis_max_gas_price)
+        .build();
+    let epoch_config_store =
+        near_chain_configs::test_genesis::TestEpochConfigBuilder::from_genesis(&genesis)
+            .build_store_for_genesis_protocol_version();
+    let store = near_store::test_utils::create_test_store();
+    let epoch_manager = EpochManager::new_arc_handle_from_epoch_config_store(
+        store.clone(),
+        &genesis.config,
+        epoch_config_store,
+    );
+    let runtime =
+        NightshadeRuntime::test(std::path::Path::new("."), store, &genesis.config, epoch_manager);
+
+    let protocol_config = runtime.get_protocol_config(&EpochId::default()).unwrap();
+
+    let block_economics_config = BlockEconomicsConfig::from(&ChainGenesis::new(&genesis.config));
+    let min_gas_price = protocol_config.genesis_config.min_gas_price;
+    let max_gas_price = protocol_config.genesis_config.max_gas_price;
+    assert_eq!(min_gas_price, block_economics_config.min_gas_price());
+    assert_eq!(max_gas_price, block_economics_config.max_gas_price());
+    assert_eq!(min_gas_price, Balance::from_yoctonear(100_000_000));
+    assert_eq!(max_gas_price, Balance::from_yoctonear(2_000_000_000));
+}

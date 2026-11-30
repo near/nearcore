@@ -8,11 +8,11 @@ use crate::runtime::metrics::{
 };
 use crate::runtime::signer_overlay::SignerOverlay;
 use crate::types::{
-    ApplyChunkBlockContext, ApplyChunkResult, ApplyChunkShardContext, ParentPostStateNodes,
-    PendingTxCheckResult, PrepareTransactionsBlockContext, PrepareTransactionsLimit,
-    PrepareTransactionsTimeLimits, PreparedTransactions, RuntimeAdapter, RuntimeStorageConfig,
-    SkippedTransactions, StatePartValidationResult, StateRootNodeValidationResult,
-    StorageDataSource, Tip,
+    ApplyChunkBlockContext, ApplyChunkResult, ApplyChunkShardContext, BlockEconomicsConfig,
+    ChainGenesis, ParentPostStateNodes, PendingTxCheckResult, PrepareTransactionsBlockContext,
+    PrepareTransactionsLimit, PrepareTransactionsTimeLimits, PreparedTransactions, RuntimeAdapter,
+    RuntimeStorageConfig, SkippedTransactions, StatePartValidationResult,
+    StateRootNodeValidationResult, StorageDataSource, Tip,
 };
 use errors::FromStateViewerErrors;
 use near_async::thread_pool::{
@@ -2185,6 +2185,12 @@ impl RuntimeAdapter for NightshadeRuntime {
         genesis_config.shuffle_shard_assignment_for_chunk_producers =
             epoch_config.shuffle_shard_assignment_for_chunk_producers;
         genesis_config.max_inflation_rate = epoch_config.max_inflation_rate;
+
+        // Block production replaces the genesis gas price bounds on some chains.
+        let block_economics_config =
+            BlockEconomicsConfig::from(&ChainGenesis::new(&self.genesis_config));
+        genesis_config.min_gas_price = block_economics_config.min_gas_price();
+        genesis_config.max_gas_price = block_economics_config.max_gas_price();
 
         let runtime_config =
             self.runtime_config_store.get_config(protocol_version).as_ref().clone();

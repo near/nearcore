@@ -7,6 +7,7 @@
 ### Non-protocol Changes
 
 * Raised the minimum supported Rust version to 1.100.0. Building `nearcore` from source now requires a Rust 1.100.0 toolchain.
+* `EXPERIMENTAL_protocol_config` now returns the `min_gas_price` and `max_gas_price` that block production uses. On mainnet these change from the genesis values (1e9 and 1e22 yoctoNEAR) to 1e8 and 2e9.
 
 ## [2.15.0]
 
