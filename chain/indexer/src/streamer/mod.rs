@@ -21,7 +21,8 @@ const INTERVAL: Duration = Duration::milliseconds(250);
 /// is still syncing are expected (e.g. epoch data not yet available after a
 /// restart, see #15867) and do not count against this budget. In
 /// `StreamWhileSyncing` mode the node is ~always syncing, so every failure is
-/// counted - otherwise the budget would never be enforced.
+/// counted - otherwise the budget would never be enforced. A non-retriable
+/// failure (see `FailedToFetchData::is_retriable`) ends the retries at once.
 const MAX_BUILD_STREAMER_MESSAGE_ATTEMPTS: u32 = 10;
 const LAST_SYNCED_BLOCK_HEIGHT_KEY: &[u8] = b"last_synced_block_height";
 
@@ -146,16 +147,23 @@ pub async fn start(
                     // syncing the node is ~always "syncing", so that gate would
                     // make the budget unreachable; there we count every failure so
                     // a genuinely stuck height eventually surfaces.
-                    let transient_while_syncing = matches!(
-                        indexer_config.await_for_node_synced,
-                        AwaitForNodeSyncedEnum::WaitForFullSync
-                    ) && !node_is_ready(&client).await;
+                    // A non-retriable failure is never transient: retrying the
+                    // same height cannot help.
+                    let transient_while_syncing = err.is_retriable()
+                        && matches!(
+                            indexer_config.await_for_node_synced,
+                            AwaitForNodeSyncedEnum::WaitForFullSync
+                        )
+                        && !node_is_ready(&client).await;
                     if transient_while_syncing {
                         build_streamer_message_attempts = 0;
                         tracing::warn!(target: INDEXER, ?block_height, ?err, "failed to build streamer message while the node is syncing, retrying the same height");
                     } else {
                         build_streamer_message_attempts += 1;
-                        if build_streamer_message_attempts >= MAX_BUILD_STREAMER_MESSAGE_ATTEMPTS {
+                        if !err.is_retriable()
+                            || build_streamer_message_attempts
+                                >= MAX_BUILD_STREAMER_MESSAGE_ATTEMPTS
+                        {
                             // Failed to build the block
                             if indexer_config.skip_broken_blocks {
                                 build_streamer_message_attempts = 0;
@@ -170,7 +178,7 @@ pub async fn start(
                                 break;
                             }
                             panic!(
-                                "failed to build streamer message at height {block_height} after {MAX_BUILD_STREAMER_MESSAGE_ATTEMPTS} attempts: {err:?}"
+                                "failed to build streamer message at height {block_height} after {build_streamer_message_attempts} attempts: {err:?}"
                             )
                         }
                     }
