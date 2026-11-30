@@ -43,6 +43,14 @@ ignore = [
     # is keyed by `Vec<usize>` (reed-solomon-erasure `src/core.rs:349`).
     "RUSTSEC-2026-0253",
 
+    # RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend returns wrong scalar
+    # multiplication results, fixed in >= 5.1.0. In our 4.1.3 that backend is
+    # compiled only when rustc is on the nightly channel (`cfg(nightly)` from
+    # its `build.rs`), and nearcore builds with a stable toolchain
+    # (`rust-toolchain.toml`). There is no 4.x fix, and 5.x needs
+    # ed25519-dalek 3. Remove once the dalek crates are upgraded.
+    "RUSTSEC-2026-0620",
+
     # Wasmtime advisories.
     #
     # Nearcore is pinned to wasmtime 45.0.0 (see root Cargo.toml) with only the
