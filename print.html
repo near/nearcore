@@ -1973,7 +1973,7 @@ is defined by <code>EpochInfo</code> for <code>T+1</code> and the information ag
 <li><code>validators</code>: the list of validators selected for epoch <code>T+2</code></li>
 <li><code>validator_to_index</code>: Mapping from account id to index in <code>validators</code></li>
 <li><code>block_producers_settlement</code>: defines the mapping from height to block producer</li>
-<li><code>chunk_producers_settlement</code>: defines the base mapping from height and shard id to chunk producer. From protocol version 87 on, this mapping can be overridden within the epoch, see <a href="ChainSpec/EpochAndStaking/EpochManager.html#early-chunk-producer-reassignment">Early chunk producer reassignment</a></li>
+<li><code>chunk_producers_settlement</code>: defines the base mapping from height and shard id to chunk producer. From protocol version 87 on, this mapping can be overridden within the epoch, see <a href="ChainSpec/EpochAndStaking/EpochManager.html#early-kickout">Early kickout</a></li>
 <li><code>hidden_validators_settlement</code>: TODO</li>
 <li><code>fishermen</code>, <code>fishermen_to_index</code>: TODO. disabled on mainnet through a large <code>fishermen_threshold</code> in config</li>
 <li><code>stake_change</code>: TODO</li>
@@ -2052,30 +2052,50 @@ then its reward for epoch <code>T</code> is automatically added to the proposal.
 <code>chunk_producers_settlement</code>sets. This algorithm is described in <a href="ChainSpec/EpochAndStaking/../../Economics/Economics.html#validator-selection">Economics</a>.</p>
 <h3 id="validator-reward"><a class="header" href="#validator-reward">Validator reward</a></h3>
 <p>Rewards calculation is described in the <a href="ChainSpec/EpochAndStaking/../../Economics/Economics.html#validator-rewards-calculation">Economics</a> section.</p>
-<h2 id="early-chunk-producer-reassignment"><a class="header" href="#early-chunk-producer-reassignment">Early chunk producer reassignment</a></h2>
+<h2 id="early-kickout"><a class="header" href="#early-kickout">Early kickout</a></h2>
+<p><a id="early-chunk-producer-reassignment"></a></p>
 <p>The <a href="ChainSpec/EpochAndStaking/EpochManager.html#kickout-set">kickout set</a> only takes effect at an epoch boundary, so a chunk producer that
 stops producing keeps its slots for the rest of the epoch. From protocol version 87 on, the
 protocol also reassigns chunk producer slots <em>within</em> an epoch.</p>
-<p>A chunk producer is excluded on a shard when both hold for its stats in the current epoch:</p>
+<p>A chunk producer is blacklisted on a shard when both hold for its stats in the current epoch:</p>
 <ul>
 <li>it missed at least 100 chunks on that shard, and</li>
 <li>its produced-to-expected ratio on that shard is below 80%.</li>
 </ul>
 <p>Exclusion is per shard, and stats never cross an epoch boundary. A 1000-block grace window
 at the start of each epoch delays the first possible exclusion, so a producer cannot be
-excluded before roughly block 1000 of an epoch. A safety valve keeps the least-bad producer
-eligible when the rule would exclude every distinct producer on a shard, so a shard can never
-run out of chunk producers.</p>
+excluded before roughly block 1000 of an epoch. The keep-one rule keeps the producer with the
+highest produced-to-expected ratio eligible when the rule would exclude every distinct
+producer on a shard, so a shard can never run out of chunk producers.</p>
 <p>The chunk producer for the chunks anchored at a block is sampled with the excluded producers
 removed, and the result is persisted in <code>DBCol::ChunkProducers</code> keyed by
 <code>(anchor_block_hash, shard_id)</code>. The anchor is the chunk's grandparent block, so a chunk at
 height <code>h</code> reads the row written for the block at height <code>h - 2</code>. Chunk validation reads that
 row verbatim rather than re-sampling, which is what makes the assignment identical on every
-node: the exclusion set is derived from the anchor's last-final block, which is
+node: the blacklist is derived from the anchor's last-final block, which is
 header-derived and therefore the same everywhere for a canonical anchor.</p>
 <p>Within the first two blocks of an epoch the anchor belongs to the previous epoch. The
-exclusion set is provably empty there, because stats do not cross the boundary, so those
-chunks fall back to the plain settlement sampler.</p>
+blacklist is provably empty there, because stats do not cross the boundary, so those
+chunks fall back to plain sampling.</p>
+<h3 id="terminology"><a class="header" href="#terminology">Terminology</a></h3>
+<p>The code and its comments use the following terms. Earlier names are listed so that older PRs,
+issues and discussions can still be followed.</p>
+<div class="table-wrapper"><table><thead><tr><th>Term</th><th>Meaning</th><th>Earlier names</th></tr></thead><tbody>
+<tr><td>Early kickout</td><td>The mechanism in this section (<code>ProtocolFeature::EarlyKickout</code>). The <a href="ChainSpec/EpochAndStaking/EpochManager.html#kickout-set">kickout set</a> is the epoch-end kickout.</td><td>early chunk producer reassignment, mid-epoch kickout, EK</td></tr>
+<tr><td>Blacklist</td><td>The producers excluded on a shard: the miss and ratio thresholds, the grace window and the keep-one rule above (<code>ChunkProducerBlacklist</code>). The raw blacklist size is the count before the keep-one rule.</td><td>candidate, raw candidate count, frozen candidate</td></tr>
+<tr><td>Keep-one rule</td><td>When the thresholds would exclude every distinct producer on a shard, the best-ratio producer (highest produced-to-expected ratio) stays eligible.</td><td>safety valve, least-bad producer</td></tr>
+<tr><td>Plain sampling</td><td>Sampling a chunk producer from the epoch's settlement, ignoring the blacklist (<code>sample_chunk_producer</code>). A slot is reassigned when its plain sample is blacklisted.</td><td>canonical sampler, plain pick</td></tr>
+<tr><td>Anchor</td><td>The chunk's grandparent block. It fixes the chunk's producer, which is looked up with <code>get_chunk_producer_info_anchored</code>. Anchors in the previous epoch fall back to plain sampling.</td><td>grandparent anchor, <code>SeedAnchor</code>, cross-epoch anchor rule</td></tr>
+<tr><td>Anchor epoch</td><td>The anchor's own epoch, whose validator set the anchored chunks are sampled from (<code>AnchorEpoch</code>).</td><td><code>SampleEpoch</code></td></tr>
+<tr><td>Basis</td><td>The anchor's last final block. The blacklist for an anchor is derived from the stats up to its basis, not up to the anchor itself.</td><td></td></tr>
+<tr><td>Chunk producer row</td><td>The <code>DBCol::ChunkProducers</code> entry for <code>(anchor, shard)</code>. It is written with the anchor's <code>BlockInfo</code> (<code>write_chunk_producer_rows</code>), or for the first block after epoch sync.</td><td>seed, seeding, seeder, seeded row</td></tr>
+<tr><td>Anchored messages</td><td>From protocol version 87, <code>PartialEncodedChunkV3</code>, <code>PartialEncodedStateWitnessV2</code>, and V2 contract accesses and deploys carry the anchor. <code>PartialEncodedChunkForwardMsg</code> does not: it carries the producer's signature and only <code>prev_block_hash</code>.</td><td></td></tr>
+<tr><td>Version gate</td><td>Drops partial witnesses and contract accesses and deploys whose message version is wrong for the epoch. Partial encoded chunks are not gated.</td><td>kickout gate</td></tr>
+<tr><td>Aggregator walk</td><td>Collecting epoch stats up to a block by walking back to the in-memory aggregator. The blacklist uses the stats up to the anchor's last final block.</td><td>seed walk, epoch walk</td></tr>
+</tbody></table>
+</div>
+<p>Metric names keep the earlier vocabulary (for example
+<code>near_early_kickout_safety_valve_fired_total</code>).</p>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="staking-and-slashing"><a class="header" href="#staking-and-slashing">Staking and slashing</a></h1>
 <h2 id="stake-invariant"><a class="header" href="#stake-invariant">Stake invariant</a></h2>
