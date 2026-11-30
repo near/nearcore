@@ -12,8 +12,8 @@ use near_primitives::types::{AccountId, BlockHeight};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 /// Which requests a rule applies to.
 pub struct NetworkRequestsMatcher(Box<dyn Fn(&NetworkRequests) -> bool + Send + Sync>);
@@ -173,7 +173,7 @@ impl<'a> TestLoopNodeNetwork<'a> {
 
     /// An owned handle to send as the node, see [`NodeSender`].
     pub fn sender(&self) -> NodeSender {
-        NodeSender { account_id: self.account_id.clone(), rules: self.rules.clone() }
+        NodeSender { account_id: self.account_id.clone(), rules: Arc::downgrade(&self.rules.0) }
     }
 
     /// [`NodeSender::send`].
@@ -191,7 +191,7 @@ impl<'a> TestLoopNodeNetwork<'a> {
 #[derive(Clone)]
 pub struct NodeSender {
     account_id: AccountId,
-    rules: NetworkRules,
+    rules: Weak<Mutex<Inner>>,
 }
 
 impl NodeSender {
@@ -202,10 +202,8 @@ impl NodeSender {
 
     /// Sends `request` from the node's peer manager `delay` later, in test-loop time.
     pub fn send_after(&self, request: NetworkRequests, delay: Duration) {
-        self.rules
-            .peer_manager(&self.account_id)
-            .with_delay(delay)
-            .send(ResentNetworkRequest(request));
+        let rules = NetworkRules(self.rules.upgrade().expect("the test loop env is still alive"));
+        rules.peer_manager(&self.account_id).with_delay(delay).send(ResentNetworkRequest(request));
     }
 }
 
