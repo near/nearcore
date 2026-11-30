@@ -20,7 +20,7 @@
 //!    canonical chain past `EARLY_KICKOUT_EPOCH_GRACE_BLOCKS` and must agree on whether the
 //!    blacklist is active at every anchor.
 //! 3. `anchored_chunk_producer_does_not_depend_on_fork_processing_order` — both nodes must
-//!    name the same producer for the anchor's grandchild chunk (the seeded
+//!    name the same producer for the anchor's grandchild chunk (the written
 //!    `DBCol::ChunkProducers` row is read verbatim by chunk validation).
 //!
 //! Control: `same_processing_order_nodes_agree_everywhere` runs the identical fixture with
@@ -44,7 +44,7 @@ const STAKE: Balance = Balance::from_yoctonear(1_000_000);
 const EPOCH_LENGTH: u64 = 10_000;
 
 /// Single shard keeps the settlement to both validators, so the down node is always a
-/// blacklist candidate and the safety valve (keep-one) never fires.
+/// blacklisted producer and the keep-one rule never fires.
 const NUM_SHARDS: u64 = 1;
 
 /// The two same-parent boundary siblings, exactly the heights the doomslug fixture produces.
@@ -281,8 +281,8 @@ fn head_height() -> BlockHeight {
 }
 
 /// Chooses the down validator so the grandchild height of the first disagreeing anchor is
-/// canonically theirs. Otherwise layer 3 would ride on sampler luck: if the canonical pick
-/// there is the healthy validator, blacklist-aware and plain picks coincide and the test is
+/// theirs under plain sampling. Otherwise layer 3 would ride on sampler luck: if the plain sample
+/// there is the healthy validator, blacklist-aware and plain samples coincide and the test is
 /// silent even when layer 2 diverged. This makes the divergence observable, not manufactured.
 fn pick_down_validator() -> ValidatorId {
     let em = new_epoch_manager();
@@ -302,7 +302,7 @@ fn shard_id_of(handle: &EpochManagerHandle) -> ShardId {
 #[derive(Debug, PartialEq, Eq)]
 struct Belief {
     blacklist: HashMap<ShardId, HashSet<ValidatorId>>,
-    /// `get_chunk_producer_info_anchored` reads the seeded `DBCol::ChunkProducers` row
+    /// `get_chunk_producer_info_anchored` reads the written `DBCol::ChunkProducers` row
     /// verbatim; this is the value chunk validation compares the chunk's signer against.
     grandchild_producer: AccountId,
     /// The walk-based epoch start of the anchor's stored last-final block — the value the
@@ -451,7 +451,7 @@ fn grace_expiry_does_not_depend_on_fork_processing_order() {
         "precondition: at the basis of anchor {first_split} the two nodes' aggregators must be \
          identical, otherwise a grace split there is aggregator drift, not EpochStart",
     );
-    // Printed, not asserted: divergent seeded rows also make the end-of-epoch kickout
+    // Printed, not asserted: divergent written rows also make the end-of-epoch kickout
     // counters drift apart downstream.
     println!(
         "aggregator after the split (block {}): A={:?} B={:?}",
@@ -473,7 +473,7 @@ fn grace_expiry_does_not_depend_on_fork_processing_order() {
          basis of the split, disagree about whether the early-kickout grace window has \
          expired, because they committed the two boundary siblings in opposite orders and \
          hold different EpochStart values \
-         (A={}, B={}). The grace test in `seed_chunk_producers` / \
+         (A={}, B={}). The grace test in `write_chunk_producer_rows` / \
          `get_chunk_producer_blacklist` is \
          `anchor.final_height - epoch_start >= {EARLY_KICKOUT_EPOCH_GRACE_BLOCKS}`; a split \
          here means the epoch-start basis is fork-order-dependent again (predicted split \
@@ -515,7 +515,7 @@ fn anchored_chunk_producer_does_not_depend_on_fork_processing_order() {
          same canonical chain and the same aggregator; they differ only in \
          EpochStart[EpochId::default()] (A={}, B={}), left behind by the order in which they \
          committed the two same-parent boundary siblings at heights {SIBLING_LOW} and \
-         {SIBLING_HIGH}. get_chunk_producer_info_anchored returns the seeded \
+         {SIBLING_HIGH}. get_chunk_producer_info_anchored returns the written \
          DBCol::ChunkProducers row verbatim, so each node will reject the other's chunk as \
          signed by the wrong producer.\n  {}\n{table}",
         epoch_start(&a),

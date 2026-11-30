@@ -101,9 +101,9 @@ A chunk producer is excluded on a shard when both hold for its stats in the curr
 
 Exclusion is per shard, and stats never cross an epoch boundary. A 1000-block grace window
 at the start of each epoch delays the first possible exclusion, so a producer cannot be
-excluded before roughly block 1000 of an epoch. A safety valve keeps the least-bad producer
-eligible when the rule would exclude every distinct producer on a shard, so a shard can never
-run out of chunk producers.
+excluded before roughly block 1000 of an epoch. The keep-one rule keeps the producer with the
+highest produced-to-expected ratio eligible when the rule would exclude every distinct
+producer on a shard, so a shard can never run out of chunk producers.
 
 The chunk producer for the chunks anchored at a block is sampled with the excluded producers
 removed, and the result is persisted in `DBCol::ChunkProducers` keyed by
@@ -116,3 +116,21 @@ header-derived and therefore the same everywhere for a canonical anchor.
 Within the first two blocks of an epoch the anchor belongs to the previous epoch. The
 exclusion set is provably empty there, because stats do not cross the boundary, so those
 chunks fall back to the plain settlement sampler.
+
+### Terminology
+
+The code and its comments use the following terms. Earlier names are listed so that older PRs,
+issues and discussions can still be followed.
+
+| Term | Meaning | Earlier names |
+|---|---|---|
+| Early kickout | The mechanism in this section (`ProtocolFeature::EarlyKickout`). The [kickout set](#kickout-set) is the epoch-end kickout. | early chunk producer reassignment, mid-epoch kickout, EK |
+| Blacklist | The producers excluded on a shard: the miss and ratio thresholds, the grace window and the keep-one rule above (`ChunkProducerBlacklist`). The raw blacklist size is the count before the keep-one rule. | candidate, raw candidate count, safety valve, least-bad producer, frozen candidate |
+| Plain sampling | Sampling a chunk producer from the epoch's settlement. With a blacklist, the excluded producers are removed first (`sample_chunk_producer_excluding`). A slot is reassigned when its plain sample is blacklisted. | canonical sampler, plain pick, exclusion sampling |
+| Anchor | The chunk's grandparent block. It fixes the chunk's producer, which is looked up with `get_chunk_producer_info_anchored`. Anchors in the previous epoch fall back to plain sampling. | grandparent anchor, `SeedAnchor`, `SampleEpoch`, cross-epoch anchor rule |
+| Chunk producer row | The `DBCol::ChunkProducers` entry for `(anchor, shard)`. It is written with the anchor's `BlockInfo` (`write_chunk_producer_rows`), or for the first block after epoch sync. | seed, seeding, seeder, seeded row |
+| Anchored messages | From protocol version 87, every message that names a chunk producer carries the anchor: `PartialEncodedChunkV3`, `PartialEncodedStateWitnessV2`, and V2 contract accesses and deploys. The version gate drops the wrong version for the epoch. | kickout gate |
+| Aggregator walk | Collecting epoch stats up to a block by walking back to the in-memory aggregator. The blacklist uses the stats up to the anchor's last final block. | seed walk, epoch walk, basis |
+
+Metric names keep the earlier vocabulary (for example
+`near_early_kickout_safety_valve_fired_total`).

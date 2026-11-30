@@ -9,7 +9,7 @@
 //! sampler ignores the height when the settlement holds a single entry; cases A and C run
 //! more validators than shards for that reason.
 //!
-//! Adjacent coverage: the epoch-manager unit tests own "seeding writes rows" and
+//! Adjacent coverage: the epoch-manager unit tests own "writing rows" and
 //! the error on a miss (`chain/chain/src/tests/chunk_producers.rs`,
 //! `test_resolution_errors_on_anchor_db_miss`); `tests::early_kickout_e2e` owns sync
 //! under an *active* kickout, where rows deviate from the plain schedule.
@@ -65,7 +65,7 @@ fn slow_test_early_kickout_far_horizon_observer() {
 
     let epoch_length = 10;
     let accounts = make_accounts(100);
-    // Two shards against four validators: two producers per shard, so the canonical
+    // Two shards against four validators: two producers per shard, so the plain
     // schedule rotates with height and the oracle can detect a wrong anchor offset.
     let mut env = TestLoopBuilder::new()
         .validators(4, 0)
@@ -96,7 +96,7 @@ fn slow_test_early_kickout_far_horizon_observer() {
     run_until_synced(&mut env.test_loop, &env.node_datas, new_node_idx, 0);
 
     // Probe H — header-only region, above the state-sync tail down to the synced epoch
-    // start. Reachable only by a header walk, and where the epoch-sync-seeded rows live.
+    // start. Reachable only by a header walk, and where the epoch-sync-written rows live.
     //
     // Runs before the extra epochs below: the rows survive them today
     // (`DEFAULT_GC_NUM_EPOCHS_TO_KEEP` is 5, margin about one epoch), but that is a
@@ -128,7 +128,7 @@ fn slow_test_early_kickout_far_horizon_observer() {
         assert_eq!(
             source_low,
             Some(low),
-            "seeded EpochStart height disagrees with the source for epoch {low_epoch_id:?}"
+            "written EpochStart height disagrees with the source for epoch {low_epoch_id:?}"
         );
         let walk = walk_anchor_rows(&node, start, low).unwrap_or_else(|err| {
             panic!("header-only probe failed before reaching the floor {low}: {err:?}")
@@ -231,7 +231,7 @@ fn slow_test_early_kickout_state_sync_shuffling() {
 }
 
 // Case C — the 151 -> 152 activation edge, crossed by a node that block-synced from
-// genesis: the early epochs resolve through the canonical sampler with no rows at all,
+// genesis: the early epochs resolve through the plain sampler with no rows at all,
 // then the vote lands the client version and rows become mandatory.
 //
 // Near-horizon rather than far-horizon on purpose. The vote jumps straight to the
