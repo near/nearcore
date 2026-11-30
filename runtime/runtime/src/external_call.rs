@@ -11,7 +11,7 @@
 //! make the same decision as apply.
 //!
 //! However, a successful standalone run does not guarantee admission: earlier
-//! calls in the chunk may have used the cold compilation budget or already
+//! calls in the chunk may have used the ECCs' cold compilation budget or already
 //! admitted the same code hash.
 
 use crate::cache_warming::spawn_lazy_cache_warming;
@@ -181,11 +181,13 @@ pub(crate) enum ExternalCallResult {
 /// refused past a share, which counts no compute: see below. The compute a call counts toward the
 /// chunk counts toward the shares too.
 ///
-/// Returns `Deferred`, with nothing written, when the call's cold code does not fit the chunk's
-/// compilation budget. Unlike receipts, external calls are skipped rather than queued for retry,
-/// like calls beyond the chunk's ECC count limit, and get no outcome. What was recorded for them
-/// still counts toward the storage proof share, and their fee compute counts toward both the
-/// chunk's compute and its ECC compute share.
+/// Returns `Deferred`, with nothing written, when the call's cold code does not fit what is left
+/// of the ECCs' compilation budget (`ExternalCallsConfig::max_cold_contract_bytes_per_chunk`),
+/// which is apart from the receipts' one. Unlike receipts, external calls are skipped rather than
+/// queued for retry, like a repeat of a transaction earlier in the chunk, and get no outcome. What
+/// was recorded for them still counts toward the storage proof share, and their fee compute counts
+/// toward both the chunk's compute and its ECC compute share. A call admitted and then refused
+/// keeps its admission, since its code was compiled, but it uses only the ECCs' budget.
 ///
 /// A `RuntimeError`, such as a storage error, stops applying the chunk.
 pub(crate) fn process_external_call<'a>(
@@ -697,9 +699,14 @@ fn gas_exceeded() -> TxExecutionError {
 /// is accepted and rolls them back otherwise. `account` is updated with the contract's new
 /// balance and storage usage only if the call is accepted.
 ///
-/// Returns `Deferred` without executing the call when its cold code does not fit the chunk's
-/// compilation budget. Unlike receipts, external calls are skipped rather than queued for retry.
-/// Admission survives a refused call's rollback because compilation work has already been done.
+/// Returns `Deferred` without executing the call when its cold code does not fit what is left of
+/// the ECCs' compilation budget, which has no overrun and is apart from the receipts' one. Unlike
+/// receipts, external calls are skipped rather than queued for retry. Admission survives a refused
+/// call's rollback because compilation work has already been done.
+///
+/// Before a protocol upgrade that changes the compiled-contract cache key, an admitted call's code
+/// is also compiled for the next VM config in the background, as receipts' code is in the
+/// preparation pipeline.
 ///
 /// A `RuntimeError`, such as a storage error, stops applying the chunk.
 pub(crate) fn run_external_call(
