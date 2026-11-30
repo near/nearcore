@@ -220,7 +220,7 @@ pub(crate) fn walk_anchor_rows(
                         )
                         .unwrap_or_else(|| {
                             panic!(
-                                "plain schedule has no producer for shard {shard_id} at \
+                                "blacklist-aware sample has no producer for shard {shard_id} at \
                                  height {sample_height} excluding {exclude:?}"
                             )
                         });
@@ -228,7 +228,7 @@ pub(crate) fn walk_anchor_rows(
                     assert_eq!(
                         row, expected,
                         "row for anchor {anchor_hash} (height {anchor_height}) shard {shard_id} \
-                         disagrees with the plain schedule at height {sample_height} \
+                         disagrees with the blacklist-aware sample at height {sample_height} \
                          (exclude {exclude:?})"
                     );
                     if blacklist.is_some() {
@@ -243,7 +243,7 @@ pub(crate) fn walk_anchor_rows(
                             });
                         assert_eq!(
                             resolved, expected,
-                            "resolver disagrees with the plain schedule at height {height} \
+                            "resolver disagrees with the blacklist-aware sample at height {height} \
                              shard {shard_id}"
                         );
                     } else {
@@ -265,7 +265,7 @@ pub(crate) fn walk_anchor_rows(
                                 });
                                 assert_eq!(
                                     resolved, expected,
-                                    "resolver disagrees with the plain schedule at height \
+                                    "resolver disagrees with the blacklist-aware sample at height \
                                      {height} shard {shard_id}"
                                 );
                             }

@@ -95,7 +95,7 @@ const TEST_MIN_MISSES: u64 = 5;
 /// early-kickout thresholds (miss floor and grace window) for the calling thread — which is the thread the whole test-loop
 /// chain runs on. Hold the returned guard for the whole test; it restores the production
 /// values when dropped, panic or not.
-fn shrink_early_kickout_gate(
+fn shrink_early_kickout_thresholds(
     min_misses: u64,
     epoch_grace_blocks: u64,
 ) -> EarlyKickoutThresholdGuard {
@@ -341,7 +341,7 @@ fn scan_layout_history(
 fn test_early_kickout_reassignment() {
     init_test_logger();
 
-    let _thresholds = shrink_early_kickout_gate(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
+    let _thresholds = shrink_early_kickout_thresholds(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
 
     // A 50%-share producer clears the grace and the miss floor within ~40 heights.
     // A 200-block epoch leaves comfortable margin so the reassignment lands
@@ -496,7 +496,7 @@ fn test_early_kickout_reassignment() {
 fn slow_test_early_kickout_epoch_sync_bootstrap() {
     init_test_logger();
 
-    let _thresholds = shrink_early_kickout_gate(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
+    let _thresholds = shrink_early_kickout_thresholds(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
 
     let epoch_length = 100;
     let target_account = create_validator_id(0);
@@ -891,7 +891,7 @@ fn slow_test_early_kickout_state_sync_under_active_kickout() {
     // must be short, and every epoch has to clear its own grace window.
     const GRACE_BLOCKS: u64 = 5;
     const MIN_MISSES: u64 = 3;
-    let _thresholds = shrink_early_kickout_gate(MIN_MISSES, GRACE_BLOCKS);
+    let _thresholds = shrink_early_kickout_thresholds(MIN_MISSES, GRACE_BLOCKS);
 
     // Fits grace, miss accumulation and a post-blacklist runway in one epoch.
     let epoch_length = 30;
@@ -1023,7 +1023,7 @@ fn slow_test_early_kickout_state_sync_under_active_kickout() {
 fn slow_test_early_kickout_across_resharding() {
     init_test_logger();
 
-    let _thresholds = shrink_early_kickout_gate(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
+    let _thresholds = shrink_early_kickout_thresholds(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
 
     // Genesis runs one version back, so EarlyKickout must already be active there:
     // for the pre-split kickout and the row writes under the base layout.

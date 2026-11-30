@@ -496,7 +496,7 @@ fn record_block_with_mask_at_version(
 
 /// Drives `count` blocks in epoch 0 at `PV_BEFORE_EARLY_KICKOUT` where the single shard's
 /// chunk is missed exactly on the heights where `target` is the scheduled producer. The
-/// result: `target` accumulates 0 produced / many expected (blacklisted producer) while the
+/// result: `target` accumulates 0 produced / many expected (meets the blacklist criteria) while the
 /// other producer stays at 100%. Returns the recorded block hashes (index = height).
 ///
 /// Only valid below the activation version: the plain height sampler keeps putting missed
@@ -1007,7 +1007,7 @@ fn per_shard_blacklist_isolated() {
     let shards: Vec<_> = layout.shard_ids().collect();
     assert_eq!(shards.len(), 2, "test needs a 2-shard layout");
     let (shard0, shard1) = (shards[0], shards[1]);
-    // Down target = a producer on shard 0; the shard needs >= 2 producers so the safety
+    // Down target = a producer on shard 0; the shard needs >= 2 producers so the
     // keep-one rule permits blacklisting one.
     let s0_index = layout.get_shard_index(shard0).unwrap();
     let s0_producers = epoch_info.chunk_producers_settlement()[s0_index].clone();
@@ -2084,7 +2084,7 @@ struct ForkFixture {
 #[cfg(feature = "test_features")]
 impl ForkFixture {
     /// 3 validators so blacklisting two producers on one branch does not trip the keep-one
-    /// keep-one rule; the contamination a leak would cause then shows up in the blacklist itself.
+    /// rule; the contamination a leak would cause then shows up in the blacklist itself.
     /// The epoch is long enough that everything stays inside epoch 0 (no boundary reset).
     fn new() -> Self {
         let validators = vec![

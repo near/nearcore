@@ -468,7 +468,7 @@ fn v2_witness_with_default_anchor_above_genesis_plus_one_is_rejected() {
 
 /// A V1 contract-accesses message signed by the plain-sampled producer is accepted.
 #[test]
-fn v1_accesses_from_canonical_producer_is_accepted() {
+fn v1_accesses_from_plain_sampled_producer_is_accepted() {
     let (chain, _epoch_manager, _runtime, signer) = setup(Clock::real());
     let genesis_hash = *chain.genesis().hash();
     let genesis_height = chain.genesis().height();
@@ -806,7 +806,7 @@ fn make_deploys(
 
 /// A V1 contract-deploys message signed by the plain-sampled producer is accepted.
 #[test]
-fn v1_deploys_from_canonical_producer_is_accepted() {
+fn v1_deploys_from_plain_sampled_producer_is_accepted() {
     let (chain, _epoch_manager, _runtime, signer) = setup(Clock::real());
     let genesis_hash = *chain.genesis().hash();
     let genesis_height = chain.genesis().height();

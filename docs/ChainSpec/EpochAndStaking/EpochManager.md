@@ -90,6 +90,8 @@ Rewards calculation is described in the [Economics](../../Economics/Economics.md
 
 ## Early kickout
 
+<a id="early-chunk-producer-reassignment"></a>
+
 The [kickout set](#kickout-set) only takes effect at an epoch boundary, so a chunk producer that
 stops producing keeps its slots for the rest of the epoch. From protocol version 87 on, the
 protocol also reassigns chunk producer slots *within* an epoch.
@@ -125,11 +127,15 @@ issues and discussions can still be followed.
 | Term | Meaning | Earlier names |
 |---|---|---|
 | Early kickout | The mechanism in this section (`ProtocolFeature::EarlyKickout`). The [kickout set](#kickout-set) is the epoch-end kickout. | early chunk producer reassignment, mid-epoch kickout, EK |
-| Blacklist | The producers excluded on a shard: the miss and ratio thresholds, the grace window and the keep-one rule above (`ChunkProducerBlacklist`). The raw blacklist size is the count before the keep-one rule. | candidate, raw candidate count, safety valve, least-bad producer, frozen candidate |
+| Blacklist | The producers excluded on a shard: the miss and ratio thresholds, the grace window and the keep-one rule above (`ChunkProducerBlacklist`). The raw blacklist size is the count before the keep-one rule. | candidate, raw candidate count, frozen candidate |
+| Keep-one rule | When the thresholds would exclude every distinct producer on a shard, the best-ratio producer (highest produced-to-expected ratio) stays eligible. | safety valve, least-bad producer |
 | Plain sampling | Sampling a chunk producer from the epoch's settlement, ignoring the blacklist (`sample_chunk_producer`). A slot is reassigned when its plain sample is blacklisted. | canonical sampler, plain pick |
-| Anchor | The chunk's grandparent block. It fixes the chunk's producer, which is looked up with `get_chunk_producer_info_anchored`. Anchors in the previous epoch fall back to plain sampling. | grandparent anchor, `SeedAnchor`, `SampleEpoch`, cross-epoch anchor rule; basis (the anchor's last final block) |
+| Anchor | The chunk's grandparent block. It fixes the chunk's producer, which is looked up with `get_chunk_producer_info_anchored`. Anchors in the previous epoch fall back to plain sampling. | grandparent anchor, `SeedAnchor`, cross-epoch anchor rule |
+| Anchor epoch | The anchor's own epoch, whose validator set the anchored chunks are sampled from (`AnchorEpoch`). | `SampleEpoch` |
+| Basis | The anchor's last final block. The blacklist for an anchor is derived from the stats up to its basis, not up to the anchor itself. | |
 | Chunk producer row | The `DBCol::ChunkProducers` entry for `(anchor, shard)`. It is written with the anchor's `BlockInfo` (`write_chunk_producer_rows`), or for the first block after epoch sync. | seed, seeding, seeder, seeded row |
-| Anchored messages | From protocol version 87, every message that names a chunk producer carries the anchor: `PartialEncodedChunkV3`, `PartialEncodedStateWitnessV2`, and V2 contract accesses and deploys. The version gate drops the wrong version for the epoch. | kickout gate |
+| Anchored messages | From protocol version 87, `PartialEncodedChunkV3`, `PartialEncodedStateWitnessV2`, and V2 contract accesses and deploys carry the anchor. `PartialEncodedChunkForwardMsg` does not: it carries the producer's signature and only `prev_block_hash`. | |
+| Version gate | Drops partial witnesses and contract accesses and deploys whose message version is wrong for the epoch. Partial encoded chunks are not gated. | kickout gate |
 | Aggregator walk | Collecting epoch stats up to a block by walking back to the in-memory aggregator. The blacklist uses the stats up to the anchor's last final block. | seed walk, epoch walk |
 
 Metric names keep the earlier vocabulary (for example
