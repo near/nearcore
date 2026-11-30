@@ -910,10 +910,10 @@ pub static SPICE_INVALID_CHUNK_REPLACED_WITH_EMPTY_TOTAL: LazyLock<IntCounterVec
         .unwrap()
     });
 
-pub static SPICE_MALFORMED_DATA_REQUESTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+pub static SPICE_DATA_REQUEST_FAULTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     try_create_int_counter_vec(
-        "near_spice_malformed_data_requests_total",
-        "Number of spice data requests rejected as malformed, by reason",
+        "near_spice_data_request_faults_total",
+        "Number of spice data requests rejected as the requester's fault, by reason",
         &["reason"],
     )
     .unwrap()

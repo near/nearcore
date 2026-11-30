@@ -8,6 +8,7 @@ mod items;
 mod orphans;
 mod policy;
 mod pull;
+mod request;
 mod sender;
 mod serve;
 
@@ -46,11 +47,10 @@ pub(crate) use policy::witness::FALLBACK_TRACKING_LOOKAHEAD;
 use policy::{receipt_proof, witness};
 use pull::Pulls;
 pub(crate) use pull::{Config as PullConfig, PullRequest};
+pub use request::RequesterFault;
+pub(crate) use request::{CheckRequestError, DataRequestChecker, RequestedItem};
 use sender::AuthenticatedSender;
-pub use serve::MalformedDataRequest;
-pub(crate) use serve::{
-    CheckedDataRequest, Push, PushError, RequestedItem, ServeError, ServeOutcome, SpiceDataServer,
-};
+pub(crate) use serve::{Push, PushError, ServeError, ServeOutcome, SpiceDataServer};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
