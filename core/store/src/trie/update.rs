@@ -38,7 +38,7 @@ pub struct TrieUpdate {
 
 static_assertions::assert_impl_all!(TrieUpdate: Send, Sync);
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 /// Code admitted during this chunk, including deferred or failed receipts.
 ///
 /// Admission itself happens per receipt, pre-flight. This shared chunk-level
@@ -52,6 +52,10 @@ struct ContractCompilationTracker {
     limit_reached: bool,
     allow_one_overrun: bool,
 }
+
+/// The compilations admitted in a chunk at some point, to go back to with
+/// [`TrieUpdate::restore_contract_compilations`].
+pub struct ContractCompilationCheckpoint(ContractCompilationTracker);
 
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
@@ -208,6 +212,18 @@ impl TrieUpdate {
 
     pub fn take_contract_compilations(&mut self) -> (BTreeSet<CryptoHash>, u64) {
         self.contract_compilation_tracker.take()
+    }
+
+    /// The compilations admitted so far. Unlike state changes, admissions survive `rollback`, so
+    /// a caller that must forget some of them, like a chunk producer that leaves a call it ran
+    /// out of the chunk, restores them with [`Self::restore_contract_compilations`].
+    pub fn contract_compilation_checkpoint(&self) -> ContractCompilationCheckpoint {
+        ContractCompilationCheckpoint(self.contract_compilation_tracker.clone())
+    }
+
+    /// Forgets the compilations admitted since `checkpoint` was taken.
+    pub fn restore_contract_compilations(&mut self, checkpoint: ContractCompilationCheckpoint) {
+        self.contract_compilation_tracker = checkpoint.0;
     }
 
     pub fn get_ref(
@@ -468,6 +484,37 @@ mod tests {
         assert_eq!(compilations, BTreeSet::from([first, second]));
         assert_eq!(total_bytes, 10);
         assert!(!tracker.limit_reached);
+    }
+
+    #[test]
+    fn contract_compilation_checkpoint_forgets_later_admissions() {
+        let tries = TestTriesBuilder::new().build();
+        let mut trie_update = tries.new_trie_update(ShardUId::single_shard(), Trie::EMPTY_ROOT);
+        let first = hash(b"first");
+        let second = hash(b"second");
+        let admit = |trie_update: &mut TrieUpdate, code_hash| {
+            trie_update.try_admit_contract_compilation(code_hash, 6, 10)
+        };
+
+        assert_eq!(admit(&mut trie_update, first), ContractCompilationAdmission::Admitted);
+        let checkpoint = trie_update.contract_compilation_checkpoint();
+        assert_eq!(admit(&mut trie_update, second), ContractCompilationAdmission::Deferred);
+        assert!(trie_update.contract_compilation_limit_reached());
+        trie_update.restore_contract_compilations(checkpoint);
+        assert!(!trie_update.contract_compilation_limit_reached());
+
+        // A rollback keeps an admission, a restore forgets it.
+        let checkpoint = trie_update.contract_compilation_checkpoint();
+        assert_eq!(
+            trie_update.try_admit_contract_compilation(second, 4, 10),
+            ContractCompilationAdmission::Admitted
+        );
+        trie_update.rollback();
+        assert!(trie_update.is_contract_compilation_admitted(&second));
+        trie_update.restore_contract_compilations(checkpoint);
+        assert!(trie_update.is_contract_compilation_admitted(&first));
+        assert!(!trie_update.is_contract_compilation_admitted(&second));
+        assert_eq!(trie_update.take_contract_compilations(), (BTreeSet::from([first]), 6));
     }
 
     #[test]

@@ -308,8 +308,8 @@ impl ReceiptPreparationPipeline {
                     if self.map.contains_key(&key) {
                         continue;
                     }
-                    let Ok(ContractPreparation::Ready { contract: code_ext, gas_counter }) = self
-                        .prepare_contract_metadata(
+                    let Ok(ContractPreparation::Ready { contract: code_ext, gas_counter, .. }) =
+                        self.prepare_contract_metadata(
                             &account_id,
                             account,
                             state_update,

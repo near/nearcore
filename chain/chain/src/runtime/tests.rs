@@ -2295,6 +2295,61 @@ fn test_prepare_transactions_leaves_an_ecc_past_the_compilation_budget() {
     assert!(drain_eccs_from_pool(&mut pool).is_empty());
 }
 
+/// An ECC that its contract refuses is not in the chunk, so apply never compiles its code, and it
+/// uses none of the chunk's compilation budget: a later ECC to other cold code is still taken.
+#[test]
+fn test_prepare_transactions_refused_ecc_does_not_use_the_compilation_budget() {
+    if !eccs_are_packed() {
+        return;
+    }
+    if !ProtocolFeature::ContractCompilationStatus.enabled(PROTOCOL_VERSION) {
+        init_test_logger();
+        tracing::info!("skipping: no compilation budget in this build");
+        return;
+    }
+    // Two contracts with different code, neither compiled yet. The budget fits either one, but
+    // not both.
+    let contracts = [
+        ("test1", ecc_test_contract_with_padding("first")),
+        ("test2", ecc_test_contract_with_padding("second")),
+    ];
+    let budget = contracts.iter().map(|(_, code)| code.len()).max().unwrap();
+    let both = contracts.iter().map(|(_, code)| code.len()).sum::<usize>();
+    assert!(budget < both);
+    let mut runtime_config = RuntimeConfig::test();
+    runtime_config.max_cold_contract_bytes_per_chunk = budget as u64;
+    let store = RuntimeConfigStore::with_one_config(runtime_config);
+    let (env, chain, _) = get_test_env_with_chain_and_pool_for(Some(store));
+    // The pool hands out the contracts in an order of its own, so each contract takes each role
+    // in turn. In one of the two cases the refused ECC runs first.
+    for (refused, accepted) in [("test1", "test2"), ("test2", "test1")] {
+        let mut pool = pool_with_eccs([ecc(refused, REFUSED_TAG), ecc(accepted, 1)]);
+
+        let (prepared, skipped) = prepare_eccs_with_context(
+            &env,
+            &chain,
+            &mut pool,
+            HashSet::new(),
+            give_contracts_with_code(contracts.to_vec()),
+            |_| {},
+        );
+
+        assert_eq!(
+            packed_eccs(&prepared.transactions),
+            vec![(accepted.to_string(), 1)],
+            "refused: {refused}"
+        );
+        // If the accepted ECC runs first, the other one does not fit the budget left, so it is
+        // skipped before its contract can refuse it, and goes back to the pool.
+        let skipped = packed_eccs(&skipped.0);
+        assert!(
+            skipped.is_empty() || skipped == vec![(refused.to_string(), REFUSED_TAG)],
+            "refused: {refused}, skipped: {skipped:?}"
+        );
+        assert_eq!(pool.len(), 0, "refused: {refused}");
+    }
+}
+
 /// The ECCs of a chunk take no more than their share of its transaction bytes, or the chunk
 /// would be invalid. The ones past the share wait in the pool, and signed transactions still go
 /// into the chunk.
