@@ -2257,7 +2257,7 @@ fn test_prepare_transactions_leaves_an_ecc_past_the_compilation_budget() {
     let both = contracts.iter().map(|(_, code)| code.len()).sum::<usize>();
     assert!(budget < both);
     let mut runtime_config = RuntimeConfig::test();
-    runtime_config.max_cold_contract_bytes_per_chunk = budget as u64;
+    runtime_config.external_calls_config.max_cold_contract_bytes_per_chunk = budget as u64;
     let store = RuntimeConfigStore::with_one_config(runtime_config);
     let (env, chain, _) = get_test_env_with_chain_and_pool_for(Some(store));
     let mut pool = pool_with_eccs([ecc("test1", 1), ecc("test2", 1)]);
@@ -2318,7 +2318,7 @@ fn test_prepare_transactions_refused_ecc_does_not_use_the_compilation_budget() {
     let both = contracts.iter().map(|(_, code)| code.len()).sum::<usize>();
     assert!(budget < both);
     let mut runtime_config = RuntimeConfig::test();
-    runtime_config.max_cold_contract_bytes_per_chunk = budget as u64;
+    runtime_config.external_calls_config.max_cold_contract_bytes_per_chunk = budget as u64;
     let store = RuntimeConfigStore::with_one_config(runtime_config);
     let (env, chain, _) = get_test_env_with_chain_and_pool_for(Some(store));
     // The pool hands out the contracts in an order of its own, so each contract takes each role

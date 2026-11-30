@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "NEAR Protocol JSON RPC API",
-    "version": "1.3.42"
+    "version": "1.3.43"
   },
   "paths": {
     "/EXPERIMENTAL_call_function": {
@@ -7817,6 +7817,13 @@
           },
           "max_calls_per_chunk": {
             "description": "Max number of external calls in a chunk.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_cold_contract_bytes_per_chunk": {
+            "default": 0,
+            "description": "Max bytes of not yet compiled code that a chunk's external calls may admit for\ncompilation.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -21858,7 +21865,8 @@
               ],
               "max_call_recorded_size": 0,
               "max_call_size": 0,
-              "max_calls_per_chunk": 0
+              "max_calls_per_chunk": 0,
+              "max_cold_contract_bytes_per_chunk": 0
             },
             "description": "Limits on external contract calls, per call and per chunk."
           },

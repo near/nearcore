@@ -18,7 +18,7 @@ use crate::cache_warming::spawn_lazy_cache_warming;
 use crate::config::{
     EccCost, ecc_cost, receipt_gas_price, safe_add_balance, safe_add_compute, safe_gas_to_balance,
 };
-use crate::contract_compilation_status::try_admit_contract_compilation;
+use crate::contract_compilation_status::try_admit_external_call_compilation;
 use crate::contract_preparation::{
     ContractPreparation, prepare_contract_metadata, prepare_function_call,
 };
@@ -767,11 +767,10 @@ pub(crate) fn run_external_call(
                 // the chunk instead of refusing the call.
                 let code_len = code_len
                     .expect("ECCs exist only with fix_contract_loading_cost, which sizes the code");
-                // TODO(ecc): This contract compilation admission is
-                // completely free if the ecc is refused. But it can still
-                // block a shard from executing. Solve this before
-                // increasing `max_eccs`.
-                if try_admit_contract_compilation(
+                // The admission stays even if the contract refuses the call and nobody pays for
+                // it, as the code is compiled either way. External calls have a budget of their
+                // own, so such calls can use up only that budget, not the receipts'.
+                if try_admit_external_call_compilation(
                     runtime_ext.trie_update,
                     apply_state,
                     contract_identifier.hash(),

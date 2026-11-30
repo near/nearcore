@@ -93,7 +93,10 @@ impl RuntimeConfig {
             account_creation_config: AccountCreationConfig::default(),
             congestion_control_config: runtime_config.congestion_control_config,
             witness_config: runtime_config.witness_config,
-            external_calls_config: runtime_config.external_calls_config,
+            external_calls_config: ExternalCallsConfig {
+                max_cold_contract_bytes_per_chunk: u64::MAX,
+                ..runtime_config.external_calls_config
+            },
             bandwidth_scheduler_config: runtime_config.bandwidth_scheduler_config,
             min_gas_purchase_price: Balance::ZERO,
             // The free config disables all gas costs; keep account_creation_charge at
@@ -326,6 +329,11 @@ pub struct ExternalCallsConfig {
     pub chunk_transactions_size_share: Rational32,
     /// Max number of external calls in a chunk. A chunk with more is invalid.
     pub max_calls_per_chunk: u64,
+    /// Max bytes of not yet compiled code that a chunk's external calls may admit for
+    /// compilation. A call whose code does not fit is skipped. It is a budget of its own, apart
+    /// from `RuntimeConfig::max_cold_contract_bytes_per_chunk` for receipts, so that calls their
+    /// contracts refuse, which pay nothing, cannot use up the receipts' budget.
+    pub max_cold_contract_bytes_per_chunk: u64,
 }
 
 impl ExternalCallsConfig {

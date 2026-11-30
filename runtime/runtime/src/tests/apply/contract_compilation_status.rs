@@ -140,6 +140,12 @@ impl Fixture {
         (result, processing)
     }
 
+    /// Sets the compilation budget of the chunk's external calls, apart from the receipts' one.
+    fn set_ecc_cold_budget(&mut self, bytes: usize) {
+        let config = Arc::make_mut(&mut self.state.config);
+        config.external_calls_config.max_cold_contract_bytes_per_chunk = bytes as u64;
+    }
+
     fn compilation_status(&self, code: &[u8]) -> Option<ContractCompilationStatus> {
         let state = self.tries.new_trie_update(self.shard_uid, self.root);
         get(&state, &TrieKey::ContractCompilationStatus { code_hash: hash(code) }).unwrap()
@@ -348,7 +354,7 @@ fn ecc_compilation_budget_skips_cold_code_and_deduplicates() {
         f.receipt(1, vec![deploy(&second)]),
         f.receipt(2, vec![deploy(&first)]),
     ]);
-    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk = second.len() as u64;
+    f.set_ecc_cold_budget(second.len());
     let eccs = vec![
         EccTransaction::new(alice_account(), vec![0]),
         EccTransaction::new(bob_account(), vec![1]),
@@ -403,7 +409,7 @@ fn ecc_compilation_budget_skips_cold_code_and_deduplicates() {
     f.assert_cached(&second);
 
     // Consensus-warm code does not need any remaining compilation budget.
-    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk = 0;
+    f.set_ecc_cold_budget(0);
     let warm = f.apply_with_eccs(&[], eccs);
     assert_eq!(warm.cold_contract_bytes, 0);
     assert_eq!(warm.outcomes.len(), 3);
@@ -414,34 +420,34 @@ fn ecc_compilation_budget_skips_cold_code_and_deduplicates() {
     );
 }
 
+/// ECCs admit code against a budget of their own, so receipts keep all of theirs. Code that one
+/// admitted is free for the other.
 #[test]
-fn ecc_and_receipts_share_compilation_budget() {
+fn eccs_and_receipts_have_separate_budgets_and_share_admitted_code() {
     let mut f = setup();
     let first = ecc_contract("nop");
     let second = ecc_contract("nop nop");
     f.install_cold(&[f.receipt(0, vec![deploy(&first)]), f.receipt(1, vec![deploy(&second)])]);
+    // Each budget fits one contract. With one budget for both, the receipt to bob would wait.
+    f.set_ecc_cold_budget(first.len());
     Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk = second.len() as u64;
+    // Runs the code the ECC admitted, so it needs none of the receipts' budget.
     let same_code = f.receipt(0, vec![call("cb")]);
     let receipt = f.receipt(1, vec![call("cb")]);
     let result = f.apply_with_eccs(
         &[same_code.clone(), receipt.clone()],
         vec![EccTransaction::new(alice_account(), vec![])],
     );
-    assert_eq!(result.cold_contract_bytes, first.len() as u64);
-    assert_eq!(result.outcomes.len(), 2);
+    assert_eq!(result.cold_contract_bytes, (first.len() + second.len()) as u64);
+    assert_eq!(result.delayed_receipts_count, 0);
+    assert_eq!(result.outcomes.len(), 3);
     assert_eq!(result.outcomes[1].id, *same_code.receipt_id());
-    assert_matches!(result.outcomes[1].outcome.status, ExecutionStatus::SuccessValue(_));
-    assert_matches!(result.outcomes[0].outcome.status, ExecutionStatus::SuccessValue(_));
-    assert_eq!(result.delayed_receipts_count, 1);
+    assert_eq!(result.outcomes[2].id, *receipt.receipt_id());
+    for outcome in &result.outcomes {
+        assert_matches!(outcome.outcome.status, ExecutionStatus::SuccessValue(_));
+    }
     f.assert_cached(&first);
-    assert_eq!(f.compilation_status(&second), None);
-
-    let retry = f.apply(&[]);
-    assert_eq!(retry.cold_contract_bytes, second.len() as u64);
-    assert_eq!(retry.delayed_receipts_count, 0);
-    assert_eq!(retry.outcomes.len(), 1);
-    assert_eq!(retry.outcomes[0].id, *receipt.receipt_id());
-    assert_matches!(retry.outcomes[0].outcome.status, ExecutionStatus::SuccessValue(_));
+    f.assert_cached(&second);
 }
 
 #[test]
@@ -450,7 +456,7 @@ fn refused_ecc_retains_compilation_admission() {
     let refused = ecc_contract("unreachable");
     let other = ecc_contract("nop nop");
     f.install_cold(&[f.receipt(0, vec![deploy(&refused)]), f.receipt(1, vec![deploy(&other)])]);
-    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk = other.len() as u64;
+    f.set_ecc_cold_budget(other.len());
     let result = f.apply_with_eccs(
         &[],
         vec![
@@ -481,8 +487,7 @@ fn ecc_receipt_does_not_use_compilation_budget_of_later_eccs() {
         f.receipt(2, vec![deploy(&carol)]),
     ]);
     // Room for the two ECCs' code, but not for carol's as well.
-    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk =
-        (calling_carol.len() + later.len()) as u64;
+    f.set_ecc_cold_budget(calling_carol.len() + later.len());
     let result = f.apply_with_eccs(
         &[],
         vec![
@@ -510,7 +515,7 @@ fn ecc_compilation_budget_is_protocol_gated() {
     let code = ecc_contract("nop");
     f.install_cold(&[f.receipt(0, vec![deploy(&code)])]);
     f.state.current_protocol_version -= 1;
-    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk = 0;
+    f.set_ecc_cold_budget(0);
     let result = f.apply_with_eccs(&[], vec![EccTransaction::new(alice_account(), vec![])]);
     assert_eq!(result.cold_contract_bytes, 0);
     assert_eq!(result.outcomes.len(), 1);
@@ -677,32 +682,37 @@ fn multi_contract_receipt_compiles_across_chunks_and_preserves_fifo() {
     }
 }
 
+/// An ECC's cold code does not count toward the receipts' budget: delayed receipts get all of it.
 #[test]
-fn delayed_head_makes_progress_when_an_earlier_ecc_uses_its_budget() {
+fn delayed_receipts_keep_their_budget_when_an_ecc_uses_its_own() {
     let mut f = setup();
     let ecc_code = ecc_contract("nop");
     f.install_cold(&[f.receipt(1, vec![deploy(&ecc_code)])]);
     let [code, tail_code, _] = budget_contracts();
     let head = f.receipt(0, vec![deploy(&code)]);
-    let tail = f.receipt(0, vec![deploy(&tail_code)]);
+    let tail = f.receipt(2, vec![deploy(&tail_code)]);
     Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk = 0;
     assert_eq!(f.apply(&[head.clone(), tail.clone()]).delayed_receipts_count, 2);
 
-    // Both contracts fit individually. The ECC fits without tripping the limit,
-    // but leaves too little for the delayed head.
-    let limit = code.len().max(ecc_code.len()) as u64;
-    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk = limit;
+    // The receipts' budget fits both delayed receipts, and the ECC's budget fits its code.
+    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk =
+        (code.len() + tail_code.len()) as u64;
+    f.set_ecc_cold_budget(ecc_code.len());
     let result = f.apply_with_eccs(&[], vec![EccTransaction::new(bob_account(), vec![0])]);
-    assert_eq!(result.cold_contract_bytes, (ecc_code.len() + code.len()) as u64);
-    assert_eq!(result.delayed_receipts_count, 1);
-    assert_eq!(result.outcomes.len(), 2);
+    assert_eq!(result.cold_contract_bytes, (ecc_code.len() + code.len() + tail_code.len()) as u64);
+    assert_eq!(result.delayed_receipts_count, 0);
+    assert_eq!(result.outcomes.len(), 3);
     assert_eq!(result.outcomes[1].id, *head.receipt_id());
-    assert_eq!(f.compilation_status(&tail_code), None);
-    assert_eq!(f.apply(&[]).outcomes[0].id, *tail.receipt_id());
+    assert_eq!(result.outcomes[2].id, *tail.receipt_id());
+    f.assert_cached(&ecc_code);
+    f.assert_cached(&code);
+    f.assert_cached(&tail_code);
 }
 
+/// An ECC whose cold code does not fit the ECCs' budget is skipped, but it doesn't stop the
+/// chunk's receipts, which still have their own budget.
 #[test]
-fn delayed_head_can_overrun_once_even_after_ecc_hits_the_limit() {
+fn ecc_over_its_budget_does_not_stop_receipts() {
     let mut f = setup();
     let ecc_code = ecc_contract("nop");
     f.install_cold(&[f.receipt(1, vec![deploy(&ecc_code)])]);
@@ -712,21 +722,27 @@ fn delayed_head_can_overrun_once_even_after_ecc_hits_the_limit() {
     Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk = 0;
     assert_eq!(f.apply(&[head.clone(), tail.clone()]).delayed_receipts_count, 2);
 
+    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk =
+        (first.len() + second.len()) as u64;
+    f.set_ecc_cold_budget(0);
     let ecc = EccTransaction::new(bob_account(), vec![0]);
     let fee = ecc_cost(&f.state.config, &ecc, f.state.gas_price).unwrap();
-    let partial = f.apply_with_eccs(&[], vec![ecc.clone()]);
-    assert_eq!(partial.metrics.unwrap().tx_gas_and_compute(), (0, fee.compute_burnt));
-    assert_eq!(partial.cold_contract_bytes, first.len() as u64);
-    assert_eq!(partial.delayed_receipts_count, 2);
-    assert!(partial.outcomes.is_empty());
-    f.assert_cached(&first);
-    assert_eq!(f.compilation_status(&second), None);
+    let skipped = f.apply_with_eccs(&[], vec![ecc.clone()]);
+    // The skipped ECC gets no outcome and counts only its fee compute.
+    assert_eq!(skipped.metrics.unwrap().tx_gas_and_compute(), (0, fee.compute_burnt));
+    assert_eq!(skipped.cold_contract_bytes, (first.len() + second.len()) as u64);
+    assert_eq!(skipped.delayed_receipts_count, 0);
+    assert_eq!(skipped.outcomes.len(), 2);
+    assert_eq!(skipped.outcomes[0].id, *head.receipt_id());
+    assert_eq!(skipped.outcomes[1].id, *tail.receipt_id());
+    assert_eq!(f.compilation_status(&ecc_code), None);
 
+    f.set_ecc_cold_budget(ecc_code.len());
     let done = f.apply_with_eccs(&[], vec![ecc]);
-    assert_eq!(done.cold_contract_bytes, second.len() as u64);
-    assert_eq!(done.delayed_receipts_count, 1);
-    assert_eq!(done.outcomes[0].id, *head.receipt_id());
-    assert_eq!(f.apply(&[]).outcomes[0].id, *tail.receipt_id());
+    assert_eq!(done.cold_contract_bytes, ecc_code.len() as u64);
+    assert_eq!(done.outcomes.len(), 1);
+    assert_matches!(done.outcomes[0].outcome.status, ExecutionStatus::SuccessValue(_));
+    f.assert_cached(&ecc_code);
 }
 
 #[test]

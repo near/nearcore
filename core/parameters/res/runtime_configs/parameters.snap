@@ -19,6 +19,7 @@ external_calls_chunk_compute_share      2 / 5
 external_calls_chunk_storage_proof_share1 / 10
 external_calls_chunk_transactions_size_share1 / 40
 max_external_calls_per_chunk                             100
+max_external_cold_contract_bytes_per_chunk       2_147_483_647
 min_allowed_top_level_account_length                      65
 registrar_account_id                    registrar
 storage_amount_per_byte                 10000000000000000000 yN
