@@ -2335,7 +2335,7 @@ fn test_cloud_archival_writer_resharding_known_shard_layout_versions() {
 /// `DBCol::ChunkProducers` row for a block, and `save_block_data` reconstructs
 /// them byte-for-byte into a fresh store. The boundary block is the last block
 /// of the pre-split epoch; the capture is a block-hash prefix scan, so it is
-/// layout-agnostic and round-trips the rows the seeder wrote (the anchor's own
+/// layout-agnostic and round-trips the rows the row writer wrote (the anchor's own
 /// pre-split layout) without consulting any layout.
 #[test]
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
@@ -2355,11 +2355,11 @@ fn test_cloud_archival_reader_reconstructs_chunk_producers() {
         .collect();
     assert!(
         !writer_rows.is_empty(),
-        "EarlyKickout must be active so the boundary block has seeded ChunkProducers rows"
+        "EarlyKickout must be active so the boundary block has written ChunkProducers rows"
     );
 
     // The captured shard_ids must be the boundary block's OWN (pre-split) layout's, matching
-    // what the own-epoch seeder wrote; pinning inequality with the post-split set proves the
+    // what the own-epoch row writer wrote; pinning inequality with the post-split set proves the
     // reshard actually changed the layout, so the round-trip below is not vacuous.
     let captured_shards: HashSet<ShardId> =
         writer_rows.keys().map(|k| get_block_shard_id_rev(k).unwrap().1).collect();

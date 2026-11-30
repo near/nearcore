@@ -1202,9 +1202,9 @@ impl<'a> ChainStoreUpdate<'a> {
         self.gc_col(DBCol::BlockRefCount, block_hash.as_bytes());
         self.gc_outcomes(&block);
         self.gc_col(DBCol::BlockInfo, block_hash.as_bytes());
-        // ChunkProducers is seeded together with BlockInfo (see record_block_info_impl), so
+        // ChunkProducers is written together with BlockInfo (see record_block_info_impl), so
         // delete it here alongside BlockInfo. Insert-only, so the stale row must go before
-        // re-processing re-seeds it.
+        // re-processing rewrites it.
         self.gc_chunk_producers_for_block(&block_hash);
         self.gc_col(DBCol::StateDlInfos, block_hash.as_bytes());
         self.gc_col(DBCol::StateSyncNewChunks, block_hash.as_bytes());

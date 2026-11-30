@@ -1998,9 +1998,9 @@ fn test_aggregator_visits_each_block_once() {
     let stake_amount = Balance::from_yoctonear(1_000);
     let validators =
         vec![("test1".parse().unwrap(), stake_amount), ("test2".parse().unwrap(), stake_amount)];
-    // Pinned below EarlyKickout: its per-block seeder reads the aggregator once per block,
+    // Pinned below EarlyKickout: its per-block row writer reads the aggregator once per block,
     // so the exact walk count asserted below only holds while the feature is off. The
-    // walk-once invariant itself is protocol-independent, and the seed path has its own
+    // walk-once invariant itself is protocol-independent, and the row-writing path has its own
     // coverage in the early_kickout tests.
     let mut epoch_manager = setup_default_epoch_manager_at_version(
         validators,
@@ -3804,11 +3804,11 @@ fn test_is_next_block_in_next_epoch_spice_gate() {
     );
 }
 
-/// Records one block (`prev == default` for genesis) and seeds its anchor row.
+/// Records one block (`prev == default` for genesis) and writes its anchor row.
 ///
 /// Endorsements are built at the chunk height (`prev.height + 1`), which differs
 /// from the block height only when the block skips heights above its parent.
-fn record_seeded_block(
+fn record_block_with_rows(
     em: &mut EpochManager,
     hash: CryptoHash,
     height: BlockHeight,
@@ -3852,16 +3852,16 @@ fn record_seeded_block(
     .commit();
 }
 
-/// Records the consecutive chain `h` (`h[0]` genesis) and seeds each anchor row.
-fn record_seeded_anchored_chain(em: &mut EpochManager, h: &[CryptoHash]) {
+/// Records the consecutive chain `h` (`h[0]` genesis) and writes each anchor row.
+fn record_anchored_chain_with_rows(em: &mut EpochManager, h: &[CryptoHash]) {
     let mut prev = CryptoHash::default();
     for (height, hash) in h.iter().enumerate() {
-        record_seeded_block(em, *hash, height as u64, prev);
+        record_block_with_rows(em, *hash, height as u64, prev);
         prev = *hash;
     }
 }
 
-/// Aggregator attributes chunk production via the anchor's DB row, not the canonical sampler.
+/// Aggregator attributes chunk production via the anchor's DB row, not the plain sampler.
 #[test]
 fn test_aggregator_anchored_chunk_producers() {
     use near_primitives::utils::get_block_shard_id;
@@ -3882,7 +3882,7 @@ fn test_aggregator_anchored_chunk_producers() {
         Rational32::new(0, 1),
     );
     let h = hash_range(4);
-    record_seeded_anchored_chain(&mut em, &h);
+    record_anchored_chain_with_rows(&mut em, &h);
 
     let epoch_id = em.get_epoch_id(&h[3]).unwrap();
     let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
@@ -3890,9 +3890,9 @@ fn test_aggregator_anchored_chunk_producers() {
     let shard_id = shard_layout.shard_ids().next().unwrap();
 
     // The chunk at height 3 anchors at h[1] (same epoch). Replace the row with
-    // the validator the canonical sampler would NOT pick.
-    let canonical_id = epoch_info.sample_chunk_producer(&shard_layout, shard_id, 3).unwrap();
-    let anchored_id = 1 - canonical_id;
+    // the validator the plain sampler would NOT pick.
+    let plain_id = epoch_info.sample_chunk_producer(&shard_layout, shard_id, 3).unwrap();
+    let anchored_id = 1 - plain_id;
     let anchored_stake = epoch_info.get_validator(anchored_id);
     {
         let key = get_block_shard_id(&h[1], shard_id);
@@ -3945,7 +3945,7 @@ fn test_aggregator_missing_epoch_first_block_row_falls_back() {
         Rational32::new(0, 1),
     );
     let h = hash_range(4);
-    record_seeded_anchored_chain(&mut em, &h);
+    record_anchored_chain_with_rows(&mut em, &h);
 
     let epoch_id = em.get_epoch_id(&h[3]).unwrap();
     let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
@@ -4008,10 +4008,10 @@ fn test_aggregator_skip_anchor_uses_anchor_height() {
     );
     let h = hash_range(5);
     // Deliberate skip: `h[3]` builds on `h[1]`, skipping height 2.
-    record_seeded_block(&mut em, h[0], 0, CryptoHash::default());
-    record_seeded_block(&mut em, h[1], 1, h[0]);
-    record_seeded_block(&mut em, h[3], 3, h[1]);
-    record_seeded_block(&mut em, h[4], 4, h[3]);
+    record_block_with_rows(&mut em, h[0], 0, CryptoHash::default());
+    record_block_with_rows(&mut em, h[1], 1, h[0]);
+    record_block_with_rows(&mut em, h[3], 3, h[1]);
+    record_block_with_rows(&mut em, h[4], 4, h[3]);
 
     let epoch_id = em.get_epoch_id(&h[4]).unwrap();
     let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
@@ -4043,7 +4043,7 @@ fn test_aggregator_skip_anchor_uses_anchor_height() {
     let aggregator = em.get_epoch_info_aggregator_upto_last(&h[4]).unwrap();
 
     // Counted blocks resolve to: h[1] -> sample(1) (genesis-parent None arm),
-    // h[3] -> sample(2) (anchor h[0] seeded), h[4] -> sample(3) (anchor h[1]
+    // h[3] -> sample(2) (anchor h[0] written), h[4] -> sample(3) (anchor h[1]
     // absent -> fallback at anchor.height + 2).
     for shard_id in shard_layout.shard_ids() {
         let stats = &aggregator.shard_tracker[&shard_id];
