@@ -3,10 +3,13 @@ use crate::utils::account::create_account_id;
 use assert_matches::assert_matches;
 use near_async::messaging::Handler;
 use near_chain_configs::TrackedShardsConfig;
-use near_client::{GetBlock, GetSplitStorageInfo};
+use near_client::{GetBlock, GetChunk, GetSplitStorageInfo};
 use near_client_primitives::types::GetBlockError;
 use near_o11y::testonly::init_test_logger;
+use near_primitives::hash::CryptoHash;
+use near_primitives::sharding::ChunkHash;
 use near_primitives::types::{BlockId, BlockReference};
+use near_store::DBCol;
 
 /// Tests that an archival node with cold storage (split storage) has its cold
 /// head advancing close to the final head.
@@ -96,6 +99,17 @@ fn test_split_storage_archival_node_sync() {
     let validator_result = env.validator_mut().view_client_actor().handle(early_block_req.clone());
     assert_matches!(validator_result, Err(GetBlockError::UnknownBlock { .. }));
 
+    // The primary archival has GC'd the early partial chunks from hot storage,
+    // and cold storage does not keep them. So it must rebuild the parts that
+    // the second archival requests from DBCol::Chunks.
+    let early_block = env.archival_node_mut().view_client_actor().handle(early_block_req.clone());
+    let early_chunk_hashes: Vec<CryptoHash> =
+        early_block.unwrap().chunks.iter().map(|chunk| chunk.chunk_hash).collect();
+    let primary_hot_store = env.archival_node().store();
+    for chunk_hash in &early_chunk_hashes {
+        assert!(!primary_hot_store.exists(DBCol::PartialChunks, chunk_hash.as_ref()));
+    }
+
     // Restart the second archival — it must catch up the missing blocks
     // from the primary archival node (the validator no longer has them).
     let archival2_restart_identifier = format!("{}-restart", archival2_identifier);
@@ -104,13 +118,26 @@ fn test_split_storage_archival_node_sync() {
     // Give the restarted node time to catch up.
     env.runner_for_account(&archival2).run_until_head_height(target_height + 1);
 
-    // Confirm the restarted archival has the early block the validator GC'd.
-    let archival2_result =
-        env.node_for_account_mut(&archival2).view_client_actor().handle(early_block_req);
-    assert!(
-        archival2_result.is_ok(),
-        "restarted archival should have block at height {test_height}"
-    );
+    // Confirm the restarted archival has the early chunks the validator GC'd.
+    for chunk_hash in &early_chunk_hashes {
+        let chunk_req = GetChunk::ChunkHash(ChunkHash(*chunk_hash));
+        let chunk_result =
+            env.node_for_account_mut(&archival2).view_client_actor().handle(chunk_req);
+        assert!(chunk_result.is_ok(), "restarted archival should have chunk {chunk_hash}");
+    }
+
+    // Both archival nodes have the same chain from `target_height` back to genesis.
+    let head_req = GetBlock(BlockReference::BlockId(BlockId::Height(target_height)));
+    let head = env.node_for_account_mut(&archival2).view_client_actor().handle(head_req);
+    let mut block_hash = head.unwrap().header.hash;
+    while block_hash != CryptoHash::default() {
+        let block_req = GetBlock(BlockReference::BlockId(BlockId::Hash(block_hash)));
+        let archival2_block =
+            env.node_for_account_mut(&archival2).view_client_actor().handle(block_req.clone());
+        let primary_block = env.archival_node_mut().view_client_actor().handle(block_req);
+        assert!(primary_block.is_ok(), "primary archival should have block {block_hash}");
+        block_hash = archival2_block.unwrap().header.prev_hash;
+    }
 
     // Verify cold storage is still functional after restart.
     let info =
