@@ -44,8 +44,6 @@ mod load;
 mod test_instance_limits;
 #[cfg(test)]
 mod test_loaded_module_weight;
-#[cfg(test)]
-pub(crate) mod test_logic;
 mod trap_classification;
 
 /// The maximum amount of concurrent calls this engine can handle.
@@ -379,20 +377,20 @@ impl ConcurrencySemaphore {
     }
 }
 
-enum Export<T> {
+pub(super) enum Export<T> {
     Unresolved(ModuleExport),
     Resolved(T),
 }
 
 pub struct Ctx {
-    memory: Export<Memory>,
-    limits: StoreLimits,
+    pub(super) memory: Export<Memory>,
+    pub(super) limits: StoreLimits,
     /// The runtime-independent state the host functions operate on.
-    host: HostCtx<'static>,
+    pub(super) host: HostCtx<'static>,
 }
 
 impl Ctx {
-    fn new(
+    pub(super) fn new(
         ext: &'static mut dyn External,
         context: &'static VMContext,
         fees_config: Arc<RuntimeFeesConfig>,
