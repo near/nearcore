@@ -313,8 +313,9 @@ impl Outgoing {
     }
 
     /// Lets the message past cut links, as production routes messages to an account across
-    /// multiple hops. The rules that match on requests still apply. Used only for what a node that
-    /// produces nothing needs to keep executing: spice data and chunk part requests.
+    /// multiple hops. The rules that match on requests still apply. Used for the spice data
+    /// distributor's messages and for chunk part requests and responses, which cover what a node
+    /// that produces nothing needs to keep executing.
     pub(crate) fn routed(self) -> Self {
         Self { routed: true, ..self }
     }
