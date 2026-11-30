@@ -11,7 +11,7 @@ use near_async::messaging::CanSend as _;
 use near_client::BlockResponse;
 use near_network::types::{NetworkRequests, NetworkResponses};
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
-use near_o11y::testonly::init_test_logger_with_directives;
+use near_o11y::testonly::init_test_logger;
 use near_primitives::block::Block;
 use near_primitives::hash::CryptoHash;
 use near_primitives::types::{AccountId, BlockHeight};
@@ -149,7 +149,7 @@ fn build_env() -> TestLoopEnv {
 // TODO(spice-test): Check relevance to SPICE and enable if applicable.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_withheld_block_mid_epoch() {
-    init_test_logger_with_directives("test_loop=warn");
+    init_test_logger();
     let env = build_env();
     let genesis_height = env.node(0).head().height;
     let (env, parent) = withhold_block(env, genesis_height + SAME_EPOCH_FORK_OFFSET);
@@ -165,7 +165,7 @@ fn slow_test_withheld_block_mid_epoch() {
 // TODO(spice-test): Check relevance to SPICE and enable if applicable.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_withheld_block_at_epoch_boundary() {
-    init_test_logger_with_directives("test_loop=warn");
+    init_test_logger();
     let mut env = build_env();
     let genesis_height = env.node(0).head().height;
     // The epoch boundary depends on finality lag; measure it shortly before the boundary.
