@@ -147,7 +147,7 @@ The `src/examples/` directory contains minimal self-contained tests demonstratin
 | `archival.rs` | Archival node with cold storage |
 | `gas_limit.rs` | Gas limit behavior verification |
 | `delayed_receipts.rs` | Creating and observing delayed receipts |
-| `network_rules.rs` | Dropping, delaying, holding and observing the requests a node sends or receives |
+| `network_rules.rs` | Dropping, observing, delaying and holding back the requests a node sends or receives |
 | `missing_chunk.rs` | Triggering missing chunks using adversarial messages |
 | `validator_rotation.rs` | Validator rotation across epochs |
 | `resharding.rs` | Dynamic resharding (manual genesis setup) |
@@ -171,10 +171,17 @@ env.add_node(identifier, new_node_state);
 
 ### Network rules
 
-A rule applies an `Action` (`Drop`, `DelayBy` or `Action::delay(..)`, `Hold`, `Observe`)
-to the requests a node sends (or, for an incoming rule, receives) that match a `NetworkRequestsMatcher`, until its `RuleHandle` is lifted. Rules
-are added through `env.node_network(idx)` or `env.node_network_for_account(&account_id)`.
-They are keyed by account, so they survive a node restart. See `src/setup/network_rules.rs`.
+A rule drops or observes the requests that match a `NetworkRequestsMatcher` until its
+`RuleHandle` is removed. Rules are added through `env.node_network(idx)` or
+`env.node_network_for_account(&account_id)`. They are keyed by account, so they survive a node
+restart. See `src/setup/network_rules.rs`.
+
+| Method | Applies to |
+| --- | --- |
+| `drop_messages` / `observe_messages` | what the node sends, once per request |
+| `drop_incoming` / `observe_incoming` | what reaches the node, once per sender |
+| `drop_messages_to(&to, ..)` | what the node sends `to` alone |
+| `disconnect(&peers)` | everything between the node and `peers`, both ways, answers included |
 
 ```rust
 let rule = env.node_network(2).drop_messages(NetworkRequestsMatcher::new(|request| {
@@ -182,21 +189,24 @@ let rule = env.node_network(2).drop_messages(NetworkRequestsMatcher::new(|reques
 }));
 env.node_runner(0).run_for_number_of_blocks(5);
 assert!(rule.matched() > 0);
-rule.lift();
+rule.remove();
 
-env.node_network(1).add_outgoing_rule(
-    NetworkRequestsMatcher::new(|request| matches!(request, NetworkRequests::Approval { .. })),
-    Action::delay(Duration::seconds(1)),
-);
+// Delay node 1's approvals by a second: observe, then drop, then re-send the copy.
+let sender = env.node_network(1).sender();
+env.node_network(1).observe_messages(approvals(), move |request| {
+    sender.send_after(request.clone(), Duration::seconds(1))
+});
+env.node_network(1).drop_messages(approvals());
 ```
 
-- Rules run in the order they were added. A delayed or held request skips the rules after
-  the one that delayed it.
+- Rules run in the order they were added: an observer added before a drop sees what it drops.
+- A rule never delays or holds a request. A test drops it and sends a copy later with
+  `node_network(i).sender()`, which sends as the node past its outgoing rules, through the
+  delivery rules of the recipients. The re-sent request gets no answer, so a state sync request
+  can't be delayed this way.
+- Neither incoming rules nor `drop_messages_to` affect the other recipients of a broadcast.
 - Dropping a block broadcast does not keep the block from the network: peers can still
   fetch it by hash. A test that needs it unfetchable also drops the `BlockRequest`s for it.
-- `add_incoming_rule` applies to what reaches a node from any sender, and
-  `env.node_network(a).add_rule_to(&b, ..)` to what `a` sends `b` only. Neither affects the
-  other recipients of a broadcast.
 - `register_override_handler` is still available for tests that deliver messages
   themselves.
 

@@ -194,7 +194,7 @@ impl TestLoopEnv {
         TestLoopNodeMut { data: &mut self.test_loop.data, node_data: &self.node_datas[idx] }
     }
 
-    /// The network of node `idx`, to add rules on what it sends. See
+    /// The network of node `idx`, to add rules on what it sends and receives. See
     /// [`super::network_rules`].
     pub fn node_network(&self, idx: usize) -> TestLoopNodeNetwork<'_> {
         self.node_network_for_account(&self.node_datas[idx].account_id)
@@ -206,7 +206,7 @@ impl TestLoopEnv {
         &'a self,
         account_id: &'a AccountId,
     ) -> TestLoopNodeNetwork<'a> {
-        TestLoopNodeNetwork::new(account_id, &self.shared_state)
+        TestLoopNodeNetwork::new(account_id, self.shared_state.network_shared_state.rules())
     }
 
     pub fn node_for_account(&self, account_id: &AccountId) -> TestLoopNode<'_> {

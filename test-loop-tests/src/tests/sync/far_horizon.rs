@@ -18,7 +18,7 @@ use super::util::{
     track_sync_status, verify_balances_on_synced_node,
 };
 use crate::setup::builder::TestLoopBuilder;
-use crate::setup::network_rules::{Action, NetworkRequestsMatcher};
+use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::utils::account::create_account_id;
 use crate::utils::transactions::{execute_money_transfers, get_shared_block_hash, make_accounts};
 use near_async::messaging::Handler;
@@ -913,10 +913,9 @@ fn test_far_horizon_block_sync_without_verified_peer_above_head() {
     // The chain is already well past `far_horizon_height` by now, so take the window from
     // where it actually is: the node syncs and catches up within the next couple of epochs.
     let tip = env.node(0).head().height;
-    let suppressed = env.node_network_for_account(&new_account).add_incoming_rule(
-        NetworkRequestsMatcher::block_broadcasts(tip..tip + 2 * epoch_length),
-        Action::Drop,
-    );
+    let suppressed = env
+        .node_network_for_account(&new_account)
+        .drop_incoming(NetworkRequestsMatcher::block_broadcasts(tip..tip + 2 * epoch_length));
 
     let sync_history = track_sync_status(&mut env.test_loop, &env.node_datas, new_node_idx);
     run_until_synced(&mut env.test_loop, &env.node_datas, new_node_idx, 0);
