@@ -112,6 +112,13 @@ fn test_split_storage_archival_node_sync() {
         assert!(!primary_hot_store.exists(DBCol::PartialChunks, chunk_hash.as_ref()));
     }
 
+    // archival2 must not have the early chunks yet, so the restart has to fetch them.
+    let archival2_hot_store = &killed_state.storage.hot_store;
+    for chunk_hash in &early_chunk_hashes {
+        assert!(!archival2_hot_store.exists(DBCol::PartialChunks, chunk_hash.as_ref()));
+        assert!(!archival2_hot_store.exists(DBCol::Chunks, chunk_hash.as_ref()));
+    }
+
     // Restart the second archival — it must catch up the missing blocks
     // from the primary archival node (the validator no longer has them).
     let archival2_restart_identifier = format!("{}-restart", archival2_identifier);
