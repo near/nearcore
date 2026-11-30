@@ -535,8 +535,9 @@ impl TestLoopNetworkSharedState {
     }
 
     /// Returns senders for the given account without checking disallowed links, as production
-    /// routes messages to an account across multiple hops. Used only for what a node that produces
-    /// nothing needs to keep executing: spice data and chunk part requests.
+    /// routes messages to an account across multiple hops. Used for the spice data distributor's
+    /// messages and for chunk part requests, which cover what a node that produces nothing needs to
+    /// keep executing.
     fn senders_for_account_routed(&self, account_id: &AccountId) -> Arc<OneClientSenders> {
         self.senders_for_peer_direct(&self.account_to_peer_id(account_id))
     }

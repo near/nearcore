@@ -145,7 +145,7 @@ pub fn run_until_synced(
 /// Restrict a node to a single direct peer.
 ///
 /// Cuts the direct links, both ways, between `new_node_idx` and every node except
-/// `source_node_idx`. State sync, spice data and chunk parts still reach every node. Calls
+/// `source_node_idx`. State sync, spice data and chunk part requests still reach every node. Calls
 /// `allow_all_requests()` first to clear any previous restrictions.
 pub fn restrict_to_single_peer(
     shared_state: &SharedState,
