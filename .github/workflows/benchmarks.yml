@@ -27,7 +27,6 @@ jobs:
         with:
           tool: just
 
-      - uses: ./.github/actions/install-clang
       - name: Build neard
         # Fat LTO makes up most of the release build time and this job does not
         # compare throughput numbers, so build without it. The overrides are
