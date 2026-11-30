@@ -48,7 +48,8 @@ ignore = [
     # compiled only when rustc is on the nightly channel (`cfg(nightly)` from
     # its `build.rs`), and nearcore builds with a stable toolchain
     # (`rust-toolchain.toml`). There is no 4.x fix, and 5.x needs
-    # ed25519-dalek 3. Remove once the dalek crates are upgraded.
+    # ed25519-dalek 3.
+    # TODO(#16985): remove this entry after the dalek crates are upgraded.
     "RUSTSEC-2026-0620",
 
     # Wasmtime advisories.
