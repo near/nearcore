@@ -1,6 +1,7 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
 use crate::setup::peer_manager_actor::HandlerResult;
+use crate::utils::account::create_account_ids;
 use crate::utils::rotating_validators_runner::RotatingValidatorsRunner;
 use near_async::messaging::CanSend as _;
 use near_async::test_loop::sender::TestLoopSender;
@@ -20,7 +21,7 @@ use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::types::{AccountId, Balance, BlockHeight, EpochId, NumSeats};
 use parking_lot::RwLock;
 use rand::{Rng as _, thread_rng};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Rotates three independent sets of block producers producing blocks with a very short epoch length.
@@ -297,6 +298,101 @@ fn ultra_slow_test_consensus_with_epoch_switches() {
     let delayed_blocks_count = handler.read().delayed_blocks_count;
     assert!(delayed_blocks_count > 0, "no blocks were delayed");
     println!("Delayed {} blocks", delayed_blocks_count);
+}
+
+fn block_producers(
+    epoch_manager: &dyn EpochManagerAdapter,
+    epoch_id: &EpochId,
+) -> BTreeSet<AccountId> {
+    epoch_manager
+        .get_epoch_block_producers_ordered(epoch_id)
+        .unwrap()
+        .into_iter()
+        .map(|producer| producer.take_account_id())
+        .collect()
+}
+
+#[test]
+fn test_last_two_blocks_of_epoch_carry_approvals_of_next_epoch() {
+    init_test_logger();
+
+    // Setup: two pairs of validators take turns as block producers, one epoch each.
+    // The joining validators start as non-validator clients, and the runner
+    // stakes them in a later epoch.
+    let genesis_validators = create_account_ids(["test1.1", "test1.2"]);
+    let joining_validators = create_account_ids(["test2.1", "test2.2"]);
+    let seats: NumSeats = 2;
+    let stake = Balance::from_near(1);
+    let mut runner = RotatingValidatorsRunner::new(
+        stake,
+        vec![genesis_validators.to_vec(), joining_validators.to_vec()],
+    );
+
+    let epoch_length = 10;
+    let num_epochs = 7;
+    let mut env = TestLoopBuilder::new()
+        .epoch_length(epoch_length)
+        .validators_spec(runner.genesis_validators_spec(seats, seats, seats))
+        .add_non_validator_clients(&joining_validators)
+        // Every validator pays for its stake transactions.
+        .add_user_accounts(
+            &runner.all_validators_accounts(),
+            stake.checked_add(Balance::from_near(1)).unwrap(),
+        )
+        // Keep every block so the whole chain can be checked at the end.
+        .gc_num_epochs_to_keep(num_epochs + 1)
+        .build();
+
+    // Apply: run while the runner rotates the validators every epoch.
+    runner.run_for_epochs(&mut env, num_epochs);
+
+    // Check: every block of every finished epoch. The head's epoch has not
+    // finished, so the start of its next epoch is not known yet.
+    let node = env.node(0);
+    let chain = &node.client().chain;
+    let epoch_manager = node.client().epoch_manager.as_ref();
+    let head_epoch_start =
+        epoch_manager.get_epoch_start_height(&node.head().last_block_hash).unwrap();
+    for height in chain.genesis().height() + 1..head_epoch_start {
+        // Every height has a block: no height is skipped.
+        let block = chain.get_block_by_height(height).unwrap();
+        let header = block.header();
+        let next_epoch_start =
+            epoch_manager.get_epoch_start_from_epoch_id(header.next_epoch_id()).unwrap();
+        let in_last_two_blocks_of_epoch = height + 2 >= next_epoch_start;
+
+        let current_producers = block_producers(epoch_manager, header.epoch_id());
+        let next_producers = block_producers(epoch_manager, header.next_epoch_id());
+
+        let approvers =
+            epoch_manager.get_epoch_block_approvers_ordered(header.prev_hash()).unwrap();
+        assert_eq!(approvers.len(), header.approvals().len());
+        let signers: BTreeSet<AccountId> = approvers
+            .into_iter()
+            .zip(header.approvals())
+            .filter(|(_, approval)| approval.is_some())
+            .map(|(approver, _)| approver.account_id)
+            .collect();
+
+        // The last two blocks of an epoch carry approvals from the block
+        // producers of this epoch and of the next one. Every other block
+        // carries approvals from this epoch's block producers only.
+        let expected_signers = if in_last_two_blocks_of_epoch {
+            current_producers.union(&next_producers).cloned().collect()
+        } else {
+            current_producers.clone()
+        };
+        assert_eq!(signers, expected_signers, "approvals at height {height}");
+
+        // The first two epochs share the genesis validators. Every later
+        // epoch switch hands block production to the other pair.
+        if in_last_two_blocks_of_epoch && header.epoch_id() != chain.genesis().epoch_id() {
+            assert!(
+                current_producers.is_disjoint(&next_producers),
+                "block producers did not rotate at height {height}"
+            );
+        }
+    }
 }
 
 struct NetworkHandlingData {

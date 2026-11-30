@@ -324,6 +324,16 @@ impl TestLoopBuilder {
         self
     }
 
+    pub fn add_non_validator_clients<'a>(
+        mut self,
+        accounts: impl IntoIterator<Item = &'a AccountId>,
+    ) -> Self {
+        for account_id in accounts {
+            self = self.add_non_validator_client(account_id);
+        }
+        self
+    }
+
     /// Set the accounts whose clients should be configured as cold DB split store archival nodes in the test loop.
     /// These accounts must already be in the `clients` list.
     pub(crate) fn cold_storage_archival_clients(self, accounts: Vec<AccountId>) -> Self {
