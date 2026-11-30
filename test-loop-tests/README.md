@@ -206,7 +206,7 @@ env.node_network(1).drop_messages(approvals());
   can't be delayed this way.
 - Neither incoming rules nor `drop_messages_to` affect the other recipients of a broadcast.
 - Dropping a block broadcast does not keep the block from the network: peers can still
-  fetch it by hash. A test that needs it unfetchable also drops the `BlockRequest`s for it.
+  fetch it by hash. To keep peers from fetching it, a test also drops the `BlockRequest`s for it.
 - `register_override_handler` is still available for tests that deliver messages
   themselves.
 
