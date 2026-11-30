@@ -118,6 +118,14 @@ fn test_split_storage_archival_node_sync() {
     // Give the restarted node time to catch up.
     env.runner_for_account(&archival2).run_until_head_height(target_height + 1);
 
+    // Confirm the restarted archival has the early block the validator GC'd.
+    let archival2_result =
+        env.node_for_account_mut(&archival2).view_client_actor().handle(early_block_req);
+    assert!(
+        archival2_result.is_ok(),
+        "restarted archival should have block at height {test_height}"
+    );
+
     // Confirm the restarted archival has the early chunks the validator GC'd.
     for chunk_hash in &early_chunk_hashes {
         let chunk_req = GetChunk::ChunkHash(ChunkHash(*chunk_hash));
