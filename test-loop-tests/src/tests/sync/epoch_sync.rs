@@ -81,8 +81,9 @@ fn bootstrap_node_via_epoch_sync(mut env: TestLoopEnv, source_node: usize) -> Te
             config.tracked_shards_config = TrackedShardsConfig::AllShards;
             // Enable epoch sync, and make the horizon small enough to trigger it.
             config.epoch_sync.epoch_sync_horizon_num_epochs = 3;
-            // Retry soon: a peer asked at the first block of an epoch can serve a proof too
-            // recent for the height it advertised.
+            // Retry soon: a peer asked at the first block of an epoch can serve a proof too recent
+            // for the height it advertised, and the default 60s retry would come after the 20s wait
+            // for the node to catch up below.
             config.epoch_sync.timeout_for_epoch_sync = Duration::seconds(2);
             // Make header sync horizon small enough to trigger it.
             config.block_header_fetch_horizon = 8;
@@ -90,7 +91,7 @@ fn bootstrap_node_via_epoch_sync(mut env: TestLoopEnv, source_node: usize) -> Te
         .build();
     let new_node_idx = env.add_node(&identifier, node_state);
 
-    // Allow talking only with the source node.
+    // Cut the direct links to every node but the source node.
     let new_node_peer_id = env.node_datas[new_node_idx].peer_id.clone();
     env.shared_state.network_shared_state.allow_all_requests();
     for (index, data) in env.node_datas[..new_node_idx].iter().enumerate() {

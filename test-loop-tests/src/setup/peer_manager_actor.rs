@@ -523,9 +523,9 @@ impl TestLoopNetworkSharedState {
         guard.senders.get(peer_id).unwrap().clone()
     }
 
-    /// Returns senders for the given peer without checking disallowed links.
-    /// Used for state sync which in production uses routed messages that can
-    /// traverse multiple hops and bypass direct connectivity restrictions.
+    /// Returns senders for the given peer without checking disallowed links. Used for state sync,
+    /// which in production uses routed messages that can traverse multiple hops and bypass direct
+    /// connectivity restrictions, and by `senders_for_account_routed` and `senders_for_route_back`.
     fn senders_for_peer_direct(&self, peer_id: &PeerId) -> Arc<OneClientSenders> {
         let guard = self.0.lock();
         if guard.unresponsive_peer_ids.contains(peer_id) {
@@ -534,9 +534,9 @@ impl TestLoopNetworkSharedState {
         guard.senders.get(peer_id).unwrap().clone()
     }
 
-    /// Returns senders for the given account without checking disallowed links. Used for spice
-    /// data and chunk part requests, which in production go in messages routed to the account,
-    /// across multiple hops.
+    /// Returns senders for the given account without checking disallowed links, as production
+    /// routes messages to an account across multiple hops. Used only for what a node that produces
+    /// nothing needs to keep executing: spice data and chunk part requests.
     fn senders_for_account_routed(&self, account_id: &AccountId) -> Arc<OneClientSenders> {
         self.senders_for_peer_direct(&self.account_to_peer_id(account_id))
     }
