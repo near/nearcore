@@ -13689,11 +13689,11 @@ when logs are enabled.</p>
 </span><span class="boring">fn main() {
 </span>// GOOD - explicit qualifier
 tracing::error!(target: &quot;client&quot;, ?err, &quot;failed to process&quot;);
-tracing::warn!(target: &quot;sync&quot;, height, &quot;state sync started&quot;);
+tracing::info!(target: &quot;sync&quot;, height, &quot;state sync started&quot;);
 
 // BAD - unqualified macros
 error!(target: &quot;client&quot;, ?err, &quot;failed to process&quot;);
-warn!(target: &quot;sync&quot;, height, &quot;state sync started&quot;);
+info!(target: &quot;sync&quot;, height, &quot;state sync started&quot;);
 <span class="boring">}
 </span></code></pre></pre>
 <p><strong>Rationale:</strong> Explicit qualification improves code clarity by making it immediately obvious that tracing infrastructure is being used. It also prevents naming conflicts with other logging libraries or macros, and makes the code easier to search and refactor.</p>
@@ -13855,10 +13855,39 @@ structured and contextual. This information can then be output to tooling in an
 industry standard format, and can be interpreted by an extensive ecosystem of
 <code>tracing</code> subscribers.</p>
 <h3 id="event-and-span-levels"><a class="header" href="#event-and-span-levels">Event and span levels</a></h3>
-<p>The <code>INFO</code> level is enabled by default, use it for information useful for node
-operators. The <code>DEBUG</code> level is enabled on the canary nodes, use it for
-information useful in debugging testnet failures. The <code>TRACE</code> level is not
-generally enabled, use it for arbitrary debug output.</p>
+<p><code>INFO</code> is the default level for validator nodes. <code>DEBUG</code> is appropriate for
+development and test nodes.</p>
+<ul>
+<li><code>TRACE</code> — tracing method execution and arbitrary fine-grained debug output.
+Not expected to be enabled globally; typically turned on for a specific target
+when debugging a particular issue or collecting performance traces.</li>
+<li><code>DEBUG</code> — information useful to protocol developers but not to validators.
+Reserved for significant events that reflect the node taking action at the
+network level, such as producing a block or a chunk, or validating a state
+witness. Anything related to the node's routine participation in the network
+(steady-state operation, keeping up with chain head, housekeeping, etc.) does
+not belong here and should be logged at <code>TRACE</code> instead. Examples of
+legitimate <code>DEBUG</code> events: receiving an invalid or irrelevant state witness,
+rejecting a block as invalid.</li>
+<li><code>INFO</code> — significant state changes that indicate the node is operating
+normally and are useful to validators. Examples: node started state sync, node
+fell out of sync.</li>
+<li><code>WARN</code> — only for conditions that are actionable by the validator. Indicates
+the node is, or is about to be, in a suboptimal state unless something is
+done. Examples:
+<ul>
+<li>use of deprecated config keys;</li>
+<li>OS network configuration (e.g. buffer sizes) is suboptimal and may cause
+slow communication with other nodes;</li>
+<li>GC is not keeping up with block production (the distance between the header
+head and the GC head grows over time) — the message should suggest how to
+address it (which config values to adjust).</li>
+</ul>
+</li>
+<li><code>ERROR</code> — something unexpected happened, but not severe enough to crash the
+node with a panic. Errors are expected to be reported upstream so the root
+cause can be investigated.</li>
+</ul>
 <h2 id="metrics"><a class="header" href="#metrics">Metrics</a></h2>
 <p>Consider adding metrics to new functionality. For example, how often each type
 of error was triggered, how often each message type was processed.</p>
