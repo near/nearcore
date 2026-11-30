@@ -166,7 +166,9 @@ impl<'a> TestLoopNodeNetwork<'a> {
         self.rules.add(scope, Some(matches), None)
     }
 
-    /// From now on nothing travels between the node and `peers`, either way, answers included.
+    /// From now on nothing travels between the node and `peers`, either way, answers included,
+    /// except what production routes through other nodes or connections: state sync, spice data
+    /// and chunk part requests with their responses.
     pub fn disconnect(&self, peers: &[AccountId]) -> RuleHandle {
         self.rules.disconnect(self.account_id, peers)
     }
@@ -257,7 +259,8 @@ impl NetworkRules {
         inner.rules.push(Arc::new(rule));
     }
 
-    /// Cuts every message between `account_id` and `peers`, both ways, under one handle.
+    /// Cuts the direct links between `account_id` and `peers`, both ways, under one handle. See
+    /// [`TestLoopNodeNetwork::disconnect`] for what still gets through.
     pub(crate) fn disconnect(&self, account_id: &AccountId, peers: &[AccountId]) -> RuleHandle {
         let handle = RuleHandle::default();
         for peer in peers {
@@ -320,14 +323,19 @@ impl NetworkRules {
     /// `None` for a message without one, such as an answer, which only the rules without a
     /// matcher see. Delivery rules do not see state sync requests, which pick their destination
     /// as they are sent, and see the answers to `BlockRequest` and `BlockHeadersRequest` only
-    /// as messages without a request.
+    /// as messages without a request. A `routed` message gets past the rules without a matcher,
+    /// which cut only the direct link.
     pub(crate) fn delivers(
         &self,
         from: &AccountId,
         to: &AccountId,
         request: Option<&NetworkRequests>,
+        routed: bool,
     ) -> bool {
-        let rules = self.rules_where(|scope| scope.covers_delivery(from, to));
+        let mut rules = self.rules_where(|scope| scope.covers_delivery(from, to));
+        if routed {
+            rules.retain(|rule| rule.matches.is_some());
+        }
         run(&rules, request)
     }
 

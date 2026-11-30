@@ -301,13 +301,22 @@ pub(crate) struct Outgoing {
     from: PeerId,
     /// A copy of the request, only while a delivery rule matches on requests.
     request: Option<NetworkRequests>,
+    /// Whether the message gets past cut links, see [`Self::routed`].
+    routed: bool,
 }
 
 impl Outgoing {
     /// A message from `from` that carries no request, such as the answer to one: only the
     /// rules that cut the link see it.
     pub(crate) fn without_request(from: PeerId) -> Self {
-        Self { from, request: None }
+        Self { from, request: None, routed: false }
+    }
+
+    /// Lets the message past cut links, as production routes messages to an account across
+    /// multiple hops. The rules that match on requests still apply. Used only for what a node that
+    /// produces nothing needs to keep executing: spice data and chunk part requests.
+    pub(crate) fn routed(self) -> Self {
+        Self { routed: true, ..self }
     }
 }
 
@@ -447,7 +456,7 @@ impl TestLoopNetworkSharedState {
         let guard = self.0.lock();
         let from = guard.account_to_peer_id[account_id].clone();
         let request = guard.rules.needs_request().then(|| request.clone());
-        Outgoing { from, request }
+        Outgoing { from, request, routed: false }
     }
 
     pub(crate) fn account_to_peer_id(&self, account_id: &AccountId) -> PeerId {
@@ -514,7 +523,7 @@ impl TestLoopNetworkSharedState {
         let Some((from, to)) = accounts else {
             return true;
         };
-        rules.delivers(&from, &to, outgoing.request.as_ref())
+        rules.delivers(&from, &to, outgoing.request.as_ref(), outgoing.routed)
     }
 
     /// The senders `outgoing` reaches `peer_id` through: the ones that drop everything when
@@ -1111,19 +1120,21 @@ fn network_message_to_shards_manager_handler(
                     original_target
                 };
                 assert!(target != my_account_id, "Sending message to self not supported.");
-                shared_state.senders_for_account(&outgoing, &target).shards_manager_sender.send(
-                    ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkRequest {
+                shared_state
+                    .senders_for_account(&outgoing.routed(), &target)
+                    .shards_manager_sender
+                    .send(ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkRequest {
                         partial_encoded_chunk_request: request,
                         route_back,
                         recv_permit: RecvMessagePermit::none(),
-                    },
-                );
+                    });
                 HandlerResult::Handled(NetworkResponses::NoResponse)
             }
             NetworkRequests::PartialEncodedChunkResponse { route_back, response } => {
-                // Use route_back information to send the response back to the correct client.
+                // Use route_back information to send the response back to the correct client. In
+                // production it is routed back along the request's path, past cut links too.
                 shared_state
-                    .senders_for_route_back(&outgoing, &route_back)
+                    .senders_for_route_back(&outgoing.routed(), &route_back)
                     .shards_manager_sender
                     .send(ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkResponse {
                         partial_encoded_chunk_response: response,
@@ -1165,7 +1176,7 @@ fn network_message_to_spice_data_distributor_handler(
 ) -> NetworkRequestHandler {
     let my_account_id = my_account_id.clone();
     Box::new(move |request| {
-        let outgoing = shared_state.outgoing(&my_account_id, &request);
+        let outgoing = shared_state.outgoing(&my_account_id, &request).routed();
         match request {
             NetworkRequests::SpicePartialData { partial_data, recipients } => {
                 for account_id in recipients {

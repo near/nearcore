@@ -204,7 +204,7 @@ restart. See `src/setup/network_rules.rs`.
 | `drop_messages` / `observe_messages` | what the node sends, once per request |
 | `drop_incoming` / `observe_incoming` | what reaches the node, once per sender |
 | `drop_messages_to(&to, ..)` | what the node sends `to` alone |
-| `disconnect(&peers)` | everything between the node and `peers`, both ways, answers included |
+| `disconnect(&peers)` | everything between the node and `peers`, both ways, answers included, except state sync, spice data and chunk part requests with their responses |
 
 ```rust
 let rule = env.node_network(2).drop_messages(NetworkRequestsMatcher::new(|request| {
