@@ -77,7 +77,6 @@ use num_rational::Ratio;
 use primitive_types::U256;
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use tempfile::TempDir;
@@ -4765,7 +4764,8 @@ fn test_protocol_config_gas_price_bounds_on_prod_genesis() {
         &genesis.config,
         epoch_config_store,
     );
-    let runtime = NightshadeRuntime::test(Path::new("."), store, &genesis.config, epoch_manager);
+    let home_dir = TempDir::new().unwrap();
+    let runtime = NightshadeRuntime::test(home_dir.path(), store, &genesis.config, epoch_manager);
 
     let protocol_config = runtime.get_protocol_config(&EpochId::default()).unwrap();
 
