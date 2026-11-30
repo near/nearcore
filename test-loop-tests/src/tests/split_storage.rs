@@ -56,7 +56,10 @@ fn test_split_storage_cold_head_advances() {
 /// 1. Set up a validator, the primary archival node, and a second archival node.
 /// 2. Kill the second archival node after a few blocks.
 /// 3. Advance the chain well past the GC period so the validator GCs old blocks.
-/// 4. Restart the second archival and verify it catches up from the primary one.
+/// 4. Restart the primary archival to clear its in-memory chunk cache. It then
+///    has no cached parts and no DBCol::PartialChunks rows for old chunks, so
+///    it must rebuild the parts it serves from DBCol::Chunks.
+/// 5. Restart the second archival and verify it catches up from the primary one.
 #[test]
 fn test_split_storage_archival_node_sync() {
     init_test_logger();
@@ -117,10 +120,11 @@ fn test_split_storage_archival_node_sync() {
     }
 
     // archival2 must not have the early chunks yet, so the restart has to fetch them.
-    let archival2_hot_store = &killed_state.storage.hot_store;
+    // The split store reads hot storage first and then cold storage.
+    let archival2_split_store = killed_state.storage.split_store.as_ref().unwrap();
     for chunk_hash in &early_chunk_hashes {
-        assert!(!archival2_hot_store.exists(DBCol::PartialChunks, chunk_hash.as_ref()));
-        assert!(!archival2_hot_store.exists(DBCol::Chunks, chunk_hash.as_ref()));
+        assert!(!archival2_split_store.exists(DBCol::PartialChunks, chunk_hash.as_ref()));
+        assert!(!archival2_split_store.exists(DBCol::Chunks, chunk_hash.as_ref()));
     }
 
     // Restart the second archival — it must catch up the missing blocks
