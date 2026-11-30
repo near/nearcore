@@ -424,10 +424,19 @@ jobs:
           - name: Linux
             id: linux
             os: warp-ubuntu-2404-x64-8x
-          - name: Windows
-            id: win
+          # Windows is split in two parts that run in parallel, see
+          # `publishable_part_1` in the Justfile.
+          - name: Windows 1/2
+            id: win-1
             os: windows-latest
+            part: 1
+          - name: Windows 2/2
+            id: win-2
+            os: windows-latest
+            part: 2
     timeout-minutes: 30
+    env:
+      PUBLISHABLE_PART: ${{ matrix.part }}
     permissions:
       contents: "read"
       id-token: "write"
@@ -464,6 +473,27 @@ jobs:
         run: just check-publishable-separately --no-default-features
       - if: steps.run-job.outcome == 'success'
         run: just check-publishable-separately --all-features
+
+  # Reports the result of the publishable package checks under the name that
+  # branch protection requires. A matrix job only exposes one combined result,
+  # so this also fails when the Linux check fails.
+  # TODO: remove once branch protection requires the Windows parts instead.
+  publishable_packages_check_windows_gate:
+    name: "Cargo check publishable packages separately (Windows)"
+    needs: publishable_packages_check
+    # Run even when the checks failed or were cancelled, so that this job fails
+    # instead of being skipped: a skipped job satisfies a required check.
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check the result of the publishable package checks
+        env:
+          RESULT: ${{ needs.publishable_packages_check.result }}
+        run: |
+          echo "publishable_packages_check: $RESULT"
+          [ "$RESULT" = "success" ]
+
   openapi_spec:
     name: "OpenAPI Spec"
     runs-on: ubuntu-latest
