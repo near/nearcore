@@ -466,6 +466,44 @@ fn refused_ecc_retains_compilation_admission() {
     assert_eq!(f.compilation_status(&other), None);
 }
 
+/// A receipt that an ECC creates is sent out, not run, while the chunk's ECCs run, so it admits
+/// no code then: the ECCs after it get the same compilation budget as in the producer's dry runs,
+/// which never run receipts.
+#[test]
+fn ecc_receipt_does_not_use_compilation_budget_of_later_eccs() {
+    let mut f = setup();
+    let calling_carol = ecc_contract(&ecc_body_calling_carol("who"));
+    let later = ecc_contract("nop");
+    let carol = wat_contract(r#"(module (func (export "who")) (func (export "unused")))"#);
+    f.install_cold(&[
+        f.receipt(0, vec![deploy(&calling_carol)]),
+        f.receipt(1, vec![deploy(&later)]),
+        f.receipt(2, vec![deploy(&carol)]),
+    ]);
+    // Room for the two ECCs' code, but not for carol's as well.
+    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk =
+        (calling_carol.len() + later.len()) as u64;
+    let result = f.apply_with_eccs(
+        &[],
+        vec![
+            EccTransaction::new(alice_account(), vec![0]),
+            EccTransaction::new(bob_account(), vec![1]),
+        ],
+    );
+    assert_eq!(result.outcomes.len(), 2);
+    assert_matches!(result.outcomes[0].outcome.status, ExecutionStatus::SuccessReceiptId(_));
+    assert_matches!(result.outcomes[1].outcome.status, ExecutionStatus::SuccessValue(_));
+    assert_eq!(result.cold_contract_bytes, (calling_carol.len() + later.len()) as u64);
+    assert!(
+        result.outgoing_receipts.iter().any(|receipt| receipt.receiver_id() == &carol_account()),
+        "the receipt to carol is sent out: {:?}",
+        result.outgoing_receipts
+    );
+    f.assert_cached(&calling_carol);
+    f.assert_cached(&later);
+    assert_eq!(f.compilation_status(&carol), None);
+}
+
 #[test]
 fn ecc_compilation_budget_is_protocol_gated() {
     let mut f = setup();

@@ -300,9 +300,12 @@ pub enum EccDryRun {
 /// `state_update`. The chunk producer uses it to pack only the calls that the contract accepts.
 ///
 /// As in apply, an accepted call's writes are committed to `state_update`, so that the next
-/// call runs on top of them. A refused call leaves nothing in it. `external_calls` counts the
+/// call runs on top of them. A refused call leaves no writes in it. `external_calls` counts the
 /// call toward the shares whatever comes of it, so the caller keeps a copy to go back to if the
-/// call is refused: a refused call is not in the chunk, and apply does not count it.
+/// call is refused: a refused call is not in the chunk, and apply does not count it. For the
+/// same reason, a caller that leaves a refused call out of the chunk restores the compilations
+/// admitted before the run (`TrieUpdate::contract_compilation_checkpoint`): as in apply, the
+/// run's admission of the call's code stays in `state_update`, even though the call is refused.
 ///
 /// `loaded_account` is the contract's account if the chunk's signed transactions have read it
 /// already, as apply does by then. Otherwise it is read from `state_update`, and the read counts
@@ -753,30 +756,28 @@ pub(crate) fn run_external_call(
         None,
     );
     let outcome = match preparation {
-        ContractPreparation::Ready { contract: code_ext, gas_counter } => {
+        ContractPreparation::Ready { contract: code_ext, gas_counter, code_len } => {
             let contract_identifier = code_ext.identifier.clone();
             if ProtocolFeature::ContractCompilationStatus
                 .enabled(apply_state.current_protocol_version)
             {
-                if let Some(code_len) = contract_identifier.resolve_code_len(
+                // The size comes from the preparation above, which read it outside the recording
+                // budget. Reading it again here, inside the budget, could fail the read and stop
+                // the chunk instead of refusing the call.
+                let code_len = code_len
+                    .expect("ECCs exist only with fix_contract_loading_cost, which sizes the code");
+                // TODO(ecc): This contract compilation admission is
+                // completely free if the ecc is refused. But it can still
+                // block a shard from executing. Solve this before
+                // increasing `max_eccs`.
+                if try_admit_contract_compilation(
                     runtime_ext.trie_update,
-                    AccessOptions::DEFAULT,
-                    &epoch_info_provider.chain_id(),
-                    apply_state.current_protocol_version,
-                )? {
-                    // TODO(ecc): This contract compilation admission is
-                    // completely free if the ecc is refused. But it can still
-                    // block a shard from executing. Solve this before
-                    // increasing `max_eccs`.
-                    if try_admit_contract_compilation(
-                        runtime_ext.trie_update,
-                        apply_state,
-                        contract_identifier.hash(),
-                        code_len,
-                    )? == ContractCompilationAdmission::Deferred
-                    {
-                        return Ok(ProcessingResult::Deferred);
-                    }
+                    apply_state,
+                    contract_identifier.hash(),
+                    code_len,
+                )? == ContractCompilationAdmission::Deferred
+                {
+                    return Ok(ProcessingResult::Deferred);
                 }
             }
             record_contract_call(
