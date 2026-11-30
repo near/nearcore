@@ -473,10 +473,10 @@ fn refused_ecc_retains_compilation_admission() {
 }
 
 /// A receipt that an ECC creates is sent out, not run, while the chunk's ECCs run, so it admits
-/// no code then: the ECCs after it get the same compilation budget as in the producer's dry runs,
+/// no code then: the ECCs after it find the same code admitted as in the producer's dry runs,
 /// which never run receipts.
 #[test]
-fn ecc_receipt_does_not_use_compilation_budget_of_later_eccs() {
+fn ecc_receipts_do_not_run_while_eccs_run() {
     let mut f = setup();
     let calling_carol = ecc_contract(&ecc_body_calling_carol("who"));
     let later = ecc_contract("nop");

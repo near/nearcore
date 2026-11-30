@@ -771,9 +771,15 @@ pub(crate) fn run_external_call(
             {
                 // The size comes from the preparation above, which read it outside the recording
                 // budget. Reading it again here, inside the budget, could fail the read and stop
-                // the chunk instead of refusing the call.
-                let code_len = code_len
-                    .expect("ECCs exist only with fix_contract_loading_cost, which sizes the code");
+                // the chunk instead of refusing the call. The preparation always sizes an ECC's
+                // code, as ECCs exist only with `fix_contract_loading_cost`
+                // (`test_external_calls_have_contract_loading_cost_fix`).
+                let Some(code_len) = code_len else {
+                    return Err(RuntimeError::ExecutionInvariantBroken(
+                        "external call without the code size, which fix_contract_loading_cost provides"
+                            .to_string(),
+                    ));
+                };
                 // The admission stays even if the contract refuses the call and nobody pays for
                 // it, as the code is compiled either way. External calls have a budget of their
                 // own, so such calls can use up only that budget, not the receipts'.
