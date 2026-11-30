@@ -100,10 +100,14 @@ fn test_split_storage_archival_node_sync() {
     assert_matches!(validator_result, Err(GetBlockError::UnknownBlock { .. }));
 
     // archival2 will fetch the early chunks from the primary archival as parts.
-    // The primary can serve parts from its in-memory cache (recent heights only),
-    // from DBCol::PartialChunks, or by rebuilding them from DBCol::Chunks.
-    // Check that GC removed the PartialChunks rows (cold storage never has them),
-    // so the primary must use the rebuild path.
+    // The primary can serve parts from its in-memory cache, from
+    // DBCol::PartialChunks, or by rebuilding them from DBCol::Chunks.
+    // Restart the primary to clear its cache, and check that GC removed the
+    // PartialChunks rows (cold storage never has them), so the primary must use
+    // the rebuild path.
+    let primary_identifier = env.node_datas[env.archival_data_idx()].identifier.clone();
+    let primary_state = env.kill_node(&primary_identifier);
+    env.restart_node(&format!("{primary_identifier}-restart"), primary_state);
     let early_block = env.archival_node_mut().view_client_actor().handle(early_block_req.clone());
     let early_chunk_hashes: Vec<CryptoHash> =
         early_block.unwrap().chunks.iter().map(|chunk| chunk.chunk_hash).collect();
