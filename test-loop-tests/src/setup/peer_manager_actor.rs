@@ -45,7 +45,7 @@ use parking_lot::{Mutex, MutexGuard};
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
 use rand_chacha::ChaCha20Rng;
-use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -508,25 +508,6 @@ impl TestLoopNetworkSharedState {
         guard.senders.get(peer_id).unwrap().clone()
     }
 
-    /// The recipients a message from `origin` reaches, dropping the ones behind a severed link. For
-    /// handlers that deliver messages themselves instead of going through `senders_for_account`.
-    pub(crate) fn reachable_from(
-        &self,
-        origin: &AccountId,
-        recipients: &HashSet<AccountId>,
-    ) -> Vec<AccountId> {
-        let guard = self.0.lock();
-        let origin_peer_id = &guard.account_to_peer_id[origin];
-        recipients
-            .iter()
-            .filter(|recipient| {
-                let peer_id = &guard.account_to_peer_id[*recipient];
-                !Self::is_peer_link_disallowed(&guard, origin_peer_id, peer_id)
-            })
-            .cloned()
-            .collect()
-    }
-
     pub(crate) fn senders_for_peer(
         &self,
         origin: &PeerId,
@@ -553,6 +534,13 @@ impl TestLoopNetworkSharedState {
         guard.senders.get(peer_id).unwrap().clone()
     }
 
+    /// Returns senders for the given account without checking disallowed links. Used for spice
+    /// data and chunk part requests, which in production go in messages routed to the account,
+    /// across multiple hops.
+    fn senders_for_account_routed(&self, account_id: &AccountId) -> Arc<OneClientSenders> {
+        self.senders_for_peer_direct(&self.account_to_peer_id(account_id))
+    }
+
     fn generate_route_back(&self, peer_id: &PeerId) -> CryptoHash {
         let mut guard = self.0.lock();
         let route_id = CryptoHash::hash_borsh(guard.route_back.len());
@@ -560,18 +548,11 @@ impl TestLoopNetworkSharedState {
         route_id
     }
 
-    fn senders_for_route_back(
-        &self,
-        origin: &AccountId,
-        route_back: &CryptoHash,
-    ) -> Arc<OneClientSenders> {
-        let guard = self.0.lock();
-        let origin_peer_id = &guard.account_to_peer_id[origin];
-        let peer_id = guard.route_back.get(route_back).unwrap();
-        if Self::is_peer_link_disallowed(&guard, origin_peer_id, peer_id) {
-            return guard.drop_events_senders.clone();
-        }
-        guard.senders.get(peer_id).unwrap().clone()
+    /// Returns senders for the peer that sent the request with `route_back`, without checking
+    /// disallowed links: in production the response is routed back along the request's path.
+    fn senders_for_route_back(&self, route_back: &CryptoHash) -> Arc<OneClientSenders> {
+        let peer_id = self.0.lock().route_back[route_back].clone();
+        self.senders_for_peer_direct(&peer_id)
     }
 
     pub fn mark_unresponsive(&self, peer_id: &PeerId) {
@@ -1074,7 +1055,7 @@ fn network_message_to_shards_manager_handler(
                 original_target
             };
             assert!(target != my_account_id, "Sending message to self not supported.");
-            shared_state.senders_for_account(&my_account_id, &target).shards_manager_sender.send(
+            shared_state.senders_for_account_routed(&target).shards_manager_sender.send(
                 ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkRequest {
                     partial_encoded_chunk_request: request,
                     route_back,
@@ -1085,14 +1066,13 @@ fn network_message_to_shards_manager_handler(
         }
         NetworkRequests::PartialEncodedChunkResponse { route_back, response } => {
             // Use route_back information to send the response back to the correct client.
-            shared_state
-                .senders_for_route_back(&my_account_id, &route_back)
-                .shards_manager_sender
-                .send(ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkResponse {
+            shared_state.senders_for_route_back(&route_back).shards_manager_sender.send(
+                ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkResponse {
                     partial_encoded_chunk_response: response,
                     received_time: clock.now(),
                     recv_permit: RecvMessagePermit::none(),
-                });
+                },
+            );
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         NetworkRequests::PartialEncodedChunkMessage { account_id, partial_encoded_chunk } => {
@@ -1131,7 +1111,7 @@ fn network_message_to_spice_data_distributor_handler(
             for account_id in recipients {
                 assert!(account_id != my_account_id, "Sending message to self not supported.");
                 shared_state
-                    .senders_for_account(&my_account_id, &account_id)
+                    .senders_for_account_routed(&account_id)
                     .spice_data_distributor_actor
                     .send(SpiceIncomingPartialData {
                         data: partial_data.clone(),
@@ -1143,33 +1123,29 @@ fn network_message_to_spice_data_distributor_handler(
         NetworkRequests::SpiceDataRequest { producer, request } => {
             assert!(producer != my_account_id, "Sending message to self not supported.");
             shared_state
-                .senders_for_account(&my_account_id, &producer)
+                .senders_for_account_routed(&producer)
                 .spice_data_distributor_actor
                 .send(SpiceDataRequestMessage { request, recv_permit: RecvMessagePermit::none() });
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         NetworkRequests::SpiceChunkContractAccesses(targets, accesses) => {
             for target in targets {
-                shared_state
-                    .senders_for_account(&my_account_id, &target)
-                    .spice_data_distributor_actor
-                    .send(SpiceChunkContractAccessesMessage(
-                        accesses.clone(),
-                        RecvMessagePermit::none(),
-                    ));
+                shared_state.senders_for_account_routed(&target).spice_data_distributor_actor.send(
+                    SpiceChunkContractAccessesMessage(accesses.clone(), RecvMessagePermit::none()),
+                );
             }
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         NetworkRequests::SpiceContractCodeRequest(target, request) => {
             shared_state
-                .senders_for_account(&my_account_id, &target)
+                .senders_for_account_routed(&target)
                 .spice_data_distributor_actor
                 .send(SpiceContractCodeRequestMessage(request, RecvMessagePermit::none()));
             HandlerResult::Handled(NetworkResponses::NoResponse)
         }
         NetworkRequests::SpiceContractCodeResponse(target, response) => {
             shared_state
-                .senders_for_account(&my_account_id, &target)
+                .senders_for_account_routed(&target)
                 .spice_data_distributor_actor
                 .send(SpiceContractCodeResponseMessage(response, RecvMessagePermit::none()));
             HandlerResult::Handled(NetworkResponses::NoResponse)

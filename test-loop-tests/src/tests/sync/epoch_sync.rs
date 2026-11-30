@@ -10,6 +10,7 @@ use itertools::Itertools;
 use near_async::time::Duration;
 use near_chain::Error;
 use near_chain_configs::GenesisConfig;
+use near_chain_configs::TrackedShardsConfig;
 use near_chain_configs::test_genesis::ValidatorsSpec;
 use near_epoch_manager::epoch_sync::{
     derive_epoch_sync_proof_from_last_block, find_target_epoch_to_produce_proof_for,
@@ -77,11 +78,12 @@ fn bootstrap_node_via_epoch_sync(mut env: TestLoopEnv, source_node: usize) -> Te
         .node_state_builder()
         .account_id(&create_account_id(&identifier))
         .config_modifier(|config| {
-            // TODO(spice-test): track a shard, so the execution checks cover this node. The test
-            // network delivers spice data over direct links only, so with a single peer this node
-            // misses the other producers' receipt proofs and stops executing.
+            config.tracked_shards_config = TrackedShardsConfig::AllShards;
             // Enable epoch sync, and make the horizon small enough to trigger it.
             config.epoch_sync.epoch_sync_horizon_num_epochs = 3;
+            // Retry soon: a peer asked at the first block of an epoch can serve a proof too
+            // recent for the height it advertised.
+            config.epoch_sync.timeout_for_epoch_sync = Duration::seconds(2);
             // Make header sync horizon small enough to trigger it.
             config.block_header_fetch_horizon = 8;
         })

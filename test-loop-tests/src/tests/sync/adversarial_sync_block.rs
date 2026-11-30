@@ -3,6 +3,7 @@ use crate::setup::builder::TestLoopBuilder;
 use crate::setup::peer_manager_actor::HandlerResult;
 use crate::utils::account::create_account_id;
 use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::transactions::{execute_money_transfers, make_accounts};
 use near_async::futures::{FutureSpawner, FutureSpawnerExt};
 use near_async::messaging::CanSendAsync;
@@ -183,7 +184,6 @@ fn test_forged_sync_block_body_is_rejected() {
         !forgery_stored.load(Ordering::SeqCst),
         "forged sync block was stored in the orphan pool under the honest hash {sync_hash}"
     );
-    // TODO(spice-test): the test network delivers spice data over direct links only, so once the
-    // victim bans the forging peer it misses that producer's receipt proofs and stops executing.
+    assert_execution_kept_up(&env);
     assert_certification_kept_up(&env);
 }
