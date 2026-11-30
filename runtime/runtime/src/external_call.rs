@@ -14,6 +14,7 @@
 //! calls in the chunk may have used the cold compilation budget or already
 //! admitted the same code hash.
 
+use crate::cache_warming::spawn_lazy_cache_warming;
 use crate::config::{
     EccCost, ecc_cost, receipt_gas_price, safe_add_balance, safe_add_compute, safe_gas_to_balance,
 };
@@ -785,6 +786,22 @@ pub(crate) fn run_external_call(
                 &contract_identifier,
                 &apply_state.apply_reason,
             )?;
+            // Before a protocol upgrade that changes the compiled-contract cache key, compile the
+            // code for the next config in the background too, so that the first call after the
+            // upgrade finds it in the cache. Receipts warm their contracts in the preparation
+            // pipeline, which external calls don't use, so a contract called only through them
+            // is warmed here. Only chunk apply sets `next_wasm_config`: dry runs, a producer's or
+            // a view call's, don't warm.
+            if let (Some(next_config), Some(cache)) =
+                (apply_state.next_wasm_config.as_ref(), apply_state.cache.as_deref())
+            {
+                spawn_lazy_cache_warming(
+                    code_ext.storage.clone(),
+                    contract_identifier.clone(),
+                    Arc::clone(next_config),
+                    cache.handle(),
+                );
+            }
             // External calls don't go through the receipt preparation pipeline, which is keyed
             // by receipts and prepares contracts with the limits of internal calls.
             let contract = prepare_function_call(
