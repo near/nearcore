@@ -44,7 +44,7 @@ const STAKE: Balance = Balance::from_yoctonear(1_000_000);
 const EPOCH_LENGTH: u64 = 10_000;
 
 /// Single shard keeps the settlement to both validators, so the down node is always a
-/// blacklisted producer and the keep-one rule never fires.
+/// chunk producer on the shard, so it can be blacklisted, and the keep-one rule never fires.
 const NUM_SHARDS: u64 = 1;
 
 /// The two same-parent boundary siblings, exactly the heights the doomslug fixture produces.

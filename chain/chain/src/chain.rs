@@ -1671,7 +1671,7 @@ impl Chain {
                 )?;
             } else {
                 // The sync block is the first spice block, so its parent is the last pre-spice
-                // block, whose row block processing would have written.
+                // block, whose row block processing would have seeded.
                 let mut store_update = chain_store.store().store_update();
                 write_boundary_uncertified_chunks(
                     &mut store_update,

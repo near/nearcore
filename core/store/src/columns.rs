@@ -387,7 +387,7 @@ pub enum DBCol {
     /// - *Rows*: BlockHash (CryptoHash)
     /// - *Content type*: Vec<[near_primitives::types::SpiceChunkEndorsementStats]>
     // TODO(spice): each block's value is derived from its parent's, so this must
-    // be written at the state-sync boundary block (same as UncertifiedChunks) once
+    // be seeded at the state-sync boundary block (same as UncertifiedChunks) once
     // spice state sync exists, otherwise the first post-sync block can't compute it.
     #[cfg(feature = "protocol_feature_spice")]
     SpiceEndorsementStats,

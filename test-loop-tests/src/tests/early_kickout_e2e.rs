@@ -92,7 +92,7 @@ const TEST_EPOCH_GRACE_BLOCKS: u64 = 20;
 const TEST_MIN_MISSES: u64 = 5;
 
 /// Asserts `EarlyKickout` is enabled for the genesis protocol version, then shrinks the
-/// early-kickout gate for the calling thread — which is the thread the whole test-loop
+/// early-kickout thresholds (miss floor and grace window) for the calling thread — which is the thread the whole test-loop
 /// chain runs on. Hold the returned guard for the whole test; it restores the production
 /// values when dropped, panic or not.
 fn shrink_early_kickout_gate(

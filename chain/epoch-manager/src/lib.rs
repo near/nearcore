@@ -2494,7 +2494,7 @@ impl EpochManager {
                 }
             }
         }
-        self.write_chunk_producer_rows_excluding(
+        self.write_chunk_producer_rows_with_blacklist(
             store_update,
             &anchor.hash,
             anchor.height,
@@ -2509,7 +2509,7 @@ impl EpochManager {
     /// per-shard `blacklist`, and write the rows into `store_update`. Shared by
     /// the record-block and epoch-sync row writers, which differ only in how the
     /// blacklist is obtained.
-    fn write_chunk_producer_rows_excluding(
+    fn write_chunk_producer_rows_with_blacklist(
         &self,
         store_update: &mut EpochStoreUpdateAdapter,
         block_hash: &CryptoHash,
@@ -2590,7 +2590,7 @@ impl EpochManager {
     ) -> Result<(), EpochError> {
         let shard_layout = self.shard_layout_of_epoch_info(block_info.epoch_id(), epoch_info)?;
         if ProtocolFeature::EarlyKickout.enabled(epoch_info.protocol_version()) {
-            self.write_chunk_producer_rows_excluding(
+            self.write_chunk_producer_rows_with_blacklist(
                 store_update,
                 block_info.hash(),
                 block_info.height(),

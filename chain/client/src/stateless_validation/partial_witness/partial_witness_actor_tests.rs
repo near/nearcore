@@ -89,7 +89,7 @@ fn anchor_hashes_absent_for_v1_present_for_v2() {
     assert_eq!(v2.prev_prev_block_hash(), Some(&CryptoHash::hash_bytes(b"prev_prev_block")));
 }
 
-// Kickout gate is a pure function: test the drop boundary without standing up an actor.
+// The version gate is a pure function: test the drop boundary without standing up an actor.
 
 fn v1_witness(signer: &ValidatorSigner) -> VersionedPartialEncodedStateWitness {
     make_witness(signer, CryptoHash::hash_bytes(b"v1_block"), pre_kickout_version())

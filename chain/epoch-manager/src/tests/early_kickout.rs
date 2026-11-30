@@ -178,7 +178,10 @@ fn blacklist_keep_one_all_producers() {
     assert_eq!(res.blacklist, HashMap::from([(shard_id, HashSet::from([1]))]));
     let stats = &res.shard_stats[&shard_id];
     assert_eq!(stats.raw_blacklist_size, 2);
-    assert!(stats.kept_one(), "keep-one rule must fire when every producer is blacklisted");
+    assert!(
+        stats.kept_one(),
+        "keep-one rule must fire when every producer meets the blacklist criteria"
+    );
 }
 
 // 5. lone producer would be blacklisted -> keep-one leaves it eligible, so the shard
@@ -191,7 +194,10 @@ fn blacklist_single_producer_shard() {
     assert!(res.blacklist.is_empty(), "1-producer shard must never be blacklisted");
     let stats = &res.shard_stats[&shard_id];
     assert_eq!(stats.raw_blacklist_size, 1);
-    assert!(stats.kept_one(), "keep-one rule must fire when the only producer is blacklisted");
+    assert!(
+        stats.kept_one(),
+        "keep-one rule must fire when the only producer meets the blacklist criteria"
+    );
 }
 
 // 6. missed exactly 100 at < 80% -> blacklisted. Sharp lower edge of the miss floor
@@ -273,7 +279,7 @@ fn blacklist_multi_shard_independent() {
 // --- keep-one behavior (all producers meet the blacklist criteria) ---
 
 // (a) recovering holder keeps its slot while its ratio is the highest among the
-//     frozen blacklisted producers. All three producers are below threshold; id 1 has the
+//     producers that meet the blacklist criteria. All three producers are below threshold; id 1 has the
 //     highest ratio and must be the survivor.
 #[test]
 fn keep_one_keeps_highest_ratio_holder() {
@@ -287,7 +293,7 @@ fn keep_one_keeps_highest_ratio_holder() {
     );
 }
 
-// (b) the slot rotates to a different frozen blacklisted producer once the current holder's
+// (b) the slot rotates to a different producer that meets the criteria once the current holder's
 //     ratio drops below it. Same producer set, only ratios move.
 #[test]
 fn keep_one_rotates_when_holder_ratio_drops() {
@@ -395,7 +401,10 @@ fn blacklist_keep_one_ignores_endorsement_only_entry() {
     let st = HashMap::from([(shard_id, inner)]);
     let res = compute_chunk_producer_blacklist(&st, &epoch_info, &layout);
     let stats = &res.shard_stats[&shard_id];
-    assert_eq!(stats.raw_blacklist_size, 2, "endorsement-only id must not be blacklisted");
+    assert_eq!(
+        stats.raw_blacklist_size, 2,
+        "endorsement-only id must not meet the blacklist criteria"
+    );
     assert!(stats.kept_one());
     // Deterministic: the two all-bad producers tie on every level down to lower-id, which
     // keeps 0 — strictly stronger than only asserting the endorsement-only id is not kept.
@@ -415,7 +424,7 @@ fn blacklist_keep_one_ignores_endorsement_only_entry() {
 fn blacklist_u128_arithmetic_no_overflow() {
     let big = u64::MAX;
     // Ratio check: id 0 misses ~2^63 with produced*100 (~9.2e20) < expected*80 (~1.5e21), so
-    // it is blacklisted; ids 1, 2 are healthy so the keep-one rule does not fire. This case is
+    // it meets the criteria; ids 1, 2 are healthy so the keep-one rule does not fire. This case is
     // protected by the `overflow-checks` panic alone: its wrapped-u64 comparison happens to
     // reach the same verdict.
     let (epoch_info, layout, shard_id) = single_shard_epoch(3);
@@ -1523,7 +1532,7 @@ fn epoch_sync_clears_memoized_blacklists() {
 
 /// Drives `count` blocks in epoch 0 where the single shard's chunk is ALWAYS missed,
 /// so every scheduled producer accumulates 0 produced / many expected -> all
-/// producers become blacklisted producers (all-bad shard). Returns block hashes.
+/// producers meet the blacklist criteria (all-bad shard). Returns block hashes.
 fn drive_all_chunks_missed(handle: &EpochManagerHandle, count: u64) -> Vec<CryptoHash> {
     let h: Vec<CryptoHash> = (0..=count).map(|i| hash(&i.to_le_bytes())).collect();
     record_block(&mut handle.write(), CryptoHash::default(), h[0], 0, vec![]);
@@ -1537,7 +1546,7 @@ fn drive_all_chunks_missed(handle: &EpochManagerHandle, count: u64) -> Vec<Crypt
 
 // 12. an all-bad shard fires the keep-one rule on the ROW WRITER (the
 //     production write path that runs once per recorded block), so the
-//     `safety_valve_fired` counter increments as blocks are recorded. The accessor
+//     `near_early_kickout_safety_valve_fired_total` counter increments as blocks are recorded. The accessor
 //     then applies keep-one, keeping exactly one of the two producers eligible.
 #[test]
 fn write_chunk_producer_rows_fires_keep_one_metric() {
