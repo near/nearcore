@@ -187,6 +187,12 @@ fn validity_period_validate_is_ancestor(
 /// `receipts_filter`.
 /// This is needed because for every empty chunk for the blocks in between,
 /// receipts from other shards from these blocks still must be propagated.
+#[tracing::instrument(
+    level = "trace",
+    target = "chain",
+    skip_all,
+    fields(?target_shard_id, ?block_hash, last_chunk_height_included),
+)]
 pub fn get_incoming_receipts_for_shard(
     chain_store: &ChainStoreAdapter,
     epoch_manager: &dyn EpochManagerAdapter,
@@ -196,9 +202,6 @@ pub fn get_incoming_receipts_for_shard(
     last_chunk_height_included: BlockHeight,
     receipts_filter: ReceiptFilter,
 ) -> Result<Vec<ReceiptProofResponse>, Error> {
-    let _span =
-            tracing::trace_span!(target: "chain", "get_incoming_receipts_for_shard", ?target_shard_id, ?block_hash, last_chunk_height_included).entered();
-
     let mut ret = vec![];
 
     let mut current_shard_id = target_shard_id;

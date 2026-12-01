@@ -14,7 +14,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use tracing::trace_span;
 
 /// Maximum number of orphans chain can store.
 const MAX_ORPHAN_SIZE: usize = 1024;
@@ -381,18 +380,18 @@ impl Chain {
 
     /// Check for orphans that are ready to be processed or request missing chunks, process these blocks.
     /// `prev_hash`: hash of the block that is just accepted
+    #[tracing::instrument(
+        level = "trace",
+        target = "chain",
+        skip_all,
+        fields(?prev_hash, num_orphans = self.orphans.len()),
+    )]
     pub fn check_orphans(
         &mut self,
         prev_hash: CryptoHash,
         block_processing_artifacts: &mut BlockProcessingArtifact,
         apply_chunks_done_sender: ApplyChunksDoneSender,
     ) {
-        let _span = trace_span!(
-            target: "chain",
-            "check_orphans",
-            ?prev_hash,
-            num_orphans = self.orphans.len())
-        .entered();
         // Check if there are orphans we can process.
         // check within the descendants of `prev_hash` to see if there are orphans there that
         // are ready to request missing chunks for
