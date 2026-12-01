@@ -420,6 +420,24 @@ def send_gas_key_transfer(node, gas_key, receiver_id, amount, nonce,
     )
 
 
+def send_gas_key_transfers(node, gas_key, query_pk, num_txs, receiver_id,
+                           amount, block_hash):
+    """Sends one V1 transfer on each of the first `num_txs` nonce indexes.
+
+    Each transfer uses the current nonce of its index plus one. A gas key
+    created at height h starts its nonces near h * 1000000, so a nonce derived
+    from a counter can fall below it. `query_pk` is the key that
+    view_gas_key_nonces takes: `gas_key.pk` for ed25519 and `gas_key.full_pk`
+    for ML-DSA-65.
+    """
+    nonces = get_gas_key_nonces(node, gas_key.account_id, query_pk)
+    assert nonces is not None and len(nonces) >= num_txs, \
+        f'expected at least {num_txs} nonces for {query_pk}, got {nonces}'
+    for nonce_index in range(num_txs):
+        send_gas_key_transfer(node, gas_key, receiver_id, amount,
+                              nonces[nonce_index] + 1, nonce_index, block_hash)
+
+
 def get_gas_key_nonces(node, account_id, public_key):
     """Query gas key nonces via RPC. Returns list of nonces or None on error."""
     try:
