@@ -156,7 +156,6 @@ pub fn apply_new_chunk(
         storage_context,
     } = data;
     let shard_uid = shard_context.shard_uid;
-    let shard_id = shard_uid.shard_id();
     let _timer = chunk_hash.map(|chunk_hash| CryptoHashTimer::new(Clock::real(), chunk_hash.0));
     let storage_config = RuntimeStorageConfig {
         state_root: prev_state_root,
@@ -211,7 +210,6 @@ pub fn apply_old_chunk(
 ) -> Result<OldChunkResult, Error> {
     let OldChunkData { prev_chunk_extra, block, storage_context } = data;
     let shard_uid = shard_context.shard_uid;
-    let shard_id = shard_uid.shard_id();
 
     let storage_config = RuntimeStorageConfig {
         state_root: *prev_chunk_extra.state_root(),
