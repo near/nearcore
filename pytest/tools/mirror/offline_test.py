@@ -546,6 +546,22 @@ class MlDsa65Test(MirrorTestCase):
                     'keys and the txs they signed')
 
 
+def wait_for_flat_head(node, target_height):
+    """Waits until the flat head of every shard is at `target_height` or above.
+
+    The node takes a state snapshot soon after it starts, and a pending
+    snapshot holds the flat head in place. On a slow machine the snapshot can
+    take longer than the pre-fork phase.
+    """
+    metrics = utils.MetricsTracker(node)
+    for _ in utils.poll_blocks(node, timeout=mirror_utils.TIMEOUT):
+        samples = metrics.get_metric_all_values('near_flat_storage_head_height')
+        flat_heads = [int(value) for _, value in samples]
+        logger.info(f'flat heads {flat_heads}, waiting for {target_height}')
+        if flat_heads and min(flat_heads) >= target_height:
+            return
+
+
 def build_images(config, test_cases):
     """Phases 1-5: build target image (forked state) and source image (chain with traffic).
 
@@ -604,6 +620,10 @@ def build_images(config, test_cases):
                              ctx.bhash)
         if height > 12:
             break
+
+    # fork-network forks at the flat head, so the flat head must include the
+    # pre-fork transactions before the node stops.
+    wait_for_flat_head(source_node, height)
 
     # Phase 3: stop source, copy its DB, run fork-network on the copy -> target image
     logger.info('Phase 3: creating target image via fork-network')
