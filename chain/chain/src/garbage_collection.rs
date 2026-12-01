@@ -696,6 +696,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     if !boundary_hashes.contains(&hash) {
                         self.gc_col(DBCol::BlockHeader, hash.as_bytes());
                         self.gc_col(DBCol::BlockInfo, hash.as_bytes());
+                        self.gc_col(DBCol::AggregatedEpochStats, hash.as_bytes());
                     }
                 }
             }
@@ -785,6 +786,7 @@ impl<'a> ChainStoreUpdate<'a> {
                 // else header-only hashes (never given a body, so never seen by
                 // clear_block_data) orphan their rows.
                 self.gc_chunk_producers_for_block(&header_hash);
+                self.gc_col(DBCol::AggregatedEpochStats, header_hash.as_bytes());
             }
 
             // 4. Delete chunks_tail-related data
@@ -959,6 +961,7 @@ impl<'a> ChainStoreUpdate<'a> {
             self.gc_chunk_producers_for_block(&block_hash);
             self.gc_col(DBCol::BlockHeader, block_hash.as_bytes());
             self.gc_col(DBCol::BlockInfo, block_hash.as_bytes());
+            self.gc_col(DBCol::AggregatedEpochStats, block_hash.as_bytes());
             self.gc_col_block_per_height(&block_hash, height, block.header().epoch_id())?;
         }
 
@@ -1206,6 +1209,7 @@ impl<'a> ChainStoreUpdate<'a> {
         // delete it here alongside BlockInfo. Insert-only, so the stale row must go before
         // re-processing rewrites it.
         self.gc_chunk_producers_for_block(&block_hash);
+        self.gc_col(DBCol::AggregatedEpochStats, block_hash.as_bytes());
         self.gc_col(DBCol::StateDlInfos, block_hash.as_bytes());
         self.gc_col(DBCol::StateSyncNewChunks, block_hash.as_bytes());
 
