@@ -1,4 +1,5 @@
 use crate::StoreValidator;
+use crate::store::utils::get_block_header_on_chain_by_height;
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_primitives::block::{Block, BlockHeader, Tip};
 use near_primitives::epoch_block_info::BlockInfo;
@@ -6,7 +7,9 @@ use near_primitives::epoch_info::EpochInfo;
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{ProcessedReceiptMetadata, Receipt, ReceiptSource};
 use near_primitives::shard_layout::{ShardUId, get_block_shard_uid};
-use near_primitives::sharding::{ChunkHash, PartialEncodedChunk, ShardChunk, StateSyncInfo};
+use near_primitives::sharding::{
+    ChunkHash, PartialEncodedChunk, ShardChunk, ShardChunkHeader, StateSyncInfo,
+};
 use near_primitives::state_sync::{ShardStateSyncResponseHeader, StateHeaderKey, StatePartKey};
 use near_primitives::transaction::{ExecutionOutcomeWithProof, TransactionEnvelope};
 use near_primitives::types::chunk_extra::ChunkExtra;
@@ -408,14 +411,7 @@ pub(crate) fn block_chunks_exist(
             "Can't get Chunk {:?} from storage",
             chunk_header
         );
-        // SPICE writes ChunkExtra when it executes the block, and execution runs behind blocks.
-        let executed = !chunk_header.is_spice_chunk()
-            || sv
-                .store
-                .chain_store()
-                .spice_execution_head()
-                .is_ok_and(|head| block.header().height() <= head.height);
-        if cares_about_shard && executed {
+        if cares_about_shard && must_have_chunk_extra(sv, block, chunk_header) {
             let maybe_shard_uid =
                 shard_id_to_uid(sv.epoch_manager.as_ref(), shard_id, block.header().epoch_id());
             let shard_uid = maybe_shard_uid.map_err(|err| StoreValidatorError::DBNotFound {
@@ -431,6 +427,24 @@ pub(crate) fn block_chunks_exist(
         }
     }
     Ok(())
+}
+
+/// With SPICE, only the execution head and its ancestors are surely executed.
+fn must_have_chunk_extra(
+    sv: &StoreValidator,
+    block: &Block,
+    chunk_header: &ShardChunkHeader,
+) -> bool {
+    if !chunk_header.is_spice_chunk() {
+        return true;
+    }
+    let chain_store = sv.store.chain_store();
+    let Ok(execution_head) = chain_store.spice_execution_head() else {
+        return false;
+    };
+    let height = block.header().height();
+    get_block_header_on_chain_by_height(&chain_store, &execution_head.last_block_hash, height)
+        .is_ok_and(|header| header.hash() == block.hash())
 }
 
 pub(crate) fn block_chunks_height_validity(
