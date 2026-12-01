@@ -72,11 +72,12 @@ use near_primitives::spice::partial_data::{
     SpiceVerifiedPartialData, testonly_create_spice_partial_data,
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
-use near_primitives::state::PartialState;
+use near_primitives::state::{PartialState, TrieValue};
 use near_primitives::stateless_validation::chunk_endorsements_bitmap::ChunkEndorsementsBitmap;
 use near_primitives::stateless_validation::contract_distribution::{
     CodeHash, SpiceContractCodeRequest,
 };
+use near_primitives::stateless_validation::state_witness::MAX_UNCOMPRESSED_STATE_WITNESS_SIZE;
 use near_primitives::test_utils::{
     TestBlockBuilder, create_test_signer, pre_spice_protocol_version,
 };
@@ -1652,30 +1653,6 @@ fn test_a_receipt_proof_not_needed_for_a_block_walked_on_startup_is_irrelevant()
     let result = actor.receive_data(not_needed.data);
 
     assert_matches!(result, Err(Error::DataIsIrrelevant(_)));
-}
-
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-/// Nothing is pushed to a node without a signer, so parts it did not ask for are not parked.
-fn test_a_node_without_signer_does_not_park_a_receipt_proof_for_a_block_not_yet_processed() {
-    let (_genesis, chain) = setup(2, 0);
-    let block = latest_block(&chain);
-    let (incoming_data, _) = receipt_proof_incoming_data(&chain, &block);
-    let to_shard_id = new_test_receipt_proof(&block).1.to_shard_id;
-    let to_shard_uid = {
-        let shard_layout = chain.epoch_manager.get_shard_layout(block.header().epoch_id()).unwrap();
-        ShardUId::from_shard_id_and_layout(to_shard_id, &shard_layout)
-    };
-    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
-    let mut actor = ActorBuilder::new(None)
-        .tracked_shards_config(TrackedShardsConfig::Shards(vec![to_shard_uid]))
-        .build(outgoing_sc, &chain);
-
-    let result = actor.receive_data(incoming_data.data);
-
-    assert_matches!(result, Err(Error::DataIsIrrelevant(_)));
-    actor.handle(ProcessedBlock { block_hash: *block.hash() });
-    assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
 }
 
 /// The startup walk starts at the cut-off, which follows certification on a node that applies
@@ -3560,6 +3537,50 @@ fn test_witness_is_pushed_only_once() {
     actor.handle(ProcessedBlock { block_hash: *head_block.hash() });
     assert_eq!(drain_outgoing_partial_data(&mut outgoing_rc).len(), 1);
 
+    let next_block = produce_block(&mut chain, &head_block);
+    actor.handle(ProcessedBlock { block_hash: *next_block.hash() });
+    assert!(drain_outgoing_partial_data(&mut outgoing_rc).is_empty());
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_a_witness_over_the_cap_is_not_retried_for_the_fallback_on_later_blocks() {
+    // More validators than mandates per shard, so some are outside every chunk's designated set.
+    let (_genesis, mut chain) = setup(2, 100);
+    let shard_id = witness_shard_id(&latest_block(&chain));
+    let chunk_id = grow_chain_until_fallback_opens(&mut chain, shard_id);
+    let oversized_value: TrieValue = vec![0; MAX_UNCOMPRESSED_STATE_WITNESS_SIZE as usize].into();
+    let oversized_witness = SpiceChunkStateWitness::new(
+        chunk_id.clone(),
+        PartialState::TrieValues(vec![oversized_value]),
+        HashMap::new(),
+        CryptoHash::default(),
+        vec![],
+        BTreeSet::new(),
+        None,
+    );
+    save_witness_and_contract_accesses(
+        &chain.chain_store,
+        &chunk_id.block_hash,
+        shard_id,
+        &oversized_witness,
+        &HashSet::new(),
+    );
+
+    let head_block = latest_block(&chain);
+    let producer = chain
+        .epoch_manager
+        .get_epoch_chunk_producers_for_shard(head_block.header().epoch_id(), shard_id)
+        .unwrap()
+        .swap_remove(0);
+
+    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
+    let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
+    actor.handle(ProcessedBlock { block_hash: *head_block.hash() });
+    assert!(drain_outgoing_partial_data(&mut outgoing_rc).is_empty());
+
+    // A witness that fits would be pushed if the chunk were retried.
+    save_test_witness_for_chunk(&chain, &chunk_id);
     let next_block = produce_block(&mut chain, &head_block);
     actor.handle(ProcessedBlock { block_hash: *next_block.hash() });
     assert!(drain_outgoing_partial_data(&mut outgoing_rc).is_empty());
