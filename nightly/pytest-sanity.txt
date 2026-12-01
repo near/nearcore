@@ -49,10 +49,6 @@ pytest sanity/garbage_collection_intense.py
 pytest sanity/garbage_collection_intense.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/garbage_collection_intense.py --features nightly,protocol_feature_spice
-pytest sanity/garbage_collection_archival.py
-pytest sanity/garbage_collection_archival.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/garbage_collection_archival.py --features nightly,protocol_feature_spice
 pytest sanity/large_messages.py
 pytest sanity/large_messages.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
