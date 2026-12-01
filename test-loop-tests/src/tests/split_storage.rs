@@ -2,28 +2,44 @@ use crate::setup::builder::{ArchivalKind, TestLoopBuilder};
 use crate::utils::account::create_account_id;
 use assert_matches::assert_matches;
 use near_async::messaging::Handler;
+use near_async::time::Duration;
+use near_chain::Error;
 use near_chain_configs::TrackedShardsConfig;
 use near_client::{GetBlock, GetChunk, GetSplitStorageInfo};
-use near_client_primitives::types::GetBlockError;
+use near_client_primitives::types::{GetBlockError, QueryError};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ChunkHash;
-use near_primitives::types::{BlockId, BlockReference};
+use near_primitives::types::{Balance, BlockId, BlockReference};
 use near_store::DBCol;
 
 /// Tests that an archival node with cold storage (split storage) has its cold
-/// head advancing close to the final head.
+/// head advancing close to the final head, and still serves state that the
+/// validator has garbage collected.
 #[test]
 fn test_split_storage_cold_head_advances() {
     init_test_logger();
 
     let epoch_length = 5;
     let gc_num_epochs_to_keep = 3;
+    let creator = create_account_id("creator");
+    let account = create_account_id("account.creator");
+    let account_balance = Balance::from_near(1);
     let mut env = TestLoopBuilder::new()
         .epoch_length(epoch_length)
         .enable_archival_node(ArchivalKind::Cold)
         .gc_num_epochs_to_keep(gc_num_epochs_to_keep)
+        .add_user_accounts(&[creator.clone()], Balance::from_near(1_000_000))
         .build();
+
+    // Create an account early in the chain, then delete it. After the delete,
+    // the account exists only in the state of older blocks, and GC deletes
+    // that state from hot storage later.
+    let create_tx = env.validator().tx_create_account(&creator, &account, account_balance);
+    env.validator_runner().run_tx(create_tx, Duration::seconds(5));
+    let block_with_account = env.validator().last_executed().last_block_hash;
+    let delete_tx = env.validator().tx_delete_account(&account, &creator);
+    env.validator_runner().run_tx(delete_tx, Duration::seconds(5));
 
     // Run long enough for cold storage migration to have meaningful work.
     let target_height = epoch_length * (gc_num_epochs_to_keep + 2);
@@ -48,6 +64,30 @@ fn test_split_storage_cold_head_advances() {
         cold_head_height >= final_head_height - 10,
         "cold head ({cold_head_height}) should be close to final head ({final_head_height})"
     );
+
+    // The validator and the archival node's hot store have garbage collected
+    // the block with the account.
+    let validator_result = env.validator().view_account_balance_at(block_with_account, &account);
+    assert_matches!(validator_result, Err(QueryError::UnknownBlock { .. }));
+    let archival = env.archival_node();
+    let archival_hot_header = archival.client().chain.get_block_header(&block_with_account);
+    assert_matches!(archival_hot_header, Err(Error::DBNotFoundErr(_)));
+
+    // The archival node still returns the account at that block, read from
+    // cold storage. At their heads, the account does not exist on either node.
+    assert_eq!(
+        archival.view_account_balance_at(block_with_account, &account).unwrap(),
+        account_balance
+    );
+    assert_matches!(archival.view_account_query(&account), Err(QueryError::UnknownAccount { .. }));
+    let validator_result = env.validator().view_account_query(&account);
+    assert_matches!(validator_result, Err(QueryError::UnknownAccount { .. }));
+
+    #[cfg(feature = "test_features")]
+    {
+        env.validator_mut().validate_store();
+        env.archival_node_mut().validate_store();
+    }
 }
 
 /// Tests that a killed-and-restarted archival node with cold storage can catch
