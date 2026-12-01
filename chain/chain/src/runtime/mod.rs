@@ -1031,28 +1031,45 @@ impl NightshadeRuntime {
         let trie_with_state =
             self.tries.get_trie_with_block_hash_for_shard(shard_uid, *state_root, &prev_hash, true);
 
-        let trie_nodes = self.tries.get_trie_nodes_for_part_from_snapshot(
-            shard_uid,
-            state_root,
-            &prev_hash,
-            part_id,
-            trie_with_state,
-        );
-        let partial_state = match trie_nodes {
-            Ok(partial_state) => partial_state,
+        // Nodes that sync to this epoch run a protocol version that reads key-value parts.
+        let protocol_version = self.epoch_manager.get_epoch_protocol_version(&epoch_id)?;
+        let state_part = if ProtocolFeature::KeyValueStateParts.enabled(protocol_version) {
+            self.tries
+                .get_state_part_key_values_from_snapshot(
+                    shard_uid,
+                    state_root,
+                    &prev_hash,
+                    part_id,
+                    trie_with_state,
+                )
+                .map(|key_values| {
+                    StatePart::from_key_values(&key_values, self.state_parts_compression_lvl)
+                })
+        } else {
+            self.tries
+                .get_trie_nodes_for_part_from_snapshot(
+                    shard_uid,
+                    state_root,
+                    &prev_hash,
+                    part_id,
+                    trie_with_state,
+                )
+                .map(|partial_state| {
+                    StatePart::from_partial_state(partial_state, self.state_parts_compression_lvl)
+                })
+        };
+        match state_part {
+            Ok(state_part) => Ok(state_part),
             // Expected while a snapshot is being created; the caller retries.
             Err(err @ SnapshotError::LockWouldBlock) => {
                 tracing::debug!(target: "runtime", %shard_id, part_id.index, part_id.total, %prev_hash, %state_root, "state snapshot is locked, will retry");
-                return Err(StorageError::from(err).into());
+                Err(StorageError::from(err).into())
             }
             Err(err) => {
                 tracing::error!(target: "runtime", ?err, part_id.index, part_id.total, %prev_hash, %state_root, %shard_id, "can't get trie nodes for state part");
-                return Err(StorageError::from(err).into());
+                Err(StorageError::from(err).into())
             }
-        };
-        let state_part =
-            StatePart::from_partial_state(partial_state, self.state_parts_compression_lvl);
-        Ok(state_part)
+        }
     }
 
     fn validate_state_part_impl(
@@ -1061,19 +1078,12 @@ impl NightshadeRuntime {
         part_id: StatePartId,
         part: &StatePart,
     ) -> StatePartValidationResult {
-        let partial_state = match part.to_partial_state() {
-            Ok(partial_state) => partial_state,
+        match Trie::validate_state_part_of_any_version(state_root, part_id, part) {
+            Ok(()) => StatePartValidationResult::Valid,
+            // A part that cannot be read or does not prove its contents came from a malicious
+            // or broken peer.
             Err(err) => {
-                // Deserialization error means we've got the data from malicious peer
-                tracing::error!(target: "state-parts", ?err, "state part deserialization error");
-                return StatePartValidationResult::Invalid;
-            }
-        };
-        match Trie::validate_state_part(state_root, part_id, partial_state) {
-            Ok(_) => StatePartValidationResult::Valid,
-            // Storage error should not happen
-            Err(err) => {
-                tracing::error!(target: "state-parts", ?err, "state part storage error");
+                tracing::error!(target: "state-parts", ?err, "invalid state part");
                 StatePartValidationResult::Invalid
             }
         }
@@ -2104,9 +2114,8 @@ impl RuntimeAdapter for NightshadeRuntime {
             .with_label_values(&[&shard_id.to_string()])
             .start_timer();
 
-        let part = part
-            .to_partial_state()
-            .expect("Part was already validated earlier, so could never fail here");
+        let part = Trie::state_part_to_partial_state(state_root, part_id, part)
+            .expect("part was already validated earlier, so could never fail here");
         let ApplyStatePartResult { trie_changes, flat_state_delta, contract_codes } =
             Trie::apply_state_part(state_root, part_id, part);
         let tries = self.get_tries();

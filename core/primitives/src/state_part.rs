@@ -1,8 +1,9 @@
-use crate::state::{PARTIAL_STATE_HEADER_LEN, PartialState};
+use crate::state::{PARTIAL_STATE_HEADER_LEN, PartialState, TrieValue};
 use crate::state_sync::STATE_PART_MEMORY_LIMIT;
 use borsh::{BorshDeserialize, BorshSerialize};
 use bytesize::MIB;
 use near_schema_checker_lib::ProtocolSchema;
+use std::collections::HashMap;
 
 /// Upper bound for a decompressed part size.
 ///
@@ -63,6 +64,12 @@ pub struct StatePartV1 {
     bytes_compressed: Vec<u8>,
 }
 
+/// zstd-compressed borsh-serialized `StatePartKeyValues`.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+pub struct StatePartV2 {
+    bytes_compressed: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
@@ -71,6 +78,164 @@ pub enum StatePart {
     V0(StatePartV0) = 0,
     /// zstd-compressed borsh-serialized trie nodes
     V1(StatePartV1) = 1,
+    /// zstd-compressed key-value pairs and the trie nodes on the part boundaries.
+    /// The receiver rebuilds the other trie nodes from the key-value pairs.
+    V2(StatePartV2) = 2,
+}
+
+/// What a state part holds after decompression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatePartContents {
+    /// All trie nodes and values of the part (`StatePart::V0` and `StatePart::V1`).
+    TrieNodes(PartialState),
+    /// Key-value pairs and boundary trie nodes (`StatePart::V2`).
+    KeyValues(StatePartKeyValues),
+}
+
+/// One key of a `StatePartKeyValues`.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+pub struct StatePartKeyEntry {
+    /// Number of leading bytes this key shares with the previous key.
+    pub shared_prefix_len: u16,
+    /// The bytes of the key after the shared prefix.
+    pub suffix: Vec<u8>,
+    /// Index of the key's value in `StatePartKeyValues::values`.
+    pub value_index: u32,
+}
+
+/// Contents of a `StatePart::V2`: the key-value pairs of a state part and the trie nodes the
+/// receiver needs to prove them against the state root.
+///
+/// A part today is mostly intermediate trie nodes, and half of its bytes are child hashes that
+/// do not compress. The receiver rebuilds these nodes from the key-value pairs, the same way the
+/// part creator does from flat storage.
+#[derive(Clone, PartialEq, Eq, BorshSerialize, ProtocolSchema)]
+pub struct StatePartKeyValues {
+    /// Trie nodes read while finding the part boundaries: the nodes on the paths from the root
+    /// to both boundaries and the left siblings of these nodes. The receiver needs them to
+    /// compute the boundaries and to connect the rebuilt nodes to the state root.
+    pub boundary_nodes: Vec<TrieValue>,
+    /// Keys of the part in increasing order.
+    pub keys: Vec<StatePartKeyEntry>,
+    /// Distinct values of the part. Many keys can have the same value, for example accounts that
+    /// use the same contract code, and the value is stored once.
+    pub values: Vec<TrieValue>,
+}
+
+impl std::fmt::Debug for StatePartKeyValues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatePartKeyValues")
+            .field("boundary_nodes", &self.boundary_nodes.len())
+            .field("keys", &self.keys.len())
+            .field("values", &self.values.len())
+            .finish()
+    }
+}
+
+impl StatePartKeyValues {
+    /// Encodes the key-value pairs of a part. `items` must be in increasing key order.
+    pub fn new(boundary_nodes: Vec<TrieValue>, items: Vec<(Vec<u8>, TrieValue)>) -> Self {
+        let mut keys = Vec::with_capacity(items.len());
+        let mut values = Vec::new();
+        let mut value_indices: HashMap<TrieValue, u32> = HashMap::new();
+        let mut previous_key: &[u8] = &[];
+        for (key, value) in &items {
+            debug_assert!(keys.is_empty() || key.as_slice() > previous_key, "keys must increase");
+            let shared_prefix_len = previous_key
+                .iter()
+                .zip(key.iter())
+                .take(usize::from(u16::MAX))
+                .take_while(|(a, b)| a == b)
+                .count();
+            let value_index = *value_indices.entry(value.clone()).or_insert_with(|| {
+                let index = u32::try_from(values.len()).expect("part values fit in u32");
+                values.push(value.clone());
+                index
+            });
+            keys.push(StatePartKeyEntry {
+                shared_prefix_len: u16::try_from(shared_prefix_len).expect("capped at u16::MAX"),
+                suffix: key[shared_prefix_len..].to_vec(),
+                value_index,
+            });
+            previous_key = key;
+        }
+        Self { boundary_nodes, keys, values }
+    }
+
+    /// Decodes the keys. Returns the boundary nodes and the key-value pairs in increasing key
+    /// order, or an error if the keys do not increase or point to a value that is not there.
+    pub fn into_items(self) -> borsh::io::Result<(Vec<TrieValue>, Vec<(Vec<u8>, TrieValue)>)> {
+        let Self { boundary_nodes, keys, values } = self;
+        let invalid = |msg: &str| borsh::io::Error::new(borsh::io::ErrorKind::InvalidData, msg);
+        let mut items: Vec<(Vec<u8>, TrieValue)> = Vec::with_capacity(keys.len());
+        for StatePartKeyEntry { shared_prefix_len, suffix, value_index } in keys {
+            let previous_key = items.last().map_or(&[][..], |(key, _)| key.as_slice());
+            let prefix = previous_key
+                .get(..usize::from(shared_prefix_len))
+                .ok_or_else(|| invalid("state part key prefix is longer than the previous key"))?;
+            let mut key = Vec::with_capacity(prefix.len().saturating_add(suffix.len()));
+            key.extend_from_slice(prefix);
+            key.extend_from_slice(&suffix);
+            if !items.is_empty() && key.as_slice() <= previous_key {
+                return Err(invalid("state part keys are not in increasing order"));
+            }
+            let value = usize::try_from(value_index)
+                .ok()
+                .and_then(|index| values.get(index))
+                .ok_or_else(|| invalid("state part value index out of range"))?;
+            items.push((key, value.clone()));
+        }
+        Ok((boundary_nodes, items))
+    }
+}
+
+impl BorshDeserialize for StatePartKeyValues {
+    /// Rejects a vector longer than `PART_ENTRY_LIMIT` before reading its entries, since each
+    /// entry costs a heap allocation.
+    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        Ok(Self {
+            boundary_nodes: deserialize_vec_with_entry_limit(reader)?,
+            keys: deserialize_vec_with_entry_limit(reader)?,
+            values: deserialize_vec_with_entry_limit(reader)?,
+        })
+    }
+}
+
+fn deserialize_vec_with_entry_limit<T: BorshDeserialize, R: borsh::io::Read>(
+    reader: &mut R,
+) -> borsh::io::Result<Vec<T>> {
+    let len = u32::deserialize_reader(reader)?;
+    if len > PART_ENTRY_LIMIT {
+        return Err(borsh::io::Error::new(
+            borsh::io::ErrorKind::InvalidData,
+            "state part entry limit exceeded",
+        ));
+    }
+    let len = usize::try_from(len).expect("u32 fits in usize");
+    let mut entries = Vec::with_capacity(len.min(1024));
+    for _ in 0..len {
+        entries.push(T::deserialize_reader(reader)?);
+    }
+    Ok(entries)
+}
+
+/// Decompresses at most `PART_SIZE_LIMIT` bytes. `initial` is a prefix of the stream that the
+/// caller already read from `decoder`.
+fn decompress_with_limit(
+    decoder: &mut impl std::io::Read,
+    initial: Vec<u8>,
+) -> borsh::io::Result<Vec<u8>> {
+    // Read one byte above the limit to detect that the stream is too long.
+    let budget = (PART_SIZE_LIMIT + 1).saturating_sub(initial.len() as u64);
+    let mut decoded = initial;
+    std::io::Read::read_to_end(&mut std::io::Read::take(decoder, budget), &mut decoded)?;
+    if decoded.len() > PART_SIZE_LIMIT as usize {
+        return Err(borsh::io::Error::new(
+            borsh::io::ErrorKind::InvalidData,
+            "decompression limit exceeded",
+        ));
+    }
+    Ok(decoded)
 }
 
 impl StatePartV0 {
@@ -89,26 +254,31 @@ impl StatePartV1 {
     }
 
     fn to_partial_state(&self) -> borsh::io::Result<PartialState> {
-        let decoder = zstd::stream::read::Decoder::new(self.bytes_compressed.as_slice())?;
-        // We add +1 so we can detect when decompressed size exceeds the limit
-        let mut decoder_with_limit = std::io::Read::take(decoder, PART_SIZE_LIMIT + 1);
+        let mut decoder = zstd::stream::read::Decoder::new(self.bytes_compressed.as_slice())?;
 
         // Reject an oversized entry count before the rest of the stream is
         // decompressed into memory.
         let mut header = [0u8; PARTIAL_STATE_HEADER_LEN];
-        std::io::Read::read_exact(&mut decoder_with_limit, &mut header)?;
+        std::io::Read::read_exact(&mut decoder, &mut header)?;
         PartialState::check_entry_limit(&header, PART_ENTRY_LIMIT)?;
 
-        // Seeding with the header keeps the `PART_SIZE_LIMIT + 1` budget accurate.
-        let mut decoded = header.to_vec();
-        std::io::Read::read_to_end(&mut decoder_with_limit, &mut decoded)?;
-        if decoded.len() > PART_SIZE_LIMIT as usize {
-            return Err(borsh::io::Error::new(
-                borsh::io::ErrorKind::InvalidData,
-                "decompression limit exceeded",
-            ));
-        }
+        let decoded = decompress_with_limit(&mut decoder, header.to_vec())?;
         PartialState::try_from_slice(&decoded)
+    }
+}
+
+impl StatePartV2 {
+    fn from_key_values(key_values: &StatePartKeyValues, compression_lvl: i32) -> Self {
+        let bytes = borsh::to_vec(key_values).expect("serializing key values should not fail");
+        let bytes_compressed = zstd::encode_all(bytes.as_slice(), compression_lvl)
+            .expect("state part compression should not fail");
+        Self { bytes_compressed }
+    }
+
+    fn to_key_values(&self) -> borsh::io::Result<StatePartKeyValues> {
+        let mut decoder = zstd::stream::read::Decoder::new(self.bytes_compressed.as_slice())?;
+        let decoded = decompress_with_limit(&mut decoder, Vec::new())?;
+        StatePartKeyValues::try_from_slice(&decoded)
     }
 }
 
@@ -117,10 +287,18 @@ impl StatePart {
         Self::V1(StatePartV1::from_partial_state(partial_state, compression_lvl))
     }
 
-    pub fn to_partial_state(&self) -> borsh::io::Result<PartialState> {
+    pub fn from_key_values(key_values: &StatePartKeyValues, compression_lvl: i32) -> Self {
+        Self::V2(StatePartV2::from_key_values(key_values, compression_lvl))
+    }
+
+    /// Decompresses and deserializes the part. Does not validate it against a state root: for
+    /// that see `near_store::Trie::validate_state_part` and
+    /// `near_store::Trie::state_part_to_partial_state`.
+    pub fn to_contents(&self) -> borsh::io::Result<StatePartContents> {
         match self {
-            Self::V0(part) => part.to_partial_state(),
-            Self::V1(part) => part.to_partial_state(),
+            Self::V0(part) => part.to_partial_state().map(StatePartContents::TrieNodes),
+            Self::V1(part) => part.to_partial_state().map(StatePartContents::TrieNodes),
+            Self::V2(part) => part.to_key_values().map(StatePartContents::KeyValues),
         }
     }
 
@@ -139,16 +317,38 @@ impl StatePart {
         match self {
             StatePart::V0(part) => part.0.len(),
             StatePart::V1(part) => part.bytes_compressed.len(),
+            StatePart::V2(part) => part.bytes_compressed.len(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::state::PartialState;
-    use crate::state_part::{PART_ENTRY_LIMIT, PART_SIZE_LIMIT, StatePart, StatePartV0};
+    use crate::state::{PartialState, TrieValue};
+    use crate::state_part::{
+        PART_ENTRY_LIMIT, PART_SIZE_LIMIT, StatePart, StatePartContents, StatePartKeyEntry,
+        StatePartKeyValues, StatePartV0,
+    };
     use itertools::Itertools;
     use std::sync::Arc;
+
+    fn to_partial_state(part: &StatePart) -> std::io::Result<PartialState> {
+        match part.to_contents()? {
+            StatePartContents::TrieNodes(partial_state) => Ok(partial_state),
+            StatePartContents::KeyValues(_) => panic!("expected trie nodes"),
+        }
+    }
+
+    fn to_key_values(part: &StatePart) -> std::io::Result<StatePartKeyValues> {
+        match part.to_contents()? {
+            StatePartContents::KeyValues(key_values) => Ok(key_values),
+            StatePartContents::TrieNodes(_) => panic!("expected key values"),
+        }
+    }
+
+    fn value(bytes: &[u8]) -> TrieValue {
+        Arc::from(bytes)
+    }
 
     // Some values with low entropy, to benefit from compression.
     fn dummy_partial_state() -> PartialState {
@@ -171,7 +371,7 @@ mod tests {
         assert!(state_part_v1.payload_length() < state_part_v0.payload_length());
 
         let partial_state_reconstructed_from_state_part_v1 =
-            state_part_v1.to_partial_state().unwrap();
+            to_partial_state(&state_part_v1).unwrap();
         assert_eq!(partial_state, partial_state_reconstructed_from_state_part_v1);
 
         let state_part_v1_bytes = state_part_v1.to_bytes();
@@ -187,7 +387,7 @@ mod tests {
     fn test_state_part_entry_count_at_limit_is_accepted() {
         let partial_state = partial_state_with_empty_values(PART_ENTRY_LIMIT as usize);
         let state_part = StatePart::from_partial_state(partial_state, 1);
-        assert_eq!(state_part.to_partial_state().unwrap().len(), PART_ENTRY_LIMIT as usize);
+        assert_eq!(to_partial_state(&state_part).unwrap().len(), PART_ENTRY_LIMIT as usize);
     }
 
     #[test]
@@ -197,7 +397,7 @@ mod tests {
         // The part is well under the byte cap, so only the entry count rejects it.
         assert!(state_part.payload_length() < PART_SIZE_LIMIT as usize);
 
-        let err = state_part.to_partial_state().unwrap_err();
+        let err = to_partial_state(&state_part).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(err.to_string(), "state part entry limit exceeded");
     }
@@ -210,9 +410,94 @@ mod tests {
         let state_part = StatePart::from_partial_state(partial_state, 1);
         assert!(state_part.payload_length() < PART_SIZE_LIMIT as usize / 2);
 
-        let decompression_result = state_part.to_partial_state();
+        let decompression_result = to_partial_state(&state_part);
         // Although the compressed size is less than half of the limit, after decompression is twice the limit.
         let err = decompression_result.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "decompression limit exceeded");
+    }
+
+    #[test]
+    fn test_key_values_round_trip() {
+        let boundary_nodes = vec![value(b"node-1"), value(b"node-2")];
+        let items = vec![
+            (b"alice".to_vec(), value(b"code")),
+            (b"alice.near".to_vec(), value(b"balance")),
+            (b"bob".to_vec(), value(b"code")),
+            (b"bobby".to_vec(), value(b"")),
+        ];
+        let key_values = StatePartKeyValues::new(boundary_nodes.clone(), items.clone());
+
+        // Keys keep only the bytes after the prefix shared with the previous key.
+        let encoded_keys = key_values
+            .keys
+            .iter()
+            .map(|key| (key.shared_prefix_len, key.suffix.as_slice(), key.value_index))
+            .collect_vec();
+        assert_eq!(
+            encoded_keys,
+            vec![(0, &b"alice"[..], 0), (5, b".near", 1), (0, b"bob", 0), (3, b"by", 2)]
+        );
+        // A value that several keys have is stored once.
+        assert_eq!(key_values.values, vec![value(b"code"), value(b"balance"), value(b"")]);
+
+        let state_part = StatePart::from_key_values(&key_values, 1);
+        let state_part = StatePart::from_bytes(state_part.to_bytes()).unwrap();
+        let decoded = to_key_values(&state_part).unwrap();
+        assert_eq!(decoded, key_values);
+        assert_eq!(decoded.into_items().unwrap(), (boundary_nodes, items));
+    }
+
+    #[test]
+    fn test_key_values_empty() {
+        let key_values = StatePartKeyValues::new(vec![], vec![]);
+        let state_part = StatePart::from_key_values(&key_values, 1);
+        assert_eq!(to_key_values(&state_part).unwrap().into_items().unwrap(), (vec![], vec![]));
+    }
+
+    fn key_values_with_keys(keys: Vec<StatePartKeyEntry>) -> StatePartKeyValues {
+        StatePartKeyValues { boundary_nodes: vec![], keys, values: vec![value(b"v")] }
+    }
+
+    fn key_entry(shared_prefix_len: u16, suffix: &[u8], value_index: u32) -> StatePartKeyEntry {
+        StatePartKeyEntry { shared_prefix_len, suffix: suffix.to_vec(), value_index }
+    }
+
+    #[test]
+    fn test_key_values_invalid_keys() {
+        let cases = [
+            (vec![key_entry(0, b"b", 0), key_entry(0, b"a", 0)], "not in increasing order"),
+            (vec![key_entry(0, b"a", 0), key_entry(1, b"", 0)], "not in increasing order"),
+            (vec![key_entry(1, b"a", 0)], "longer than the previous key"),
+            (vec![key_entry(0, b"a", 0), key_entry(2, b"b", 0)], "longer than the previous key"),
+            (vec![key_entry(0, b"a", 1)], "value index out of range"),
+        ];
+        for (keys, expected) in cases {
+            let err = key_values_with_keys(keys).into_items().unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains(expected), "{err} does not contain {expected}");
+        }
+    }
+
+    #[test]
+    fn test_key_values_entry_count_bomb() {
+        let keys = vec![key_entry(0, b"", 0); PART_ENTRY_LIMIT as usize + 1];
+        let state_part = StatePart::from_key_values(&key_values_with_keys(keys), 1);
+        assert!(state_part.payload_length() < PART_SIZE_LIMIT as usize);
+
+        let err = to_key_values(&state_part).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "state part entry limit exceeded");
+    }
+
+    #[test]
+    fn test_key_values_compression_bomb() {
+        let big_value = Arc::from(vec![b'a'; 2 * PART_SIZE_LIMIT as usize].into_boxed_slice());
+        let key_values = StatePartKeyValues::new(vec![], vec![(b"key".to_vec(), big_value)]);
+        let state_part = StatePart::from_key_values(&key_values, 1);
+        assert!(state_part.payload_length() < PART_SIZE_LIMIT as usize / 2);
+
+        let err = to_key_values(&state_part).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(err.to_string(), "decompression limit exceeded");
     }

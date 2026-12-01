@@ -18,7 +18,7 @@
 
 use super::ops::iter::TrieTraversalItem;
 use super::trie_storage_update::{TrieStorageNode, TrieStorageNodeWithSize};
-use super::{AccessOptions, NUM_CHILDREN, TrieRefcountDeltaMap};
+use super::{AccessOptions, NUM_CHILDREN, TrieRefcountAddition, TrieRefcountDeltaMap};
 use crate::flat::{FlatStateChanges, FlatStateIterator};
 use crate::trie::nibble_slice::NibbleSlice;
 use crate::trie::trie_storage::TrieMemoryPartialStorage;
@@ -26,14 +26,32 @@ use crate::trie::{ApplyStatePartResult, RawTrieNodeWithSize};
 use crate::{PartialStorage, StorageError, Trie, TrieChanges, metrics};
 use borsh::BorshDeserialize;
 use near_primitives::hash::{CryptoHash, hash};
-use near_primitives::state::FlatStateValue;
-use near_primitives::state::PartialState;
-use near_primitives::state_part::StatePartId;
+use near_primitives::state::{FlatStateValue, PartialState, TrieValue};
+use near_primitives::state_part::{StatePart, StatePartContents, StatePartId, StatePartKeyValues};
 use near_primitives::state_record::is_contract_code_key;
 use near_primitives::types::{ShardId, StateRoot};
 use near_primitives_core::code::ContractCode;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// Why a state part cannot be read, or does not prove its contents against the state root.
+#[derive(thiserror::Error, Debug)]
+pub enum StatePartError {
+    #[error("state part deserialization error: {0}")]
+    Deserialization(#[from] std::io::Error),
+    #[error("state part storage error: {0}")]
+    Storage(#[from] StorageError),
+}
+
+/// What a state part is made of, read from storage.
+struct StatePartItems {
+    /// Trie nodes on the paths to the part boundaries and their left siblings.
+    boundary_nodes: Vec<TrieValue>,
+    /// Key-value pairs of the part in increasing key order.
+    items: Vec<(Vec<u8>, TrieValue)>,
+    /// Hashes of the values that flat storage keeps by reference, read from State.
+    value_ref_hashes: Vec<CryptoHash>,
+}
 
 impl Trie {
     /// Descends into node corresponding to `boundary_idx`-th boundary node if state
@@ -117,11 +135,7 @@ impl Trie {
         &self,
         part_id: StatePartId,
     ) -> Result<(PartialState, Option<Vec<u8>>, Option<Vec<u8>>), StorageError> {
-        // If chunk view is missing us ShardId::max() as fake value for metrics.
-        let shard_id = self
-            .flat_storage_chunk_view
-            .as_ref()
-            .map_or_else(ShardId::max, |chunk_view| chunk_view.shard_uid().shard_id());
+        let shard_id = self.metrics_shard_id();
         let _span = tracing::debug_span!(
             target: "state-parts",
             "get_state_part_boundaries",
@@ -155,6 +169,97 @@ impl Trie {
         Ok((recorded_trie.nodes, path_begin, path_end))
     }
 
+    /// Shard id for metric labels. `ShardId::max()` if the trie has no flat storage chunk view.
+    fn metrics_shard_id(&self) -> ShardId {
+        self.flat_storage_chunk_view
+            .as_ref()
+            .map_or_else(ShardId::max, |chunk_view| chunk_view.shard_uid().shard_id())
+    }
+
+    /// Reads what a state part is made of: the trie nodes on the part boundaries, from State, and
+    /// the key-value pairs of the part in increasing key order, from flat storage. Values that
+    /// flat storage keeps by reference come from State.
+    ///
+    /// * part_id - id of the state part, mainly for metrics.
+    /// * state_trie - provides access to State for random lookups of values by hash.
+    fn get_state_part_items_with_flat_storage(
+        &self,
+        part_id: StatePartId,
+        state_trie: &Trie,
+    ) -> Result<StatePartItems, StorageError> {
+        let shard_id = self.metrics_shard_id();
+        let (path_boundary_nodes, path_begin, path_end) =
+            state_trie.get_state_part_boundaries(part_id)?;
+        let PartialState::TrieValues(boundary_nodes) = path_boundary_nodes;
+
+        // 1. Extract all key-value pairs in state part from flat storage.
+        let values_read_timer = metrics::GET_STATE_PART_READ_FS_ELAPSED
+            .with_label_values(&[&shard_id.to_string()])
+            .start_timer();
+        let flat_state_entries: Vec<_> =
+            self.iter_flat_state_entries(path_begin, path_end)?.collect();
+        let values_read_duration = values_read_timer.stop_and_record();
+
+        // 2. Lookup Referenced values in State. Note that FlatStorage snapshots don't have State.
+        let lookup_values_timer = metrics::GET_STATE_PART_LOOKUP_REF_VALUES_ELAPSED
+            .with_label_values(&[&shard_id.to_string()])
+            .start_timer();
+        let mut value_ref_hashes = vec![];
+        let mut values_inlined: u64 = 0;
+        let mut items = Vec::with_capacity(flat_state_entries.len());
+        for (key, value) in flat_state_entries {
+            let value: TrieValue = match value {
+                FlatStateValue::Ref(value_ref) => {
+                    value_ref_hashes.push(value_ref.hash);
+                    state_trie.retrieve_value(&value_ref.hash, AccessOptions::DEFAULT)?.into()
+                }
+                FlatStateValue::Inlined(value) => {
+                    values_inlined += 1;
+                    value.into()
+                }
+            };
+            items.push((key, value));
+        }
+        let lookup_values_duration = lookup_values_timer.stop_and_record();
+
+        tracing::debug!(
+            target: "state-parts",
+            ?part_id,
+            values_ref = value_ref_hashes.len(),
+            %values_inlined,
+            boundary_nodes = boundary_nodes.len(),
+            ?values_read_duration,
+            ?lookup_values_duration,
+            "read state part items",
+        );
+        metrics::GET_STATE_PART_WITH_FS_VALUES_INLINED
+            .with_label_values(&[&shard_id.to_string()])
+            .inc_by(values_inlined);
+        metrics::GET_STATE_PART_WITH_FS_VALUES_REF
+            .with_label_values(&[&shard_id.to_string()])
+            .inc_by(value_ref_hashes.len() as u64);
+
+        Ok(StatePartItems { boundary_nodes, items, value_ref_hashes })
+    }
+
+    /// Creates the contents of a key-value state part (`StatePart::V2`) using the flat storage
+    /// for the key-value pairs. See `get_state_part_items_with_flat_storage`.
+    pub fn get_state_part_key_values_with_flat_storage(
+        &self,
+        part_id: StatePartId,
+        state_trie: &Trie,
+    ) -> Result<StatePartKeyValues, StorageError> {
+        let _span = tracing::debug_span!(
+            target: "state-parts",
+            "get_state_part_key_values_with_flat_storage",
+            part_idx = part_id.index,
+            num_parts = part_id.total)
+        .entered();
+        let StatePartItems { boundary_nodes, items, .. } =
+            self.get_state_part_items_with_flat_storage(part_id, state_trie)?;
+        Ok(StatePartKeyValues::new(boundary_nodes, items))
+    }
+
     /// Creates state part using only the flat storage (i.e. FlatState).
     ///
     /// * part_id - id of the state part, mainly for metrics.
@@ -164,101 +269,39 @@ impl Trie {
         part_id: StatePartId,
         state_trie: &Trie,
     ) -> Result<PartialState, StorageError> {
-        // If chunk view is missing us ShardId::max() as fake value for metrics.
-        let shard_id = self
-            .flat_storage_chunk_view
-            .as_ref()
-            .map_or_else(ShardId::max, |chunk_view| chunk_view.shard_uid().shard_id());
         let _span = tracing::debug_span!(
             target: "state-parts",
             "get_trie_nodes_for_part_with_flat_storage",
-            %shard_id,
             part_idx = part_id.index,
             num_parts = part_id.total)
         .entered();
+        let shard_id = self.metrics_shard_id();
         let _timer = metrics::GET_STATE_PART_NODES_WITH_FS_ELAPSED
             .with_label_values(&[&shard_id.to_string()])
             .start_timer();
-        // TODO(nikurt): Simplify. This is a long function with complex logic.
-
-        let (path_boundary_nodes, path_begin, path_end) =
-            state_trie.get_state_part_boundaries(part_id)?;
-
-        let PartialState::TrieValues(path_boundary_nodes) = path_boundary_nodes;
-
-        // 1. Extract all key-value pairs in state part from flat storage.
-        let values_read_timer = metrics::GET_STATE_PART_READ_FS_ELAPSED
-            .with_label_values(&[&shard_id.to_string()])
-            .start_timer();
-        let flat_state_iter = self.iter_flat_state_entries(path_begin, path_end)?;
-        let mut value_refs = vec![];
-        let mut values_inlined = 0;
-        let mut all_state_part_items: Vec<_> = flat_state_iter
-            .filter_map(|(k, v)| match v {
-                FlatStateValue::Ref(value_ref) => {
-                    value_refs.push((k, value_ref.hash));
-                    None
-                }
-                FlatStateValue::Inlined(value) => {
-                    values_inlined += 1;
-                    Some((k, Some(value)))
-                }
-            })
-            .collect::<Vec<_>>();
-        let values_read_duration = values_read_timer.stop_and_record();
-
-        // 2. Lookup Referenced values in State. Note that FlatStorage snapshots don't have State.
-        let lookup_values_timer = metrics::GET_STATE_PART_LOOKUP_REF_VALUES_ELAPSED
-            .with_label_values(&[&shard_id.to_string()])
-            .start_timer();
-        let looked_up_value_refs: Vec<_> = value_refs
-            .iter()
-            .map(|(k, hash)| {
-                Ok((
-                    k.clone(),
-                    Some(state_trie.retrieve_value(hash, AccessOptions::DEFAULT)?.to_vec()),
-                ))
-            })
-            .collect::<Result<_, StorageError>>()
-            .unwrap();
-        all_state_part_items.extend(looked_up_value_refs.iter().cloned());
-        let lookup_values_duration = lookup_values_timer.stop_and_record();
+        let StatePartItems { boundary_nodes, items, value_ref_hashes } =
+            self.get_state_part_items_with_flat_storage(part_id, state_trie)?;
+        let mut disk_read_hashes: HashSet<CryptoHash> =
+            boundary_nodes.iter().map(|node| hash(node)).collect();
+        disk_read_hashes.extend(value_ref_hashes);
 
         // 3. Create trie out of all key-value pairs.
         let local_trie_creation_timer = metrics::GET_STATE_PART_CREATE_TRIE_ELAPSED
             .with_label_values(&[&shard_id.to_string()])
             .start_timer();
-        let local_state_part_trie = Trie::new(
-            Arc::new(TrieMemoryPartialStorage::<false>::default()),
-            StateRoot::new(),
-            None,
-        );
-        let local_state_part_nodes = local_state_part_trie
-            .update(all_state_part_items.into_iter(), AccessOptions::DEFAULT)?
-            .insertions;
+        let local_state_part_nodes = Self::build_trie_nodes(items)?;
         let local_trie_creation_duration = local_trie_creation_timer.stop_and_record();
 
         // 4. Unite all nodes in memory, traverse trie based on them, return set of visited nodes.
         let final_part_creation_timer = metrics::GET_STATE_PART_COMBINE_ELAPSED
             .with_label_values(&[&shard_id.to_string()])
             .start_timer();
-        let boundary_nodes_storage: HashMap<_, _> =
-            path_boundary_nodes.iter().map(|entry| (hash(entry), entry.clone())).collect();
-        let mut disk_read_hashes: HashSet<_> = boundary_nodes_storage.keys().cloned().collect();
-        disk_read_hashes.extend(value_refs.iter().map(|(_, hash)| hash));
-        let mut all_nodes: HashMap<CryptoHash, Arc<[u8]>> = HashMap::new();
-        all_nodes.extend(boundary_nodes_storage);
-        all_nodes.extend(
-            local_state_part_nodes
-                .iter()
-                .map(|entry| (*entry.hash(), entry.payload().to_vec().into())),
-        );
-        let partial_storage = Arc::new(TrieMemoryPartialStorage::<true>::new(all_nodes));
-        let final_trie = Trie::new(Arc::clone(&partial_storage) as _, self.root, None);
-        final_trie.visit_nodes_for_state_part(part_id)?;
-        drop(final_trie);
-        let final_trie_storage = Arc::into_inner(partial_storage).unwrap();
-        let final_state_part_nodes = final_trie_storage.partial_state();
+        let final_state_part_nodes = Self::select_state_part_nodes(
+            &self.root,
+            part_id,
+            boundary_nodes,
+            local_state_part_nodes,
+        )?;
         let PartialState::TrieValues(trie_values) = &final_state_part_nodes;
         let final_part_creation_duration = final_part_creation_timer.stop_and_record();
 
@@ -269,23 +312,13 @@ impl Trie {
         tracing::debug!(
             target: "state-parts",
             ?part_id,
-            values_ref = value_refs.len(),
-            %values_inlined,
             %in_memory_created_nodes,
             %state_part_num_nodes,
-            ?values_read_duration,
-            ?lookup_values_duration,
             ?local_trie_creation_duration,
             ?final_part_creation_duration,
             "created state part",
         );
 
-        metrics::GET_STATE_PART_WITH_FS_VALUES_INLINED
-            .with_label_values(&[&shard_id.to_string()])
-            .inc_by(values_inlined);
-        metrics::GET_STATE_PART_WITH_FS_VALUES_REF
-            .with_label_values(&[&shard_id.to_string()])
-            .inc_by(value_refs.len() as u64);
         metrics::GET_STATE_PART_WITH_FS_NODES_FROM_DISK
             .with_label_values(&[&shard_id.to_string()])
             .inc_by(disk_read_hashes.len() as u64);
@@ -297,6 +330,90 @@ impl Trie {
             .inc_by(state_part_num_nodes as u64);
 
         Ok(final_state_part_nodes)
+    }
+
+    /// Returns the trie nodes and values of a trie that holds only `items`.
+    fn build_trie_nodes(
+        items: Vec<(Vec<u8>, TrieValue)>,
+    ) -> Result<Vec<TrieRefcountAddition>, StorageError> {
+        let trie = Trie::new(
+            Arc::new(TrieMemoryPartialStorage::<false>::default()),
+            StateRoot::new(),
+            None,
+        );
+        let changes = items.into_iter().map(|(key, value)| (key, Some(value.to_vec())));
+        Ok(trie.update(changes, AccessOptions::DEFAULT)?.insertions)
+    }
+
+    /// Returns the nodes of state part `part_id` under `state_root`: the trie nodes and values a
+    /// traversal of the part visits. They must be among `boundary_nodes` and `trie_nodes`, else
+    /// returns an error. Nodes that the traversal does not visit are dropped.
+    ///
+    /// `trie_nodes` come from a trie of only the part's key-value pairs. Its subtrees that lie
+    /// fully inside the part are the same as in the full trie. The traversal reaches them through
+    /// the boundary nodes, which hold the hashes of the subtrees outside the part.
+    fn select_state_part_nodes(
+        state_root: &StateRoot,
+        part_id: StatePartId,
+        boundary_nodes: Vec<TrieValue>,
+        trie_nodes: Vec<TrieRefcountAddition>,
+    ) -> Result<PartialState, StorageError> {
+        let mut all_nodes: HashMap<CryptoHash, Arc<[u8]>> =
+            boundary_nodes.into_iter().map(|node| (hash(&node), node)).collect();
+        all_nodes.extend(trie_nodes.iter().map(|entry| (*entry.hash(), entry.payload().into())));
+        let partial_storage = Arc::new(TrieMemoryPartialStorage::<true>::new(all_nodes));
+        let trie = Trie::new(Arc::clone(&partial_storage) as _, *state_root, None);
+        trie.visit_nodes_for_state_part(part_id)?;
+        drop(trie);
+        let partial_storage = Arc::into_inner(partial_storage).unwrap();
+        Ok(partial_storage.partial_state())
+    }
+
+    /// Rebuilds the trie nodes of a key-value state part (`StatePart::V2`). Returns the same
+    /// trie nodes and values that `StatePart::V1` has for the part, or an error if the part does
+    /// not prove its key-value pairs against `state_root`. So this also validates the part.
+    pub fn partial_state_from_key_values(
+        state_root: &StateRoot,
+        part_id: StatePartId,
+        key_values: StatePartKeyValues,
+    ) -> Result<PartialState, StatePartError> {
+        let (boundary_nodes, items) = key_values.into_items()?;
+        let trie_nodes = Self::build_trie_nodes(items)?;
+        Ok(Self::select_state_part_nodes(state_root, part_id, boundary_nodes, trie_nodes)?)
+    }
+
+    /// Returns the trie nodes and values of a state part of any version. Rebuilds the trie nodes
+    /// of a key-value part, see `partial_state_from_key_values`.
+    pub fn state_part_to_partial_state(
+        state_root: &StateRoot,
+        part_id: StatePartId,
+        part: &StatePart,
+    ) -> Result<PartialState, StatePartError> {
+        match part.to_contents()? {
+            StatePartContents::TrieNodes(partial_state) => Ok(partial_state),
+            StatePartContents::KeyValues(key_values) => {
+                Self::partial_state_from_key_values(state_root, part_id, key_values)
+            }
+        }
+    }
+
+    /// Validates a state part of any version for the given state root.
+    pub fn validate_state_part_of_any_version(
+        state_root: &StateRoot,
+        part_id: StatePartId,
+        part: &StatePart,
+    ) -> Result<(), StatePartError> {
+        match part.to_contents()? {
+            StatePartContents::TrieNodes(partial_state) => {
+                Ok(Self::validate_state_part(state_root, part_id, partial_state)?)
+            }
+            // Rebuilding visits the whole part from the state root and keeps only the visited
+            // nodes, which is what `validate_state_part` checks.
+            StatePartContents::KeyValues(key_values) => {
+                Self::partial_state_from_key_values(state_root, part_id, key_values)?;
+                Ok(())
+            }
+        }
     }
 
     /// Assume we lay out all trie nodes in dfs order visiting children after the parent.
@@ -502,7 +619,9 @@ mod tests {
     use crate::MissingTrieValue;
     use crate::MissingTrieValueContext;
     use crate::adapter::StoreUpdateAdapter;
-    use crate::test_utils::{TestTriesBuilder, gen_changes, test_populate_trie};
+    use crate::test_utils::{
+        TestTriesBuilder, gen_changes, gen_larger_changes, simplify_changes, test_populate_trie,
+    };
     use crate::trie::ops::iter::CrumbStatus;
     use crate::trie::trie_tests::merge_trie_changes;
     use crate::trie::{TrieRefcountAddition, ValueHandle};
@@ -1104,6 +1223,153 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Creates the key-value contents of every state part of a trie with flat storage, and
+    /// checks that each part rebuilds the trie nodes of a `StatePart::V1` for the same part.
+    #[test]
+    fn key_value_parts_rebuild_trie_node_parts() {
+        let mut rng = rand::thread_rng();
+        let shard_uid = ShardUId::single_shard();
+        let block_hash = CryptoHash::default();
+        for _ in 0..20 {
+            let tries = TestTriesBuilder::new().with_flat_storage(true).build();
+            let mut changes = gen_larger_changes(&mut rng, 50);
+            for (index, (_, value)) in changes.iter_mut().enumerate() {
+                match index % 7 {
+                    // Flat storage keeps big values by reference.
+                    0 => *value = Some(vec![7; 5000]),
+                    // Many keys have this value.
+                    1 => *value = Some(vec![1, 2, 3]),
+                    _ => {}
+                }
+            }
+            let state_root =
+                test_populate_trie(&tries, &Trie::EMPTY_ROOT, shard_uid, changes.clone());
+            let flat_changes = simplify_changes(&changes)
+                .into_iter()
+                .map(|(key, value)| (key, value.map(|value| FlatStateValue::on_disk(&value))));
+            let mut store_update = tries.store_update();
+            FlatStateChanges::from(flat_changes)
+                .apply_to_flat_state(&mut store_update.flat_store_update(), shard_uid);
+            store_update.commit();
+
+            let trie_without_flat = tries.get_view_trie_for_shard(shard_uid, state_root);
+            let flat_trie =
+                tries.get_trie_with_block_hash_for_shard(shard_uid, state_root, &block_hash, true);
+            let num_parts = rng.gen_range(1..10);
+            for part_idx in 0..num_parts {
+                let part_id = StatePartId::new(part_idx, num_parts);
+                let trie_nodes = trie_without_flat
+                    .get_trie_nodes_for_part_without_flat_storage(part_id)
+                    .unwrap();
+                let key_values = flat_trie
+                    .get_state_part_key_values_with_flat_storage(part_id, &trie_without_flat)
+                    .unwrap();
+                let part = StatePart::from_key_values(&key_values, 1);
+                let part = StatePart::from_bytes(part.to_bytes()).unwrap();
+                assert_eq!(
+                    Trie::state_part_to_partial_state(&state_root, part_id, &part).unwrap(),
+                    trie_nodes
+                );
+                Trie::validate_state_part_of_any_version(&state_root, part_id, &part).unwrap();
+                check_tampered_key_values(&mut rng, &state_root, part_id, key_values, &trie_nodes);
+            }
+        }
+    }
+
+    /// Changes a key-value state part the way a malicious peer could. The changed part must be
+    /// rejected, or must rebuild the same trie nodes as the original part.
+    fn check_tampered_key_values(
+        rng: &mut ThreadRng,
+        state_root: &StateRoot,
+        part_id: StatePartId,
+        key_values: StatePartKeyValues,
+        expected: &PartialState,
+    ) {
+        let (boundary_nodes, items) = key_values.into_items().unwrap();
+        // Changing or dropping a key whose value no other key has removes that value, which the
+        // receiver needs, so the part must be rejected. If another key has the value, and the
+        // key's trie node is a boundary node, the receiver ignores the change and still gets
+        // the right nodes.
+        let mut must_fail = vec![];
+        let unique_value_indices: Vec<usize> = (0..items.len())
+            .filter(|&index| {
+                items.iter().filter(|(_, value)| *value == items[index].1).count() == 1
+            })
+            .collect();
+        if let Some(&index) = unique_value_indices.choose(rng) {
+            let mut changed_value = items.clone();
+            let mut value = changed_value[index].1.to_vec();
+            value.push(0);
+            changed_value[index].1 = value.into();
+            must_fail.push(changed_value);
+            let mut dropped_key = items.clone();
+            dropped_key.remove(index);
+            must_fail.push(dropped_key);
+        }
+        for items in must_fail {
+            let part = StatePart::from_key_values(
+                &StatePartKeyValues::new(boundary_nodes.clone(), items),
+                1,
+            );
+            assert!(Trie::state_part_to_partial_state(state_root, part_id, &part).is_err());
+            assert!(Trie::validate_state_part_of_any_version(state_root, part_id, &part).is_err());
+        }
+
+        // A dropped boundary node can also be a node that the receiver rebuilds, and an added
+        // key can be outside the part.
+        let mut may_pass = vec![];
+        if !items.is_empty() {
+            let index = rng.gen_range(0..items.len());
+            let mut changed_value = items.clone();
+            changed_value[index].1 = Arc::from(&b"changed"[..]);
+            may_pass.push((boundary_nodes.clone(), changed_value));
+            let mut dropped_key = items.clone();
+            dropped_key.remove(index);
+            may_pass.push((boundary_nodes.clone(), dropped_key));
+        }
+        if !boundary_nodes.is_empty() {
+            let mut nodes = boundary_nodes.clone();
+            nodes.remove(rng.gen_range(0..nodes.len()));
+            may_pass.push((nodes, items.clone()));
+        }
+        let new_key: Vec<u8> = (0..rng.gen_range(1..5)).map(|_| rng.r#gen()).collect();
+        if let Err(position) = items.binary_search_by(|(key, _)| key.cmp(&new_key)) {
+            let mut added_key = items.clone();
+            added_key.insert(position, (new_key, Arc::from(&b"new"[..])));
+            may_pass.push((boundary_nodes, added_key));
+        }
+        for (nodes, items) in may_pass {
+            let part = StatePart::from_key_values(&StatePartKeyValues::new(nodes, items), 1);
+            if let Ok(partial_state) = Trie::state_part_to_partial_state(state_root, part_id, &part)
+            {
+                assert_eq!(&partial_state, expected);
+            }
+        }
+    }
+
+    /// The single state part of an empty trie has no keys and no boundary nodes.
+    #[test]
+    fn key_value_part_of_empty_trie() {
+        let tries = TestTriesBuilder::new().with_flat_storage(true).build();
+        let shard_uid = ShardUId::single_shard();
+        let trie = tries.get_view_trie_for_shard(shard_uid, Trie::EMPTY_ROOT);
+        let flat_trie = tries.get_trie_with_block_hash_for_shard(
+            shard_uid,
+            Trie::EMPTY_ROOT,
+            &CryptoHash::default(),
+            true,
+        );
+        let part_id = StatePartId::new(0, 1);
+        let key_values =
+            flat_trie.get_state_part_key_values_with_flat_storage(part_id, &trie).unwrap();
+        assert_eq!(key_values, StatePartKeyValues::new(vec![], vec![]));
+        let part = StatePart::from_key_values(&key_values, 1);
+        assert_eq!(
+            Trie::state_part_to_partial_state(&Trie::EMPTY_ROOT, part_id, &part).unwrap(),
+            PartialState::default()
+        );
     }
 
     /// Checks sanity of generating state part using flat storage.

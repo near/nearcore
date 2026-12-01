@@ -4,6 +4,8 @@
 
 ### Protocol Changes
 
+* Nightly: state parts can hold the key-value pairs of the part and the trie nodes on the part boundaries, not all trie nodes (`StatePart::V2`, protocol feature `KeyValueStateParts`). The node that receives a part rebuilds the other trie nodes from the pairs and checks them against the state root as before. On mainnet state this makes parts about 3x smaller. Nodes create such parts only for a sync hash whose epoch has the new protocol version.
+
 ### Non-protocol Changes
 
 * Raised the minimum supported Rust version to 1.100.0. Building `nearcore` from source now requires a Rust 1.100.0 toolchain.

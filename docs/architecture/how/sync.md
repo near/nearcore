@@ -256,6 +256,22 @@ State sync also downloads the sync hash block, its previous block, and extra
 blocks for incoming receipts. The node validates each block before it saves it.
 If the block hash or signature is invalid, the node bans the peer that sent it.
 
+A state part holds the part of the trie between two boundary keys. The
+boundaries split the trie by the memory usage that the trie nodes record, so
+the receiver can compute them from the state root and the nodes on the paths
+to the boundaries. A part comes in one of these formats:
+
+* `StatePart::V1`: all trie nodes and values of the part, zstd-compressed.
+* `StatePart::V2` (protocol feature `KeyValueStateParts`): the key-value pairs
+  of the part, each distinct value once, and the trie nodes on the paths to the
+  two boundaries with their left siblings, zstd-compressed. The receiver
+  rebuilds the other trie nodes from the pairs, the same way the node that
+  creates the part does from flat storage. Then it checks the nodes against the
+  state root and applies them as a `V1` part. Half of the bytes of a `V1` part
+  are child hashes, which do not compress, so a `V2` part is about 3x smaller.
+  A node creates `V2` parts for a sync hash whose epoch has the protocol
+  version of this feature, so every node that can request them can read them.
+
 State parts are limited in size and entry count. The chunk headers in the state
 header must be at the requested shard's index in their block. Receipt proofs in
 the state header must have a `from_shard_id` whose shard index matches their

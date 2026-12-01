@@ -31,14 +31,19 @@ use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::epoch_ids_since_genesis;
 use crate::utils::execution::{assert_caught_up_shards_applied, assert_execution_kept_up};
 use crate::utils::transactions::{execute_money_transfers, make_accounts};
+use assert_matches::assert_matches;
 use near_async::messaging::Handler;
 use near_async::time::Duration;
 use near_chain::ChainStoreAccess;
+use near_chain::types::StatePartValidationResult;
 use near_chain_configs::TrackedShardsConfig;
-use near_network::client::{StateRequestHeader, StateRequestResponse};
+use near_network::client::{
+    StatePartOrHeader, StateRequestHeader, StateRequestPart, StateRequestResponse,
+};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::{ShardLayout, ShardUId};
+use near_primitives::state_part::{StatePart, StatePartId};
 use near_primitives::types::{AccountId, Balance, BlockHeight, BlockHeightDelta, ShardId};
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use std::collections::HashMap;
@@ -778,6 +783,56 @@ fn test_state_request() {
     assert_execution_kept_up(&env);
     assert_caught_up_shards_applied(&env);
     assert_certification_kept_up(&env);
+}
+
+// A node serves a state part in the format of the sync hash's protocol version: key-value
+// pairs with `KeyValueStateParts`, trie nodes without it. Another node validates the part.
+#[test]
+fn test_state_request_part_format() {
+    init_test_logger();
+    let accounts = make_accounts(10);
+    let mut env = TestLoopBuilder::new()
+        .epoch_length(EPOCH_LENGTH)
+        .shard_layout(ShardLayout::multi_shard_custom(get_boundary_accounts(1), 1))
+        .validators(2, 0)
+        .add_user_accounts(&accounts, INITIAL_USER_BALANCE)
+        .build();
+    // The node serves parts from the state snapshot it takes after the sync hash, so retry
+    // until the snapshot is there.
+    let shard_id = ShardId::new(0);
+    let mut attempts = 0;
+    let (header, response) = loop {
+        let sync_hash = await_sync_hash(&mut env);
+        let state_request_handle = env.node_datas[0].state_request_sender.actor_handle();
+        let state_request = env.test_loop.data.get_mut(&state_request_handle);
+        let header = state_request.handle(StateRequestHeader { shard_id, sync_hash });
+        let part = state_request.handle(StateRequestPart { shard_id, sync_hash, part_idx: 0 });
+        if let (
+            StateRequestResponse::Respond(StatePartOrHeader(header)),
+            StateRequestResponse::Respond(StatePartOrHeader(part)),
+        ) = (header, part)
+        {
+            break (header.take_state_response().take_header().unwrap(), part);
+        }
+        attempts += 1;
+        assert!(attempts < 10, "no state part");
+        env.test_loop.run_for(Duration::milliseconds(300));
+    };
+    let (_, part) = response.take_state_response().take_part().unwrap();
+    if ProtocolFeature::KeyValueStateParts.enabled(PROTOCOL_VERSION) {
+        assert_matches!(part, StatePart::V2(_));
+    } else {
+        assert_matches!(part, StatePart::V1(_));
+    }
+
+    let part_id = StatePartId::new(0, header.num_state_parts());
+    let validation = env.node(1).client().runtime_adapter.validate_state_part(
+        shard_id,
+        &header.synced_state_root(),
+        part_id,
+        &part,
+    );
+    assert_matches!(validation, StatePartValidationResult::Valid);
 }
 
 // State sync during protocol upgrade. Starts at PROTOCOL_VERSION - 1, and the chain

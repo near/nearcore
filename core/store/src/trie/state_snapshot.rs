@@ -9,7 +9,7 @@ use near_primitives::errors::StorageError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::state::PartialState;
-use near_primitives::state_part::StatePartId;
+use near_primitives::state_part::{StatePartId, StatePartKeyValues};
 use near_primitives::types::ShardIndex;
 use near_primitives::types::StateRoot;
 use std::error::Error;
@@ -207,6 +207,35 @@ impl ShardTries {
         part_id: StatePartId,
         state_trie: Trie,
     ) -> Result<PartialState, SnapshotError> {
+        self.with_snapshot_trie(shard_uid, state_root, block_hash, |snapshot_trie| {
+            snapshot_trie.get_trie_nodes_for_part_with_flat_storage(part_id, &state_trie)
+        })
+    }
+
+    /// Like `get_trie_nodes_for_part_from_snapshot`, but returns the contents of a key-value
+    /// state part (`StatePart::V2`).
+    pub fn get_state_part_key_values_from_snapshot(
+        &self,
+        shard_uid: ShardUId,
+        state_root: &StateRoot,
+        block_hash: &CryptoHash,
+        part_id: StatePartId,
+        state_trie: Trie,
+    ) -> Result<StatePartKeyValues, SnapshotError> {
+        self.with_snapshot_trie(shard_uid, state_root, block_hash, |snapshot_trie| {
+            snapshot_trie.get_state_part_key_values_with_flat_storage(part_id, &state_trie)
+        })
+    }
+
+    /// Calls `f` with a trie at `state_root` that reads flat storage from the state snapshot
+    /// at `block_hash`.
+    fn with_snapshot_trie<T>(
+        &self,
+        shard_uid: ShardUId,
+        state_root: &StateRoot,
+        block_hash: &CryptoHash,
+        f: impl FnOnce(&Trie) -> Result<T, StorageError>,
+    ) -> Result<T, SnapshotError> {
         let guard = self.state_snapshot().try_read().ok_or(SnapshotError::LockWouldBlock)?;
         let data = guard.as_ref().ok_or(SnapshotError::SnapshotNotFound(*block_hash))?;
         if &data.snapshot_hash != block_hash {
@@ -220,9 +249,7 @@ impl ShardTries {
         let flat_storage_chunk_view = data.flat_storage_manager.chunk_view(shard_uid, *block_hash);
 
         let snapshot_trie = Trie::new(storage, *state_root, flat_storage_chunk_view);
-        snapshot_trie
-            .get_trie_nodes_for_part_with_flat_storage(part_id, &state_trie)
-            .map_err(SnapshotError::Storage)
+        f(&snapshot_trie).map_err(SnapshotError::Storage)
     }
 
     /// The block the current snapshot sits at and the shards it covers, if one exists. Also

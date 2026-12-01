@@ -2,12 +2,13 @@ use crate::epoch_info::iterate_and_filter;
 use borsh::BorshSerialize;
 use near_chain::state_snapshot_actor::snapshot_hash_for_sync_hash;
 use near_chain::{Chain, ChainGenesis, ChainStoreAccess, DoomslugThresholdMode};
-use near_chain_configs::ExternalStorageLocation;
+use near_chain_configs::{DEFAULT_STATE_PARTS_COMPRESSION_LEVEL, ExternalStorageLocation};
 use near_client::sync::external::{
     StateFileType, StateSyncConnection, download_and_apply_state_parts_sequentially,
     external_storage_location, list_state_parts,
 };
 use near_epoch_manager::EpochManager;
+use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_external_storage::S3AccessConfig;
 use near_primitives::epoch_info::EpochInfo;
@@ -31,6 +32,18 @@ pub(crate) enum LoadAction {
     Apply,
     Print,
     Validate,
+}
+
+/// Format of the state parts to dump.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
+pub(crate) enum StatePartFormat {
+    /// The format the protocol version of the epoch asks for, as a node creates it.
+    #[default]
+    Protocol,
+    /// All trie nodes of the part (`StatePart::V1`).
+    TrieNodes,
+    /// Key-value pairs and boundary trie nodes (`StatePart::V2`).
+    KeyValues,
 }
 
 #[derive(clap::Subcommand, Debug, Clone)]
@@ -70,6 +83,9 @@ pub(crate) enum StatePartsSubCommand {
         /// Location of a file with write permissions to the bucket.
         #[clap(long)]
         credentials_file: Option<PathBuf>,
+        /// Format of the dumped parts.
+        #[clap(value_enum, long, default_value_t)]
+        format: StatePartFormat,
         /// Select an epoch to work on.
         #[clap(subcommand)]
         epoch_selection: EpochSelection,
@@ -172,6 +188,7 @@ impl StatePartsSubCommand {
                     dump_header,
                     epoch_selection,
                     credentials_file,
+                    format,
                 } => {
                     let external = create_state_sync_connection(
                         root_dir,
@@ -187,6 +204,7 @@ impl StatePartsSubCommand {
                         part_from,
                         part_to,
                         dump_header,
+                        format,
                         &chain,
                         chain_id,
                         store,
@@ -404,7 +422,9 @@ async fn load_state_parts(
                         tracing::info!(target: "state-parts", part_idx, part_length, elapsed_sec = timer.elapsed().as_secs_f64(), "validated a state part");
                     }
                     LoadAction::Print => {
-                        let trie_nodes = part.to_partial_state().unwrap();
+                        let part_id = StatePartId::new(part_idx, num_parts);
+                        let trie_nodes =
+                            Trie::state_part_to_partial_state(&state_root, part_id, &part).unwrap();
                         print_state_part(
                             &state_root,
                             StatePartId::new(part_idx, num_parts),
@@ -438,6 +458,7 @@ async fn dump_state_parts(
     state_part_index_from: Option<StatePartIndex>,
     state_part_index_to: Option<StatePartIndex>,
     dump_header: bool,
+    format: StatePartFormat,
     chain: &Chain,
     chain_id: &str,
     store: Store,
@@ -494,15 +515,48 @@ async fn dump_state_parts(
     // dump parts
     for part_idx in state_part_indices {
         let timer = Instant::now();
-        let state_part = chain
-            .runtime_adapter
-            .obtain_state_part(
-                shard_id,
-                &snapshot_hash,
-                &state_root,
-                StatePartId::new(part_idx, num_parts),
-            )
-            .unwrap();
+        let part_id = StatePartId::new(part_idx, num_parts);
+        let state_part = match format {
+            StatePartFormat::Protocol => chain
+                .runtime_adapter
+                .obtain_state_part(shard_id, &snapshot_hash, &state_root, part_id)
+                .unwrap(),
+            StatePartFormat::TrieNodes | StatePartFormat::KeyValues => {
+                let shard_uid =
+                    shard_id_to_uid(chain.epoch_manager.as_ref(), shard_id, &epoch_id).unwrap();
+                let tries = chain.runtime_adapter.get_tries();
+                let state_trie = tries.get_trie_with_block_hash_for_shard(
+                    shard_uid,
+                    state_root,
+                    &snapshot_hash,
+                    true,
+                );
+                let compression_lvl = DEFAULT_STATE_PARTS_COMPRESSION_LEVEL;
+                if matches!(format, StatePartFormat::KeyValues) {
+                    let key_values = tries
+                        .get_state_part_key_values_from_snapshot(
+                            shard_uid,
+                            &state_root,
+                            &snapshot_hash,
+                            part_id,
+                            state_trie,
+                        )
+                        .unwrap();
+                    StatePart::from_key_values(&key_values, compression_lvl)
+                } else {
+                    let partial_state = tries
+                        .get_trie_nodes_for_part_from_snapshot(
+                            shard_uid,
+                            &state_root,
+                            &snapshot_hash,
+                            part_id,
+                            state_trie,
+                        )
+                        .unwrap();
+                    StatePart::from_partial_state(partial_state, compression_lvl)
+                }
+            }
+        };
 
         let file_type = StateFileType::StatePart { part_idx, num_parts };
         let location = external_storage_location(
@@ -516,7 +570,8 @@ async fn dump_state_parts(
         external.put_file(file_type, &bytes, shard_id, &location).await.unwrap();
         // part_storage.write(&state_part, part_id, num_parts);
         let elapsed_sec = timer.elapsed().as_secs_f64();
-        let trie_nodes = state_part.to_partial_state().unwrap();
+        let trie_nodes =
+            Trie::state_part_to_partial_state(&state_root, part_id, &state_part).unwrap();
         let first_state_record = get_first_state_record(&state_root, trie_nodes);
         tracing::info!(
             target: "state-parts",
