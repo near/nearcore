@@ -51,10 +51,14 @@ macro_rules! run_testnet_test {
             .expect("Failed to create Tokio runtime");
         let _guard = rt.enter();
         let mut nodes = create_thread_nodes_rpc();
+        // A stopped node closes its database asynchronously. The node
+        // directories are kept until all databases are closed.
+        let dirs: Vec<_> = nodes.iter().map(|node| node.dir.clone()).collect();
         let node = nodes.remove(0);
         $f(node);
         drop(nodes);
         near_store::db::RocksDB::block_until_all_instances_are_dropped();
+        drop(dirs);
     };
 }
 
