@@ -1324,12 +1324,13 @@ impl<'a> ChainStoreUpdate<'a> {
     fn gc_outcomes(&mut self, block: &Block) {
         let block_hash = block.hash();
         let store_update = self.store().store_update();
-        for chunk_header in block.chunks().iter_new() {
-            // It is ok to use the shard id from the header because it is a new
-            // chunk. An old chunk may have the shard id from the parent shard.
-            let shard_id = chunk_header.shard_id();
-            let outcome_ids =
-                self.chain_store().get_outcomes_by_block_hash_and_shard_id(block_hash, shard_id);
+        // Scan by block hash, not by the block's new chunks: SPICE also writes outcomes for a
+        // shard whose chunk is missing from the block.
+        let outcome_rows: Vec<(Box<[u8]>, Vec<CryptoHash>)> = self
+            .store()
+            .iter_prefix_ser::<Vec<CryptoHash>>(DBCol::OutcomeIds, block_hash.as_ref())
+            .collect();
+        for (outcome_ids_key, outcome_ids) in outcome_rows {
             for outcome_id in outcome_ids {
                 let key = get_outcome_id_block_hash(&outcome_id, block_hash);
                 self.gc_col(DBCol::TransactionResultForBlock, &key);
@@ -1339,7 +1340,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     self.gc_col(DBCol::ExternalCallTransactions, &key);
                 }
             }
-            self.gc_col(DBCol::OutcomeIds, &get_block_shard_id(block_hash, shard_id));
+            self.gc_col(DBCol::OutcomeIds, &outcome_ids_key);
         }
         self.merge(store_update);
     }
