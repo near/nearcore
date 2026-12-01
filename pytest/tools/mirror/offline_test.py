@@ -555,10 +555,8 @@ def wait_for_flat_head(node, target_height):
     """
     metrics = utils.MetricsTracker(node)
     for _ in utils.poll_blocks(node, timeout=mirror_utils.TIMEOUT):
-        flat_heads = [
-            int(value) for _, value in metrics.get_metric_all_values(
-                'near_flat_storage_head_height')
-        ]
+        samples = metrics.get_metric_all_values('near_flat_storage_head_height')
+        flat_heads = [int(value) for _, value in samples]
         logger.info(f'flat heads {flat_heads}, waiting for {target_height}')
         if flat_heads and min(flat_heads) >= target_height:
             return
