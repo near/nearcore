@@ -340,7 +340,7 @@ fn test_last_two_blocks_of_epoch_carry_approvals_of_next_epoch() {
             stake.checked_add(Balance::from_near(1)).unwrap(),
         )
         // Keep every block so the whole chain can be checked at the end.
-        .gc_num_epochs_to_keep(num_epochs + 1)
+        .gc_num_epochs_to_keep(num_epochs as u64 + 1)
         .build();
 
     // Apply: run while the runner rotates the validators every epoch.
