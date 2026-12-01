@@ -1,6 +1,6 @@
 name: CI
 
-#cspell:ignore endgroup etime ppid
+#cspell:ignore endgroup etime ppid memsize ncpu pagesize swapouts
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -30,6 +30,12 @@ jobs:
             os: warp-ubuntu-2404-x64-16x
             type: stable
             run_on_pr: true
+          - name: Linux -j32
+            id: linux-j32
+            os: warp-ubuntu-2404-x64-16x
+            type: stable
+            run_on_pr: true
+            build_jobs: 32
           # TODO(spice): Once the feature is close to release make it part of nightly.
           - name: Linux Spice
             id: linux-spice
@@ -45,7 +51,19 @@ jobs:
             id: macos
             os: warp-macos-latest-arm64-6x
             type: stable
-            run_on_pr: false
+            run_on_pr: true
+          - name: MacOS -j12
+            id: macos-j12
+            os: warp-macos-latest-arm64-6x
+            type: stable
+            run_on_pr: true
+            build_jobs: 12
+          - name: MacOS -j18
+            id: macos-j18
+            os: warp-macos-latest-arm64-6x
+            type: stable
+            run_on_pr: true
+            build_jobs: 18
     timeout-minutes: 90
     permissions:
       contents: "read"
@@ -72,8 +90,47 @@ jobs:
         # The slowest healthy run of this step takes ~31 minutes (macOS). Fail
         # before the merge queue's 60 minute limit removes the whole group.
         timeout-minutes: 45
+        env:
+          BUILD_JOBS: ${{ matrix.build_jobs }}
         run: |
-          mkdir -p coverage/codecov
+          mkdir -p coverage/codecov build-stats
+          # sccache leaves CARGO_BUILD_* out of its cache key, so this does not
+          # cold the cache.
+          if [ -n "$BUILD_JOBS" ]; then
+            export CARGO_BUILD_JOBS="$BUILD_JOBS"
+          fi
+          echo "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-default}"
+          if [ "$RUNNER_OS" = macOS ]; then
+            sysctl hw.memsize hw.ncpu
+          else
+            nproc
+            free -m
+          fi
+          # Memory sampler, one line every 5 s: total RSS and count of rustc
+          # processes, free memory, compressed memory and cumulative swapouts
+          # (macOS) or the 10 s memory pressure average (Linux), load average.
+          (
+            if [ "$RUNNER_OS" = macOS ]; then
+              page_size=$(sysctl -n hw.pagesize)
+            fi
+            while sleep 5; do
+              rustc=$(ps -axo rss=,comm= | awk '/rustc/ {s += $1; n++} END {printf "rustc_mb=%d rustc_n=%d", s / 1024, n}')
+              if [ "$RUNNER_OS" = macOS ]; then
+                mem=$(vm_stat | tr -d . | awk -v ps="$page_size" '
+                  /^Pages free:/ {f = $3}
+                  /^Pages occupied by compressor:/ {c = $5}
+                  /^Swapouts:/ {s = $2}
+                  END {printf "free_mb=%d compressor_mb=%d swapouts=%d", f * ps / 1048576, c * ps / 1048576, s}')
+              else
+                mem=$(awk '/^MemAvailable:/ {printf "free_mb=%d", $2 / 1024}' /proc/meminfo)
+                psi=$(awk '/^some/ {split($2, a, "="); print a[2]}' /proc/pressure/memory 2> /dev/null)
+                mem="$mem psi10=${psi:-n/a}"
+              fi
+              load=$(uptime | sed 's/.*load averages*: *//; s/,//g' | tr ' ' '/')
+              echo "$(date +%T) $rustc $mem load=$load"
+            done
+          ) > build-stats/mem.log 2>&1 &
+          sampler=$!
           # If the step is still running after 35 minutes it is most likely
           # stuck. Dump the process tree, and on macOS the stacks of the test
           # processes, before the timeout above kills everything.
@@ -91,9 +148,51 @@ jobs:
             fi
           ) &
           watchdog=$!
-          just codecov-ci "nextest-slow ${{ matrix.type }}"
+          status=0
+          just codecov-ci "nextest-slow ${{ matrix.type }} --timings" || status=$?
           pkill -P "$watchdog" || true
           kill "$watchdog" || true
+          kill "$sampler" || true
+          echo "::group::Memory samples"
+          cat build-stats/mem.log
+          echo "::endgroup::"
+          # Summary over the samples taken while rustc was running, i.e. the
+          # build.
+          awk '
+            {
+              delete f
+              for (i = 2; i <= NF; i++) {
+                split($i, kv, "=")
+                f[kv[1]] = kv[2] + 0
+              }
+              if (f["rustc_n"] == 0) next
+              n++
+              if (f["rustc_mb"] > max_mb) max_mb = f["rustc_mb"]
+              if (f["rustc_n"] > max_n) max_n = f["rustc_n"]
+              if (n == 1 || f["free_mb"] < min_free) min_free = f["free_mb"]
+              if (f["compressor_mb"] > max_compressor) max_compressor = f["compressor_mb"]
+              if (f["psi10"] > max_psi) max_psi = f["psi10"]
+              if (n == 1) first_swap = f["swapouts"]
+              last_swap = f["swapouts"]
+            }
+            END {
+              printf "build samples %d, peak rustc RSS %d MB, peak rustc processes %d, min free %d MB",
+                n, max_mb, max_n, min_free
+              if (ENVIRON["RUNNER_OS"] == "macOS")
+                printf ", peak compressor %d MB, swapouts %d", max_compressor, last_swap - first_swap
+              else
+                printf ", peak memory pressure avg10 %.2f", max_psi
+              printf "\n"
+            }
+          ' build-stats/mem.log | tee build-stats/summary.txt
+          cp target/cargo-timings/cargo-timing.html build-stats/ || true
+          exit "$status"
+
+      - if: always() && (github.event_name != 'pull_request' || matrix.run_on_pr)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-stats-${{ matrix.id }}-attempt-${{ github.run_attempt }}
+          path: build-stats
 
       # Upload the coverage files
       - if: github.event_name != 'pull_request' || matrix.run_on_pr
