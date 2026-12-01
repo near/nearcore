@@ -1,13 +1,15 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
 use crate::setup::network_rules::NetworkRequestsMatcher;
-use crate::tests::sync::state_sync::assert_state_synced_for_reassigned_shard;
-use crate::utils::account::{create_account_ids, create_validator_ids, rpc_account_id};
+use crate::utils::account::{
+    create_account_id, create_account_ids, create_validator_ids, rpc_account_id,
+};
 use crate::utils::node::TestLoopNode;
 use crate::utils::sharding::get_tracked_shards;
 use crate::utils::transactions::execute_money_transfers;
 use itertools::Itertools;
 use near_async::time::Duration;
+use near_chain_configs::TrackedShardsConfig;
 use near_chain_configs::test_genesis::ValidatorsSpec;
 use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
@@ -146,13 +148,12 @@ fn test_switch_between_memtries_and_disk_tries_on_restart() {
 }
 
 #[test]
-fn test_switch_between_memtries_and_disk_tries_with_shard_shuffling() {
+fn test_switch_between_memtries_and_disk_tries_with_state_sync() {
     init_test_logger();
 
-    // Setup: four validators track one shard each, and chunk producers are
-    // shuffled every epoch, so a validator state-syncs the shard it gets next.
-    // The RPC node tracks all shards and sends the transfers.
-    let validators = create_validator_ids(4);
+    // Setup: four validators produce the chain, and the RPC node sends the
+    // transfers. The tracker node tracks one shard per epoch, a different one
+    // each epoch, so it state-syncs a new shard every epoch.
     let users = create_account_ids([
         "account0", "account1", "account2", "account3", "account4", "account5", "account6",
         "account7",
@@ -160,54 +161,71 @@ fn test_switch_between_memtries_and_disk_tries_with_shard_shuffling() {
     // Two users in each shard, so every shard gets transfers. Each user sends to
     // the next one, so half of the transfers cross shards.
     let boundary_accounts = create_account_ids(["account2", "account4", "account6"]).to_vec();
+    let shard_layout = ShardLayout::multi_shard_custom(boundary_accounts, 1);
+    let schedule = shard_layout.shard_ids().map(|shard_id| vec![shard_id]).collect_vec();
     let initial_balance = Balance::from_near(1_000_000);
     let mut env = TestLoopBuilder::new()
-        .shard_layout(ShardLayout::multi_shard_custom(boundary_accounts, 1))
+        .shard_layout(shard_layout)
         .epoch_length(10)
-        .validators(validators.len(), 0)
-        .shuffle_shard_assignment_for_chunk_producers(true)
+        .validators(4, 0)
         .enable_rpc()
         .add_user_accounts(&users, initial_balance)
         .build();
+    let tracker = create_account_id("tracker");
+    let tracker_state = env
+        .node_state_builder()
+        .account_id(&tracker)
+        .config_modifier(move |config| {
+            config.tracked_shards_config = TrackedShardsConfig::Schedule(schedule.clone());
+        })
+        .build();
+    env.add_node("tracker", tracker_state);
     let mut expected_balances: HashMap<AccountId, Balance> =
         users.iter().map(|user| (user.clone(), initial_balance)).collect();
 
-    // Apply: one epoch with memtries.
-    transfer_and_check_balances(&mut env, &[rpc_account_id()], &users, &mut expected_balances);
-    env.rpc_runner().run_until_new_epoch();
-
-    // Apply: validator0 and validator1 switch to disk tries for three epochs.
-    // Each of them must state-sync a newly assigned shard.
-    let disk_validators = &validators[..2];
-    for validator in disk_validators {
-        restart_with_store_config(&mut env, validator, disk_tries);
-    }
-    let start_height = env.rpc_node().head().height;
-    for _ in 0..3 {
+    // Apply: two epochs with memtries, so the tracker catches up with the chain.
+    for _ in 0..2 {
         transfer_and_check_balances(&mut env, &[rpc_account_id()], &users, &mut expected_balances);
         env.rpc_runner().run_until_new_epoch();
-        for validator in disk_validators {
-            check_tracked_shards_use_memtries(&env, validator, false);
-        }
     }
-    let synced = assert_state_synced_for_reassigned_shard(&env, disk_validators, start_height);
-    assert_eq!(synced, [0, 1], "not every validator state-synced on disk tries");
 
-    // Apply: validator0 and validator1 switch back to memtries for three
-    // epochs. Each of them must state-sync a newly assigned shard again.
-    for validator in disk_validators {
-        restart_with_store_config(&mut env, validator, memtries);
-    }
-    let start_height = env.rpc_node().head().height;
+    // Apply: the tracker switches to disk tries for three epochs.
+    restart_with_store_config(&mut env, &tracker, disk_tries);
+    let mut previous_shard = None;
     for _ in 0..3 {
-        transfer_and_check_balances(&mut env, &[rpc_account_id()], &users, &mut expected_balances);
         env.rpc_runner().run_until_new_epoch();
-        for validator in disk_validators {
-            check_tracked_shards_use_memtries(&env, validator, true);
-        }
+        transfer_and_check_balances(&mut env, &[rpc_account_id()], &users, &mut expected_balances);
+        let shard_uid = check_tracked_shard_state(&env, &tracker);
+        assert_ne!(Some(shard_uid), previous_shard, "the tracker did not switch shards");
+        previous_shard = Some(shard_uid);
+        check_tracked_shards_use_memtries(&env, &tracker, false);
     }
-    let synced = assert_state_synced_for_reassigned_shard(&env, disk_validators, start_height);
-    assert_eq!(synced, [0, 1], "not every validator state-synced on memtries");
+
+    // Apply: the tracker switches back to memtries for three epochs.
+    restart_with_store_config(&mut env, &tracker, memtries);
+    for _ in 0..3 {
+        env.rpc_runner().run_until_new_epoch();
+        transfer_and_check_balances(&mut env, &[rpc_account_id()], &users, &mut expected_balances);
+        let shard_uid = check_tracked_shard_state(&env, &tracker);
+        assert_ne!(Some(shard_uid), previous_shard, "the tracker did not switch shards");
+        previous_shard = Some(shard_uid);
+        check_tracked_shards_use_memtries(&env, &tracker, true);
+    }
+}
+
+/// Checks that `account_id` tracks one shard at its last executed block and has
+/// the same state root for it as the RPC node. Returns that shard.
+fn check_tracked_shard_state(env: &TestLoopEnv, account_id: &AccountId) -> ShardUId {
+    let node = env.node_for_account(account_id);
+    let executed = node.last_executed().last_block_hash;
+    let [shard_uid] = get_tracked_shards(node.client(), &executed)[..] else {
+        panic!("{account_id} does not track exactly one shard");
+    };
+    let state_root = |node: &TestLoopNode| {
+        *node.client().chain.get_chunk_extra(&executed, &shard_uid).unwrap().state_root()
+    };
+    assert_eq!(state_root(&node), state_root(&env.rpc_node()), "state of {shard_uid}");
+    shard_uid
 }
 
 fn check_tracked_shards_use_memtries(env: &TestLoopEnv, account_id: &AccountId, expected: bool) {

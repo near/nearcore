@@ -215,7 +215,7 @@ fn slow_test_early_kickout_state_sync_shuffling() {
 
     // Reaching 40 blocks already implies state sync worked; these make it explicit.
     assert_shard_shuffling_happened(&env, &clients);
-    let state_synced = assert_state_synced_for_reassigned_shard(&env, &clients, 0);
+    let state_synced = assert_state_synced_for_reassigned_shard(&env, &clients);
     tracing::info!(target: "test", ?state_synced, "validators that state-synced a reassigned shard");
 
     for idx in 0..clients.len() {
