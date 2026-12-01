@@ -431,8 +431,9 @@ def send_gas_key_transfers(node, gas_key, query_pk, num_txs, receiver_id,
     for ML-DSA-65.
     """
     nonces = get_gas_key_nonces(node, gas_key.account_id, query_pk)
+    # gas_key.pk, not query_pk: for ML-DSA-65 it is the short key handle.
     assert nonces is not None and len(nonces) >= num_txs, \
-        f'expected at least {num_txs} nonces for {query_pk}, got {nonces}'
+        f'expected at least {num_txs} nonces for {gas_key.pk}, got {nonces}'
     for nonce_index in range(num_txs):
         send_gas_key_transfer(node, gas_key, receiver_id, amount,
                               nonces[nonce_index] + 1, nonce_index, block_hash)
@@ -440,6 +441,8 @@ def send_gas_key_transfers(node, gas_key, query_pk, num_txs, receiver_id,
 
 def get_gas_key_nonces(node, account_id, public_key):
     """Query gas key nonces via RPC. Returns list of nonces or None on error."""
+    # An ML-DSA-65 public key is about 2600 characters, so log only its start.
+    short_pk = public_key[:60]
     try:
         res = node.json_rpc(
             'query', {
@@ -450,9 +453,12 @@ def get_gas_key_nonces(node, account_id, public_key):
             })
     except Exception as e:
         logger.warning(
-            f'get_gas_key_nonces failed for {account_id} {public_key}: {e}')
+            f'get_gas_key_nonces failed for {account_id} {short_pk}: {e}')
         return None
-    if 'error' in res or 'error' in res.get('result', {}):
+    error = res.get('error') or res.get('result', {}).get('error')
+    if error:
+        logger.warning(f'get_gas_key_nonces error for {account_id} {short_pk}: '
+                       f'{str(error)[:300]}')
         return None
     return res['result'].get('nonces')
 
