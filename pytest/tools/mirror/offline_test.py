@@ -307,19 +307,20 @@ class GasKeyTest(MirrorTestCase):
         self._block_count += 1
         if self._transfers_sent or self._block_count <= 10:
             return
-        # Gas key V1 tx nonces are uniquely identified by the (nonce, nonce_index)
-        # pair, so reusing the same nonce value across different nonce_index slots
-        # is valid. The * 1000000 + 1 ensures the nonce exceeds the current
-        # access key nonce so the transaction is accepted.
+        # A key created at height h starts its nonces near h * 1000000, so read
+        # the current nonce of each index instead of deriving one from a counter.
         for gas_key, num_nonces, recipient in [
             (self.gas_key_1, self.num_nonces_1, self.gk1_recipient),
             (self.gas_key_2, self.num_nonces_2, self.gk2_recipient),
         ]:
-            for nonce_index in range(num_nonces):
+            nonces = mirror_utils.get_gas_key_nonces(ctx.node, 'test0',
+                                                     gas_key.pk)
+            assert nonces is not None and len(nonces) == num_nonces, \
+                f'expected {num_nonces} nonces for {gas_key.pk}, got {nonces}'
+            for nonce_index, nonce in enumerate(nonces):
                 mirror_utils.send_gas_key_transfer(ctx.node, gas_key,
                                                    recipient.account_id(),
-                                                   10**24,
-                                                   ctx.nonce * 1000000 + 1,
+                                                   10**24, nonce + 1,
                                                    nonce_index, ctx.bhash)
         self._transfers_sent = True
 
