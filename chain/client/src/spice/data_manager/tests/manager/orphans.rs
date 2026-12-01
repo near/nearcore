@@ -1,6 +1,6 @@
 use super::*;
 use crate::spice::data_manager::orphans::{
-    MAX_PARKED_BYTES_PER_SENDER, PARKED_BLOCK_MAX_AGE, PARKED_MESSAGE_CHARGE,
+    PARKED_BLOCK_MAX_AGE, PARKED_MESSAGE_CHARGE, sender_budget,
 };
 use near_primitives::epoch_info::EpochInfo;
 use near_primitives::types::validator_stake::ValidatorStake;
@@ -23,6 +23,24 @@ fn parts_for_an_unprocessed_block_are_parked_and_decoded_at_its_trigger_once() {
     let decoded = manager.on_block_processed(blocks[1].hash(), now).decoded;
     assert_eq!(decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
     assert_eq!(manager.on_block_processed(blocks[1].hash(), now).decoded, vec![]);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_replayed_message_for_an_unprocessed_block_is_collecting_and_decodes_once_at_its_trigger() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let mut manager = TestManager::new(&chain).manager;
+    let id = receipt_id(&blocks[0], 0, 1);
+    let (commitment, mut parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
+    parts.truncate(DATA_PARTS);
+    let result = manager.receive_from(&producers()[0], &id, &commitment, parts.clone());
+    assert_matches!(result, Ok(PartsOutcome::Collecting));
+
+    let replayed = manager.receive_from(&producers()[0], &id, &commitment, parts);
+
+    assert_matches!(replayed, Ok(PartsOutcome::Collecting));
+    let decoded = manager.on_block_processed(blocks[0].hash(), Clock::real().now()).decoded;
+    assert_eq!(decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
 #[test]
@@ -356,7 +374,7 @@ fn sender_over_its_cap_gets_not_wanted_and_its_earlier_parts_still_decode_at_tri
     let result = manager.manager.receive_from(sender, &earlier, &commitment, parts.clone());
     assert_matches!(result, Ok(PartsOutcome::Collecting));
     // The earlier message, a few small parts, is charged the minimum.
-    let room = MAX_PARKED_BYTES_PER_SENDER - PARKED_MESSAGE_CHARGE;
+    let room = sender_budget(TOTAL_PARTS) - PARKED_MESSAGE_CHARGE;
     let filler = |bytes: u64| {
         let mut part = parts[0].clone();
         part.part = vec![0; bytes as usize].into_boxed_slice();

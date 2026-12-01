@@ -1,6 +1,8 @@
 use super::*;
 use bytesize::ByteSize;
 use near_parameters::{RuntimeConfig, RuntimeConfigStore};
+use near_primitives::chains::{MAINNET, TESTNET};
+use near_primitives::epoch_manager::EpochConfigStore;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 
 /// One small part under a commitment claiming `encoded_length`.
@@ -74,6 +76,59 @@ fn an_encoded_length_at_the_receipt_proof_cap_is_collected_for_a_tracked_item() 
     let result = manager.manager.receive_from(&producers()[0], &id, &commitment, parts);
 
     assert_matches!(result, Ok(PartsOutcome::Collecting));
+}
+
+/// One small part with a Merkle proof of `proof_items` items.
+fn with_proof_items(proof_items: usize) -> (SpiceDataCommitment, Vec<SpiceDataPart>) {
+    let (commitment, mut parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
+    parts.truncate(1);
+    let item = MerklePathItem { hash: CryptoHash::default(), direction: Direction::Left };
+    parts[0].merkle_proof = vec![item; proof_items];
+    (commitment, parts)
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_merkle_proof_taller_than_any_items_tree_is_a_sender_fault_for_a_tracked_item_and_an_orphan() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let mut manager = TestManager::new(&chain);
+    let tracked = manager.track_needed_proof(&blocks[0]);
+    assert!(manager.is_tracking(&tracked));
+    let orphan = DataId::receipt_proof(hash(b"unknown block"), ShardId::new(0), ShardId::new(1));
+    for id in [&tracked, &orphan] {
+        let (commitment, parts) = with_proof_items(MAX_MERKLE_PROOF_ITEMS + 1);
+
+        let result = manager.manager.receive_from(&producers()[0], id, &commitment, parts);
+
+        assert_matches!(result, Err(SenderFault::MerkleProofTooLong), "{id:?}");
+    }
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_merkle_proof_as_tall_as_the_tallest_tree_is_parked() {
+    let (chain, _) = chain_with_blocks(1);
+    let mut manager = TestManager::new(&chain).manager;
+    let orphan = DataId::receipt_proof(hash(b"unknown block"), ShardId::new(0), ShardId::new(1));
+    let (commitment, parts) = with_proof_items(MAX_MERKLE_PROOF_ITEMS);
+
+    let result = manager.receive_from(&producers()[0], &orphan, &commitment, parts);
+
+    assert_matches!(result, Ok(PartsOutcome::Collecting));
+}
+
+/// An item's parts are its chunk producers', which an epoch's chunk-producer seats bound.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn max_requested_parts_covers_the_chunk_producers_of_every_epoch_with_spice() {
+    for chain_id in [MAINNET, TESTNET] {
+        let config_store = EpochConfigStore::for_chain_id(chain_id, None).unwrap();
+        for protocol_version in ProtocolFeature::Spice.protocol_version()..=PROTOCOL_VERSION {
+            let seats = config_store.get_config(protocol_version).num_chunk_producer_seats;
+
+            assert!(seats as usize <= MAX_REQUESTED_PARTS, "{chain_id} {protocol_version}");
+        }
+    }
 }
 
 /// The runtime configs of every protocol version with SPICE.

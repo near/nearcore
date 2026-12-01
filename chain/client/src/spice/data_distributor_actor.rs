@@ -787,7 +787,7 @@ impl SpiceDataDistributorActor {
             Err(ServeError::Requester(fault)) => return Err(Error::MalformedRequest(fault)),
             Err(ServeError::Chain(err)) => return Err(err.into()),
             Err(ServeError::DataTooLarge(err)) => {
-                tracing::error!(target: "spice_data_distribution", %err, ?id, ?requester, "stored data too large to serve");
+                tracing::debug!(target: "spice_data_distribution", %err, ?id, ?requester, "stored data too large to serve");
                 return Ok(());
             }
         };

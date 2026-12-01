@@ -58,10 +58,14 @@ use std::sync::Arc;
 /// Share of the parts an item is encoded into that suffice to decode it.
 pub const DATA_PARTS_RATIO: f64 = 0.6;
 
-/// Max total number of parts a single batched request (and response) may carry.
-/// For performance better stay above the largest per-shard chunk-producer set.
+/// Max total number of parts a single batched request (and response) may carry. At least the
+/// chunk producers of any shard, so no item has more parts.
 // TODO(spice): Bound the outbound bytes per (data_id, requester) too.
 pub(crate) const MAX_REQUESTED_PARTS: usize = 128;
+
+/// Max items in a part's Merkle proof: the height of a tree over `MAX_REQUESTED_PARTS` parts.
+pub(crate) const MAX_MERKLE_PROOF_ITEMS: usize =
+    MAX_REQUESTED_PARTS.next_power_of_two().ilog2() as usize;
 
 /// Max number of entries `(data_id, ordinals)` a single batched request may carry.
 /// This caps the encodes (CPU).
@@ -95,6 +99,8 @@ pub(crate) enum SenderFault {
     InvalidSignature,
     #[error("commitment claims an encoded length over its kind's cap")]
     EncodedLengthTooLarge,
+    #[error("part merkle proof is longer than any item's tree is tall")]
+    MerkleProofTooLong,
 }
 
 /// Outcome of accepting parts for an item.
@@ -508,6 +514,9 @@ impl SpiceDataManager {
         }
         if data.num_parts() > MAX_REQUESTED_PARTS {
             return Err(SenderFault::TooManyParts);
+        }
+        if data.parts().iter().any(|part| part.merkle_proof.len() > MAX_MERKLE_PROOF_ITEMS) {
+            return Err(SenderFault::MerkleProofTooLong);
         }
         let id = DataId::from(data.id());
         if data.commitment().encoded_length > max_encoded_length(&id) {

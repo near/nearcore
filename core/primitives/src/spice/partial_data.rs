@@ -124,6 +124,12 @@ impl SpicePartialData {
         }
     }
 
+    pub fn parts(&self) -> &[SpiceDataPart] {
+        match self {
+            Self::V1(v1) => &v1.inner.parts,
+        }
+    }
+
     /// Returns whether the signature matches any of `public_keys`.
     pub fn verify_signature(&self, public_keys: &[PublicKey]) -> bool {
         match self {
