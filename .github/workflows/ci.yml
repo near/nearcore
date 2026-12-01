@@ -3,7 +3,7 @@ name: CI
 #cspell:ignore endgroup etime ppid memsize ncpu pagesize swapouts
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
 on:
