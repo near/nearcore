@@ -450,14 +450,17 @@ impl ChainStore {
     /// storage, archival nodes do garbage collect that data.
     ///
     /// `gc_height_limit` limits how many heights will the function process.
+    #[tracing::instrument(
+        level = "trace",
+        target = "chain",
+        skip_all,
+        fields(gc_height_limit),
+    )]
     pub fn clear_archive_data(
         &mut self,
         gc_height_limit: BlockHeightDelta,
         runtime_adapter: Arc<dyn RuntimeAdapter>,
     ) -> Result<(), Error> {
-        let _span =
-            tracing::debug_span!(target: "chain", "clear_archive_data", gc_height_limit).entered();
-
         let head = self.head()?;
         let gc_stop_height = runtime_adapter.get_gc_stop_height(&head.last_block_hash);
         if gc_stop_height > head.height {

@@ -856,7 +856,7 @@ impl Chain {
         let shard_id = witness.chunk_header().shard_id();
         let height_created = witness.chunk_header().height_created();
         let chunk_hash = witness.chunk_header().chunk_hash().clone();
-        let parent_span = tracing::debug_span!(
+        let parent_span = tracing::trace_span!(
             target: "chain", "shadow_validate", %shard_id, height_created);
         let (encoded_witness, raw_witness_size) = {
             let shard_id_label = shard_id.to_string();

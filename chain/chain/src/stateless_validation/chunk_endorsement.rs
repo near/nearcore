@@ -22,7 +22,7 @@ pub fn validate_chunk_endorsements_in_block(
 ) -> Result<(), Error> {
     // Number of chunks and chunk endorsements must match and must be equal to number of shards
     if block.chunks().len() != block.chunk_endorsements().len() {
-        tracing::error!(
+        tracing::debug!(
             target: "chain",
             num_chunks = block.chunks().len(),
             num_chunk_endorsement_shards = block.chunk_endorsements().len(),
@@ -49,7 +49,7 @@ pub fn validate_chunk_endorsements_in_block(
         // For old chunks, we optimize the block by not including the chunk endorsements.
         if chunk_header.height_included() != block.header().height() {
             if !signatures.is_empty() {
-                tracing::error!(
+                tracing::debug!(
                     target: "chain",
                     chunk_header_height_included = chunk_header.height_included(),
                     block_header_height = block.header().height(),
@@ -72,7 +72,7 @@ pub fn validate_chunk_endorsements_in_block(
         )?;
         let ordered_chunk_validators = chunk_validator_assignments.ordered_chunk_validators();
         if ordered_chunk_validators.len() != signatures.len() {
-            tracing::error!(
+            tracing::debug!(
                 target: "chain",
                 num_ordered_chunk_validators = ordered_chunk_validators.len(),
                 num_chunk_endorsement_signatures = signatures.len(),
@@ -95,7 +95,7 @@ pub fn validate_chunk_endorsements_in_block(
                 signature,
                 validator.public_key(),
             ) {
-                tracing::error!(
+                tracing::debug!(
                     target: "chain",
                     chunk_hash = ?chunk_header.chunk_hash(),
                     validator = ?validator.account_id(),
@@ -111,7 +111,7 @@ pub fn validate_chunk_endorsements_in_block(
         let endorsement_state =
             chunk_validator_assignments.compute_endorsement_state(endorsed_chunk_validators);
         if !endorsement_state.is_endorsed {
-            tracing::error!(target: "chain", ?endorsement_state, "chunk does not have enough stake to be endorsed");
+            tracing::debug!(target: "chain", ?endorsement_state, "chunk does not have enough stake to be endorsed");
             return Err(Error::InvalidChunkEndorsement);
         }
 

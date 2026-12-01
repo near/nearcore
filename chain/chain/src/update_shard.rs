@@ -141,7 +141,7 @@ pub fn apply_new_chunk(
     } = data;
     let shard_uid = shard_context.shard_uid;
     let shard_id = shard_uid.shard_id();
-    let _span = tracing::debug_span!(
+    let _span = tracing::trace_span!(
         target: "chain",
         parent: parent_span,
         "apply_new_chunk",
@@ -197,7 +197,7 @@ pub fn apply_old_chunk(
     let OldChunkData { prev_chunk_extra, block, storage_context } = data;
     let shard_uid = shard_context.shard_uid;
     let shard_id = shard_uid.shard_id();
-    let _span = tracing::debug_span!(
+    let _span = tracing::trace_span!(
         target: "chain",
         parent: parent_span,
         "apply_old_chunk",
