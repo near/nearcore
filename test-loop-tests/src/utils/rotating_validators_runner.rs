@@ -123,6 +123,12 @@ impl RotatingValidatorsRunner {
         self.run_for_an_epoch_with_condition(env, &mut |_| false);
     }
 
+    pub fn run_for_epochs(&mut self, env: &mut TestLoopEnv, num_epochs: usize) {
+        for _ in 0..num_epochs {
+            self.run_for_an_epoch(env);
+        }
+    }
+
     /// Run for an epoch rotating validators.
     fn run_for_an_epoch_with_condition(
         &mut self,
