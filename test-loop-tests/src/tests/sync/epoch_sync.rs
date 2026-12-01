@@ -89,18 +89,13 @@ fn bootstrap_node_via_epoch_sync(mut env: TestLoopEnv, source_node: usize) -> Te
     let new_node_idx = env.add_node(&identifier, node_state);
 
     // Allow talking only with the source node.
-    let new_node_peer_id = env.node_datas[new_node_idx].peer_id.clone();
-    env.shared_state.network_shared_state.allow_all_requests();
-    for (index, data) in env.node_datas[..new_node_idx].iter().enumerate() {
-        if index != source_node {
-            env.shared_state
-                .network_shared_state
-                .disallow_requests(data.peer_id.clone(), new_node_peer_id.clone());
-            env.shared_state
-                .network_shared_state
-                .disallow_requests(new_node_peer_id.clone(), data.peer_id.clone());
-        }
-    }
+    let others: Vec<_> = env.node_datas[..new_node_idx]
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != source_node)
+        .map(|(_, data)| data.account_id.clone())
+        .collect();
+    env.node_network(new_node_idx).disconnect(&others);
 
     // Check that the new node will reach a high height as well.
     let client_sender = &env.node_datas[new_node_idx].client_sender;

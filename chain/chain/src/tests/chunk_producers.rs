@@ -229,7 +229,7 @@ mod tests {
             .chain_store()
             .store()
             .get_ser(DBCol::ChunkProducers, &get_block_shard_id(&parent_hash, shard_id));
-        assert!(parent_row.is_some(), "parent row exists (seeded for later chunks)");
+        assert!(parent_row.is_some(), "parent row exists (written for later chunks)");
         assert_ne!(parent_row.unwrap().account_id().as_str(), "sentinel");
     }
 
@@ -315,12 +315,12 @@ mod tests {
         );
     }
 
-    /// A cross-epoch grandparent anchor resolves via the canonical sampler, ignoring its DB row.
+    /// A cross-epoch grandparent anchor resolves via the plain sampler, ignoring its DB row.
     #[test]
     // TestBlockBuilder does not maintain spice's prev_last_certified_block_epoch_id
     // across epoch boundaries, so header validation rejects the boundary block.
     #[cfg_attr(feature = "protocol_feature_spice", ignore)]
-    fn test_cross_epoch_anchor_resolves_canonically() {
+    fn test_cross_epoch_anchor_resolves_by_plain_sampling() {
         init_test_logger();
         let clock = FakeClock::new(Utc::from_unix_timestamp(1601510400).unwrap());
         clock.advance(Duration::milliseconds(3444));
@@ -383,7 +383,7 @@ mod tests {
                 .get_chunk_producer_info_from_prev_block(&parent_hash, shard_id)
                 .unwrap();
             let height = chain.get_block_header(&parent_hash).unwrap().height() + 1;
-            let canonical = epoch_manager
+            let plain = epoch_manager
                 .get_chunk_producer_info(&ChunkProductionKey {
                     epoch_id: chunk_epoch,
                     height_created: height,
@@ -392,17 +392,17 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 resolved.account_id(),
-                canonical.account_id(),
-                "cross-epoch anchor must resolve canonically",
+                plain.account_id(),
+                "cross-epoch anchor must resolve by plain sampling",
             );
             assert_ne!(resolved.account_id().as_str(), "sentinel");
         }
         assert!(cross_epoch_pairs > 0, "test must exercise at least one epoch boundary");
     }
 
-    /// Chunks at genesis + 1 have no real grandparent and resolve canonically.
+    /// Chunks at genesis + 1 have no real grandparent and resolve by plain sampling.
     #[test]
-    fn test_low_height_resolves_canonically() {
+    fn test_low_height_resolves_by_plain_sampling() {
         init_test_logger();
         let clock = FakeClock::new(Utc::from_unix_timestamp(1601510400).unwrap());
         let (chain, epoch_manager, _, _) = setup(clock.clock());
@@ -421,16 +421,16 @@ mod tests {
             let resolved = epoch_manager
                 .get_chunk_producer_info_from_prev_block(&genesis_hash, shard_id)
                 .unwrap();
-            let canonical = epoch_manager
+            let plain = epoch_manager
                 .get_chunk_producer_info(&ChunkProductionKey {
                     epoch_id,
                     height_created: genesis_height + 1,
                     shard_id,
                 })
                 .unwrap();
-            assert_eq!(resolved.account_id(), canonical.account_id());
+            assert_eq!(resolved.account_id(), plain.account_id());
 
-            // The wire sentinel (default hash) also routes to the canonical sampler.
+            // The wire sentinel (default hash) also routes to the plain sampler.
             let resolved = epoch_manager
                 .get_chunk_producer_info_anchored(
                     Some(&CryptoHash::default()),
@@ -439,7 +439,7 @@ mod tests {
                     shard_id,
                 )
                 .unwrap();
-            assert_eq!(resolved.account_id(), canonical.account_id());
+            assert_eq!(resolved.account_id(), plain.account_id());
         }
     }
 
@@ -568,7 +568,7 @@ mod tests {
     /// clear_head_block_data (the undo-block path) deletes ChunkProducers exactly where it
     /// deletes BlockInfo: for the body head only. Header-only anchors above the body head keep
     /// both their BlockInfo and their ChunkProducers rows, so the rows stay valid and survive a
-    /// header re-sync. Mirroring BlockInfo lets re-processing the body head re-seed its row
+    /// header re-sync. Mirroring BlockInfo lets re-processing the body head rewrite its row
     /// cleanly.
     #[test]
     fn test_chunk_producers_garbage_collected_on_undo_block() {
@@ -646,7 +646,7 @@ mod tests {
 
         // Re-syncing the headers restores the deleted body-head row and keeps the header-only
         // ones. clear_head_block_data deletes the body head's BlockInfo, so has_block_info
-        // reports it as not recorded and the seeder runs again.
+        // reports it as not recorded and the row writer runs again.
         chain
             .sync_block_headers(blocks[3..=5].iter().map(|b| b.header().clone().into()).collect())
             .unwrap();
@@ -661,7 +661,7 @@ mod tests {
     }
 
     /// Normal canonical GC deletes ChunkProducers rows for header-only hashes (fork
-    /// siblings, synced-ahead headers never given a body). Those rows are seeded per header
+    /// siblings, synced-ahead headers never given a body). Those rows are written per header
     /// but are not covered by clear_block_data (which only clears block-body hashes); the
     /// clear_chunk_data_and_headers sweep must delete them before HeaderHashesByHeight is
     /// dropped, else they orphan permanently once the height index is gone.

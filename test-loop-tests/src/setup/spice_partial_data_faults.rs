@@ -228,12 +228,12 @@ fn install_spice_partial_data_fault_handler(
 
         // The peer manager would deliver a rewritten request, but it cannot delay one or turn one
         // request into two, which is what the delay and equivocate faults need. So these messages
-        // go out from here, which skips the routing — including its severed-link check, redone
+        // go out from here, which skips the routing — including its delivery rules, redone
         // below.
         // TODO(spice-data-distribution): count what each recipient is handed, so a test can assert
         // on delivery directly instead of inferring it from whether the recipient endorsed.
         let delay = NETWORK_DELAY + delay.unwrap_or(Duration::ZERO);
-        let reachable = network.reachable_from(&me, recipients);
+        let reachable = network.reachable_from(&network.outgoing(&me, &request), recipients);
         let recipient_actors: Vec<_> = {
             let wiring = state.wiring.lock();
             reachable

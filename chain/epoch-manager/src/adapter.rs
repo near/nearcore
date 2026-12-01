@@ -1,4 +1,6 @@
-use crate::{EpochManagerHandle, EpochManagerUpdate, SampleEpoch};
+#[cfg(feature = "test_features")]
+use crate::{Anchor, AnchorEpoch};
+use crate::{EpochManagerHandle, EpochManagerUpdate};
 use near_chain_primitives::Error;
 use near_crypto::{PublicKey, Signature};
 use near_primitives::block::{Block, Tip};
@@ -12,10 +14,12 @@ use near_primitives::shard_layout::{ShardInfo, ShardLayout};
 use near_primitives::sharding::ShardChunkHeader;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::validator_assignment::ChunkValidatorAssignments;
+#[cfg(feature = "test_features")]
+use near_primitives::types::ValidatorId;
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{
     AccountId, ApprovalStake, BlockHeight, EpochHeight, EpochId, NonZeroEpochHeight, ShardId,
-    ShardIndex, ValidatorId, ValidatorInfoIdentifier,
+    ShardIndex, ValidatorInfoIdentifier,
 };
 use near_primitives::utils::get_block_shard_id;
 use near_primitives::version::{ProtocolFeature, ProtocolVersion};
@@ -24,13 +28,14 @@ use near_store::adapter::StoreAdapter;
 use near_store::adapter::epoch_store::EpochStoreUpdateAdapter;
 use near_store::{DBCol, ShardUId};
 use std::cmp::Ordering;
+#[cfg(feature = "test_features")]
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Height distance from a chunk's grandparent anchor to the chunk, absent
 /// skipped slots: a chunk anchored at block `A` is nominally at height
 /// `A.height() + CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET`. The chunk-producer
-/// seeder (`EpochManager::seed_chunk_producers`) samples at this offset, and
+/// row writer (`EpochManager::write_chunk_producer_rows`) samples at this offset, and
 /// witness validation uses it as the anchor-implied minimum chunk height.
 pub const CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET: BlockHeight = 2;
 
@@ -547,7 +552,7 @@ pub trait EpochManagerAdapter: Send + Sync {
     /// `block_info(prev_block_hash).prev_hash()`. Returns `None` when the chunk
     /// has no real grandparent — the parent is the genesis block, or the chunk
     /// is a genesis chunk (`prev_block_hash == CryptoHash::default()`) — in
-    /// which case producer resolution falls back to the canonical sampler.
+    /// which case producer resolution falls back to the plain sampler.
     fn grandparent_anchor(
         &self,
         prev_block_hash: &CryptoHash,
@@ -569,13 +574,13 @@ pub trait EpochManagerAdapter: Send + Sync {
     /// producer from the ChunkProducers DB column keyed by the anchor and
     /// errors on miss. Otherwise — feature off, no anchor (low height), or the
     /// anchor belongs to a previous epoch (first <=2 blocks of an epoch, where
-    /// the kickout blacklist is provably empty) — samples canonically from the
+    /// the kickout blacklist is provably empty) — samples plainly from the
     /// chunk's own epoch at `height_created`.
     ///
     /// Errors with `MissingBlock` when the anchor block has not been processed
     /// (node is two or more blocks behind the chunk).
     ///
-    /// This cross-epoch-anchor rule is the canonical statement; the kickout
+    /// This cross-epoch-anchor rule is the authoritative statement; the kickout
     /// aggregator (`EpochManager::anchored_chunk_producers_for_aggregator`)
     /// mirrors it and must stay in lockstep so stats track the producers
     /// consensus actually resolved.
@@ -624,9 +629,12 @@ pub trait EpochManagerAdapter: Send + Sync {
     /// Returns the per-shard set of chunk producers whose cumulative epoch stats are past the
     /// early-kickout thresholds, computed from the aggregator's stats up to the anchor's
     /// last-final block. The epoch is the anchor's own (via `get_epoch_id`), mirroring
-    /// `seed_chunk_producers`. Gated by `ProtocolFeature::EarlyKickout`: empty when the
+    /// `write_chunk_producer_rows`. Gated by `ProtocolFeature::EarlyKickout`: empty when the
     /// feature is off, and empty for early-epoch anchors (the aggregator basis still sits in
     /// the previous epoch, then the start-of-epoch grace applies).
+    ///
+    /// Test-only: production reads the written `DBCol::ChunkProducers` rows instead.
+    #[cfg(feature = "test_features")]
     fn get_chunk_producer_blacklist(
         &self,
         anchor_hash: &CryptoHash,
@@ -770,12 +778,12 @@ pub trait EpochManagerAdapter: Send + Sync {
         next_epoch_info: &EpochInfo,
     );
 
-    /// Seed `DBCol::ChunkProducers` for the current epoch's first block after
+    /// Write `DBCol::ChunkProducers` rows for the current epoch's first block after
     /// epoch sync, which installs that `BlockInfo` outside `record_block_info`.
     /// Writes into `store_update` so it commits atomically with the block.
     /// Takes `epoch_info` of the block's epoch because `init_after_epoch_sync` writes
     /// it into the same uncommitted update, so the store can't return it yet.
-    fn seed_chunk_producers_after_epoch_sync(
+    fn write_chunk_producer_rows_after_epoch_sync(
         &self,
         store_update: &mut EpochStoreUpdateAdapter,
         block_info: &BlockInfo,
@@ -1167,7 +1175,7 @@ impl EpochManagerAdapter for EpochManagerHandle {
     ) -> Result<ValidatorStake, EpochError> {
         // Gate on the CHUNK's epoch. At epoch boundaries where the anchor's
         // epoch predates EarlyKickout activation, the cross-epoch arm below
-        // routes to the canonical sampler — no DB entry is needed there.
+        // routes to the plain sampler — no DB entry is needed there.
         // TODO(early-kickout): add a cache layer to avoid hitting the DB on every lookup.
         // One option is a large RocksDB memtable for this column.
         let chunk_protocol_version = self.get_epoch_protocol_version(chunk_epoch_id)?;
@@ -1191,46 +1199,47 @@ impl EpochManagerAdapter for EpochManagerHandle {
                 }
                 // Anchor in a previous epoch: the chunk is within the first
                 // <=2 blocks of its epoch, where the kickout blacklist is
-                // provably empty — the canonical sampler is exact.
+                // provably empty — the plain sampler is exact.
             }
         }
-        // Feature off, no anchor, or cross-epoch anchor — canonical sampling
+        // Feature off, no anchor, or cross-epoch anchor — plain sampling
         // from the chunk's own epoch.
         let cpk = ChunkProductionKey { epoch_id: *chunk_epoch_id, height_created, shard_id };
         self.get_chunk_producer_info(&cpk)
     }
 
+    #[cfg(feature = "test_features")]
     fn get_chunk_producer_blacklist(
         &self,
         anchor_hash: &CryptoHash,
     ) -> Result<HashMap<ShardId, HashSet<ValidatorId>>, EpochError> {
-        // The anchor's own epoch, matching the seeder's gate and sample epoch.
+        // The anchor's own epoch, matching the row writer's gate and sample epoch.
         let epoch_id = self.get_epoch_id(anchor_hash)?;
         let protocol_version = self.get_epoch_protocol_version(&epoch_id)?;
         if !ProtocolFeature::EarlyKickout.enabled(protocol_version) {
             return Ok(HashMap::new());
         }
-        // Same basis as `seed_chunk_producers`, via the shared helper, so this live read
-        // agrees with the stored row. Read-guard methods directly; adapter methods would
-        // re-take `self.read()` and deadlock.
+        // Like `write_chunk_producer_rows`, compute the blacklist from the stats up to the
+        // anchor's last final block, via the shared helper, so this live read agrees with the
+        // stored row. Read-guard methods directly; adapter methods would re-take `self.read()`
+        // and deadlock.
         let epoch_manager = self.read();
         let anchor_info = epoch_manager.get_block_info(anchor_hash)?;
-        let final_block_hash = *anchor_info.last_final_block_hash();
-        if final_block_hash == CryptoHash::default() {
-            return Ok(HashMap::new());
-        }
-        let final_block_height = anchor_info.last_finalized_height();
+        let anchor = Anchor {
+            hash: *anchor_hash,
+            height: anchor_info.height(),
+            final_hash: *anchor_info.last_final_block_hash(),
+            final_height: anchor_info.last_finalized_height(),
+            epoch_start_height: epoch_manager.get_epoch_start_height_from_info(&anchor_info)?,
+        };
         let epoch_info = epoch_manager.get_epoch_info(&epoch_id)?;
         let shard_layout = epoch_manager.get_shard_layout(&epoch_id)?;
-        let epoch = SampleEpoch {
+        let epoch = AnchorEpoch {
             epoch_id: &epoch_id,
             epoch_info: epoch_info.as_ref(),
             shard_layout: &shard_layout,
         };
-        Ok(epoch_manager
-            .chunk_producer_blacklist_at_anchor(&final_block_hash, final_block_height, &epoch)?
-            .blacklist
-            .clone())
+        Ok(epoch_manager.chunk_producer_blacklist_at_anchor(&anchor, &epoch)?.blacklist.clone())
     }
 
     fn get_chunk_validator_assignments(
@@ -1290,13 +1299,13 @@ impl EpochManagerAdapter for EpochManagerHandle {
         );
     }
 
-    fn seed_chunk_producers_after_epoch_sync(
+    fn write_chunk_producer_rows_after_epoch_sync(
         &self,
         store_update: &mut EpochStoreUpdateAdapter,
         block_info: &BlockInfo,
         epoch_info: &EpochInfo,
     ) -> Result<(), EpochError> {
-        self.read().seed_chunk_producers_for_first_block(store_update, block_info, epoch_info)
+        self.read().write_first_block_chunk_producer_rows(store_update, block_info, epoch_info)
     }
 
     fn get_shard_layout_history(

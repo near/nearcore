@@ -239,21 +239,21 @@ mod early_kickout_threshold_override_tests {
 }
 
 /// Per-shard observability for the blacklist computation. Emitted once at the
-/// seeder (the production write path); the accessor recomputes on every read and
+/// row writer (the production write path); the accessor recomputes on every read and
 /// must not emit, or it would double-count.
 pub struct BlacklistShardStats {
-    /// RAW pre-safety-valve count of producers that met the blacklist criteria.
-    pub raw_candidate_count: usize,
-    /// The kept least-bad producer when the safety valve fired (all distinct producers
-    /// on the shard were candidates, so exactly one least-bad producer was kept), else
-    /// None. Carries the id so the seeder can log it without recomputing (the accessor
+    /// RAW pre-keep-one count of producers that met the blacklist criteria.
+    pub raw_blacklist_size: usize,
+    /// The kept best-ratio producer when the keep-one rule fired (all distinct producers
+    /// on the shard met the blacklist criteria, so exactly one best-ratio producer was kept), else
+    /// None. Carries the id so the row writer can log it without recomputing (the accessor
     /// must not log).
     pub kept: Option<ValidatorId>,
 }
 
 impl BlacklistShardStats {
-    /// The keep-one safety valve fired iff a producer was kept.
-    pub fn safety_valve_fired(&self) -> bool {
+    /// The keep-one rule fired iff a producer was kept.
+    pub fn kept_one(&self) -> bool {
         self.kept.is_some()
     }
 }
@@ -262,7 +262,7 @@ impl BlacklistShardStats {
 /// per-shard stats for observability.
 pub struct ChunkProducerBlacklist {
     pub blacklist: HashMap<ShardId, HashSet<ValidatorId>>,
-    /// Only shards where at least one producer was a candidate (raw_candidate_count > 0).
+    /// Only shards where at least one producer met the blacklist criteria (raw_blacklist_size > 0).
     pub shard_stats: HashMap<ShardId, BlacklistShardStats>,
 }
 
@@ -272,17 +272,20 @@ impl ChunkProducerBlacklist {
     }
 }
 
-/// The block a set of chunks is anchored at, plus its last-final block. The last-final block
-/// is the kickout blacklist's basis. See [`EpochManager::seed_chunk_producers`].
-struct SeedAnchor {
+/// The block a set of chunks is anchored at, plus its last-final block. The blacklist is
+/// computed from the stats up to the last-final block.
+/// See [`EpochManager::write_chunk_producer_rows`].
+struct Anchor {
     hash: CryptoHash,
     height: BlockHeight,
     final_hash: CryptoHash,
     final_height: BlockHeight,
+    /// Height of the first block of the anchor's epoch, on the anchor's chain.
+    epoch_start_height: BlockHeight,
 }
 
 /// The anchor's own epoch, whose validator set the anchored chunks are sampled from.
-struct SampleEpoch<'a> {
+struct AnchorEpoch<'a> {
     epoch_id: &'a EpochId,
     epoch_info: &'a EpochInfo,
     shard_layout: &'a ShardLayout,
@@ -292,8 +295,8 @@ struct SampleEpoch<'a> {
 /// A validator is blacklisted on a shard when, within the current epoch:
 ///   - missed   >= EARLY_KICKOUT_MIN_MISSES               (missed = expected - produced)
 ///   - produced * 100 < expected * 80                     (production ratio < 80%)
-/// Safety valve: if blacklisting would remove every distinct producer on a shard,
-/// exactly one least-bad producer (highest produced/expected ratio) is kept eligible.
+/// Keep-one rule: if blacklisting would remove every distinct producer on a shard,
+/// exactly one best-ratio producer (highest produced/expected ratio) is kept eligible.
 pub fn compute_chunk_producer_blacklist(
     shard_tracker: &HashMap<ShardId, HashMap<ValidatorId, ChunkStats>>,
     epoch_info: &EpochInfo,
@@ -307,8 +310,8 @@ pub fn compute_chunk_producer_blacklist(
             continue;
         };
         // distinct chunk producers for this shard. shard_tracker also holds endorsement-only
-        // entries (chunk validators that never produced); they must not be blacklist candidates
-        // or skew the safety-valve denominator.
+        // entries (chunk validators that never produced); they must not be blacklisted
+        // or skew the keep-one denominator.
         let producers: HashSet<ValidatorId> = settlement.iter().copied().collect();
         let mut blacklisted = HashSet::new();
         for (&validator_id, stats) in validators {
@@ -325,12 +328,12 @@ pub fn compute_chunk_producer_blacklist(
                 blacklisted.insert(validator_id);
             }
         }
-        let raw_candidate_count = blacklisted.len();
-        if raw_candidate_count == 0 {
+        let raw_blacklist_size = blacklisted.len();
+        if raw_blacklist_size == 0 {
             continue;
         }
-        // Safety valve: never blacklist every distinct producer on a shard. When all of
-        // them are candidates, keep exactly one eligible = LEAST-BAD (highest
+        // Keep-one rule: never blacklist every distinct producer on a shard. When all of
+        // them meet the criteria, keep exactly one eligible = BEST-RATIO (highest
         // produced/expected). Pick over `blacklisted` (a subset of shard_tracker, so stats
         // exist) — NEVER index `producers`. Deterministic TOTAL order (consensus-critical,
         // identical on every node, never HashSet iteration order):
@@ -346,52 +349,19 @@ pub fn compute_chunk_producer_blacklist(
                         .then(eb.cmp(&ea)) // tiebreak: fewer expected
                         .then((**b).cmp(&**a)) // tiebreak: lower validator_id
                 })
-                .expect("safety-valve branch: blacklisted is non-empty");
+                .expect("keep-one branch: blacklisted is non-empty");
             blacklisted.remove(&keep);
             Some(keep)
         } else {
             None
         };
-        shard_stats.insert(*shard_id, BlacklistShardStats { raw_candidate_count, kept });
+        shard_stats.insert(*shard_id, BlacklistShardStats { raw_blacklist_size, kept });
         // A 1-producer shard becomes empty after keep-one -> nothing to blacklist, skip.
         if !blacklisted.is_empty() {
             blacklist.insert(*shard_id, blacklisted);
         }
     }
     ChunkProducerBlacklist { blacklist, shard_stats }
-}
-
-/// Per-shard blacklist for `target_epoch_id` (the anchor's own epoch), or empty when either:
-///
-/// - The aggregator belongs to a different epoch: the anchor's last-final block is still in
-///   the previous epoch, which holds for the first two anchors of an epoch at steady
-///   finality and longer while finality lags. The two bases legitimately differ — the stats
-///   must be finality-derived so every node seeds byte-identical rows, while the sample
-///   epoch must be the anchor's own epoch because the protocol ties a chunk's producer to
-///   the chunk's epoch. Cross-epoch stats would also be meaningless: `ValidatorId` is an
-///   epoch-local index, so the previous epoch's stats would blacklist whoever happens to
-///   occupy those indices in the target epoch.
-/// - The basis is still within the start-of-epoch grace window (`blocks_into_epoch` =
-///   last-final height − the aggregator's epoch-start height).
-///
-/// Shared by the record-block seeder and the `get_chunk_producer_blacklist` accessor so the
-/// reset and grace checks can't drift between them.
-pub(crate) fn blacklist_for_epoch(
-    aggregator: &EpochInfoAggregator,
-    target_epoch_id: &EpochId,
-    epoch_info: &EpochInfo,
-    shard_layout: &ShardLayout,
-    blocks_into_epoch: BlockHeight,
-) -> ChunkProducerBlacklist {
-    // Both checks are redundant in production: `chunk_producer_blacklist_at_anchor` returns
-    // on them before its walk. Kept as defense in depth for direct callers.
-    if aggregator.epoch_id != *target_epoch_id {
-        return ChunkProducerBlacklist::empty();
-    }
-    if blocks_into_epoch < early_kickout_epoch_grace_blocks() {
-        return ChunkProducerBlacklist::empty();
-    }
-    compute_chunk_producer_blacklist(&aggregator.shard_tracker, epoch_info, shard_layout)
 }
 
 /// Result of [`EpochManager::record_block_info`]: the writes to commit, plus what callers
@@ -493,7 +463,7 @@ pub struct EpochManager {
     chunk_validators_cache:
         SyncLruCache<(EpochId, ShardId, BlockHeight), Arc<ChunkValidatorAssignments>>,
     /// Cache for chunk producer blacklists, keyed by last final block hash. Used to avoid
-    /// repeated epoch walks when fork siblings share a last final block.
+    /// repeated aggregator walks when fork siblings share a last final block.
     chunk_producer_blacklists: SyncLruCache<CryptoHash, Arc<ChunkProducerBlacklist>>,
 
     /// Counts loop iterations inside of aggregate_epoch_info_from method.
@@ -1291,17 +1261,18 @@ impl EpochManager {
                 // Chunks anchored at genesis (height genesis + 2) belong to the
                 // first real epoch (`EpochId::default()`), whose validator set is
                 // the genesis epoch info; chunks at genesis + 1 and below have no
-                // grandparent and use the canonical sampler.
+                // grandparent and use the plain sampler.
                 let genesis_shard_layout = self.get_shard_layout(&pre_genesis_epoch_id)?;
-                self.seed_chunk_producers(
+                self.write_chunk_producer_rows(
                     &mut store_update,
-                    &SeedAnchor {
+                    &Anchor {
                         hash: current_hash,
                         height: genesis_height,
                         final_hash: CryptoHash::default(),
                         final_height: genesis_height,
+                        epoch_start_height: genesis_height,
                     },
-                    SampleEpoch {
+                    AnchorEpoch {
                         epoch_id: &pre_genesis_epoch_id,
                         epoch_info: genesis_epoch_info.as_ref(),
                         shard_layout: &genesis_shard_layout,
@@ -1336,22 +1307,24 @@ impl EpochManager {
                 let block_info = Arc::new(block_info);
                 // Save current block info.
                 store_update.set_block_info(&block_info);
-                // Seed chunk producers anchored at this block (chunks at height + 2)
+                // Write chunk producer rows anchored at this block (chunks at height + 2)
                 // so every driver (chain, replay, tests) records them; the aggregator
                 // and the consensus reader read these rows for the block's grandchildren.
                 {
                     let epoch_id = *block_info.epoch_id();
                     let epoch_info = self.get_epoch_info(&epoch_id)?;
                     let shard_layout = self.get_shard_layout(&epoch_id)?;
-                    self.seed_chunk_producers(
+                    self.write_chunk_producer_rows(
                         &mut store_update,
-                        &SeedAnchor {
+                        &Anchor {
                             hash: *block_info.hash(),
                             height: block_info.height(),
                             final_hash: *block_info.last_final_block_hash(),
                             final_height: block_info.last_finalized_height(),
+                            epoch_start_height: self
+                                .get_epoch_start_height_from_info(&block_info)?,
                         },
-                        SampleEpoch {
+                        AnchorEpoch {
                             epoch_id: &epoch_id,
                             epoch_info: epoch_info.as_ref(),
                             shard_layout: &shard_layout,
@@ -1653,8 +1626,20 @@ impl EpochManager {
         &self,
         block_hash: &CryptoHash,
     ) -> Result<BlockHeight, EpochError> {
-        let epoch_first_block = *self.get_block_info(block_hash)?.epoch_first_block();
-        Ok(self.get_block_info(&epoch_first_block)?.height())
+        self.get_epoch_start_height_from_info(self.get_block_info(block_hash)?.as_ref())
+    }
+
+    /// Height of the first block of `block_info`'s epoch. Reads no `BlockInfo` when
+    /// `block_info` starts its epoch, so it works for a block that is not committed yet.
+    pub(crate) fn get_epoch_start_height_from_info(
+        &self,
+        block_info: &BlockInfo,
+    ) -> Result<BlockHeight, EpochError> {
+        let epoch_first_block = block_info.epoch_first_block();
+        if epoch_first_block == block_info.hash() {
+            return Ok(block_info.height());
+        }
+        Ok(self.get_block_info(epoch_first_block)?.height())
     }
 
     /// Compute stake return info based on the last block hash of the epoch that is just finalized
@@ -2304,7 +2289,7 @@ impl EpochManager {
         })
     }
 
-    /// Chunk producers of the block built on `prev_block_info`, read from the rows seeded at
+    /// Chunk producers of the block built on `prev_block_info`, read from the rows written at
     /// its grandparent, so kickout stats count the producers consensus resolved. Returns
     /// `None` when EarlyKickout is off, the parent is missing or genesis, or the grandparent is
     /// missing or in another epoch. The caller then samples at `prev_height + 1`. A shard whose
@@ -2344,7 +2329,7 @@ impl EpochManager {
                 .get_ser::<ValidatorStake>(DBCol::ChunkProducers, &key)
             {
                 None => {
-                    // Tolerated on this stats path: canonical sampling is
+                    // Tolerated on this stats path: plain sampling is
                     // exact wherever the kickout blacklist is empty (e.g.
                     // epoch-sync boundary tails, or blocks recorded before this
                     // column existed). The consensus reader
@@ -2354,7 +2339,7 @@ impl EpochManager {
                         target: "epoch_tracker",
                         ?anchor,
                         %shard_id,
-                        "chunk producer row absent during aggregation, sampling canonically",
+                        "chunk producer row absent during aggregation, using plain sampling",
                     );
                     epoch_info.sample_chunk_producer(
                         shard_layout,
@@ -2367,12 +2352,12 @@ impl EpochManager {
                     None => {
                         // A stored account outside `epoch_info` should not
                         // happen in correct operation, but on this stats path
-                        // fall back to canonical sampling rather than panic.
+                        // fall back to plain sampling rather than panic.
                         tracing::debug!(
                             target: "epoch_tracker",
                             ?anchor,
                             %shard_id,
-                            "chunk producer not in epoch during aggregation, sampling canonically",
+                            "chunk producer not in epoch during aggregation, using plain sampling",
                         );
                         epoch_info.sample_chunk_producer(
                             shard_layout,
@@ -2387,52 +2372,64 @@ impl EpochManager {
         Some(chunk_producers)
     }
 
-    /// The kickout blacklist as of a given last-final basis (`final_hash`,
-    /// `final_height`), for sampling in `epoch` (the anchor's own epoch). Single
-    /// implementation of the basis shared by the seeder and the
-    /// `get_chunk_producer_blacklist` accessor, so the two can't drift and the
-    /// live read always agrees with the stored row. Empty at genesis (no
-    /// last-final block yet).
+    /// The kickout blacklist of `anchor`, for sampling in `epoch` (the anchor's own epoch),
+    /// computed from the stats up to the anchor's last-final block (the basis). Shared by
+    /// the row writer and the `get_chunk_producer_blacklist` accessor, so the live read always
+    /// agrees with the stored row.
+    ///
+    /// Empty when:
+    /// - The anchor has no last-final block yet (genesis).
+    /// - The basis is in an earlier epoch. This holds for the first two anchors of an epoch
+    ///   at steady finality, and longer while finality lags. The stats must come from the
+    ///   basis so every node writes byte-identical rows, while the sampling epoch must be the
+    ///   anchor's own epoch because the protocol ties a chunk's producer to the chunk's
+    ///   epoch. Cross-epoch stats would also be meaningless: `ValidatorId` is an epoch-local
+    ///   index, so the previous epoch's stats would blacklist whoever holds those indices in
+    ///   the anchor's epoch.
+    /// - The basis is in the first `EARLY_KICKOUT_EPOCH_GRACE_BLOCKS` blocks of the epoch.
     fn chunk_producer_blacklist_at_anchor(
         &self,
-        final_hash: &CryptoHash,
-        final_height: BlockHeight,
-        epoch: &SampleEpoch<'_>,
+        anchor: &Anchor,
+        epoch: &AnchorEpoch<'_>,
     ) -> Result<Arc<ChunkProducerBlacklist>, EpochError> {
-        if *final_hash == CryptoHash::default() {
+        if anchor.final_hash == CryptoHash::default() {
             return Ok(Arc::new(ChunkProducerBlacklist::empty()));
         }
-        // Skip the epoch walk when the blacklist is empty by rule. At the sync point,
-        // use the aggregator: epoch sync may leave that block without `BlockInfo`.
-        let final_epoch_id = if *final_hash == self.epoch_info_aggregator.last_block_hash {
-            self.epoch_info_aggregator.epoch_id
-        } else {
-            *self.get_block_info(final_hash)?.epoch_id()
+        // The anchor's last final block is its ancestor, so it is in the anchor's epoch exactly
+        // when it is not below the epoch's first block.
+        let Some(blocks_into_epoch) = anchor.final_height.checked_sub(anchor.epoch_start_height)
+        else {
+            return Ok(Arc::new(ChunkProducerBlacklist::empty()));
         };
-        if final_epoch_id != *epoch.epoch_id {
-            return Ok(Arc::new(ChunkProducerBlacklist::empty()));
-        }
-        // Fork siblings can overwrite `DBCol::EpochStart`; derive the start from ancestry.
-        // A missing last final block is an error, because treating it as grace could change
-        // consensus.
-        let epoch_start = self.get_epoch_start_height(final_hash)?;
-        let blocks_into_epoch = final_height.saturating_sub(epoch_start);
         if blocks_into_epoch < early_kickout_epoch_grace_blocks() {
             return Ok(Arc::new(ChunkProducerBlacklist::empty()));
         }
-        self.chunk_producer_blacklists.get_or_try_put(*final_hash, |_| {
+        self.chunk_producer_blacklists.get_or_try_put(anchor.final_hash, |final_hash| {
+            // After epoch sync, the in-memory aggregator starts at the previous
+            // epoch's third-last block with no stats, and that block has no
+            // `BlockInfo`. Fail here for that block instead of returning an
+            // empty blacklist. The second-last and last blocks have a
+            // `BlockInfo`, but only anchors in the next epoch name them as
+            // their last final block, and the height check above returns first
+            // for those.
+            //
+            // TODO(#16535): This check can be removed once the in-memory aggregator is removed.
+            self.get_block_info(final_hash)?;
+
             let aggregator = self.get_epoch_info_aggregator_upto_last(final_hash)?;
-            Ok(Arc::new(blacklist_for_epoch(
-                &aggregator,
-                epoch.epoch_id,
+            assert_eq!(
+                aggregator.epoch_id, *epoch.epoch_id,
+                "the aggregator of basis {final_hash} must be in the anchor's epoch"
+            );
+            Ok(Arc::new(compute_chunk_producer_blacklist(
+                &aggregator.shard_tracker,
                 epoch.epoch_info,
                 epoch.shard_layout,
-                blocks_into_epoch,
             )))
         })
     }
 
-    /// Seed `DBCol::ChunkProducers` for chunks anchored at `anchor.hash` (the
+    /// Write `DBCol::ChunkProducers` rows for chunks anchored at `anchor.hash` (the
     /// grandparent anchor of chunks at height `anchor.height +
     /// CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET`). No-op unless EarlyKickout is
     /// enabled for the anchor's own epoch (`epoch`). Producers are always sampled
@@ -2442,58 +2439,54 @@ impl EpochManager {
     /// next epoch) is not read on any honest path — no cross-epoch prediction
     /// needed. (The row is not literally dead: the best-effort V2 resolver can
     /// read it with a sender-claimed epoch on the parent-missing branch. That
-    /// non-consensus path is signature-gated and exists under either seeding
+    /// non-consensus path is signature-gated and exists under either row
     /// layout; the layout choice only changes which shard-id keys carry rows.)
     ///
     /// Writes into `store_update` so the rows commit atomically with the block's
     /// `BlockInfo`. Gating on the anchor's *own* epoch (not the epoch after)
-    /// avoids seeding dead rows for last-of-epoch anchors across an activation edge.
+    /// avoids writing dead rows for last-of-epoch anchors across an activation edge.
     ///
-    /// The blacklist basis is the anchor's last-final block (`anchor.final_hash`), not the
-    /// anchor itself: it is header-derived, so identical across nodes for a canonical anchor.
-    /// That determinism is required because the seeded row is read verbatim by
+    /// The blacklist is computed from the anchor's last-final block (`anchor.final_hash`), not
+    /// the anchor itself: it is header-derived, so identical across nodes for a canonical anchor.
+    /// That determinism is required because the written row is read verbatim by
     /// `get_chunk_producer_info_anchored`. It also keeps the walk off the growing not-yet-final
     /// suffix during a finality stall.
-    fn seed_chunk_producers(
+    fn write_chunk_producer_rows(
         &self,
         store_update: &mut EpochStoreUpdateAdapter,
-        anchor: &SeedAnchor,
-        epoch: SampleEpoch,
+        anchor: &Anchor,
+        epoch: AnchorEpoch,
     ) -> Result<(), EpochError> {
         if !ProtocolFeature::EarlyKickout.enabled(epoch.epoch_info.protocol_version()) {
             return Ok(());
         }
         // Via the shared helper, not the `get_chunk_producer_blacklist` adapter: the
-        // adapter re-takes `self.read()` and would deadlock under the seeder's write lock.
-        let computed = self.chunk_producer_blacklist_at_anchor(
-            &anchor.final_hash,
-            anchor.final_height,
-            &epoch,
-        )?;
+        // adapter re-takes `self.read()` and would deadlock under the row writer's write lock.
+        let computed = self.chunk_producer_blacklist_at_anchor(anchor, &epoch)?;
         let ChunkProducerBlacklist { blacklist, shard_stats } = computed.as_ref();
-        // Emit only when seeding to avoid counting consensus reads. Clear retired shards
-        // and zero shards without candidates, which are absent from `shard_stats`.
+        // Emit only when writing rows to avoid counting consensus reads. Clear retired shards
+        // and zero shards with an empty raw blacklist, which are absent from `shard_stats`.
         EARLY_KICKOUT_BLACKLIST_SIZE.reset();
         for shard_id in epoch.shard_layout.shard_ids() {
-            let raw = shard_stats.get(&shard_id).map_or(0, |s| s.raw_candidate_count);
+            let raw = shard_stats.get(&shard_id).map_or(0, |s| s.raw_blacklist_size);
             EARLY_KICKOUT_BLACKLIST_SIZE
                 .with_label_values(&[&shard_id.to_string()])
                 .set(raw as i64);
         }
         for (shard_id, stats) in shard_stats {
-            if stats.safety_valve_fired() {
+            if stats.kept_one() {
                 EARLY_KICKOUT_SAFETY_VALVE_FIRED.with_label_values(&[&shard_id.to_string()]).inc();
                 if let Some(kept) = stats.kept {
                     tracing::warn!(
                         target: "early_kickout",
                         %shard_id,
                         kept = %epoch.epoch_info.validator_account_id(kept),
-                        "safety valve: kept least-bad producer"
+                        "keep-one rule: kept best-ratio producer"
                     );
                 }
             }
         }
-        self.seed_chunk_producer_rows(
+        self.write_chunk_producer_rows_with_blacklist(
             store_update,
             &anchor.hash,
             anchor.height,
@@ -2506,9 +2499,9 @@ impl EpochManager {
 
     /// Sample each shard's chunk producer at the anchor offset, excluding the
     /// per-shard `blacklist`, and write the rows into `store_update`. Shared by
-    /// the record-block and epoch-sync seeders, which differ only in how the
+    /// the record-block and epoch-sync row writers, which differ only in how the
     /// blacklist is obtained.
-    fn seed_chunk_producer_rows(
+    fn write_chunk_producer_rows_with_blacklist(
         &self,
         store_update: &mut EpochStoreUpdateAdapter,
         block_hash: &CryptoHash,
@@ -2527,10 +2520,10 @@ impl EpochManager {
                 height,
                 shard_blacklist,
             );
-            // The blacklist's safety valve (compute_chunk_producer_blacklist) never
+            // The blacklist's keep-one rule (compute_chunk_producer_blacklist) never
             // excludes every producer on a shard, so the sampler must yield one for any
             // shard that has producers. A `None` here means the shard's settlement is
-            // empty (nothing to seed) — anything else means the safety valve was
+            // empty (nothing to write) — anything else means the keep-one rule was
             // weakened and a shard was left with no eligible producer.
             debug_assert!(
                 sampled.is_some()
@@ -2539,13 +2532,14 @@ impl EpochManager {
                         .ok()
                         .and_then(|i| sample_epoch_info.chunk_producers_settlement().get(i))
                         .is_none_or(|s| s.is_empty()),
-                "kickout seeder excluded every producer on shard {shard_id}",
+                "kickout row writer excluded every producer on shard {shard_id}",
             );
             if let Some(validator_id) = sampled {
                 let validator_stake = sample_epoch_info.get_validator(validator_id);
                 // A slot was reassigned iff its plain (non-excluded) pick is itself blacklisted.
                 // Testing `plain != sampled` would be wrong: the excluding sampler renormalizes the
-                // eligible set, so it can pick a different producer even when the plain pick was fine.
+                // eligible set, so it can pick a different producer even when the plain sample was
+                // fine.
                 if !shard_blacklist.is_empty() {
                     let plain = sample_epoch_info.sample_chunk_producer(
                         sample_shard_layout,
@@ -2571,16 +2565,16 @@ impl EpochManager {
         }
     }
 
-    /// Seed chunk producers for a block that is the first block of its epoch, so
+    /// Write chunk producer rows for a block that is the first block of its epoch, so
     /// chunks anchored at it belong to that same epoch. Used by the epoch-sync
     /// path, which installs the current epoch's first `BlockInfo` outside
     /// `record_block_info`.
     ///
     /// Uses an empty blacklist: the first block of an epoch has no in-epoch stats
-    /// yet. This also sidesteps the aggregator walk in `seed_chunk_producers` —
+    /// yet. This also sidesteps the aggregator walk in `write_chunk_producer_rows` —
     /// the epoch-sync block lives only in the pending `store_update`, so a walk
     /// from it via `get_block_info` would fail with `MissingBlock`.
-    fn seed_chunk_producers_for_first_block(
+    fn write_first_block_chunk_producer_rows(
         &self,
         store_update: &mut EpochStoreUpdateAdapter,
         block_info: &BlockInfo,
@@ -2588,7 +2582,7 @@ impl EpochManager {
     ) -> Result<(), EpochError> {
         let shard_layout = self.shard_layout_of_epoch_info(block_info.epoch_id(), epoch_info)?;
         if ProtocolFeature::EarlyKickout.enabled(epoch_info.protocol_version()) {
-            self.seed_chunk_producer_rows(
+            self.write_chunk_producer_rows_with_blacklist(
                 store_update,
                 block_info.hash(),
                 block_info.height(),

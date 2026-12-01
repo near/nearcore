@@ -486,7 +486,7 @@ impl PartialWitnessActor {
                 target: "client",
                 ?epoch_id,
                 version = partial_witness.version_label(),
-                "dropping partial witness: kickout gate",
+                "dropping partial witness: version gate",
             );
             return Ok(());
         }
@@ -654,7 +654,7 @@ impl PartialWitnessActor {
                     target: "client",
                     ?epoch_id,
                     version = partial_witness.version_label(),
-                    "dropping forwarded partial witness: kickout gate",
+                    "dropping forwarded partial witness: version gate",
                 );
                 return Ok(());
             }
@@ -878,7 +878,7 @@ impl PartialWitnessActor {
     ) -> bool {
         let version = self.epoch_manager.get_epoch_protocol_version(&key.epoch_id).ok();
         if version_mismatch(version, is_v2) {
-            tracing::debug!(target: "client", ?key, message_type, "dropping message: kickout gate");
+            tracing::debug!(target: "client", ?key, message_type, "dropping message: version gate");
             return true;
         }
         false
