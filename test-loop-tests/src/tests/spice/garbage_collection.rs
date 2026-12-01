@@ -173,16 +173,21 @@ fn test_spice_outcome_ids_of_missing_chunks_are_collected() {
     let node = env.node(1);
     let chain_store = &node.client().chain.chain_store;
     let tail = node.tail();
-    let mut outcome_rows = 0;
+    let mut outcome_blocks = HashSet::new();
     for (key, _) in node.store().iter(DBCol::OutcomeIds) {
         let (block_hash, shard_id) = get_block_shard_id_rev(&key).unwrap();
         let block = chain_store.get_block(&block_hash).unwrap_or_else(|_| {
             panic!("OutcomeIds ({block_hash}, {shard_id}) outlived its block, tail {tail}")
         });
         assert!(block.header().height() >= tail);
-        outcome_rows += 1;
+        outcome_blocks.insert(block_hash);
     }
-    assert!(outcome_rows > 0, "expected OutcomeIds rows of retained blocks");
+    // Check: the rows are exactly those of the executed blocks GC keeps, one shard each.
+    let execution_head = chain_store.spice_execution_head().unwrap();
+    let executed_blocks: HashSet<CryptoHash> = (tail..=execution_head.height)
+        .filter_map(|height| chain_store.get_block_hash_by_height(height).ok())
+        .collect();
+    assert_eq!(outcome_blocks, executed_blocks);
 }
 
 #[cfg(feature = "test_features")]
