@@ -17,7 +17,7 @@ A single invocation claims one target, audits its calls, and opens one PR.
 Moving the target from "Targets WIP" to "Targets done" happens post-merge —
 the skill does not do it; it prints a one-line reminder at the end.
 
-## Non-negotiables
+## Hard rules
 
 - **PR scope by default**: only level changes. Do not rename targets,
   edit messages, reorder/rename fields, restructure spans, add/remove
@@ -123,8 +123,8 @@ Classify each hit by kind — levels are encoded differently in each form:
   `tracing::info_span!`, `tracing::warn_span!`, `tracing::error_span!`.
 - **Generic `event!` / `span!`**: level is a positional arg like
   `Level::DEBUG` or `tracing::Level::DEBUG`.
-- **`#[tracing::instrument(...)]`**: level is the `level = "debug"` kwarg
-  (string literal, lower-case). Missing `level =` means default `INFO`,
+- **`#[tracing::instrument(...)]`**: level is the `level = "debug"` named
+  argument (string literal, lower-case). Missing `level =` means default `INFO`,
   but the style guide requires it be explicit — flag such cases but only
   fix level if clearly wrong; leaving `level =` absent is out of scope for
   this skill (that's a separate hygiene PR).
@@ -320,8 +320,9 @@ that and stop — don't open an empty PR.
   are noise and not actionable for this PR.
 
 If `cargo check` fails:
-- Most common cause: misspelled macro (`tracing::tarce!`) or stale
-  reference to a removed `_span` binding. Fix and re-check.
+- Most common cause: misspelled macro (e.g. `tracing::trac!` instead of
+  `tracing::trace!`) or stale reference to a removed `_span` binding.
+  Fix and re-check.
 - If a failure looks unrelated to this PR's edits, surface it and stop —
   do not attempt to repair upstream breakage.
 
@@ -365,18 +366,18 @@ timing is the user's call. The skill ends here.
   was written, trust the current contents of `docs/practices/style.md`,
   not the reproduction in Step 4.
 - **tracing-attributes v0.1.31 `#[instrument]` bug**: when writing a new
-  instrument attribute that uses `parent = <expr>`, the `parent =` kwarg
-  must appear **before** `target = "..."` in the argument list.
+  instrument attribute that uses `parent = <expr>`, the `parent =` named
+  argument must appear **before** `target = "..."` in the argument list.
   Otherwise the compiler emits a misleading `expected only a single
   'parent' argument` error. Root cause: the 0.1.31 parser's `parent`
   branch checks `args.target.is_some()` instead of
   `args.parent.is_some()` (see `attr.rs:103-106` in the crate source).
-  This ordering constraint only applies to the `parent` kwarg; other
-  kwargs are order-insensitive.
+  This ordering constraint only applies to `parent`; other named
+  arguments are order-insensitive.
 - `parent_span: &tracing::Span` arguments usually need `parent =
   parent_span.clone()` in the instrument attribute, since the `parent`
-  kwarg wants an owned Span-ish expression; a bare `&` reference doesn't
-  always compile. Clone is cheap.
+  named argument wants an owned Span-ish expression; a bare `&`
+  reference doesn't always compile. Clone is cheap.
 - When converting a `let _span = debug_span!(...).entered()` at the top
   of a function into `#[tracing::instrument]`, prefer fully-qualifying
   the attribute (`#[tracing::instrument(...)]`) rather than relying on
