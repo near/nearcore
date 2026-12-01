@@ -19,10 +19,14 @@ the skill does not do it; it prints a one-line reminder at the end.
 
 ## Non-negotiables
 
-- **PR scope**: only level changes. Do not rename targets, edit messages,
-  reorder/rename fields, restructure spans, add/remove events, convert
-  `tracing::instrument` to manual spans or vice versa, or touch unrelated
-  code. The issue explicitly asks for follow-up PRs for anything else.
+- **PR scope by default**: only level changes. Do not rename targets,
+  edit messages, reorder/rename fields, restructure spans, add/remove
+  events, convert `tracing::instrument` to manual spans or vice versa,
+  or touch unrelated code. The issue explicitly asks for follow-up PRs
+  for anything else. The one exception is **user-requested scope
+  expansions** during interactive review (see Step 5.4) — apply those
+  and list them as a separate PR-body bullet so reviewers see what
+  landed beyond pure level changes.
 - **Memory preferences** (loaded automatically): PR descriptions use flat
   bullets with no section headers; do not commit/push/branch/amend without
   the user asking. The `pr` skill handles branch + PR creation.
@@ -41,13 +45,18 @@ to Step 2. Otherwise:
    ```
 2. Parse the "Targets done" and "Targets WIP" sections. Each non-empty
    bullet matches ``* `<name>` [@<handle>]``. Collect the two sets of names.
-3. Enumerate every tracing target string in the workspace:
+3. Enumerate every tracing target string in the workspace. **Match both
+   spellings** — event/span macros use `target: "..."` (colon), but
+   `#[tracing::instrument]` uses `target = "..."` (equals). One regex,
+   both forms:
    ```bash
-   rg -oIN 'target:\s*"[^"]+"' --type rust \
+   rg -oIN 'target\s*[:=]\s*"[^"]+"' --type rust \
      | sed -E 's/.*"([^"]+)".*/\1/' \
      | sort | uniq -c | sort -rn
    ```
-   `rg` is available in this repo; `grep -rh` is the fallback.
+   `rg` is available in this repo; `grep -rh` is the fallback. Missing the
+   `=` form is an easy bug — it hid 11 `#[instrument]` call sites on the
+   first `chain`-target run.
 4. Exclude targets already in "Targets done" or "Targets WIP". Present the
    top ~10 remaining targets by occurrence count via `AskUserQuestion`,
    with the count in each option's description. User picks one (or passes
@@ -88,11 +97,21 @@ assignee if they reached this skill, and adding assignees is noisy.
 
 ## 3. Enumerate every tracing call under the target
 
-Find every event, span, and `#[tracing::instrument]` using the chosen target:
+Find every event, span, and `#[tracing::instrument]` using the chosen
+target. Same rationale as Step 1.3 — match both `target:` (macros) and
+`target =` (instrument attrs):
 
 ```bash
-rg -nI --type rust 'target:\s*"<target>"' | sort
+rg -nI --type rust 'target\s*[:=]\s*"<target>"' | sort
 ```
+
+Report the hit count to the user so they know the session length, but
+**do not offer a batched or sampled alternative**. Every call site gets
+its own present/propose/confirm/apply loop in Step 5, no exceptions —
+batching is the single most common regression (misclassifying a call
+because it looked like its neighbors). If a target is so large that the
+session is impractical, the user can abort and resume later; the
+granularity stays one-per-prompt.
 
 Classify each hit by kind — levels are encoded differently in each form:
 
@@ -158,17 +177,33 @@ but the span itself is only recorded at its own level). Prefer `DEBUG` or
 ## 5. Walk every call site interactively
 
 Process the Step-3 list **one call site at a time**, in file+line order.
-Do not pre-apply edits or batch them. Loop:
+Do not pre-apply edits or batch them. One call = one `AskUserQuestion`.
+
+**Never** ask about multiple call sites in a single prompt, even if they
+look like obvious copy-pastes of each other, live in the same function,
+or share the same current→proposed transition. Never ask "apply the same
+level to all remaining calls in this file" or "accept this group". Each
+call gets its own present-propose-confirm-apply round. The user's
+"walk them all" choice in the pacing question is implicit — the skill
+has no faster mode.
+
+Loop:
 
 ### 5.1 Present the call in context
 
 For the current call site, show the user:
 
 - Location: `file:line`.
-- The call itself: full macro invocation (multi-line if needed), with ~5
-  lines of surrounding context above and below so the user can see which
-  function, loop, or error branch it sits in. Read the file with `Read`;
-  do not paraphrase.
+- **The call itself, quoted verbatim as a fenced code block** — macro
+  name, `target:`, every field, the message string. Multi-line macros
+  stay multi-line. **Do not** paraphrase, summarize, or substitute the
+  surrounding Read snippet for this: the user needs to see exactly what
+  text is being logged in order to confirm the level, and prose
+  summaries have repeatedly caused "which line are we even talking
+  about?" confusion.
+- 3–5 lines of surrounding context above and below (read with `Read`),
+  so the user can see which function, loop, or error branch it sits in.
+  This is in addition to, not instead of, the verbatim quote.
 - A one-line summary of the enclosing function or span (e.g. "inside
   `Chain::process_block_header`, after header validity check fails").
 - Current level.
@@ -237,6 +272,16 @@ If a call site needs a non-mechanical edit (e.g. the level change would
 leave a now-pointless event), note it to surface in the PR body as a
 follow-up and leave it alone — do not expand the PR's scope.
 
+**User-requested scope expansions are different.** If the user's answer
+asks for a non-level edit alongside the level change (e.g. "combine
+these two logs", "move `block_hash` into the instrument fields",
+"convert this span to `#[instrument]`"), apply it — their explicit
+instruction overrides the default scope guard. Keep a running list of
+such expansions and surface them as a final bullet in the PR body so
+reviewers see what landed on top of the pure level changes. If the
+expansion crosses into something large (new helper function, signature
+change, cross-crate ripple), stop and confirm before continuing.
+
 If the user picked "keep as-is" or "skip", make no edit and move on.
 
 Record the decision (location, old level, new level or "kept") in an
@@ -244,10 +289,22 @@ in-memory list so Step 7 can summarize it in the PR body.
 
 ### 5.5 Advance
 
-Move to the next call site in the list and repeat 5.1–5.4. Do not batch
-across multiple call sites, even if the next one looks obviously similar
-— the point of interactive review is that the user sees and signs off on
-each change.
+Move to the next call site in the list and repeat 5.1–5.4. **Do not
+batch** across multiple call sites, even if the next one looks obviously
+similar, lives in the same `match` arm, or just moved DEBUG→TRACE five
+times in a row. The whole point of the interactive review is that the
+user sees and signs off on each change individually; batching defeats
+it, and the model's judgment on "they're all the same" is exactly the
+case where context gets missed. One call per prompt, always.
+
+If the previous call-site's edit shifted line numbers (insertion,
+deletion, or a line-count change from a multi-line replacement), the
+pre-collected `file:line` list for this file is stale. Re-grep the file
+before presenting the next call in it to avoid reading the wrong lines:
+
+```bash
+rg -n --type rust 'target\s*[:=]\s*"<target>"' <file>
+```
 
 If every call site has been processed and nothing was changed, surface
 that and stop — don't open an empty PR.
@@ -307,3 +364,22 @@ timing is the user's call. The skill ends here.
 - If the style-guide section has moved or been rewritten since this skill
   was written, trust the current contents of `docs/practices/style.md`,
   not the reproduction in Step 4.
+- **tracing-attributes v0.1.31 `#[instrument]` bug**: when writing a new
+  instrument attribute that uses `parent = <expr>`, the `parent =` kwarg
+  must appear **before** `target = "..."` in the argument list.
+  Otherwise the compiler emits a misleading `expected only a single
+  'parent' argument` error. Root cause: the 0.1.31 parser's `parent`
+  branch checks `args.target.is_some()` instead of
+  `args.parent.is_some()` (see `attr.rs:103-106` in the crate source).
+  This ordering constraint only applies to the `parent` kwarg; other
+  kwargs are order-insensitive.
+- `parent_span: &tracing::Span` arguments usually need `parent =
+  parent_span.clone()` in the instrument attribute, since the `parent`
+  kwarg wants an owned Span-ish expression; a bare `&` reference doesn't
+  always compile. Clone is cheap.
+- When converting a `let _span = debug_span!(...).entered()` at the top
+  of a function into `#[tracing::instrument]`, prefer fully-qualifying
+  the attribute (`#[tracing::instrument(...)]`) rather than relying on
+  a `use tracing::instrument` import — some files in this repo have
+  neither import nor convention, and the fully-qualified form always
+  works.
