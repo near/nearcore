@@ -29,7 +29,7 @@ fn test_split_storage_cold_head_advances() {
         .epoch_length(epoch_length)
         .enable_archival_node(ArchivalKind::Cold)
         .gc_num_epochs_to_keep(gc_num_epochs_to_keep)
-        .add_user_accounts(&[creator.clone()], Balance::from_near(1_000_000))
+        .add_user_account(&creator, Balance::from_near(1_000_000))
         .build();
 
     // Create an account early in the chain, then delete it. After the delete,
