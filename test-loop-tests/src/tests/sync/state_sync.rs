@@ -143,7 +143,8 @@ pub(crate) fn assert_shard_shuffling_happened(env: &TestLoopEnv, validators: &[A
     );
 }
 
-/// Validators that provably *acquired state* for a newly assigned shard, by index.
+/// Validators that provably *acquired state* for a newly assigned shard in an
+/// epoch that starts at or after `since_height`, by index.
 ///
 /// `assert_shard_shuffling_happened` only proves an assignment changed; holding
 /// `ChunkExtra` for the shard in the new epoch is only reachable after a state sync.
@@ -161,10 +162,11 @@ pub(crate) fn assert_shard_shuffling_happened(env: &TestLoopEnv, validators: &[A
 pub(crate) fn assert_state_synced_for_reassigned_shard(
     env: &TestLoopEnv,
     validators: &[AccountId],
+    since_height: BlockHeight,
 ) -> Vec<usize> {
     let mut synced_validators = Vec::new();
     for (idx, validator) in validators.iter().enumerate() {
-        let node = env.node(idx);
+        let node = env.node_for_account(validator);
         let client = node.client();
         let epoch_manager = client.epoch_manager.as_ref();
         let chain = &client.chain;
@@ -175,6 +177,9 @@ pub(crate) fn assert_state_synced_for_reassigned_shard(
 
         'validator: for w in 1..epoch_ids.len() {
             let (prev_epoch, new_epoch) = (&epoch_ids[w - 1], &epoch_ids[w]);
+            if epoch_manager.get_epoch_start_from_epoch_id(new_epoch).unwrap() < since_height {
+                continue;
+            }
             let prev_layout = epoch_manager.get_shard_layout(prev_epoch).unwrap();
             let shard_layout = epoch_manager.get_shard_layout(new_epoch).unwrap();
             assert_eq!(

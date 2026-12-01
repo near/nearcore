@@ -964,7 +964,7 @@ fn slow_test_early_kickout_state_sync_under_active_kickout() {
     );
 
     assert_shard_shuffling_happened(&env, &clients);
-    let state_synced = assert_state_synced_for_reassigned_shard(&env, &clients);
+    let state_synced = assert_state_synced_for_reassigned_shard(&env, &clients, 0);
     tracing::info!(target: "test", ?state_synced, "validators that state-synced a reassigned shard");
 
     for idx in state_synced {
