@@ -1885,19 +1885,21 @@ fn test_rpc_changes_scatter_gather() {
     );
 }
 
-/// `changes` with empty account_ids returns an empty result without error.
-/// Empty account_ids means "no accounts requested" — the scatter-gather
-/// coordinator short-circuits without fanning out.
+/// `changes` with empty account_ids returns an empty result for the requested
+/// block without error. Empty account_ids means "no accounts requested" — the
+/// scatter-gather coordinator short-circuits without fanning out.
 #[test]
 fn test_rpc_changes_empty_account_ids_scatter_gather() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
 
     let zoe_node = h.zoe_node.clone();
-    let head_height = h.env.node_for_account(&h.validator).head().height;
+    let head = h.env.node_for_account(&h.validator).head();
+    // With spice, the node answers only for blocks it has executed.
+    h.env.runner_for_account(&zoe_node).run_until_executed_height(head.height);
 
     let params = serde_json::to_value(RpcStateChangesInBlockByTypeRequest {
-        block_reference: BlockReference::BlockId(BlockId::Height(head_height)),
+        block_reference: BlockReference::BlockId(BlockId::Height(head.height)),
         state_changes_request: StateChangesRequestView::AccountChanges { account_ids: vec![] },
     })
     .unwrap();
@@ -1919,6 +1921,7 @@ fn test_rpc_changes_empty_account_ids_scatter_gather() {
             let value = resp.result.expect("empty account_ids request should succeed");
             let parsed: RpcStateChangesInBlockResponse =
                 serde_json::from_value(value).expect("failed to parse");
+            assert_eq!(parsed.block_hash, head.last_block_hash);
             assert!(
                 parsed.changes.is_empty(),
                 "empty account_ids should return empty changes, got: {:?}",
