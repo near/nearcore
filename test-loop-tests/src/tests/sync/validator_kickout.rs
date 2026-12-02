@@ -21,9 +21,10 @@ use crate::setup::env::TestLoopEnv;
 use crate::utils::account::{create_validators_spec, validators_spec_clients};
 use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::execution::assert_execution_kept_up;
+use assert_matches::assert_matches;
 use near_chain_configs::test_genesis::TestEpochConfigBuilder;
 use near_o11y::testonly::init_test_logger;
-use near_primitives::types::{AccountId, EpochId, ValidatorInfoIdentifier};
+use near_primitives::types::{AccountId, EpochId, ValidatorInfoIdentifier, ValidatorKickoutReason};
 
 /// Check if `account_id` is in the validator set for the given epoch.
 fn is_validator_in_epoch(env: &TestLoopEnv, epoch_id: &EpochId, account_id: &AccountId) -> bool {
@@ -50,6 +51,23 @@ fn blocks_produced_in_epoch(env: &TestLoopEnv, epoch_id: &EpochId, account_id: &
         .find(|v| &v.account_id == account_id)
         .map(|v| v.num_produced_blocks)
         .unwrap_or(0)
+}
+
+/// Why `account_id` was kicked out, as the `validators` RPC reports it for `epoch_id`.
+fn kickout_reason(
+    env: &TestLoopEnv,
+    epoch_id: &EpochId,
+    account_id: &AccountId,
+) -> Option<ValidatorKickoutReason> {
+    env.node(1)
+        .client()
+        .epoch_manager
+        .get_validator_info(ValidatorInfoIdentifier::EpochId(*epoch_id))
+        .unwrap()
+        .prev_epoch_kickout
+        .into_iter()
+        .find(|kickout| &kickout.account_id == account_id)
+        .map(|kickout| kickout.reason)
 }
 
 /// Kill a single validator and verify the kickout lifecycle across epochs.
@@ -127,6 +145,10 @@ fn test_validator_kickout_after_restart() {
     assert!(is_validator_in_epoch(&env, &epoch_e, &account_id));
     assert!(is_validator_in_epoch(&env, &epoch_e1, &account_id));
     assert!(!is_validator_in_epoch(&env, &epoch_e2, &account_id));
+    assert_matches!(
+        kickout_reason(&env, &epoch_e1, &account_id),
+        Some(ValidatorKickoutReason::NotEnoughChunks { produced: 1, expected: 3 })
+    );
 
     // Block production: produced in E (before kill) and E+1 (restarted, still in
     // validator set), but zero in E+2 (kicked).
