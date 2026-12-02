@@ -7,6 +7,7 @@ use crate::utils::node::TestLoopNode;
 use crate::utils::transactions::{BalanceMismatchError, execute_money_transfers};
 use borsh::BorshDeserialize;
 use itertools::Itertools;
+use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
 use near_chain::Error;
 use near_chain_configs::GenesisConfig;
@@ -103,7 +104,7 @@ fn bootstrap_node_via_epoch_sync(mut env: TestLoopEnv, source_node: usize) -> Te
     let sync_status_history = Rc::new(RefCell::new(Vec::new()));
     {
         let sync_status_history = sync_status_history.clone();
-        env.test_loop.set_every_event_callback(move |test_loop_data| {
+        env.test_loop.add_after_event_hook(move |test_loop_data: &TestLoopData| {
             let client = &test_loop_data.get(&new_node).client;
             let header_head_height = client.chain.header_head().unwrap().height;
             let head_height = client.chain.head().unwrap().height;
