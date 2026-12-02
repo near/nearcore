@@ -1,6 +1,6 @@
 //! Stream wrapper, which allows for custom interactions with the network protocol.
 //! We might want to turn it into a fuzz testing framework for the network protocol.
-use crate::network_protocol::{Encoding, PeerMessage, PeerMessageFrames, PeerMessageHeader};
+use crate::network_protocol::{Encoding, PeerMessage, PeerMessageHeader};
 use crate::tcp;
 use borsh::BorshDeserialize;
 use bytes::BytesMut;
@@ -21,10 +21,14 @@ impl Stream {
 
     pub async fn read(&mut self) -> Result<PeerMessage, std::io::Error> {
         let frame = self.read_frame().await?;
-        let frames = match self.encoding {
-            Encoding::Proto => PeerMessageFrames::proto(frame),
+        match self.encoding {
+            Encoding::Proto => {
+                let (msg, _) = PeerMessage::deserialize_proto(&frame).map_err(invalid_data)?;
+                Ok(msg)
+            }
             Encoding::Borsh => {
-                let kind = PeerMessageHeader::try_from_slice(&frame).map_err(invalid_data)?.kind();
+                let header = PeerMessageHeader::try_from_slice(&frame).map_err(invalid_data)?;
+                let kind = header.kind();
                 let body = self.read_frame().await?;
                 if body.len() > kind.max_size() {
                     return Err(std::io::Error::new(
@@ -32,10 +36,9 @@ impl Stream {
                         format!("body of a {kind:?} message is too large: {}", body.len()),
                     ));
                 }
-                PeerMessageFrames { encoding: Encoding::Borsh, header: Some(frame), body }
+                PeerMessage::deserialize_borsh(&body).map_err(invalid_data)
             }
-        };
-        PeerMessage::deserialize_frames(&frames).map(|(_, msg)| msg).map_err(invalid_data)
+        }
     }
 
     pub async fn write(&mut self, msg: &PeerMessage) {
@@ -43,26 +46,27 @@ impl Stream {
             self.first_message = false;
             if self.encoding == Encoding::Borsh && is_handshake(msg) {
                 // Like a node with `PreferBorsh`, send the initial handshake in both encodings.
-                self.write_frames(msg.serialize_with_encoding(Encoding::Borsh)).await;
-                self.write_frames(msg.serialize_with_encoding(Encoding::Proto)).await;
+                self.write_with_encoding(msg, Encoding::Borsh).await;
+                self.write_with_encoding(msg, Encoding::Proto).await;
                 return;
             }
         }
-        self.write_frames(msg.serialize_with_encoding(self.encoding)).await;
+        self.write_with_encoding(msg, self.encoding).await;
     }
 
     /// Writes `msg` only in the encoding of the stream, even if it is the initial handshake, like
     /// a node which accepts a single encoding.
     pub async fn write_single_encoding(&mut self, msg: &PeerMessage) {
         self.first_message = false;
-        self.write_frames(msg.serialize_with_encoding(self.encoding)).await;
+        self.write_with_encoding(msg, self.encoding).await;
     }
 
-    async fn write_frames(&mut self, frames: PeerMessageFrames) {
-        if let Some(header) = frames.header {
+    async fn write_with_encoding(&mut self, msg: &PeerMessage, encoding: Encoding) {
+        let (header, body) = msg.serialize_with_encoding(encoding).unwrap();
+        if let Some(header) = header {
             self.write_encoded(&header).await;
         }
-        self.write_encoded(&frames.body).await;
+        self.write_encoded(&body).await;
     }
 
     async fn read_frame(&mut self) -> Result<Vec<u8>, std::io::Error> {

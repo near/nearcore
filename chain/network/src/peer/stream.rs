@@ -673,32 +673,26 @@ mod tests {
         ));
 
         // Enqueue enough large borsh messages to fill the TCP send buffer. The send loop treats
-        // the frames as opaque, so only the header needs to be a valid borsh header.
-        let header =
+        // the body as opaque, so it doesn't need to match the header.
+        let (header, _) =
             PeerMessage::PeersRequest(PeersRequest { max_peers: None, max_direct_peers: None })
                 .serialize_with_encoding(Encoding::Borsh)
-                .header;
+                .unwrap();
         for _ in 0..64 {
-            let message = PeerMessageFrames {
-                encoding: Encoding::Borsh,
+            let _ = queue_send.send(OutgoingMessage {
                 header: header.clone(),
                 body: vec![0u8; 1024 * 1024],
-            };
-            let _ = queue_send.send(Frame::with_permit(message, OutgoingPermit::fake_for_test()));
+                _permit: OutgoingPermit::fake_for_test(),
+            });
         }
         // Close the sender so run_send_loop will drain the queue and exit.
         drop(queue_send);
 
         // Use a short write timeout (5s) to keep the test fast.
         let write_timeout = std::time::Duration::from_secs(5);
-        let result = FramedStream::run_send_loop(
-            tcp_send,
-            queue_recv,
-            stats,
-            buf_size_metric,
-            write_timeout,
-        )
-        .await;
+        let result =
+            PeerStream::run_send_loop(tcp_send, queue_recv, stats, buf_size_metric, write_timeout)
+                .await;
 
         let err = result.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);

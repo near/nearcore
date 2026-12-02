@@ -66,6 +66,14 @@ fn bad_account_data_size() {
 
 const ENCODINGS: [Encoding; 2] = [Encoding::Proto, Encoding::Borsh];
 
+/// Deserializes the body of a message serialized by `serialize_with_encoding` with `encoding`.
+fn deserialize(encoding: Encoding, body: &[u8]) -> Result<PeerMessage, ParsePeerMessageError> {
+    match encoding {
+        Encoding::Proto => Ok(PeerMessage::deserialize_proto(body)?.0),
+        Encoding::Borsh => PeerMessage::deserialize_borsh(body),
+    }
+}
+
 /// Accepts structs signed in either encoding.
 const ACCEPT_BOTH: NetworkTransitionConfig = NetworkTransitionConfig::RELEASE_2_15;
 
@@ -129,7 +137,8 @@ fn serialize_deserialize_signed_structs() {
                 continue;
             }
             for m in &msgs {
-                let (_, m2) = PeerMessage::deserialize_frames(&m.serialize_with_encoding(encoding))
+                let (_, body) = m.serialize_with_encoding(encoding).unwrap();
+                let m2 = deserialize(encoding, &body)
                     .with_context(|| {
                         format!("{m}, encoding={encoding:?}, signed={signed_encoding:?}")
                     })
@@ -167,8 +176,8 @@ fn proto_omits_borsh_signed_account_data() {
         incremental: true,
         requesting_full_sync: false,
     });
-    let (_, got) =
-        PeerMessage::deserialize_frames(&msg.serialize_with_encoding(Encoding::Proto)).unwrap();
+    let (_, body) = msg.serialize_with_encoding(Encoding::Proto).unwrap();
+    let (got, _) = PeerMessage::deserialize_proto(&body).unwrap();
     assert_eq!(
         got,
         PeerMessage::SyncAccountsData(SyncAccountsData {
@@ -382,9 +391,8 @@ fn serialize_deserialize() -> anyhow::Result<()> {
     // Check that serialize;deserialize = 1
     for encoding in [Encoding::Proto, Encoding::Borsh] {
         for m in &msgs {
-            let frames = m.serialize_with_encoding(encoding);
-            let (_, m2) =
-                PeerMessage::deserialize_frames(&frames).with_context(|| m.to_string())?;
+            let (_, body) = m.serialize_with_encoding(encoding).unwrap();
+            let m2 = deserialize(encoding, &body).with_context(|| m.to_string())?;
             if *m != m2 {
                 bail!("deserialize(serialize({m}) = {m2}");
             }
@@ -394,7 +402,7 @@ fn serialize_deserialize() -> anyhow::Result<()> {
     // Test the unambiguous parsing argument described in
     // https://docs.google.com/document/d/1gCWmt9O-h_-5JDXIqbKxAaSS3Q9pryB1f9DDY1mMav4/edit#heading=h.x1awbr2acslb
     for m in &msgs {
-        let x = m.serialize_with_encoding(Encoding::Proto).body;
+        let (_, x) = m.serialize_with_encoding(Encoding::Proto).unwrap();
         assert!(x[0] >= 32, "serialize({})[0] = {:?}, want >= 32", m, x.get(0));
     }
 
@@ -415,8 +423,7 @@ fn deserialize_sync_routing_table_with_legacy_accounts() {
     };
     // Encoding of a legacy AnnounceAccount wrapper, whose field 1 held the borsh bytes.
     rtu.special_fields.mut_unknown_fields().add_length_delimited(2, vec![0x0a, 0x03, 1, 2, 3]);
-    let frames = PeerMessageFrames::proto(proto_msg.write_to_bytes().unwrap());
-    let (_, got) = PeerMessage::deserialize_frames(&frames).unwrap();
+    let (got, _) = PeerMessage::deserialize_proto(&proto_msg.write_to_bytes().unwrap()).unwrap();
     assert_eq!(got, msg);
 }
 
