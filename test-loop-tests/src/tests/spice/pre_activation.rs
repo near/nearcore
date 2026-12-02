@@ -15,14 +15,14 @@ use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
 use near_network::spice::data_distribution::{
     SpiceChunkContractAccessesMessage, SpiceContractCodeRequestMessage,
-    SpiceContractCodeResponseMessage, SpiceDataRequest, SpiceDataRequestMessage,
-    SpiceIncomingPartialData,
+    SpiceContractCodeResponseMessage, SpiceDataRequestMessage, SpiceIncomingPartialData,
 };
 use near_network::types::NetworkRequests;
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt as _;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
+use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
     SpiceDataCommitment, SpiceDataIdentifier, testonly_create_spice_partial_data,
 };
@@ -282,12 +282,16 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
             },
             vec![],
             Default::default(),
-            requester.clone(),
+            requester,
         ),
         recv_permit: RecvMessagePermit::none(),
     });
     node_data.spice_data_distributor_sender.send(SpiceDataRequestMessage {
-        request: SpiceDataRequest::new(BTreeMap::from([(data_id, BTreeSet::from([0]))]), requester),
+        request: SpiceDataRequest::new(
+            BTreeMap::from([(data_id, BTreeSet::from([0]))]),
+            &node_data.account_id,
+            &signer,
+        ),
         recv_permit: RecvMessagePermit::none(),
     });
     node_data.spice_data_distributor_sender.send(SpiceContractCodeRequestMessage(

@@ -404,7 +404,6 @@ impl FlatStorage {
                 FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head: block }),
             );
 
-            guard.metrics.set_flat_head_height(block.height);
             guard.flat_head = block;
 
             // Remove old deltas from disk and memory.
@@ -418,6 +417,7 @@ impl FlatStorage {
                 .for_each(|(hash, _)| store_update.remove_delta(shard_uid, hash));
 
             store_update.commit();
+            guard.metrics.set_flat_head_height(block_height);
             tracing::debug!(target: "store", %shard_id, %block_hash, %block_height, "moved flat storage head");
         }
         guard.update_delta_metrics();

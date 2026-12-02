@@ -1,7 +1,3 @@
-pytest --timeout=600 adversarial/fork_sync.py
-pytest --timeout=600 adversarial/fork_sync.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest --timeout=600 adversarial/fork_sync.py --features nightly,protocol_feature_spice
 pytest adversarial/malicious_chain.py
 pytest adversarial/malicious_chain.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.

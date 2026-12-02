@@ -117,7 +117,13 @@ impl TestLoopEnv {
         let cloud_storage = self.get_cloud_storage(node_data);
         let storage = TestNodeStorage { hot_store, split_store, cold_db, cloud_storage };
 
-        NodeSetupState { account_id, client_config, storage, validator_signer: None }
+        NodeSetupState {
+            account_id,
+            client_config,
+            storage,
+            validator_signer: None,
+            store_config: node_data.store_config.clone(),
+        }
     }
 
     fn get_split_store_and_cold_db(
@@ -294,6 +300,7 @@ impl TestLoopEnv {
         let tempdir_path = self.shared_state.tempdir.path().to_path_buf();
         NodeStateBuilder::new(genesis, tempdir_path)
             .bucket_config(self.shared_state.bucket_config.clone())
+            .load_memtries_for_tracked_shards(self.shared_state.load_memtries_for_tracked_shards)
     }
 }
 

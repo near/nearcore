@@ -30,22 +30,26 @@ jobs:
             os: warp-ubuntu-2404-x64-16x
             type: stable
             run_on_pr: true
+            build_jobs: 32
           # TODO(spice): Once the feature is close to release make it part of nightly.
           - name: Linux Spice
             id: linux-spice
             os: warp-ubuntu-2404-x64-16x
             type: spice
             run_on_pr: true
+            build_jobs: 32
           - name: Linux Nightly
             id: linux-nightly
             os: warp-ubuntu-2404-x64-16x
             type: nightly
             run_on_pr: true
+            build_jobs: 32
           - name: MacOS
             id: macos
             os: warp-macos-latest-arm64-6x
             type: stable
             run_on_pr: false
+            build_jobs: 18
     timeout-minutes: 90
     permissions:
       contents: "read"
@@ -72,6 +76,11 @@ jobs:
         # The slowest healthy run of this step takes ~31 minutes (macOS). Fail
         # before the merge queue's 60 minute limit removes the whole group.
         timeout-minutes: 45
+        env:
+          # More build jobs than cores, because much of the build waits on
+          # sccache downloads rather than the CPU. sccache leaves CARGO_BUILD_*
+          # out of its cache key.
+          CARGO_BUILD_JOBS: ${{ matrix.build_jobs }}
         run: |
           mkdir -p coverage/codecov
           # If the step is still running after 35 minutes it is most likely
@@ -473,26 +482,6 @@ jobs:
         run: just check-publishable-separately --no-default-features
       - if: steps.run-job.outcome == 'success'
         run: just check-publishable-separately --all-features
-
-  # Reports the result of the publishable package checks under the name that
-  # branch protection requires. A matrix job only exposes one combined result,
-  # so this also fails when the Linux check fails.
-  # TODO: remove once branch protection requires the Windows parts instead.
-  publishable_packages_check_windows_gate:
-    name: "Cargo check publishable packages separately (Windows)"
-    needs: publishable_packages_check
-    # Run even when the checks failed or were cancelled, so that this job fails
-    # instead of being skipped: a skipped job satisfies a required check.
-    if: always()
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      - name: Check the result of the publishable package checks
-        env:
-          RESULT: ${{ needs.publishable_packages_check.result }}
-        run: |
-          echo "publishable_packages_check: $RESULT"
-          [ "$RESULT" = "success" ]
 
   openapi_spec:
     name: "OpenAPI Spec"

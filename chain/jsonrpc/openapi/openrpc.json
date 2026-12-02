@@ -3676,16 +3676,6 @@
             "minimum": 0,
             "type": "integer"
           },
-          "num_expected_endorsements_per_shard": {
-            "default": [],
-            "description": "Number of chunks this validator was expected to validate and endorse in each shard.\nEach entry in the array corresponds to the shard in the `shards_endorsed` array.",
-            "items": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
-          },
           "num_produced_blocks": {
             "format": "uint64",
             "minimum": 0,
@@ -3712,28 +3702,11 @@
             "minimum": 0,
             "type": "integer"
           },
-          "num_produced_endorsements_per_shard": {
-            "default": [],
-            "items": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
-          },
           "public_key": {
             "$ref": "#/components/schemas/PublicKey"
           },
           "shards": {
             "description": "Shards this validator is assigned to as chunk producer in the current epoch.",
-            "items": {
-              "$ref": "#/components/schemas/ShardId"
-            },
-            "type": "array"
-          },
-          "shards_endorsed": {
-            "default": [],
-            "description": "Shards this validator is assigned to as chunk validator in the current epoch.",
             "items": {
               "$ref": "#/components/schemas/ShardId"
             },
@@ -11080,6 +11053,14 @@
       "RpcValidatorResponse": {
         "description": "Information about this epoch validators and next epoch validators",
         "properties": {
+          "chunk_endorsements_per_shard": {
+            "default": [],
+            "description": "Chunk endorsements of each shard so far in the current epoch, summed over the shard's\nchunk validators, in shard id order. Empty for a finished epoch.",
+            "items": {
+              "$ref": "#/components/schemas/ShardChunkEndorsementsView"
+            },
+            "type": "array"
+          },
           "current_fishermen": {
             "description": "Fishermen for the current epoch",
             "items": {
@@ -12015,6 +11996,33 @@
           }
         },
         "title": "RuntimeFeesConfigView",
+        "type": "object"
+      },
+      "ShardChunkEndorsementsView": {
+        "description": "Chunk endorsements of one shard, summed over its chunk validators.",
+        "properties": {
+          "num_expected_endorsements": {
+            "description": "Number of chunk endorsements expected for this shard: one per chunk validator per block,\nincluding blocks that miss the shard's chunk.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "num_produced_endorsements": {
+            "description": "Number of chunk endorsements the blocks recorded for this shard.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "shard_id": {
+            "$ref": "#/components/schemas/ShardId"
+          }
+        },
+        "required": [
+          "shard_id",
+          "num_produced_endorsements",
+          "num_expected_endorsements"
+        ],
+        "title": "ShardChunkEndorsementsView",
         "type": "object"
       },
       "ShardId": {

@@ -8,18 +8,18 @@ mod items;
 mod orphans;
 mod policy;
 mod pull;
+mod request;
 mod sender;
 mod serve;
 
 pub(crate) use data_id::Decoded;
 pub use data_id::{DataId, ReceiptProofId};
-pub(crate) use encode::{EncodedData, encode};
+pub(crate) use encode::{EncodedData, EncodedLengthTooLarge, encode};
 use heights::{ChainHeights, ExpiredHeights, LowestNeededHeights};
 use item::VerifiedCodedPart;
 pub(crate) use item::{AssembledDataError, SpiceData};
 use item::{FetchItem, PartInsertResult};
 use items::Items;
-use lru::LruCache;
 use near_async::time::Instant;
 use near_chain::{Block, Error};
 use near_chain_configs::MutableValidatorSigner;
@@ -40,30 +40,32 @@ use near_primitives::utils::get_execution_results_key;
 use near_store::DBCol;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
-use orphans::ParkedParts;
+use orphans::OrphanPool;
 pub(crate) use policy::ServePolicies;
 #[cfg(test)]
 pub(crate) use policy::witness::FALLBACK_TRACKING_LOOKAHEAD;
 use policy::{receipt_proof, witness};
 use pull::Pulls;
 pub(crate) use pull::{Config as PullConfig, PullRequest};
+pub use request::RequesterFault;
+pub(crate) use request::{CheckRequestError, DataRequestChecker, RequestedItem};
 use sender::AuthenticatedSender;
-pub use serve::MalformedDataRequest;
-pub(crate) use serve::{
-    CheckedDataRequest, Push, RequestedItem, ServeError, ServeOutcome, SpiceDataServer,
-};
+pub(crate) use serve::{Push, PushError, ServeError, ServeOutcome, SpiceDataServer};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::sync::Arc;
 
 /// Share of the parts an item is encoded into that suffice to decode it.
 pub const DATA_PARTS_RATIO: f64 = 0.6;
 
-/// Max total number of parts a single batched request (and response) may carry.
-/// For performance better stay above the largest per-shard chunk-producer set.
+/// Max total number of parts a single batched request (and response) may carry. At least the
+/// chunk producers of any shard, so no item has more parts.
 // TODO(spice): Bound the outbound bytes per (data_id, requester) too.
 pub(crate) const MAX_REQUESTED_PARTS: usize = 128;
+
+/// Max items in a part's Merkle proof: the height of a tree over `MAX_REQUESTED_PARTS` parts.
+pub(crate) const MAX_MERKLE_PROOF_ITEMS: usize =
+    MAX_REQUESTED_PARTS.next_power_of_two().ilog2() as usize;
 
 /// Max number of entries `(data_id, ordinals)` a single batched request may carry.
 /// This caps the encodes (CPU).
@@ -72,9 +74,6 @@ pub(crate) const MAX_REQUESTED_DATA_IDS: usize = 32;
 /// Max number of witness entries a single batched request may carry. Serving one encodes a
 /// witness of up to 64 MiB.
 pub(crate) const MAX_REQUESTED_WITNESSES: usize = 2;
-
-/// Blocks parts are parked for.
-pub(crate) const MAX_ORPHAN_BLOCKS: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
 #[cfg(test)]
 mod tests;
@@ -98,6 +97,10 @@ pub(crate) enum SenderFault {
     NotAProducer,
     #[error("message is not signed with a key the sender may use for the item")]
     InvalidSignature,
+    #[error("commitment claims an encoded length over its kind's cap")]
+    EncodedLengthTooLarge,
+    #[error("part merkle proof is longer than any item's tree is tall")]
+    MerkleProofTooLong,
 }
 
 /// Outcome of accepting parts for an item.
@@ -123,6 +126,14 @@ fn producers_in_epoch(
     id: &DataId,
 ) -> Result<Vec<AccountId>, Error> {
     Ok(epoch_chunk_producers_for_shard(epoch_info, shard_layout, id.producing_chunk().shard_id)?)
+}
+
+/// The largest encoded length a commitment for `id` may claim.
+fn max_encoded_length(id: &DataId) -> u64 {
+    match id {
+        DataId::ReceiptProof(_) => receipt_proof::MAX_ENCODED_LENGTH,
+        DataId::Witness(_) => witness::MAX_ENCODED_LENGTH,
+    }
 }
 
 /// What a processed block yields.
@@ -163,9 +174,9 @@ pub(crate) struct SpiceDataManager {
     pulls: Pulls,
     /// Tracks the heights observed.
     heights: ChainHeights,
-    /// Parts for blocks not processed yet, by block hash; the most recently parked blocks.
-    // TODO(spice-data-distribution): bound the data parked per sender.
-    orphans: LruCache<CryptoHash, Vec<ParkedParts>>,
+    /// Parts for blocks not processed yet. Taken at their block's trigger, dropped by age as the
+    /// final head advances.
+    orphans: OrphanPool,
     /// Processed blocks at or above the lowest needed height of any kind, with their heights.
     processed_blocks: HashMap<CryptoHash, BlockHeight>,
 }
@@ -188,7 +199,7 @@ impl SpiceDataManager {
             items: Items::default(),
             delivered_items: HashSet::new(),
             heights: ChainHeights::default(),
-            orphans: LruCache::new(MAX_ORPHAN_BLOCKS),
+            orphans: OrphanPool::default(),
             processed_blocks: HashMap::new(),
         }
     }
@@ -424,12 +435,16 @@ impl SpiceDataManager {
                 tracing::error!(target: "spice_data_distribution", ?err, "failed to read the lowest needed heights");
             }
         }
-        match self.chain_store.final_head() {
-            Ok(final_head) => self.on_final_head(final_head.height),
+        let final_height = match self.chain_store.final_head() {
+            Ok(final_head) => {
+                self.on_final_head(final_head.height);
+                Some(final_head.height)
+            }
             Err(err) => {
                 tracing::error!(target: "spice_data_distribution", ?err, "failed to read the final head");
+                None
             }
-        }
+        };
         let decoded = match self.chain_store.get_block(block_hash) {
             Ok(block) => self
                 .track_block(&block)
@@ -439,6 +454,10 @@ impl SpiceDataManager {
                 Vec::new()
             }
         };
+        // After the block's own parked parts are released, so they never age out on its trigger.
+        if let Some(final_height) = final_height {
+            self.orphans.drop_aged(final_height);
+        }
         self.handle_done_items();
         ProcessedBlockOutput { pull_requests: self.pulls.to_issue(now, &self.items), decoded }
     }
@@ -496,7 +515,13 @@ impl SpiceDataManager {
         if data.num_parts() > MAX_REQUESTED_PARTS {
             return Err(SenderFault::TooManyParts);
         }
+        if data.parts().iter().any(|part| part.merkle_proof.len() > MAX_MERKLE_PROOF_ITEMS) {
+            return Err(SenderFault::MerkleProofTooLong);
+        }
         let id = DataId::from(data.id());
+        if data.commitment().encoded_length > max_encoded_length(&id) {
+            return Err(SenderFault::EncodedLengthTooLarge);
+        }
         let Some(item) = self.items.get(&id) else {
             return self.handle_untracked_item(id, data);
         };

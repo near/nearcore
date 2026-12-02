@@ -37,6 +37,7 @@ use near_primitives::network::PeerId;
 use near_primitives::types::{AccountId, Nonce};
 use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
 use near_primitives::validator_signer::ValidatorSigner;
+use near_store::StoreConfig;
 use near_store::archive::cloud_storage::CloudStorage;
 use near_store::archive::cloud_storage::bucket_config::BucketConfig;
 use near_store::test_utils::TestNodeStorage;
@@ -68,6 +69,7 @@ pub struct SharedState {
     pub chunks_storage: Arc<Mutex<TestLoopChunksStorage>>,
     /// List of drop conditions that apply to all nodes in the network.
     pub drop_conditions: Vec<AddedDropCondition>,
+    /// The memtrie setting that `TestLoopEnv::node_state_builder` starts from.
     pub load_memtries_for_tracked_shards: bool,
     /// When set, every node uses a no-op compiled contract cache so validators
     /// must request contract code instead of reusing a precompiled copy.
@@ -93,6 +95,8 @@ pub struct NodeSetupState {
     pub client_config: ClientConfig,
     pub storage: TestNodeStorage,
     pub validator_signer: Option<Arc<ValidatorSigner>>,
+    /// The `store` section of the node config. `setup_client` sets the path.
+    pub store_config: StoreConfig,
 }
 
 /// The endorsement delay of one account, shared by its node and the node's restarts.
@@ -132,6 +136,8 @@ pub struct NodeExecutionData {
     pub cloud_archival_writer_handle: TestLoopDataHandle<Option<CloudArchivalWriterHandle>>,
     pub jsonrpc_transport: Arc<dyn RpcTransport>,
     pub sharded_rpc_pool: Arc<RwLock<ShardedRpcPool>>,
+    /// Kept so that a restarted node gets the same store config.
+    pub store_config: StoreConfig,
     /// The endorsement delay of the node's account, shared with the node's restarts.
     pub(super) endorsement_delay: Arc<EndorsementDelay>,
     /// Tracks the next nonce to use per account across multiple transactions

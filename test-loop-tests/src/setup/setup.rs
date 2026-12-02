@@ -60,8 +60,13 @@ pub fn setup_client(
     node_state: NodeSetupState,
     shared_state: &SharedState,
 ) -> NodeExecutionData {
-    let NodeSetupState { account_id, client_config, storage, validator_signer: custom_signer } =
-        node_state;
+    let NodeSetupState {
+        account_id,
+        client_config,
+        storage,
+        validator_signer: custom_signer,
+        store_config,
+    } = node_state;
     let is_archival = client_config.archive;
     let SharedState {
         genesis,
@@ -72,7 +77,6 @@ pub fn setup_client(
         upgrade_schedule,
         chunks_storage,
         drop_conditions,
-        load_memtries_for_tracked_shards,
         disable_compiled_contract_cache,
         task_delay_fn,
         ..
@@ -93,11 +97,7 @@ pub fn setup_client(
     let homedir = NodeExecutionData::homedir(tempdir, identifier);
     std::fs::create_dir_all(&homedir).expect("Unable to create homedir");
 
-    let store_config = StoreConfig {
-        path: Some(homedir.clone()),
-        load_memtries_for_tracked_shards: *load_memtries_for_tracked_shards,
-        ..Default::default()
-    };
+    let store_config = StoreConfig { path: Some(homedir.clone()), ..store_config };
 
     let sync_jobs_actor = SyncJobsActor::new(
         client_adapter.as_multi_sender(),
@@ -623,6 +623,7 @@ pub fn setup_client(
         cloud_archival_writer_handle,
         jsonrpc_transport,
         sharded_rpc_pool,
+        store_config,
         endorsement_delay: Default::default(),
         pending_nonces: Default::default(),
     };

@@ -1,4 +1,5 @@
 use super::item::{CodedTracker, CommitmentState, FetchItem, PartInsertResult};
+use super::request::{CheckedDataRequest, Requester};
 use super::*;
 use crate::spice::chunk_executor_actor::{save_receipt_proof, save_witness_and_contract_accesses};
 use assert_matches::assert_matches;
@@ -10,6 +11,7 @@ use near_chain_configs::{MutableConfigValue, TrackedShardsConfig};
 use near_crypto::KeyType;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_primitives::block::Tip;
+use near_primitives::epoch_info::{EpochInfo, EpochInfoV5};
 use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::merkle::{Direction, MerklePathItem, merklize};
 use near_primitives::reed_solomon::{ReedSolomonEncoder, reed_solomon_part_length};
@@ -23,6 +25,7 @@ use near_primitives::state::PartialState;
 use near_primitives::test_utils::{TestBlockBuilder, create_test_signer};
 use near_primitives::types::EpochId;
 use near_primitives::types::SpiceChunkId;
+use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{AccountId, ShardId};
 use near_primitives::validator_signer::{InMemoryValidatorSigner, ValidatorSigner};
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
@@ -34,6 +37,8 @@ use std::sync::Arc;
 
 mod item;
 mod manager;
+mod orphans;
+mod request;
 mod sender;
 mod serve;
 
@@ -405,7 +410,11 @@ fn test_server(chain: &Chain) -> SpiceDataServer {
 /// The item of a request for `ordinals` of `id`.
 fn requested_item(id: &DataId, ordinals: BTreeSet<u64>) -> RequestedItem {
     let wants = [(SpiceDataIdentifier::from(id), ordinals)].into();
-    CheckedDataRequest::new(wants).expect("the request is within the limits").into_items().remove(0)
+    let (_requester, mut items) =
+        CheckedDataRequest::new(wants, Requester::Unverified(account("requester.near")))
+            .expect("the request is within the limits")
+            .into_parts();
+    items.remove(0)
 }
 
 /// A shard tracker for a node that applies `shard`.
@@ -417,4 +426,29 @@ fn applying_shard_tracker(chain: &Chain, shard: u64) -> ShardTracker {
         chain.epoch_manager.clone(),
         MutableConfigValue::new(None, "validator_signer"),
     )
+}
+
+/// Writes `epoch_id` to the store as a copy of the genesis epoch, edited by `edit`.
+fn store_epoch(chain: &Chain, epoch_id: &EpochId, edit: impl FnOnce(&mut EpochInfoV5)) {
+    let genesis_epoch_id = *chain.genesis_block().header().epoch_id();
+    let mut epoch_info = (*chain.epoch_manager.get_epoch_info(&genesis_epoch_id).unwrap()).clone();
+    let EpochInfo::V5(info) = &mut epoch_info else { panic!("test chains use EpochInfoV5") };
+    edit(info);
+    let mut store_update = chain.chain_store.store().store_update();
+    store_update.epoch_store_update().set_epoch_info(epoch_id, &epoch_info);
+    store_update.commit();
+}
+
+/// Writes `epoch_id` to the store as a copy of the genesis epoch in which the validator of
+/// `signer` holds its key.
+fn store_epoch_with_key(chain: &Chain, epoch_id: &EpochId, signer: &ValidatorSigner) {
+    store_epoch(chain, epoch_id, |info| {
+        let index = info.validator_to_index[signer.validator_id()] as usize;
+        let validator = &info.validators[index];
+        info.validators[index] = ValidatorStake::new(
+            validator.account_id().clone(),
+            signer.public_key(),
+            validator.stake(),
+        );
+    });
 }

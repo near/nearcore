@@ -1,6 +1,5 @@
 use super::*;
 use near_chain::spice::all_stake_fallback::SPICE_FALLBACK_CERTIFICATION_DELAY;
-use near_primitives::epoch_info::{EpochInfo, EpochInfoV5};
 use near_primitives::types::SpiceUncertifiedChunkInfo;
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::utils::get_endorsements_key;
@@ -216,17 +215,6 @@ fn a_witness_whose_certifying_block_is_never_processed_expires_at_its_lowest_nee
     let (commitment, parts) = encode_to_wire(&encoder(), &witness_data(&blocks[0], 0));
     let result = manager.manager.receive_from(&producers()[0], &id, &commitment, parts);
     assert_matches!(result, Ok(PartsOutcome::NotWanted));
-}
-
-/// Writes `epoch_id` to the store as a copy of the genesis epoch, edited by `edit`.
-fn store_epoch(chain: &Chain, epoch_id: &EpochId, edit: impl FnOnce(&mut EpochInfoV5)) {
-    let genesis_epoch_id = *chain.genesis_block().header().epoch_id();
-    let mut epoch_info = (*chain.epoch_manager.get_epoch_info(&genesis_epoch_id).unwrap()).clone();
-    let EpochInfo::V5(info) = &mut epoch_info else { panic!("test chains use EpochInfoV5") };
-    edit(info);
-    let mut store_update = chain.chain_store.store().store_update();
-    store_update.epoch_store_update().set_epoch_info(epoch_id, &epoch_info);
-    store_update.commit();
 }
 
 /// The index of `shard` in the test chains' layout.
