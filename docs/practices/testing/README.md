@@ -148,9 +148,6 @@ python tests/sanity/block_production.py
 Use `pytest/tests/sanity/block_production.py` as the basic example of starting a
 cluster with multiple nodes, and doing RPC calls.
 
-See `pytest/tests/contracts/deploy_call_smart_contract.py` to see how contracts can
-be deployed, or transactions called.
-
 See `pytest/tests/sanity/state_sync_routed.py` to see how to delay the launch of the
 whole cluster by using `init_cluster` instead of `start_cluster`, and then
 launching nodes manually.
