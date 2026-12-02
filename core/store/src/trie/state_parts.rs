@@ -670,9 +670,10 @@ mod tests {
     use near_primitives::shard_layout::ShardUId;
     use near_primitives::state_part::StatePartKeyEntry;
     use near_primitives::trie_key::TrieKey;
-    use rand::Rng;
     use rand::prelude::ThreadRng;
+    use rand::rngs::StdRng;
     use rand::seq::SliceRandom;
+    use rand::{Rng, SeedableRng};
     use std::collections::{HashMap, HashSet};
     use std::fmt::Debug;
     use std::hash::Hash;
@@ -1778,6 +1779,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Changes random bytes of the encoded contents of honest key-value parts. Whatever still
+    /// decodes must not make the receiver panic, and must be rejected or write the same as the
+    /// original part.
+    #[test]
+    fn mutated_key_value_parts() {
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut num_decoded = 0;
+        for (trie_name, items) in structured_tries() {
+            let (tries, state_root) = trie_with_flat_storage(&items);
+            for num_parts in [1, 3] {
+                for index in 0..num_parts {
+                    let honest =
+                        honest_part(&tries, &state_root, StatePartId::new(index, num_parts));
+                    let encoded = borsh::to_vec(&honest.key_values).unwrap();
+                    for attempt in 0..200 {
+                        let mut bytes = encoded.clone();
+                        for _ in 0..rng.gen_range(1..=3) {
+                            let position = rng.gen_range(0..bytes.len());
+                            bytes[position] = match rng.gen_range(0..3) {
+                                0 => rng.r#gen(),
+                                1 => bytes[position].wrapping_add(1),
+                                _ => 0,
+                            };
+                        }
+                        let Ok(key_values) = borsh::from_slice::<StatePartKeyValues>(&bytes) else {
+                            continue;
+                        };
+                        num_decoded += 1;
+                        let name =
+                            format!("{trie_name}, part {index} of {num_parts}, attempt {attempt}");
+                        let part_id = honest.part_id;
+                        check_key_values_part(
+                            &name,
+                            &state_root,
+                            part_id,
+                            &key_values,
+                            false,
+                            &honest,
+                        );
+                    }
+                }
+            }
+        }
+        assert!(num_decoded > 1000);
     }
 
     /// The single state part of an empty trie has no keys and no boundary nodes.
