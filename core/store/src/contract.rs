@@ -1,4 +1,4 @@
-use crate::{TrieStorage, metrics};
+use crate::{ContractCodeCache, TrieStorage, metrics};
 use near_primitives::errors::{MissingTrieValue, StorageError};
 use near_primitives::hash::CryptoHash;
 use near_primitives::stateless_validation::contract_distribution::{CodeHash, ContractUpdates};
@@ -138,12 +138,20 @@ impl ContractsTracker {
     }
 }
 
-/// Reads contract code from the trie by its hash.
+/// Reads contract code from the trie by its hash, falling back to the node's
+/// contract code cache when the trie does not have it.
 ///
 /// Cloning is cheap.
 #[derive(Clone)]
 pub struct ContractStorage {
     storage: Arc<dyn TrieStorage>,
+    /// Cache for the raw contract code. It's useful for stateless validators,
+    /// since state witnesses don't contain the code of existing contracts. The
+    /// cache is populated with:
+    /// * Contract Code that was requested and merged into the StateWitness
+    /// * Contract Code of freshly deployed contracts that are available in the
+    ///   StateWitness.
+    code_cache: ContractCodeCache,
     /// Tracker that tracks the contract calls and committed/uncommitted deployments.
     ///
     /// Calling `finalize`` on any instance of `ContractStorage` will finalize the tracker and
@@ -152,8 +160,12 @@ pub struct ContractStorage {
 }
 
 impl ContractStorage {
-    pub fn new(storage: Arc<dyn TrieStorage>) -> Self {
-        Self { storage, tracker: Arc::new(Mutex::new(Some(ContractsTracker::default()))) }
+    pub fn new(storage: Arc<dyn TrieStorage>, code_cache: ContractCodeCache) -> Self {
+        Self {
+            storage,
+            code_cache,
+            tracker: Arc::new(Mutex::new(Some(ContractsTracker::default()))),
+        }
     }
 
     /// A storage over the same trie storage that sees the same contract deployments, committed or
@@ -163,6 +175,7 @@ impl ContractStorage {
         let tracker = self.tracker.lock().as_ref().map(ContractsTracker::clone_deploys);
         Self {
             storage: Arc::clone(&self.storage),
+            code_cache: self.code_cache.clone(),
             tracker: Arc::new(Mutex::new(Some(tracker.unwrap_or_default()))),
         }
     }
@@ -173,6 +186,9 @@ impl ContractStorage {
     /// the function call for the returned contract may not be included in the currently applied chunk.
     /// Thus, the `record_call` method should also be called to indicate that the calling the contract
     /// is actually included in the chunk application.
+    ///
+    /// The code is looked up in the uncommitted and committed deploys, then in
+    /// the trie, then in the contract code cache.
     pub fn get(&self, code_hash: CryptoHash) -> Option<ContractCode> {
         {
             let guard = self.tracker.lock();
@@ -188,8 +204,15 @@ impl ContractStorage {
         }
 
         match self.storage.retrieve_raw_bytes(&code_hash) {
-            Ok(raw_code) => Some(ContractCode::new(raw_code.to_vec(), Some(code_hash))),
+            Ok(raw_code) => {
+                let code = ContractCode::new(raw_code.to_vec(), Some(code_hash));
+                self.code_cache.put(&code);
+                Some(code)
+            }
             Err(StorageError::MissingTrieValue(MissingTrieValue { context, hash: _ })) => {
+                if let Some(code) = self.code_cache.get(&code_hash) {
+                    return Some(code);
+                }
                 metrics::STORAGE_MISSING_CONTRACTS_COUNT
                     .with_label_values(&[context.metrics_label()])
                     .inc();
@@ -206,6 +229,11 @@ impl ContractStorage {
         let mut guard = self.tracker.lock();
         let tracker = guard.as_mut().expect("must not be called after finalizing");
         tracker.call(code_hash.into());
+    }
+
+    /// Marks the code as recently used in the contract code cache.
+    pub fn touch(&self, code_hash: CryptoHash) {
+        self.code_cache.touch(&code_hash);
     }
 
     /// Stores the contract code as an uncommitted deploy.
@@ -247,7 +275,7 @@ impl ContractStorage {
 
     /// Finalizes this instance and returns the list of contract calls and committed deployments recorded so far.
     ///
-    /// It also finalizes and destructs the inner`ContractsTracker` so there must be no other deployments or
+    /// It also finalizes and destructs the inner `ContractsTracker` so there must be no other deployments or
     /// calls to contracts after this returns.
     ///
     /// NOTE: The same contract may be deployed multiple times to different accounts. Thus, if a contract that was previously
@@ -255,16 +283,20 @@ impl ContractStorage {
     /// This can be optimized later by checking if the deployed contract already exists in the storage and excluding from the returned list.
     /// NOTE: Contract_deploys doesn't contain deployed global contracts, those are distributed separately.
     pub(crate) fn finalize(self) -> ContractUpdates {
-        let mut guard = self.tracker.lock();
-        let tracker = guard.take().expect("finalize must be called only once");
+        let tracker = self.tracker.lock().take();
+        let tracker = tracker.expect("finalize must be called only once");
+        for deployed in tracker.committed_deploys.values() {
+            self.code_cache.put(&deployed.code);
+        }
         tracker.finalize()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{TrieStorage, contract::ContractStorage};
+    use crate::{ContractCodeCache, TrieStorage, contract::ContractStorage};
     use itertools::Itertools;
+    use near_cache::noop_background_spawner;
     use near_primitives::{
         errors::{MissingTrieValue, MissingTrieValueContext, StorageError},
         hash::CryptoHash,
@@ -275,6 +307,7 @@ mod tests {
         collections::{HashMap, HashSet},
         sync::Arc,
     };
+    use tempfile::TempDir;
 
     struct MockTrieStorage {
         store: HashMap<CryptoHash, Arc<[u8]>>,
@@ -303,7 +336,7 @@ mod tests {
     }
 
     fn empty_contract_storage() -> ContractStorage {
-        ContractStorage::new(Arc::new(MockTrieStorage::new()))
+        ContractStorage::new(Arc::new(MockTrieStorage::new()), ContractCodeCache::disabled())
     }
 
     /// Tests a scenario with old (already existing in the storage) and new contracts and finalizing after rolling back some deploys and committing others.
@@ -318,7 +351,8 @@ mod tests {
             mock_storage.insert(*contract.hash(), contract.code().to_vec().into());
         }
 
-        let contract_storage = ContractStorage::new(Arc::new(mock_storage));
+        let contract_storage =
+            ContractStorage::new(Arc::new(mock_storage), ContractCodeCache::disabled());
 
         contract_storage.record_deploy(old_contracts[0].clone_for_tests());
         contract_storage.record_deploy(new_contracts[0].clone_for_tests());
@@ -367,7 +401,8 @@ mod tests {
             mock_storage.insert(*contract.hash(), contract.code().to_vec().into());
         }
 
-        let contract_storage = ContractStorage::new(Arc::new(mock_storage));
+        let contract_storage =
+            ContractStorage::new(Arc::new(mock_storage), ContractCodeCache::disabled());
 
         // Only existing contracts should be returned by `get` before deploying the new ones.
         for contract in old_contracts {
@@ -404,7 +439,8 @@ mod tests {
     #[test]
     fn test_contract_storage_clone_deploys() {
         let contracts = (0..3).map(|i| ContractCode::new(vec![i], None)).collect_vec();
-        let contract_storage = ContractStorage::new(Arc::new(MockTrieStorage::new()));
+        let contract_storage =
+            ContractStorage::new(Arc::new(MockTrieStorage::new()), ContractCodeCache::disabled());
         contract_storage.record_deploy(contracts[0].clone_for_tests());
         contract_storage.commit_deploys();
         contract_storage.record_deploy(contracts[1].clone_for_tests());
@@ -435,7 +471,8 @@ mod tests {
             mock_storage.insert(*contract.hash(), contract.code().to_vec().into());
         }
 
-        let contract_storage = ContractStorage::new(Arc::new(mock_storage));
+        let contract_storage =
+            ContractStorage::new(Arc::new(mock_storage), ContractCodeCache::disabled());
 
         contract_storage.record_deploy(new_contracts[0].clone_for_tests());
         contract_storage.record_deploy(new_contracts[1].clone_for_tests());
@@ -472,7 +509,8 @@ mod tests {
             mock_storage.insert(*contract.hash(), contract.code().to_vec().into());
         }
 
-        let contract_storage = ContractStorage::new(Arc::new(mock_storage));
+        let contract_storage =
+            ContractStorage::new(Arc::new(mock_storage), ContractCodeCache::disabled());
 
         // Make the same `get` calls before and after finalizing the tracker.
         // Both should return the same results for existing and missing contracts.
@@ -504,8 +542,10 @@ mod tests {
     fn test_contract_storage_filters_global_deploys_from_broadcast() {
         let local = ContractCode::new(vec![1], None);
         let global = ContractCode::new(vec![2], None);
-        let contract_storage =
-            ContractStorage::new(Arc::new(MockTrieStorage { store: HashMap::new() }));
+        let contract_storage = ContractStorage::new(
+            Arc::new(MockTrieStorage { store: HashMap::new() }),
+            ContractCodeCache::disabled(),
+        );
 
         contract_storage.record_deploy(local.clone_for_tests());
         contract_storage.record_global_contract_deploy(global.clone_for_tests());
@@ -553,5 +593,95 @@ mod tests {
         contract_storage.record_deploy(code.clone_for_tests());
         contract_storage.commit_deploys();
         assert_eq!(contract_storage.finalize().contract_deploy_hashes(), expected);
+    }
+
+    fn test_code_cache(dir: &TempDir) -> ContractCodeCache {
+        let path = dir.path().join("contract.code");
+        ContractCodeCache::open(&path, 1 << 20, noop_background_spawner()).unwrap()
+    }
+
+    /// Code read from the trie is put in the code cache. Code of an uncommitted
+    /// deploy is not, as the deploy may still be rolled back.
+    #[test]
+    fn test_contract_storage_puts_trie_code_in_code_cache() {
+        let in_trie = ContractCode::new(vec![1], None);
+        let pending = ContractCode::new(vec![2], None);
+        let mut mock_storage = MockTrieStorage::new();
+        mock_storage.insert(*in_trie.hash(), in_trie.code().to_vec().into());
+        let dir = TempDir::new().unwrap();
+        let code_cache = test_code_cache(&dir);
+        let contract_storage = ContractStorage::new(Arc::new(mock_storage), code_cache.clone());
+        contract_storage.record_deploy(pending.clone_for_tests());
+
+        assert!(contract_storage.get(*pending.hash()).is_some());
+        assert!(code_cache.get(pending.hash()).is_none());
+
+        assert!(contract_storage.get(*in_trie.hash()).is_some());
+        assert_eq!(code_cache.get(in_trie.hash()).unwrap().code(), in_trie.code());
+    }
+
+    /// Code that the trie does not have is read from the code cache.
+    #[test]
+    fn test_contract_storage_reads_code_cache_when_trie_misses() {
+        let cached = ContractCode::new(vec![1], None);
+        let missing = ContractCode::new(vec![2], None);
+        let dir = TempDir::new().unwrap();
+        let code_cache = test_code_cache(&dir);
+        code_cache.put(&cached);
+        let contract_storage = ContractStorage::new(Arc::new(MockTrieStorage::new()), code_cache);
+
+        let read = contract_storage.get(*cached.hash()).unwrap();
+        assert_eq!(read.hash(), cached.hash());
+        assert_eq!(read.code(), cached.code());
+        assert!(contract_storage.get(*missing.hash()).is_none());
+    }
+
+    /// Finalizing puts the committed deploys, local and global, in the code
+    /// cache, and leaves out the rolled back one.
+    #[test]
+    fn test_contract_storage_finalize_puts_committed_deploys_in_code_cache() {
+        let local = ContractCode::new(vec![1], None);
+        let global = ContractCode::new(vec![2], None);
+        let rolled_back = ContractCode::new(vec![3], None);
+        let dir = TempDir::new().unwrap();
+        let code_cache = test_code_cache(&dir);
+        let mock_storage = Arc::new(MockTrieStorage::new());
+        let contract_storage = ContractStorage::new(mock_storage, code_cache.clone());
+
+        contract_storage.record_deploy(rolled_back.clone_for_tests());
+        contract_storage.rollback_deploys();
+        contract_storage.record_deploy(local.clone_for_tests());
+        contract_storage.record_global_contract_deploy(global.clone_for_tests());
+        contract_storage.commit_deploys();
+        assert!(code_cache.get(local.hash()).is_none(), "nothing is put before finalize");
+
+        contract_storage.finalize();
+
+        assert!(code_cache.get(local.hash()).is_some());
+        assert!(code_cache.get(global.hash()).is_some());
+        assert!(code_cache.get(rolled_back.hash()).is_none());
+    }
+
+    /// Touched code outlives code that was put in the cache after it.
+    #[test]
+    fn test_contract_storage_touch_keeps_code_in_code_cache() {
+        let touched = ContractCode::new(vec![1; 100], None);
+        let untouched = ContractCode::new(vec![2; 100], None);
+        let newest = ContractCode::new(vec![3; 100], None);
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("contract.code");
+        // Room for two of the three contracts.
+        let code_cache = ContractCodeCache::open(&path, 250, noop_background_spawner()).unwrap();
+        let contract_storage =
+            ContractStorage::new(Arc::new(MockTrieStorage::new()), code_cache.clone());
+        code_cache.put(&touched);
+        code_cache.put(&untouched);
+
+        contract_storage.touch(*touched.hash());
+        code_cache.put(&newest);
+
+        assert!(code_cache.get(touched.hash()).is_some());
+        assert!(code_cache.get(untouched.hash()).is_none());
+        assert!(code_cache.get(newest.hash()).is_some());
     }
 }

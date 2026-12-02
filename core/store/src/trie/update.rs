@@ -1,9 +1,9 @@
 pub use self::iterator::TrieUpdateIterator;
 use super::{AccessOptions, OptimizedValueRef, Trie, TrieWithReadLock};
-use crate::StorageError;
 use crate::contract::ContractStorage;
 use crate::trie::TrieAccess;
 use crate::trie::{KeyLookupMode, TrieChanges};
+use crate::{ContractCodeCache, StorageError};
 use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::stateless_validation::contract_distribution::ContractUpdates;
 use near_primitives::trie_key::{SmallKeyVec, TrieKey};
@@ -127,11 +127,20 @@ impl Drop for RecordingBudget<'_> {
 }
 
 impl TrieUpdate {
+    /// Creates a new `TrieUpdate` with a disabled contract code cache.
     pub fn new(trie: Trie) -> Self {
+        Self::new_with_contract_code_cache(trie, ContractCodeCache::disabled())
+    }
+
+    /// Creates a new `TrieUpdate` with the given contract code cache.
+    pub fn new_with_contract_code_cache(
+        trie: Trie,
+        contract_code_cache: ContractCodeCache,
+    ) -> Self {
         let trie_storage = trie.storage.clone();
         Self {
             trie,
-            contract_storage: ContractStorage::new(trie_storage),
+            contract_storage: ContractStorage::new(trie_storage, contract_code_cache),
             contract_compilation_tracker: Default::default(),
             committed: Default::default(),
             prospective: Default::default(),
