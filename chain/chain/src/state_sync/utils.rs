@@ -15,10 +15,10 @@ fn get_state_sync_new_chunks(store: &Store, block_hash: &CryptoHash) -> Option<V
     store.get_ser(DBCol::StateSyncNewChunks, block_hash.as_ref())
 }
 
-fn iter_state_sync_hashes_keys<'a>(
-    store: &'a Store,
-) -> impl Iterator<Item = Result<EpochId, std::io::Error>> + 'a {
-    store.iter(DBCol::StateSyncHashes).map(|(k, _v)| EpochId::try_from_slice(&k))
+fn iter_state_sync_hashes_keys<'a>(store: &'a Store) -> impl Iterator<Item = EpochId> + 'a {
+    store
+        .iter(DBCol::StateSyncHashes)
+        .map(|(k, _v)| EpochId::try_from_slice(&k).expect("borsh deserialization should not fail"))
 }
 
 /// Saves new chunk info and returns whether there are at least 2 chunks per shard in the epoch for header.prev_hash()
@@ -68,7 +68,6 @@ fn remove_old_epochs(
 ) -> Result<(), Error> {
     let min_epoch_height_to_keep = cloud_head_epoch_height(store);
     for epoch_id in iter_state_sync_hashes_keys(store) {
-        let epoch_id = epoch_id?;
         if &epoch_id != header.epoch_id() && &epoch_id != prev_header.epoch_id() {
             if should_keep_sync_hash(store, &epoch_id, min_epoch_height_to_keep) {
                 continue;
@@ -146,17 +145,19 @@ fn has_enough_new_chunks(store: &Store, block_hash: &CryptoHash) -> Option<bool>
 }
 
 /// The epoch's first block, walking back along the final chain from `last_final`, which must
-/// belong to `epoch_id`.
+/// belong to `epoch_id`. `None` when a header on that walk is missing.
 fn first_block_of_epoch<T: ChainStoreAccess>(
     chain_store: &T,
     last_final: Arc<BlockHeader>,
     epoch_id: &EpochId,
-) -> Result<Arc<BlockHeader>, Error> {
+) -> Result<Option<Arc<BlockHeader>>, Error> {
     let mut first = last_final;
     loop {
-        let prev = chain_store.get_block_header(first.prev_hash())?;
+        let Some(prev) = maybe_get_block_header(chain_store, first.prev_hash())? else {
+            return Ok(None);
+        };
         if prev.epoch_id() != epoch_id || prev.height() == chain_store.get_genesis_height() {
-            return Ok(first);
+            return Ok(Some(first));
         }
         first = prev;
     }
@@ -192,7 +193,9 @@ fn on_new_spice_header<T: ChainStoreAccess>(
     if last_final.height() == chain_store.get_genesis_height() {
         return Ok(());
     }
-    let first = first_block_of_epoch(chain_store, last_final, epoch_id)?;
+    let Some(first) = first_block_of_epoch(chain_store, last_final, epoch_id)? else {
+        return Ok(());
+    };
     store_update.set_ser(DBCol::StateSyncHashes, epoch_id.as_ref(), first.hash());
     store_update.delete_all(DBCol::StateSyncNewChunks);
     Ok(())

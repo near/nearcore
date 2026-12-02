@@ -229,6 +229,31 @@ fn test_update_sync_hashes_spice_epoch_after_genesis() {
     assert_eq!(chain.recorded_sync_hash(&EPOCH_ID_1), Some(epoch[0]));
 }
 
+#[cfg(feature = "protocol_feature_spice")]
+#[test]
+fn test_update_sync_hashes_spice_skips_missing_epoch_first_header() {
+    const EPOCH_LENGTH: usize = 10;
+
+    let mut chain = HeaderChain::spice();
+    chain.push_full(EPOCH_ID_1, EPOCH_LENGTH);
+    // Finality has not reached the new epoch yet, so nothing is recorded.
+    let first = chain.push(EPOCH_ID_2, [true, true]);
+    chain.push(EPOCH_ID_2, [true, true]);
+    assert_eq!(chain.recorded_sync_hash(&EPOCH_ID_2), None);
+
+    // The store loses the epoch's first header.
+    let mut store_update = chain.chain_store.store().store_update();
+    store_update.delete(DBCol::BlockHeader, first.as_ref());
+    store_update.commit();
+
+    // The last final block is `first`, which is missing, so nothing is recorded.
+    chain.push(EPOCH_ID_2, [true, true]);
+    // The last final block is the second header of the epoch. The walk back from it to the
+    // epoch's first block reaches the missing header, so nothing is recorded.
+    chain.push(EPOCH_ID_2, [true, true]);
+    assert_eq!(chain.recorded_sync_hash(&EPOCH_ID_2), None);
+}
+
 #[test]
 fn test_is_final_descendant_of_sync_block() {
     const EPOCH_LENGTH: usize = 10;
