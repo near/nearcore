@@ -57,6 +57,12 @@ pub fn designated_spice_endorsement_matcher(
     }
 }
 
+/// Matches every request for contract code, so that dropping them leaves a
+/// chunk validator only the code it already has.
+pub fn contract_code_request_matcher() -> impl Fn(&NetworkRequests) -> bool + Send + Sync {
+    |request| matches!(request, NetworkRequests::ContractCodeRequest(..))
+}
+
 /// Matches every request for spice data, so that dropping them leaves only pushed data to
 /// arrive.
 pub fn spice_data_request_matcher() -> impl Fn(&NetworkRequests) -> bool + Send + Sync {

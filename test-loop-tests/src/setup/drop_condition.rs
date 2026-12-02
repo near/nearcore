@@ -1,8 +1,8 @@
 use super::network_rules::{NetworkRequestsMatcher, NetworkRules, RuleHandle};
 use super::state::NodeExecutionData;
 use crate::utils::network::{
-    blocks_at_heights_matcher, chunk_endorsements_matcher, designated_spice_endorsement_matcher,
-    endorsements_from_matcher, spice_data_request_matcher,
+    blocks_at_heights_matcher, chunk_endorsements_matcher, contract_code_request_matcher,
+    designated_spice_endorsement_matcher, endorsements_from_matcher, spice_data_request_matcher,
 };
 use near_async::messaging::{CanSend, LateBoundSender};
 use near_async::test_loop::data::TestLoopData;
@@ -50,6 +50,9 @@ pub enum DropCondition {
     /// Drops every request for spice data, so a node can only get data that was pushed to
     /// it.
     SpiceDataRequests,
+    /// Drops every request for contract code, so chunk validators can only
+    /// validate with the code they already have.
+    ContractCodeRequests,
 }
 
 /// A drop condition added to the environment, with the handle over its rule on every account.
@@ -213,6 +216,7 @@ impl NodeExecutionData {
                 Box::new(designated_spice_endorsement_matcher(epoch_manager))
             }
             DropCondition::SpiceDataRequests => Box::new(spice_data_request_matcher()),
+            DropCondition::ContractCodeRequests => Box::new(contract_code_request_matcher()),
         };
         network_rules.drop_messages_under(
             handle,
