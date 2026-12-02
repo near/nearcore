@@ -26,7 +26,7 @@ use near_runtime::SignedValidPeriodTransactions;
 use near_runtime::state_viewer::TrieViewer;
 use near_runtime::{ApplyState, Runtime, state_viewer::ViewApplyState};
 use near_store::adapter::StoreUpdateAdapter;
-use near_store::{ShardTries, TrieUpdate};
+use near_store::{ContractCodeCache, ShardTries, TrieUpdate};
 use parking_lot::RwLock;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -221,6 +221,7 @@ impl RuntimeUser {
             next_wasm_config: None,
             vm_generation: VmGeneration(0),
             cache: None,
+            contract_code_cache: ContractCodeCache::disabled(),
             is_new_chunk: true,
             save_receipt_to_tx: false,
             congestion_info,

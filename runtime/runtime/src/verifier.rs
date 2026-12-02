@@ -1089,7 +1089,7 @@ mod tests {
     use near_primitives::utils::derive_universal_account_id;
     use near_primitives::version::PROTOCOL_VERSION;
     use near_store::test_utils::TestTriesBuilder;
-    use near_store::{get_gas_key_nonce, set, set_access_key, set_account};
+    use near_store::{ContractCodeCache, get_gas_key_nonce, set, set_access_key, set_account};
     use near_vm_runner::ContractCode;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
@@ -1226,6 +1226,7 @@ mod tests {
             next_wasm_config: None,
             vm_generation: Default::default(),
             cache: None,
+            contract_code_cache: ContractCodeCache::disabled(),
             is_new_chunk: false,
             save_receipt_to_tx: false,
             congestion_info: BlockCongestionInfo::default(),

@@ -17,9 +17,9 @@ use near_primitives::types::{AccountId, AccountInfo, Balance, Gas};
 use near_primitives::version::PROTOCOL_VERSION;
 use near_primitives_core::account::id::AccountIdRef;
 use near_runtime::{ApplyState, Runtime, SignedValidPeriodTransactions};
-use near_store::ShardTries;
 use near_store::genesis::GenesisStateApplier;
 use near_store::test_utils::TestTriesBuilder;
+use near_store::{ContractCodeCache, ShardTries};
 use parking_lot::{Condvar, Mutex};
 use random_config::random_config;
 use std::collections::{HashMap, HashSet};
@@ -119,6 +119,7 @@ impl StandaloneRuntime {
             next_wasm_config: None,
             vm_generation: Default::default(),
             cache: None,
+            contract_code_cache: ContractCodeCache::disabled(),
             is_new_chunk: true,
             save_receipt_to_tx: false,
             congestion_info,

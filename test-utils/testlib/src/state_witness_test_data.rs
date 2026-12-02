@@ -18,7 +18,7 @@ use near_primitives::types::{Balance, EpochInfoProvider, Gas, StateChangeCause};
 use near_primitives::version::PROTOCOL_VERSION;
 use near_runtime::{ApplyState, Runtime, SignedValidPeriodTransactions};
 use near_store::test_utils::TestTriesBuilder;
-use near_store::{set_access_key, set_account};
+use near_store::{ContractCodeCache, set_access_key, set_account};
 use near_vm_runner::FilesystemContractRuntimeCache;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -91,6 +91,7 @@ pub fn generate_realistic_state_witness(target_size_bytes: usize) -> ChunkStateW
         next_wasm_config: None,
         vm_generation: Default::default(),
         cache: Some(Box::new(FilesystemContractRuntimeCache::test().unwrap())),
+        contract_code_cache: ContractCodeCache::disabled(),
         is_new_chunk: true,
         save_receipt_to_tx: false,
         congestion_info,
