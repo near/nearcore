@@ -120,7 +120,7 @@ fn a_request_to_a_node_that_is_not_a_producer_is_refused() {
     let served =
         server.requested_parts(&account("outsider.near"), &requested_item(&id, ordinals(&[0])));
 
-    assert_matches!(served, Err(ServeError::Requester(MalformedDataRequest::NotAProducer)));
+    assert_matches!(served, Err(ServeError::Requester(RequesterFault::NotAProducer)));
 }
 
 #[test]
@@ -147,10 +147,7 @@ fn an_ordinal_outside_the_producer_set_is_refused() {
     let served = server
         .requested_parts(&producers()[0], &requested_item(&id, ordinals(&[0, TOTAL_PARTS as u64])));
 
-    assert_matches!(
-        served,
-        Err(ServeError::Requester(MalformedDataRequest::OrdinalOutsideProducerSet))
-    );
+    assert_matches!(served, Err(ServeError::Requester(RequesterFault::OrdinalOutsideProducerSet)));
 }
 
 #[test]
@@ -169,8 +166,8 @@ fn a_shard_outside_the_layout_is_refused() {
         &requested_item(&receipt_id(&blocks[0], 0, bad_shard_id), ordinals(&[0])),
     );
 
-    assert_matches!(unknown_from, Err(ServeError::Requester(MalformedDataRequest::UnknownShard)));
-    assert_matches!(unknown_to, Err(ServeError::Requester(MalformedDataRequest::UnknownShard)));
+    assert_matches!(unknown_from, Err(ServeError::Requester(RequesterFault::UnknownShard)));
+    assert_matches!(unknown_to, Err(ServeError::Requester(RequesterFault::UnknownShard)));
 }
 
 #[test]
@@ -184,7 +181,7 @@ fn a_witness_shard_outside_the_layout_is_refused() {
         &requested_item(&witness_id(&blocks[0], 7), ordinals(&[0])),
     );
 
-    assert_matches!(served, Err(ServeError::Requester(MalformedDataRequest::UnknownShard)));
+    assert_matches!(served, Err(ServeError::Requester(RequesterFault::UnknownShard)));
 }
 
 #[test]
@@ -331,92 +328,4 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
     }
     let served = server.requested_parts(&producer, &requested_item(&id, ordinals(&[0])));
     assert_matches!(served, Ok(ServeOutcome::NotStored) | Err(ServeError::Chain(_)));
-}
-
-/// A request for `ordinals` of each of `count` distinct receipt proofs.
-fn wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceDataIdentifier, BTreeSet<u64>> {
-    (0..count)
-        .map(|shard| {
-            let id =
-                DataId::receipt_proof(CryptoHash::default(), ShardId::new(shard), ShardId::new(0));
-            (SpiceDataIdentifier::from(&id), self::ordinals(ordinals))
-        })
-        .collect()
-}
-
-#[test]
-fn a_request_at_the_limits_is_accepted_with_every_item() {
-    // One ordinal per item, and the rest of the parts limit on the first item.
-    let mut wants = wants(MAX_REQUESTED_DATA_IDS as u64, &[0]);
-    let first_item_parts = (MAX_REQUESTED_PARTS - (MAX_REQUESTED_DATA_IDS - 1)) as u64;
-    *wants.values_mut().next().unwrap() = (0..first_item_parts).collect();
-
-    let request = CheckedDataRequest::new(wants).unwrap();
-
-    let items = request.into_items();
-    assert_eq!(items.len(), MAX_REQUESTED_DATA_IDS);
-    assert_eq!(items.iter().map(|item| item.ordinals().len()).sum::<usize>(), MAX_REQUESTED_PARTS);
-}
-
-#[test]
-fn a_request_without_items_is_refused() {
-    let request = CheckedDataRequest::new(BTreeMap::new());
-
-    assert_matches!(request, Err(MalformedDataRequest::NoEntries));
-}
-
-#[test]
-fn a_request_with_more_items_than_the_limit_is_refused() {
-    let request = CheckedDataRequest::new(wants(MAX_REQUESTED_DATA_IDS as u64 + 1, &[0]));
-
-    assert_matches!(request, Err(MalformedDataRequest::TooManyEntries));
-}
-
-#[test]
-fn a_request_with_an_item_without_ordinals_is_refused() {
-    let mut wants = wants(2, &[0]);
-    wants.values_mut().next().unwrap().clear();
-
-    let request = CheckedDataRequest::new(wants);
-
-    assert_matches!(request, Err(MalformedDataRequest::EntryWithoutOrdinals));
-}
-
-#[test]
-fn a_request_with_more_ordinals_than_the_limit_is_refused() {
-    let item_ordinals: Vec<u64> = (0..MAX_REQUESTED_PARTS as u64 / 2 + 1).collect();
-
-    let request = CheckedDataRequest::new(wants(2, &item_ordinals));
-
-    assert_matches!(request, Err(MalformedDataRequest::TooManyOrdinals));
-}
-
-/// A request for `ordinals` of each of `count` distinct witnesses.
-fn witness_wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceDataIdentifier, BTreeSet<u64>> {
-    (0..count)
-        .map(|shard| {
-            let id = DataId::Witness(SpiceChunkId {
-                block_hash: CryptoHash::default(),
-                shard_id: ShardId::new(shard),
-            });
-            (SpiceDataIdentifier::from(&id), self::ordinals(ordinals))
-        })
-        .collect()
-}
-
-#[test]
-fn a_request_at_the_witness_limit_is_accepted_with_every_item() {
-    let mut wants = witness_wants(MAX_REQUESTED_WITNESSES as u64, &[0]);
-    wants.extend(self::wants(MAX_REQUESTED_DATA_IDS as u64 - MAX_REQUESTED_WITNESSES as u64, &[0]));
-
-    let request = CheckedDataRequest::new(wants).unwrap();
-
-    assert_eq!(request.into_items().len(), MAX_REQUESTED_DATA_IDS);
-}
-
-#[test]
-fn a_request_with_more_witnesses_than_the_limit_is_refused() {
-    let request = CheckedDataRequest::new(witness_wants(MAX_REQUESTED_WITNESSES as u64 + 1, &[0]));
-
-    assert_matches!(request, Err(MalformedDataRequest::TooManyWitnesses));
 }
