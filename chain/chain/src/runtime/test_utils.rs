@@ -6,7 +6,7 @@ use near_chain_configs::{
 use near_epoch_manager::EpochManagerHandle;
 use near_parameters::RuntimeConfigStore;
 use near_primitives::gas::Gas;
-use near_store::{StateSnapshotConfig, Store, TrieConfig};
+use near_store::{ContractCodeCache, StateSnapshotConfig, Store, TrieConfig};
 use near_vm_runner::{
     ContractRuntimeCache, FilesystemContractRuntimeCache, noop_background_spawner,
 };
@@ -53,6 +53,13 @@ impl NightshadeRuntime {
         save_receipt_to_tx: bool,
         max_gas_burnt_view: Option<Gas>,
     ) -> Arc<Self> {
+        let contract_code_cache = ContractCodeCache::open(
+            &home_dir.join("contract.code"),
+            // Tests never fill it.
+            1 << 30,
+            noop_background_spawner(),
+        )
+        .expect("contract code cache");
         Self::new(
             store,
             compiled_contract_cache,
@@ -72,6 +79,7 @@ impl NightshadeRuntime {
             RuntimeOptions {
                 is_cloud_archival_writer,
                 save_receipt_to_tx,
+                contract_code_cache,
                 ..RuntimeOptions::default()
             },
         )
