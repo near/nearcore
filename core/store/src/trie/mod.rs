@@ -43,6 +43,7 @@ pub use raw_node::{Children, RawTrieNode, RawTrieNodeWithSize};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::hash::Hash;
+use std::num::NonZeroU32;
 use std::str;
 use std::sync::Arc;
 pub use trie_recording::{SubtreeSize, TrieRecorder, TrieRecorderStats};
@@ -425,6 +426,33 @@ impl TrieRefcountDeltaMap {
         deletions.sort_unstable();
         (insertions, deletions)
     }
+}
+
+/// The insertions that `TrieRefcountDeltaMap` gives for trie nodes and values that are only
+/// added: sorted by hash, with the refcounts of equal hashes summed and zero refcounts left out.
+/// Sorts instead of hashing each addition into a map: for the hundreds of thousands of nodes of
+/// a state part, the map costs a cache miss per addition.
+pub(crate) fn sorted_insertions(
+    mut additions: Vec<(CryptoHash, Vec<u8>, u32)>,
+) -> Vec<TrieRefcountAddition> {
+    additions.sort_unstable_by(|(hash, _, _), (other_hash, _, _)| hash.cmp(other_hash));
+    additions.dedup_by(|(hash, _, refcount), (kept_hash, _, kept_refcount)| {
+        let same_hash = hash == kept_hash;
+        if same_hash {
+            *kept_refcount += *refcount;
+        }
+        same_hash
+    });
+    additions
+        .into_iter()
+        .filter_map(|(hash, data, refcount)| {
+            Some(TrieRefcountAddition {
+                trie_node_or_value_hash: hash,
+                trie_node_or_value: data,
+                rc: NonZeroU32::new(refcount)?,
+            })
+        })
+        .collect()
 }
 
 /// Changes to be applied to in-memory trie.
@@ -1905,6 +1933,28 @@ mod tests {
 
     type TrieChanges = Vec<(Vec<u8>, Option<Vec<u8>>)>;
     const SHARD_VERSION: u32 = 1;
+
+    /// `sorted_insertions` gives the insertions of `TrieRefcountDeltaMap` for additions with
+    /// repeated hashes and zero refcounts.
+    #[test]
+    fn sorted_insertions_match_the_refcount_map() {
+        let mut rng = rand::thread_rng();
+        for _ in 0..100 {
+            let num_distinct = rng.gen_range(0..50);
+            let mut additions = vec![];
+            for _ in 0..rng.gen_range(0..200) {
+                let data = vec![rng.gen_range(0..num_distinct.max(1)) as u8];
+                additions.push((hash(&data), data, rng.gen_range(0..3)));
+            }
+            let mut map = TrieRefcountDeltaMap::new();
+            for (hash, data, refcount) in &additions {
+                map.add(*hash, data.clone(), *refcount);
+            }
+            let (insertions, deletions) = map.into_changes();
+            assert!(deletions.is_empty());
+            assert_eq!(sorted_insertions(additions), insertions);
+        }
+    }
 
     #[test]
     fn state_part_entry_limit_uses_the_real_node_cost() {

@@ -23,8 +23,7 @@ use crate::trie::mem::construction::{ConstructedNode, TrieConstructionSink, Trie
 use crate::trie::nibble_slice::NibbleSlice;
 use crate::trie::trie_storage::TrieMemoryPartialStorage;
 use crate::trie::{
-    ApplyStatePartResult, Children, RawTrieNode, RawTrieNodeWithSize, TRIE_COSTS,
-    TrieRefcountDeltaMap,
+    ApplyStatePartResult, Children, RawTrieNode, RawTrieNodeWithSize, TRIE_COSTS, sorted_insertions,
 };
 use crate::{StorageError, Trie, TrieChanges};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -216,17 +215,15 @@ pub(super) fn apply_key_values(
     checked: CheckedKeyValues,
 ) -> ApplyStatePartResult {
     let CheckedKeyValues { nodes, keys, values, value_refs } = checked;
-    let mut refcount_changes = TrieRefcountDeltaMap::with_capacity(nodes.len() + values.len());
-    for (node_hash, node) in nodes {
-        refcount_changes.add(node_hash, node, 1);
-    }
+    let mut additions = Vec::with_capacity(nodes.len() + values.len());
+    additions.extend(nodes.into_iter().map(|(node_hash, node)| (node_hash, node, 1)));
     // Each value once, with a reference for each key that has it.
     let mut value_refcounts = vec![0; values.len()];
     for (_, value_index) in &keys {
         value_refcounts[*value_index] += 1;
     }
     for ((value, value_ref), refcount) in values.iter().zip(&value_refs).zip(value_refcounts) {
-        refcount_changes.add(value_ref.hash, value.to_vec(), refcount);
+        additions.push((value_ref.hash, value.to_vec(), refcount));
     }
     let mut flat_state_delta = FlatStateChanges(HashMap::with_capacity(keys.len()));
     let mut contract_codes = vec![];
@@ -244,13 +241,12 @@ pub(super) fn apply_key_values(
         }
         flat_state_delta.insert(key, Some(flat_state_value));
     }
-    let (insertions, deletions) = refcount_changes.into_changes();
     ApplyStatePartResult {
         trie_changes: TrieChanges {
             old_root: Trie::EMPTY_ROOT,
             new_root: *state_root,
-            insertions,
-            deletions,
+            insertions: sorted_insertions(additions),
+            deletions: vec![],
             memtrie_changes: None,
             children_memtrie_changes: Default::default(),
         },
