@@ -223,7 +223,7 @@ env.on_each_block(BlockSource::SlowestNode, move |block| {
 env.validator_runner().run_for_number_of_blocks(5);
 ```
 
-- `BlockSource::SlowestNode` follows the first node with the lowest head height. `BlockSource::Node(identifier)` follows the node with that identifier. The selection compares heights only, so on a fork the other nodes may not have the selected block.
+- `BlockSource::SlowestNode` follows the first live node with the lowest head height, skipping nodes the test loop has denylisted, like killed ones. `BlockSource::Node(identifier)` follows the node with that identifier. The selection compares heights only, so on a fork the other nodes may not have the selected block.
 - The observer gets an `ObservedBlock` with `observed_node`, `nodes` (all nodes), `node(identifier)` and `height()`.
 - A `BlockSource::Node` observer stays with the node it was registered on: after a restart, register it again on the new identifier.
 - Returning `ControlFlow::Break(())` removes the observer.

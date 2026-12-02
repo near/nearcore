@@ -8,7 +8,6 @@ use super::{
 use crate::utils::resharding::{
     AccountDeletedAfterSplit, MoneyTransfersTraffic, TrackedShardSchedule,
     assert_only_shard_state_left, assert_parent_flat_storage_ready, delete_state_of_other_shards,
-    shard_uid_at_head,
 };
 use near_o11y::testonly::init_test_logger;
 use near_primitives::shard_layout::ShardLayout;
@@ -159,7 +158,7 @@ fn slow_test_resharding_v3_state_cleanup() {
     let mut test = TestReshardingParametersBuilder::default()
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
-        .tracked_shard_schedule(Some(tracked_shard_schedule))
+        .tracked_shard_schedule(Some(tracked_shard_schedule.clone()))
         .on_each_request_node_block(deleted_account.block_action())
         .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
         .on_each_slowest_node_block(ChainStateDebugPrint::new())
@@ -171,14 +170,10 @@ fn slow_test_resharding_v3_state_cleanup() {
     ]);
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
-    let schedule_node = test.node(schedule_node_index);
-    let first_tracked_shard_uid = shard_uid_at_head(&schedule_node, parent_shard_id);
-    delete_state_of_other_shards(&schedule_node, first_tracked_shard_uid);
+    delete_state_of_other_shards(&test.node(schedule_node_index), &tracked_shard_schedule);
 
     test.run_until_node_epoch_height(schedule_node_index, num_epochs_to_wait);
-    let schedule_node = test.node(schedule_node_index);
-    let last_tracked_shard_uid = shard_uid_at_head(&schedule_node, unrelated_shard_id);
-    assert_only_shard_state_left(&schedule_node, last_tracked_shard_uid);
+    assert_only_shard_state_left(&test.node(schedule_node_index), &tracked_shard_schedule);
 
     test.run_until_resharding_mapping_removed();
 
@@ -215,7 +210,7 @@ fn slow_test_resharding_v3_do_not_track_children_after_resharding() {
     let mut test = TestReshardingParametersBuilder::default()
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
-        .tracked_shard_schedule(Some(tracked_shard_schedule))
+        .tracked_shard_schedule(Some(tracked_shard_schedule.clone()))
         .on_each_request_node_block(deleted_account.block_action())
         .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
         .on_each_slowest_node_block(ChainStateDebugPrint::new())
@@ -227,14 +222,10 @@ fn slow_test_resharding_v3_do_not_track_children_after_resharding() {
     ]);
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
-    let schedule_node = test.node(schedule_node_index);
-    let first_tracked_shard_uid = shard_uid_at_head(&schedule_node, parent_shard_id);
-    delete_state_of_other_shards(&schedule_node, first_tracked_shard_uid);
+    delete_state_of_other_shards(&test.node(schedule_node_index), &tracked_shard_schedule);
 
     test.run_until_node_epoch_height(schedule_node_index, num_epochs_to_wait);
-    let schedule_node = test.node(schedule_node_index);
-    let last_tracked_shard_uid = shard_uid_at_head(&schedule_node, unrelated_shard_id);
-    assert_only_shard_state_left(&schedule_node, last_tracked_shard_uid);
+    assert_only_shard_state_left(&test.node(schedule_node_index), &tracked_shard_schedule);
 
     test.run_until_resharding_mapping_removed();
 
@@ -284,7 +275,7 @@ fn slow_test_resharding_v3_stop_track_child_for_5_epochs() {
     let mut test = TestReshardingParametersBuilder::default()
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
-        .tracked_shard_schedule(Some(tracked_shard_schedule))
+        .tracked_shard_schedule(Some(tracked_shard_schedule.clone()))
         .on_each_request_node_block(deleted_account.block_action())
         .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
         .on_each_slowest_node_block(ChainStateDebugPrint::new())
@@ -296,14 +287,10 @@ fn slow_test_resharding_v3_stop_track_child_for_5_epochs() {
     ]);
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
-    let schedule_node = test.node(schedule_node_index);
-    let first_tracked_shard_uid = shard_uid_at_head(&schedule_node, parent_shard_id);
-    delete_state_of_other_shards(&schedule_node, first_tracked_shard_uid);
+    delete_state_of_other_shards(&test.node(schedule_node_index), &tracked_shard_schedule);
 
     test.run_until_node_epoch_height(schedule_node_index, num_epochs_to_wait);
-    let schedule_node = test.node(schedule_node_index);
-    let last_tracked_shard_uid = shard_uid_at_head(&schedule_node, child_shard_id);
-    assert_only_shard_state_left(&schedule_node, last_tracked_shard_uid);
+    assert_only_shard_state_left(&test.node(schedule_node_index), &tracked_shard_schedule);
 
     test.run_until_resharding_mapping_removed();
 
@@ -354,7 +341,7 @@ fn slow_test_resharding_v3_stop_track_child_for_5_epochs_with_sibling_in_between
     let mut test = TestReshardingParametersBuilder::default()
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
-        .tracked_shard_schedule(Some(tracked_shard_schedule))
+        .tracked_shard_schedule(Some(tracked_shard_schedule.clone()))
         .on_each_request_node_block(deleted_account.block_action())
         .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
         .on_each_slowest_node_block(ChainStateDebugPrint::new())
@@ -366,14 +353,10 @@ fn slow_test_resharding_v3_stop_track_child_for_5_epochs_with_sibling_in_between
     ]);
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
-    let schedule_node = test.node(schedule_node_index);
-    let first_tracked_shard_uid = shard_uid_at_head(&schedule_node, parent_shard_id);
-    delete_state_of_other_shards(&schedule_node, first_tracked_shard_uid);
+    delete_state_of_other_shards(&test.node(schedule_node_index), &tracked_shard_schedule);
 
     test.run_until_node_epoch_height(schedule_node_index, num_epochs_to_wait);
-    let schedule_node = test.node(schedule_node_index);
-    let last_tracked_shard_uid = shard_uid_at_head(&schedule_node, left_child_id);
-    assert_only_shard_state_left(&schedule_node, last_tracked_shard_uid);
+    assert_only_shard_state_left(&test.node(schedule_node_index), &tracked_shard_schedule);
 
     test.run_until_resharding_mapping_removed();
 
@@ -410,7 +393,7 @@ fn slow_test_resharding_v3_sync_child() {
     let mut test = TestReshardingParametersBuilder::default()
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
-        .tracked_shard_schedule(Some(tracked_shard_schedule))
+        .tracked_shard_schedule(Some(tracked_shard_schedule.clone()))
         .on_each_request_node_block(deleted_account.block_action())
         .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
         .on_each_slowest_node_block(ChainStateDebugPrint::new())
@@ -422,14 +405,10 @@ fn slow_test_resharding_v3_sync_child() {
     ]);
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
-    let schedule_node = test.node(schedule_node_index);
-    let first_tracked_shard_uid = shard_uid_at_head(&schedule_node, unrelated_shard_id);
-    delete_state_of_other_shards(&schedule_node, first_tracked_shard_uid);
+    delete_state_of_other_shards(&test.node(schedule_node_index), &tracked_shard_schedule);
 
     test.run_until_node_epoch_height(schedule_node_index, num_epochs_to_wait);
-    let schedule_node = test.node(schedule_node_index);
-    let last_tracked_shard_uid = shard_uid_at_head(&schedule_node, child_shard_id);
-    assert_only_shard_state_left(&schedule_node, last_tracked_shard_uid);
+    assert_only_shard_state_left(&test.node(schedule_node_index), &tracked_shard_schedule);
 
     test.run_until_resharding_mapping_removed();
 
@@ -589,7 +568,7 @@ fn slow_test_resharding_v3_shard_shuffling_untrack_then_track() {
         .shuffle_shard_assignment_for_chunk_producers(true)
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
-        .tracked_shard_schedule(Some(tracked_shard_schedule))
+        .tracked_shard_schedule(Some(tracked_shard_schedule.clone()))
         .on_each_request_node_block(deleted_account.block_action())
         .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
         .on_each_slowest_node_block(ChainStateDebugPrint::new())
@@ -601,14 +580,10 @@ fn slow_test_resharding_v3_shard_shuffling_untrack_then_track() {
     ]);
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
-    let schedule_node = test.node(schedule_node_index);
-    let first_tracked_shard_uid = shard_uid_at_head(&schedule_node, parent_shard_id);
-    delete_state_of_other_shards(&schedule_node, first_tracked_shard_uid);
+    delete_state_of_other_shards(&test.node(schedule_node_index), &tracked_shard_schedule);
 
     test.run_until_node_epoch_height(schedule_node_index, num_epochs_to_wait);
-    let schedule_node = test.node(schedule_node_index);
-    let last_tracked_shard_uid = shard_uid_at_head(&schedule_node, child_shard_id);
-    assert_only_shard_state_left(&schedule_node, last_tracked_shard_uid);
+    assert_only_shard_state_left(&test.node(schedule_node_index), &tracked_shard_schedule);
 
     test.run_until_resharding_mapping_removed();
 

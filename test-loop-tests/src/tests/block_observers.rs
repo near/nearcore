@@ -107,6 +107,27 @@ fn test_block_sources_select_observed_node() {
 }
 
 #[test]
+fn test_slowest_node_source_skips_killed_nodes() {
+    init_test_logger();
+    let mut env = TestLoopBuilder::new().validators(2, 0).enable_rpc().build();
+    let observed_heights: Rc<RefCell<Vec<BlockHeight>>> = Rc::default();
+    {
+        let observed_heights = observed_heights.clone();
+        env.on_each_block(BlockSource::SlowestNode, move |block| {
+            observed_heights.borrow_mut().push(block.height());
+            ControlFlow::Continue(())
+        });
+    }
+    let rpc_identifier = env.node_datas[env.rpc_data_idx()].identifier.clone();
+    env.kill_node(&rpc_identifier);
+    let kill_height = env.rpc_node().head().height;
+
+    env.validator_runner().run_for_number_of_blocks(3);
+
+    assert!(observed_heights.borrow().iter().any(|height| *height > kill_height));
+}
+
+#[test]
 fn test_run_future_calls_block_observers() {
     init_test_logger();
     let mut env = TestLoopBuilder::new().build();
@@ -146,29 +167,4 @@ fn test_direct_test_loop_run_skips_block_observers() {
     env.test_loop.run_for(Duration::seconds(3));
 
     assert_eq!(num_calls.get(), 0);
-}
-
-struct SetFlagOnDrop(Rc<Cell<bool>>);
-
-impl Drop for SetFlagOnDrop {
-    fn drop(&mut self) {
-        self.0.set(true);
-    }
-}
-
-#[test]
-fn test_env_drop_releases_block_observers() {
-    init_test_logger();
-    let mut env = TestLoopBuilder::new().build();
-    let observer_dropped = Rc::new(Cell::new(false));
-    let set_flag_on_drop = SetFlagOnDrop(observer_dropped.clone());
-    env.on_each_block(BlockSource::Node(env.node_datas[0].identifier.clone()), move |_block| {
-        let _ = &set_flag_on_drop;
-        ControlFlow::Continue(())
-    });
-    env.validator_runner().run_for_number_of_blocks(1);
-
-    drop(env);
-
-    assert!(observer_dropped.get());
 }

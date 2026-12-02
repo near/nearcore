@@ -644,11 +644,31 @@ pub(crate) fn assert_parent_flat_storage_ready(
     );
 }
 
-/// Deletes the state of every shard other than `kept_shard_uid`, so that a test can later assert
-/// that only the state of the shard a node tracks is left. Genesis writes the state of all shards.
-pub(crate) fn delete_state_of_other_shards(node: &TestLoopNode<'_>, kept_shard_uid: ShardUId) {
+/// The shard `schedule` makes the node track in its head's epoch, with that epoch's height.
+fn scheduled_shard_at_head(
+    node: &TestLoopNode<'_>,
+    schedule: &TrackedShardSchedule,
+) -> (EpochHeight, ShardUId) {
+    let head = node.head();
+    let epoch_height = node
+        .client()
+        .epoch_manager
+        .get_epoch_height_from_prev_block(&head.prev_block_hash)
+        .unwrap();
+    let [shard_id] = schedule.schedule[epoch_height as usize].clone().try_into().unwrap();
+    (epoch_height, shard_uid_at_head(node, shard_id))
+}
+
+/// Deletes the state of every shard other than the one `schedule` makes the node track, so that a
+/// test can later assert that only the state of the shard a node tracks is left. Genesis writes the
+/// state of all shards.
+pub(crate) fn delete_state_of_other_shards(
+    node: &TestLoopNode<'_>,
+    schedule: &TrackedShardSchedule,
+) {
+    let (epoch_height, the_only_shard_uid) = scheduled_shard_at_head(node, schedule);
+    assert_eq!(epoch_height, 1, "the state cleanup must start in the first epoch");
     let client = node.client();
-    let the_only_shard_uid = kept_shard_uid;
     let store = client.chain.chain_store.store().trie_store();
     let mut store_update = store.store_update();
     for (key, value) in store.store().iter_raw_bytes(DBCol::State) {
@@ -664,8 +684,13 @@ pub(crate) fn delete_state_of_other_shards(node: &TestLoopNode<'_>, kept_shard_u
     store_update.commit();
 }
 
-/// Asserts that the state of every shard other than `the_only_shard_uid` has been cleaned up.
-pub(crate) fn assert_only_shard_state_left(node: &TestLoopNode<'_>, the_only_shard_uid: ShardUId) {
+/// Asserts that the state of every shard other than the one `schedule` makes the node track has
+/// been cleaned up.
+pub(crate) fn assert_only_shard_state_left(
+    node: &TestLoopNode<'_>,
+    schedule: &TrackedShardSchedule,
+) {
+    let (_, the_only_shard_uid) = scheduled_shard_at_head(node, schedule);
     let client = node.client();
     let store = client.chain.chain_store.store();
     let mut shard_uid_prefixes = HashSet::new();

@@ -307,7 +307,6 @@ impl TestLoopEnv {
 
 impl Drop for TestLoopEnv {
     fn drop(&mut self) {
-        self.block_observers.clear();
         // State sync dumper is not an Actor, handle stopping separately.
         for node_data in &self.node_datas {
             self.test_loop.data.get_mut(&node_data.state_sync_dumper_handle).stop();

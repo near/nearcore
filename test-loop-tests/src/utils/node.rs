@@ -270,10 +270,7 @@ impl<'a> TestLoopNode<'a> {
         height: BlockHeight,
         query: QueryRequest,
     ) -> Result<QueryResponse, QueryError> {
-        let handle = self.node_data.view_client_sender.actor_handle();
-        let view_client: &ViewClientActor = self.data.get(&handle);
-        view_client
-            .handle_query(Query::new(BlockReference::BlockId(BlockId::Height(height)), query))
+        self.runtime_query_with_reference(BlockReference::BlockId(BlockId::Height(height)), query)
     }
 
     pub fn view_account_query(&self, account_id: &AccountId) -> Result<AccountView, QueryError> {

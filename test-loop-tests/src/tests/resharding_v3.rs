@@ -1118,8 +1118,10 @@ impl ReshardingTest {
     }
 
     /// Runs until every transaction succeeded, reading the partial outcome from the request node
-    /// on each stop condition call. Panics if a transaction failed or its outcome is missing.
+    /// on each stop condition call. Panics if there are no transactions, a transaction failed or
+    /// its outcome is missing.
     fn run_until_txs_succeeded(&mut self, txs: &[CryptoHash]) {
+        assert!(!txs.is_empty(), "no transactions to wait for");
         let timeout = self.timeout();
         let mut unfinished_txs: Vec<CryptoHash> = txs.to_vec();
         let request_node_index = self.request_node_index;
