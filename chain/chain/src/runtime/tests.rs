@@ -6,6 +6,7 @@ use crate::types::{
 use crate::{Chain, ChainGenesis, ChainStoreAccess, DoomslugThresholdMode};
 use assert_matches::assert_matches;
 use borsh::BorshDeserialize;
+use bytesize::ByteSize;
 use itertools::Itertools;
 use near_async::messaging::{IntoMultiSender, noop};
 use near_async::time::Clock;
@@ -71,7 +72,7 @@ use near_store::test_utils::test_populate_trie;
 use near_store::trie::AccessOptions;
 use near_store::trie::NewTrieNodes;
 use near_store::{NodeStorage, PartialStorage, get_account, get_genesis_state_roots, set_account};
-use near_vm_runner::FilesystemContractRuntimeCache;
+use near_vm_runner::{FilesystemContractRuntimeCache, noop_background_spawner};
 use num_rational::Ratio;
 use primitive_types::U256;
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
@@ -4566,13 +4567,28 @@ fn test_precompile_contracts_updates_cache() {
         FilesystemContractRuntimeCache::MAX_DISK_CACHE_BYTES,
     )
     .expect("filesystem contract cache");
-    let runtime = NightshadeRuntime::test_with_runtime_config_store(
-        tempdir.path(),
+    let code_cache = ContractCodeCache::open(
+        &tempdir.path().join("contract.code"),
+        ByteSize::gib(1).as_u64(),
+        noop_background_spawner(),
+    )
+    .expect("contract code cache");
+    let runtime_options =
+        RuntimeOptions { contract_code_cache: code_cache.clone(), ..RuntimeOptions::default() };
+    let runtime = NightshadeRuntime::new(
         store,
         contract_cache.handle(),
         &genesis.config,
         epoch_manager,
-        RuntimeConfigStore::new(),
+        None,
+        default_view_access_keys_limit(),
+        None,
+        Some(RuntimeConfigStore::new()),
+        DEFAULT_GC_NUM_EPOCHS_TO_KEEP,
+        Default::default(),
+        StateSnapshotConfig::enabled(tempdir.path().join("data")),
+        DEFAULT_STATE_PARTS_COMPRESSION_LEVEL,
+        runtime_options,
     );
 
     let contracts = vec![
@@ -4582,17 +4598,20 @@ fn test_precompile_contracts_updates_cache() {
     ];
     let code_hashes: Vec<CryptoHash> = contracts.iter().map(|c| c.hash()).cloned().collect();
 
-    // First check that the cache does not have the contracts.
+    // First check that the caches do not have the contracts.
     let config = Arc::clone(&runtime.get_runtime_config(PROTOCOL_VERSION).wasm_config);
     for code_hash in &code_hashes {
         let config = Arc::clone(&config);
         assert!(!near_vm_runner::contract_cached(config, &contract_cache, *code_hash).unwrap());
+        assert!(code_cache.get(code_hash).is_none());
     }
     runtime.precompile_contracts(&EpochId::default(), contracts).unwrap();
-    // Check that the persistent cache contains the compiled contract after precompilation.
+    // Check that after precompilation the persistent cache contains the
+    // compiled contract and the contract code cache contains its code.
     for code_hash in code_hashes {
         let config = Arc::clone(&config);
         assert!(near_vm_runner::contract_cached(config, &contract_cache, code_hash).unwrap());
+        assert!(code_cache.get(&code_hash).is_some());
     }
 }
 

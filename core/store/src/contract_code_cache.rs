@@ -70,7 +70,10 @@ impl ContractCodeCache {
         };
         let actual_hash = hash(&code);
         if actual_hash != *code_hash {
-            // The next `put` of this code replaces the file.
+            // `put` does not replace an existing file, so the file stays until
+            // it is evicted or the cache is emptied.
+            // TODO: remove the file here, so that the next `put` writes the
+            // right code. `LruFileCache` can't remove a single file yet.
             tracing::debug!(
                 target: "store",
                 %code_hash,
@@ -86,13 +89,20 @@ impl ContractCodeCache {
         Some(ContractCode::new(code, Some(*code_hash)))
     }
 
-    /// Stores `code`, replacing the file of the same code hash if there is one.
+    /// Stores `code`. If the cache already has a file for its code hash, marks
+    /// it as recently used instead.
     ///
     /// Failures are logged and otherwise ignored.
     pub fn put(&self, code: &ContractCode) {
         let Some(files) = &self.files else {
             return;
         };
+        let code_hash = code.hash();
+        let has_file = files.has(code_hash).unwrap_or(false);
+        if has_file {
+            files.touch(code_hash);
+            return;
+        }
         if let Err(err) = write_code(files, code) {
             tracing::debug!(
                 target: "store",
@@ -165,10 +175,10 @@ mod tests {
         assert_eq!(reopened.get(code.hash()).unwrap().code(), code.code());
     }
 
-    /// A file whose content does not match its name is a miss, and the next
-    /// `put` of the right code replaces it.
+    /// A file whose content does not match its name is a miss. `put` does not
+    /// replace an existing file, so it stays a miss.
     #[test]
-    fn damaged_file_is_a_miss_until_put_replaces_it() {
+    fn damaged_file_is_a_miss_and_put_keeps_it() {
         let dir = TempDir::new().unwrap();
         let cache = open_cache(&dir, 1 << 20);
         let code = ContractCode::new(vec![1, 2, 3], None);
@@ -178,7 +188,7 @@ mod tests {
         assert!(cache.get(code.hash()).is_none());
 
         cache.put(&code);
-        assert_eq!(cache.get(code.hash()).unwrap().code(), code.code());
+        assert!(cache.get(code.hash()).is_none());
     }
 
     #[test]
@@ -212,6 +222,25 @@ mod tests {
         cache.put(&first);
         cache.put(&second);
         cache.touch(first.hash());
+
+        cache.put(&third);
+
+        assert!(cache.get(first.hash()).is_some());
+        assert!(cache.get(second.hash()).is_none());
+        assert!(cache.get(third.hash()).is_some());
+    }
+
+    #[test]
+    fn put_of_cached_code_marks_it_as_recently_used() {
+        let dir = TempDir::new().unwrap();
+        // Room for two of the three contracts.
+        let cache = open_cache(&dir, 250);
+        let first = ContractCode::new(vec![1; 100], None);
+        let second = ContractCode::new(vec![2; 100], None);
+        let third = ContractCode::new(vec![3; 100], None);
+        cache.put(&first);
+        cache.put(&second);
+        cache.put(&first);
 
         cache.put(&third);
 

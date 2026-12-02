@@ -324,6 +324,8 @@ impl ReceiptPreparationPipeline {
                     // Reuse successfully prepared metadata for optional next-epoch warming.
                     // Loading-gas affordability filters scheduling, warming itself is not
                     // charged to the receipt and does not affect its execution outcome.
+                    // Warming does not need the code length, which a chunk
+                    // validator that tracks no shard may be unable to look up.
                     if let (Some(next_config), Some(cache_for_warming)) =
                         (self.next_wasm_config.as_ref(), self.contract_cache.as_ref())
                     {

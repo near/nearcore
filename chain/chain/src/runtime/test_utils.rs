@@ -1,4 +1,5 @@
 use super::{NightshadeRuntime, RuntimeOptions};
+use bytesize::ByteSize;
 use near_chain_configs::{
     DEFAULT_GC_NUM_EPOCHS_TO_KEEP, DEFAULT_STATE_PARTS_COMPRESSION_LEVEL, GenesisConfig,
     default_view_access_keys_limit,
@@ -55,8 +56,7 @@ impl NightshadeRuntime {
     ) -> Arc<Self> {
         let contract_code_cache = ContractCodeCache::open(
             &home_dir.join("contract.code"),
-            // Tests never fill it.
-            1 << 30,
+            ByteSize::gib(1).as_u64(),
             noop_background_spawner(),
         )
         .expect("contract code cache");
