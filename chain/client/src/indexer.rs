@@ -430,18 +430,11 @@ impl IndexerViewClientFetcher {
             let mut outcomes_with_receipts: Vec<IndexerExecutionOutcomeWithOptionalReceipt> =
                 vec![];
             for outcome in shard_outcomes {
-                let receipt = match self.fetch_receipt_by_id(outcome.id).await {
-                    Ok(res) => res,
-                    Err(err) => {
-                        tracing::warn!(
-                            target: INDEXER,
-                            ?err,
-                            outcome_id = ?outcome.id,
-                            "unable to fetch receipt by outcome id, skipping it in execution outcome",
-                        );
-                        None
-                    }
-                };
+                // Only `Ok(None)` means the receipt is not in the store; the
+                // streamer treats that as non-retriable for a receipt outcome.
+                // A failed fetch (e.g. the view client timed out) keeps its own
+                // retry status, so it must not be turned into `None`.
+                let receipt = self.fetch_receipt_by_id(outcome.id).await?;
                 outcomes_with_receipts.push(IndexerExecutionOutcomeWithOptionalReceipt {
                     execution_outcome: outcome,
                     receipt,
@@ -567,8 +560,56 @@ fn convert_signed_transaction_sir_into_local_receipt(
 
 #[cfg(test)]
 mod tests {
-    use super::FailedToFetchData;
-    use near_async::messaging::AsyncSendError;
+    use super::{FailedToFetchData, IndexerViewClientFetcher, IndexerViewClientSender};
+    use crate::GetReceipt;
+    use futures::FutureExt;
+    use futures::future::BoxFuture;
+    use near_async::messaging::{AsyncSendError, AsyncSender, CanSendAsync, IntoAsyncSender, noop};
+    use near_client_primitives::types::GetReceiptError;
+    use near_primitives::hash::CryptoHash;
+    use near_primitives::transaction::ExecutionOutcomeWithIdAndProof;
+    use near_primitives::types::ShardId;
+    use near_primitives::views::{ExecutionOutcomeWithIdView, ReceiptView};
+    use std::collections::HashMap;
+
+    /// A view client whose `GetReceipt` request times out.
+    struct TimingOutReceiptSender;
+
+    impl CanSendAsync<GetReceipt, Result<Option<ReceiptView>, GetReceiptError>>
+        for TimingOutReceiptSender
+    {
+        fn send_async(
+            &self,
+            _message: GetReceipt,
+        ) -> BoxFuture<'static, Result<Result<Option<ReceiptView>, GetReceiptError>, AsyncSendError>>
+        {
+            async { Err(AsyncSendError::Timeout) }.boxed()
+        }
+    }
+
+    /// A transient failure to fetch a receipt must fail the fetch as retriable,
+    /// not turn into a missing receipt that `build_streamer_message` reports as
+    /// non-retriable.
+    #[tokio::test]
+    async fn receipt_fetch_timeout_is_retriable() {
+        let outcome: ExecutionOutcomeWithIdView = ExecutionOutcomeWithIdAndProof::default().into();
+        let fetcher = IndexerViewClientFetcher {
+            sender: IndexerViewClientSender {
+                get_block_sender: noop().into_async_sender(),
+                get_chunk_sender: noop().into_async_sender(),
+                get_protocol_config_sender: noop().into_async_sender(),
+                get_execution_outcomes_for_block_sender: AsyncSender::from_fn(move |_| {
+                    Ok(HashMap::from([(ShardId::new(0), vec![outcome.clone()])]))
+                }),
+                get_receipt_sender: TimingOutReceiptSender.into_async_sender(),
+                get_state_changes_with_cause_in_block_for_tracked_shards_sender: noop()
+                    .into_async_sender(),
+                get_processed_receipt_ids_sender: noop().into_async_sender(),
+            },
+        };
+        let result = fetcher.fetch_outcomes_with_receipts(CryptoHash::default()).await;
+        assert!(matches!(&result, Err(err) if err.is_retriable()), "{result:?}");
+    }
 
     #[test]
     fn is_retriable() {
