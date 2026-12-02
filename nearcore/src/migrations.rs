@@ -26,7 +26,8 @@ impl<'a> near_store::StoreMigrator for Migrator<'a> {
         match version {
             // Each arm names the latest release that migrates these versions.
             0..=26 => Err("1.26"),
-            27..=44 => Err("2.10"),
+            27..=31 => Err("1.34"),
+            32..=44 => Err("2.10"),
             45..MIN_SUPPORTED_DB_VERSION => Err("2.15"),
             MIN_SUPPORTED_DB_VERSION..DB_VERSION => Ok(()),
             _ => unreachable!(),
@@ -128,7 +129,9 @@ mod check_support_tests {
         let migrator = Migrator::new(&config, home_dir.path());
 
         assert_eq!(migrator.check_support(26), Err("1.26"));
-        assert_eq!(migrator.check_support(27), Err("2.10"));
+        assert_eq!(migrator.check_support(27), Err("1.34"));
+        assert_eq!(migrator.check_support(31), Err("1.34"));
+        assert_eq!(migrator.check_support(32), Err("2.10"));
         assert_eq!(migrator.check_support(44), Err("2.10"));
         assert_eq!(migrator.check_support(45), Err("2.15"));
         assert_eq!(migrator.check_support(MIN_SUPPORTED_DB_VERSION - 1), Err("2.15"));
