@@ -1505,13 +1505,13 @@ fn test_gc_tail_update() {
     let prev_sync_hash = *prev_sync_block.hash();
     let prev_sync_height = prev_sync_block.header().height();
     let sync_block = blocks[blocks.len() - 2].clone();
-    env.clients[1].chain.save_block(prev_prev_sync_block.into()).unwrap();
-    env.clients[1].chain.save_block(prev_sync_block.into()).unwrap();
+    env.clients[1].chain.save_block(prev_prev_sync_block.into());
+    env.clients[1].chain.save_block(prev_sync_block.into());
     let mut store_update = env.clients[1].chain.mut_chain_store().store_update();
     store_update.inc_block_refcount(&prev_prev_sync_hash).unwrap();
     store_update.inc_block_refcount(&prev_sync_hash).unwrap();
     store_update.save_block(sync_block.clone());
-    store_update.commit().unwrap();
+    store_update.commit();
     env.clients[1]
         .chain
         .reset_heads_post_state_sync(

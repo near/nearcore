@@ -1669,8 +1669,7 @@ impl Client {
         };
 
         // TODO(#10569) We would like a proper error handling here instead of `expect`.
-        persist_chunk(Arc::new(filtered_partial_chunk), shard_chunk, self.chain.mut_chain_store())
-            .expect("Could not persist chunk");
+        persist_chunk(Arc::new(filtered_partial_chunk), shard_chunk, self.chain.mut_chain_store());
         // We're marking chunk as accepted.
         self.chain.blocks_with_missing_chunks.accept_chunk(&chunk_header.chunk_hash());
         self.chain.optimistic_block_chunks.add_chunk(&shard_layout, chunk_header);
@@ -1696,9 +1695,7 @@ impl Client {
         );
         let mut update = self.chain.mut_chain_store().store_update();
         update.save_invalid_chunk(encoded_chunk);
-        if let Err(err) = update.commit() {
-            tracing::error!(target: "client", ?err, "error saving invalid chunk");
-        }
+        update.commit();
     }
 
     pub fn sync_block_headers(
@@ -2219,7 +2216,7 @@ impl Client {
             Arc::clone(&partial_chunk_arc),
             Some(shard_chunk),
             self.chain.mut_chain_store(),
-        )?;
+        );
 
         self.chunk_inclusion_tracker
             .mark_chunk_header_ready_for_inclusion(chunk_header, validator_id);
@@ -2517,7 +2514,7 @@ impl Client {
             update.add_state_sync_info(StateSyncInfo::V1(state_sync_info.clone()));
             // TODO: would be nice to be able to propagate context up the call stack so we can just log
             // once at the top with all the info. Otherwise this error will look very cryptic
-            update.commit()?;
+            update.commit();
         }
         Ok(state_sync_info.sync_hash)
     }

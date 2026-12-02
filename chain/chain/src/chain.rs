@@ -540,7 +540,7 @@ impl Chain {
                     // Reset header head and "sync" head to be consistent with current block head.
                     let mut store_update = chain_store.store_update();
                     store_update.save_header_head(&block_head)?;
-                    store_update.commit()?;
+                    store_update.commit();
                     header_head = block_head.clone();
                 }
 
@@ -724,9 +724,9 @@ impl Chain {
         create_light_client_block_view(&final_block_header, chain_store, Some(next_block_producers))
     }
 
-    pub fn save_block(&mut self, block: MaybeValidated<Arc<Block>>) -> Result<(), Error> {
+    pub fn save_block(&mut self, block: MaybeValidated<Arc<Block>>) {
         if self.chain_store.get_block(block.hash()).is_ok() {
-            return Ok(());
+            return;
         }
         let mut chain_store_update = ChainStoreUpdate::new(&mut self.chain_store);
 
@@ -734,21 +734,19 @@ impl Chain {
         // We don't need to increase refcount for `prev_hash` at this point
         // because this is the block before State Sync.
 
-        chain_store_update.commit()?;
-        Ok(())
+        chain_store_update.commit();
     }
 
     fn save_block_hash_processed(&mut self, block_hash: CryptoHash) {
         self.processed_hashes.put(block_hash, ());
     }
 
-    fn save_block_height_processed(&mut self, block_height: BlockHeight) -> Result<(), Error> {
+    fn save_block_height_processed(&mut self, block_height: BlockHeight) {
         let mut chain_store_update = ChainStoreUpdate::new(&mut self.chain_store);
         if !chain_store_update.is_height_processed(block_height) {
             chain_store_update.save_block_height_processed(block_height);
         }
-        chain_store_update.commit()?;
-        Ok(())
+        chain_store_update.commit();
     }
 
     fn maybe_mark_block_invalid(&mut self, block_hash: CryptoHash, error: &Error) {
@@ -1299,9 +1297,7 @@ impl Chain {
         // Save the block as processed even if it failed. This is used to filter out the
         // incoming blocks that are not requested but already processed.
         self.save_block_hash_processed(hash);
-        if let Err(e) = self.save_block_height_processed(block_height) {
-            tracing::warn!(target: "chain", %block_height, ?e, "failed to save processed height");
-        }
+        self.save_block_height_processed(block_height);
 
         res
     }
@@ -1592,7 +1588,7 @@ impl Chain {
                 chain_store_update.save_header_head(&tip)?;
                 metrics::HEADER_HEAD_HEIGHT.set(tip.height as i64);
             }
-            chain_store_update.commit()?;
+            chain_store_update.commit();
         }
 
         Ok(())
@@ -1699,7 +1695,7 @@ impl Chain {
         chain_store_update.update_tail(new_tail);
         // New Chunk Tail can not be earlier than minimum of height_created in Block `prev_block`
         chain_store_update.update_chunk_tail(new_chunk_tail);
-        chain_store_update.commit()?;
+        chain_store_update.commit();
 
         if header.is_spice() {
             let execution_head = Tip::from_header(&header);
@@ -1950,7 +1946,7 @@ impl Chain {
             should_save_state_transition_data,
             protocol_version_check,
         )?;
-        chain_update.commit()?;
+        chain_update.commit();
         self.sandbox_patches.mark_committed(sandbox_patch_gen);
         Ok(new_head)
     }
@@ -2813,7 +2809,7 @@ impl Chain {
         let mut height = chunk_height_included;
         let mut chain_update = self.chain_update();
         let shard_uid = chain_update.set_state_finalize(shard_id, sync_hash, shard_state_header)?;
-        chain_update.commit()?;
+        chain_update.commit();
 
         // We restored the state on height `shard_state_header.chunk.header.height_included`.
         // Now we should build a chain up to height of `sync_hash` block.
@@ -2823,7 +2819,7 @@ impl Chain {
             // Result of successful execution of set_state_finalize_on_height is bool,
             // should we commit and continue or stop.
             if chain_update.set_state_finalize_on_height(height, shard_id, sync_hash)? {
-                chain_update.commit()?;
+                chain_update.commit();
             } else {
                 break;
             }
@@ -3162,7 +3158,7 @@ impl Chain {
             results,
             should_save_state_transition_data,
         )?;
-        chain_update.commit()?;
+        chain_update.commit();
 
         let epoch_id = block.header().epoch_id();
         for shard_id in self.epoch_manager.shard_ids(epoch_id)? {
@@ -3215,7 +3211,7 @@ impl Chain {
         }
         chain_store_update.remove_state_sync_info(*epoch_first_block);
 
-        chain_store_update.commit()?;
+        chain_store_update.commit();
 
         for hash in affected_blocks {
             self.check_orphans(*hash, block_processing_artifacts, apply_chunks_done_sender.clone());

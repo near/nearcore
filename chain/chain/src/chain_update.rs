@@ -79,8 +79,8 @@ impl<'a> ChainUpdate<'a> {
     }
 
     /// Commit changes to the chain into the database.
-    pub fn commit(self) -> Result<(), Error> {
-        self.chain_store_update.commit()
+    pub fn commit(self) {
+        self.chain_store_update.commit();
     }
 
     pub fn apply_chunk_postprocessing(
