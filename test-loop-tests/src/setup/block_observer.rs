@@ -30,15 +30,12 @@ impl<'a> ObservedBlock<'a> {
 
     /// The node with `identifier`.
     pub fn node(&self, identifier: &str) -> &'a TestLoopNode<'a> {
-        &self.nodes[node_index(self.nodes, identifier)]
+        &self
+            .nodes
+            .iter()
+            .find(|node| node.node_data.identifier == identifier)
+            .unwrap_or_else(|| panic!("no node with identifier {identifier}"))
     }
-}
-
-fn node_index(nodes: &[TestLoopNode<'_>], identifier: &str) -> usize {
-    nodes
-        .iter()
-        .position(|node| node.node_data.identifier == identifier)
-        .unwrap_or_else(|| panic!("no node with identifier {identifier}"))
 }
 
 /// Code that runs once per new head height of its `BlockSource`, while a `NodeRunner` runs the
