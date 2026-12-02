@@ -28,6 +28,7 @@ use assert_matches::assert_matches;
 use near_async::time::Duration;
 use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
 use near_o11y::testonly::init_test_logger;
+use near_primitives::shard_layout::ShardLayout;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{
     AccountId, AccountInfo, Balance, EpochId, ValidatorInfoIdentifier, ValidatorKickoutReason,
@@ -268,7 +269,8 @@ fn test_validator_no_kickout_after_quick_restart() {
 fn test_offline_validator_kicked_out() {
     init_test_logger();
 
-    // Setup: two validators. validator1 holds three quarters of the stake.
+    // Setup: two validators that track both shards, with account0 and account1
+    // on different shards. validator1 holds three quarters of the stake.
     let accounts = create_validator_ids(2);
     let validators = accounts
         .iter()
@@ -283,6 +285,7 @@ fn test_offline_validator_kicked_out() {
     let initial_balance = Balance::from_near(1_000);
     let genesis = TestLoopBuilder::new_genesis_builder()
         .epoch_length(10)
+        .shard_layout(ShardLayout::multi_shard_custom(vec![users[1].clone()], 1))
         .validators_spec(ValidatorsSpec::raw(validators, 2, 2, 2))
         .add_user_accounts_simple(&users, initial_balance)
         .build();
@@ -293,6 +296,7 @@ fn test_offline_validator_kicked_out() {
         .genesis(genesis)
         .epoch_config_store(epoch_config_store)
         .clients(accounts.clone())
+        .track_all_shards()
         .enable_rpc()
         .build();
 
@@ -321,7 +325,8 @@ fn test_offline_validator_kicked_out() {
         Some(ValidatorKickoutReason::NotEnoughBlocks { produced: 0, .. })
     );
 
-    // Check: validator1 alone still processes a transfer.
+    // Check: validator1 alone still processes a transfer across shards, so it
+    // produces chunks for both shards.
     let amount = Balance::from_near(1);
     let tx = env.rpc_node().tx_send_money(&users[0], &users[1], amount);
     env.rpc_runner().run_tx(tx, Duration::seconds(5));
