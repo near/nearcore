@@ -54,7 +54,7 @@ pub(crate) async fn install_state_snapshot(
                 |error| CloudArchivalReaderError::InvalidStatePart { shard_uid, part_id, error },
             )?;
         let mut store_update = tries.store_update();
-        tries.apply_all(&apply_result.trie_changes, shard_uid, &mut store_update);
+        tries.apply_state_part_insertions(&apply_result.trie_changes, shard_uid, &mut store_update);
         store_update.commit();
     }
     tracing::info!(target: "cloud_archival", %shard_uid, num_parts, "installed a state snapshot");
