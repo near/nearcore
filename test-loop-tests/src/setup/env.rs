@@ -90,7 +90,7 @@ impl TestLoopEnv {
     /// manager actor of the stopped node but this would not be processed.
     pub fn kill_node(&self, identifier: &str) -> NodeSetupState {
         // Make test_loop ignore all events from this node.
-        self.test_loop.event_denylist().lock().push(identifier.to_string());
+        self.test_loop.data.denylist().lock().insert(identifier.to_string());
 
         // Build node_state
         let node_data = self
@@ -197,8 +197,8 @@ impl TestLoopEnv {
     pub fn live_nodes(&self) -> impl Iterator<Item = TestLoopNode<'_>> {
         self.node_datas
             .iter()
-            .filter(|node_data| !self.test_loop.is_denylisted(&node_data.identifier))
             .map(|node_data| TestLoopNode { data: &self.test_loop.data, node_data })
+            .filter(|node| node.is_live())
     }
 
     pub fn node_mut(&mut self, idx: usize) -> TestLoopNodeMut<'_> {

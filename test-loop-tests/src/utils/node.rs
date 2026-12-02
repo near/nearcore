@@ -59,6 +59,12 @@ pub struct TestLoopNode<'a> {
 
 #[cfg_attr(not(feature = "test_features"), allow(dead_code))]
 impl<'a> TestLoopNode<'a> {
+    /// Whether the test loop still runs this node's events, i.e. it was not killed and did not
+    /// shut down.
+    pub fn is_live(&self) -> bool {
+        !self.data.is_denylisted(&self.node_data.identifier)
+    }
+
     pub fn client(&self) -> &'a Client {
         let handle = self.node_data.client_sender.actor_handle();
         &self.data.get(&handle).client

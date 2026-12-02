@@ -199,7 +199,7 @@ fn test_far_horizon_stale_node_shutdown() {
     // is_denylisted checks that the node sent an EpochSyncDataReset shutdown
     // signal, which the test loop captures by denylisting the node's identifier.
     assert!(
-        env.test_loop.is_denylisted(&restart_id),
+        env.test_loop.data.is_denylisted(&restart_id),
         "stale node should have been denylisted via EpochSyncDataReset shutdown signal"
     );
     assert_execution_kept_up(&env);
@@ -234,7 +234,7 @@ fn test_far_horizon_stale_node_shutdown_one_epoch_past_horizon() {
     env.node_runner(1).run_for_number_of_blocks(5);
 
     assert!(
-        env.test_loop.is_denylisted(&restart_id),
+        env.test_loop.data.is_denylisted(&restart_id),
         "a node one epoch past the horizon should still reset its store"
     );
     assert_execution_kept_up(&env);
@@ -594,7 +594,7 @@ fn test_far_horizon_restart_after_long_downtime() {
     // is_denylisted checks that the node sent an EpochSyncDataReset shutdown
     // signal, which the test loop captures by denylisting the node's identifier.
     assert!(
-        env.test_loop.is_denylisted(restart_id),
+        env.test_loop.data.is_denylisted(restart_id),
         "node should have been denylisted via EpochSyncDataReset after long downtime"
     );
     assert_execution_kept_up(&env);
@@ -869,7 +869,7 @@ fn test_far_horizon_stale_sync_hash_detection() {
     // triggers EpochSyncDataReset.
     env.node_runner(0).run_for_number_of_blocks(epoch_length as usize);
 
-    assert!(env.test_loop.is_denylisted("new_node"));
+    assert!(env.test_loop.data.is_denylisted("new_node"));
 
     // Verify the chain advanced past the detection threshold. The syncing node
     // verifies those heights from the blocks the validators relay to it.

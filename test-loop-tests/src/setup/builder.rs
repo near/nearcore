@@ -569,7 +569,7 @@ impl TestLoopBuilder {
     ) -> (TestLoopV2, SharedState) {
         let unreachable_actor_sender =
             self.test_loop.data.register_actor("UnreachableActor", UnreachableActor {}, None);
-        self.test_loop.event_denylist().lock().push("UnreachableActor".to_string());
+        self.test_loop.data.denylist().lock().insert("UnreachableActor".to_string());
 
         let upgrade_schedule = self
             .upgrade_schedule
