@@ -139,23 +139,34 @@ pub(super) fn check_key_values(
     key_values: StatePartKeyValues,
 ) -> Result<CheckedKeyValues, StatePartError> {
     let (boundary_nodes, keys, values) = key_values.into_parts()?;
+    // Like a trie node part, a valid part has nothing that applying it does not use.
+    let mut value_has_key = vec![false; values.len()];
+    for (_, value_index) in &keys {
+        value_has_key[*value_index] = true;
+    }
+    if value_has_key.contains(&false) {
+        return Err(StatePartError::Invalid("the part has a value that no key has"));
+    }
     let value_refs: Vec<ValueRef> = values.iter().map(|value| ValueRef::new(value)).collect();
     let mut checked = CheckedKeyValues { nodes: vec![], keys, values, value_refs };
     if state_root == &Trie::EMPTY_ROOT {
-        if !checked.keys.is_empty() {
-            return Err(StatePartError::Invalid("the trie is empty, but the part has keys"));
+        if !checked.keys.is_empty() || !boundary_nodes.is_empty() {
+            return Err(StatePartError::Invalid("the trie is empty, but the part is not"));
         }
         return Ok(checked);
     }
+    let num_boundary_nodes = boundary_nodes.len();
     let boundary_nodes: HashMap<CryptoHash, TrieValue> =
         boundary_nodes.into_iter().map(|node| (hash(&node), node)).collect();
-    let boundary_trie = Trie::new(
-        Arc::new(TrieMemoryPartialStorage::<false>::new(boundary_nodes.clone())),
-        *state_root,
-        None,
-    );
+    let boundary_storage = Arc::new(TrieMemoryPartialStorage::<true>::new(boundary_nodes.clone()));
+    let boundary_trie = Trie::new(Arc::clone(&boundary_storage) as _, *state_root, None);
     let begin = boundary_trie.find_state_part_boundary(part_id.index, part_id.total)?;
     let end = boundary_trie.find_state_part_boundary(part_id.index + 1, part_id.total)?;
+    // The boundary nodes are the nodes that finding the boundaries reads. The check below reads
+    // only nodes on the paths to the boundaries, which finding them reads too.
+    if boundary_storage.visited_nodes.len() != num_boundary_nodes {
+        return Err(StatePartError::Invalid("the part has boundary nodes that it does not need"));
+    }
     let Some(begin) = begin else {
         // The part starts past the last key of the trie, so it is empty.
         if !checked.keys.is_empty() {

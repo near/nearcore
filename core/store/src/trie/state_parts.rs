@@ -657,6 +657,7 @@ mod tests {
     use super::*;
     use crate::MissingTrieValue;
     use crate::MissingTrieValueContext;
+    use crate::ShardTries;
     use crate::adapter::StoreUpdateAdapter;
     use crate::test_utils::{
         TestTriesBuilder, gen_changes, gen_larger_changes, simplify_changes, test_populate_trie,
@@ -667,6 +668,7 @@ mod tests {
     use assert_matches::assert_matches;
     use near_primitives::hash::{CryptoHash, hash};
     use near_primitives::shard_layout::ShardUId;
+    use near_primitives::state_part::StatePartKeyEntry;
     use near_primitives::trie_key::TrieKey;
     use rand::Rng;
     use rand::prelude::ThreadRng;
@@ -1425,6 +1427,355 @@ mod tests {
             if let Ok(applied) = applied {
                 assert!(rebuilt.is_ok());
                 assert_same_apply_result(&applied, expected_apply);
+            }
+        }
+    }
+
+    /// Key-value pairs of tries with the shapes that part boundaries and the checks of
+    /// key-value parts handle differently.
+    fn structured_tries() -> Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)> {
+        let value = |index: u8| format!("value {index}").into_bytes();
+        let long_shared_prefix = (0..20)
+            .map(|index| {
+                let mut key = vec![0xab; 1500];
+                key.push(index);
+                (key, value(index))
+            })
+            .collect();
+        // Keys that differ only in the last nibble, or only in the nibble before it.
+        let last_nibbles = (0..16)
+            .flat_map(|index| {
+                [(vec![5, 0x10 | index], value(index)), (vec![6, index << 4], value(index))]
+            })
+            .collect();
+        // Values that flat storage keeps by reference, values that many keys have, empty values.
+        let values = (0..30)
+            .map(|index| {
+                let value = match index % 3 {
+                    0 => vec![7; 5000],
+                    1 => vec![1, 2, 3],
+                    _ => vec![],
+                };
+                (vec![index, index], value)
+            })
+            .collect();
+        let contract_code = ["a.near", "alice.near", "b.near", "bob.near", "c.near"]
+            .into_iter()
+            .map(|account_id| {
+                let key = TrieKey::ContractCode { account_id: account_id.parse().unwrap() };
+                (key.to_vec(), account_id.as_bytes().repeat(50))
+            })
+            .collect();
+        // All keys of up to three bytes from four bytes, so branches are full and have values.
+        let alphabet = [0x00, 0x0f, 0xf0, 0xff];
+        let mut dense = vec![vec![]];
+        let mut dense_keys = vec![];
+        for _ in 0..3 {
+            dense = dense
+                .iter()
+                .flat_map(|key: &Vec<u8>| {
+                    alphabet.iter().map(move |byte| [&key[..], &[*byte]].concat())
+                })
+                .collect();
+            dense_keys.extend(dense.clone());
+        }
+        dense_keys.sort();
+        let dense = dense_keys.into_iter().map(|key| (key, value(7))).collect();
+        vec![
+            ("single key", vec![(vec![0x10], value(0))]),
+            ("single long key", vec![(vec![0xab; 2000], value(0))]),
+            // Each key is a prefix of the next one.
+            ("prefix chain", (1..=12).map(|len| ((1..=len).collect(), value(len))).collect()),
+            ("long shared prefix", long_shared_prefix),
+            ("last nibbles", last_nibbles),
+            ("values", values),
+            ("contract code", contract_code),
+            ("dense", dense),
+        ]
+    }
+
+    /// Returns tries with flat storage that hold the given key-value pairs, and their root.
+    fn trie_with_flat_storage(items: &[(Vec<u8>, Vec<u8>)]) -> (ShardTries, StateRoot) {
+        let tries = TestTriesBuilder::new().with_flat_storage(true).build();
+        let shard_uid = ShardUId::single_shard();
+        let changes: Vec<_> =
+            items.iter().map(|(key, value)| (key.clone(), Some(value.clone()))).collect();
+        let state_root = test_populate_trie(&tries, &Trie::EMPTY_ROOT, shard_uid, changes.clone());
+        let flat_changes = changes
+            .into_iter()
+            .map(|(key, value)| (key, value.map(|value| FlatStateValue::on_disk(&value))));
+        let mut store_update = tries.store_update();
+        FlatStateChanges::from(flat_changes)
+            .apply_to_flat_state(&mut store_update.flat_store_update(), shard_uid);
+        store_update.commit();
+        (tries, state_root)
+    }
+
+    /// A state part made by an honest node, in both formats.
+    struct HonestPart {
+        part_id: StatePartId,
+        key_values: StatePartKeyValues,
+        trie_nodes: PartialState,
+        apply_result: ApplyStatePartResult,
+    }
+
+    fn honest_part(tries: &ShardTries, state_root: &StateRoot, part_id: StatePartId) -> HonestPart {
+        let shard_uid = ShardUId::single_shard();
+        let trie = tries.get_view_trie_for_shard(shard_uid, *state_root);
+        let flat_trie = tries.get_trie_with_block_hash_for_shard(
+            shard_uid,
+            *state_root,
+            &CryptoHash::default(),
+            true,
+        );
+        let trie_nodes = trie.get_trie_nodes_for_part_without_flat_storage(part_id).unwrap();
+        let key_values =
+            flat_trie.get_state_part_key_values_with_flat_storage(part_id, &trie).unwrap();
+        let apply_result = Trie::apply_state_part(state_root, part_id, trie_nodes.clone());
+        HonestPart { part_id, key_values, trie_nodes, apply_result }
+    }
+
+    /// Ways a malicious peer can change a key-value state part, each with whether the receiver
+    /// must reject the changed part. `outside_keys` are keys of the trie outside the part.
+    fn tampered_key_values(
+        honest: &HonestPart,
+        outside_keys: &[Vec<u8>],
+    ) -> Vec<(String, StatePartKeyValues, bool)> {
+        let (nodes, items) = honest.key_values.clone().into_items().unwrap();
+        let mut tampered = vec![];
+        let mut must_fail =
+            |name: String, nodes: &[TrieValue], items: Vec<(Vec<u8>, TrieValue)>| {
+                tampered.push((name, StatePartKeyValues::new(nodes.to_vec(), items), true));
+            };
+        // About 20 positions of each kind, so that big parts stay fast.
+        let step = (items.len() / 20).max(1);
+        for index in (0..items.len()).step_by(step) {
+            let mut changed = items.clone();
+            changed.remove(index);
+            must_fail(format!("dropped key {index}"), &nodes, changed);
+            let value = &items[index].1;
+            let longer_value = [&value[..], &[0]].concat();
+            for (name, new_value) in
+                [("longer", longer_value), ("empty", vec![]), ("other", b"other".to_vec())]
+            {
+                if new_value[..] != value[..] {
+                    let mut changed = items.clone();
+                    changed[index].1 = new_value.into();
+                    must_fail(format!("{name} value of key {index}"), &nodes, changed);
+                }
+            }
+            // No key lies between a key and the key with a zero byte appended.
+            let key = &items[index].0;
+            let added_keys = [
+                ("added key after", [&key[..], &[0]].concat()),
+                ("added prefix of", key[..key.len().saturating_sub(1)].to_vec()),
+            ];
+            for (name, added_key) in added_keys {
+                if let Some(changed) = with_key(&items, added_key, value.clone()) {
+                    must_fail(format!("{name} key {index}"), &nodes, changed);
+                }
+            }
+        }
+        for key in outside_keys {
+            let value = TrieValue::from(&b"outside"[..]);
+            if let Some(changed) = with_key(&items, key.clone(), value) {
+                must_fail(format!("added key {key:?} outside the part"), &nodes, changed);
+            }
+        }
+        let step = (nodes.len() / 20).max(1);
+        for index in (0..nodes.len()).step_by(step) {
+            let mut changed = nodes.clone();
+            changed.remove(index);
+            must_fail(format!("dropped boundary node {index}"), &changed, items.clone());
+            let mut changed = nodes.clone();
+            changed.push(nodes[index].clone());
+            must_fail(format!("repeated boundary node {index}"), &changed, items.clone());
+        }
+        let PartialState::TrieValues(part_nodes) = &honest.trie_nodes;
+        if let Some(node) = part_nodes.iter().find(|node| !nodes.contains(node)) {
+            let mut changed = nodes.clone();
+            changed.push(node.clone());
+            must_fail("added node of the part".to_string(), &changed, items.clone());
+        }
+        let junk = [&nodes[..], &[TrieValue::from(&b"junk"[..])]].concat();
+        must_fail("added junk node".to_string(), &junk, items.clone());
+        if !nodes.is_empty() || !items.is_empty() {
+            must_fail("empty part".to_string(), &[], vec![]);
+        }
+
+        let mut unused_value = honest.key_values.clone();
+        unused_value.values.push(TrieValue::from(&b"unused"[..]));
+        tampered.push(("unused value".to_string(), unused_value, true));
+        if !honest.key_values.keys.is_empty() {
+            // A copy of a value writes the same, but leaves the original unused if no other key
+            // has it.
+            let mut copied_value = honest.key_values.clone();
+            let index = copied_value.keys[0].value_index as usize;
+            copied_value.values.push(copied_value.values[index].clone());
+            copied_value.keys[0].value_index = (copied_value.values.len() - 1) as u32;
+            tampered.push(("copied value".to_string(), copied_value, false));
+            // A key that equals the previous key.
+            let mut repeated_key = honest.key_values.clone();
+            let entry = &repeated_key.keys[0];
+            let key_len = entry.shared_prefix_len as usize + entry.suffix.len();
+            let shared_prefix_len = key_len.min(u16::MAX.into());
+            let (_, first_key) =
+                items.first().map(|(key, _)| key.split_at(shared_prefix_len)).unwrap();
+            let repeated = StatePartKeyEntry {
+                shared_prefix_len: shared_prefix_len as u16,
+                suffix: first_key.to_vec(),
+                value_index: entry.value_index,
+            };
+            repeated_key.keys.insert(1, repeated);
+            tampered.push(("repeated key".to_string(), repeated_key, true));
+        }
+        tampered
+    }
+
+    /// Returns `items` with `key` added in order, or `None` if `items` has the key.
+    fn with_key(
+        items: &[(Vec<u8>, TrieValue)],
+        key: Vec<u8>,
+        value: TrieValue,
+    ) -> Option<Vec<(Vec<u8>, TrieValue)>> {
+        let index = items.binary_search_by(|(item_key, _)| item_key.cmp(&key)).err()?;
+        let mut items = items.to_vec();
+        items.insert(index, (key, value));
+        Some(items)
+    }
+
+    /// Checks that the receiver rejects `key_values` for part `part_id` of `state_root`, or
+    /// writes the same as for `expected`, the honest part `part_id`.
+    fn check_key_values_part(
+        name: &str,
+        state_root: &StateRoot,
+        part_id: StatePartId,
+        key_values: &StatePartKeyValues,
+        must_fail: bool,
+        expected: &HonestPart,
+    ) {
+        let part = StatePart::from_key_values(key_values, 1);
+        let validated = Trie::validate_state_part_of_any_version(state_root, part_id, &part);
+        let applied = Trie::apply_state_part_of_any_version(state_root, part_id, &part);
+        assert_eq!(validated.is_ok(), applied.is_ok(), "{name}");
+        assert!(!must_fail || validated.is_err(), "{name}: the part is valid");
+        if let Ok(applied) = applied {
+            let expected = &expected.apply_result;
+            assert_eq!(applied.trie_changes, expected.trie_changes, "{name}");
+            assert_eq!(applied.flat_state_delta, expected.flat_state_delta, "{name}");
+            let code_hashes = |result: &ApplyStatePartResult| -> Vec<CryptoHash> {
+                result.contract_codes.iter().map(|code| *code.hash()).collect()
+            };
+            assert_eq!(code_hashes(&applied), code_hashes(expected), "{name}");
+        }
+        // Rebuilding the trie nodes drops nodes and keys that the part does not need, so it
+        // accepts more changes, but must return the trie nodes of the part.
+        if let Ok(trie_nodes) = Trie::state_part_to_partial_state(state_root, part_id, &part) {
+            assert_eq!(trie_nodes, expected.trie_nodes, "{name}");
+        }
+    }
+
+    /// Changes each key-value part of tries of many shapes, split into up to more parts than
+    /// keys, in the ways a malicious peer could. The receiver must reject the changed part, or
+    /// write the same as for the original part.
+    #[test]
+    fn tampered_key_value_parts_of_structured_tries() {
+        let wrong_root = hash(b"wrong root");
+        for (trie_name, items) in structured_tries() {
+            let (tries, state_root) = trie_with_flat_storage(&items);
+            let num_keys = items.len() as u64;
+            let mut all_num_parts = vec![1, 2, 3, 5, 8, num_keys / 2 + 1, num_keys + 2];
+            all_num_parts.sort();
+            all_num_parts.dedup();
+            for num_parts in all_num_parts {
+                let parts: Vec<HonestPart> = (0..num_parts)
+                    .map(|index| {
+                        honest_part(&tries, &state_root, StatePartId::new(index, num_parts))
+                    })
+                    .collect();
+                for honest in &parts {
+                    let part_id = honest.part_id;
+                    let index = part_id.index;
+                    let name = format!("{trie_name}, part {index} of {num_parts}");
+                    check_key_values_part(
+                        &name,
+                        &state_root,
+                        part_id,
+                        &honest.key_values,
+                        false,
+                        honest,
+                    );
+                    Trie::validate_state_part_of_any_version(
+                        &state_root,
+                        part_id,
+                        &StatePart::from_key_values(&honest.key_values, 1),
+                    )
+                    .unwrap();
+                    // The last key before the part and the first key after it.
+                    let (_, keys) = honest.key_values.clone().into_items().unwrap();
+                    let keys: Vec<Vec<u8>> = keys.into_iter().map(|(key, _)| key).collect();
+                    let outside_keys: Vec<Vec<u8>> = [
+                        items
+                            .iter()
+                            .map(|(key, _)| key)
+                            .filter(|key| keys.first().is_none_or(|first| *key < first))
+                            .max(),
+                        items
+                            .iter()
+                            .map(|(key, _)| key)
+                            .filter(|key| keys.last().is_none_or(|last| *key > last))
+                            .min(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|key| !keys.contains(key))
+                    .cloned()
+                    .collect();
+                    for (variant, key_values, must_fail) in
+                        tampered_key_values(honest, &outside_keys)
+                    {
+                        let name = format!("{name}, {variant}");
+                        check_key_values_part(
+                            &name,
+                            &state_root,
+                            part_id,
+                            &key_values,
+                            must_fail,
+                            honest,
+                        );
+                    }
+                    // The part for other part ids. Parts past the last key can be the same.
+                    for other in &parts {
+                        let must_fail = other.key_values != honest.key_values;
+                        let name = format!("{name} as part {} of {num_parts}", other.part_id.index);
+                        check_key_values_part(
+                            &name,
+                            &state_root,
+                            other.part_id,
+                            &honest.key_values,
+                            must_fail,
+                            other,
+                        );
+                    }
+                    let more_parts = StatePartId::new(part_id.index, num_parts + 1);
+                    let other = honest_part(&tries, &state_root, more_parts);
+                    let must_fail = other.key_values != honest.key_values;
+                    let name = format!("{name} as part {index} of {}", num_parts + 1);
+                    check_key_values_part(
+                        &name,
+                        &state_root,
+                        more_parts,
+                        &honest.key_values,
+                        must_fail,
+                        &other,
+                    );
+                    let part = StatePart::from_key_values(&honest.key_values, 1);
+                    assert!(
+                        Trie::validate_state_part_of_any_version(&wrong_root, part_id, &part)
+                            .is_err(),
+                        "{name} for a wrong root"
+                    );
+                }
             }
         }
     }

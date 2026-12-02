@@ -270,12 +270,13 @@ to the boundaries. A part comes in one of these formats:
   from its run of sorted keys, bottom-up in one pass
   (`core/store/src/trie/state_parts/key_values.rs`), and compares the subtree
   hash with the child hash in the parent. A boundary node's value inside the
-  part must be the next key. Applying the part writes the same trie nodes,
-  values and flat state as the `V1` part. Each trie node and each distinct
-  value is hashed once, and there is no lookup of nodes by hash outside the
-  boundary nodes, so checking and applying a `V2` part costs less than a `V1`
-  part. Half of the bytes of a `V1` part are child hashes, which do not
-  compress, so a `V2` part is about 3x smaller.
+  part must be the next key. As for a `V1` part, the receiver rejects a part
+  with boundary nodes or values it does not need. Applying the part writes the
+  same trie nodes, values and flat state as the `V1` part. Each trie node and
+  each distinct value is hashed once, and there is no lookup of nodes by hash
+  outside the boundary nodes, so checking and applying a `V2` part costs less
+  than a `V1` part. Half of the bytes of a `V1` part are child hashes, which do
+  not compress, so a `V2` part is about 3x smaller.
   A node creates `V2` parts for a sync hash whose epoch has the protocol
   version of this feature, so every node that can request them can read them.
   A node accepts `V2` parts only for such a sync hash, and `V1` parts for any.
