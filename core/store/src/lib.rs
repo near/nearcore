@@ -1,5 +1,6 @@
 pub use crate::columns::{DBCol, GcPolicy};
 pub use crate::config::{Mode, StoreConfig};
+pub use crate::contract_code_cache::ContractCodeCache;
 pub use crate::db::{
     CHUNK_TAIL_KEY, COLD_HEAD_KEY, FINAL_HEAD_KEY, FORK_TAIL_KEY, GENESIS_STATE_ROOTS_KEY,
     HEAD_KEY, HEADER_HEAD_KEY, LARGEST_TARGET_HEIGHT_KEY, LATEST_KNOWN_KEY, STATE_SNAPSHOT_KEY,
@@ -33,6 +34,8 @@ pub mod archive;
 mod columns;
 pub mod config;
 pub mod contract;
+#[cfg_attr(windows, path = "contract_code_cache_disabled.rs")]
+mod contract_code_cache;
 pub mod db;
 mod deserialized_column;
 pub mod flat;

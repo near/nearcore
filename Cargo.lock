@@ -4993,6 +4993,7 @@ dependencies = [
  "itoa",
  "lru 0.18.2",
  "near-async",
+ "near-cache",
  "near-chain",
  "near-chain-configs",
  "near-chain-primitives",
