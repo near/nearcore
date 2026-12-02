@@ -12,7 +12,7 @@ use near_chain::spice::all_stake_fallback::{
 use near_chain_configs::Genesis;
 use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
 use near_o11y::testonly::init_test_logger;
-use near_primitives::block::BlockHeader;
+use near_primitives::block::{Block, BlockHeader};
 use near_primitives::block_body::SpiceCoreStatement;
 use near_primitives::epoch_manager::EpochConfigStore;
 use near_primitives::gas::Gas;
@@ -159,6 +159,33 @@ fn chunks_certified_via_fallback(node: &TestLoopNode, header: &BlockHeader) -> u
         }
     }
     fallback_certified_chunks
+}
+
+/// How many chunks `block` carries the execution result of with no endorsement for them, so that
+/// only endorsements already on chain certified them. Fallback-only chunks don't count: they
+/// certify on all stake from the start.
+fn chunks_certified_on_chain_endorsements_alone(node: &TestLoopNode, block: &Block) -> usize {
+    let client = node.client();
+    let statements = block.spice_core_statements();
+    let endorsed_chunks: HashSet<&SpiceChunkId> = statements
+        .iter()
+        .filter(|statement| matches!(statement, SpiceCoreStatement::Endorsement(_)))
+        .map(|statement| statement.chunk_id())
+        .collect();
+    statements
+        .iter()
+        .filter_map(|statement| match statement {
+            SpiceCoreStatement::ChunkExecutionResult { chunk_id, .. } => Some(chunk_id),
+            SpiceCoreStatement::Endorsement(_) => None,
+        })
+        .filter(|chunk_id| !endorsed_chunks.contains(chunk_id))
+        .filter(|chunk_id| {
+            let chunk_block =
+                client.chain.chain_store().get_block_header(&chunk_id.block_hash).unwrap();
+            !is_fallback_only_chunk(client.epoch_manager.as_ref(), &chunk_block, chunk_id.shard_id)
+                .unwrap()
+        })
+        .count()
 }
 
 /// Runs until the certified frontier moves four blocks past where it is, asserts the new
@@ -667,31 +694,10 @@ fn slow_test_spice_all_stake_fallback_certifies_when_window_opens_without_new_en
     // Check: some block carries the execution result of a chunk that is not fallback-only, with no
     // endorsement for that chunk. Only endorsements already on chain certified it.
     let node = env.node(1);
-    let client = node.client();
-    let chain_store = client.chain.chain_store();
+    let chain_store = node.client().chain.chain_store();
     let certified_on_chain_endorsements_alone = (killed_at + 1..=node.head().height)
         .filter_map(|height| chain_store.get_block_hash_by_height(height).ok())
-        .map(|hash| chain_store.get_block(&hash).unwrap())
-        .any(|block| {
-            let statements = block.spice_core_statements();
-            statements.iter().any(|statement| {
-                let SpiceCoreStatement::ChunkExecutionResult { chunk_id, .. } = statement else {
-                    return false;
-                };
-                let chunk_block = chain_store.get_block_header(&chunk_id.block_hash).unwrap();
-                let fallback_only = is_fallback_only_chunk(
-                    client.epoch_manager.as_ref(),
-                    &chunk_block,
-                    chunk_id.shard_id,
-                )
-                .unwrap();
-                !fallback_only
-                    && statements.iter().all(|other| {
-                        !matches!(other, SpiceCoreStatement::Endorsement(_))
-                            || other.chunk_id() != chunk_id
-                    })
-            })
-        });
+        .any(|hash| chunks_certified_on_chain_endorsements_alone(&node, &node.block(hash)) > 0);
     assert!(
         certified_on_chain_endorsements_alone,
         "no chunk certified on endorsements already on chain"
