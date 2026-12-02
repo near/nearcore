@@ -253,7 +253,7 @@ impl ReplayController {
                 shard_id,
                 replay_output.outgoing_receipts,
             );
-            let _ = store_update.commit();
+            store_update.commit();
         }
 
         Ok(ReplayBlockOutput::Replayed(block, total_gas_burnt))
@@ -494,7 +494,7 @@ impl ReplayController {
             self.epoch_manager.as_ref(),
             &mut store_update,
         )?;
-        let _ = store_update.commit();
+        store_update.commit();
         Ok(())
     }
 }

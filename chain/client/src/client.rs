@@ -1668,7 +1668,6 @@ impl Client {
             partial_chunk
         };
 
-        // TODO(#10569) We would like a proper error handling here instead of `expect`.
         persist_chunk(Arc::new(filtered_partial_chunk), shard_chunk, self.chain.mut_chain_store());
         // We're marking chunk as accepted.
         self.chain.blocks_with_missing_chunks.accept_chunk(&chunk_header.chunk_hash());
@@ -2512,8 +2511,6 @@ impl Client {
             // note that iterate_state_sync_infos() collects everything into a Vec, so we're not
             // actually writing to the DB while actively iterating this column
             update.add_state_sync_info(StateSyncInfo::V1(state_sync_info.clone()));
-            // TODO: would be nice to be able to propagate context up the call stack so we can just log
-            // once at the top with all the info. Otherwise this error will look very cryptic
             update.commit();
         }
         Ok(state_sync_info.sync_hash)
