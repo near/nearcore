@@ -129,7 +129,7 @@ impl FlatStorageInner {
             first_height.map(|height| height - flat_head.height),
         );
         if blocks.len() >= Self::HOPS_LIMIT {
-            tracing::debug!(
+            tracing::warn!(
                 target: "chain",
                 shard_id = %self.shard_uid.shard_id(),
                 flat_head_height = flat_head.height,
@@ -159,7 +159,7 @@ impl FlatStorageInner {
 
         let cached_changes_size_bytes = bytesize::ByteSize(cached_changes_size);
         if cached_changes_size_bytes >= Self::CACHED_CHANGES_SIZE_LIMIT {
-            tracing::debug!(
+            tracing::warn!(
                 target: "chain",
                 shard_id = %self.shard_uid.shard_id(),
                 flat_head_height = self.flat_head.height,

@@ -3014,7 +3014,7 @@ impl Chain {
                         blocks_catch_up_state.done_blocks.push(queued_block);
                     }
                     Err(err) => {
-                        tracing::debug!(target: "chain", ?err, "error processing block during catch up, retrying");
+                        tracing::warn!(target: "chain", ?err, "error processing block during catch up, retrying");
                         blocks_catch_up_state.pending_blocks.push(queued_block);
                     }
                 }

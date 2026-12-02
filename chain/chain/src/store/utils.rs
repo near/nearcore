@@ -191,7 +191,7 @@ fn validity_period_validate_is_ancestor(
     level = "trace",
     target = "chain",
     skip_all,
-    fields(?target_shard_id, ?block_hash, last_chunk_height_included),
+    fields(?target_shard_id, ?block_hash, last_chunk_height_included = last_chunk_height_included),
 )]
 pub fn get_incoming_receipts_for_shard(
     chain_store: &ChainStoreAdapter,
