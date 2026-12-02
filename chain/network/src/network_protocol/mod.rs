@@ -71,6 +71,7 @@ use near_primitives::types::{BlockHeight, ShardId};
 use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::views::FinalExecutionOutcomeView;
 use near_schema_checker_lib::ProtocolSchema;
+use opentelemetry::trace::SpanContext;
 use protobuf::Message as _;
 use std::collections::HashSet;
 use std::fmt;
@@ -96,34 +97,6 @@ pub enum Encoding {
     Borsh,
 }
 
-/// Frames of a serialized `PeerMessage`. A single frame is sent as its length (`u32`, little endian)
-/// followed by its bytes.
-///
-/// A protobuf-encoded message is sent as a single frame, without a header. Every borsh-encoded
-/// message is sent as two frames: the header (`PeerMessageHeader`) and the body (`PeerMessage`).
-/// The receiver reads the header first and decides what to do with the body (e.g. enforces the
-/// size limit of the message kind) before reading it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PeerMessageFrames {
-    pub encoding: Encoding,
-    /// Header of a borsh-encoded message, `None` for a protobuf-encoded message.
-    pub header: Option<Vec<u8>>,
-    /// The protobuf-encoded message, or the borsh-encoded body.
-    pub body: Vec<u8>,
-}
-
-impl PeerMessageFrames {
-    /// Frames of a protobuf-encoded message.
-    pub fn proto(body: Vec<u8>) -> Self {
-        Self { encoding: Encoding::Proto, header: None, body }
-    }
-
-    /// Total size of the frames, without their lengths.
-    pub fn len(&self) -> usize {
-        self.header.as_ref().map_or(0, Vec::len) + self.body.len()
-    }
-}
-
 /// Header of a borsh-encoded message, sent as a separate frame before the body.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 #[borsh(use_discriminant = true)]
@@ -143,16 +116,20 @@ impl PeerMessageHeader {
         Self::V1(PeerMessageHeaderV1 { kind, trace_context })
     }
 
-    pub(crate) fn kind(&self) -> PeerMessageKind {
+    pub fn kind(&self) -> PeerMessageKind {
         match self {
             Self::V1(header) => header.kind,
         }
     }
 
-    pub(crate) fn trace_context(&self) -> Option<&TraceContext> {
+    pub fn trace_context(&self) -> Option<&TraceContext> {
         match self {
             Self::V1(header) => header.trace_context.as_ref(),
         }
+    }
+
+    pub fn span_context(&self) -> Option<SpanContext> {
+        self.trace_context().map(TraceContext::span_context)
     }
 }
 
@@ -654,57 +631,47 @@ pub enum ParsePeerMessageError {
 }
 
 impl PeerMessage {
-    /// Serializes a message using `encoding`.
+    /// Serializes a message using `encoding`. Returns the serialized header of a borsh-encoded
+    /// message (`None` for a protobuf-encoded message) and the serialized message.
     /// Both encodings carry the current Span's context: protobuf messages in the message itself,
     /// borsh messages in the header.
-    pub(crate) fn serialize_with_encoding(&self, encoding: Encoding) -> PeerMessageFrames {
+    /// Fails if a borsh-encoded message can't be serialized.
+    pub(crate) fn serialize_with_encoding(
+        &self,
+        encoding: Encoding,
+    ) -> io::Result<(Option<Vec<u8>>, Vec<u8>)> {
         match encoding {
             Encoding::Proto => {
                 let mut msg = proto::PeerMessage::from(self);
                 let cx = Span::current().context();
                 msg.trace_context = inject_trace_context(&cx);
-                PeerMessageFrames::proto(msg.write_to_bytes().unwrap())
+                Ok((None, msg.write_to_bytes().unwrap()))
             }
             Encoding::Borsh => {
                 let trace_context = TraceContext::from_context(&Span::current().context());
-                let header =
-                    borsh::to_vec(&PeerMessageHeader::new(self.kind(), trace_context)).unwrap();
-                PeerMessageFrames {
-                    encoding: Encoding::Borsh,
-                    header: Some(header),
-                    body: borsh::to_vec(self).unwrap(),
-                }
+                let header = PeerMessageHeader::new(self.kind(), trace_context);
+                Ok((Some(borsh::to_vec(&header)?), borsh::to_vec(self)?))
             }
         }
     }
 
-    /// Deserializes a message from its frames, also returning the parsed borsh header, if any.
-    pub(crate) fn deserialize_frames(
-        frames: &PeerMessageFrames,
-    ) -> Result<(Option<PeerMessageHeader>, PeerMessage), ParsePeerMessageError> {
-        let span = tracing::trace_span!(target: "network", "deserialize").entered();
-        match frames.encoding {
-            Encoding::Proto => {
-                let proto_msg: proto::PeerMessage =
-                    proto::PeerMessage::parse_from_bytes(&frames.body)
-                        .map_err(ParsePeerMessageError::ProtoDecode)?;
-                if let Ok(extracted_span_context) = extract_span_context(&proto_msg.trace_context) {
-                    span.clone().or_current().add_link(extracted_span_context);
-                }
-                let msg =
-                    (&proto_msg).try_into().map_err(|err| ParsePeerMessageError::ProtoConv(err))?;
-                Ok((None, msg))
-            }
-            Encoding::Borsh => {
-                let header =
-                    frames.header.as_deref().map(PeerMessageHeader::try_from_slice).transpose()?;
-                if let Some(span_context) = header.as_ref().and_then(|h| h.trace_context()) {
-                    span.clone().or_current().add_link(span_context.span_context());
-                }
-                let msg = PeerMessage::try_from_slice(&frames.body)?;
-                Ok((header, msg))
-            }
-        }
+    /// Deserialize a message serialized with protobuf. Returns the message with the
+    /// context of the sender's span, if the message carries one.
+    pub(crate) fn deserialize_proto(
+        body: &[u8],
+    ) -> Result<(PeerMessage, Option<SpanContext>), ParsePeerMessageError> {
+        let _span = tracing::trace_span!(target: "network", "deserialize").entered();
+        let proto_msg: proto::PeerMessage = proto::PeerMessage::parse_from_bytes(body)
+            .map_err(ParsePeerMessageError::ProtoDecode)?;
+        let span_context = extract_span_context(&proto_msg.trace_context).ok();
+        let msg = (&proto_msg).try_into().map_err(|err| ParsePeerMessageError::ProtoConv(err))?;
+        Ok((msg, span_context))
+    }
+
+    /// Deserialize a message serialized with borsh.
+    pub(crate) fn deserialize_borsh(body: &[u8]) -> Result<PeerMessage, ParsePeerMessageError> {
+        let _span = tracing::trace_span!(target: "network", "deserialize").entered();
+        Ok(PeerMessage::try_from_slice(body)?)
     }
 
     pub(crate) fn msg_variant(&self) -> &'static str {

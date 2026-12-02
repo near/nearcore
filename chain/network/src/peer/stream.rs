@@ -1,16 +1,19 @@
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
-use crate::network_protocol::{Encoding, PeerMessageFrames, PeerMessageHeader, PeerMessageKind};
+use crate::network_protocol::{Encoding, PeerMessage, PeerMessageHeader, PeerMessageKind};
+use crate::peer::tracker::Tracker;
 use crate::peer_manager::connection;
 use crate::recv_permit::RecvMessagePermit;
 use crate::stats::metrics;
 use crate::tcp;
 use borsh::BorshDeserialize;
 use bytesize::{KIB, MIB};
-use itertools::Itertools;
 use near_async::futures::{FutureSpawner, FutureSpawnerExt};
 use near_async::messaging::{AsyncSender, Sender};
+use near_async::time;
 use near_o11y::log_assert_fail;
 use near_o11y::metrics::Histogram;
+use opentelemetry::trace::SpanContext;
+use parking_lot::Mutex;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -18,6 +21,7 @@ use std::sync::atomic::Ordering;
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::Semaphore;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 /// Maximum size of network message in encoded format.
 /// We encode length as `u32`, and therefore maximum size can't be larger than `u32::MAX`.
@@ -55,7 +59,7 @@ pub(crate) enum RecvError {
     NetworkProtocolViolation(#[from] NetworkProtocolViolation),
 }
 
-/// Violations of the wire format by the peer, see `FramedStream::run_recv_loop`.
+/// Violations of the wire format by the peer, see `PeerStream::run_recv_loop`.
 #[derive(thiserror::Error, Debug)]
 pub(crate) enum NetworkProtocolViolation {
     #[error("message too large: got {got_bytes}B, want <={want_max_bytes}B")]
@@ -64,50 +68,59 @@ pub(crate) enum NetworkProtocolViolation {
     FrameTooLarge { got_bytes: usize, want_max_bytes: usize },
     #[error("invalid header: {0}")]
     InvalidHeader(#[source] std::io::Error),
-    #[error("missing header for a {0:?} message")]
-    MissingHeader(PeerMessageKind),
+    #[error("invalid body of a {kind:?} message: {err}")]
+    InvalidBody {
+        kind: PeerMessageKind,
+        #[source]
+        err: crate::network_protocol::ParsePeerMessageError,
+    },
     #[error("header kind {header:?} doesn't match the body kind {body:?}")]
     KindMismatch { header: PeerMessageKind, body: PeerMessageKind },
     #[error("body of a {kind:?} message too large: got {got_bytes}B, want <={want_max_bytes}B")]
     BodyTooLarge { kind: PeerMessageKind, got_bytes: usize, want_max_bytes: usize },
 }
 
-pub(crate) struct Frame {
-    pub message: PeerMessageFrames,
-    _permit: Option<OutgoingPermit>,
+/// A message to send to the peer, see `PeerStream::run_send_loop`.
+pub(crate) struct OutgoingMessage {
+    /// Serialized header of a borsh-encoded message, `None` for a protobuf-encoded message.
+    pub header: Option<Vec<u8>>,
+    /// The protobuf-encoded message, or the body of a borsh-encoded message.
+    pub body: Vec<u8>,
+    /// Capacity reserved in the global outgoing-queue limiter, released once the message is
+    /// written.
+    pub _permit: OutgoingPermit,
 }
 
-impl Frame {
-    pub fn with_permit(message: PeerMessageFrames, permit: OutgoingPermit) -> Self {
-        Self { message, _permit: Some(permit) }
+impl OutgoingMessage {
+    /// Size of the header and the body, without the lengths of the frames.
+    fn len(&self) -> usize {
+        self.header.as_ref().map_or(0, Vec::len) + self.body.len()
     }
 }
 
-impl std::fmt::Debug for Frame {
+impl std::fmt::Debug for OutgoingMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Frame").field("bytes_len", &self.message.len()).finish()
+        f.debug_struct("OutgoingMessage")
+            .field("header_len", &self.header.as_ref().map(Vec::len))
+            .field("body_len", &self.body.len())
+            .finish()
     }
 }
 
-impl PartialEq for Frame {
-    fn eq(&self, other: &Self) -> bool {
-        self.message == other.message
-    }
-}
-
-impl Eq for Frame {}
-
-pub(crate) struct IncomingFrame {
-    pub message: PeerMessageFrames,
+/// A message received from the peer, see `PeerStream::run_recv_loop`.
+pub(crate) struct IncomingMessage {
+    pub encoding: Encoding,
+    pub body: PeerMessage,
+    /// Context of the sender's span, which the span handling the message links to.
+    pub span_context: Option<SpanContext>,
     pub recv_permit: RecvMessagePermit,
 }
 
-impl std::fmt::Debug for IncomingFrame {
+impl std::fmt::Debug for IncomingMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IncomingFrame")
-            .field("header", &self.message.header)
-            .field("body_prefix", &&self.message.body.iter().take(32).collect_vec())
-            .field("body_len", &self.message.body.len())
+        f.debug_struct("IncomingMessage")
+            .field("encoding", &self.encoding)
+            .field("body", &self.body.msg_variant())
             .finish()
     }
 }
@@ -127,23 +140,36 @@ pub(crate) enum Error {
     Recv(#[source] RecvError),
 }
 
-pub(crate) struct FramedStream {
-    queue_send: tokio::sync::mpsc::UnboundedSender<Frame>,
+/// Connection with a peer: the send and receive loops of its TCP stream, and the queue of the
+/// messages to send.
+pub(crate) struct PeerStream {
+    queue_send: UnboundedSender<OutgoingMessage>,
     stats: Arc<connection::Stats>,
+    /// Size of the messages in the queue.
     send_buf_size_metric: Arc<metrics::IntGaugeGuard>,
-    /// Sender to send the error to the PeerActor.
+    /// Sender to send the error to the actor.
     error_sender: Sender<Error>,
     /// Maximum capacity of the write buffer in bytes.
     max_write_buffer_capacity_bytes: usize,
 }
 
-impl FramedStream {
+impl PeerStream {
+    /// Spawn recv_loop and send_loop. recv_loop receives messages on the tcp stream and pushes
+    /// them onto the message_sender channel. send_loop reads messages from the channel and sends
+    /// them out onto the tcp stream. This function returns the PeerStream that allows to submit
+    /// messages to send_loop.
+    ///
+    /// `PeerStream::send` records every message pushed to the queue in `stats`, and the send loop
+    /// removes it from them once it is written or dropped. The recv loop records every received
+    /// message in `stats` and `tracker`, including the ones it drops.
     pub fn spawn(
+        clock: time::Clock,
         error_sender: Sender<Error>,
-        frame_sender: AsyncSender<IncomingFrame, ()>,
+        message_sender: AsyncSender<IncomingMessage, ()>,
         future_spawner: &dyn FutureSpawner,
         stream: tcp::Stream,
         stats: Arc<connection::Stats>,
+        tracker: Arc<Mutex<Tracker>>,
         incoming_message_semaphore: Arc<Semaphore>,
         accepted_encodings: &'static [Encoding],
         max_write_buffer_capacity_bytes: usize,
@@ -157,10 +183,16 @@ impl FramedStream {
         future_spawner.spawn("run_send_loop", {
             let stats = stats.clone();
             let error_sender = error_sender.clone();
-            let m = send_buf_size_metric.clone();
+            let send_buf_size_metric = send_buf_size_metric.clone();
             async move {
-                if let Err(err) =
-                    Self::run_send_loop(tcp_send, queue_recv, stats, m, WRITE_TIMEOUT).await
+                if let Err(err) = Self::run_send_loop(
+                    tcp_send,
+                    queue_recv,
+                    stats,
+                    send_buf_size_metric,
+                    WRITE_TIMEOUT,
+                )
+                .await
                 {
                     error_sender.send(Error::Send(SendError::IO(err)));
                 }
@@ -171,10 +203,12 @@ impl FramedStream {
             let stats = stats.clone();
             async move {
                 if let Err(err) = Self::run_recv_loop(
+                    clock,
                     stream.peer_addr,
                     tcp_recv,
-                    frame_sender,
+                    message_sender,
                     stats,
+                    tracker,
                     incoming_message_semaphore,
                     accepted_encodings,
                     READ_TIMEOUT,
@@ -196,18 +230,18 @@ impl FramedStream {
 
     /// Pushes `msg` to the send queue.
     /// Silently drops message if the connection has been closed.
-    /// If the message is too large, it will be silently dropped inside run_send_loop.
-    /// Emits a critical error to Actor if send queue is full.
-    pub fn send(&self, frame: Frame) {
-        let msg_len = frame.message.len();
+    /// If the message is too large, it will be silently dropped inside the send loop.
+    /// Emits a critical error to the actor if the send queue is full.
+    pub fn send(&self, msg: OutgoingMessage) {
+        let msg_len = msg.len();
         let mut buf_size =
             self.stats.bytes_to_send.fetch_add(msg_len as u64, Ordering::Acquire) as usize;
         buf_size += msg_len;
         self.stats.messages_to_send.fetch_add(1, Ordering::Acquire);
         self.send_buf_size_metric.add(msg_len as i64);
-        // Exceeding buffer capacity is a critical error and Actor should call ctx.stop()
-        // when receiving one. It is not like we do any extra allocations, so we can afford
-        // pushing the message to the queue anyway.
+        // Exceeding buffer capacity is a critical error and the actor stops when receiving one.
+        // It is not like we do any extra allocations, so we can afford pushing the message to the
+        // queue anyway.
         if buf_size > self.max_write_buffer_capacity_bytes {
             metrics::MessageDropped::MaxCapacityExceeded.inc_unknown_msg();
             self.error_sender.send(Error::Send(SendError::QueueOverflow {
@@ -215,7 +249,7 @@ impl FramedStream {
                 want_max_bytes: self.max_write_buffer_capacity_bytes,
             }));
         }
-        let _ = self.queue_send.send(frame);
+        let _ = self.queue_send.send(msg);
     }
 
     /// Event loop receiving and processing messages.
@@ -228,19 +262,24 @@ impl FramedStream {
     /// interprets all messages as protobuf. Such nodes handle borsh messages as invalid unparsable
     /// ones and ignore them.
     async fn run_recv_loop(
+        clock: time::Clock,
         peer_addr: SocketAddr,
         read: ReadHalf,
-        frame_sender: AsyncSender<IncomingFrame, ()>,
+        message_sender: AsyncSender<IncomingMessage, ()>,
         stats: Arc<connection::Stats>,
+        tracker: Arc<Mutex<Tracker>>,
         incoming_message_semaphore: Arc<Semaphore>,
         accepted_encodings: &'static [Encoding],
         read_timeout: std::time::Duration,
     ) -> Result<(), RecvError> {
         const READ_BUFFER_CAPACITY: usize = 8 * 1024;
         let mut recv = RecvLoop {
+            clock,
+            peer_addr,
             read: tokio::io::BufReader::with_capacity(READ_BUFFER_CAPACITY, read),
-            frame_sender,
+            message_sender,
             stats,
+            tracker,
             incoming_message_semaphore,
             read_timeout,
             msg_size_metric: metrics::MetricGuard::new(
@@ -257,7 +296,7 @@ impl FramedStream {
         }
         let frame = recv.read_small_frame().await?;
         match PeerMessageHeader::try_from_slice(&frame) {
-            Ok(header) => recv.run_borsh(frame, header.kind()).await,
+            Ok(header) => recv.run_borsh(header, frame.len()).await,
             // Anything which is not a borsh header is treated as a protobuf-encoded message.
             Err(err) => {
                 if accepted_encodings.contains(&Encoding::Proto) {
@@ -269,81 +308,95 @@ impl FramedStream {
         }
     }
 
+    /// Event loop writing the messages from `queue_recv` to the peer.
     async fn run_send_loop(
         tcp_send: WriteHalf,
-        mut queue_recv: tokio::sync::mpsc::UnboundedReceiver<Frame>,
+        mut queue_recv: UnboundedReceiver<OutgoingMessage>,
         stats: Arc<connection::Stats>,
         buf_size_metric: Arc<metrics::IntGaugeGuard>,
         write_timeout: std::time::Duration,
     ) -> io::Result<()> {
         const WRITE_BUFFER_CAPACITY: usize = 8 * 1024;
         let mut writer = tokio::io::BufWriter::with_capacity(WRITE_BUFFER_CAPACITY, tcp_send);
-        while let Some(mut frame) = queue_recv.recv().await {
-            // Try writing a batch of messages and flush once at the end.
-            loop {
-                let msg_len = frame.message.len();
-                if frame.message.body.len() > NETWORK_MESSAGE_MAX_SIZE_BYTES {
-                    metrics::MessageDropped::InputTooLong.inc_unknown_msg();
-                    log_assert_fail!(
-                        "dropping outgoing message of {} bytes exceeding the maximum network message size of {} bytes",
-                        frame.message.body.len(),
-                        NETWORK_MESSAGE_MAX_SIZE_BYTES,
-                    );
-                } else {
-                    tokio::time::timeout(write_timeout, async {
-                        // The header and the body are written together, so that a message is
-                        // never split by another one.
-                        if let Some(header) = &frame.message.header {
-                            writer.write_u32_le(header.len() as u32).await?;
-                            writer.write_all(header).await?;
-                        }
-                        writer.write_u32_le(frame.message.body.len() as u32).await?;
-                        writer.write_all(&frame.message.body[..]).await?;
-                        io::Result::Ok(())
-                    })
-                    .await
-                    .map_err(|_| {
-                        tracing::debug!(target: "network", timeout_secs = write_timeout.as_secs(), "write timed out, closing half-open connection");
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "write timed out, connection may be half-open",
-                        )
-                    })??;
+
+        let mut should_flush = false;
+
+        loop {
+            // Run try_recv to see if any messages are immediately available for sending
+            let msg = match queue_recv.try_recv() {
+                Ok(msg) => msg,
+                Err(_) => {
+                    // No messages immediately available, flush the buffer and wait for new ones
+                    if should_flush {
+                        // This is an unconditional flush, which means that even if new messages
+                        // will be added to the queue in the meantime, we will wait for the buffer
+                        // to be flushed before sending them. This is suboptimal in case messages
+                        // are small and added to the queue at a rate similar to flush latency. To
+                        // fix that we would need to put writer.flush() and queue_recv.recv() into
+                        // a tokio::select and make sure that both are cancellation-safe.
+                        tokio::time::timeout(write_timeout, writer.flush()).await.map_err(|_| {
+                            tracing::debug!(target: "network", timeout_secs = write_timeout.as_secs(), "flush timed out, closing half-open connection");
+                            io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "flush timed out, connection may be half-open",
+                            )
+                        })??;
+                        should_flush = false;
+                    }
+
+                    match queue_recv.recv().await {
+                        Some(msg) => msg,
+                        None => return Ok(()), // channel closed, return
+                    }
                 }
-                stats.messages_to_send.fetch_sub(1, Ordering::Release);
-                stats.bytes_to_send.fetch_sub(msg_len as u64, Ordering::Release);
-                buf_size_metric.sub(msg_len as i64);
-                // Drop the previous frame (and its permit) before pulling the
-                // next, so the limiter sees capacity return immediately.
-                drop(frame);
-                frame = match queue_recv.try_recv() {
-                    Ok(f) => f,
-                    Err(_) => break,
-                };
+            };
+
+            if msg.body.len() > NETWORK_MESSAGE_MAX_SIZE_BYTES {
+                metrics::MessageDropped::InputTooLong.inc_unknown_msg();
+                log_assert_fail!(
+                    "dropping outgoing message of {} bytes exceeding the maximum network message size of {} bytes",
+                    msg.body.len(),
+                    NETWORK_MESSAGE_MAX_SIZE_BYTES,
+                );
+            } else {
+                tokio::time::timeout(write_timeout, async {
+                    if let Some(header) = &msg.header {
+                        writer.write_u32_le(header.len() as u32).await?;
+                        writer.write_all(header).await?;
+                    }
+                    writer.write_u32_le(msg.body.len() as u32).await?;
+                    writer.write_all(&msg.body).await?;
+                    io::Result::Ok(())
+                })
+                .await
+                .map_err(|_| {
+                    tracing::debug!(target: "network", timeout_secs = write_timeout.as_secs(), "write timed out, closing half-open connection");
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "write timed out, connection may be half-open",
+                    )
+                })??;
+                should_flush = true;
             }
-            // This is an unconditional flush, which means that even if new messages
-            // will be added to the queue in the meantime, we will wait for the buffer
-            // to be flushed before sending them. This is suboptimal in case messages are small
-            // and added to the queue at a rate similar to flush latency. To fix that
-            // we would need to put writer.flush() and queue_recv.recv() into a tokio::select
-            // and make sure that both are cancellation-safe.
-            tokio::time::timeout(write_timeout, writer.flush()).await.map_err(|_| {
-                tracing::debug!(target: "network", timeout_secs = write_timeout.as_secs(), "flush timed out, closing half-open connection");
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "flush timed out, connection may be half-open",
-                )
-            })??;
+
+            // `send` has added the message to the stats, so it is removed from them even if it
+            // was dropped.
+            let msg_len = msg.len();
+            stats.messages_to_send.fetch_sub(1, Ordering::Release);
+            stats.bytes_to_send.fetch_sub(msg_len as u64, Ordering::Release);
+            buf_size_metric.sub(msg_len as i64);
         }
-        Ok(())
     }
 }
 
-/// Receives messages from the peer, see `FramedStream::run_recv_loop`.
+/// Receives messages from the peer, see `PeerStream::run_recv_loop`.
 struct RecvLoop {
+    clock: time::Clock,
+    peer_addr: SocketAddr,
     read: tokio::io::BufReader<ReadHalf>,
-    frame_sender: AsyncSender<IncomingFrame, ()>,
+    message_sender: AsyncSender<IncomingMessage, ()>,
     stats: Arc<connection::Stats>,
+    tracker: Arc<Mutex<Tracker>>,
     incoming_message_semaphore: Arc<Semaphore>,
     read_timeout: std::time::Duration,
     msg_size_metric: metrics::MetricGuard<Histogram>,
@@ -351,20 +404,75 @@ struct RecvLoop {
 }
 
 impl RecvLoop {
+    /// Records a message of `len` bytes received from the peer, before it is deserialized, so
+    /// that messages which are dropped are counted as well.
+    fn record_received(&self, len: usize) {
+        self.stats.received_messages.fetch_add(1, Ordering::Relaxed);
+        self.stats.received_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        metrics::PEER_DATA_RECEIVED_BYTES.inc_by(len as u64);
+        self.tracker.lock().increment_received(&self.clock, len as u64);
+    }
+
+    /// Records a valid message of `len` bytes received from the peer in the per-type metrics.
+    fn record_received_by_type(msg: &PeerMessage, len: usize) {
+        let labels = [msg.msg_variant()];
+        metrics::PEER_MESSAGE_RECEIVED_BY_TYPE_TOTAL.with_label_values(&labels).inc();
+        metrics::PEER_MESSAGE_RECEIVED_BY_TYPE_BYTES.with_label_values(&labels).inc_by(len as u64);
+    }
+
     /// Receives protobuf-encoded messages, each sent as a single frame. `first_frame` is the
     /// first message, if it has already been read.
+    ///
+    /// Messages which can't be deserialized, or exceed the size limit of their type, are dropped.
     async fn run_proto(mut self, first_frame: Option<Vec<u8>>) -> Result<(), RecvError> {
-        if let Some(body) = first_frame {
-            let recv_permit =
-                with_read_timeout(self.read_timeout, self.acquire_recv_permit(body.len())).await?;
-            if !self.deliver(PeerMessageFrames::proto(body), recv_permit).await {
-                return Ok(());
-            }
-        }
+        let mut pending_frame = first_frame;
         loop {
-            let n = self.read_frame_len().await?;
-            let (body, recv_permit) = self.read_body_frame(n).await?;
-            if !self.deliver(PeerMessageFrames::proto(body), recv_permit).await {
+            let (body, recv_permit) = match pending_frame.take() {
+                Some(body) => {
+                    let recv_permit =
+                        with_read_timeout(self.read_timeout, self.acquire_recv_permit(body.len()))
+                            .await?;
+                    (body, recv_permit)
+                }
+                None => {
+                    let n = self.read_frame_len().await?;
+                    self.read_body_frame(n).await?
+                }
+            };
+            self.record_received(body.len());
+            let (msg, span_context) = match PeerMessage::deserialize_proto(&body) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    tracing::debug!(
+                        target: "network",
+                        body = %near_fmt::AbbrBytes(&body),
+                        peer_addr = %self.peer_addr,
+                        %err,
+                        "can't parse PeerMessage",
+                    );
+                    continue;
+                }
+            };
+            // Enforce a per-message-type size limit.
+            let max_size = msg.max_size();
+            if body.len() > max_size {
+                let msg_variant = msg.msg_variant();
+                metrics::MessageDropped::TooLargeForType.inc_msg_type(msg_variant);
+                tracing::debug!(
+                    target: "network",
+                    peer_addr = %self.peer_addr,
+                    %msg_variant,
+                    msg_len = body.len(),
+                    max_size,
+                    "received a message exceeding the size limit for its type, dropping it",
+                );
+                continue;
+            }
+            Self::record_received_by_type(&msg, body.len());
+            let msg =
+                IncomingMessage { encoding: Encoding::Proto, body: msg, span_context, recv_permit };
+            if self.message_sender.send_async(msg).await.is_err() {
+                // The actor has stopped, close the stream.
                 return Ok(());
             }
         }
@@ -373,24 +481,25 @@ impl RecvLoop {
     /// Receives borsh-encoded messages. Every message is sent as a header frame followed by a
     /// body frame. The header is read alone, and the size limit of the message kind is checked
     /// before the body is read. `first_header` is the header of the first message, which has
-    /// already been read.
+    /// already been read, and `first_header_len` is its size.
     ///
-    /// Anything else, including a body which exceeds the size limit, is a network protocol
-    /// violation.
+    /// Any malformed message, including a body which can't be deserialized, exceeds the size
+    /// limit or doesn't match the kind in the header, is a network protocol violation.
     async fn run_borsh(
         mut self,
-        first_header: Vec<u8>,
-        first_kind: PeerMessageKind,
+        first_header: PeerMessageHeader,
+        first_header_len: usize,
     ) -> Result<(), RecvError> {
-        let mut pending_header = Some((first_header, first_kind));
+        let mut pending_header = Some((first_header, first_header_len));
         // The peer may follow its first handshake with the copies of it in the other encodings it
         // accepts, which are ignored.
         let mut skip_handshake_copy = true;
         loop {
-            let (header, kind) = match pending_header.take() {
+            let (header, header_len) = match pending_header.take() {
                 Some(header) => header,
                 None => self.read_header(&mut skip_handshake_copy).await?,
             };
+            let kind = header.kind();
             let body_len = self.read_frame_len().await?;
             let max_size = kind.max_size();
             if body_len > max_size {
@@ -402,27 +511,47 @@ impl RecvLoop {
                 .into());
             }
             let (body, recv_permit) = self.read_body_frame(body_len).await?;
-            let frames =
-                PeerMessageFrames { encoding: Encoding::Borsh, header: Some(header), body };
-            if !self.deliver(frames, recv_permit).await {
+            let len = header_len + body.len();
+            self.record_received(len);
+            let msg = PeerMessage::deserialize_borsh(&body).map_err(|err| {
+                NetworkProtocolViolation::InvalidBody { kind: header.kind(), err }
+            })?;
+            // The size limit of the body was enforced based on the kind in the header, so the body
+            // must be of that kind.
+            if header.kind() != msg.kind() {
+                return Err(NetworkProtocolViolation::KindMismatch {
+                    header: header.kind(),
+                    body: msg.kind(),
+                }
+                .into());
+            }
+            Self::record_received_by_type(&msg, len);
+            let msg = IncomingMessage {
+                encoding: Encoding::Borsh,
+                body: msg,
+                span_context: header.span_context(),
+                recv_permit,
+            };
+            if self.message_sender.send_async(msg).await.is_err() {
+                // The actor has stopped, close the stream.
                 return Ok(());
             }
         }
     }
 
-    /// Reads the header of the next message. Any frame which is not a header is a network
-    /// protocol violation, except for the single copy of the first handshake in another encoding,
-    /// which `skip_handshake_copy` allows right after the first handshake.
+    /// Reads the header of the next message, returning it with its size. Any frame which is not a
+    /// header is a network protocol violation, except for the single copy of the first handshake
+    /// in another encoding, which `skip_handshake_copy` allows right after the first handshake.
     async fn read_header(
         &mut self,
         skip_handshake_copy: &mut bool,
-    ) -> Result<(Vec<u8>, PeerMessageKind), RecvError> {
+    ) -> Result<(PeerMessageHeader, usize), RecvError> {
         loop {
             let frame = self.read_small_frame().await?;
             match PeerMessageHeader::try_from_slice(&frame) {
                 Ok(header) => {
                     *skip_handshake_copy = false;
-                    return Ok((frame, header.kind()));
+                    return Ok((header, frame.len()));
                 }
                 Err(err) => {
                     // Right after the first handshake, the frame may be its copy in another
@@ -500,14 +629,6 @@ impl RecvLoop {
             Ok((buf, recv_permit))
         })
         .await
-    }
-
-    /// Passes a message to the actor. Returns false if the actor has stopped, which means that
-    /// the stream should be closed.
-    async fn deliver(&self, message: PeerMessageFrames, recv_permit: RecvMessagePermit) -> bool {
-        self.stats.received_messages.fetch_add(1, Ordering::Relaxed);
-        self.stats.received_bytes.fetch_add(message.len() as u64, Ordering::Relaxed);
-        self.frame_sender.send_async(IncomingFrame { message, recv_permit }).await.is_ok()
     }
 }
 
