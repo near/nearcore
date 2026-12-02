@@ -4,6 +4,8 @@ description: Claim one tracing target from issue #16988 and adjust its event/spa
 allowed-tools: Read, Grep, Glob, Edit, Bash, AskUserQuestion, Skill
 ---
 
+<!-- cspell:ignore trac -->
+
 Pick one tracing `target` from
 [issue #16988](https://github.com/near/nearcore/issues/16988), adjust every
 event and span under it to the levels defined in the style guide
