@@ -101,16 +101,6 @@ fn cloud_head_epoch_height(store: &Store) -> Option<EpochHeight> {
     Some(epoch_info.epoch_height())
 }
 
-/// The header, or `None` when the store does not hold it. A header can be missing in the case of
-/// epoch sync, where we save individual headers without having all headers that belong to the
-/// epoch. `get_block_header` fails only with `DBNotFoundErr`.
-fn maybe_get_block_header<T: ChainStoreAccess>(
-    chain_store: &T,
-    block_hash: &CryptoHash,
-) -> Option<Arc<BlockHeader>> {
-    chain_store.get_block_header(block_hash).ok()
-}
-
 /// A shard's state at the sync block is reachable once the epoch holds this many new chunks
 /// in it, which is what makes the sync block the one to sync from.
 const NEW_CHUNKS_PER_SHARD: u8 = 2;
@@ -149,7 +139,7 @@ fn first_block_of_epoch<T: ChainStoreAccess>(
 ) -> Option<Arc<BlockHeader>> {
     let mut first = last_final;
     loop {
-        let Some(prev) = maybe_get_block_header(chain_store, first.prev_hash()) else {
+        let Some(prev) = chain_store.get_block_header_if_exists(first.prev_hash()) else {
             tracing::error!(
                 target: "state_sync",
                 ?epoch_id,
@@ -185,7 +175,7 @@ fn on_new_spice_header<T: ChainStoreAccess>(
     header: &BlockHeader,
 ) {
     let epoch_id = header.epoch_id();
-    let Some(last_final) = maybe_get_block_header(chain_store, header.last_final_block()) else {
+    let Some(last_final) = chain_store.get_block_header_if_exists(header.last_final_block()) else {
         return;
     };
     if last_final.epoch_id() != epoch_id {
@@ -230,11 +220,11 @@ fn on_new_header<T: ChainStoreAccess>(
     let epoch_id = header.epoch_id();
     let last_final_hash = header.last_final_block();
 
-    let Some(mut sync) = maybe_get_block_header(chain_store, last_final_hash) else {
+    let Some(mut sync) = chain_store.get_block_header_if_exists(last_final_hash) else {
         return;
     };
     loop {
-        let Some(sync_prev) = maybe_get_block_header(chain_store, sync.prev_hash()) else {
+        let Some(sync_prev) = chain_store.get_block_header_if_exists(sync.prev_hash()) else {
             return;
         };
         if sync_prev.epoch_id() != epoch_id
@@ -246,7 +236,7 @@ fn on_new_header<T: ChainStoreAccess>(
             return;
         }
 
-        let Some(sync_prev_prev) = maybe_get_block_header(chain_store, sync_prev.prev_hash())
+        let Some(sync_prev_prev) = chain_store.get_block_header_if_exists(sync_prev.prev_hash())
         else {
             return;
         };
@@ -339,7 +329,7 @@ pub(crate) fn update_sync_hashes<T: ChainStoreAccess>(
 
     // During epoch sync, we save headers whose prev headers might not exist, so we just do nothing in this case.
     // This means that we might not be able to state sync for this epoch, but for now this is not a problem.
-    let Some(prev_header) = maybe_get_block_header(chain_store, header.prev_hash()) else {
+    let Some(prev_header) = chain_store.get_block_header_if_exists(header.prev_hash()) else {
         return;
     };
 
@@ -424,7 +414,7 @@ impl Chain {
         }
         let header_head = self.get_block_header(&self.header_head()?.last_block_hash)?;
 
-        Ok(maybe_get_block_header(&self.chain_store, header_head.last_final_block()).is_some_and(
+        Ok(self.chain_store.get_block_header_if_exists(header_head.last_final_block()).is_some_and(
             |last_final| {
                 last_final.prev_last_certified_block_epoch_id() == Some(sync_header.epoch_id())
             },
