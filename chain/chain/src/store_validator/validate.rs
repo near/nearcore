@@ -7,9 +7,7 @@ use near_primitives::epoch_info::EpochInfo;
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{ProcessedReceiptMetadata, Receipt, ReceiptSource};
 use near_primitives::shard_layout::{ShardUId, get_block_shard_uid};
-use near_primitives::sharding::{
-    ChunkHash, PartialEncodedChunk, ShardChunk, ShardChunkHeader, StateSyncInfo,
-};
+use near_primitives::sharding::{ChunkHash, PartialEncodedChunk, ShardChunk, StateSyncInfo};
 use near_primitives::state_sync::{ShardStateSyncResponseHeader, StateHeaderKey, StatePartKey};
 use near_primitives::transaction::{ExecutionOutcomeWithProof, TransactionEnvelope};
 use near_primitives::types::chunk_extra::ChunkExtra;
@@ -398,6 +396,7 @@ pub(crate) fn block_chunks_exist(
         // for single-shard, no-missing-chunks state sync or epoch sync tests.
         return Ok(());
     }
+    let must_have_chunk_extra = !block.header().is_spice() || is_on_execution_chain(sv, block);
     for chunk_header in block.chunks().iter_new() {
         let prev_hash = block.header().prev_hash();
         let shard_id = chunk_header.shard_id();
@@ -411,7 +410,7 @@ pub(crate) fn block_chunks_exist(
             "Can't get Chunk {:?} from storage",
             chunk_header
         );
-        if cares_about_shard && must_have_chunk_extra(sv, block, chunk_header) {
+        if cares_about_shard && must_have_chunk_extra {
             let maybe_shard_uid =
                 shard_id_to_uid(sv.epoch_manager.as_ref(), shard_id, block.header().epoch_id());
             let shard_uid = maybe_shard_uid.map_err(|err| StoreValidatorError::DBNotFound {
@@ -430,14 +429,7 @@ pub(crate) fn block_chunks_exist(
 }
 
 /// With SPICE, only the execution head and its ancestors are surely executed.
-fn must_have_chunk_extra(
-    sv: &StoreValidator,
-    block: &Block,
-    chunk_header: &ShardChunkHeader,
-) -> bool {
-    if !chunk_header.is_spice_chunk() {
-        return true;
-    }
+fn is_on_execution_chain(sv: &StoreValidator, block: &Block) -> bool {
     let chain_store = sv.store.chain_store();
     let Ok(execution_head) = chain_store.spice_execution_head() else {
         return false;
