@@ -6,8 +6,9 @@ use crate::spice::core::SpiceCoreReader;
 use crate::spice::core_writer_actor::ProcessedBlock;
 use crate::spice::tests::core::{
     block_builder, block_certification_core_statements, build_block, core_reader,
-    core_writer_actor, endorse_chunk, endorsement_into_core_statement, process_block, setup,
-    setup_with_validators, test_chunk_endorsement, test_execution_result_for_chunk,
+    core_writer_actor, endorse_chunk, endorsement_into_core_statement,
+    invalid_execution_result_for_chunk, process_block, setup, setup_with_validators,
+    test_chunk_endorsement, test_execution_result_for_chunk,
 };
 use crate::test_utils::get_chain_with_genesis_and_epoch_config_store;
 use crate::{Block, Chain};
@@ -23,6 +24,7 @@ use near_primitives::block_body::SpiceCoreStatement;
 use near_primitives::errors::InvalidSpiceCoreStatementsError;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::ShardChunkHeader;
+use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{
     AccountId, AccountInfo, Balance, BlockHeight, BlockHeightDelta, EpochHeight, NumSeats, ShardId,
@@ -415,12 +417,73 @@ fn test_execution_result_certified_by_on_chain_endorsements_once_eligible() {
     let skipped_height = prev.header().height() + 2;
     let statements =
         core_reader.core_statements_for_next_block(prev.header(), skipped_height).unwrap();
-    assert_eq!(statements, vec![result_statement.clone()]);
+    assert_eq!(statements, vec![result_statement]);
     let skipped_height_block = block_builder(&chain, &prev)
         .height(skipped_height)
         .spice_core_statements(statements)
         .build();
     core_reader.validate_core_statements_in_block(&skipped_height_block).unwrap();
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_producer_counts_endorsements_of_different_results_separately() {
+    let validators = many_validators();
+    let (mut chain, core_reader) = setup_with_validators(&validators);
+    let mut core_writer = core_writer_actor(&chain);
+    let genesis = chain.genesis_block();
+    let block1 = append_block(&mut chain, &genesis, vec![]);
+    let certify_block1 = certify_block_designated(&chain, &block1);
+    let block2 = append_block(&mut chain, &block1, vec![]);
+    let block3 = append_block(&mut chain, &block2, certify_block1);
+
+    // Setup: designated validators holding just over 1/3 of all stake, split into two halves that
+    // endorse different results. Neither half certifies, and the two together would.
+    let chunk_header = block2.chunks().iter_raw().next().unwrap().clone();
+    let chunk_id = SpiceChunkId { block_hash: *block2.hash(), shard_id: chunk_header.shard_id() };
+    let (designated, _) = split_designated(&chain, &block2, &chunk_header, &validators);
+    let all_stake =
+        all_stake_fallback_assignment(chain.epoch_manager.as_ref(), block2.header().epoch_id())
+            .unwrap();
+    let as_set = |accounts: &[AccountId]| accounts.iter().cloned().collect::<HashSet<_>>();
+    let endorser_count = (1..=designated.len())
+        .find(|&count| all_stake.is_endorsed_by_more_than_one_third(&as_set(&designated[..count])))
+        .unwrap();
+    let (endorsers_of_result, endorsers_of_other_result) =
+        designated[..endorser_count].split_at(endorser_count / 2);
+    assert!(!all_stake.is_endorsed_by_more_than_one_third(&as_set(endorsers_of_result)));
+    assert!(!all_stake.is_endorsed_by_more_than_one_third(&as_set(endorsers_of_other_result)));
+
+    // Setup: both halves land on chain before the window opens. This node received one endorsement
+    // of the first result directly, with the result.
+    let mut statements = endorsement_statements(endorsers_of_result, &block2, &chunk_header);
+    statements.extend(endorsers_of_other_result.iter().map(|account| {
+        endorsement_into_core_statement(SpiceChunkEndorsement::new(
+            chunk_id.clone(),
+            invalid_execution_result_for_chunk(&chunk_header),
+            &create_test_signer(account.as_str()),
+        ))
+    }));
+    let block4 = append_block(&mut chain, &block3, statements);
+    endorse_chunk(&chain, &mut core_writer, &chunk_id, &[endorsers_of_result[0].to_string()]);
+    let delay = SPICE_FALLBACK_CERTIFICATION_DELAY;
+    let tip = advance_to_height(&mut chain, &block4, block3.header().height() + delay - 1);
+
+    // Check: at the window, the producer adds no result, and validation agrees that a block
+    // carrying the first result is not certified.
+    let statements = core_reader
+        .core_statements_for_next_block(tip.header(), tip.header().height() + 1)
+        .unwrap();
+    assert_eq!(statements, vec![]);
+    let block_with_result =
+        build_block(&chain, &tip, vec![execution_result_statement(&block2, &chunk_header)]);
+    assert_matches!(
+        core_reader.validate_core_statements_in_block(&block_with_result),
+        Err(InvalidSpiceCoreStatementsError::InvalidCoreStatement {
+            index: 0,
+            reason: "execution results included without enough corresponding endorsement",
+        })
+    );
 }
 
 #[test]
