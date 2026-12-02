@@ -35,8 +35,10 @@ use assert_matches::assert_matches;
 use near_async::messaging::Handler;
 use near_async::time::Duration;
 use near_chain::ChainStoreAccess;
+use near_chain::state_snapshot_actor::snapshot_hash_for_sync_hash;
 use near_chain::types::StatePartValidationResult;
 use near_chain_configs::TrackedShardsConfig;
+use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_network::client::{
     StatePartOrHeader, StateRequestHeader, StateRequestPart, StateRequestResponse,
 };
@@ -786,7 +788,9 @@ fn test_state_request() {
 }
 
 // A node serves a state part in the format of the sync hash's protocol version: key-value
-// pairs with `KeyValueStateParts`, trie nodes without it. Another node validates the part.
+// pairs with `KeyValueStateParts`, trie nodes without it. Another node validates the part. It
+// accepts trie node parts for any protocol version, and key-value parts only with
+// `KeyValueStateParts`.
 #[test]
 fn test_state_request_part_format() {
     init_test_logger();
@@ -801,7 +805,7 @@ fn test_state_request_part_format() {
     // until the snapshot is there.
     let shard_id = ShardId::new(0);
     let mut attempts = 0;
-    let (header, response) = loop {
+    let (sync_hash, header, response) = loop {
         let sync_hash = await_sync_hash(&mut env);
         let state_request_handle = env.node_datas[0].state_request_sender.actor_handle();
         let state_request = env.test_loop.data.get_mut(&state_request_handle);
@@ -812,27 +816,65 @@ fn test_state_request_part_format() {
             StateRequestResponse::Respond(StatePartOrHeader(part)),
         ) = (header, part)
         {
-            break (header.take_state_response().take_header().unwrap(), part);
+            break (sync_hash, header.take_state_response().take_header().unwrap(), part);
         }
         attempts += 1;
         assert!(attempts < 10, "no state part");
         env.test_loop.run_for(Duration::milliseconds(300));
     };
     let (_, part) = response.take_state_response().take_part().unwrap();
-    if ProtocolFeature::KeyValueStateParts.enabled(PROTOCOL_VERSION) {
+    let key_values_enabled = ProtocolFeature::KeyValueStateParts.enabled(PROTOCOL_VERSION);
+    if key_values_enabled {
         assert_matches!(part, StatePart::V2(_));
     } else {
         assert_matches!(part, StatePart::V1(_));
     }
 
+    // The same part in the other format, from the same state snapshot.
+    let state_root = header.synced_state_root();
     let part_id = StatePartId::new(0, header.num_state_parts());
-    let validation = env.node(1).client().runtime_adapter.validate_state_part(
-        shard_id,
-        &header.synced_state_root(),
-        part_id,
-        &part,
-    );
-    assert_matches!(validation, StatePartValidationResult::Valid);
+    let client = env.node(0).client();
+    let epoch_id = *client.chain.get_block_header(&sync_hash).unwrap().epoch_id();
+    let snapshot_hash =
+        snapshot_hash_for_sync_hash(client.chain.chain_store(), &sync_hash).unwrap();
+    let shard_uid = shard_id_to_uid(client.epoch_manager.as_ref(), shard_id, &epoch_id).unwrap();
+    let tries = client.runtime_adapter.get_tries();
+    let state_trie =
+        tries.get_trie_with_block_hash_for_shard(shard_uid, state_root, &snapshot_hash, true);
+    let other_part = if key_values_enabled {
+        let partial_state = tries
+            .get_trie_nodes_for_part_from_snapshot(
+                shard_uid,
+                &state_root,
+                &snapshot_hash,
+                part_id,
+                state_trie,
+            )
+            .unwrap();
+        StatePart::from_partial_state(partial_state, 1)
+    } else {
+        let key_values = tries
+            .get_state_part_key_values_from_snapshot(
+                shard_uid,
+                &state_root,
+                &snapshot_hash,
+                part_id,
+                state_trie,
+            )
+            .unwrap();
+        StatePart::from_key_values(&key_values, 1)
+    };
+
+    let runtime_adapter = &env.node(1).client().runtime_adapter;
+    for part in [&part, &other_part] {
+        let validation =
+            runtime_adapter.validate_state_part(shard_id, &state_root, part_id, part, &epoch_id);
+        if matches!(part, StatePart::V2(_)) && !key_values_enabled {
+            assert_matches!(validation, StatePartValidationResult::Invalid);
+        } else {
+            assert_matches!(validation, StatePartValidationResult::Valid);
+        }
+    }
 }
 
 // State sync during protocol upgrade. Starts at PROTOCOL_VERSION - 1, and the chain

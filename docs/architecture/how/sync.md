@@ -278,6 +278,7 @@ to the boundaries. A part comes in one of these formats:
   compress, so a `V2` part is about 3x smaller.
   A node creates `V2` parts for a sync hash whose epoch has the protocol
   version of this feature, so every node that can request them can read them.
+  A node accepts `V2` parts only for such a sync hash, and `V1` parts for any.
 
 State parts are limited in size and entry count. The chunk headers in the state
 header must be at the requested shard's index in their block. Receipt proofs in

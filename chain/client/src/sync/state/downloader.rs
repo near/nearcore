@@ -11,7 +11,7 @@ use near_o11y::span_wrapped_msg::{SpanWrapped, SpanWrappedMessageExt};
 use near_primitives::hash::CryptoHash;
 use near_primitives::state_part::{StatePartId, StatePartIndex};
 use near_primitives::state_sync::{ShardStateSyncResponseHeader, StatePartKey};
-use near_primitives::types::ShardId;
+use near_primitives::types::{EpochId, ShardId};
 use near_store::{DBCol, Store};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -135,10 +135,12 @@ impl StateSyncDownloader {
     /// to download the part and validate it.
     ///
     /// This method will return an error if the download fails or is cancelled.
+    /// `epoch_id` is the epoch of `sync_hash`.
     pub fn ensure_shard_part_downloaded_single_attempt(
         &self,
         shard_id: ShardId,
         sync_hash: CryptoHash,
+        epoch_id: EpochId,
         state_root: CryptoHash,
         num_state_parts: u64,
         part_idx: StatePartIndex,
@@ -177,6 +179,7 @@ impl StateSyncDownloader {
                         &state_root,
                         StatePartId { index: part_idx, total: num_state_parts },
                         &part,
+                        &epoch_id,
                     ),
                     StatePartValidationResult::Valid
                 ) {

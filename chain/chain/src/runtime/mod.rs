@@ -1077,7 +1077,23 @@ impl NightshadeRuntime {
         state_root: &StateRoot,
         part_id: StatePartId,
         part: &StatePart,
+        epoch_id: &EpochId,
     ) -> StatePartValidationResult {
+        if matches!(part, StatePart::V2(_)) {
+            // Nodes create key-value parts only for an epoch with `KeyValueStateParts`. Before
+            // that, reading them is code that no honest peer needs.
+            let protocol_version = match self.epoch_manager.get_epoch_protocol_version(epoch_id) {
+                Ok(protocol_version) => protocol_version,
+                Err(err) => {
+                    tracing::error!(target: "state-parts", ?err, ?epoch_id, "cannot get the protocol version of a state part");
+                    return StatePartValidationResult::Invalid;
+                }
+            };
+            if !ProtocolFeature::KeyValueStateParts.enabled(protocol_version) {
+                tracing::error!(target: "state-parts", ?epoch_id, protocol_version, "key-value state part for a protocol version without key-value state parts");
+                return StatePartValidationResult::Invalid;
+            }
+        }
         match Trie::validate_state_part_of_any_version(state_root, part_id, part) {
             Ok(()) => StatePartValidationResult::Valid,
             // A part that cannot be read or does not prove its contents came from a malicious
@@ -2088,9 +2104,10 @@ impl RuntimeAdapter for NightshadeRuntime {
         state_root: &StateRoot,
         part_id: StatePartId,
         part: &StatePart,
+        epoch_id: &EpochId,
     ) -> StatePartValidationResult {
         let instant = Instant::now();
-        let res = self.validate_state_part_impl(state_root, part_id, part);
+        let res = self.validate_state_part_impl(state_root, part_id, part, epoch_id);
         let elapsed = instant.elapsed();
         let is_ok = match res {
             StatePartValidationResult::Valid => "ok",

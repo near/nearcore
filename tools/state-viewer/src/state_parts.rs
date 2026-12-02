@@ -410,15 +410,11 @@ async fn load_state_parts(
 
                 match action {
                     LoadAction::Validate => {
-                        assert!(matches!(
-                            chain.runtime_adapter.validate_state_part(
-                                shard_id,
-                                &state_root,
-                                StatePartId::new(part_idx, num_parts),
-                                &part
-                            ),
-                            near_chain::types::StatePartValidationResult::Valid
-                        ));
+                        // Accepts both formats for any epoch, as `dump --format` can write a
+                        // format that the protocol version of the epoch does not use.
+                        let part_id = StatePartId::new(part_idx, num_parts);
+                        Trie::validate_state_part_of_any_version(&state_root, part_id, &part)
+                            .unwrap();
                         tracing::info!(target: "state-parts", part_idx, part_length, elapsed_sec = timer.elapsed().as_secs_f64(), "validated a state part");
                     }
                     LoadAction::Print => {

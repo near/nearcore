@@ -755,6 +755,9 @@ pub trait RuntimeAdapter: Send + Sync {
 
     /// Validate state part that expected to be given state root with provided data.
     /// Returns false if the resulting part doesn't match the expected one.
+    /// `epoch_id` is the epoch of the sync hash. A key-value part (`StatePart::V2`) is valid
+    /// only if the protocol version of this epoch has `ProtocolFeature::KeyValueStateParts`,
+    /// since only then do nodes create parts in that format.
     /// TODO(cloud_archival) #14124 newtype for validated state parts
     fn validate_state_part(
         &self,
@@ -762,6 +765,7 @@ pub trait RuntimeAdapter: Send + Sync {
         state_root: &StateRoot,
         part_id: StatePartId,
         part: &StatePart,
+        epoch_id: &EpochId,
     ) -> StatePartValidationResult;
 
     /// Applies one state part to the new state. Called once for each part.
