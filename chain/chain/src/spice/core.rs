@@ -8,7 +8,6 @@ use crate::spice::boundary::{
 };
 use crate::{Chain, ChainStoreAccess, ChainStoreUpdate, byzantine_assert};
 use near_chain_primitives::Error;
-use near_crypto::Signature;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::block::{Block, BlockHeader};
 use near_primitives::block_body::{SpiceCoreStatement, SpiceCoreStatements};
@@ -487,14 +486,32 @@ impl SpiceCoreReader {
 
         // Validation requires the execution result in the block once the on-chain endorsements plus
         // these ones certify the chunk, and rejects it before.
-        let Some(certified_result_hash) = self.certified_execution_result_hash(
+        let new_endorsements = statements.iter().filter_map(|statement| match statement {
+            SpiceCoreStatement::Endorsement(endorsement) => Some((
+                endorsement.account_id(),
+                endorsement.unchecked_to_stored().execution_result_hash,
+            )),
+            SpiceCoreStatement::ChunkExecutionResult { .. } => None,
+        });
+        let certified_result_hashes = self.certified_result_hashes(
             &chunk_block_header,
             &chunk_info,
             next_block_height,
-            &statements,
-        )?
-        else {
-            return Ok(statements);
+            new_endorsements,
+        )?;
+        let certified_result_hash = match certified_result_hashes.as_slice() {
+            [] => return Ok(statements),
+            [result_hash] => result_hash.clone(),
+            _ => {
+                // Validators endorsed different results and more than one certifies. Validation
+                // rejects any block that references the chunk, so leave it out.
+                tracing::debug!(
+                    target: "spice_core",
+                    chunk_id = ?chunk_info.chunk_id,
+                    "chunk certifies more than one execution result",
+                );
+                return Ok(vec![]);
+            }
         };
         let Some(execution_result) =
             self.get_execution_result_by_hash(&chunk_info.chunk_id, &certified_result_hash)
@@ -516,32 +533,28 @@ impl SpiceCoreReader {
         Ok(statements)
     }
 
-    /// The result hash that `chunk_info`'s on-chain endorsements plus `statements` certify in a
-    /// block at `carrying_height`, if any.
-    fn certified_execution_result_hash(
+    /// The execution result hashes that `chunk_info`'s on-chain endorsements (designated and
+    /// non-designated) plus `new_endorsements` certify in a block at `carrying_height`. The
+    /// producer and block validation both decide certification with this, so they group the
+    /// endorsements the same way. More than one hash certifies only if validators endorsed
+    /// different results.
+    fn certified_result_hashes<'a>(
         &self,
         chunk_block_header: &BlockHeader,
-        chunk_info: &SpiceUncertifiedChunkInfo,
+        chunk_info: &'a SpiceUncertifiedChunkInfo,
         carrying_height: BlockHeight,
-        statements: &[SpiceCoreStatement],
-    ) -> Result<Option<ChunkExecutionResultHash>, Error> {
+        new_endorsements: impl IntoIterator<Item = (&'a AccountId, ChunkExecutionResultHash)>,
+    ) -> Result<Vec<ChunkExecutionResultHash>, Error> {
+        let on_chain_endorsements =
+            chunk_info.all_present_endorsements().map(|(account_id, endorsement)| {
+                (account_id, endorsement.execution_result_hash.clone())
+            });
         let mut endorsers_by_result: HashMap<ChunkExecutionResultHash, HashSet<AccountId>> =
             HashMap::new();
-        for (account_id, endorsement) in chunk_info.all_present_endorsements() {
-            endorsers_by_result
-                .entry(endorsement.execution_result_hash.clone())
-                .or_default()
-                .insert(account_id.clone());
+        for (account_id, result_hash) in on_chain_endorsements.chain(new_endorsements) {
+            endorsers_by_result.entry(result_hash).or_default().insert(account_id.clone());
         }
-        for statement in statements {
-            let SpiceCoreStatement::Endorsement(endorsement) = statement else {
-                continue;
-            };
-            endorsers_by_result
-                .entry(endorsement.unchecked_to_stored().execution_result_hash)
-                .or_default()
-                .insert(endorsement.account_id().clone());
-        }
+        let mut certified_result_hashes = Vec::new();
         for (result_hash, endorsers) in endorsers_by_result {
             if endorsers_certify_chunk(
                 self.epoch_manager.as_ref(),
@@ -550,10 +563,12 @@ impl SpiceCoreReader {
                 carrying_height,
                 &endorsers,
             )? {
-                return Ok(Some(result_hash));
+                certified_result_hashes.push(result_hash);
             }
         }
-        Ok(None)
+        // Sorted so that every node reports the same error for a block that carries two results.
+        certified_result_hashes.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(certified_result_hashes)
     }
 
     /// The execution result of `chunk_id` with `result_hash`: certified on this node, or received
@@ -690,12 +705,11 @@ impl SpiceCoreReader {
     }
 
     /// Verifies `endorsement`'s signature against its signer's keys for the endorsed chunk's
-    /// block, returning the signed data and signature. The error is a reason string for
-    /// `InvalidCoreStatement`.
+    /// block, returning the signed data. The error is a reason string for `InvalidCoreStatement`.
     fn verify_endorsement_signature<'e>(
         &self,
         endorsement: &'e SpiceEndorsementCoreStatement,
-    ) -> Result<(&'e SpiceEndorsementSignedData, &'e Signature), &'static str> {
+    ) -> Result<&'e SpiceEndorsementSignedData, &'static str> {
         let public_keys = self
             .epoch_manager
             .get_validator_signing_keys_for_block(
@@ -703,7 +717,9 @@ impl SpiceCoreReader {
                 endorsement.account_id(),
             )
             .map_err(|_| "endorsement from non-validator")?;
-        endorsement.verified_signed_data(&public_keys).ok_or("invalid signature")
+        let (signed_data, _signature) =
+            endorsement.verified_signed_data(&public_keys).ok_or("invalid signature")?;
+        Ok(signed_data)
     }
 
     pub fn validate_core_statements_in_block(
@@ -746,7 +762,7 @@ impl SpiceCoreReader {
 
         let mut in_block_endorsements: HashMap<
             &SpiceChunkId,
-            HashMap<ChunkExecutionResultHash, HashMap<&AccountId, Signature>>,
+            Vec<(&AccountId, ChunkExecutionResultHash)>,
         > = HashMap::new();
         let mut endorsed_chunk_accounts: HashSet<(&SpiceChunkId, &AccountId)> = HashSet::new();
         let mut block_execution_results = HashMap::new();
@@ -793,9 +809,9 @@ impl SpiceCoreReader {
                         });
                     }
 
-                    let (signed_data, signature) =
-                        self.verify_endorsement_signature(endorsement)
-                            .map_err(|reason| InvalidCoreStatement { index, reason })?;
+                    let signed_data = self
+                        .verify_endorsement_signature(endorsement)
+                        .map_err(|reason| InvalidCoreStatement { index, reason })?;
 
                     // Reject more than one endorsement per (chunk, account) regardless of result
                     // hash, so an equivocating validator cannot count toward two results.
@@ -809,9 +825,7 @@ impl SpiceCoreReader {
                     in_block_endorsements
                         .entry(chunk_id)
                         .or_default()
-                        .entry(signed_data.execution_result_hash.clone())
-                        .or_default()
-                        .insert(account_id, signature.clone());
+                        .push((account_id, signed_data.execution_result_hash.clone()));
                 }
                 SpiceCoreStatement::ChunkExecutionResult { chunk_id, execution_result } => {
                     if block_execution_results.insert(chunk_id, (execution_result, index)).is_some()
@@ -859,34 +873,20 @@ impl SpiceCoreReader {
         for chunk_id in block_execution_results.keys() {
             endorsements_by_chunk.entry(chunk_id).or_default();
         }
-        for (chunk_id, mut on_chain_endorsements) in endorsements_by_chunk {
+        for (chunk_id, chunk_endorsements) in endorsements_by_chunk {
             let chunk_header = get_header(&self.chain_store, &chunk_id.block_hash)?;
-            // Add the on-chain ancestry endorsements (designated and non-designated) to the in-block
-            // ones, grouped by attested result.
-            for (account_id, endorsement) in ancestry_endorsements.on_chain_for(chunk_id) {
-                on_chain_endorsements
-                    .entry(endorsement.execution_result_hash.clone())
-                    .or_default()
-                    .insert(account_id, endorsement.signature.clone());
-            }
             let Some(chunk_info) = ancestry_endorsements.uncertified_chunk_info(chunk_id) else {
                 continue;
             };
-            for (execution_result_hash, validator_signatures) in on_chain_endorsements {
-                let endorsers =
-                    validator_signatures.keys().map(|account_id| (*account_id).clone()).collect();
-                if !endorsers_certify_chunk(
-                    self.epoch_manager.as_ref(),
+            let certified_result_hashes = self
+                .certified_result_hashes(
                     &chunk_header,
                     chunk_info,
                     block.header().height(),
-                    &endorsers,
+                    chunk_endorsements,
                 )
-                .expect("epoch of an uncertified chunk's block is known")
-                {
-                    continue;
-                }
-
+                .expect("epoch of an uncertified chunk's block is known");
+            for execution_result_hash in certified_result_hashes {
                 let Some((execution_result, index)) = block_execution_results.remove(chunk_id)
                 else {
                     return Err(NoExecutionResultForEndorsedChunk { chunk_id: chunk_id.clone() });

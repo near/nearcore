@@ -2090,7 +2090,9 @@ pub(super) fn test_execution_result_for_chunk(
     }
 }
 
-fn invalid_execution_result_for_chunk(chunk_header: &ShardChunkHeader) -> ChunkExecutionResult {
+pub(super) fn invalid_execution_result_for_chunk(
+    chunk_header: &ShardChunkHeader,
+) -> ChunkExecutionResult {
     let mut execution_result = test_execution_result_for_chunk(chunk_header);
     execution_result.outgoing_receipts_root =
         CryptoHash::from_str("32222222222233333333334444444444445555555777").unwrap();
