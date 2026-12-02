@@ -27,25 +27,28 @@ the skill does not do it; it prints a one-line reminder at the end.
   expansions** during interactive review (see Step 5.4) — apply those
   and list them as a separate PR-body bullet so reviewers see what
   landed beyond pure level changes.
-- **Memory preferences** (loaded automatically): PR descriptions use flat
-  bullets with no section headers; do not commit/push/branch/amend without
-  the user asking. The `pr` skill handles branch + PR creation.
+- **PR body formatting**: flat bullets only, no section headers (no
+  `## Summary`, `## Test plan`, `**Rationale:**` labels, etc.). If
+  tests, follow-ups, or test-plan items need to be called out, fold them
+  into bullets.
+- **Git actions**: do not commit, push, create branches, or amend
+  commits without the user asking. Staging is OK as the setup for
+  handing off to the `pr` skill. The `pr` skill is responsible for
+  branch + commit + push + PR creation.
 - **Rust-analyzer warnings** about unlinked files or proc-macro-not-built
-  are IDE-side only; ignore them. Verification is `cargo check --workspace`.
+  are IDE-side only; ignore them. Verification is the `cargo check`
+  command in Step 6.
 
 ## 1. Pick the target
 
-Parse `$ARGUMENTS` first. If the first token looks like a tracing target
-name (short lowercase identifier, no spaces), use it as the target and skip
-to Step 2. Otherwise:
-
-1. Fetch issue state:
+1. Fetch the issue state:
    ```bash
    gh issue view 16988 --repo near/nearcore --json body -q .body
    ```
-2. Parse the "Targets done" and "Targets WIP" sections. Each non-empty
-   bullet matches ``* `<name>` [@<handle>]``. Collect the two sets of names.
-3. Enumerate every tracing target string in the workspace. **Match both
+   Parse the "Targets done" and "Targets WIP" sections. Each non-empty
+   bullet matches ``* `<name>` [@<handle>]``. Collect two sets: done
+   names, and a map from WIP name → handle.
+2. Enumerate every tracing target string in the workspace. **Match both
    spellings** — event/span macros use `target: "..."` (colon), but
    `#[tracing::instrument]` uses `target = "..."` (equals). One regex,
    both forms:
@@ -57,40 +60,64 @@ to Step 2. Otherwise:
    `rg` is available in this repo; `grep -rh` is the fallback. Missing the
    `=` form is an easy bug — it hid 11 `#[instrument]` call sites on the
    first `chain`-target run.
-4. Exclude targets already in "Targets done" or "Targets WIP". Present the
-   top ~10 remaining targets by occurrence count via `AskUserQuestion`,
-   with the count in each option's description. User picks one (or passes
-   "Other" to type a name).
-5. Validate the chosen target has at least one call site; if zero, surface
-   that to the user and stop.
+3. Pick the target:
+   - If `$ARGUMENTS` starts with a short lowercase identifier (no
+     spaces), treat it as the user-specified target name.
+   - Otherwise, exclude targets already in Done or WIP, present the top
+     ~10 remaining by occurrence count via `AskUserQuestion` (count in
+     each option's description), and let the user pick one (or "Other"
+     to type a name).
+4. Validate the chosen target has at least one call site in the
+   workspace enumeration. **Run this check in both paths** (direct arg
+   and interactive pick) — don't let a typo'd argument proceed to a
+   claim before enumeration. If zero, surface the target name + the
+   fact that no call sites were found and stop.
 
 ## 2. Claim the target on the issue
 
-Claiming is a shared action (visible on GitHub), so confirm before editing.
+Claiming is a shared action (visible on GitHub), so confirm before editing
+and race-check right before the edit.
 
 1. Get the user's GitHub handle:
    ```bash
    gh api user --jq .login
    ```
-2. Re-fetch the issue body (step 1.1) so the edit applies to the current
-   state, not a stale copy. Someone else may have just claimed a target.
-3. Recheck that the chosen target is still absent from both lists. If it
-   now appears in WIP (someone else claimed it) or Done (it was finished),
-   surface this and stop.
-4. Construct the new body: append ``* `<target>` @<handle>`` as the last
-   bullet under "### Targets WIP". Preserve everything else byte-for-byte,
-   including the placeholder `*` bullets under empty sections. Write the
-   new body to a tempfile.
-5. Show the user the single-line addition and ask for confirmation via
-   `AskUserQuestion` (options: "Claim and continue" / "Skip — proceed to
-   code without claiming"). The skip option is for cases where the user
-   has already claimed the target manually or wants to iterate locally
-   first.
-6. On "Claim and continue":
-   ```bash
-   gh issue edit 16988 --repo near/nearcore --body-file <tmpfile>
-   ```
-   Check the exit status; if non-zero, surface the error and stop.
+2. Decide what to do based on the current issue state (from Step 1):
+   - **Target already in Done**: surface that it's finished and stop.
+   - **Target already in WIP under *your own* handle**: don't re-edit
+     the issue. Note "resuming your existing claim" and proceed
+     directly to Step 3. This covers manual claims and resumed
+     interrupted sessions.
+   - **Target already in WIP under a *different* handle**: surface who
+     has it and stop, unless the user explicitly asks to take it over.
+     Taking over is out of scope for this skill — point them at the
+     issue to coordinate.
+   - **Target absent from both lists**: proceed with the rest of this
+     step to claim it.
+3. Describe the proposed edit to the user — one line, verbatim:
+   "will add ``* `<target>` @<handle>`` under ### Targets WIP on
+   #16988". Ask confirmation via `AskUserQuestion` with options:
+   "Claim and continue", "Skip claim, proceed to audit", "Abort".
+   The skip option is for users who claimed manually or want to
+   iterate locally first.
+4. On "Claim and continue", **re-fetch the issue body right now**
+   (don't reuse the Step-1 copy — someone else may have edited in the
+   meantime). Re-check the two lists against the race window:
+   - If the target now appears in WIP under someone else's handle or
+     in Done, surface that and stop without editing.
+   - If it now appears in WIP under the user's own handle, no edit is
+     needed; proceed to Step 3.
+   - Otherwise construct the new body by appending ``* `<target>`
+     @<handle>`` under "### Targets WIP", preserving every other byte
+     of the fetched body (including placeholder `*` bullets under
+     empty sections). Write to a tempfile and apply:
+     ```bash
+     gh issue edit 16988 --repo near/nearcore --body-file <tmpfile>
+     ```
+     Check the exit status; if non-zero, surface the error and stop.
+5. Remember the claim state ("we just claimed it" vs. "it was already
+   ours" vs. "user skipped the claim") so Step 5 can decide whether to
+   roll back if the session ends empty.
 
 Do not add the user to the issue's assignees list — they're already an
 assignee if they reached this skill, and adding assignees is noisy.
@@ -169,10 +196,11 @@ Common misalignments to keep in mind while classifying:
   witness) → should be `DEBUG`. Reserve `ERROR` for unexpected failures.
 - `INFO` span wrapping a per-block routine → downgrade to `TRACE`.
 
-For spans specifically: the span level sets the floor for all events
-emitted inside it (lower-level events in a higher-level span still fire,
-but the span itself is only recorded at its own level). Prefer `DEBUG` or
-`TRACE` for spans unless the span bounds a user-visible state change.
+For spans specifically: a span is only *recorded* when its own level is
+enabled by the active subscriber filter. Events inside a disabled span
+still fire if their own level is enabled — they just lose the span's
+context and fields. Prefer `DEBUG` or `TRACE` for spans unless the span
+bounds a user-visible state change.
 
 ## 5. Walk every call site interactively
 
@@ -183,9 +211,8 @@ Do not pre-apply edits or batch them. One call = one `AskUserQuestion`.
 look like obvious copy-pastes of each other, live in the same function,
 or share the same current→proposed transition. Never ask "apply the same
 level to all remaining calls in this file" or "accept this group". Each
-call gets its own present-propose-confirm-apply round. The user's
-"walk them all" choice in the pacing question is implicit — the skill
-has no faster mode.
+call gets its own present-propose-confirm-apply round. The skill has no
+faster mode by design.
 
 Loop:
 
@@ -306,18 +333,35 @@ before presenting the next call in it to avoid reading the wrong lines:
 rg -n --type rust 'target\s*[:=]\s*"<target>"' <file>
 ```
 
-If every call site has been processed and nothing was changed, surface
-that and stop — don't open an empty PR.
+If every call site has been processed and nothing was changed — or the
+user aborts partway after reviewing zero changes worth applying —
+surface that and stop without opening a PR. **Also offer to roll back
+the claim** on the shared issue: if Step 2 recorded "we just claimed
+it" (not "resumed" and not "skipped"), re-fetch the issue body, remove
+the single ``* `<target>` @<handle>`` bullet we added, confirm the
+edit with the user, and apply via `gh issue edit`. Otherwise other
+contributors will stop on that target forever because of a stale WIP
+entry with no PR behind it. The "resumed" and "skipped" cases leave
+the issue alone — the user owns the entry and can manage it.
 
 ## 6. Verify
 
-- `cargo check --workspace` — must pass. Level macro swaps rarely break
-  compilation, but macro-name typos and `Level::` variant typos do.
-- `cargo fmt` is unnecessary — level swaps do not change line length or
-  layout beyond identifier substitution. If a change did somehow alter
-  formatting, let `cargo fmt` run; don't reformat unrelated regions.
-- Do **not** run clippy here — unrelated warnings from a dirty workspace
-  are noise and not actionable for this PR.
+- `cargo check --workspace --all-features --all-targets` — must pass.
+  Plain `--workspace` skips code behind `cfg(feature = ...)` (notably
+  `test_features` and `protocol_feature_*`) and skips test targets, so
+  macro-name typos or `Level::` variant typos in gated code would slip
+  through. Include `--all-features --all-targets` to cover them.
+- `cargo fmt` — always run. An `info!` → `debug!` or `level = "info"` →
+  `level = "debug"` substitution adds one character and can push a line
+  past the rustfmt width limit; running `cargo fmt` keeps the diff
+  clean. Restrict `fmt` to the files you edited (`cargo fmt -- <file>
+  <file> ...`) so unrelated regions aren't reformatted.
+- Clippy is not run from this skill. AGENTS.md mandates
+  `RUSTFLAGS="-D warnings" cargo clippy --all-features --all-targets`
+  before a commit; that's the `pr` skill's responsibility (it runs as
+  part of the pre-commit path). If the `pr` skill reports clippy
+  warnings in files this skill edited, come back and fix them before
+  re-invoking `pr`.
 
 If `cargo check` fails:
 - Most common cause: misspelled macro (e.g. `tracing::trac!` instead of
@@ -328,19 +372,40 @@ If `cargo check` fails:
 
 ## 7. Open the PR via the `pr` skill
 
-Stage the edits (`git add -- <files>`) and invoke the `pr` skill with:
+Before staging, check the workspace for unrelated edits that could leak
+into this PR:
+
+- `git diff --stat` — list files with unstaged edits.
+- `git diff --cached --stat` — list files already staged.
+
+For each file in either list that is **not** one you edited in Step 5,
+surface it and stop. Ask the user to stash, commit elsewhere, or
+otherwise separate the unrelated work before you stage. For each file
+in either list that **is** also a Step-5 file, check whether it carries
+non-level-change edits — if so, stop and ask (co-located edits may be
+in-progress work the user hasn't realized they left behind).
+
+Once the working tree is clean of unrelated edits, stage only the files
+you edited in Step 5:
+
+```bash
+git add -- <file1> <file2> ...
+```
+
+Then invoke the `pr` skill. Its user-instructions are free-form text;
+only `type:`, `project:`, `ready`, `fork`, `reuse-branch`, and `base:`
+are parsed as hints — everything else goes into the PR description.
+There is no `title:` hint; the title is auto-generated from
+`type` + `project` + staged diff. Pass:
 
 - `type: chore`
-- `project: <crate area>` (e.g. `chain`, `sync` — leave to `pr` skill's
-  auto-detection unless the target maps cleanly to a project)
-- `title: adjust log levels for \`<target>\` target`
+- `project: <crate area>` (e.g. `chain`, `sync` — omit and let the
+  `pr` skill auto-detect if the target doesn't map cleanly to one
+  project)
 - Extra context for the body:
   - one flat bullet per current→proposed transition group, naming the
     style-guide level that justifies it
   - a final bullet: `Part of #16988.`
-
-Memory note: PR descriptions in this repo use flat bullets, no section
-headers.
 
 ## 8. After the PR is open
 
@@ -365,22 +430,21 @@ timing is the user's call. The skill ends here.
 - If the style-guide section has moved or been rewritten since this skill
   was written, trust the current contents of `docs/practices/style.md`,
   not the reproduction in Step 4.
-- **tracing-attributes v0.1.31 `#[instrument]` bug**: when writing a new
-  instrument attribute that uses `parent = <expr>`, the `parent =` named
-  argument must appear **before** `target = "..."` in the argument list.
-  Otherwise the compiler emits a misleading `expected only a single
-  'parent' argument` error. Root cause: the 0.1.31 parser's `parent`
-  branch checks `args.target.is_some()` instead of
-  `args.parent.is_some()` (see `attr.rs:103-106` in the crate source).
-  This ordering constraint only applies to `parent`; other named
-  arguments are order-insensitive.
-- `parent_span: &tracing::Span` arguments usually need `parent =
-  parent_span.clone()` in the instrument attribute, since the `parent`
-  named argument wants an owned Span-ish expression; a bare `&`
-  reference doesn't always compile. Clone is cheap.
-- When converting a `let _span = debug_span!(...).entered()` at the top
-  of a function into `#[tracing::instrument]`, prefer fully-qualifying
-  the attribute (`#[tracing::instrument(...)]`) rather than relying on
-  a `use tracing::instrument` import — some files in this repo have
-  neither import nor convention, and the fully-qualified form always
-  works.
+### If the user asks to convert a span to `#[tracing::instrument]`
+
+Span↔instrument conversions are a Step-5.4 user-requested scope
+expansion, not the default. If the user asks for one mid-walk, a few
+practical traps to watch for:
+
+- In the versions of `tracing-attributes` currently in `Cargo.lock`
+  (0.1.x), the `parent = <expr>` named argument must appear **before**
+  `target = "..."`. Reversing the order triggers a misleading `expected
+  only a single 'parent' argument` error. Check the current crate
+  source if this stops being true.
+- When the span's parent came from a `parent_span: &tracing::Span`
+  argument, use `parent = parent_span.clone()` — the `parent` named
+  argument wants an owned Span-ish expression and a bare reference
+  often doesn't compile.
+- Prefer the fully-qualified `#[tracing::instrument(...)]` form over
+  adding a `use tracing::instrument` — it always works regardless of
+  the file's existing import conventions.
