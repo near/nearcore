@@ -166,9 +166,9 @@ fn slow_test_resharding_v3_state_cleanup() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
     let schedule_node = test.node(schedule_node_index);
@@ -222,9 +222,9 @@ fn slow_test_resharding_v3_do_not_track_children_after_resharding() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
     let schedule_node = test.node(schedule_node_index);
@@ -291,9 +291,9 @@ fn slow_test_resharding_v3_stop_track_child_for_5_epochs() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
     let schedule_node = test.node(schedule_node_index);
@@ -361,9 +361,9 @@ fn slow_test_resharding_v3_stop_track_child_for_5_epochs_with_sibling_in_between
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
     let schedule_node = test.node(schedule_node_index);
@@ -417,9 +417,9 @@ fn slow_test_resharding_v3_sync_child() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
     let schedule_node = test.node(schedule_node_index);
@@ -476,9 +476,9 @@ fn slow_test_resharding_v3_skip_when_no_children_tracked() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     // The node tracks no child shard after the split, so its resharding is skipped and the parent
     // shard's flat storage stays ready.
@@ -516,9 +516,9 @@ fn slow_test_resharding_v3_track_all_shards() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     test.run_until_resharding_mapping_removed();
 
@@ -545,9 +545,9 @@ fn slow_test_resharding_v3_shard_shuffling() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     test.run_until_resharding_mapping_removed();
 
@@ -596,9 +596,9 @@ fn slow_test_resharding_v3_shard_shuffling_untrack_then_track() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
     let schedule_node = test.node(schedule_node_index);
@@ -643,9 +643,9 @@ fn slow_test_resharding_v3_shard_shuffling_intense() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     test.run_until_resharding_mapping_removed();
 

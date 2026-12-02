@@ -874,174 +874,167 @@ impl TestReshardingParametersBuilder {
     /// its own setup transactions.
     fn build_test(self) -> ReshardingTest {
         let mut params = self.build();
-        build_resharding_test(&mut params)
-    }
-}
+        let mut builder = TestLoopBuilder::new();
+        let tracked_shard_schedule = params.tracked_shard_schedule.clone();
 
-/// Builds genesis, the epoch configs and the env of a resharding test, warms it up, and installs
-/// the test's observers: first the ones on the request node's blocks, then the ones on the slowest
-/// node's blocks, then the split tracking and the parent mapping check.
-fn build_resharding_test(params: &mut TestReshardingParameters) -> ReshardingTest {
-    let mut builder = TestLoopBuilder::new();
-    let tracked_shard_schedule = params.tracked_shard_schedule.clone();
+        builder = builder.config_modifier(move |config, client_index| {
+            // Adjust the resharding configuration to make the tests faster.
+            let mut resharding_config = config.resharding_config.get();
+            resharding_config.batch_delay = Duration::milliseconds(1);
+            config.resharding_config.update(resharding_config);
+            // Set the tracked shard schedule if specified for the client at the given index.
+            if let Some(tracked_shard_schedule) = &tracked_shard_schedule {
+                if client_index == tracked_shard_schedule.client_index {
+                    config.tracked_shards_config =
+                        TrackedShardsConfig::Schedule(tracked_shard_schedule.schedule.clone());
+                }
+            }
+        });
+        // With dynamic resharding, we need one protocol upgrade (base → DynamicResharding version).
+        // The genesis epoch must have a static shard layout, and dynamic resharding activates at
+        // PROTOCOL_VERSION.
+        let base_protocol_version = PROTOCOL_VERSION - 1;
+        let mut base_epoch_config = EpochConfigStore::for_chain_id("mainnet", None)
+            .unwrap()
+            .get_config(base_protocol_version)
+            .as_ref()
+            .clone();
+        base_epoch_config.num_block_producer_seats = params.num_producers;
+        base_epoch_config.num_chunk_producer_seats = params.num_producers;
+        base_epoch_config.num_chunk_validator_seats = params.num_producers + params.num_validators;
+        base_epoch_config.shuffle_shard_assignment_for_chunk_producers =
+            params.shuffle_shard_assignment_for_chunk_producers;
+        if !params.chunk_ranges_to_drop.is_empty() {
+            base_epoch_config.block_producer_kickout_threshold = 0;
+            base_epoch_config.chunk_producer_kickout_threshold = 0;
+            base_epoch_config.chunk_validator_only_kickout_threshold = 0;
+        }
 
-    builder = builder.config_modifier(move |config, client_index| {
-        // Adjust the resharding configuration to make the tests faster.
-        let mut resharding_config = config.resharding_config.get();
-        resharding_config.batch_delay = Duration::milliseconds(1);
-        config.resharding_config.update(resharding_config);
-        // Set the tracked shard schedule if specified for the client at the given index.
-        if let Some(tracked_shard_schedule) = &tracked_shard_schedule {
-            if client_index == tracked_shard_schedule.client_index {
-                config.tracked_shards_config =
-                    TrackedShardsConfig::Schedule(tracked_shard_schedule.schedule.clone());
+        let base_shard_layout = get_base_shard_layout();
+        let base_epoch_config = base_epoch_config.with_shard_layout(base_shard_layout.clone());
+        let mut new_boundary_account = params.new_boundary_account.clone();
+        let initial_num_shards = base_shard_layout.num_shards();
+
+        let genesis = TestGenesisBuilder::new()
+            .genesis_time_from_clock(&builder.clock())
+            .shard_layout(base_shard_layout.clone())
+            .protocol_version(base_protocol_version)
+            .epoch_length(params.epoch_length)
+            .validators_spec(ValidatorsSpec::desired_roles(
+                &params.producers.iter().map(|account_id| account_id.as_str()).collect_vec(),
+                &params.validators.iter().map(|account_id| account_id.as_str()).collect_vec(),
+            ))
+            .add_user_accounts_simple(&params.accounts, params.initial_balance)
+            .add_gas_keys(&params.gas_key_accounts)
+            .build();
+
+        let (epoch_config_store, expected_num_shards, voting_schedule) = build_epoch_config_store(
+            base_epoch_config,
+            &base_shard_layout,
+            base_protocol_version,
+            &mut new_boundary_account,
+            params.second_resharding_boundary_account.as_ref(),
+        );
+        if let Some(schedule) = voting_schedule {
+            builder = builder.protocol_upgrade_schedule(schedule);
+        }
+
+        if params.second_resharding_boundary_account.is_some() {
+            assert_eq!(expected_num_shards, initial_num_shards + 2);
+        } else {
+            assert_eq!(expected_num_shards, initial_num_shards + 1);
+        }
+        let parent_shard_uid = base_shard_layout.account_id_to_shard_uid(&new_boundary_account);
+
+        if params.track_all_shards {
+            builder = builder.track_all_shards();
+        }
+
+        if params.limit_outgoing_gas || params.short_yield_timeout {
+            // RuntimeConfig::test() sets yield_timeout_length_in_blocks to a lower value
+            // (TEST_CONFIG_YIELD_TIMEOUT_LENGTH = 10). No need to set it manually for short_yield_timeout.
+            let mut runtime_config = RuntimeConfig::test();
+            if params.limit_outgoing_gas {
+                runtime_config.congestion_control_config.max_outgoing_gas = Gas::from_teragas(100);
+                runtime_config.congestion_control_config.min_outgoing_gas = Gas::from_teragas(100);
+            }
+            let runtime_config_store = RuntimeConfigStore::with_one_config(runtime_config);
+            builder = builder.runtime_config_store(runtime_config_store);
+        }
+
+        let client_index = params.client_index;
+        let client_account_id = params.clients[client_index].clone();
+
+        let env = builder
+            .genesis(genesis)
+            .epoch_config_store(epoch_config_store)
+            .clients(params.clients.clone())
+            .cold_storage_archival_clients(params.archivals.clone())
+            .load_memtries_for_tracked_shards(params.load_memtries_for_tracked_shards)
+            .gc_num_epochs_to_keep(GC_NUM_EPOCHS_TO_KEEP)
+            .delay_warmup()
+            .build()
+            .drop(DropCondition::ProtocolUpgradeChunkRange(
+                base_protocol_version + 1,
+                params.chunk_ranges_to_drop.clone(),
+            ))
+            .warmup();
+
+        let archival_node_index = params
+            .archivals
+            .first()
+            .map(|archival_id| params.clients.iter().position(|id| id == archival_id).unwrap());
+        let roles = NodeRoles { request_node_index: client_index, archival_node_index };
+        let progress = Rc::new(RefCell::new(ReshardingProgress {
+            initial_num_shards,
+            expected_num_shards,
+            parent_shard_uid,
+            num_epochs_to_wait: params.num_epochs_to_wait,
+            shuffle_shard_assignment_for_chunk_producers: params
+                .shuffle_shard_assignment_for_chunk_producers,
+            has_second_split: params.second_resharding_boundary_account.is_some(),
+            first_split_epoch_height: None,
+            final_split_resharding_block_hash: None,
+            height_without_mapped_children: None,
+            completed: false,
+        }));
+
+        let mut env = env;
+        #[cfg(feature = "test_features")]
+        if params.delay_flat_state_resharding > 0 {
+            for node_data in &env.node_datas {
+                let handle = node_data.resharding_sender.actor_handle();
+                let resharding_actor = env.test_loop.data.get_mut(&handle);
+                resharding_actor.adv_task_delay_by_blocks = params.delay_flat_state_resharding;
             }
         }
-    });
-    // With dynamic resharding, we need one protocol upgrade (base → DynamicResharding version).
-    // The genesis epoch must have a static shard layout, and dynamic resharding activates at
-    // PROTOCOL_VERSION.
-    let base_protocol_version = PROTOCOL_VERSION - 1;
-    let mut base_epoch_config = EpochConfigStore::for_chain_id("mainnet", None)
-        .unwrap()
-        .get_config(base_protocol_version)
-        .as_ref()
-        .clone();
-    base_epoch_config.num_block_producer_seats = params.num_producers;
-    base_epoch_config.num_chunk_producer_seats = params.num_producers;
-    base_epoch_config.num_chunk_validator_seats = params.num_producers + params.num_validators;
-    base_epoch_config.shuffle_shard_assignment_for_chunk_producers =
-        params.shuffle_shard_assignment_for_chunk_producers;
-    if !params.chunk_ranges_to_drop.is_empty() {
-        base_epoch_config.block_producer_kickout_threshold = 0;
-        base_epoch_config.chunk_producer_kickout_threshold = 0;
-        base_epoch_config.chunk_validator_only_kickout_threshold = 0;
-    }
-
-    let base_shard_layout = get_base_shard_layout();
-    let base_epoch_config = base_epoch_config.with_shard_layout(base_shard_layout.clone());
-    let mut new_boundary_account = params.new_boundary_account.clone();
-    let initial_num_shards = base_shard_layout.num_shards();
-
-    let genesis = TestGenesisBuilder::new()
-        .genesis_time_from_clock(&builder.clock())
-        .shard_layout(base_shard_layout.clone())
-        .protocol_version(base_protocol_version)
-        .epoch_length(params.epoch_length)
-        .validators_spec(ValidatorsSpec::desired_roles(
-            &params.producers.iter().map(|account_id| account_id.as_str()).collect_vec(),
-            &params.validators.iter().map(|account_id| account_id.as_str()).collect_vec(),
-        ))
-        .add_user_accounts_simple(&params.accounts, params.initial_balance)
-        .add_gas_keys(&params.gas_key_accounts)
-        .build();
-
-    let (epoch_config_store, expected_num_shards, voting_schedule) = build_epoch_config_store(
-        base_epoch_config,
-        &base_shard_layout,
-        base_protocol_version,
-        &mut new_boundary_account,
-        params.second_resharding_boundary_account.as_ref(),
-    );
-    if let Some(schedule) = voting_schedule {
-        builder = builder.protocol_upgrade_schedule(schedule);
-    }
-
-    if params.second_resharding_boundary_account.is_some() {
-        assert_eq!(expected_num_shards, initial_num_shards + 2);
-    } else {
-        assert_eq!(expected_num_shards, initial_num_shards + 1);
-    }
-    let parent_shard_uid = base_shard_layout.account_id_to_shard_uid(&new_boundary_account);
-
-    if params.track_all_shards {
-        builder = builder.track_all_shards();
-    }
-
-    if params.limit_outgoing_gas || params.short_yield_timeout {
-        // RuntimeConfig::test() sets yield_timeout_length_in_blocks to a lower value
-        // (TEST_CONFIG_YIELD_TIMEOUT_LENGTH = 10). No need to set it manually for short_yield_timeout.
-        let mut runtime_config = RuntimeConfig::test();
-        if params.limit_outgoing_gas {
-            runtime_config.congestion_control_config.max_outgoing_gas = Gas::from_teragas(100);
-            runtime_config.congestion_control_config.min_outgoing_gas = Gas::from_teragas(100);
+        for action in take(&mut params.request_node_actions) {
+            install_block_action(&mut env, BlockSource::Node(client_index), roles, action);
         }
-        let runtime_config_store = RuntimeConfigStore::with_one_config(runtime_config);
-        builder = builder.runtime_config_store(runtime_config_store);
-    }
-
-    let client_index = params.client_index;
-    let client_account_id = params.clients[client_index].clone();
-
-    let env = builder
-        .genesis(genesis)
-        .epoch_config_store(epoch_config_store)
-        .clients(params.clients.clone())
-        .cold_storage_archival_clients(params.archivals.clone())
-        .load_memtries_for_tracked_shards(params.load_memtries_for_tracked_shards)
-        .gc_num_epochs_to_keep(GC_NUM_EPOCHS_TO_KEEP)
-        .delay_warmup()
-        .build()
-        .drop(DropCondition::ProtocolUpgradeChunkRange(
-            base_protocol_version + 1,
-            params.chunk_ranges_to_drop.clone(),
-        ))
-        .warmup();
-
-    let archival_node_index = params
-        .archivals
-        .first()
-        .map(|archival_id| params.clients.iter().position(|id| id == archival_id).unwrap());
-    let roles = NodeRoles { request_node_index: client_index, archival_node_index };
-    let progress = Rc::new(RefCell::new(ReshardingProgress {
-        initial_num_shards,
-        expected_num_shards,
-        parent_shard_uid,
-        num_epochs_to_wait: params.num_epochs_to_wait,
-        shuffle_shard_assignment_for_chunk_producers: params
-            .shuffle_shard_assignment_for_chunk_producers,
-        has_second_split: params.second_resharding_boundary_account.is_some(),
-        first_split_epoch_height: None,
-        final_split_resharding_block_hash: None,
-        height_without_mapped_children: None,
-        completed: false,
-    }));
-
-    let mut env = env;
-    #[cfg(feature = "test_features")]
-    if params.delay_flat_state_resharding > 0 {
-        for node_data in &env.node_datas {
-            let handle = node_data.resharding_sender.actor_handle();
-            let resharding_actor = env.test_loop.data.get_mut(&handle);
-            resharding_actor.adv_task_delay_by_blocks = params.delay_flat_state_resharding;
+        for action in take(&mut params.slowest_node_actions) {
+            install_block_action(&mut env, BlockSource::SlowestNode, roles, action);
         }
-    }
-    for action in take(&mut params.request_node_actions) {
-        install_block_action(&mut env, BlockSource::Node(client_index), roles, action);
-    }
-    for action in take(&mut params.slowest_node_actions) {
-        install_block_action(&mut env, BlockSource::SlowestNode, roles, action);
-    }
-    install_block_action(
-        &mut env,
-        BlockSource::SlowestNode,
-        roles,
-        Box::new(SplitTracking { progress: progress.clone() }),
-    );
-    install_block_action(
-        &mut env,
-        BlockSource::SlowestNode,
-        roles,
-        Box::new(ParentMappingCheck { progress: progress.clone() }),
-    );
+        install_block_action(
+            &mut env,
+            BlockSource::SlowestNode,
+            roles,
+            Box::new(SplitTracking { progress: progress.clone() }),
+        );
+        install_block_action(
+            &mut env,
+            BlockSource::SlowestNode,
+            roles,
+            Box::new(ParentMappingCheck { progress: progress.clone() }),
+        );
 
-    ReshardingTest {
-        env,
-        request_node_index: client_index,
-        request_node_account_id: client_account_id,
-        progress,
-        num_epochs_to_wait: params.num_epochs_to_wait,
-        epoch_length: params.epoch_length,
+        ReshardingTest {
+            env,
+            request_node_index: client_index,
+            request_node_account_id: client_account_id,
+            progress,
+            num_epochs_to_wait: params.num_epochs_to_wait,
+            epoch_length: params.epoch_length,
+        }
     }
 }
 
@@ -1266,11 +1259,7 @@ impl ReshardingTest {
 
     /// Runs for the time the setup transactions need, then checks that they succeeded.
     fn wait_for_setup_transactions(&mut self, txs: &[CryptoHash]) {
-        self.wait_for_setup_transactions_for(Duration::milliseconds(2300), txs);
-    }
-
-    fn wait_for_setup_transactions_for(&mut self, duration: Duration, txs: &[CryptoHash]) {
-        self.env.test_loop.run_for(duration);
+        self.env.test_loop.run_for(Duration::seconds(5));
         check_txs(
             &self.env.test_loop.data,
             &self.env.node_datas,

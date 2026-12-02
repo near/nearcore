@@ -12,7 +12,6 @@ use crate::utils::resharding::{
 use assert_matches::assert_matches;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as STANDARD_BASE64;
-use near_async::time::Duration;
 use near_crypto::Signer;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::action::{GlobalContractDeployMode, GlobalContractIdentifier};
@@ -47,11 +46,10 @@ fn slow_test_resharding_v3_delayed_receipts_left_child() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&account),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let resharding_height = test.run_until_resharding_block();
     assert_receipts_present(&test.request_node(), &[&account], ReceiptKind::Delayed);
@@ -123,13 +121,13 @@ fn test_resharding_v3_global_contract_base(
         .build_test();
 
     // The global contract has to be deployed before the account that uses it sends its first call.
-    let deploy_tx = test.submit_deploy_global_contract(&global_contract_deployer, deploy_mode);
-    test.wait_for_setup_transactions_for(Duration::seconds(5), &[deploy_tx]);
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
+        test.submit_deploy_global_contract(&global_contract_deployer, deploy_mode)
+    ]);
+    test.wait_for_setup_transactions(&[
         test.submit_use_global_contract(&global_contract_user, identifier),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let resharding_height = test.run_until_resharding_block();
     assert_receipts_present(&test.request_node(), &[&global_contract_user], ReceiptKind::Delayed);
@@ -167,11 +165,10 @@ fn slow_test_resharding_v3_delayed_receipts_right_child() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&account),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let resharding_height = test.run_until_resharding_block();
     assert_receipts_present(&test.request_node(), &[&account], ReceiptKind::Delayed);
@@ -217,11 +214,10 @@ fn slow_test_resharding_v3_split_parent_buffered_receipts() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&receiver_account),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let resharding_height = test.run_until_resharding_block();
     assert_receipts_present(&test.request_node(), &[&account_in_parent], ReceiptKind::Buffered);
@@ -266,12 +262,11 @@ fn slow_test_resharding_v3_buffered_receipts_towards_splitted_shard() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&account_in_left_child),
         test.submit_deploy_test_contract(&account_in_right_child),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let resharding_height = test.run_until_resharding_block();
     assert_receipts_present(
@@ -324,13 +319,12 @@ fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
         test.submit_deploy_test_contract(&contract_in_right_child),
         test.submit_deploy_test_contract(&contract_in_stable_shard),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let request_node_index = test.request_node_index();
     let mut calls = ContractCalls::new();
@@ -404,11 +398,10 @@ fn slow_test_resharding_v3_outgoing_receipts_towards_splitted_shard() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&receiver_account),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let resharding_height = test.run_until_resharding_block();
     let tx_check_height = resharding_height + DEFAULT_EPOCH_LENGTH;
@@ -449,11 +442,10 @@ fn slow_test_resharding_v3_outgoing_receipts_from_splitted_shard() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&receiver_account),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let resharding_height = test.run_until_resharding_block();
     let tx_check_height = resharding_height + INCREASED_EPOCH_LENGTH;
@@ -695,12 +687,11 @@ fn slow_test_resharding_v3_yield_resume() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
         test.submit_deploy_test_contract(&contract_in_right_child),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let mut calls = ContractCalls::new();
     test.run_until_blocks_before_resharding_epoch_ends(5);
@@ -752,12 +743,11 @@ fn slow_test_resharding_v3_yield_resume_with_id() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
         test.submit_deploy_latest_protocol_test_contract(&contract_in_left_child),
         test.submit_deploy_latest_protocol_test_contract(&contract_in_right_child),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let mut calls = ContractCalls::new();
     test.run_until_blocks_before_resharding_epoch_ends(5);
@@ -828,12 +818,11 @@ fn slow_test_resharding_v3_yield_timeout() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
         test.submit_deploy_test_contract(&contract_in_right_child),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let mut calls = ContractCalls::new();
     test.run_until_blocks_before_resharding_epoch_ends(5);
@@ -888,12 +877,11 @@ fn slow_test_resharding_v3_promise_yield_indices_gc_correctness() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
         test.submit_deploy_test_contract(&contract_in_right_child),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let request_node_index = test.request_node_index();
     let mut calls = ContractCalls::new();
@@ -964,12 +952,11 @@ fn slow_test_resharding_v3_delayed_receipts_gc_correctness() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs = [
+    test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
         test.submit_deploy_test_contract(&contract_in_right_child),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
-    ];
-    test.wait_for_setup_transactions(&setup_txs);
+    ]);
 
     let request_node_index = test.request_node_index();
     let mut calls = ContractCalls::new();

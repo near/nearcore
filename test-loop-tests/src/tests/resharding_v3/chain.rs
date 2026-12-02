@@ -26,9 +26,9 @@ fn slow_test_resharding_v3() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     test.run_until_resharding_mapping_removed();
 
@@ -79,9 +79,9 @@ fn slow_test_resharding_v3_drop_chunks_before() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     test.run_until_resharding_mapping_removed();
 
@@ -107,9 +107,9 @@ fn slow_test_resharding_v3_drop_chunks_after() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     test.run_until_resharding_mapping_removed();
 
@@ -136,9 +136,9 @@ fn slow_test_resharding_v3_drop_chunks_before_and_after() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     test.run_until_resharding_mapping_removed();
 
@@ -165,9 +165,9 @@ fn slow_test_resharding_v3_drop_chunks_all() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     test.run_until_resharding_mapping_removed();
 
@@ -198,9 +198,9 @@ fn slow_test_resharding_v3_resharding_block_in_fork() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     // Fork the chain at the last block of the old shard layout.
     let resharding_height = test.run_until_resharding_block();
@@ -248,9 +248,9 @@ fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     // Fork the chain at the last block of the old shard layout.
     let resharding_height = test.run_until_resharding_block();
@@ -299,9 +299,9 @@ fn slow_test_resharding_v3_double_sign_resharding_block_last_fork() {
         .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
-    let setup_txs =
-        [deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)];
-    test.wait_for_setup_transactions(&setup_txs);
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
 
     // Fork the chain at the last block of the old shard layout.
     let resharding_height = test.run_until_resharding_block();
