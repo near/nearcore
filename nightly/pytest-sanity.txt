@@ -159,12 +159,6 @@ pytest sanity/rpc_view_history.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/rpc_view_history.py --features nightly,protocol_feature_spice
 
-# Tests switching between memtries and disktries.
-# TODO(#13551): Enable after fixing flaky test
-# pytest sanity/memtrie_disktrie_switch.py
-# pytest sanity/memtrie_disktrie_switch.py --features nightly
-# pytest sanity/memtrie_disktrie_switch.py --features nightly,protocol_feature_spice
-
 # Tests the replay of chain blocks on an archival node.
 pytest sanity/replay_chain_from_archive.py
 pytest sanity/replay_chain_from_archive.py --features nightly
