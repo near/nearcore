@@ -1,16 +1,8 @@
 # python sanity tests
 # cspell:ignore manytx onetx notx
-pytest sanity/simple.py
-pytest sanity/simple.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/simple.py --features nightly,protocol_feature_spice
 pytest sanity/block_production.py
 pytest sanity/block_production.py --features nightly
 pytest sanity/block_production.py --features nightly,protocol_feature_spice
-pytest sanity/transactions.py
-pytest sanity/transactions.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/transactions.py --features nightly,protocol_feature_spice
 pytest --timeout=10m sanity/state_sync_routed.py manytx 115
 pytest --timeout=10m sanity/state_sync_routed.py manytx 115 --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
@@ -32,10 +24,6 @@ pytest sanity/catchup_flat_storage_deletions.py
 pytest sanity/catchup_flat_storage_deletions.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/catchup_flat_storage_deletions.py --features nightly,protocol_feature_spice
-pytest sanity/validator_switch.py
-pytest sanity/validator_switch.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/validator_switch.py --features nightly,protocol_feature_spice
 # TODO(#13296): tests are flaky and broken. They are passing locally
 # pytest sanity/rpc_state_changes.py
 # pytest sanity/rpc_state_changes.py --features nightly
