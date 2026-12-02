@@ -1986,7 +1986,7 @@ fn block_certification_core_statements_with_wrong_endorser(
     core_statements
 }
 
-fn block_builder(chain: &Chain, prev_block: &Block) -> TestBlockBuilder {
+pub(super) fn block_builder(chain: &Chain, prev_block: &Block) -> TestBlockBuilder {
     let block_producer = chain
         .epoch_manager
         .get_block_producer_info(prev_block.header().epoch_id(), prev_block.header().height() + 1)

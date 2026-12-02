@@ -5,9 +5,9 @@ use crate::spice::all_stake_fallback::{
 use crate::spice::core::SpiceCoreReader;
 use crate::spice::core_writer_actor::ProcessedBlock;
 use crate::spice::tests::core::{
-    block_certification_core_statements, build_block, core_reader, core_writer_actor,
-    endorse_chunk, endorsement_into_core_statement, process_block, setup, setup_with_validators,
-    test_chunk_endorsement, test_execution_result_for_chunk,
+    block_builder, block_certification_core_statements, build_block, core_reader,
+    core_writer_actor, endorse_chunk, endorsement_into_core_statement, process_block, setup,
+    setup_with_validators, test_chunk_endorsement, test_execution_result_for_chunk,
 };
 use crate::test_utils::get_chain_with_genesis_and_epoch_config_store;
 use crate::{Block, Chain};
@@ -391,7 +391,7 @@ fn test_execution_result_certified_by_on_chain_endorsements_once_eligible() {
     let statements = core_reader
         .core_statements_for_next_block(tip.header(), tip.header().height() + 1)
         .unwrap();
-    assert!(statements.contains(&result_statement));
+    assert_eq!(statements, vec![result_statement.clone()]);
     let eligible_block = build_block(&chain, &tip, statements);
     core_reader.validate_core_statements_in_block(&eligible_block).unwrap();
 
@@ -400,22 +400,27 @@ fn test_execution_result_certified_by_on_chain_endorsements_once_eligible() {
     let statements = core_reader
         .core_statements_for_next_block(prev.header(), prev.header().height() + 1)
         .unwrap();
-    assert!(!statements.contains(&result_statement));
+    assert_eq!(statements, vec![]);
     let ineligible_block = build_block(&chain, &prev, vec![result_statement.clone()]);
     assert_matches!(
         core_reader.validate_core_statements_in_block(&ineligible_block),
         Err(InvalidSpiceCoreStatementsError::InvalidCoreStatement {
+            index: 0,
             reason: "execution results included without enough corresponding endorsement",
-            ..
         })
     );
 
     // Check: on `prev` with one height skipped, the next block lands at the window. The producer
-    // adds the result.
-    let statements = core_reader
-        .core_statements_for_next_block(prev.header(), prev.header().height() + 2)
-        .unwrap();
-    assert!(statements.contains(&result_statement));
+    // adds the result, and validation accepts the block.
+    let skipped_height = prev.header().height() + 2;
+    let statements =
+        core_reader.core_statements_for_next_block(prev.header(), skipped_height).unwrap();
+    assert_eq!(statements, vec![result_statement.clone()]);
+    let skipped_height_block = block_builder(&chain, &prev)
+        .height(skipped_height)
+        .spice_core_statements(statements)
+        .build();
+    core_reader.validate_core_statements_in_block(&skipped_height_block).unwrap();
 }
 
 #[test]
@@ -432,7 +437,6 @@ fn test_producer_leaves_out_chunk_certified_by_endorsements_without_result() {
 
     // Setup: the designated validators split into two halves, neither certifying alone.
     let chunk_header = block2.chunks().iter_raw().next().unwrap().clone();
-    let chunk_id = SpiceChunkId { block_hash: *block2.hash(), shard_id: chunk_header.shard_id() };
     let (designated, _) = split_designated(&chain, &block2, &chunk_header, &validators);
     let (on_chain, from_fork) = designated.split_at(designated.len() / 2);
     let designated_assignment = chain
@@ -464,7 +468,7 @@ fn test_producer_leaves_out_chunk_certified_by_endorsements_without_result() {
     let statements = core_reader
         .core_statements_for_next_block(tip.header(), tip.header().height() + 1)
         .unwrap();
-    assert!(statements.iter().all(|statement| statement.chunk_id() != &chunk_id));
+    assert_eq!(statements, vec![]);
     let next_block = build_block(&chain, &tip, statements);
     core_reader.validate_core_statements_in_block(&next_block).unwrap();
 }

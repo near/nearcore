@@ -420,13 +420,13 @@ impl SpiceCoreReader {
 
     pub fn core_statements_for_next_block(
         &self,
-        block_header: &BlockHeader,
+        prev_block_header: &BlockHeader,
         next_block_height: BlockHeight,
     ) -> Result<Vec<SpiceCoreStatement>, Error> {
-        if block_header.is_genesis() {
+        if prev_block_header.is_genesis() {
             return Ok(vec![]);
         }
-        let block_hash = block_header.hash();
+        let block_hash = prev_block_header.hash();
 
         let uncertified_chunks = self.get_uncertified_chunks(block_hash)?;
 
@@ -458,7 +458,8 @@ impl SpiceCoreReader {
 
     /// Returns core statements this node can contribute for a single uncertified chunk: the
     /// endorsements it holds that are not on chain yet, and the chunk's execution result if the
-    /// chunk certifies in the block at `next_block_height`.
+    /// chunk certifies in the block at `next_block_height`. Returns none if the chunk certifies
+    /// but this node lacks its execution result.
     fn core_statements_for_chunk(
         &self,
         next_block_height: BlockHeight,
