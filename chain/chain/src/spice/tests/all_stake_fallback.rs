@@ -3,14 +3,16 @@ use crate::spice::all_stake_fallback::{
     is_fallback_only_chunk,
 };
 use crate::spice::core::SpiceCoreReader;
+use crate::spice::core_writer_actor::ProcessedBlock;
 use crate::spice::tests::core::{
-    block_certification_core_statements, build_block, core_reader, endorsement_into_core_statement,
-    process_block, setup, setup_with_validators, test_chunk_endorsement,
-    test_execution_result_for_chunk,
+    block_certification_core_statements, build_block, core_reader, core_writer_actor,
+    endorse_chunk, endorsement_into_core_statement, process_block, setup, setup_with_validators,
+    test_chunk_endorsement, test_execution_result_for_chunk,
 };
 use crate::test_utils::get_chain_with_genesis_and_epoch_config_store;
 use crate::{Block, Chain};
 use assert_matches::assert_matches;
+use near_async::messaging::Handler as _;
 use near_async::time::Clock;
 use near_chain_configs::DEFAULT_GC_NUM_EPOCHS_TO_KEEP;
 use near_chain_configs::test_genesis::{
@@ -333,6 +335,138 @@ fn test_validate_all_stake_certification_when_designated_insufficient() {
             ..
         })
     );
+}
+
+// The designated endorsements on chain hold less than 2/3 of the designated stake but more than
+// 1/3 of all stake. Once the chunk is fallback-eligible, they certify it with no new endorsement:
+// the producer adds the execution result alone, and validation accepts it.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_execution_result_certified_by_on_chain_endorsements_once_eligible() {
+    let validators = many_validators();
+    let (mut chain, core_reader) = setup_with_validators(&validators);
+    let mut core_writer = core_writer_actor(&chain);
+    let genesis = chain.genesis_block();
+    let block1 = append_block(&mut chain, &genesis, vec![]);
+    let certify_block1 = certify_block_designated(&chain, &block1);
+    let block2 = append_block(&mut chain, &block1, vec![]);
+    let block3 = append_block(&mut chain, &block2, certify_block1);
+
+    // Setup: half of the designated validators endorse.
+    let chunk_header = block2.chunks().iter_raw().next().unwrap().clone();
+    let chunk_id = SpiceChunkId { block_hash: *block2.hash(), shard_id: chunk_header.shard_id() };
+    let (designated, _) = split_designated(&chain, &block2, &chunk_header, &validators);
+    let endorsers = &designated[..designated.len() / 2];
+    let endorser_set: HashSet<AccountId> = endorsers.iter().cloned().collect();
+    let designated_assignment = chain
+        .epoch_manager
+        .get_chunk_validator_assignments(
+            block2.header().epoch_id(),
+            chunk_header.shard_id(),
+            block2.header().height(),
+        )
+        .unwrap();
+    let all_stake =
+        all_stake_fallback_assignment(chain.epoch_manager.as_ref(), block2.header().epoch_id())
+            .unwrap();
+    assert!(!designated_assignment.is_endorsed(&endorser_set));
+    assert!(all_stake.is_endorsed_by_more_than_one_third(&endorser_set));
+
+    // Setup: the endorsements land on chain before the window opens, so they certify nothing yet.
+    // This node received one of them directly, with the execution result.
+    let block4 = append_block(
+        &mut chain,
+        &block3,
+        endorsement_statements(endorsers, &block2, &chunk_header),
+    );
+    endorse_chunk(&chain, &mut core_writer, &chunk_id, &[endorsers[0].to_string()]);
+    let delay = SPICE_FALLBACK_CERTIFICATION_DELAY;
+    let cert_height = block3.header().height();
+    let prev = advance_to_height(&mut chain, &block4, cert_height + delay - 2);
+    let tip = append_block(&mut chain, &prev, vec![]);
+    let result_statement = execution_result_statement(&block2, &chunk_header);
+
+    // Check: on `tip`, the next block lands at the window. The producer adds the result, and
+    // validation accepts the block.
+    let statements = core_reader
+        .core_statements_for_next_block(tip.header(), tip.header().height() + 1)
+        .unwrap();
+    assert!(statements.contains(&result_statement));
+    let eligible_block = build_block(&chain, &tip, statements);
+    core_reader.validate_core_statements_in_block(&eligible_block).unwrap();
+
+    // Check: on `prev`, the next block lands just below the window. The producer leaves the result
+    // out, and validation rejects a block that carries it.
+    let statements = core_reader
+        .core_statements_for_next_block(prev.header(), prev.header().height() + 1)
+        .unwrap();
+    assert!(!statements.contains(&result_statement));
+    let ineligible_block = build_block(&chain, &prev, vec![result_statement.clone()]);
+    assert_matches!(
+        core_reader.validate_core_statements_in_block(&ineligible_block),
+        Err(InvalidSpiceCoreStatementsError::InvalidCoreStatement {
+            reason: "execution results included without enough corresponding endorsement",
+            ..
+        })
+    );
+
+    // Check: on `prev` with one height skipped, the next block lands at the window. The producer
+    // adds the result.
+    let statements = core_reader
+        .core_statements_for_next_block(prev.header(), prev.header().height() + 2)
+        .unwrap();
+    assert!(statements.contains(&result_statement));
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_producer_leaves_out_chunk_certified_by_endorsements_without_result() {
+    let validators = many_validators();
+    let (mut chain, core_reader) = setup_with_validators(&validators);
+    let mut core_writer = core_writer_actor(&chain);
+    let genesis = chain.genesis_block();
+    let block1 = append_block(&mut chain, &genesis, vec![]);
+    let certify_block1 = certify_block_designated(&chain, &block1);
+    let block2 = append_block(&mut chain, &block1, vec![]);
+    let block3 = append_block(&mut chain, &block2, certify_block1);
+
+    // Setup: the designated validators split into two halves, neither certifying alone.
+    let chunk_header = block2.chunks().iter_raw().next().unwrap().clone();
+    let chunk_id = SpiceChunkId { block_hash: *block2.hash(), shard_id: chunk_header.shard_id() };
+    let (designated, _) = split_designated(&chain, &block2, &chunk_header, &validators);
+    let (on_chain, from_fork) = designated.split_at(designated.len() / 2);
+    let designated_assignment = chain
+        .epoch_manager
+        .get_chunk_validator_assignments(
+            block2.header().epoch_id(),
+            chunk_header.shard_id(),
+            block2.header().height(),
+        )
+        .unwrap();
+    let as_set = |accounts: &[AccountId]| accounts.iter().cloned().collect::<HashSet<_>>();
+    assert!(!designated_assignment.is_endorsed(&as_set(on_chain)));
+    assert!(!designated_assignment.is_endorsed(&as_set(from_fork)));
+    assert!(designated_assignment.is_endorsed(&as_set(&designated)));
+
+    // Setup: a fork block carries `from_fork`'s endorsements. This node's core writer stores
+    // them, but the block carries no execution result, so the node never gets it.
+    let fork_block = append_block(
+        &mut chain,
+        &block3,
+        endorsement_statements(from_fork, &block2, &chunk_header),
+    );
+    core_writer.handle(ProcessedBlock { block_hash: *fork_block.hash() });
+    let tip =
+        append_block(&mut chain, &block3, endorsement_statements(on_chain, &block2, &chunk_header));
+
+    // Check: on `tip`, the stored `from_fork` endorsements would complete certification, but this
+    // node lacks the result, so the producer leaves the chunk out and builds a valid block.
+    let statements = core_reader
+        .core_statements_for_next_block(tip.header(), tip.header().height() + 1)
+        .unwrap();
+    assert!(statements.iter().all(|statement| statement.chunk_id() != &chunk_id));
+    let next_block = build_block(&chain, &tip, statements);
+    core_reader.validate_core_statements_in_block(&next_block).unwrap();
 }
 
 // Like the designated path, once on-chain endorsements reach the all-stake threshold (more than
