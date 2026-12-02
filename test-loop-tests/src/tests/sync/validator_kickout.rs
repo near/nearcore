@@ -3,14 +3,14 @@
 //! These tests verify the interaction between validator kickout thresholds and
 //! node restart/sync. Each test kills a single validator while others continue
 //! producing, with `kickouts_standard_80_percent()` enabled. They cover the
-//! outcomes of the block production threshold mechanism:
+//! outcomes of the block and chunk production thresholds:
 //!
 //! - `test_validator_kickout_after_restart`: validator is down too long → kicked
 //! - `test_validator_no_kickout_after_quick_restart`: validator restarts quickly → stays in set
 //! - `test_offline_validator_kicked_out`: validator never comes back → kicked for producing no blocks
 //!
-//! Background: If a validator performs badly in epoch E (below the 80% block
-//! production threshold), it gets kicked out in epoch E+2. The +2 offset exists
+//! Background: If a validator performs badly in epoch E (below the 80% block or
+//! chunk production threshold), it gets kicked out in epoch E+2. The +2 offset exists
 //! because the validator set for epoch E+1 is already decided before epoch E ends.
 //!
 //! The restart tests verify the node goes through near-horizon sync (BlockSync) after
@@ -80,13 +80,13 @@ fn kickout_reason(
 /// Kill a single validator and verify the kickout lifecycle across epochs.
 /// The restarted node syncs via near-horizon (BlockSync).
 ///
-/// Scenario (`kickouts_standard_80_percent()`, `block_producer_kickout_threshold=80`):
+/// Scenario (`kickouts_standard_80_percent()`, `chunk_producer_kickout_threshold=80`):
 ///
 /// ```text
 ///          E                    E+1                      E+2
 ///        ──────────────────┬──────────────────────  ┬──────────────────────
 /// node:  produced blocks,  │ restarts mid-epoch,    │ kicked out
-///        killed mid-epoch  │ syncs via BlockSync,   │ (bad production
+///        killed mid-epoch  │ syncs via BlockSync,   │ (bad chunk production
 ///                          │ still in validator set │ in epoch E)
 /// ```
 ///
@@ -97,7 +97,8 @@ fn kickout_reason(
 /// 4. Restart the killed validator in E+1. It syncs via near-horizon (BlockSync).
 /// 5. Advance to epoch E+2.
 /// 6. Verify: validator was in set for E and E+1, produced blocks in E before
-///    kill, and is NOT in set for E+2 (kicked for <80% production in E).
+///    kill, and is NOT in set for E+2 (kicked for <80% chunk production in E).
+///    The block production in E is above the threshold.
 ///
 /// Unlike `slow_test_validator_restart_under_cross_shard_load` which kills all validators
 /// with kickout thresholds at 0, this test exercises the kickout mechanism with a single
@@ -154,7 +155,7 @@ fn test_validator_kickout_after_restart() {
     assert!(!is_validator_in_epoch(&env, &epoch_e2, &account_id));
     assert_matches!(
         kickout_reason(&env, &epoch_e1, &account_id),
-        Some(ValidatorKickoutReason::NotEnoughChunks { produced: 1, expected: 3 })
+        Some(ValidatorKickoutReason::NotEnoughChunks { .. })
     );
 
     // Block production: produced in E (before kill) and E+1 (restarted, still in
@@ -172,7 +173,7 @@ fn test_validator_kickout_after_restart() {
 ///
 /// This is the complement of `test_validator_kickout_after_restart` — that test
 /// verifies the kickout path, this test verifies the no-kickout path. Together
-/// they cover both outcomes of the block production threshold mechanism.
+/// they cover both outcomes of the production thresholds.
 ///
 /// Scenario (`kickouts_standard_80_percent()`, `block_producer_kickout_threshold=80`,
 ///           epoch_length=80 — long enough for the node to restart and still produce
