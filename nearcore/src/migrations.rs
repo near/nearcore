@@ -1090,6 +1090,10 @@ mod tests {
         // The column family now exists and is readable. It is empty until EarlyKickout
         // activates.
         assert_eq!(migrated_store.iter(DBCol::ChunkProducers).count(), 0);
+        // `migrated_store` also holds the database. Drop both to close the read-write
+        // instance. Otherwise its background compaction can delete SST files while the
+        // read-only open below reads them.
+        drop(migrated_store);
         drop(migrated_storage);
 
         checkpoint_opener.open_in_mode(Mode::ReadOnly).unwrap();
