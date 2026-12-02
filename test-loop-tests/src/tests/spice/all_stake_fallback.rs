@@ -13,6 +13,7 @@ use near_chain_configs::Genesis;
 use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::block::BlockHeader;
+use near_primitives::block_body::SpiceCoreStatement;
 use near_primitives::epoch_manager::EpochConfigStore;
 use near_primitives::gas::Gas;
 use near_primitives::shard_layout::ShardLayout;
@@ -609,8 +610,8 @@ fn slow_test_spice_all_stake_fallback_endorsed_by_a_validator_applying_no_shard(
 }
 
 /// The fallback window opens with no new endorsement: every validator is designated, so no
-/// non-designated endorsement arrives, and the offline validator never endorses. The core writer
-/// must recheck the endorsements it already stored.
+/// non-designated endorsement arrives, and the offline validator never endorses. The block
+/// producer must certify the chunk on the endorsements already on chain.
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn slow_test_spice_all_stake_fallback_certifies_when_window_opens_without_new_endorsements() {
@@ -662,11 +663,37 @@ fn slow_test_spice_all_stake_fallback_certifies_when_window_opens_without_new_en
         |node| node.last_certified_block_header().height() >= target,
         Duration::seconds(300),
     );
+
+    // Check: some block carries the execution result of a chunk that is not fallback-only, with no
+    // endorsement for that chunk. Only endorsements already on chain certified it.
     let node = env.node(1);
-    let chain_store = node.client().chain.chain_store();
-    let fallback_certified = (killed_at + 1..=target)
+    let client = node.client();
+    let chain_store = client.chain.chain_store();
+    let certified_on_chain_endorsements_alone = (killed_at + 1..=node.head().height)
         .filter_map(|height| chain_store.get_block_hash_by_height(height).ok())
-        .map(|hash| chain_store.get_block_header(&hash).unwrap())
-        .any(|header| chunks_certified_via_fallback(&node, &header) > 0);
-    assert!(fallback_certified, "no chunk certified via the fallback");
+        .map(|hash| chain_store.get_block(&hash).unwrap())
+        .any(|block| {
+            let statements = block.spice_core_statements();
+            statements.iter().any(|statement| {
+                let SpiceCoreStatement::ChunkExecutionResult { chunk_id, .. } = statement else {
+                    return false;
+                };
+                let chunk_block = chain_store.get_block_header(&chunk_id.block_hash).unwrap();
+                let fallback_only = is_fallback_only_chunk(
+                    client.epoch_manager.as_ref(),
+                    &chunk_block,
+                    chunk_id.shard_id,
+                )
+                .unwrap();
+                !fallback_only
+                    && statements.iter().all(|other| {
+                        !matches!(other, SpiceCoreStatement::Endorsement(_))
+                            || other.chunk_id() != chunk_id
+                    })
+            })
+        });
+    assert!(
+        certified_on_chain_endorsements_alone,
+        "no chunk certified on endorsements already on chain"
+    );
 }
