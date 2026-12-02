@@ -1825,7 +1825,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     &hash_set,
                 );
                 for header in headers {
-                    crate::state_sync::update_sync_hashes(self, &mut store_update, header)?;
+                    crate::state_sync::update_sync_hashes(self, &mut store_update, header);
                 }
             }
             for ((block_hash, shard_uid), chunk_extra) in

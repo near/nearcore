@@ -70,7 +70,7 @@ impl HeaderChain {
         store_update.commit();
         // What header processing records for the sync hash.
         let mut store_update = self.chain_store.store().store_update();
-        update_sync_hashes(&self.chain_store, &mut store_update, &header).unwrap();
+        update_sync_hashes(&self.chain_store, &mut store_update, &header);
         store_update.commit();
         self.headers.push(Arc::new(header));
         block_hash

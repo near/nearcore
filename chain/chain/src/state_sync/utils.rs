@@ -65,7 +65,7 @@ fn remove_old_epochs(
     store_update: &mut StoreUpdate,
     header: &BlockHeader,
     prev_header: &BlockHeader,
-) -> Result<(), Error> {
+) {
     let min_epoch_height_to_keep = cloud_head_epoch_height(store);
     for epoch_id in iter_state_sync_hashes_keys(store) {
         if &epoch_id != header.epoch_id() && &epoch_id != prev_header.epoch_id() {
@@ -75,7 +75,6 @@ fn remove_old_epochs(
             store_update.delete(DBCol::StateSyncHashes, epoch_id.as_ref());
         }
     }
-    Ok(())
 }
 
 /// Returns true if the sync hash for this epoch should be kept because the
@@ -102,19 +101,14 @@ fn cloud_head_epoch_height(store: &Store) -> Option<EpochHeight> {
     Some(epoch_info.epoch_height())
 }
 
-/// Helper to turn DBNotFoundErr() into None. We might get DBNotFoundErr() in the case of epoch sync
-/// where we save individual headers without having all headers that belong to the epoch.
+/// The header, or `None` when the store does not hold it. A header can be missing in the case of
+/// epoch sync, where we save individual headers without having all headers that belong to the
+/// epoch. `get_block_header` fails only with `DBNotFoundErr`.
 fn maybe_get_block_header<T: ChainStoreAccess>(
     chain_store: &T,
     block_hash: &CryptoHash,
-) -> Result<Option<Arc<BlockHeader>>, Error> {
-    match chain_store.get_block_header(block_hash) {
-        Ok(block_header) => Ok(Some(block_header)),
-        // This might happen in the case of epoch sync where we save individual headers without having all
-        // headers that belong to the epoch.
-        Err(Error::DBNotFoundErr(_)) => Ok(None),
-        Err(e) => Err(e),
-    }
+) -> Option<Arc<BlockHeader>> {
+    chain_store.get_block_header(block_hash).ok()
 }
 
 /// A shard's state at the sync block is reachable once the epoch holds this many new chunks
@@ -150,14 +144,12 @@ fn first_block_of_epoch<T: ChainStoreAccess>(
     chain_store: &T,
     last_final: Arc<BlockHeader>,
     epoch_id: &EpochId,
-) -> Result<Option<Arc<BlockHeader>>, Error> {
+) -> Option<Arc<BlockHeader>> {
     let mut first = last_final;
     loop {
-        let Some(prev) = maybe_get_block_header(chain_store, first.prev_hash())? else {
-            return Ok(None);
-        };
+        let prev = maybe_get_block_header(chain_store, first.prev_hash())?;
         if prev.epoch_id() != epoch_id || prev.height() == chain_store.get_genesis_height() {
-            return Ok(Some(first));
+            return Some(first);
         }
         first = prev;
     }
@@ -181,24 +173,23 @@ fn on_new_spice_header<T: ChainStoreAccess>(
     chain_store: &T,
     store_update: &mut StoreUpdate,
     header: &BlockHeader,
-) -> Result<(), Error> {
+) {
     let epoch_id = header.epoch_id();
-    let Some(last_final) = maybe_get_block_header(chain_store, header.last_final_block())? else {
-        return Ok(());
+    let Some(last_final) = maybe_get_block_header(chain_store, header.last_final_block()) else {
+        return;
     };
     if last_final.epoch_id() != epoch_id {
         // Finality has not reached this epoch yet, so its first block is not final.
-        return Ok(());
+        return;
     }
     if last_final.height() == chain_store.get_genesis_height() {
-        return Ok(());
+        return;
     }
-    let Some(first) = first_block_of_epoch(chain_store, last_final, epoch_id)? else {
-        return Ok(());
+    let Some(first) = first_block_of_epoch(chain_store, last_final, epoch_id) else {
+        return;
     };
     store_update.set_ser(DBCol::StateSyncHashes, epoch_id.as_ref(), first.hash());
     store_update.delete_all(DBCol::StateSyncNewChunks);
-    Ok(())
 }
 
 /// Save num new chunks info and store the state sync hash if it has been found. We store it only
@@ -210,14 +201,14 @@ fn on_new_header<T: ChainStoreAccess>(
     chain_store: &T,
     store_update: &mut StoreUpdate,
     header: &BlockHeader,
-) -> Result<(), Error> {
+) {
     if header.is_spice() {
         return on_new_spice_header(chain_store, store_update, header);
     }
 
     let done = save_epoch_new_chunks(chain_store, store_update, header);
     if !done {
-        return Ok(());
+        return;
     }
 
     // Now check if the sync hash is known and finalized. The sync hash is the block after the first block with at least 2
@@ -229,30 +220,30 @@ fn on_new_header<T: ChainStoreAccess>(
     let epoch_id = header.epoch_id();
     let last_final_hash = header.last_final_block();
 
-    let Some(mut sync) = maybe_get_block_header(chain_store, last_final_hash)? else {
-        return Ok(());
+    let Some(mut sync) = maybe_get_block_header(chain_store, last_final_hash) else {
+        return;
     };
     loop {
-        let Some(sync_prev) = maybe_get_block_header(chain_store, sync.prev_hash())? else {
-            return Ok(());
+        let Some(sync_prev) = maybe_get_block_header(chain_store, sync.prev_hash()) else {
+            return;
         };
         if sync_prev.epoch_id() != epoch_id
             || sync_prev.height() == chain_store.get_genesis_height()
         {
-            return Ok(());
+            return;
         }
         if has_enough_new_chunks(&chain_store.store(), sync_prev.hash()) != Some(true) {
-            return Ok(());
+            return;
         }
 
-        let Some(sync_prev_prev) = maybe_get_block_header(chain_store, sync_prev.prev_hash())?
+        let Some(sync_prev_prev) = maybe_get_block_header(chain_store, sync_prev.prev_hash())
         else {
-            return Ok(());
+            return;
         };
         let Some(prev_prev_done) =
             has_enough_new_chunks(&chain_store.store(), sync_prev_prev.hash())
         else {
-            return Ok(());
+            return;
         };
 
         if !prev_prev_done {
@@ -260,7 +251,7 @@ fn on_new_header<T: ChainStoreAccess>(
             // valid sync block
             store_update.set_ser(DBCol::StateSyncHashes, epoch_id.as_ref(), sync.hash());
             store_update.delete_all(DBCol::StateSyncNewChunks);
-            return Ok(());
+            return;
         }
         sync = sync_prev;
     }
@@ -330,30 +321,29 @@ pub(crate) fn update_sync_hashes<T: ChainStoreAccess>(
     chain_store: &T,
     store_update: &mut StoreUpdate,
     header: &BlockHeader,
-) -> Result<(), Error> {
+) {
     let sync_hash = chain_store.get_current_epoch_sync_hash(header.epoch_id());
     if sync_hash.is_some() || header.height() == chain_store.get_genesis_height() {
-        return Ok(());
+        return;
     }
 
-    let prev_header = match chain_store.get_block_header(header.prev_hash()) {
-        Ok(h) => h,
-        // During epoch sync, we save headers whose prev headers might not exist, so we just do nothing in this case.
-        // This means that we might not be able to state sync for this epoch, but for now this is not a problem.
-        Err(Error::DBNotFoundErr(_)) => return Ok(()),
-        Err(e) => return Err(e),
+    // During epoch sync, we save headers whose prev headers might not exist, so we just do nothing in this case.
+    // This means that we might not be able to state sync for this epoch, but for now this is not a problem.
+    let Some(prev_header) = maybe_get_block_header(chain_store, header.prev_hash()) else {
+        return;
     };
 
     if prev_header.height() == chain_store.get_genesis_height() {
         on_new_epoch(store_update, header);
-        return Ok(());
+        return;
     }
     if prev_header.epoch_id() != header.epoch_id() {
         // Here we remove any sync hashes stored for old epochs after saving [0,...,0] in the StateSyncNewChunks
         // column for this block. This means we will no longer remember sync hashes for these old epochs, which
         // should be fine as we only care to state sync to (and provide state parts for) the latest state
         on_new_epoch(store_update, header);
-        return remove_old_epochs(&chain_store.store(), store_update, header, &prev_header);
+        remove_old_epochs(&chain_store.store(), store_update, header, &prev_header);
+        return;
     }
 
     on_new_header(chain_store, store_update, header)
@@ -424,7 +414,7 @@ impl Chain {
         }
         let header_head = self.get_block_header(&self.header_head()?.last_block_hash)?;
 
-        Ok(maybe_get_block_header(&self.chain_store, header_head.last_final_block())?.is_some_and(
+        Ok(maybe_get_block_header(&self.chain_store, header_head.last_final_block()).is_some_and(
             |last_final| {
                 last_final.prev_last_certified_block_epoch_id() == Some(sync_header.epoch_id())
             },
