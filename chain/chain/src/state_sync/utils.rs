@@ -139,7 +139,9 @@ fn has_enough_new_chunks(store: &Store, block_hash: &CryptoHash) -> Option<bool>
 }
 
 /// The epoch's first block, walking back along the final chain from `last_final`, which must
-/// belong to `epoch_id`. `None` when a header on that walk is missing.
+/// belong to `epoch_id`. `None` when a header on that walk is missing. The chain holds every
+/// header between a final block and the start of its epoch, so a missing one means the store
+/// is inconsistent.
 fn first_block_of_epoch<T: ChainStoreAccess>(
     chain_store: &T,
     last_final: Arc<BlockHeader>,
@@ -147,7 +149,15 @@ fn first_block_of_epoch<T: ChainStoreAccess>(
 ) -> Option<Arc<BlockHeader>> {
     let mut first = last_final;
     loop {
-        let prev = maybe_get_block_header(chain_store, first.prev_hash())?;
+        let Some(prev) = maybe_get_block_header(chain_store, first.prev_hash()) else {
+            tracing::error!(
+                target: "state_sync",
+                ?epoch_id,
+                missing_header_hash = ?first.prev_hash(),
+                "header missing on the walk to the epoch's first block, no sync hash recorded",
+            );
+            return None;
+        };
         if prev.epoch_id() != epoch_id || prev.height() == chain_store.get_genesis_height() {
             return Some(first);
         }
