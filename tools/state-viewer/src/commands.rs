@@ -199,7 +199,7 @@ pub(crate) fn apply_block_at_height(
         &mut read_chain_store,
         shard_id,
     )?;
-    let result = maybe_save_trie_changes(
+    maybe_save_trie_changes(
         write_store.clone(),
         &near_config.genesis.config,
         block_hash,
@@ -208,7 +208,7 @@ pub(crate) fn apply_block_at_height(
         shard_id,
     );
     maybe_print_db_stats(write_store);
-    result
+    Ok(())
 }
 
 pub(crate) fn apply_chunk(
@@ -1379,7 +1379,7 @@ pub(crate) fn maybe_save_trie_changes(
     apply_result: ApplyChunkResult,
     block_height: u64,
     shard_id: ShardId,
-) -> anyhow::Result<()> {
+) {
     if let Some(store) = store {
         let mut chain_store =
             ChainStore::new(store, false, genesis_config.transaction_validity_period);
@@ -1388,7 +1388,6 @@ pub(crate) fn maybe_save_trie_changes(
         chain_store_update.commit();
         tracing::debug!(%block_height, %shard_id, "trie changes persisted for block and shard");
     }
-    Ok(())
 }
 
 pub(crate) fn maybe_print_db_stats(store: Option<Store>) {
