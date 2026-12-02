@@ -48,7 +48,8 @@ const PART_ENTRY_LIMIT: u32 =
 /// `STATE_PART_MEMORY_LIMIT` of memory usage (its value and the node that holds it), plus the
 /// approximate boundary. A trie key has at most 2,114 bytes: an account id, a storage key of at
 /// most `max_length_storage_key` (2,048) and two more bytes. So an honest part decodes to at most
-/// about 760 MB of keys. On mainnet in December 2026 the largest part decodes to 12 MB.
+/// about 760 MB of keys. On mainnet in December 2026 the largest of 7,882 parts decodes to 19 MB
+/// of keys.
 const PART_DECODED_KEYS_LIMIT: u64 = 2 * PART_SIZE_LIMIT;
 
 /// Index of a state part, in the range `0..num_parts`.

@@ -281,10 +281,10 @@ to the boundaries. A part comes in one of these formats:
   version of this feature, so every node that can request them can read them.
   A node accepts `V2` parts only for such a sync hash, and `V1` parts for any.
 
-State parts are limited in size and entry count. The chunk headers in the state
-header must be at the requested shard's index in their block. Receipt proofs in
-the state header must have a `from_shard_id` whose shard index matches their
-merkle path index.
+State parts are limited in size and entry count, and the keys of a `V2` part
+also in their decoded size. The chunk headers in the state header must be at the
+requested shard's index in their block. Receipt proofs in the state header must
+have a `from_shard_id` whose shard index matches their merkle path index.
 
 If the network moves past the sync hash's epoch, peers no longer serve its state
 parts. When the verified highest height is above
