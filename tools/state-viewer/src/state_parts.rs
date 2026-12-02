@@ -13,7 +13,7 @@ use near_epoch_manager::shard_tracker::ShardTracker;
 use near_external_storage::S3AccessConfig;
 use near_primitives::epoch_info::EpochInfo;
 use near_primitives::state::PartialState;
-use near_primitives::state_part::{StatePart, StatePartId, StatePartIndex};
+use near_primitives::state_part::{StatePart, StatePartContents, StatePartId, StatePartIndex};
 use near_primitives::state_record::StateRecord;
 use near_primitives::types::{EpochId, StateRoot};
 use near_primitives_core::hash::CryptoHash;
@@ -566,9 +566,7 @@ async fn dump_state_parts(
         external.put_file(file_type, &bytes, shard_id, &location).await.unwrap();
         // part_storage.write(&state_part, part_id, num_parts);
         let elapsed_sec = timer.elapsed().as_secs_f64();
-        let trie_nodes =
-            Trie::state_part_to_partial_state(&state_root, part_id, &state_part).unwrap();
-        let first_state_record = get_first_state_record(&state_root, trie_nodes);
+        let first_state_record = get_first_state_record(&state_root, &state_part);
         tracing::info!(
             target: "state-parts",
             part_idx,
@@ -581,7 +579,18 @@ async fn dump_state_parts(
 }
 
 /// Returns the first `StateRecord` encountered while iterating over a sub-trie in the state part.
-fn get_first_state_record(state_root: &StateRoot, trie_nodes: PartialState) -> Option<StateRecord> {
+fn get_first_state_record(state_root: &StateRoot, state_part: &StatePart) -> Option<StateRecord> {
+    let trie_nodes = match state_part.to_contents().unwrap() {
+        StatePartContents::TrieNodes(trie_nodes) => trie_nodes,
+        // The keys of a key-value part are in order. Rebuilding its trie nodes to iterate
+        // over them takes several times longer than creating the part.
+        StatePartContents::KeyValues(key_values) => {
+            let (_, keys, values) = key_values.into_parts().unwrap();
+            return keys.into_iter().find_map(|(key, value_index)| {
+                StateRecord::from_raw_key_value(&key, values[value_index].to_vec())
+            });
+        }
+    };
     let trie = Trie::from_recorded_storage(PartialStorage { nodes: trie_nodes }, *state_root);
 
     for (key, value) in trie.disk_iter().flatten() {
