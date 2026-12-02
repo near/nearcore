@@ -1326,9 +1326,9 @@ impl Client {
         match &res {
             Ok(()) => {}
             Err(near_chain::Error::Orphan) => {
-                tracing::debug!(target: "chain", ?prev_hash, "orphan error");
-                if !self.chain.is_orphan(&prev_hash) {
-                    tracing::debug!(target: "chain", "not orphan");
+                let is_orphan = self.chain.is_orphan(&prev_hash);
+                tracing::trace!(target: "chain", ?prev_hash, is_orphan, "orphan error");
+                if !is_orphan {
                     self.request_block(prev_hash, peer_id)
                 }
             }

@@ -936,7 +936,7 @@ impl Chain {
         }
         let spice_epoch = ProtocolFeature::Spice.enabled(epoch_protocol_version);
         if spice_epoch != header.is_spice() {
-            tracing::warn!(
+            tracing::debug!(
                 target: "chain",
                 %spice_epoch,
                 header_is_spice = %header.is_spice(),
@@ -950,7 +950,7 @@ impl Chain {
         if ProtocolFeature::RejectBlockHeaderV7BeforeSpice.enabled(epoch_protocol_version)
             && matches!(header, BlockHeader::BlockHeaderV7(_))
         {
-            tracing::warn!(
+            tracing::debug!(
                 target: "chain",
                 %epoch_protocol_version,
                 "block header v7 is not valid in this epoch"
@@ -1071,7 +1071,7 @@ impl Chain {
     /// based on this. We will update these once we get the block back after
     /// requesting it.
     pub fn process_block_header(&self, header: &BlockHeader) -> Result<(), Error> {
-        tracing::debug!(target: "chain", block_hash=?header.hash(), height=header.height(), "process_block_header");
+        tracing::trace!(target: "chain", block_hash=?header.hash(), height=header.height(), "process_block_header");
 
         if let BlockKnowledge::Known(err) = self.check_block_known(header.hash()) {
             return Err(Error::BlockKnown(err));
@@ -1265,7 +1265,7 @@ impl Chain {
     ///              use this sender as a way to receive notifications when apply chunks are done
     ///              so it can call postprocess_ready_blocks.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(?provenance, height=block.header().height())
@@ -1333,7 +1333,7 @@ impl Chain {
         self.blocks_delay_tracker.record_optimistic_block_ready(block_height);
         if self.is_height_processed(block_height) {
             metrics::NUM_DROPPED_OPTIMISTIC_BLOCKS_BECAUSE_OF_PROCESSED_HEIGHT.inc();
-            tracing::debug!(
+            tracing::trace!(
                 target: "chain", prev_block_hash = ?prev_block_hash,
                 hash = ?block_hash, height = block_height,
                 "dropping optimistic block, the height was already processed"
@@ -1343,7 +1343,7 @@ impl Chain {
 
         match self.process_optimistic_block(block, chunks, apply_chunks_done_sender) {
             Ok(()) => {
-                tracing::debug!(
+                tracing::trace!(
                     target: "chain", prev_block_hash = ?prev_block_hash,
                     hash = ?block_hash, height = block_height,
                     "processed optimistic block"
@@ -1351,7 +1351,7 @@ impl Chain {
             }
             Err(err) => {
                 metrics::NUM_FAILED_OPTIMISTIC_BLOCKS.inc();
-                tracing::warn!(
+                tracing::debug!(
                     target: "chain", err = ?err,
                     prev_block_hash = ?prev_block_hash,
                     hash = ?block_hash, height = block_height,
@@ -1362,7 +1362,7 @@ impl Chain {
     }
 
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(
@@ -1482,7 +1482,7 @@ impl Chain {
     /// If there are no blocks that are ready to be postprocessed, it returns immediately
     /// with an empty list. Even if there are blocks being processed, it does not wait
     /// for these blocks to be ready.
-    #[instrument(level = "debug", target = "chain", skip_all)]
+    #[instrument(level = "trace", target = "chain", skip_all)]
     pub fn postprocess_ready_blocks(
         &mut self,
         block_processing_artifacts: &mut BlockProcessingArtifact,
@@ -1535,7 +1535,7 @@ impl Chain {
         headers.sort_by_key(|left| left.height());
 
         if let (Some(first_header), Some(last_header)) = (headers.first(), headers.last()) {
-            tracing::info!(
+            tracing::trace!(
                 target: "chain",
                 num_headers = headers.len(),
                 first_hash = ?first_header.hash(),
@@ -1720,7 +1720,7 @@ impl Chain {
     // Unlike start_process_block() this function doesn't update metrics for
     // successful blocks processing.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(block_height=block.header().height())
@@ -1801,7 +1801,7 @@ impl Chain {
                         let orphan = Orphan { block, provenance, added: self.clock.now() };
                         self.blocks_with_missing_chunks
                             .add_block_with_missing_chunks(orphan, missing_chunk_hashes.clone());
-                        tracing::debug!(
+                        tracing::trace!(
                             target: "chain",
                             ?block_hash,
                             chunk_hashes=missing_chunk_hashes.iter().map(|h| format!("{:?}", h)).join(","),
@@ -1813,7 +1813,7 @@ impl Chain {
                         self.blocks_delay_tracker.mark_block_pending_execution(&block_hash);
                         let orphan = Orphan { block, provenance, added: self.clock.now() };
                         self.blocks_pending_execution.add_block(orphan);
-                        tracing::debug!(
+                        tracing::trace!(
                             target: "chain",
                             ?block_hash,
                             "process block: optimistic block in processing"
@@ -1909,7 +1909,7 @@ impl Chain {
             .map(|(shard_id, cached_shard_update_key, task)| {
                 let parent_span = parent_span.clone();
                 let boxed: Box<dyn FnOnce() -> _ + Send> = Box::new(move || {
-                    let span = tracing::debug_span!(
+                    let span = tracing::trace_span!(
                         target: "chain",
                         parent: &parent_span,
                         "apply_chunk",
@@ -1925,7 +1925,7 @@ impl Chain {
         PendingShardJobs::run(task_name, self.apply_chunks_spawner.clone(), jobs, on_done);
     }
 
-    #[instrument(level = "debug", target = "chain", skip_all)]
+    #[instrument(level = "trace", target = "chain", skip_all)]
     fn postprocess_block_only(
         &mut self,
         block: Arc<Block>,
@@ -1955,7 +1955,7 @@ impl Chain {
     /// Check that if accepting the block unlocks any orphans in the orphan pool and start
     /// the processing of those blocks.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(height, tag_block_production = true)
@@ -2042,7 +2042,7 @@ impl Chain {
                 // during catchup of this block.
                 cares_about_shard
             };
-            tracing::debug!(target: "chain", %shard_id, need_storage_update);
+            tracing::trace!(target: "chain", %shard_id, need_storage_update);
 
             if need_storage_update {
                 self.resharding_manager.start_resharding(
@@ -2163,7 +2163,7 @@ impl Chain {
         for ((shard_id, cached_shard_update_key), apply_result) in apply_result {
             match apply_result {
                 Ok(result) => {
-                    tracing::debug!(
+                    tracing::trace!(
                         target: "chain",
                         ?prev_block_hash,
                         %block_height,
@@ -2183,7 +2183,7 @@ impl Chain {
                         self.invalid_receipt_optimistic_block_applies
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "chain", ?e,
                         ?prev_block_hash, %block_height, %shard_id,
                         ?cached_shard_update_key,
@@ -2262,7 +2262,7 @@ impl Chain {
                     "last final block body not available, likely right after state sync",
                 );
             } else {
-                tracing::warn!(
+                tracing::error!(
                     target: "chain",
                     %last_final_block_hash,
                     "get_new_flat_storage_head could not get last final block",
@@ -2449,11 +2449,13 @@ impl Chain {
     /// to process the block and the block is valid.
     /// Note that this function does NOT introduce any changes to chain state.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(
             height = block.header().height(),
+            block_hash = ?block.header().hash(),
+            num_approvals = block.header().num_approvals(),
             tag_block_production = true
         )
     )]
@@ -2468,8 +2470,6 @@ impl Chain {
 
         // see if the block is already in processing or if there are too many blocks being processed
         self.blocks_in_processing.add_dry_run(&BlockToApply::Normal(*block.hash()))?;
-
-        tracing::debug!(target: "chain", height=header.height(), num_approvals = header.num_approvals(), "preprocess_block");
 
         // Check that we know the epoch of the block before we try to get the header
         // (so that a block from unknown epoch doesn't get marked as an orphan)
@@ -2535,7 +2535,7 @@ impl Chain {
         let (is_caught_up, state_sync_info) =
             self.get_catchup_and_state_sync_infos(Some(header.hash()), &prev_hash, prev_prev_hash)?;
 
-        tracing::debug!(target: "chain", block_hash = ?header.hash(), is_caught_up=is_caught_up, "processing block");
+        tracing::trace!(target: "chain", is_caught_up=is_caught_up, "processing block");
 
         // Check the header is valid before we proceed with the full block.
         self.validate_header(header, provenance)?;
@@ -2717,8 +2717,10 @@ impl Chain {
             Some(block_hash) => self.shard_tracker.get_state_sync_info(block_hash, prev_hash)?,
             None => None,
         };
-        tracing::debug!(
-            target: "chain", ?block_hash, shards_to_sync=?state_sync_info.as_ref().map(|s| s.shards()),
+        tracing::trace!(
+            target: "chain",
+            ?block_hash,
+            shards_to_sync = ?state_sync_info.as_ref().map(|s| s.shards()),
             "checked for shards to sync for epoch t+1 upon processing first block of epoch t"
         );
         Ok((state_sync_info.is_none(), state_sync_info))
@@ -2740,7 +2742,7 @@ impl Chain {
     ) {
         let blocks = self.blocks_with_missing_chunks.ready_blocks();
         if !blocks.is_empty() {
-            tracing::debug!(target: "chain", blocks_count = %blocks.len(), "got blocks that were missing chunks but now are ready");
+            tracing::trace!(target: "chain", blocks_count = %blocks.len(), "got blocks that were missing chunks but now are ready");
         }
         for block in blocks {
             let block_hash = *block.block.header().hash();
@@ -2753,11 +2755,11 @@ impl Chain {
             );
             match res {
                 Ok(_) => {
-                    tracing::debug!(target: "chain", %block_hash, height, "accepted block with missing chunks");
+                    tracing::trace!(target: "chain", %block_hash, height, "accepted block with missing chunks");
                     self.blocks_delay_tracker.mark_block_completed_missing_chunks(&block_hash);
                 }
-                Err(_) => {
-                    tracing::debug!(target: "chain", %block_hash, height, "declined block with missing chunks is declined");
+                Err(err) => {
+                    tracing::trace!(target: "chain", %block_hash, height, ?err, "declined block with missing chunks");
                 }
             }
         }
@@ -3008,7 +3010,7 @@ impl Chain {
                         blocks_catch_up_state.done_blocks.push(queued_block);
                     }
                     Err(err) => {
-                        tracing::error!(target: "chain", ?err, "error processing block during catch up, retrying");
+                        tracing::warn!(target: "chain", ?err, "error processing block during catch up, retrying");
                         blocks_catch_up_state.pending_blocks.push(queued_block);
                     }
                 }
@@ -3182,6 +3184,12 @@ impl Chain {
     }
 
     /// Apply transactions in chunks for the next epoch in blocks that were blocked on the state sync
+    #[instrument(
+        level = "trace",
+        target = "chain",
+        skip_all,
+        fields(?epoch_first_block),
+    )]
     pub fn finish_catchup_blocks(
         &mut self,
         epoch_first_block: &CryptoHash,
@@ -3192,8 +3200,6 @@ impl Chain {
         apply_chunks_done_sender: ApplyChunksDoneSender,
         affected_blocks: &[CryptoHash],
     ) -> Result<(), Error> {
-        tracing::debug!(?epoch_first_block, "finishing catching up blocks after syncing pre");
-
         let first_block = self.chain_store.get_block(epoch_first_block)?;
 
         let mut chain_store_update = ChainStoreUpdate::new(&mut self.chain_store);
@@ -3206,7 +3212,7 @@ impl Chain {
             .remove_block_to_catchup(*first_block.header().prev_hash(), *epoch_first_block);
 
         for block_hash in affected_blocks {
-            tracing::debug!(target: "chain", ?block_hash, "catching up: removing prev from the queue");
+            tracing::trace!(target: "chain", ?block_hash, "catching up: removing prev from the queue");
             chain_store_update.remove_prev_block_to_catchup(*block_hash);
         }
         chain_store_update.remove_state_sync_info(*epoch_first_block);
@@ -3302,7 +3308,7 @@ impl Chain {
     /// Creates jobs which will update shards for the given block and incoming
     /// receipts aggregated for it.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(block_hash=%block.header().hash())
@@ -3468,7 +3474,7 @@ impl Chain {
 
     /// This method returns the closure that is responsible for updating a shard.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(prev_hash=%prev_block.hash(), block_height=block.height)
@@ -3505,7 +3511,7 @@ impl Chain {
                 shard_id,
                 matches!(block.block_type, BlockType::Normal),
             ) {
-                tracing::debug!(target: "chain", %shard_id, ?cached_shard_update_key, "using cached shard update result");
+                tracing::trace!(target: "chain", %shard_id, ?cached_shard_update_key, "using cached shard update result");
                 return Ok(Some((
                     shard_id,
                     cached_shard_update_key,
@@ -3513,7 +3519,7 @@ impl Chain {
                 )));
             }
         }
-        tracing::debug!(target: "chain", %shard_id, ?cached_shard_update_key, "creating shard update job");
+        tracing::trace!(target: "chain", %shard_id, ?cached_shard_update_key, "creating shard update job");
 
         // For missing chunks we look up `prev_chunk_extra` once and reuse it
         // for both the pin's prev-state root and `OldChunkData`. The pin
@@ -3537,7 +3543,7 @@ impl Chain {
                 chunk_header,
             )
             .map_err(|err| {
-                tracing::warn!(
+                tracing::debug!(
                     target: "chain",
                     ?err,
                     %shard_id,
@@ -3688,7 +3694,7 @@ impl Chain {
                 )
             })
         else {
-            tracing::debug!(
+            tracing::trace!(
                 target: "chain",
                 height = block.height,
                 shard_id = %shard_uid.shard_id(),
@@ -4200,7 +4206,7 @@ impl Chain {
 }
 
 #[instrument(
-    level = "debug",
+    level = "trace",
     target = "chain",
     skip_all,
     fields(%block_height, ?block)

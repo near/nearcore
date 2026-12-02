@@ -2,8 +2,6 @@ use super::*;
 use crate::spice::data_manager::orphans::{
     PARKED_BLOCK_MAX_AGE, PARKED_MESSAGE_CHARGE, sender_budget,
 };
-use near_primitives::epoch_info::EpochInfo;
-use near_primitives::types::validator_stake::ValidatorStake;
 use near_store::FINAL_HEAD_KEY;
 
 #[test]
@@ -472,20 +470,5 @@ fn move_header_head_to_epoch_with_key(chain: &Chain, signer: &ValidatorSigner) {
     header_head.next_epoch_id = epoch_id;
     let mut store_update = chain.chain_store.store().store_update();
     store_update.chain_store_update().set_header_head(&header_head);
-    store_update.commit();
-}
-
-/// Writes `epoch_id` to the store as a copy of the genesis epoch in which the validator of
-/// `signer` holds its key.
-fn store_epoch_with_key(chain: &Chain, epoch_id: &EpochId, signer: &ValidatorSigner) {
-    let genesis_epoch_id = *chain.genesis_block().header().epoch_id();
-    let mut epoch_info = (*chain.epoch_manager.get_epoch_info(&genesis_epoch_id).unwrap()).clone();
-    let EpochInfo::V5(info) = &mut epoch_info else { panic!("test chains use EpochInfoV5") };
-    let index = info.validator_to_index[signer.validator_id()] as usize;
-    let validator = &info.validators[index];
-    info.validators[index] =
-        ValidatorStake::new(validator.account_id().clone(), signer.public_key(), validator.stake());
-    let mut store_update = chain.chain_store.store().store_update();
-    store_update.epoch_store_update().set_epoch_info(epoch_id, &epoch_info);
     store_update.commit();
 }

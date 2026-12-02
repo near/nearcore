@@ -82,7 +82,7 @@ fn test_migration_54_to_55_writes_rows_for_forks_above_final_head() {
     let epoch_length = 10;
     let mut env = TestLoopBuilder::new().validators(4, 0).epoch_length(epoch_length).build();
     let withheld = env.node(0).head().height + epoch_length + epoch_length / 2;
-    deliver_late(&mut env, withheld);
+    deliver_late(&env, withheld);
     let node = env.node_datas[0].client_sender.actor_handle();
     env.test_loop.run_until(
         |data| {

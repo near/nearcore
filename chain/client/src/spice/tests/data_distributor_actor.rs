@@ -3,12 +3,11 @@ use crate::spice::chunk_executor_actor::{
 };
 use crate::spice::chunk_validator_actor::SpiceChunkStateWitnessMessage;
 use crate::spice::data_distributor_actor::{
-    Error, MalformedDataRequest, NeedChange, SpiceDataDistributorActor,
-    SpiceDistributorOutgoingReceipts, SpiceDistributorStateWitness, SpiceReceiptProofNeeds,
+    Error, NeedChange, RequesterFault, SpiceDataDistributorActor, SpiceDistributorOutgoingReceipts,
+    SpiceDistributorStateWitness, SpiceReceiptProofNeeds,
 };
 use crate::spice::data_manager::{
-    AssembledDataError, CheckedDataRequest, DATA_PARTS_RATIO, DataId, FALLBACK_TRACKING_LOOKAHEAD,
-    SenderFault,
+    AssembledDataError, DATA_PARTS_RATIO, DataId, FALLBACK_TRACKING_LOOKAHEAD, SenderFault,
 };
 use crate::spice::tests::{
     build_pre_spice_block, build_to_last_pre_spice_block, pre_spice_boundary_genesis,
@@ -45,8 +44,7 @@ use near_epoch_manager::shard_tracker::ShardTracker;
 use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
 use near_network::spice::data_distribution::{
-    SpiceContractCodeRequestMessage, SpiceDataRequest, SpiceDataRequestMessage,
-    SpiceIncomingPartialData,
+    SpiceContractCodeRequestMessage, SpiceDataRequestMessage, SpiceIncomingPartialData,
 };
 use near_network::types::{
     NetworkRequestWithPermit, NetworkRequests, PeerManagerAdapter, PeerManagerMessageRequest,
@@ -67,6 +65,7 @@ use near_primitives::sharding::ShardProof;
 use near_primitives::spice::chunk_endorsement::{
     SpiceChunkEndorsement, SpiceEndorsementSignedData, testonly_create_endorsement_core_statement,
 };
+use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
     SpiceDataCommitment, SpiceDataIdentifier, SpiceDataPart, SpicePartialData,
     SpiceVerifiedPartialData, testonly_create_spice_partial_data,
@@ -884,8 +883,8 @@ fn drain_outgoing_data_requests(
         else {
             continue;
         };
-        let (wants, requester) = request.into_parts();
-        requests.extend(wants.into_keys().map(|data_id| (data_id, requester.clone())));
+        let requester = request.requester();
+        requests.extend(request.wants().keys().map(|data_id| (data_id.clone(), requester.clone())));
     }
     requests
 }
@@ -902,12 +901,12 @@ fn requested_receipt_proofs(
         else {
             continue;
         };
-        let (wants, _requester) = request.into_parts();
         requested.extend(
-            wants
-                .into_keys()
+            request
+                .wants()
+                .keys()
                 .filter(|id| matches!(id, SpiceDataIdentifier::ReceiptProof { .. }))
-                .map(|id| (producer.clone(), id)),
+                .map(|id| (producer.clone(), id.clone())),
         );
     }
     requested
@@ -2196,9 +2195,11 @@ fn drain_outgoing_pull_requests(
         else {
             continue;
         };
-        let (wants, sender) = request.into_parts();
+        let key = create_test_signer(requester.as_str()).public_key();
+        let (wants, sender) = request
+            .into_verified(&producer, &[key])
+            .expect("a built request is signed by the node for the producer it goes to");
         assert_eq!(&sender, requester);
-        CheckedDataRequest::new(wants.clone()).expect("a built request passes the server's checks");
         assert!(requests.insert(producer, wants).is_none(), "two requests to one producer");
     }
     requests
@@ -2472,7 +2473,7 @@ fn test_handling_data_request_with_receipts_in_store() {
         to_shard_id: receipt_proof.1.to_shard_id,
     };
     actor.handle(SpiceDataRequestMessage {
-        request: SpiceDataRequest::new(want_all_parts(data_id, total_parts), recipient.clone()),
+        request: signed_request(want_all_parts(data_id, total_parts), &recipient, &producer),
         recv_permit: RecvMessagePermit::none(),
     });
     let (partial_data, recipients) = drain_outgoing_partial_data(&mut outgoing_rc).swap_remove(0);
@@ -2526,7 +2527,7 @@ fn test_handling_data_request_with_witness_in_store() {
         shard_id: state_witness.chunk_id().shard_id,
     };
     actor.handle(SpiceDataRequestMessage {
-        request: SpiceDataRequest::new(want_all_parts(data_id, total_parts), recipient.clone()),
+        request: signed_request(want_all_parts(data_id, total_parts), &recipient, &producer),
         recv_permit: RecvMessagePermit::none(),
     });
     let (partial_data, recipients) = drain_outgoing_partial_data(&mut outgoing_rc).swap_remove(0);
@@ -2583,12 +2584,13 @@ fn test_handling_batched_data_request() {
     let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
     let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
     actor.handle(SpiceDataRequestMessage {
-        request: SpiceDataRequest::new(
+        request: signed_request(
             BTreeMap::from([
                 (witness_id.clone(), (0..witness_producers.len() as u64).collect()),
                 (receipts_id.clone(), (0..receipts_producers.len() as u64).collect()),
             ]),
-            requester.clone(),
+            &requester,
+            &producer,
         ),
         recv_permit: RecvMessagePermit::none(),
     });
@@ -2643,12 +2645,13 @@ fn test_handling_batched_data_request_serves_available_entries() {
     let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
     let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
     actor.handle(SpiceDataRequestMessage {
-        request: SpiceDataRequest::new(
+        request: signed_request(
             BTreeMap::from([
                 (witness_id.clone(), (0..witness_producers.len() as u64).collect()),
                 (receipts_id, (0..receipts_producers.len() as u64).collect()),
             ]),
-            requester,
+            &requester,
+            &producer,
         ),
         recv_permit: RecvMessagePermit::none(),
     });
@@ -2702,13 +2705,14 @@ fn test_handling_batched_data_request_continues_after_failing_entry() {
     let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
     let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
     actor.handle(SpiceDataRequestMessage {
-        request: SpiceDataRequest::new(
+        request: signed_request(
             BTreeMap::from([
                 (witness_id.clone(), (0..witness_producers.len() as u64).collect()),
                 // Outside the producer set, so serving this entry errors.
                 (receipts_id, BTreeSet::from([receipts_producers.len() as u64])),
             ]),
-            requester,
+            &requester,
+            &producer,
         ),
         recv_permit: RecvMessagePermit::none(),
     });
@@ -2718,6 +2722,40 @@ fn test_handling_batched_data_request_continues_after_failing_entry() {
         .map(|(partial_data, _recipients)| data_into_verified(partial_data).id)
         .collect();
     assert_eq!(served, HashSet::from([witness_id]));
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_forged_data_request_sends_no_parts_and_counts_as_an_invalid_signature() {
+    let (_genesis, chain) = setup(2, 0);
+    let block = latest_block(&chain);
+    let state_witness = new_test_witness(&block);
+    save_witness_and_contract_accesses(
+        &chain.chain_store,
+        block.hash(),
+        state_witness.chunk_id().shard_id,
+        &state_witness,
+        &HashSet::new(),
+    );
+    let mut producers = witness_producer_accounts(&chain, &block, &state_witness);
+    let total_parts = producers.len();
+    let producer = producers.swap_remove(0);
+    let (_incoming_data, victim) = witness_incoming_data(&chain, &block);
+    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
+    let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
+    let data_id = SpiceDataIdentifier::Witness {
+        block_hash: *block.hash(),
+        shard_id: state_witness.chunk_id().shard_id,
+    };
+    let attacker = InMemoryValidatorSigner::from_seed(victim, KeyType::ED25519, "attacker");
+
+    actor.handle(SpiceDataRequestMessage {
+        request: SpiceDataRequest::new(want_all_parts(data_id, total_parts), &producer, &attacker),
+        recv_permit: RecvMessagePermit::none(),
+    });
+
+    assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(actor.requester_fault_count(RequesterFault::InvalidSignature), 1);
 }
 
 #[test]
@@ -2740,11 +2778,11 @@ fn test_handling_data_request_with_no_entries() {
     let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
     let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
     actor.handle(SpiceDataRequestMessage {
-        request: SpiceDataRequest::new(BTreeMap::new(), requester),
+        request: signed_request(BTreeMap::new(), &requester, &producer),
         recv_permit: RecvMessagePermit::none(),
     });
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
-    assert_eq!(actor.malformed_data_request_count(MalformedDataRequest::NoEntries), 1);
+    assert_eq!(actor.requester_fault_count(RequesterFault::NoEntries), 1);
 }
 
 #[test]
@@ -2774,7 +2812,7 @@ fn test_requesting_receipts_when_not_validator() {
 
     let requester = AccountId::from_str("not-validator").unwrap();
     actor.handle(SpiceDataRequestMessage {
-        request: SpiceDataRequest::new(want_all_parts(data_id, total_parts), requester.clone()),
+        request: signed_request(want_all_parts(data_id, total_parts), &requester, &producer),
         recv_permit: RecvMessagePermit::none(),
     });
     let (partial_data, recipients) = drain_outgoing_partial_data(&mut outgoing_rc).swap_remove(0);
@@ -2860,7 +2898,7 @@ fn test_contract_accesses_served_from_store_on_catchup() {
         shard_id: state_witness.chunk_id().shard_id,
     };
     actor.handle(SpiceDataRequestMessage {
-        request: SpiceDataRequest::new(want_all_parts(data_id, total_parts), recipient.clone()),
+        request: signed_request(want_all_parts(data_id, total_parts), &recipient, &producer),
         recv_permit: RecvMessagePermit::none(),
     });
 
@@ -2911,7 +2949,7 @@ fn test_handling_data_request_with_contract_accesses_garbage_collected() {
 
     let data_id = SpiceDataIdentifier::Witness { block_hash: *block.hash(), shard_id };
     actor.handle(SpiceDataRequestMessage {
-        request: SpiceDataRequest::new(want_all_parts(data_id, total_parts), recipient),
+        request: signed_request(want_all_parts(data_id, total_parts), &recipient, &producer),
         recv_permit: RecvMessagePermit::none(),
     });
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
@@ -3871,12 +3909,13 @@ fn test_handling_batched_data_request_gates_entries_separately() {
     let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
     let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
     actor.handle(SpiceDataRequestMessage {
-        request: SpiceDataRequest::new(
+        request: signed_request(
             BTreeMap::from([
                 (witness_id.clone(), (0..total_parts as u64).collect()),
                 (pre_spice_id, (0..total_parts as u64).collect()),
             ]),
-            requester,
+            &requester,
+            &producer,
         ),
         recv_permit: RecvMessagePermit::none(),
     });
@@ -3962,4 +4001,13 @@ fn test_requesting_witnesses_of_a_shard_being_caught_up() {
     let sync_witness = SpiceDataIdentifier::Witness { block_hash: *sync_block.hash(), shard_id };
     let requests = drain_outgoing_data_requests(&mut outgoing_rc);
     assert!(requests.contains(&(sync_witness, me)), "{requests:?}");
+}
+
+/// A request for `wants` from `requester` to `producer`, signed with the requester's test key.
+fn signed_request(
+    wants: BTreeMap<SpiceDataIdentifier, BTreeSet<u64>>,
+    requester: &AccountId,
+    producer: &AccountId,
+) -> SpiceDataRequest {
+    SpiceDataRequest::new(wants, producer, &create_test_signer(requester.as_str()))
 }
