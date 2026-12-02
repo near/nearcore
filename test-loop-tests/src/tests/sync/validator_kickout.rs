@@ -1,30 +1,37 @@
 //! Validator kickout tests after sync.
 //!
 //! These tests verify the interaction between validator kickout thresholds and
-//! node restart/sync. Both tests kill a single validator while others continue
-//! producing, with `kickouts_standard_80_percent()` enabled. They cover the two
+//! node restart/sync. Each test kills a single validator while others continue
+//! producing, with `kickouts_standard_80_percent()` enabled. They cover the
 //! outcomes of the block production threshold mechanism:
 //!
 //! - `test_validator_kickout_after_restart`: validator is down too long → kicked
 //! - `test_validator_no_kickout_after_quick_restart`: validator restarts quickly → stays in set
+//! - `test_offline_validator_kicked_out`: validator never comes back → kicked for producing no blocks
 //!
 //! Background: If a validator performs badly in epoch E (below the 80% block
 //! production threshold), it gets kicked out in epoch E+2. The +2 offset exists
 //! because the validator set for epoch E+1 is already decided before epoch E ends.
 //!
-//! Both tests verify the node goes through near-horizon sync (BlockSync) after
+//! The restart tests verify the node goes through near-horizon sync (BlockSync) after
 //! restart, since the gap is within `epoch_sync_horizon`.
 
 use super::util::{assert_near_horizon_sync_sequence, run_until_synced, track_sync_status};
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
-use crate::utils::account::{create_validators_spec, validators_spec_clients};
+use crate::utils::account::{
+    create_account_ids, create_validator_ids, create_validators_spec, validators_spec_clients,
+};
 use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::execution::assert_execution_kept_up;
 use assert_matches::assert_matches;
-use near_chain_configs::test_genesis::TestEpochConfigBuilder;
+use near_async::time::Duration;
+use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
 use near_o11y::testonly::init_test_logger;
-use near_primitives::types::{AccountId, EpochId, ValidatorInfoIdentifier, ValidatorKickoutReason};
+use near_primitives::test_utils::create_test_signer;
+use near_primitives::types::{
+    AccountId, AccountInfo, Balance, EpochId, ValidatorInfoIdentifier, ValidatorKickoutReason,
+};
 
 /// Check if `account_id` is in the validator set for the given epoch.
 fn is_validator_in_epoch(env: &TestLoopEnv, epoch_id: &EpochId, account_id: &AccountId) -> bool {
@@ -251,4 +258,74 @@ fn test_validator_no_kickout_after_quick_restart() {
     assert!(restarted >= reference - 1, "restarted node fell behind: {restarted} vs {reference}");
     assert_execution_kept_up(&env);
     assert_certification_kept_up(&env);
+}
+
+/// A validator that goes offline for good is kicked out for producing no
+/// blocks. The other validator holds more than 2/3 of the stake, so it keeps
+/// the chain going alone and still processes transactions.
+#[test]
+fn test_offline_validator_kicked_out() {
+    init_test_logger();
+
+    // Setup: two validators. validator1 holds three quarters of the stake.
+    let accounts = create_validator_ids(2);
+    let validators = accounts
+        .iter()
+        .zip([Balance::from_near(1_000_000), Balance::from_near(3_000_000)])
+        .map(|(account_id, amount)| AccountInfo {
+            account_id: account_id.clone(),
+            public_key: create_test_signer(account_id.as_str()).public_key(),
+            amount,
+        })
+        .collect();
+    let users = create_account_ids(["account0", "account1"]);
+    let initial_balance = Balance::from_near(1_000);
+    let genesis = TestLoopBuilder::new_genesis_builder()
+        .epoch_length(10)
+        .validators_spec(ValidatorsSpec::raw(validators, 2, 2, 2))
+        .add_user_accounts_simple(&users, initial_balance)
+        .build();
+    let epoch_config_store = TestEpochConfigBuilder::from_genesis(&genesis)
+        .kickouts_standard_80_percent()
+        .build_store_for_genesis_protocol_version();
+    let mut env = TestLoopBuilder::new()
+        .genesis(genesis)
+        .epoch_config_store(epoch_config_store)
+        .clients(accounts.clone())
+        .enable_rpc()
+        .build();
+
+    // Apply: validator0 goes offline on the last block before epoch E and never
+    // comes back.
+    env.node_runner(0).run_until(
+        |node| {
+            let head = node.head().last_block_hash;
+            node.client().epoch_manager.is_next_block_epoch_start(&head).unwrap()
+        },
+        Duration::seconds(20),
+    );
+    env.kill_node(&env.node_datas[0].identifier);
+    env.rpc_runner().run_until_new_epoch();
+    env.rpc_runner().run_until_new_epoch();
+    let epoch_e1 = env.rpc_node().head().epoch_id;
+    env.rpc_runner().run_until_new_epoch();
+    let epoch_e2 = env.rpc_node().head().epoch_id;
+
+    // Check: validator0 is in the set for E+1, decided before E ended, and is
+    // kicked out of E+2 for producing no blocks in E.
+    assert!(is_validator_in_epoch(&env, &epoch_e1, &accounts[0]));
+    assert!(!is_validator_in_epoch(&env, &epoch_e2, &accounts[0]));
+    assert_matches!(
+        kickout_reason(&env, &epoch_e1, &accounts[0]),
+        Some(ValidatorKickoutReason::NotEnoughBlocks { produced: 0, .. })
+    );
+
+    // Check: validator1 alone still processes a transfer.
+    let amount = Balance::from_near(1);
+    let tx = env.rpc_node().tx_send_money(&users[0], &users[1], amount);
+    env.rpc_runner().run_tx(tx, Duration::seconds(5));
+    assert_eq!(
+        env.rpc_node().query_balance(&users[1]),
+        initial_balance.checked_add(amount).unwrap()
+    );
 }
