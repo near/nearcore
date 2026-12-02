@@ -24,7 +24,10 @@ impl<'a> Migrator<'a> {
 impl<'a> near_store::StoreMigrator for Migrator<'a> {
     fn check_support(&self, version: DbVersion) -> Result<(), &'static str> {
         match version {
-            0..MIN_SUPPORTED_DB_VERSION => Err("2.14"),
+            // Each arm names the latest release that migrates these versions.
+            0..=26 => Err("1.26"),
+            27..=44 => Err("2.10"),
+            45..MIN_SUPPORTED_DB_VERSION => Err("2.15"),
             MIN_SUPPORTED_DB_VERSION..DB_VERSION => Ok(()),
             _ => unreachable!(),
         }
@@ -105,5 +108,31 @@ mod migrate_51_to_52_tests {
     fn migrates_an_empty_column() {
         let (_dir, store) = open_hot_store();
         migrate_51_to_52(&store).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod check_support_tests {
+    use super::Migrator;
+    use crate::config::load_test_config;
+    use near_chain_configs::Genesis;
+    use near_network::tcp;
+    use near_store::StoreMigrator;
+    use near_store::db::metadata::{DB_VERSION, MIN_SUPPORTED_DB_VERSION};
+
+    #[test]
+    fn names_the_release_that_migrates_a_too_old_version() {
+        let genesis = Genesis::test(vec!["test0".parse().unwrap()], 1);
+        let config = load_test_config("test0", tcp::ListenerAddr::reserve_for_test(), genesis);
+        let home_dir = tempfile::tempdir().unwrap();
+        let migrator = Migrator::new(&config, home_dir.path());
+
+        assert_eq!(migrator.check_support(26), Err("1.26"));
+        assert_eq!(migrator.check_support(27), Err("2.10"));
+        assert_eq!(migrator.check_support(44), Err("2.10"));
+        assert_eq!(migrator.check_support(45), Err("2.15"));
+        assert_eq!(migrator.check_support(MIN_SUPPORTED_DB_VERSION - 1), Err("2.15"));
+        assert_eq!(migrator.check_support(MIN_SUPPORTED_DB_VERSION), Ok(()));
+        assert_eq!(migrator.check_support(DB_VERSION - 1), Ok(()));
     }
 }
