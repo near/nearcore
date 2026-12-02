@@ -58,6 +58,10 @@ pub(super) struct Pulls {
     config: Config,
     /// The last request made to each producer for each item.
     requests: HashMap<DataId, HashMap<AccountId, Request>>,
+    /// Items handed to the consumer, with the first trigger after the handover; `None` until that
+    /// trigger. Their unbound producers are not asked while a request made at that trigger would
+    /// be outstanding.
+    deliveries: HashMap<DataId, Option<Instant>>,
 }
 
 /// A request made to one producer for one item.
@@ -70,7 +74,12 @@ struct Request {
 
 impl Pulls {
     pub(super) fn new(config: Config) -> Self {
-        Self { config, requests: HashMap::new() }
+        Self { config, requests: HashMap::new(), deliveries: HashMap::new() }
+    }
+
+    /// Records that data decoded for `id` was handed to the consumer.
+    pub(super) fn record_delivery(&mut self, id: &DataId) {
+        self.deliveries.insert(id.clone(), None);
     }
 
     /// Records a verified answer from `producer` for `id`.
@@ -81,9 +90,10 @@ impl Pulls {
         }
     }
 
-    /// Forgets the requests made for `id`.
+    /// Forgets the requests and the delivery recorded for `id`.
     pub(super) fn forget_requests(&mut self, id: &DataId) {
         self.requests.remove(id);
+        self.deliveries.remove(id);
     }
 
     /// The requests to issue at `now`, grouped by producer, those for pushed items first.
@@ -110,14 +120,19 @@ impl Pulls {
         included: fn(&DataId) -> bool,
     ) -> Vec<PullRequest> {
         let trigger = Trigger::new(now, self.config.request_timeout);
+        for delivered_at in self.deliveries.values_mut() {
+            delivered_at.get_or_insert(trigger.at);
+        }
         let push_ids = items
             .lowest_pullable_pushed(self.config.pulled_heights_of_pushed_items)
             .filter(|id| included(id));
-        let push_wants = wants_by_producer(push_ids, items, &mut self.requests, &trigger);
+        let push_wants =
+            wants_by_producer(push_ids, items, &mut self.requests, &self.deliveries, &trigger);
         let pull_only_ids = items
             .lowest_pullable_pull_only(self.config.pulled_heights_of_pull_only_items)
             .filter(|id| included(id));
-        let pull_only_wants = wants_by_producer(pull_only_ids, items, &mut self.requests, &trigger);
+        let pull_only_wants =
+            wants_by_producer(pull_only_ids, items, &mut self.requests, &self.deliveries, &trigger);
         // TODO(spice-data-distribution): send pull-only requests in a serve-side lane of their own,
         // so they cannot crowd out the requests for pushed items under the server's rate limit.
         push_wants
@@ -197,13 +212,19 @@ fn wants_by_producer<'a>(
     ids: impl Iterator<Item = &'a DataId>,
     items: &Items,
     requests: &mut HashMap<DataId, HashMap<AccountId, Request>>,
+    deliveries: &HashMap<DataId, Option<Instant>>,
     trigger: &Trigger,
 ) -> BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>> {
     let mut wants_by_producer: BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>> =
         BTreeMap::new();
     for id in ids {
         let item = items.get(id).expect("pullable id names a tracked item");
-        let item_requests = ItemRequests { id, requests, trigger };
+        let recently_delivered = deliveries
+            .get(id)
+            .copied()
+            .flatten()
+            .is_some_and(|delivered_at| delivered_at > trigger.stale_cutoff);
+        let item_requests = ItemRequests { id, requests, trigger, recently_delivered };
         for (producer, ordinals) in item_requests.ordinals_to_request(item) {
             wants_by_producer.entry(producer).or_default().insert(id.clone(), ordinals);
         }
@@ -241,12 +262,15 @@ struct ItemRequests<'a> {
     /// The last request made to each producer, by item.
     requests: &'a mut HashMap<DataId, HashMap<AccountId, Request>>,
     trigger: &'a Trigger,
+    /// The item was handed to the consumer within `request_timeout` before this trigger.
+    recently_delivered: bool,
 }
 
 impl ItemRequests<'_> {
     /// Ordinals of `item` to request, grouped by source.
     /// Each live commitment's pool gets one request at a time, made to its least recently
-    /// requested member; each unbound producer is requested only its own ordinal.
+    /// requested member; each unbound producer is requested only its own ordinal, and not while
+    /// the item was recently delivered.
     fn ordinals_to_request(mut self, item: &FetchItem) -> BTreeMap<AccountId, BTreeSet<u64>> {
         let mut wants: BTreeMap<AccountId, BTreeSet<u64>> = BTreeMap::new();
         for (pool, tracker) in item.live_pools() {
@@ -256,6 +280,9 @@ impl ItemRequests<'_> {
             // TODO(spice-data-distribution): request only as many missing ordinals as decoding
             // still needs.
             wants.entry(source).or_default().extend(tracker.missing_ordinals());
+        }
+        if self.recently_delivered {
+            return wants;
         }
         for (ordinal, producer) in item.unbound_producers() {
             if self.try_request(producer) {

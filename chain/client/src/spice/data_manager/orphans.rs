@@ -35,7 +35,7 @@ pub(super) const PARKED_MESSAGE_CHARGE: u64 = ByteSize::kib(32).0;
 /// restart.
 pub(super) const PARKED_BLOCK_MAX_AGE: BlockHeight = 256;
 
-/// Parts received for an item whose block was not processed yet.
+/// Parts received for an untracked item.
 #[derive(Debug)]
 pub(super) struct ParkedParts {
     sender: AuthenticatedSender,
@@ -88,7 +88,7 @@ pub(super) enum ParkOutcome {
     SenderOverCap,
 }
 
-/// Messages parked until their block is processed.
+/// Messages for untracked items, grouped by block.
 /// At most `sender_budget` per chunk producer of a parked block's possible epochs: about
 /// 1.8 GiB on mainnet (100 producers, 8 shards), 2.5 GiB on testnet (20, 10), twice that across
 /// two disjoint epochs.
@@ -102,29 +102,34 @@ pub(super) struct OrphanPool {
 
 struct ParkedBlock {
     parked_at: BlockHeight,
+    items: HashMap<DataId, ParkedItem>,
+}
+
+#[derive(Default)]
+struct ParkedItem {
     messages: Vec<ParkedParts>,
-    /// The ordinals parked under each sender's commitment for an item.
+    /// The ordinals parked under each sender's commitment.
     // TODO(spice-data-distribution): Drop once the network layer drops replayed messages.
-    ordinals: HashMap<(AccountId, DataId, SpiceDataCommitment), HashSet<u64>>,
+    ordinals: HashMap<(AccountId, SpiceDataCommitment), HashSet<u64>>,
 }
 
 impl OrphanPool {
-    /// Parks the parts of `parked` not yet parked for `block_hash` under the same sender,
-    /// item and commitment, with this node's final head at `node_final_height`, unless its
-    /// sender would go over `budget`.
+    /// Parks the parts of `parked` not yet parked under the same sender, item and commitment,
+    /// with this node's final head at `node_final_height`, unless its sender would go over
+    /// `budget`.
     pub(super) fn park(
         &mut self,
-        block_hash: CryptoHash,
         mut parked: ParkedParts,
         budget: u64,
         node_final_height: BlockHeight,
     ) -> ParkOutcome {
-        let key =
-            (parked.sender.account_id().clone(), parked.id.clone(), parked.commitment.clone());
+        let block_hash = *parked.id.block_hash();
+        let key = (parked.sender.account_id().clone(), parked.commitment.clone());
         let mut seen = self
             .blocks
             .get(&block_hash)
-            .and_then(|block| block.ordinals.get(&key))
+            .and_then(|block| block.items.get(&parked.id))
+            .and_then(|item| item.ordinals.get(&key))
             .cloned()
             .unwrap_or_default();
         parked.parts.retain(|part| seen.insert(part.part_ord));
@@ -140,32 +145,44 @@ impl OrphanPool {
         self.charged.insert(parked.sender.account_id().clone(), new_charge);
         let block = self.blocks.entry(block_hash).or_insert_with(|| {
             self.by_parked_at.entry(node_final_height).or_default().insert(block_hash);
-            ParkedBlock {
-                parked_at: node_final_height,
-                messages: Vec::new(),
-                ordinals: HashMap::new(),
-            }
+            ParkedBlock { parked_at: node_final_height, items: HashMap::new() }
         });
-        block.ordinals.insert(key, seen);
-        block.messages.push(parked);
+        let item = block.items.entry(parked.id.clone()).or_default();
+        item.ordinals.insert(key, seen);
+        item.messages.push(parked);
         ParkOutcome::Parked
     }
 
-    /// Removes the messages parked for `block_hash` and refunds their senders.
-    pub(super) fn take(&mut self, block_hash: &CryptoHash) -> Vec<ParkedParts> {
-        let Some(ParkedBlock { parked_at, messages, .. }) = self.blocks.remove(block_hash) else {
+    /// The items of `block_hash` with parked messages.
+    pub(super) fn parked_ids(&self, block_hash: &CryptoHash) -> Vec<DataId> {
+        self.blocks
+            .get(block_hash)
+            .map_or_else(Vec::new, |block| block.items.keys().cloned().collect())
+    }
+
+    /// Removes the messages parked for `id` and refunds their senders.
+    pub(super) fn take(&mut self, id: &DataId) -> Vec<ParkedParts> {
+        let block_hash = id.block_hash();
+        let Some(block) = self.blocks.get_mut(block_hash) else {
             return Vec::new();
         };
-        if let Some(hashes) = self.by_parked_at.get_mut(&parked_at) {
-            hashes.remove(block_hash);
-            if hashes.is_empty() {
-                self.by_parked_at.remove(&parked_at);
+        let Some(item) = block.items.remove(id) else {
+            return Vec::new();
+        };
+        if block.items.is_empty() {
+            let parked_at = block.parked_at;
+            self.blocks.remove(block_hash);
+            if let Some(hashes) = self.by_parked_at.get_mut(&parked_at) {
+                hashes.remove(block_hash);
+                if hashes.is_empty() {
+                    self.by_parked_at.remove(&parked_at);
+                }
             }
         }
-        for parked in &messages {
+        for parked in &item.messages {
             self.refund(parked);
         }
-        messages
+        item.messages
     }
 
     /// Drops, and refunds, the blocks parked `PARKED_BLOCK_MAX_AGE` or more heights below
@@ -180,7 +197,7 @@ impl OrphanPool {
         let kept = self.by_parked_at.split_off(&oldest_kept);
         for block_hash in mem::replace(&mut self.by_parked_at, kept).into_values().flatten() {
             let block = self.blocks.remove(&block_hash).expect("indexed blocks should be parked");
-            for parked in &block.messages {
+            for parked in block.items.values().flat_map(|item| &item.messages) {
                 self.refund(parked);
             }
         }
@@ -197,18 +214,31 @@ impl OrphanPool {
 }
 
 impl SpiceDataManager {
-    /// Records the block as processed and feeds the parts parked for it to its items. Returns the
-    /// data decoded.
-    pub(super) fn release_parked(&mut self, block: &BlockHeader) -> Vec<Decoded> {
+    /// Records the block as processed and settles the parts parked for its items: hands them to
+    /// the tracked items, keeps those of the items this node may still track and drops the rest.
+    /// Returns the data decoded.
+    pub(super) fn release_parked(&mut self, block: &BlockHeader) -> Result<Vec<Decoded>, Error> {
         self.processed_blocks.insert(*block.hash(), block.height());
         let mut decoded = Vec::new();
-        for ParkedParts { sender, id, commitment, parts } in self.orphans.take(block.hash()) {
-            let Some(item) = self.items.get(&id) else {
-                continue;
-            };
+        for id in self.orphans.parked_ids(block.hash()) {
+            if self.items.contains(&id) {
+                decoded.extend(self.hand_over_parked(&id));
+            } else if !self.may_still_be_tracked(&id)? {
+                self.orphans.take(&id);
+            }
+        }
+        Ok(decoded)
+    }
+
+    /// Feeds the parts parked for the tracked item `id` to it. Returns the data decoded, one entry
+    /// per decoded commitment.
+    pub(super) fn hand_over_parked(&mut self, id: &DataId) -> Vec<Decoded> {
+        let mut decoded = Vec::new();
+        for ParkedParts { sender, commitment, parts, .. } in self.orphans.take(id) {
+            let item = self.items.get(id).expect("parked parts are handed only to a tracked item");
             let producer_index = self.producer_signed_by(item, &sender);
             let result =
-                producer_index.and_then(|index| self.add_parts(&id, index, &commitment, parts));
+                producer_index.and_then(|index| self.add_parts(id, index, &commitment, parts));
             match result {
                 Ok(PartsOutcome::Decoded(data)) => decoded.push(data),
                 Ok(
@@ -224,14 +254,22 @@ impl SpiceDataManager {
         decoded
     }
 
-    /// Parks parts for an untracked item until its block's trigger.
+    /// Parks parts for an untracked item: of a block not processed yet, or of a processed block
+    /// while this node may still track the item.
     pub(super) fn handle_untracked_item(
         &mut self,
         id: DataId,
         data: SpicePartialData,
     ) -> Result<PartsOutcome, SenderFault> {
         if self.processed_blocks.contains_key(id.block_hash()) {
-            return Ok(PartsOutcome::NotWanted);
+            match self.may_still_be_tracked(&id) {
+                Ok(true) => {}
+                Ok(false) => return Ok(PartsOutcome::NotWanted),
+                Err(err) => {
+                    tracing::error!(target: "spice_data_distribution", ?err, ?id, "failed to check whether an item may still be tracked");
+                    return Ok(PartsOutcome::NotWanted);
+                }
+            }
         }
         let header = self.chain_store.get_block_header_if_exists(id.block_hash());
         if header.as_ref().is_some_and(|header| self.heights.expired(&id, header.height())) {
@@ -281,9 +319,8 @@ impl SpiceDataManager {
                 return Ok(PartsOutcome::NotWanted);
             }
         };
-        let block_hash = *id.block_hash();
         let parked = ParkedParts { sender, id, commitment, parts };
-        match self.orphans.park(block_hash, parked, budget, final_height) {
+        match self.orphans.park(parked, budget, final_height) {
             ParkOutcome::Parked | ParkOutcome::AlreadyParked => Ok(PartsOutcome::Collecting),
             ParkOutcome::SenderOverCap => Ok(PartsOutcome::NotWanted),
         }
