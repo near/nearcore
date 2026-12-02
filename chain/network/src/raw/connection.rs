@@ -1,7 +1,7 @@
 use crate::config::SocketOptions;
 use crate::network_protocol::{
     Encoding, Handshake, HandshakeFailureReason, PartialEdgeInfo, PeerChainInfoV2, PeerIdOrHash,
-    PeerMessage, PeerMessageFrames, Ping, Pong, RawRoutedMessage, T2MessageBody, TieredMessageBody,
+    PeerMessage, Ping, Pong, RawRoutedMessage, T2MessageBody, TieredMessageBody,
 };
 use crate::tcp;
 use crate::types::{Edge, PartialEncodedChunkRequestMsg, PartialEncodedChunkResponseMsg, PeerInfo};
@@ -516,9 +516,9 @@ impl PeerStream {
 
     async fn write_message(&mut self, msg: &PeerMessage) -> io::Result<()> {
         // The raw API speaks protobuf only.
-        let frames = msg.serialize_with_encoding(Encoding::Proto);
-        let mut buf = (frames.body.len() as u32).to_le_bytes().to_vec();
-        buf.extend_from_slice(&frames.body);
+        let (_, body) = msg.serialize_with_encoding(Encoding::Proto)?;
+        let mut buf = (body.len() as u32).to_le_bytes().to_vec();
+        buf.extend_from_slice(&body);
         self.stream.stream.write_all(&buf).await
     }
 
@@ -566,9 +566,7 @@ impl PeerStream {
         }
 
         self.buf.advance(4);
-        let msg = PeerMessage::deserialize_frames(&PeerMessageFrames::proto(
-            self.buf[..msg_length].to_vec(),
-        ));
+        let msg = PeerMessage::deserialize_proto(&self.buf[..msg_length]);
         self.buf.advance(msg_length);
 
         // make sure we can probably read the next message in one syscall next time
@@ -576,7 +574,7 @@ impl PeerStream {
         if max_len_after_next_read < 512 {
             self.buf.reserve(512 - max_len_after_next_read);
         }
-        msg.map(|(_, m)| {
+        msg.map(|(m, _)| {
             tracing::debug!(target: "network", connection = ?&self, message = %&m, msg_length, "received peer message");
             (m, first_byte_time)
         })
