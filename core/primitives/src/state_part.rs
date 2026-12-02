@@ -37,6 +37,20 @@ pub const MIN_MEMORY_USAGE_PER_PART_ENTRY: u64 = 50;
 const PART_ENTRY_LIMIT: u32 =
     (2 * STATE_PART_MEMORY_LIMIT.0 / MIN_MEMORY_USAGE_PER_PART_ENTRY) as u32;
 
+/// Upper bound for the total length of the keys of a key-value part (`StatePart::V2`) after
+/// decoding.
+///
+/// A key repeats up to `u16::MAX` bytes of the previous key for a few bytes of the part, so
+/// `PART_SIZE_LIMIT` does not bound the decoded keys: without this limit, `PART_ENTRY_LIMIT`
+/// keys of 64 KiB each, 82 GB, fit in a part of less than 1 MB.
+///
+/// An honest part has at most about 360,000 keys, since each key costs at least 100 of the
+/// `STATE_PART_MEMORY_LIMIT` of memory usage (its value and the node that holds it), plus the
+/// approximate boundary. A trie key has at most 2,114 bytes: an account id, a storage key of at
+/// most `max_length_storage_key` (2,048) and two more bytes. So an honest part decodes to at most
+/// about 760 MB of keys. On mainnet in December 2026 the largest part decodes to 12 MB.
+const PART_DECODED_KEYS_LIMIT: u64 = 2 * PART_SIZE_LIMIT;
+
 /// Index of a state part, in the range `0..num_parts`.
 pub type StatePartIndex = u64;
 
@@ -173,19 +187,33 @@ impl StatePartKeyValues {
 
     /// Decodes the keys. Returns the boundary nodes, the keys in increasing order with the index
     /// of each key's value in the values, and the values. Returns an error if the keys do not
-    /// increase or point to a value that is not there.
+    /// increase, point to a value that is not there, or are longer than
+    /// `PART_DECODED_KEYS_LIMIT` bytes in total.
     pub fn into_parts(
         self,
+    ) -> borsh::io::Result<(Vec<TrieValue>, Vec<(Vec<u8>, usize)>, Vec<TrieValue>)> {
+        self.into_parts_with_limit(PART_DECODED_KEYS_LIMIT)
+    }
+
+    fn into_parts_with_limit(
+        self,
+        decoded_keys_limit: u64,
     ) -> borsh::io::Result<(Vec<TrieValue>, Vec<(Vec<u8>, usize)>, Vec<TrieValue>)> {
         let Self { boundary_nodes, keys: key_entries, values } = self;
         let invalid = |msg: &str| borsh::io::Error::new(borsh::io::ErrorKind::InvalidData, msg);
         let mut keys: Vec<(Vec<u8>, usize)> = Vec::with_capacity(key_entries.len());
+        let mut decoded_keys_len: u64 = 0;
         for StatePartKeyEntry { shared_prefix_len, suffix, value_index } in key_entries {
             let previous_key = keys.last().map_or(&[][..], |(key, _)| key.as_slice());
             let prefix = previous_key
                 .get(..usize::from(shared_prefix_len))
                 .ok_or_else(|| invalid("state part key prefix is longer than the previous key"))?;
-            let mut key = Vec::with_capacity(prefix.len().saturating_add(suffix.len()));
+            let key_len = prefix.len().saturating_add(suffix.len());
+            decoded_keys_len = decoded_keys_len.saturating_add(key_len as u64);
+            if decoded_keys_len > decoded_keys_limit {
+                return Err(invalid("state part keys exceed the decoded size limit"));
+            }
+            let mut key = Vec::with_capacity(key_len);
             key.extend_from_slice(prefix);
             key.extend_from_slice(&suffix);
             if !keys.is_empty() && key.as_slice() <= previous_key {
@@ -338,8 +366,8 @@ impl StatePart {
 mod tests {
     use crate::state::{PartialState, TrieValue};
     use crate::state_part::{
-        PART_ENTRY_LIMIT, PART_SIZE_LIMIT, StatePart, StatePartContents, StatePartKeyEntry,
-        StatePartKeyValues, StatePartV0,
+        PART_DECODED_KEYS_LIMIT, PART_ENTRY_LIMIT, PART_SIZE_LIMIT, StatePart, StatePartContents,
+        StatePartKeyEntry, StatePartKeyValues, StatePartV0,
     };
     use itertools::Itertools;
     use std::sync::Arc;
@@ -512,5 +540,43 @@ mod tests {
         let err = to_key_values(&state_part).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(err.to_string(), "decompression limit exceeded");
+    }
+
+    /// Keys that each repeat 64 KiB of the previous key. Decoded, they are `num_keys` times
+    /// larger than in the part.
+    fn long_shared_prefix_keys(num_keys: usize) -> Vec<StatePartKeyEntry> {
+        let prefix_len = usize::from(u16::MAX);
+        let mut keys = vec![key_entry(0, &vec![b'k'; prefix_len], 0)];
+        for index in 0..num_keys - 1 {
+            let suffix = u32::try_from(index).unwrap().to_be_bytes();
+            keys.push(key_entry(u16::MAX, &suffix, 0));
+        }
+        keys
+    }
+
+    #[test]
+    fn test_key_values_decoded_keys_limit() {
+        let keys = long_shared_prefix_keys(3);
+        let decoded_len = 65_535 + 2 * (65_535 + 4);
+        let key_values = key_values_with_keys(keys);
+        let (_, decoded, _) = key_values.clone().into_parts_with_limit(decoded_len).unwrap();
+        assert_eq!(decoded.iter().map(|(key, _)| key.len() as u64).sum::<u64>(), decoded_len);
+
+        let err = key_values.into_parts_with_limit(decoded_len - 1).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "state part keys exceed the decoded size limit");
+    }
+
+    /// A small part must not decode to keys of more than `PART_DECODED_KEYS_LIMIT` bytes.
+    #[test]
+    fn test_key_values_decoded_keys_bomb() {
+        let num_keys = (PART_DECODED_KEYS_LIMIT / (65_535 + 4)) as usize + 2;
+        let key_values = key_values_with_keys(long_shared_prefix_keys(num_keys));
+        let state_part = StatePart::from_key_values(&key_values, 1);
+        assert!(state_part.payload_length() < 1_000_000);
+
+        let err = to_key_values(&state_part).unwrap().into_parts().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "state part keys exceed the decoded size limit");
     }
 }
