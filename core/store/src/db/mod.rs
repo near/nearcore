@@ -44,6 +44,8 @@ pub const GENESIS_CONGESTION_INFO_KEY: &[u8] = b"GENESIS_CONGESTION_INFO_KEY";
 pub const COLD_HEAD_KEY: &[u8; 9] = b"COLD_HEAD";
 pub const STATE_SYNC_DUMP_KEY: &[u8; 15] = b"STATE_SYNC_DUMP";
 pub const STATE_SNAPSHOT_KEY: &[u8; 18] = b"STATE_SNAPSHOT_KEY";
+/// The shards included in the state snapshot named by `STATE_SNAPSHOT_KEY`.
+pub const STATE_SNAPSHOT_SHARDS_KEY: &[u8] = b"STATE_SNAPSHOT_SHARDS";
 pub const GC_STOP_HEIGHT_KEY: &[u8; 14] = b"GC_STOP_HEIGHT";
 pub const CLOUD_WRITER_BLOCK_HEAD_KEY: &[u8] = b"CLOUD_WRITER_BLOCK_HEAD";
 pub const CLOUD_WRITER_SHARD_HEAD_PREFIX: &[u8] = b"CLOUD_WRITER_SHARD_HEAD:";
