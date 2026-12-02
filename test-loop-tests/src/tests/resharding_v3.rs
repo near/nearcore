@@ -980,11 +980,13 @@ impl TestReshardingParametersBuilder {
             ))
             .warmup();
 
-        let archival_node_index = params
-            .archivals
-            .first()
-            .map(|archival_id| params.clients.iter().position(|id| id == archival_id).unwrap());
-        let roles = NodeRoles { request_node_index: client_index, archival_node_index };
+        let roles = NodeRoles {
+            request_node: env.node_datas[client_index].identifier.clone(),
+            archival_node: params
+                .archivals
+                .first()
+                .map(|archival_id| env.node_for_account(archival_id).node_data.identifier.clone()),
+        };
         let progress = Rc::new(RefCell::new(ReshardingProgress {
             initial_num_shards,
             expected_num_shards,
@@ -1009,15 +1011,16 @@ impl TestReshardingParametersBuilder {
             }
         }
         for action in take(&mut params.request_node_actions) {
-            install_block_action(&mut env, BlockSource::Node(client_index), roles, action);
+            let source = BlockSource::Node(roles.request_node.clone());
+            install_block_action(&mut env, source, roles.clone(), action);
         }
         for action in take(&mut params.slowest_node_actions) {
-            install_block_action(&mut env, BlockSource::SlowestNode, roles, action);
+            install_block_action(&mut env, BlockSource::SlowestNode, roles.clone(), action);
         }
         install_block_action(
             &mut env,
             BlockSource::SlowestNode,
-            roles,
+            roles.clone(),
             Box::new(SplitTracking { progress: progress.clone() }),
         );
         install_block_action(

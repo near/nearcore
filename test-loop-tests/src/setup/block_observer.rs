@@ -9,15 +9,16 @@ use std::ops::ControlFlow;
 pub enum BlockSource {
     /// The first node with the lowest head height.
     SlowestNode,
-    /// The node at this index in `TestLoopEnv::node_datas`.
-    Node(usize),
+    /// The node with this identifier. The observer stays with that node: a restarted node gets a
+    /// new identifier.
+    Node(String),
 }
 
 impl BlockSource {
     fn select<'n, 'a>(&self, nodes: &'n [TestLoopNode<'a>]) -> &'n TestLoopNode<'a> {
         match self {
             BlockSource::SlowestNode => nodes.iter().min_by_key(|node| node.head().height).unwrap(),
-            BlockSource::Node(index) => &nodes[*index],
+            BlockSource::Node(identifier) => node_with_identifier(nodes, identifier),
         }
     }
 }
@@ -30,11 +31,26 @@ pub struct ObservedBlock<'a> {
     pub nodes: &'a [TestLoopNode<'a>],
 }
 
-impl ObservedBlock<'_> {
+impl<'a> ObservedBlock<'a> {
     /// Head height of the observed node.
     pub fn height(&self) -> BlockHeight {
         self.observed_node.head().height
     }
+
+    /// The node with `identifier`.
+    pub fn node(&self, identifier: &str) -> &'a TestLoopNode<'a> {
+        node_with_identifier(self.nodes, identifier)
+    }
+}
+
+fn node_with_identifier<'n, 'a>(
+    nodes: &'n [TestLoopNode<'a>],
+    identifier: &str,
+) -> &'n TestLoopNode<'a> {
+    nodes
+        .iter()
+        .find(|node| node.node_data.identifier == identifier)
+        .unwrap_or_else(|| panic!("no node with identifier {identifier}"))
 }
 
 /// Code that runs once per new head height of its `BlockSource`, while a `NodeRunner` runs the

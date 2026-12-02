@@ -15,7 +15,7 @@ fn test_block_observers_run_once_per_head_height_in_registration_order() {
     let calls: Rc<RefCell<Vec<(&'static str, BlockHeight)>>> = Rc::default();
     for observer_name in ["first", "second"] {
         let calls = calls.clone();
-        env.on_each_block(BlockSource::Node(0), move |block| {
+        env.on_each_block(BlockSource::Node(env.node_datas[0].identifier.clone()), move |block| {
             calls.borrow_mut().push((observer_name, block.height()));
             ControlFlow::Continue(())
         });
@@ -45,7 +45,7 @@ fn test_block_observer_removed_after_break_leaves_the_others() {
     let num_calls_before_break = 2;
     {
         let num_calls_of_removed_observer = num_calls_of_removed_observer.clone();
-        env.on_each_block(BlockSource::Node(0), move |_block| {
+        env.on_each_block(BlockSource::Node(env.node_datas[0].identifier.clone()), move |_block| {
             num_calls_of_removed_observer.set(num_calls_of_removed_observer.get() + 1);
             if num_calls_of_removed_observer.get() == num_calls_before_break {
                 return ControlFlow::Break(());
@@ -56,7 +56,7 @@ fn test_block_observer_removed_after_break_leaves_the_others() {
     let num_calls_of_kept_observer = Rc::new(Cell::new(0));
     {
         let num_calls_of_kept_observer = num_calls_of_kept_observer.clone();
-        env.on_each_block(BlockSource::Node(0), move |_block| {
+        env.on_each_block(BlockSource::Node(env.node_datas[0].identifier.clone()), move |_block| {
             num_calls_of_kept_observer.set(num_calls_of_kept_observer.get() + 1);
             ControlFlow::Continue(())
         });
@@ -88,12 +88,13 @@ fn test_block_sources_select_observed_node() {
             ControlFlow::Continue(())
         });
     }
-    let selected_node_index = 1;
-    let selected_node_account_id = env.node_datas[selected_node_index].account_id.clone();
+    let selected_node = env.node_datas[1].identifier.clone();
     {
         let num_selected_node_calls = num_selected_node_calls.clone();
-        env.on_each_block(BlockSource::Node(selected_node_index), move |block| {
-            assert_eq!(block.observed_node.node_data.account_id, selected_node_account_id);
+        let observed_node = selected_node.clone();
+        env.on_each_block(BlockSource::Node(selected_node), move |block| {
+            assert_eq!(block.observed_node.node_data.identifier, observed_node);
+            assert_eq!(block.node(&observed_node).node_data.identifier, observed_node);
             num_selected_node_calls.set(num_selected_node_calls.get() + 1);
             ControlFlow::Continue(())
         });
@@ -112,7 +113,7 @@ fn test_run_future_calls_block_observers() {
     let observed_heights: Rc<RefCell<Vec<BlockHeight>>> = Rc::default();
     {
         let observed_heights = observed_heights.clone();
-        env.on_each_block(BlockSource::Node(0), move |block| {
+        env.on_each_block(BlockSource::Node(env.node_datas[0].identifier.clone()), move |block| {
             observed_heights.borrow_mut().push(block.height());
             ControlFlow::Continue(())
         });
@@ -136,7 +137,7 @@ fn test_direct_test_loop_run_skips_block_observers() {
     let num_calls = Rc::new(Cell::new(0));
     {
         let num_calls = num_calls.clone();
-        env.on_each_block(BlockSource::Node(0), move |_block| {
+        env.on_each_block(BlockSource::Node(env.node_datas[0].identifier.clone()), move |_block| {
             num_calls.set(num_calls.get() + 1);
             ControlFlow::Continue(())
         });
@@ -161,7 +162,7 @@ fn test_env_drop_releases_block_observers() {
     let mut env = TestLoopBuilder::new().build();
     let observer_dropped = Rc::new(Cell::new(false));
     let set_flag_on_drop = SetFlagOnDrop(observer_dropped.clone());
-    env.on_each_block(BlockSource::Node(0), move |_block| {
+    env.on_each_block(BlockSource::Node(env.node_datas[0].identifier.clone()), move |_block| {
         let _ = &set_flag_on_drop;
         ControlFlow::Continue(())
     });

@@ -252,6 +252,12 @@ impl TestLoopEnv {
         source: BlockSource,
         observer: impl FnMut(&ObservedBlock<'_>) -> ControlFlow<()> + 'static,
     ) {
+        if let BlockSource::Node(identifier) = &source {
+            assert!(
+                self.node_datas.iter().any(|node_data| &node_data.identifier == identifier),
+                "no node with identifier {identifier}"
+            );
+        }
         self.block_observers.add(source, Box::new(observer));
     }
 

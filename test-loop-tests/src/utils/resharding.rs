@@ -392,7 +392,7 @@ impl<'a> BlockNodes<'a> {
     }
 
     pub(crate) fn clients(&self) -> Vec<&'a Client> {
-        self.all.iter().map(|node| node.client()).collect_vec()
+        self.all.iter().map(TestLoopNode::client).collect_vec()
     }
 
     /// Number of shards in the shard layout of the observed block's epoch.
@@ -416,11 +416,11 @@ pub(crate) trait BlockAction: 'static {
     fn on_new_block(&mut self, nodes: &BlockNodes<'_>) -> ControlFlow<()>;
 }
 
-/// Indexes of the nodes with a role in the test, used to build `BlockNodes` for every call.
-#[derive(Clone, Copy)]
+/// Identifiers of the nodes with a role in the test, used to build `BlockNodes` for every call.
+#[derive(Clone)]
 pub(crate) struct NodeRoles {
-    pub(crate) request_node_index: usize,
-    pub(crate) archival_node_index: Option<usize>,
+    pub(crate) request_node: String,
+    pub(crate) archival_node: Option<String>,
 }
 
 /// Registers `action`, called on each new block of `source`.
@@ -434,8 +434,8 @@ pub(crate) fn install_block_action(
         let nodes = BlockNodes {
             observed: block.observed_node,
             all: block.nodes,
-            request: &block.nodes[roles.request_node_index],
-            archival: roles.archival_node_index.map(|index| &block.nodes[index]),
+            request: block.node(&roles.request_node),
+            archival: roles.archival_node.as_deref().map(|identifier| block.node(identifier)),
         };
         action.on_new_block(&nodes)
     });
