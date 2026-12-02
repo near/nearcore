@@ -208,7 +208,7 @@ fn apply_state_changes(
             );
             let mut store_update = chain_store.store_update();
             store_update.save_trie_changes(*block_hash, wrapped_trie_changes);
-            store_update.commit().unwrap();
+            store_update.commit();
         }
     }
 

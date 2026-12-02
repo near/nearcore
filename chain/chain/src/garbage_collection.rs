@@ -207,7 +207,7 @@ impl ChainStore {
                 chain_store_update.update_fork_tail(gc_stop_height);
                 fork_tail = gc_stop_height;
             }
-            chain_store_update.commit()?;
+            chain_store_update.commit();
         }
         let mut gc_blocks_remaining = gc_config.gc_blocks_limit;
         let _span = tracing::debug_span!(
@@ -241,7 +241,7 @@ impl ChainStore {
             }
             let mut chain_store_update = self.store_update();
             chain_store_update.update_fork_tail(height);
-            chain_store_update.commit()?;
+            chain_store_update.commit();
         }
 
         tracing::debug!(
@@ -302,7 +302,7 @@ impl ChainStore {
                 gc_blocks_remaining -= 1;
             }
             chain_store_update.update_tail(height);
-            chain_store_update.commit()?;
+            chain_store_update.commit();
         }
 
         Ok(())
@@ -466,7 +466,8 @@ impl ChainStore {
         chain_store_update.clear_redundant_chunk_data(gc_stop_height, gc_height_limit);
         metrics::CHUNK_TAIL_HEIGHT.set(chain_store_update.chunk_tail() as i64);
         metrics::GC_STOP_HEIGHT.set(gc_stop_height as i64);
-        chain_store_update.commit()
+        chain_store_update.commit();
+        Ok(())
     }
 
     fn clear_forks_data(
@@ -507,7 +508,7 @@ impl ChainStore {
                         current_hash,
                         GCMode::Fork(tries.clone()),
                     )?;
-                    chain_store_update.commit()?;
+                    chain_store_update.commit();
                     *gc_blocks_remaining -= 1;
 
                     current_hash = prev_hash;
@@ -1504,7 +1505,7 @@ mod tests {
 
         let mut update = chain.mut_chain_store().store_update();
         update.clear_redundant_chunk_data(height + 1, 10);
-        update.commit().unwrap();
+        update.commit();
 
         let store = chain.chain_store().store();
         assert!(chain.chain_store().chunk_tail() > height, "gc did not pass the height");
@@ -1523,7 +1524,7 @@ mod tests {
 
         let mut update = chain.mut_chain_store().store_update();
         update.clear_chunk_data_and_headers(height + 1).unwrap();
-        update.commit().unwrap();
+        update.commit();
 
         let store = chain.chain_store().store();
         assert!(chain.chain_store().chunk_tail() > height, "gc did not pass the height");
@@ -1544,7 +1545,7 @@ mod tests {
             .clear_data_before_state_sync_tail_update(epoch_manager.as_ref(), tail_hash, height + 1)
             .unwrap();
         update.update_chunk_tail(height + 1);
-        update.commit().unwrap();
+        update.commit();
 
         let store = chain.chain_store().store();
         assert!(!store.exists(DBCol::spice_invalid_chunks(), &key));

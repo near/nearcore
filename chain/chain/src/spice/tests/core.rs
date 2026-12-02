@@ -809,7 +809,7 @@ pub(super) fn run_record_uncertified_chunks_for_block(chain: &mut Chain, block: 
         )
         .is_ok()
     );
-    chain_store_update.commit().unwrap();
+    chain_store_update.commit();
 }
 
 #[test]
@@ -2116,7 +2116,7 @@ fn save_chunk_extra_for_block(
     let shard_uid = ShardUId::from_shard_id_and_layout(shard_id, &shard_layout);
     let mut store_update = chain.chain_store.store_update();
     store_update.save_chunk_extra(block.hash(), &shard_uid, Arc::new(chunk_extra));
-    store_update.commit().unwrap();
+    store_update.commit();
 }
 
 fn save_execution_result_for_block(

@@ -1683,7 +1683,7 @@ fn save_heads(chain: &mut Chain, head: &Block, final_head: &Block) {
     let mut store_update = chain.mut_chain_store().store_update();
     store_update.save_head(&Tip::from_header(head.header())).unwrap();
     store_update.save_final_head(&Tip::from_header(final_head.header()));
-    store_update.commit().unwrap();
+    store_update.commit();
 }
 
 /// Whether `validator`'s distributor, started on `chain`, tracks the witness of each of
@@ -3890,7 +3890,7 @@ fn test_handling_batched_data_request_gates_entries_separately() {
     let mut store_update = chain.mut_chain_store().store_update();
     store_update.save_block_header(pre_spice_header).unwrap();
     store_update.merge(epoch_manager_update.store_update.into());
-    store_update.commit().unwrap();
+    store_update.commit();
 
     let mut producers = witness_producer_accounts(&chain, &block, &state_witness);
     let total_parts = producers.len();

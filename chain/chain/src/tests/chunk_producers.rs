@@ -492,7 +492,7 @@ mod tests {
         store_update
             .clear_block_data(epoch_manager.as_ref(), input_hash, GCMode::Canonical(tries))
             .unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
 
         assert!(
             row(&chain, &cleared_anchor).is_none(),
@@ -575,7 +575,7 @@ mod tests {
         store_update
             .clear_block_data(epoch_manager.as_ref(), fork_hash, GCMode::Fork(tries))
             .unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
 
         assert!(row(&chain).is_none(), "fork block's ChunkProducers rows must be deleted");
         assert!(!aggregator_row(&chain), "fork block's aggregator row must be deleted");
@@ -644,7 +644,7 @@ mod tests {
 
         let mut store_update = chain.mut_chain_store().store_update();
         store_update.clear_head_block_data(epoch_manager.as_ref()).unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
 
         // Body head (blocks[3]) row is deleted alongside its BlockInfo.
         for shard_id in shard_layout.shard_ids() {
@@ -727,7 +727,7 @@ mod tests {
         // plus a ChunkProducers row keyed by (fork_hash, shard_id).
         let mut store_update = chain.mut_chain_store().store_update();
         store_update.save_block_header(fork.header().clone()).unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
         let sentinel = ValidatorStake::new(
             "fork-cp".parse().unwrap(),
             PublicKey::empty(KeyType::ED25519),
@@ -760,7 +760,7 @@ mod tests {
         // deterministic way to exercise the header-only deletion.
         let mut store_update = chain.mut_chain_store().store_update();
         store_update.clear_chunk_data_and_headers(4).unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
 
         assert!(
             fork_row(&chain).is_none(),

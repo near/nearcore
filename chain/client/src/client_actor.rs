@@ -554,7 +554,7 @@ impl Handler<NetworkAdversarialMessage, Option<u64>> for ClientActor {
                 chain_store_update
                     .adv_save_latest_known(height)
                     .expect("adv method should not fail");
-                chain_store_update.commit().expect("adv method should not fail");
+                chain_store_update.commit();
                 None
             }
             NetworkAdversarialMessage::AdvGetSavedBlocks => {
@@ -1482,26 +1482,18 @@ impl ClientActor {
         chain_store_update
             .save_largest_target_height(self.client.doomslug.get_largest_target_height());
 
-        match chain_store_update.commit() {
-            Ok(_) => {
-                let head = unwrap_or_return!(self.client.chain.head());
-                if self.client.is_validator(&head.epoch_id)
-                    || self.client.is_validator(&head.next_epoch_id)
+        chain_store_update.commit();
+        let head = unwrap_or_return!(self.client.chain.head());
+        if self.client.is_validator(&head.epoch_id) || self.client.is_validator(&head.next_epoch_id)
+        {
+            for approval in approvals {
+                if let Err(e) =
+                    self.client.send_block_approval(&self.client.doomslug.get_tip().0, approval)
                 {
-                    for approval in approvals {
-                        if let Err(e) = self
-                            .client
-                            .send_block_approval(&self.client.doomslug.get_tip().0, approval)
-                        {
-                            tracing::error!(target: "client", ?e, "error while sending an approval");
-                        }
-                    }
+                    tracing::error!(target: "client", ?e, "error while sending an approval");
                 }
             }
-            Err(e) => {
-                tracing::error!(target: "client", ?e, "error while committing largest skipped height")
-            }
-        };
+        }
     }
 
     /// Produce block if we are block producer for given `next_height` height.
@@ -2134,18 +2126,13 @@ impl ClientActor {
                 self.client.chain.save_orphan(block, Provenance::NONE, false);
             }
             StateSyncBlockDestination::Storage => {
-                if let Err(err) = self.client.chain.save_block(block) {
-                    tracing::error!(target: "client", ?err, ?block_hash, "failed to save a block during state sync");
-                }
+                self.client.chain.save_block(block);
             }
             StateSyncBlockDestination::StorageWithRefcount => {
-                if let Err(err) = self.client.chain.save_block(block) {
-                    tracing::error!(target: "client", ?err, ?block_hash, "failed to save a block during state sync");
-                } else {
-                    let mut store_update = self.client.chain.mut_chain_store().store_update();
-                    store_update.inc_block_refcount(&block_hash).unwrap();
-                    store_update.commit().unwrap();
-                }
+                self.client.chain.save_block(block);
+                let mut store_update = self.client.chain.mut_chain_store().store_update();
+                store_update.inc_block_refcount(&block_hash).unwrap();
+                store_update.commit();
             }
         }
         true
