@@ -1,4 +1,5 @@
-use super::drop_condition::{DropCondition, TestLoopChunksStorage};
+use super::drop_condition::{AddedDropCondition, TestLoopChunksStorage};
+use super::network_rules::RuleHandle;
 use super::peer_manager_actor::{
     ChunkEndorsementSenderForTestLoopNetwork, ClientSenderForTestLoopNetwork, HandlerResult,
     SpiceDataDistributorSenderForTestLoopNetwork, TestLoopNetworkBlockInfo,
@@ -43,10 +44,10 @@ use near_store::test_utils::TestNodeStorage;
 use nearcore::state_sync_dumper::StateSyncDumpHandle;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use tempfile::TempDir;
 
 pub(crate) const NETWORK_DELAY: Duration = Duration::milliseconds(10);
@@ -67,7 +68,7 @@ pub struct SharedState {
     /// Stores all chunks ever observed on chain. Used by drop conditions to simulate network drops.
     pub chunks_storage: Arc<Mutex<TestLoopChunksStorage>>,
     /// List of drop conditions that apply to all nodes in the network.
-    pub drop_conditions: Vec<DropCondition>,
+    pub drop_conditions: Vec<AddedDropCondition>,
     /// The memtrie setting that `TestLoopEnv::node_state_builder` starts from.
     pub load_memtries_for_tracked_shards: bool,
     /// When set, every node uses a no-op compiled contract cache so validators
@@ -83,18 +84,8 @@ pub struct SharedState {
     /// test-loop default. Used by tests that need to slow specific tasks on
     /// specific nodes.
     pub task_delay_fn: Option<Arc<dyn Fn(&AccountId, &str) -> Option<Duration> + Send + Sync>>,
-    /// Per-node installation state for the spice endorsement-delay handler.
-    pub spice_endorsement_delay: Arc<Mutex<SpiceEndorsementDelayState>>,
     /// Fault injection for spice data distribution, armed by tests.
     pub spice_partial_data_faults: SpicePartialDataFaultState,
-}
-
-/// Shared state for the spice endorsement-delay network handler installed by
-/// `TestLoopEnv::delay_endorsements_propagation`.
-#[derive(Default)]
-pub struct SpiceEndorsementDelayState {
-    pub installed_for: HashSet<String>,
-    pub senders: HashMap<AccountId, TestLoopSender<SpiceCoreWriterActor>>,
 }
 
 /// This is the state associated with each node in the test loop environment before being built.
@@ -106,6 +97,17 @@ pub struct NodeSetupState {
     pub validator_signer: Option<Arc<ValidatorSigner>>,
     /// The `store` section of the node config. `setup_client` sets the path.
     pub store_config: StoreConfig,
+}
+
+/// The endorsement delay of one account, shared by its node and the node's restarts.
+#[derive(Default)]
+pub struct EndorsementDelay {
+    /// Extra blocks of delay between consensus head and execution head. Set by
+    /// `delay_endorsements_propagation`, and read by timeouts to account for the delay.
+    pub blocks: AtomicU64,
+    /// The rule that drops the endorsements the delay holds back, once
+    /// `delay_endorsements_propagation` has added it.
+    pub rule: OnceLock<RuleHandle>,
 }
 
 /// This is the state associated with each node in the test loop environment after being built.
@@ -136,10 +138,8 @@ pub struct NodeExecutionData {
     pub sharded_rpc_pool: Arc<RwLock<ShardedRpcPool>>,
     /// Kept so that a restarted node gets the same store config.
     pub store_config: StoreConfig,
-    /// Extra blocks of delay between consensus head and execution head.
-    /// Set by delay_endorsements_propagation to account for certification delay in timeouts.
-    /// It is Arc<_> so updates are visible through clones.
-    pub(super) expected_execution_delay: Arc<AtomicU64>,
+    /// The endorsement delay of the node's account, shared with the node's restarts.
+    pub(super) endorsement_delay: Arc<EndorsementDelay>,
     /// Tracks the next nonce to use per account across multiple transactions
     /// within the same block, before on-chain nonces are updated.
     pub(crate) pending_nonces: Arc<Mutex<HashMap<AccountId, Nonce>>>,
@@ -156,18 +156,15 @@ impl NodeExecutionData {
     }
 
     pub fn expected_execution_delay(&self) -> u64 {
-        self.expected_execution_delay.load(Ordering::Relaxed)
+        self.endorsement_delay.blocks.load(Ordering::Relaxed)
     }
 
     pub fn set_expected_execution_delay(&self, delay: u64) {
-        self.expected_execution_delay.store(delay, Ordering::Relaxed);
+        self.endorsement_delay.blocks.store(delay, Ordering::Relaxed);
     }
 
-    /// Returns a clone of the shared atomic backing `expected_execution_delay`,
-    /// so the endorsement-delay network handler can read the same value that
-    /// timeouts do without extra plumbing.
-    pub fn expected_execution_delay_handle(&self) -> Arc<AtomicU64> {
-        self.expected_execution_delay.clone()
+    pub fn endorsement_delay(&self) -> &Arc<EndorsementDelay> {
+        &self.endorsement_delay
     }
 
     pub fn jsonrpc_client(&self) -> JsonRpcClient {

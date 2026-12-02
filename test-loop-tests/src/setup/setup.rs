@@ -51,7 +51,6 @@ use near_vm_runner::{
 use nearcore::state_sync_dumper::StateSyncDumper;
 use parking_lot::RwLock;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use tokio::sync::broadcast;
 
 #[allow(clippy::large_stack_frames)]
@@ -625,7 +624,7 @@ pub fn setup_client(
         jsonrpc_transport,
         sharded_rpc_pool,
         store_config,
-        expected_execution_delay: Arc::new(AtomicU64::new(0)),
+        endorsement_delay: Default::default(),
         pending_nonces: Default::default(),
     };
 
@@ -637,9 +636,11 @@ pub fn setup_client(
         network_shared_state.mark_archival(&node_data.peer_id);
     }
 
-    // Register all accumulated drop conditions
-    for condition in drop_conditions {
-        node_data.register_drop_condition(&mut test_loop.data, chunks_storage.clone(), condition);
+    // Register all accumulated drop conditions. A restarted node's account keeps the rules
+    // of the conditions added before, so it only gets the ones added since.
+    let network_rules = network_shared_state.rules();
+    for added in drop_conditions {
+        added.register(&node_data, &test_loop.data, chunks_storage.clone(), &network_rules);
     }
 
     node_data
