@@ -18,7 +18,7 @@
 
 use super::ops::iter::TrieTraversalItem;
 use super::trie_storage_update::{TrieStorageNode, TrieStorageNodeWithSize};
-use super::{AccessOptions, NUM_CHILDREN, TrieRefcountAddition, TrieRefcountDeltaMap};
+use super::{AccessOptions, NUM_CHILDREN, TrieRefcountDeltaMap};
 use crate::flat::{FlatStateChanges, FlatStateIterator};
 use crate::trie::nibble_slice::NibbleSlice;
 use crate::trie::trie_storage::TrieMemoryPartialStorage;
@@ -26,13 +26,15 @@ use crate::trie::{ApplyStatePartResult, RawTrieNodeWithSize};
 use crate::{PartialStorage, StorageError, Trie, TrieChanges, metrics};
 use borsh::BorshDeserialize;
 use near_primitives::hash::{CryptoHash, hash};
-use near_primitives::state::{FlatStateValue, PartialState, TrieValue};
+use near_primitives::state::{FlatStateValue, PartialState, TrieValue, ValueRef};
 use near_primitives::state_part::{StatePart, StatePartContents, StatePartId, StatePartKeyValues};
 use near_primitives::state_record::is_contract_code_key;
 use near_primitives::types::{ShardId, StateRoot};
 use near_primitives_core::code::ContractCode;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+mod key_values;
 
 /// Why a state part cannot be read, or does not prove its contents against the state root.
 #[derive(thiserror::Error, Debug)]
@@ -41,6 +43,8 @@ pub enum StatePartError {
     Deserialization(#[from] std::io::Error),
     #[error("state part storage error: {0}")]
     Storage(#[from] StorageError),
+    #[error("invalid state part: {0}")]
+    Invalid(&'static str),
 }
 
 /// What a state part is made of, read from storage.
@@ -289,7 +293,17 @@ impl Trie {
         let local_trie_creation_timer = metrics::GET_STATE_PART_CREATE_TRIE_ELAPSED
             .with_label_values(&[&shard_id.to_string()])
             .start_timer();
-        let local_state_part_nodes = Self::build_trie_nodes(items)?;
+        let value_refs: Vec<FlatStateValue> =
+            items.iter().map(|(_, value)| FlatStateValue::Ref(ValueRef::new(value))).collect();
+        let mut local_state_part_nodes = Self::build_trie_nodes(
+            items.iter().zip(&value_refs).map(|((key, _), value_ref)| (key.as_slice(), value_ref)),
+        )?;
+        local_state_part_nodes.extend(
+            value_refs
+                .iter()
+                .zip(items)
+                .map(|(value_ref, (_, value))| (value_ref.to_value_ref().hash, value)),
+        );
         let local_trie_creation_duration = local_trie_creation_timer.stop_and_record();
 
         // 4. Unite all nodes in memory, traverse trie based on them, return set of visited nodes.
@@ -332,17 +346,15 @@ impl Trie {
         Ok(final_state_part_nodes)
     }
 
-    /// Returns the trie nodes and values of a trie that holds only `items`.
-    fn build_trie_nodes(
-        items: Vec<(Vec<u8>, TrieValue)>,
-    ) -> Result<Vec<TrieRefcountAddition>, StorageError> {
-        let trie = Trie::new(
-            Arc::new(TrieMemoryPartialStorage::<false>::default()),
-            StateRoot::new(),
-            None,
-        );
-        let changes = items.into_iter().map(|(key, value)| (key, Some(value.to_vec())));
-        Ok(trie.update(changes, AccessOptions::DEFAULT)?.insertions)
+    /// Returns the trie nodes, by hash, of a trie that holds only the given keys with the given
+    /// values. Keys must increase. Builds the trie bottom-up in one pass over the keys and
+    /// serializes and hashes each node once, when all its children are done.
+    fn build_trie_nodes<'a>(
+        items: impl Iterator<Item = (&'a [u8], &'a FlatStateValue)> + Clone,
+    ) -> Result<Vec<(CryptoHash, TrieValue)>, StorageError> {
+        let mut hasher = key_values::TrieNodeHasher::default();
+        key_values::build_trie(&mut hasher, items, 0)?;
+        Ok(hasher.nodes)
     }
 
     /// Returns the nodes of state part `part_id` under `state_root`: the trie nodes and values a
@@ -356,11 +368,11 @@ impl Trie {
         state_root: &StateRoot,
         part_id: StatePartId,
         boundary_nodes: Vec<TrieValue>,
-        trie_nodes: Vec<TrieRefcountAddition>,
+        trie_nodes: Vec<(CryptoHash, TrieValue)>,
     ) -> Result<PartialState, StorageError> {
         let mut all_nodes: HashMap<CryptoHash, Arc<[u8]>> =
             boundary_nodes.into_iter().map(|node| (hash(&node), node)).collect();
-        all_nodes.extend(trie_nodes.iter().map(|entry| (*entry.hash(), entry.payload().into())));
+        all_nodes.extend(trie_nodes);
         let partial_storage = Arc::new(TrieMemoryPartialStorage::<true>::new(all_nodes));
         let trie = Trie::new(Arc::clone(&partial_storage) as _, *state_root, None);
         trie.visit_nodes_for_state_part(part_id)?;
@@ -377,8 +389,19 @@ impl Trie {
         part_id: StatePartId,
         key_values: StatePartKeyValues,
     ) -> Result<PartialState, StatePartError> {
-        let (boundary_nodes, items) = key_values.into_items()?;
-        let trie_nodes = Self::build_trie_nodes(items)?;
+        let (boundary_nodes, keys, values) = key_values.into_parts()?;
+        // Each value is hashed once, also when several keys have it.
+        let value_refs: Vec<FlatStateValue> =
+            values.iter().map(|value| FlatStateValue::Ref(ValueRef::new(value))).collect();
+        let mut trie_nodes = Self::build_trie_nodes(
+            keys.iter().map(|(key, value_index)| (key.as_slice(), &value_refs[*value_index])),
+        )?;
+        trie_nodes.extend(
+            value_refs
+                .iter()
+                .zip(values)
+                .map(|(value_ref, value)| (value_ref.to_value_ref().hash, value)),
+        );
         Ok(Self::select_state_part_nodes(state_root, part_id, boundary_nodes, trie_nodes)?)
     }
 
@@ -407,11 +430,27 @@ impl Trie {
             StatePartContents::TrieNodes(partial_state) => {
                 Ok(Self::validate_state_part(state_root, part_id, partial_state)?)
             }
-            // Rebuilding visits the whole part from the state root and keeps only the visited
-            // nodes, which is what `validate_state_part` checks.
             StatePartContents::KeyValues(key_values) => {
-                Self::partial_state_from_key_values(state_root, part_id, key_values)?;
+                key_values::check_key_values(state_root, part_id, key_values)?;
                 Ok(())
+            }
+        }
+    }
+
+    /// Returns what applying a state part of any version writes, or an error if the part does
+    /// not match `state_root`. Both versions of the same part write the same.
+    pub fn apply_state_part_of_any_version(
+        state_root: &StateRoot,
+        part_id: StatePartId,
+        part: &StatePart,
+    ) -> Result<ApplyStatePartResult, StatePartError> {
+        match part.to_contents()? {
+            StatePartContents::TrieNodes(partial_state) => {
+                Ok(Self::apply_state_part_impl(state_root, part_id, partial_state)?)
+            }
+            StatePartContents::KeyValues(key_values) => {
+                let checked = key_values::check_key_values(state_root, part_id, key_values)?;
+                Ok(key_values::apply_key_values(state_root, checked))
             }
         }
     }
@@ -628,6 +667,7 @@ mod tests {
     use assert_matches::assert_matches;
     use near_primitives::hash::{CryptoHash, hash};
     use near_primitives::shard_layout::ShardUId;
+    use near_primitives::trie_key::TrieKey;
     use rand::Rng;
     use rand::prelude::ThreadRng;
     use rand::seq::SliceRandom;
@@ -1225,8 +1265,20 @@ mod tests {
         }
     }
 
+    /// Checks that applying a key-value state part writes the same as applying the trie node
+    /// state part for the same part.
+    fn assert_same_apply_result(actual: &ApplyStatePartResult, expected: &ApplyStatePartResult) {
+        assert_eq!(actual.trie_changes, expected.trie_changes);
+        assert_eq!(actual.flat_state_delta, expected.flat_state_delta);
+        let code_hashes = |result: &ApplyStatePartResult| -> Vec<CryptoHash> {
+            result.contract_codes.iter().map(|code| *code.hash()).collect()
+        };
+        assert_eq!(code_hashes(actual), code_hashes(expected));
+    }
+
     /// Creates the key-value contents of every state part of a trie with flat storage, and
-    /// checks that each part rebuilds the trie nodes of a `StatePart::V1` for the same part.
+    /// checks that each part rebuilds the trie nodes of a `StatePart::V1` for the same part,
+    /// and applies the same way.
     #[test]
     fn key_value_parts_rebuild_trie_node_parts() {
         let mut rng = rand::thread_rng();
@@ -1243,6 +1295,11 @@ mod tests {
                     1 => *value = Some(vec![1, 2, 3]),
                     _ => {}
                 }
+            }
+            // Applying a part returns the contract codes in it.
+            for account_id in ["alice.near", "bob.near"] {
+                let key = TrieKey::ContractCode { account_id: account_id.parse().unwrap() };
+                changes.push((key.to_vec(), Some(account_id.as_bytes().repeat(100))));
             }
             let state_root =
                 test_populate_trie(&tries, &Trie::EMPTY_ROOT, shard_uid, changes.clone());
@@ -1273,19 +1330,34 @@ mod tests {
                     trie_nodes
                 );
                 Trie::validate_state_part_of_any_version(&state_root, part_id, &part).unwrap();
-                check_tampered_key_values(&mut rng, &state_root, part_id, key_values, &trie_nodes);
+                let expected_apply =
+                    Trie::apply_state_part(&state_root, part_id, trie_nodes.clone());
+                assert_same_apply_result(
+                    &Trie::apply_state_part_of_any_version(&state_root, part_id, &part).unwrap(),
+                    &expected_apply,
+                );
+                check_tampered_key_values(
+                    &mut rng,
+                    &state_root,
+                    part_id,
+                    key_values,
+                    &trie_nodes,
+                    &expected_apply,
+                );
             }
         }
     }
 
     /// Changes a key-value state part the way a malicious peer could. The changed part must be
-    /// rejected, or must rebuild the same trie nodes as the original part.
+    /// rejected, or must rebuild the same trie nodes and apply the same way as the original part.
+    /// Validation and apply accept a changed part only if rebuilding the trie nodes does too.
     fn check_tampered_key_values(
         rng: &mut ThreadRng,
         state_root: &StateRoot,
         part_id: StatePartId,
         key_values: StatePartKeyValues,
         expected: &PartialState,
+        expected_apply: &ApplyStatePartResult,
     ) {
         let (boundary_nodes, items) = key_values.into_items().unwrap();
         // Changing or dropping a key whose value no other key has removes that value, which the
@@ -1315,6 +1387,7 @@ mod tests {
             );
             assert!(Trie::state_part_to_partial_state(state_root, part_id, &part).is_err());
             assert!(Trie::validate_state_part_of_any_version(state_root, part_id, &part).is_err());
+            assert!(Trie::apply_state_part_of_any_version(state_root, part_id, &part).is_err());
         }
 
         // A dropped boundary node can also be a node that the receiver rebuilds, and an added
@@ -1342,9 +1415,16 @@ mod tests {
         }
         for (nodes, items) in may_pass {
             let part = StatePart::from_key_values(&StatePartKeyValues::new(nodes, items), 1);
-            if let Ok(partial_state) = Trie::state_part_to_partial_state(state_root, part_id, &part)
-            {
-                assert_eq!(&partial_state, expected);
+            let rebuilt = Trie::state_part_to_partial_state(state_root, part_id, &part);
+            if let Ok(partial_state) = &rebuilt {
+                assert_eq!(partial_state, expected);
+            }
+            let validated = Trie::validate_state_part_of_any_version(state_root, part_id, &part);
+            let applied = Trie::apply_state_part_of_any_version(state_root, part_id, &part);
+            assert_eq!(validated.is_ok(), applied.is_ok());
+            if let Ok(applied) = applied {
+                assert!(rebuilt.is_ok());
+                assert_same_apply_result(&applied, expected_apply);
             }
         }
     }

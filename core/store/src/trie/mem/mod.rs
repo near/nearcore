@@ -1,5 +1,5 @@
 pub(crate) mod arena;
-mod construction;
+pub(crate) mod construction;
 pub(crate) mod flexible_data;
 mod freelist;
 pub mod iter;

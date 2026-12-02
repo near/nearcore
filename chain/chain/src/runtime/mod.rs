@@ -2114,10 +2114,9 @@ impl RuntimeAdapter for NightshadeRuntime {
             .with_label_values(&[&shard_id.to_string()])
             .start_timer();
 
-        let part = Trie::state_part_to_partial_state(state_root, part_id, part)
-            .expect("part was already validated earlier, so could never fail here");
         let ApplyStatePartResult { trie_changes, flat_state_delta, contract_codes } =
-            Trie::apply_state_part(state_root, part_id, part);
+            Trie::apply_state_part_of_any_version(state_root, part_id, part)
+                .expect("part was already validated earlier, so could never fail here");
         let tries = self.get_tries();
         let shard_uid = self.get_shard_uid_from_epoch_id(shard_id, epoch_id)?;
         let mut store_update = tries.store_update();

@@ -165,27 +165,39 @@ impl StatePartKeyValues {
     /// Decodes the keys. Returns the boundary nodes and the key-value pairs in increasing key
     /// order, or an error if the keys do not increase or point to a value that is not there.
     pub fn into_items(self) -> borsh::io::Result<(Vec<TrieValue>, Vec<(Vec<u8>, TrieValue)>)> {
-        let Self { boundary_nodes, keys, values } = self;
+        let (boundary_nodes, keys, values) = self.into_parts()?;
+        let items =
+            keys.into_iter().map(|(key, value_index)| (key, values[value_index].clone())).collect();
+        Ok((boundary_nodes, items))
+    }
+
+    /// Decodes the keys. Returns the boundary nodes, the keys in increasing order with the index
+    /// of each key's value in the values, and the values. Returns an error if the keys do not
+    /// increase or point to a value that is not there.
+    pub fn into_parts(
+        self,
+    ) -> borsh::io::Result<(Vec<TrieValue>, Vec<(Vec<u8>, usize)>, Vec<TrieValue>)> {
+        let Self { boundary_nodes, keys: key_entries, values } = self;
         let invalid = |msg: &str| borsh::io::Error::new(borsh::io::ErrorKind::InvalidData, msg);
-        let mut items: Vec<(Vec<u8>, TrieValue)> = Vec::with_capacity(keys.len());
-        for StatePartKeyEntry { shared_prefix_len, suffix, value_index } in keys {
-            let previous_key = items.last().map_or(&[][..], |(key, _)| key.as_slice());
+        let mut keys: Vec<(Vec<u8>, usize)> = Vec::with_capacity(key_entries.len());
+        for StatePartKeyEntry { shared_prefix_len, suffix, value_index } in key_entries {
+            let previous_key = keys.last().map_or(&[][..], |(key, _)| key.as_slice());
             let prefix = previous_key
                 .get(..usize::from(shared_prefix_len))
                 .ok_or_else(|| invalid("state part key prefix is longer than the previous key"))?;
             let mut key = Vec::with_capacity(prefix.len().saturating_add(suffix.len()));
             key.extend_from_slice(prefix);
             key.extend_from_slice(&suffix);
-            if !items.is_empty() && key.as_slice() <= previous_key {
+            if !keys.is_empty() && key.as_slice() <= previous_key {
                 return Err(invalid("state part keys are not in increasing order"));
             }
-            let value = usize::try_from(value_index)
+            let value_index = usize::try_from(value_index)
                 .ok()
-                .and_then(|index| values.get(index))
+                .filter(|&index| index < values.len())
                 .ok_or_else(|| invalid("state part value index out of range"))?;
-            items.push((key, value.clone()));
+            keys.push((key, value_index));
         }
-        Ok((boundary_nodes, items))
+        Ok((boundary_nodes, keys, values))
     }
 }
 

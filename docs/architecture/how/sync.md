@@ -264,11 +264,18 @@ to the boundaries. A part comes in one of these formats:
 * `StatePart::V1`: all trie nodes and values of the part, zstd-compressed.
 * `StatePart::V2` (protocol feature `KeyValueStateParts`): the key-value pairs
   of the part, each distinct value once, and the trie nodes on the paths to the
-  two boundaries with their left siblings, zstd-compressed. The receiver
-  rebuilds the other trie nodes from the pairs, the same way the node that
-  creates the part does from flat storage. Then it checks the nodes against the
-  state root and applies them as a `V1` part. Half of the bytes of a `V1` part
-  are child hashes, which do not compress, so a `V2` part is about 3x smaller.
+  two boundaries with their left siblings, zstd-compressed. The receiver finds
+  the part boundaries from the boundary nodes. Then it walks the boundary nodes
+  from the state root. It builds each subtree that lies fully inside the part
+  from its run of sorted keys, bottom-up in one pass
+  (`core/store/src/trie/state_parts/key_values.rs`), and compares the subtree
+  hash with the child hash in the parent. A boundary node's value inside the
+  part must be the next key. Applying the part writes the same trie nodes,
+  values and flat state as the `V1` part. Each trie node and each distinct
+  value is hashed once, and there is no lookup of nodes by hash outside the
+  boundary nodes, so checking and applying a `V2` part costs less than a `V1`
+  part. Half of the bytes of a `V1` part are child hashes, which do not
+  compress, so a `V2` part is about 3x smaller.
   A node creates `V2` parts for a sync hash whose epoch has the protocol
   version of this feature, so every node that can request them can read them.
 
