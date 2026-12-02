@@ -4,25 +4,116 @@ use super::{
     TrieSanityChecks, account_in_right_child, get_base_shard_layout,
 };
 use crate::utils::node::TestLoopNode;
-use crate::utils::receipts::{ReceiptKind, assert_receipts_present};
 use crate::utils::resharding::{
     AccountDeletedAfterSplit, BurnGasTraffic, IndicesTrieNodeReadableCheck,
     OutgoingReceiptBufferCheck,
 };
+use crate::utils::sharding::get_memtrie_for_shard;
 use assert_matches::assert_matches;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as STANDARD_BASE64;
+use near_chain::ChainStoreAccess;
+use near_chain::types::Tip;
+use near_client::Client;
 use near_crypto::Signer;
+use near_epoch_manager::shard_assignment::account_id_to_shard_id;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::action::{GlobalContractDeployMode, GlobalContractIdentifier};
 use near_primitives::hash::CryptoHash;
-use near_primitives::receipt::{DelayedReceiptIndices, PromiseYieldIndices};
+use near_primitives::receipt::{
+    BufferedReceiptIndices, DelayedReceiptIndices, PromiseYieldIndices,
+};
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::trie_key::TrieKey;
 use near_primitives::types::{AccountId, Balance, Gas, Nonce};
 use near_primitives::views::FinalExecutionStatus;
+use near_store::ShardUId;
+
+enum ReceiptKind {
+    Delayed,
+    Buffered,
+    PromiseYield,
+}
+
+/// Asserts that the shards of `accounts` have a non empty set of receipts of type `kind` at the
+/// node's head.
+fn assert_receipts_present(node: &TestLoopNode<'_>, accounts: &[&AccountId], kind: ReceiptKind) {
+    let tip = node.head();
+    for account in accounts {
+        check_receipts_at_block(node.client(), account, &kind, &tip);
+    }
+}
+
+/// Asserts the presence of any receipt of type `kind` at the provided chain `tip`.
+fn check_receipts_at_block(client: &Client, account: &AccountId, kind: &ReceiptKind, tip: &Tip) {
+    let epoch_manager = &client.epoch_manager;
+    let shard_layout = epoch_manager.get_shard_layout(&tip.epoch_id).unwrap();
+    let shard_id = account_id_to_shard_id(epoch_manager.as_ref(), &account, &tip.epoch_id).unwrap();
+    let shard_uid = &ShardUId::from_shard_id_and_layout(shard_id, &shard_layout);
+    let congestion_info = &client
+        .chain
+        .chain_store()
+        .get_chunk_extra(&tip.last_block_hash, shard_uid)
+        .unwrap()
+        .congestion_info();
+
+    let num_shards = shard_layout.shard_ids().count();
+    let has_delayed = congestion_info.delayed_receipts_gas() != 0;
+    let has_buffered = congestion_info.buffered_receipts_gas() != 0;
+    tracing::info!(target: "test", height=tip.height, num_shards, %shard_id, has_delayed, has_buffered, "checking receipts");
+    match kind {
+        ReceiptKind::Delayed => {
+            assert!(has_delayed);
+            check_delayed_receipts_exist_in_memtrie(client, &shard_uid, &tip.prev_block_hash);
+        }
+        ReceiptKind::Buffered => {
+            assert!(has_buffered);
+            check_buffered_receipts_exist_in_memtrie(client, &shard_uid, &tip.prev_block_hash);
+        }
+        ReceiptKind::PromiseYield => {
+            check_promise_yield_receipts_exist_in_memtrie(client, &shard_uid, &tip.prev_block_hash)
+        }
+    }
+}
+
+/// Asserts that a non zero amount of delayed receipts exist in MemTrie for the given shard.
+fn check_delayed_receipts_exist_in_memtrie(
+    client: &Client,
+    shard_uid: &ShardUId,
+    prev_block_hash: &CryptoHash,
+) {
+    let memtrie = get_memtrie_for_shard(client, shard_uid, prev_block_hash);
+    let indices: DelayedReceiptIndices =
+        near_store::get(&memtrie, &TrieKey::DelayedReceiptIndices).unwrap().unwrap();
+    assert_ne!(indices.len(), 0);
+}
+
+/// Asserts that a non zero amount of buffered receipts exist in MemTrie for the given shard.
+fn check_buffered_receipts_exist_in_memtrie(
+    client: &Client,
+    shard_uid: &ShardUId,
+    prev_block_hash: &CryptoHash,
+) {
+    let memtrie = get_memtrie_for_shard(client, shard_uid, prev_block_hash);
+    let indices: BufferedReceiptIndices =
+        near_store::get(&memtrie, &TrieKey::BufferedReceiptIndices).unwrap().unwrap();
+    // There should be at least one buffered receipt going to some other shard. It's not very precise but good enough.
+    assert_ne!(indices.shard_buffers.values().fold(0, |acc, buffer| acc + buffer.len()), 0);
+}
+
+/// Asserts that a non zero amount of promise yield receipts exist in MemTrie for the given shard.
+fn check_promise_yield_receipts_exist_in_memtrie(
+    client: &Client,
+    shard_uid: &ShardUId,
+    prev_block_hash: &CryptoHash,
+) {
+    let memtrie = get_memtrie_for_shard(client, shard_uid, prev_block_hash);
+    let indices: PromiseYieldIndices =
+        near_store::get(&memtrie, &TrieKey::PromiseYieldIndices).unwrap().unwrap();
+    assert_ne!(indices.len(), 0);
+}
 
 #[test]
 #[cfg_attr(not(feature = "test_features"), ignore)]
