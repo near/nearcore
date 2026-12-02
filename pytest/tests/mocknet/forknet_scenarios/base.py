@@ -69,6 +69,18 @@ class NodeHardware:
             return self.num_chunk_validator_seats - self.num_chunk_producer_seats
 
 
+@dataclass
+class RpcWipeTrigger:
+    """
+    When to wipe the RPC nodes.
+    """
+    # Wait until the chain is this many epochs past the genesis.
+    epoch: int
+    # Also wait until the protocol version of the chain is higher than the
+    # genesis one. Never triggers in a test without a protocol upgrade.
+    after_protocol_upgrade: bool = False
+
+
 class TestSetup:
     """
     Base class for all test cases.
@@ -98,6 +110,17 @@ class TestSetup:
         # host (`mirror.py start-traffic --source-cloud-archive`).
         self.source_cloud_archive: bool = False
         self.source_home: Optional[str] = None
+        # Adds a non-validating RPC node that tracks all shards.
+        self.has_rpc = False
+        # When set, the RPC nodes are wiped and started from scratch once the
+        # trigger is reached. Requires `has_rpc`.
+        self.rpc_wipe_trigger: RpcWipeTrigger | None = None
+        # When set, overrides the transaction validity period of the genesis,
+        # which is otherwise the one of the forked chain capped at 2 epochs.
+        self.transaction_validity_period = None
+        # How long the network is kept before the automatic cleanup. When not
+        # set, the default of the workflow is used.
+        self.expected_running_minutes = None
         self.tracing_server = False
         # The GCP regions to be used for the nodes.
         self.regions = None
@@ -234,6 +257,18 @@ class TestSetup:
         run_cmd_args.cmd = f'G="$HOME/.near/target/setup/genesis.json"; {jq_cmd}'
         run_remote_cmd(CommandContext(run_cmd_args))
 
+    def _setup_rpc(self):
+        """
+        Setup the RPC nodes for the test.
+        """
+        # new-test creates a validator key on every node. Remove it so that the
+        # RPC nodes cannot stake and become validators.
+        run_args = copy.deepcopy(self.args)
+        run_args.host_type = 'nodes'
+        run_args.host_filter = self.RPC_HOST_FILTER
+        run_args.cmd = "rm -f /home/ubuntu/.near/validator_key.json"
+        run_remote_cmd(CommandContext(run_args))
+
     def new_test(self):
         """
         Create a new test case.
@@ -319,12 +354,17 @@ class TestSetup:
 
     def amend_genesis(self):
         """
-        Cap transaction_validity_period at 2 * epoch_len in genesis.json so it
-        stays below gc intervals. Gc'ing before the validity period is over is forbidden by
-        network config validation.
+        Set transaction_validity_period in genesis.json to the one of the test
+        case, or else cap it at 2 * epoch_len so it stays below gc intervals.
+        Gc'ing before the validity period is over is forbidden by network
+        config validation.
         """
-        jq = (f".transaction_validity_period = "
-              f"([.transaction_validity_period, {2 * self.epoch_len}] | min)")
+        if self.transaction_validity_period is not None:
+            validity_period = self.transaction_validity_period
+        else:
+            validity_period = (f"([.transaction_validity_period, "
+                               f"{2 * self.epoch_len}] | min)")
+        jq = f".transaction_validity_period = {validity_period}"
         sh = f"""sh -c 'jq "{jq}" $1 > $1.tmp && mv $1.tmp $1' _"""
         run_cmd_args = copy.deepcopy(self.args)
         run_cmd_args.host_type = 'nodes'
@@ -340,6 +380,8 @@ class TestSetup:
         """
         if self.has_archival:
             self._setup_archival()
+        if self.has_rpc:
+            self._setup_rpc()
 
     def start_network(self):
         """
@@ -385,6 +427,35 @@ class TestSetup:
         start_nodes_args.schedule_id = f"start-neard{binary_idx}-in-{minutes}m"
         start_nodes_cmd(CommandContext(start_nodes_args))
 
+    # Matches the hosts of the RPC nodes, named `mocknet-<mocknet id>-rpc-<hex>`.
+    # Anchored at the end so that a unique id containing "rpc" does not select
+    # every host.
+    RPC_HOST_FILTER = r'-rpc-[0-9a-f]+$'
+
+    def _start_rpc_wipe_and_restart(self):
+        """
+        Start a script on the RPC nodes that waits for `rpc_wipe_trigger`, then
+        deletes the data dir and starts the node from scratch. The node comes
+        back with only the genesis, so it has to epoch sync and then state sync
+        from its peers.
+        """
+        if not self.has_rpc:
+            raise ValueError("The test case does not have RPC nodes")
+
+        trigger = self.rpc_wipe_trigger
+        cmd = f"bash .near/forknet/wipe-and-restart.sh {trigger.epoch}"
+        if trigger.after_protocol_upgrade:
+            cmd += " after-protocol-upgrade"
+
+        # The script waits for a long time, so it runs as a scheduled command.
+        run_cmd_args = copy.deepcopy(self.args)
+        run_cmd_args.host_type = 'nodes'
+        run_cmd_args.host_filter = self.RPC_HOST_FILTER
+        run_cmd_args.cmd = cmd
+        run_cmd_args.on = ScheduleMode(mode="active", value="1s")
+        run_cmd_args.schedule_id = "rpc-wipe-and-restart"
+        run_remote_cmd(CommandContext(run_cmd_args))
+
     class StakeAction(Enum):
         STAKE = "stake"
         UNSTAKE = "unstake"
@@ -420,3 +491,5 @@ class TestSetup:
         """
         # Schedule the nodes to upgrade to the new binary every n minutes.
         # self._schedule_upgrade_nodes_every_n_minutes(40)
+        if self.rpc_wipe_trigger is not None:
+            self._start_rpc_wipe_and_restart()

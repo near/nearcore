@@ -75,11 +75,19 @@ def handle_create(test_setup, dump_workflow_params=None):
     if test_setup.has_state_dumper != None:
         workflow_params[
             "state_dumper"] = "true" if test_setup.has_state_dumper else "false"
+    # Only sent when enabled, so that the test cases without RPC nodes keep
+    # working with a workflow that does not know the parameter.
+    if test_setup.has_rpc:
+        workflow_params["rpc_node"] = "true"
     if test_setup.tracing_server != None:
         workflow_params[
             "tracing_server"] = "true" if test_setup.tracing_server else "false"
 
     if dump_workflow_params:
+        # Read by the scenario runner workflow, not a terraform parameter.
+        if test_setup.expected_running_minutes is not None:
+            workflow_params[
+                "expected_running_minutes"] = test_setup.expected_running_minutes
         json.dump(workflow_params, dump_workflow_params)
         return
 

@@ -53,6 +53,8 @@ To add a new test scenario:
       # Optional parameters:
       self.has_archival = True  # Enable archival nodes
       self.has_state_dumper = False  # Enable state dumper
+      self.has_rpc = False  # Enable a non-validating RPC node
+      self.expected_running_minutes = None  # Lifetime of the network, None for default
       self.regions = None  # List of GCP regions, None for default
       # Set base binary URL for initial network state
       self.neard_binary_url = 'https://...'
@@ -73,3 +75,4 @@ Some of the functions are already defined in `base.py` and can be used in your `
 - `_schedule_upgrade_nodes_every_n_minutes`: for a uniform upgrade.
 - `_schedule_binary_upgrade`: if you want more granular control over how the hosts are upgraded.
 - `_send_stake_proposal`: if you need to stake or unstake validators.
+- `rpc_wipe_trigger`: set it to `RpcWipeTrigger(epoch=N)` if you want the RPC node (`has_rpc`) to delete its data and sync from scratch (epoch sync, then state sync) N epochs in. Add `after_protocol_upgrade=True` to also wait for the protocol upgrade.
