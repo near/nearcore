@@ -2,7 +2,7 @@ use crate::auto_stop::AutoStopActor;
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::config::DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES;
 use crate::network_protocol::testonly as data;
-use crate::network_protocol::{Encoding, PeerMessage, PeersRequest};
+use crate::network_protocol::{Disconnect, Encoding, PeerMessage, PeersRequest};
 use crate::peer::stream::{self, IncomingMessage, OutgoingMessage, PeerStream};
 use crate::peer_manager::network_state::INCOMING_SEMAPHORE_PERMITS;
 use crate::tcp;
@@ -159,4 +159,48 @@ async fn non_borsh_first_frame_is_treated_as_protobuf() {
     let got = a2.recv().await;
     assert_eq!(got.encoding, Encoding::Proto);
     assert_eq!(got.body, msg);
+}
+
+/// A borsh-encoded body which can't be deserialized is a network protocol violation, which
+/// closes the connection.
+#[tokio::test]
+async fn invalid_borsh_body_closes_connection() {
+    let mut rng = make_rng(89028037453);
+    let msg = PeerMessage::PeersRequest(PeersRequest { max_peers: None, max_direct_peers: None });
+
+    let (s1, s2) = tcp::Stream::loopback(data::make_peer_id(&mut rng), tcp::Tier::T2).await;
+    let actor_system = ActorSystem::new();
+    let a1 = Actor::spawn(actor_system.clone(), s1);
+    let mut a2 = Actor::spawn(actor_system, s2);
+
+    // Borsh rejects trailing bytes.
+    let (header, mut body) = msg.serialize_with_encoding(Encoding::Borsh).unwrap();
+    body.push(0);
+    a1.send_raw(header, body);
+    a1.send(&msg, Encoding::Borsh);
+
+    // The actor stops on the error, so no message is received.
+    assert!(a2.queue_recv.recv().await.is_none());
+}
+
+/// A borsh-encoded body which doesn't match the kind in its header is a network protocol
+/// violation, which closes the connection.
+#[tokio::test]
+async fn header_kind_mismatch_closes_connection() {
+    let mut rng = make_rng(89028037453);
+    let msg = PeerMessage::PeersRequest(PeersRequest { max_peers: None, max_direct_peers: None });
+    let other = PeerMessage::Disconnect(Disconnect { remove_from_connection_store: false });
+
+    let (s1, s2) = tcp::Stream::loopback(data::make_peer_id(&mut rng), tcp::Tier::T2).await;
+    let actor_system = ActorSystem::new();
+    let a1 = Actor::spawn(actor_system.clone(), s1);
+    let mut a2 = Actor::spawn(actor_system, s2);
+
+    let (header, _) = other.serialize_with_encoding(Encoding::Borsh).unwrap();
+    let (_, body) = msg.serialize_with_encoding(Encoding::Borsh).unwrap();
+    a1.send_raw(header, body);
+    a1.send(&msg, Encoding::Borsh);
+
+    // The actor stops on the error, so no message is received.
+    assert!(a2.queue_recv.recv().await.is_none());
 }
