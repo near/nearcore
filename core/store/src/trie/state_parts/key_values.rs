@@ -18,6 +18,7 @@
 //! hash except for the boundary nodes.
 
 use super::StatePartError;
+use crate::flat::FlatStateChanges;
 use crate::trie::mem::construction::{ConstructedNode, TrieConstructionSink, TrieConstructor};
 use crate::trie::nibble_slice::NibbleSlice;
 use crate::trie::trie_storage::TrieMemoryPartialStorage;
@@ -26,7 +27,7 @@ use crate::trie::{
     TrieRefcountDeltaMap,
 };
 use crate::{StorageError, Trie, TrieChanges};
-use borsh::BorshDeserialize;
+use borsh::{BorshDeserialize, BorshSerialize};
 use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::state::{FlatStateValue, TrieValue, ValueRef};
 use near_primitives::state_part::{StatePartId, StatePartKeyValues};
@@ -37,10 +38,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Serializes and hashes the nodes of a trie as `TrieConstructor` completes them. Keeps the
-/// serialized nodes by hash.
-#[derive(Default)]
+/// serialized nodes by hash if `keep_nodes`.
 pub(super) struct TrieNodeHasher {
-    pub(super) nodes: Vec<(CryptoHash, TrieValue)>,
+    keep_nodes: bool,
+    /// Holds each node while it is serialized and hashed.
+    buffer: Vec<u8>,
+    pub(super) nodes: Vec<(CryptoHash, Vec<u8>)>,
+}
+
+impl TrieNodeHasher {
+    pub(super) fn new(keep_nodes: bool) -> Self {
+        Self { keep_nodes, buffer: vec![], nodes: vec![] }
+    }
 }
 
 /// A trie node that `TrieNodeHasher` serialized and hashed.
@@ -87,10 +96,14 @@ impl TrieConstructionSink for TrieNodeHasher {
                 (node, memory_usage)
             }
         };
-        let bytes = borsh::to_vec(&RawTrieNodeWithSize { node, memory_usage })
+        self.buffer.clear();
+        RawTrieNodeWithSize { node, memory_usage }
+            .serialize(&mut self.buffer)
             .expect("serializing to a vector does not fail");
-        let hash = hash(&bytes);
-        self.nodes.push((hash, bytes.into()));
+        let hash = hash(&self.buffer);
+        if self.keep_nodes {
+            self.nodes.push((hash, self.buffer.clone()));
+        }
         HashedTrieNode { hash, memory_usage }
     }
 }
@@ -122,8 +135,8 @@ pub(super) fn build_trie<'a>(
 /// A key-value state part that matches the state root, with what applying it writes.
 pub(super) struct CheckedKeyValues {
     /// Trie nodes of the part by hash: the nodes at a path `p` with `begin <= p < end`, which
-    /// is what applying a trie node state part writes.
-    nodes: Vec<(CryptoHash, TrieValue)>,
+    /// is what applying a trie node state part writes. Empty if the check did not keep them.
+    nodes: Vec<(CryptoHash, Vec<u8>)>,
     /// Keys in increasing order, with the index of each key's value.
     keys: Vec<(Vec<u8>, usize)>,
     values: Vec<TrieValue>,
@@ -131,12 +144,13 @@ pub(super) struct CheckedKeyValues {
     value_refs: Vec<ValueRef>,
 }
 
-/// Returns the key-value pairs of the part with the trie nodes the part covers, or an error if
-/// the part does not match `state_root`.
+/// Returns the key-value pairs of the part, with the trie nodes the part covers if `keep_nodes`,
+/// or an error if the part does not match `state_root`.
 pub(super) fn check_key_values(
     state_root: &StateRoot,
     part_id: StatePartId,
     key_values: StatePartKeyValues,
+    keep_nodes: bool,
 ) -> Result<CheckedKeyValues, StatePartError> {
     let (boundary_nodes, keys, values) = key_values.into_parts()?;
     // Like a trie node part, a valid part has nothing that applying it does not use.
@@ -177,6 +191,7 @@ pub(super) fn check_key_values(
     let value_refs: Vec<FlatStateValue> =
         checked.value_refs.iter().map(|value_ref| FlatStateValue::Ref(*value_ref)).collect();
     let mut checker = KeyValueChecker {
+        keep_nodes,
         boundary_nodes: &boundary_nodes,
         begin: NibbleSlice::new(&begin).iter().collect(),
         end: end.map(|end| NibbleSlice::new(&end).iter().collect()),
@@ -201,23 +216,31 @@ pub(super) fn apply_key_values(
     checked: CheckedKeyValues,
 ) -> ApplyStatePartResult {
     let CheckedKeyValues { nodes, keys, values, value_refs } = checked;
-    let mut refcount_changes = TrieRefcountDeltaMap::new();
+    let mut refcount_changes = TrieRefcountDeltaMap::with_capacity(nodes.len() + values.len());
     for (node_hash, node) in nodes {
-        refcount_changes.add(node_hash, node.to_vec(), 1);
+        refcount_changes.add(node_hash, node, 1);
     }
-    let mut flat_state_delta = crate::flat::FlatStateChanges::default();
+    // Each value once, with a reference for each key that has it.
+    let mut value_refcounts = vec![0; values.len()];
+    for (_, value_index) in &keys {
+        value_refcounts[*value_index] += 1;
+    }
+    for ((value, value_ref), refcount) in values.iter().zip(&value_refs).zip(value_refcounts) {
+        refcount_changes.add(value_ref.hash, value.to_vec(), refcount);
+    }
+    let mut flat_state_delta = FlatStateChanges(HashMap::with_capacity(keys.len()));
     let mut contract_codes = vec![];
     for (key, value_index) in keys {
         let value = &values[value_index];
         let value_ref = value_refs[value_index];
-        refcount_changes.add(value_ref.hash, value.to_vec(), 1);
         let flat_state_value = if FlatStateValue::should_inline(value.len()) {
             FlatStateValue::Inlined(value.to_vec())
         } else {
             FlatStateValue::Ref(value_ref)
         };
         if is_contract_code_key(&key) {
-            contract_codes.push(ContractCode::new(value.to_vec(), None));
+            // The code hash is the value hash.
+            contract_codes.push(ContractCode::new(value.to_vec(), Some(value_ref.hash)));
         }
         flat_state_delta.insert(key, Some(flat_state_value));
     }
@@ -248,6 +271,7 @@ enum Position {
 
 /// Walks the boundary nodes of a key-value state part, see `check_key_values`.
 struct KeyValueChecker<'a> {
+    keep_nodes: bool,
     boundary_nodes: &'a HashMap<CryptoHash, TrieValue>,
     /// Part boundaries, in nibbles. `end` is `None` for the last part.
     begin: Vec<u8>,
@@ -259,7 +283,7 @@ struct KeyValueChecker<'a> {
     /// Path of the current node, in nibbles.
     path: Vec<u8>,
     /// Trie nodes of the part, see `CheckedKeyValues::nodes`.
-    nodes: Vec<(CryptoHash, TrieValue)>,
+    nodes: Vec<(CryptoHash, Vec<u8>)>,
 }
 
 impl KeyValueChecker<'_> {
@@ -307,7 +331,7 @@ impl KeyValueChecker<'_> {
             .count();
         self.next_key += num_keys;
         let keys = &self.keys[first_key..self.next_key];
-        let mut hasher = TrieNodeHasher::default();
+        let mut hasher = TrieNodeHasher::new(self.keep_nodes);
         let items =
             keys.iter().map(|(key, value_index)| (key.as_slice(), &value_refs[*value_index]));
         let root = build_trie(&mut hasher, items, self.path.len())?;
@@ -324,8 +348,8 @@ impl KeyValueChecker<'_> {
             .get(&node_hash)
             .ok_or(StatePartError::Invalid("the part misses a boundary node"))?;
         let node = RawTrieNodeWithSize::try_from_slice(node_bytes)?.node;
-        if self.is_in_part(&self.path) {
-            self.nodes.push((node_hash, node_bytes.clone()));
+        if self.keep_nodes && self.is_in_part(&self.path) {
+            self.nodes.push((node_hash, node_bytes.to_vec()));
         }
         let path_len = self.path.len();
         match node {

@@ -352,9 +352,9 @@ impl Trie {
     fn build_trie_nodes<'a>(
         items: impl Iterator<Item = (&'a [u8], &'a FlatStateValue)> + Clone,
     ) -> Result<Vec<(CryptoHash, TrieValue)>, StorageError> {
-        let mut hasher = key_values::TrieNodeHasher::default();
+        let mut hasher = key_values::TrieNodeHasher::new(true);
         key_values::build_trie(&mut hasher, items, 0)?;
-        Ok(hasher.nodes)
+        Ok(hasher.nodes.into_iter().map(|(hash, node)| (hash, node.into())).collect())
     }
 
     /// Returns the nodes of state part `part_id` under `state_root`: the trie nodes and values a
@@ -431,7 +431,7 @@ impl Trie {
                 Ok(Self::validate_state_part(state_root, part_id, partial_state)?)
             }
             StatePartContents::KeyValues(key_values) => {
-                key_values::check_key_values(state_root, part_id, key_values)?;
+                key_values::check_key_values(state_root, part_id, key_values, false)?;
                 Ok(())
             }
         }
@@ -449,7 +449,7 @@ impl Trie {
                 Ok(Self::apply_state_part_impl(state_root, part_id, partial_state)?)
             }
             StatePartContents::KeyValues(key_values) => {
-                let checked = key_values::check_key_values(state_root, part_id, key_values)?;
+                let checked = key_values::check_key_values(state_root, part_id, key_values, true)?;
                 Ok(key_values::apply_key_values(state_root, checked))
             }
         }
