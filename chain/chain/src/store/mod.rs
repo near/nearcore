@@ -122,6 +122,8 @@ pub trait ChainStoreAccess {
     ) -> Option<ChunkApplyStats>;
     /// Get block header.
     fn get_block_header(&self, h: &CryptoHash) -> Result<Arc<BlockHeader>, Error>;
+    /// Get block header, or `None` when the store does not hold it.
+    fn get_block_header_if_exists(&self, h: &CryptoHash) -> Option<Arc<BlockHeader>>;
     /// Returns hash of the block on the main chain for given height.
     fn get_block_hash_by_height(&self, height: BlockHeight) -> Result<CryptoHash, Error>;
     /// Returns hash of the earliest block whose state the node can still serve.
@@ -925,6 +927,10 @@ impl ChainStoreAccess for ChainStore {
         ChainStoreAdapter::get_block_header(self, h)
     }
 
+    fn get_block_header_if_exists(&self, h: &CryptoHash) -> Option<Arc<BlockHeader>> {
+        ChainStoreAdapter::get_block_header_if_exists(self, h)
+    }
+
     /// Returns hash of the block on the main chain for given height.
     fn get_block_hash_by_height(&self, height: BlockHeight) -> Result<CryptoHash, Error> {
         ChainStoreAdapter::get_block_hash_by_height(self, height)
@@ -1252,6 +1258,14 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
             Ok(header)
         } else {
             self.chain_store.get_block_header(hash)
+        }
+    }
+
+    fn get_block_header_if_exists(&self, hash: &CryptoHash) -> Option<Arc<BlockHeader>> {
+        if let Some(header) = self.chain_store_cache_update.headers.get(hash).cloned() {
+            Some(header)
+        } else {
+            self.chain_store.get_block_header_if_exists(hash)
         }
     }
 
@@ -1825,7 +1839,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     &hash_set,
                 );
                 for header in headers {
-                    crate::state_sync::update_sync_hashes(self, &mut store_update, header)?;
+                    crate::state_sync::update_sync_hashes(self, &mut store_update, header);
                 }
             }
             for ((block_hash, shard_uid), chunk_extra) in
