@@ -493,6 +493,9 @@ pub(crate) fn execute_function_call(
 
 /// Records an access to the contract code due to a function call.
 ///
+/// Marks the code as recently used in the contract code cache, whatever the
+/// apply reason.
+///
 /// For local and global contracts, verifies the contract exists in the trie
 /// and records its code hash for distribution to validators. Built-in wallet
 /// contracts and absent contracts are skipped.
@@ -501,6 +504,10 @@ pub(crate) fn record_contract_call(
     contract_id: &RuntimeContractIdentifier,
     apply_reason: &ApplyChunkReason,
 ) -> Result<(), StorageError> {
+    if contract_id.hash() != CryptoHash::default() {
+        state_update.contract_storage().touch(contract_id.hash());
+    }
+
     // Recording is only needed for distributing contracts to validators when
     // updating the tracked shard.
     if *apply_reason != ApplyChunkReason::UpdateTrackedShard {
