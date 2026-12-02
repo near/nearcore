@@ -7,7 +7,6 @@ mod epoch_sync;
 mod far_horizon;
 mod gc;
 mod header_head_epoch;
-mod migration_epoch_sync_proof;
 mod near_horizon;
 // `pub(crate)` for the shuffling assertions, reused by `tests::early_kickout_e2e`.
 pub(crate) mod state_sync;
