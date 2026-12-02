@@ -69,6 +69,9 @@ const MONITOR_PEERS_INITIAL_DURATION: time::Duration = time::Duration::milliseco
 /// How long to wait before we try again to advertise a snapshot, when the public address of
 /// this node is not known.
 const SNAPSHOT_CREATED_RETRY_PERIOD: time::Duration = time::Duration::seconds(5);
+/// How many times to try. The limit stops the retries for old snapshots from adding up on a
+/// node that never learns its address.
+const SNAPSHOT_CREATED_RETRY_ATTEMPTS: u32 = 120;
 /// How often should we check whether local edges match the connection pool.
 const FIX_LOCAL_EDGES_INTERVAL: time::Duration = time::Duration::seconds(60);
 /// How much time we give fix_local_edges() to resolve the discrepancies, before forcing disconnect.
@@ -951,6 +954,26 @@ impl PeerManagerActor {
         }
     }
 
+    /// Waits until the public address of this node is known, then handles `event` again.
+    fn advertise_snapshot_when_addr_known(&self, event: SnapshotHostEvent, attempts_left: u32) {
+        if attempts_left == 0 {
+            tracing::warn!(target: "network", ?event, "own public address is still not known, the snapshot is not advertised");
+            return;
+        }
+        self.handle.clone().run_later(
+            "retry_snapshot_created",
+            SNAPSHOT_CREATED_RETRY_PERIOD,
+            move |act, _| {
+                if act.state.my_public_addr.read().is_some() {
+                    let request = NetworkRequests::SnapshotHostEvent(event);
+                    act.handle_msg_network_requests(request, None);
+                } else {
+                    act.advertise_snapshot_when_addr_known(event, attempts_left - 1);
+                }
+            },
+        );
+    }
+
     fn handle_msg_network_requests(
         &self,
         msg: NetworkRequests,
@@ -1096,27 +1119,10 @@ impl PeerManagerActor {
                 // Don't advertise the snapshot if we don't know our public address yet, so that
                 // every advertisement carries one.
                 let Some(addr) = *self.state.my_public_addr.read() else {
-                    tracing::info!(
-                        target: "network",
-                        %sync_hash,
-                        "own public address is not known yet, will try to advertise the snapshot again"
-                    );
                     // At startup the address comes later, from a TIER2 vote.
-                    self.handle.clone().run_later(
-                        "retry_snapshot_created",
-                        SNAPSHOT_CREATED_RETRY_PERIOD,
-                        move |act, _| {
-                            act.handle_msg_network_requests(
-                                NetworkRequests::SnapshotHostEvent(
-                                    SnapshotHostEvent::SnapshotCreated {
-                                        sync_hash,
-                                        epoch_height,
-                                        shards,
-                                    },
-                                ),
-                                None,
-                            );
-                        },
+                    self.advertise_snapshot_when_addr_known(
+                        SnapshotHostEvent::SnapshotCreated { sync_hash, epoch_height, shards },
+                        SNAPSHOT_CREATED_RETRY_ATTEMPTS,
                     );
                     return NetworkResponses::NoResponse;
                 };
