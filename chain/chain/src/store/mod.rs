@@ -36,7 +36,7 @@ use near_primitives::utils::{
     to_timestamp,
 };
 use near_primitives::views::LightClientBlockView;
-use near_store::adapter::chain_store::{ChainStoreAdapter, option_to_not_found};
+use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::db::{GC_STOP_HEIGHT_KEY, STATE_SYNC_DUMP_KEY, StoreStatistics};
 use near_store::light_client_block::StoredLightClientBlock;
@@ -120,12 +120,10 @@ pub trait ChainStoreAccess {
         block_hash: &CryptoHash,
         shard_id: &ShardId,
     ) -> Option<ChunkApplyStats>;
+    /// Get block header.
+    fn get_block_header(&self, h: &CryptoHash) -> Result<Arc<BlockHeader>, Error>;
     /// Get block header, or `None` when the store does not hold it.
     fn get_block_header_if_exists(&self, h: &CryptoHash) -> Option<Arc<BlockHeader>>;
-    /// Get block header.
-    fn get_block_header(&self, h: &CryptoHash) -> Result<Arc<BlockHeader>, Error> {
-        option_to_not_found(self.get_block_header_if_exists(h), format_args!("BLOCK HEADER: {}", h))
-    }
     /// Returns hash of the block on the main chain for given height.
     fn get_block_hash_by_height(&self, height: BlockHeight) -> Result<CryptoHash, Error>;
     /// Returns hash of the earliest block whose state the node can still serve.
@@ -924,6 +922,11 @@ impl ChainStoreAccess for ChainStore {
         self.chunk_store().get_chunk_apply_stats(block_hash, shard_id)
     }
 
+    /// Get block header.
+    fn get_block_header(&self, h: &CryptoHash) -> Result<Arc<BlockHeader>, Error> {
+        ChainStoreAdapter::get_block_header(self, h)
+    }
+
     fn get_block_header_if_exists(&self, h: &CryptoHash) -> Option<Arc<BlockHeader>> {
         ChainStoreAdapter::get_block_header_if_exists(self, h)
     }
@@ -1246,6 +1249,15 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
             Some(stats.clone())
         } else {
             self.chain_store.get_chunk_apply_stats(block_hash, shard_id)
+        }
+    }
+
+    /// Get block header.
+    fn get_block_header(&self, hash: &CryptoHash) -> Result<Arc<BlockHeader>, Error> {
+        if let Some(header) = self.chain_store_cache_update.headers.get(hash).cloned() {
+            Ok(header)
+        } else {
+            self.chain_store.get_block_header(hash)
         }
     }
 
