@@ -421,6 +421,7 @@ impl SpiceCoreReader {
     pub fn core_statements_for_next_block(
         &self,
         block_header: &BlockHeader,
+        next_block_height: BlockHeight,
     ) -> Result<Vec<SpiceCoreStatement>, Error> {
         if block_header.is_genesis() {
             return Ok(vec![]);
@@ -433,7 +434,7 @@ impl SpiceCoreReader {
         let mut referenced_chunks = 0;
         let mut uncertified_chunks = uncertified_chunks.into_iter();
         for chunk_info in uncertified_chunks.by_ref() {
-            let statements = self.core_statements_for_chunk(block_header, chunk_info)?;
+            let statements = self.core_statements_for_chunk(next_block_height, chunk_info)?;
             if !statements.is_empty() {
                 core_statements.extend(statements);
                 referenced_chunks += 1;
@@ -457,10 +458,10 @@ impl SpiceCoreReader {
 
     /// Returns core statements this node can contribute for a single uncertified chunk: the
     /// endorsements it holds that are not on chain yet, and the chunk's execution result if the
-    /// chunk is certified locally. `block_header` is the block the next one is built on.
+    /// chunk certifies in the block at `next_block_height`.
     fn core_statements_for_chunk(
         &self,
-        block_header: &BlockHeader,
+        next_block_height: BlockHeight,
         chunk_info: SpiceUncertifiedChunkInfo,
     ) -> Result<Vec<SpiceCoreStatement>, Error> {
         // +1 for the execution result
@@ -472,32 +473,98 @@ impl SpiceCoreReader {
         );
 
         // Once uncertified past the fallback window, also include the non-designated endorsements.
-        // height() + 1 underestimates the next block's height, but eligibility is monotone in it
-        // so anything eligible here stays eligible at the height validation checks against.
         let chunk_block_header =
             self.chain_store.get_block_header(&chunk_info.chunk_id.block_hash)?;
         if fallback_eligible(
             self.epoch_manager.as_ref(),
             &chunk_block_header,
             &chunk_info,
-            block_header.height() + 1,
+            next_block_height,
         )? {
             statements.extend(self.fallback_endorsements(&chunk_block_header, &chunk_info)?);
         }
 
-        if let Some(execution_result) = get_execution_result_from_store(
-            &self.chain_store,
-            &chunk_info.chunk_id.block_hash,
-            chunk_info.chunk_id.shard_id,
-        ) {
-            // Execution results are stored only for endorsed chunks.
-            statements.push(SpiceCoreStatement::ChunkExecutionResult {
-                chunk_id: chunk_info.chunk_id,
-                execution_result: Arc::unwrap_or_clone(execution_result),
-            });
-        }
-
+        // Validation requires the execution result in the block once the on-chain endorsements plus
+        // these ones certify the chunk, and rejects it before.
+        let Some(certified_result_hash) = self.certified_execution_result_hash(
+            &chunk_block_header,
+            &chunk_info,
+            next_block_height,
+            &statements,
+        )?
+        else {
+            return Ok(statements);
+        };
+        let Some(execution_result) =
+            self.get_execution_result_by_hash(&chunk_info.chunk_id, &certified_result_hash)
+        else {
+            // The certifying endorsements reached this node only through blocks, for example from
+            // another fork, so it never received the result. Leave the chunk out: validation
+            // rejects certifying endorsements without the result.
+            tracing::debug!(
+                target: "spice_core",
+                chunk_id = ?chunk_info.chunk_id,
+                "chunk certifies but this node lacks its execution result",
+            );
+            return Ok(vec![]);
+        };
+        statements.push(SpiceCoreStatement::ChunkExecutionResult {
+            chunk_id: chunk_info.chunk_id,
+            execution_result: Arc::unwrap_or_clone(execution_result),
+        });
         Ok(statements)
+    }
+
+    /// The result hash that `chunk_info`'s on-chain endorsements plus `statements` certify in a
+    /// block at `carrying_height`, if any.
+    fn certified_execution_result_hash(
+        &self,
+        chunk_block_header: &BlockHeader,
+        chunk_info: &SpiceUncertifiedChunkInfo,
+        carrying_height: BlockHeight,
+        statements: &[SpiceCoreStatement],
+    ) -> Result<Option<ChunkExecutionResultHash>, Error> {
+        let mut endorsers_by_result: HashMap<ChunkExecutionResultHash, HashSet<AccountId>> =
+            HashMap::new();
+        for (account_id, endorsement) in chunk_info.all_present_endorsements() {
+            endorsers_by_result
+                .entry(endorsement.execution_result_hash.clone())
+                .or_default()
+                .insert(account_id.clone());
+        }
+        for statement in statements {
+            let SpiceCoreStatement::Endorsement(endorsement) = statement else {
+                continue;
+            };
+            endorsers_by_result
+                .entry(endorsement.unchecked_to_stored().execution_result_hash)
+                .or_default()
+                .insert(endorsement.account_id().clone());
+        }
+        for (result_hash, endorsers) in endorsers_by_result {
+            if endorsers_certify_chunk(
+                self.epoch_manager.as_ref(),
+                chunk_block_header,
+                chunk_info,
+                carrying_height,
+                &endorsers,
+            )? {
+                return Ok(Some(result_hash));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The execution result of `chunk_id` with `result_hash`: certified on this node, or received
+    /// with an endorsement.
+    fn get_execution_result_by_hash(
+        &self,
+        chunk_id: &SpiceChunkId,
+        result_hash: &ChunkExecutionResultHash,
+    ) -> Option<Arc<ChunkExecutionResult>> {
+        get_execution_result_from_store(&self.chain_store, &chunk_id.block_hash, chunk_id.shard_id)
+            .filter(|execution_result| execution_result.compute_hash() == *result_hash)
+            .or_else(|| self.get_uncertified_execution_result(result_hash))
     }
 
     /// Epoch id of the last fully certified block as of `prev_hash`.
@@ -784,7 +851,14 @@ impl SpiceCoreReader {
             }
         }
 
-        for (chunk_id, mut on_chain_endorsements) in in_block_endorsements {
+        // A chunk can certify on its on-chain endorsements alone, for example when they hold less
+        // than 2/3 of the designated stake but more than 1/3 of all stake, and the all-stake
+        // fallback opens. So a block may carry an execution result with no endorsement for it.
+        let mut endorsements_by_chunk = in_block_endorsements;
+        for chunk_id in block_execution_results.keys() {
+            endorsements_by_chunk.entry(chunk_id).or_default();
+        }
+        for (chunk_id, mut on_chain_endorsements) in endorsements_by_chunk {
             let chunk_header = get_header(&self.chain_store, &chunk_id.block_hash)?;
             // Add the on-chain ancestry endorsements (designated and non-designated) to the in-block
             // ones, grouped by attested result.
