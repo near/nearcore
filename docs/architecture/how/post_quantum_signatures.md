@@ -3,13 +3,14 @@
 <!-- cspell:ignore crockford -->
 
 This document captures the load-bearing design decisions and known caveats of
-the post-quantum transaction-signature integration. It does not document every
-code change; for that, read the integration PR
+the post-quantum transaction-signature integration. It does not list every
+code change. For full details, read the integration PR
 ([#15731](https://github.com/near/nearcore/pull/15731)), the stabilization PR
 ([#15878](https://github.com/near/nearcore/pull/15878), protocol version 85),
 the specification in
 [NEP-645](https://github.com/near/NEPs/blob/master/neps/nep-0645.md), and the
-cross-references below.
+cross-references below. This document describes nearcore 2.15 (stable protocol
+version 89).
 
 ## Summary
 
@@ -41,11 +42,12 @@ ML-DSA-65 full-access keys already installed (§4).
   by `aws-lc-sys` (AWS-LC). nearcore uses the crate's default features. The
   library was recommended by Trail of Bits.
 - Before `aws-lc-rs` 1.18.1, ML-DSA was available only behind the `unstable`
-  cargo feature, and nearcore pinned an exact version. From 1.18.1 it is in the
-  stable `signature` module, and the `unstable` names are deprecated aliases.
-- The workspace `Cargo.toml` now requires `aws-lc-rs = "1.18.2"`, which allows
-  any compatible 1.x release, so a `Cargo.lock` update alone can change the
-  version. Rerun the ML-DSA-65 benchmarks whenever the locked version changes.
+  cargo feature, and nearcore pinned an exact version. From 1.18.1, ML-DSA is in
+  the stable `signature` module. The older paths under `aws_lc_rs::unstable`
+  remain as deprecated aliases.
+- The workspace `Cargo.toml` specifies `aws-lc-rs = "1.18.2"`, which allows
+  any compatible 1.x release. A `Cargo.lock` update alone can therefore change
+  the locked version. Rerun the ML-DSA-65 benchmarks whenever the locked version changes.
 
 ### 2. Protocol gating (historical)
 
@@ -53,14 +55,16 @@ ML-DSA-65 was gated behind `ProtocolFeature::PostQuantumSignatures` until
 protocol version 85. The first design checked three admission points:
 ML-DSA-65 as a transaction signer, `AddKey` with an ML-DSA-65 key, and a
 `Delegate` action with an ML-DSA-65 inner signer. Later the check moved to
-`Action::post_quantum_signatures_required`, called from `check_valid_for_config`
-(transaction admission) and `validate_actions_with_mode` (every action,
-including receipts that contracts create).
+`Action::post_quantum_signatures_required`. It was called from
+`check_valid_for_config` during transaction admission, and from
+`validate_actions_with_mode` for every action, including actions in receipts
+that contracts create.
 
 The feature and its checks were removed when `MIN_SUPPORTED_PROTOCOL_VERSION`
 reached 85. No admission point checks for ML-DSA-65 anymore. The `AddKey` and
-`Delegate` checks in `validate_add_key_action` and `validate_delegate_action`
-now live in `runtime/runtime/src/action_validation.rs`.
+`Delegate` validation functions (`validate_add_key_action` and
+`validate_delegate_action`) now live in
+`runtime/runtime/src/action_validation.rs`.
 
 Borsh deserialization of `PublicKey::MLDSA65` and `Signature::MLDSA65` was
 never gated, because a value that has entered state must always parse. The
@@ -99,9 +103,11 @@ hash used as a signing key" both unrepresentable at the type level.
 
 Before protocol version 88 the hash form never appeared in transactions or
 actions. From protocol version 88, a `UniversalStateInit` action carries an
-encoded state init whose full-access keys are `PublicKeyHandle` values, so the
-hash form travels inside it, in transactions and receipts. From protocol
-version 89, an `EccTransaction` can carry a state init too.
+encoded state init whose full-access keys are `PublicKeyHandle` values.
+Because transactions and receipts carry that action, the hash form now travels
+inside them. From protocol version 89, an `EccTransaction` can carry a state
+init too. An `EccTransaction` is an external contract call: a call that
+carries no signer, public key, nonce or signature.
 
 Boxed inner storage (`Box<[u8; 1952]>`, `Box<[u8; 3309]>`, `Box<[u8; 4032]>`)
 is mandatory: an inline-sized variant would inflate every `PublicKey` /
@@ -163,28 +169,31 @@ The two diverge only for `PublicKey::MLDSA65`.
 
 The storage-stake calculation
 (`runtime/runtime/src/access_keys.rs::access_key_storage_usage`) uses
-`trie_id_len()`, and so does the state init of a `0u` account.
+`trie_id_len()`. Storage accounting for the keys in a `0u` account's state
+init uses `trie_id_len()` as well.
 
 The gas-key fee helpers (`gas_key_*_fee` in `core/parameters/src/cost.rs`) are
 called from `core/primitives/src/fees.rs` (transaction path) and
-`runtime/near-vm-runner/src/logic/host.rs` (host-function path). Two of them
-depend on the key length: the send fee of `TransferToGasKey` and
-`WithdrawFromGasKey`, and the exec fee of those actions and of adding a gas
-key. On stable protocol versions, two cases use the wrong length:
+`runtime/near-vm-runner/src/logic/host.rs` (host-function path). Two kinds of
+fee depend on the key length. One is the send (transmission) fee of
+`TransferToGasKey` and `WithdrawFromGasKey`. The other is the exec (storage)
+fee of those two actions and of adding a gas key. In nearcore 2.15, two cases
+use the wrong length:
 
-- In the transaction path, the `TransferToGasKey` / `WithdrawFromGasKey` send
-  (transmission) fee is priced on `trie_id_len()`, which is the 33-byte handle
-  length, instead of the 1953-byte wire length.
-- In the host-function path, the gas-key exec (storage) fee is priced on
-  `len()`, which is the 1953-byte wire length, instead of the 33-byte handle
-  length. This applies to both the transfer and the add-key host functions.
+- In the transaction path, the `TransferToGasKey` and `WithdrawFromGasKey`
+  send fee uses `trie_id_len()` (33 bytes, the on-trie length) instead of
+  `len()` (1953 bytes, the borsh-encoded wire length).
+- In the host-function path, the gas-key exec fee uses `len()` (1953 bytes,
+  the borsh-encoded wire length) instead of `trie_id_len()` (33 bytes, the
+  on-trie length). This applies to both the transfer and the add-key host
+  functions.
 
-The other cases already use the right length: the host-function send fee uses
-`len()`, and the transaction-path exec fees use `trie_id_len()`. The
-`FixMlDsaCostCharging` protocol feature (nightly only, protocol version 157)
-fixes the two cases above. Until it is stabilized, they apply on stable
-networks. For ed25519 and secp256k1 keys the two lengths are equal, so
-nothing changes for them.
+The other cases use the right length: the host-function send fee uses
+`len()`, and the transaction-path exec fees use `trie_id_len()`. For ed25519
+and secp256k1 keys the two lengths are equal, so only ML-DSA-65 keys are
+affected. A nightly-only protocol feature, `FixMlDsaCostCharging` (protocol
+version 157), switches those two cases to the expected lengths. It is not
+part of any release.
 
 ### 6. Variable-time verify
 
@@ -203,9 +212,10 @@ integration:
   with `aws-lc-rs` 1.16.2.
 - Later library versions are faster on CPUs with AVX2. From `aws-lc-rs`
   1.18.1, AWS-LC uses an AVX2 backend where available.
-  [#16420](https://github.com/near/nearcore/pull/16420) measured the
-  worst-case mean dropping from about 111 µs to about 45 µs with AVX2, on an
-  AMD Ryzen 9 5950X, and no change without AVX2. AVX2 is not a hardware
+  In [#16420](https://github.com/near/nearcore/pull/16420), the
+  `ml_dsa_worst_case` benchmark on an AMD Ryzen 9 5950X showed the mean verify
+  time falling from about 111 µs to about 45 µs with AVX2. Without AVX2 it did
+  not change. AVX2 is not a hardware
   requirement for nodes, so pricing should keep covering the slower path.
 - Pricing: charged as **gas at transaction conversion** via the
   `ml_dsa_65_verification_cost` runtime parameter (100 Ggas - the extra
@@ -217,13 +227,15 @@ integration:
   the resulting receipts; in-contract cross-contract calls are unaffected. See
   the verification-pricing note under "Resolved during integration" for the
   full mechanism.
-- Compute for a `Delegate` action's inner signature: the receiver's shard
-  verifies that signature, in `apply_delegate_action`. On stable protocol
-  versions, its verification compute is counted on the signer's shard, when
-  the transaction is converted to a receipt. The `FixMlDsaCostCharging`
-  protocol feature (nightly only, protocol version 157) counts it on the
-  receiver's shard instead, against that shard's compute limit. In both cases,
-  the verification gas is burnt at that conversion.
+- Compute for a `Delegate` action's inner signature. Compute is counted
+  against each shard's per-chunk compute limit, separately from gas. The inner
+  signature is verified in `apply_delegate_action`, on the shard of the outer
+  transaction's receiver, which is the delegate action's sender. In nearcore
+  2.15, its verification compute is counted on the shard of the outer
+  transaction's signer (the relayer), when the transaction is converted to a
+  receipt. The verification gas is burnt at that conversion. A nightly-only
+  protocol feature, `FixMlDsaCostCharging` (protocol version 157), counts the
+  compute on the receiver's shard instead. It is not part of any release.
 
 ### 7. `ml_dsa_verify` host function
 
@@ -276,8 +288,8 @@ Gas:
 2. **`PublicKey::trie_id_len()` is a new contract** that all
    storage-cost code must respect. Callers that still use `len()` for
    trie-storage costing will misprice ML-DSA-65 keys by ~1900 bytes. See §5
-   for the gas-key fee paths that do not yet follow this contract on stable
-   protocol versions.
+   for the two gas-key fee paths that use the wrong key length in nearcore
+   2.15.
 
 3. **Variable-time verify**: bounded but real. Gas pricing must cover the
    worst-case observed verify, not the average - this applies to both
@@ -303,9 +315,9 @@ Gas:
    `Signature` changed their `ProtocolSchema` hashes, which cascaded to
    every containing type (`Transaction`, `Action`, `Receipt`, etc.).
    `tools/protocol-schema-check/res/protocol_schema.toml` was regenerated when
-   the variants were introduced. Stabilization changes only protocol-version
-   numbers, not type structure. So the schema needed no further update, and
-   the schema check reports no changes.
+   the variants were introduced. Stabilization changed only protocol-version
+   numbers, not type structure. The schema therefore needed no further update,
+   and the schema check reports no changes.
 
 ## Resolved during integration
 
@@ -358,11 +370,11 @@ its own, independent of any later pricing decision. A per-byte component on
 `AddKey`/`DeleteKey` for the ~1952-byte pubkey they carry on the wire is in the
 same deferred bucket.
 
-Action receipts carry the signer's full key: in the `signer_public_key` field,
-or in `AuthorizationContext::AccessKey` in `ActionReceiptV3` (protocol version
-89). So for an ML-DSA-65 signer, `signer_account_pk` returns the 1953-byte
-borsh-encoded key, and the contract pays the register-write cost for every
-one of those bytes.
+Action receipts carry the signer's full key in `signer_public_key`, or in
+`AuthorizationContext::AccessKey` for `ActionReceiptV3` (introduced in protocol
+version 89). For an ML-DSA-65 signer, the `signer_account_pk` host function
+returns the 1953-byte borsh-encoded key, and the contract pays the
+register-write cost for all 1953 bytes.
 
 ## Remaining follow-ups (post-stabilization)
 

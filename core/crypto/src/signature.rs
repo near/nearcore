@@ -199,9 +199,9 @@ impl bolero::TypeGenerator for MlDsa65PublicKey {
 
 /// On-trie identifier of an ML-DSA-65 access key. Stored as the SHA3-256
 /// digest of (domain-tag || raw pubkey) because the full 1952-byte pubkey
-/// would be prohibitive to keep in state. Cannot sign or verify. Appears as
-/// a lookup key, in view-API responses, and in the `access_keys` of a `0u`
-/// universal account's state init.
+/// would be prohibitive to keep in state. This handle cannot sign or verify.
+/// It appears as a lookup key, in view-API responses, and in the `access_keys`
+/// of a `0u` universal account's state init.
 #[derive(
     Clone,
     Copy,
