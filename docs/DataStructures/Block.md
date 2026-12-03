@@ -176,7 +176,7 @@ In a valid block, `challenges_root` is 32 zero bytes and `challenges_result` is 
 Here `CryptoHash` is a 32-byte hash and `EpochId` is a 32-byte identifier.
 `MerkleHash` is another name for `CryptoHash`.
 `BlockHeight` and `NumBlocks` are `u64`, and `ProtocolVersion` is `u32`.
-`Balance` is an amount of yoctoNEAR and is encoded as a `u128`.
+`Balance` is `near_token::NearToken`, an amount of yoctoNEAR. It is encoded as a `u128`.
 `ShardId` is encoded as a `u64`.
 `Value` and `Proof` are the 32-byte output and the 64-byte proof of the verifiable random function (VRF).
 `ValidatorStake` is a versioned enum, so the encoding of each proposal starts with a one-byte version tag.
@@ -204,6 +204,7 @@ sha256(concat(
 ```
 
 `inner_lite` and `inner_rest` are structs, not versioned enums, so their borsh encoding does not start with a version tag.
+Their struct types depend on the header version. For example, `BlockHeaderV6` has a `BlockHeaderInnerRestV6`.
 
 # Chunk and Chunk Header
 
