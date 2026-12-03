@@ -246,14 +246,15 @@ validator of the epoch takes part, including the block producers and chunk produ
   stake is a partial mandate.
 - At each height, the whole mandates are shuffled and dealt to the shards in turn, in a random shard order. So every
   shard gets almost the same number of whole mandates. The partial mandates are shuffled and dealt in the same way.
-  The random number generator for this is seeded with the epoch seed and the height.
+  The random number generator for this is seeded with the epoch seed and the height. For a chunk, the height is the
+  chunk's `height_created`.
 - A validator validates the chunk of a shard at a height if it holds at least one whole or partial mandate for
   that shard at that height. It appears once in the chunk validators of that shard, with an assigned stake. The
   assigned stake is the sum of the stake of all whole and partial mandates that the validator holds for that shard.
 - After the mandates are dealt, the validators of each shard are sorted by validator ID (their index in the epoch's
   validator list). They are then shuffled with the same random number generator, one shard at a time in order of
   shard index. The result is the shard's ordered chunk validators for that height. Block bodies list chunk
-  endorsements in this order, and the height used is the chunk's `height_created`.
+  endorsements in this order.
 
 A chunk is endorsed when the validators that endorse it hold more than two thirds of the total assigned stake of the
 shard's chunk validators. So an endorsement counts with the validator's assigned stake on that shard, not with its
