@@ -47,7 +47,9 @@ pub enum PeerMessageKind {
 }
 
 /// Kind of a `TieredMessageBody`.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum TieredMessageKind {
@@ -56,7 +58,9 @@ pub enum TieredMessageKind {
 }
 
 /// Kind of a `T1MessageBody`. Discriminants match the ones of `T1MessageBody`.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum T1MessageKind {
@@ -80,7 +84,9 @@ pub enum T1MessageKind {
 }
 
 /// Kind of a `T2MessageBody`. Discriminants match the ones of `T2MessageBody`.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum T2MessageKind {
