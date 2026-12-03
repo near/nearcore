@@ -25,7 +25,6 @@ num-rational.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 reqwest.workspace = true
-rocksdb.workspace = true
 serde.workspace = true
 serde_ignored.workspace = true
 serde_json.workspace = true
@@ -67,7 +66,6 @@ near-chain-primitives.workspace = true
 
 [dev-dependencies]
 near-time.workspace = true
-strum.workspace = true
 zstd.workspace = true
 bencher.workspace = true
 primitive-types.workspace = true
