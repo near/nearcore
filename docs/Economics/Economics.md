@@ -24,7 +24,9 @@
 | `TREASURY_ACCOUNT_ID` | `treasury.near` on mainnet (genesis field `protocol_treasury_account`) |
 | `CONTRACT_PCT` | `0.3` up to protocol version 86, `0` from protocol version 87 |
 | `ADJ_FEE` | `0.01` |
-| `TOTAL_SEATS` | `100` |
+| `NUM_BLOCK_PRODUCER_SEATS` | `100` |
+| `NUM_CHUNK_PRODUCER_SEATS` | `100` |
+| `NUM_CHUNK_VALIDATOR_SEATS` | `500` |
 | `ONLINE_THRESHOLD_MIN` | `0.9` |
 | `ONLINE_THRESHOLD_MAX` | `0.99` |
 | `BLOCK_PRODUCER_KICKOUT_THRESHOLD` | `0.8` |
@@ -36,8 +38,8 @@
 | Name | Description | Initial value |
 | - | - | - |
 | `totalSupply[t]` | Total supply of NEAR at given epoch[t] | `INITIAL_SUPPLY` |
-| `gasPrice[t]` | The cost of 1 unit of *gas* in NEAR tokens (see Transaction Fees section below) | `MIN_GAS_PRICE` |
-| `storageAmountPerByte[t]` | Runtime parameter `storage_amount_per_byte`, constant | `10**19` yoctoNEAR (1 NEAR per 100 kB) |
+| `gasPrice[t]` | The cost of 1 unit of *gas* in NEAR tokens (see Transaction Fees section below) | Genesis `min_gas_price` (`10**9` yoctoNEAR on mainnet) |
+| `storageAmountPerByte[t]` | Runtime parameter `storage_amount_per_byte`. It is `10**19` yoctoNEAR (1 NEAR per 100 kB) from protocol version 42 and does not change after that. | `10**20` yoctoNEAR on mainnet |
 
 ## Issuance
 
@@ -64,8 +66,10 @@ Gas is priced dynamically in `NEAR` tokens. At each block `t`, we update `gasPri
 The result is limited to the range from `MIN_GAS_PRICE` to `MAX_GAS_PRICE`.
 If block `t - 1` included no new chunks, the gas price does not change.
 
-Where `gasUsed[t] = sum([sum([gas(tx) for tx in chunk]) for chunk in block[t]])`.
-`gasLimit[t]` is defined as `gasLimit[t] = gasLimit[t - 1] + validatorGasDiff[t - 1]`, where `validatorGasDiff` is parameter with which each chunk producer can either increase or decrease gas limit based on how long it to execute the previous chunk. `validatorGasDiff[t]` can be only within `±0.1%` of `gasLimit[t]` and only if `gasUsed[t - 1] > 0.9 * gasLimit[t - 1]`.
+Here `gasUsed[t]` is the sum of the gas used by the new chunks in block `t`.
+For each new chunk, its gas used is the gas that transactions and receipts burnt when the previous chunk of the same shard was applied.
+`gasLimit[t]` is the sum of the gas limits of the new chunks in block `t`.
+The gas limit of a shard is fixed. It is 1000 Tgas (`10**15` gas) on mainnet. Chunk producers cannot change it.
 
 ## State Stake
 
@@ -119,13 +123,13 @@ struct Proposal {
 ```
 
 During the epoch, outcome of staking transactions produce `proposals`, which are collected, in the form of `Proposal`s.
-There is one type of proposal. The same proposals select block producers, chunk producers and chunk validators. See [Selecting Chunk and Block Producers](../ChainSpec/SelectingBlockProducers.md).
+There is one type of proposal. The same proposals select block producers, chunk producers and chunk validators. See [Selecting Chunk and Block Producers](../ChainSpec/SelectingBlockProducers.md)
 for more information.
 At the end of every epoch `T`, next algorithm gets executed to determine validators for epoch `T + 2`:
 
 1. For every validator in `epoch[T]` determine `num_blocks_produced`, `num_chunks_produced` and `num_endorsements_produced` based on what they produced during the epoch.
 2. Remove validators of `epoch[T]` by the [kickout rules](#kickout-rules) below.
-3. Collect `proposals`, if validator was also a validator in `epoch[T]`, considered stake of the proposal is `0 if proposal.stake == 0 else proposal.stake + reward[proposal.account_id]`.
+3. Collect `proposals`. Also include every validator of epoch `T + 1` that step 2 did not remove. A validator whose proposal has zero stake is removed. For any other validator, take the stake of its new proposal, or its current stake if it made no new proposal, and add its reward for `epoch[T]`.
 4. Use the chunk/block producer selection algorithms outlined in [Selecting Chunk and Block Producers](../ChainSpec/SelectingBlockProducers.md).
 
 #### Kickout rules
@@ -154,6 +158,14 @@ On a tie, the validator that comes first in the validator list is kept.
 If every validator was kicked out in the previous epoch, no validator is kept.
 
 **Protocol version rule.** Block producers are also removed if the last block they produced in `epoch[T]` signaled a protocol version lower than the protocol version chosen for epoch `T + 2`.
+Proposals that such a validator makes in epoch `T + 1` are ignored.
+
+**Early chunk producer exclusion.** From protocol version 87, a chunk producer can also lose its chunk slots during the epoch.
+The check starts when the last final block is at least 1000 blocks into the epoch. It uses the produced and missed chunk counts up to that block.
+A chunk producer is excluded on a shard if it has missed at least 100 chunks on that shard in this epoch and produced less than 80% of its expected chunks there.
+For the rest of the epoch, its chunk slots on that shard go to the other chunk producers of the shard.
+At least one chunk producer is always kept for each shard. The end-of-epoch stake exemption, and the rule that keeps one validator when all validators would be kicked out, do not apply to early exclusion.
+The excluded producer stays a validator until the end of the epoch. The end-of-epoch performance thresholds above then decide whether step 2 of the validator selection removes it.
 
 ### Validator Rewards Calculation
 
@@ -243,7 +255,7 @@ def end_of_epoch(..., reward):
 
 Up to protocol version 86, a contract account receives 30% of the gas burnt while executing its functions (`burnt_gas_reward` is 3/10).
 The reward is credited to the contract account after applying the corresponding receipt with [`FunctionCallAction`](../RuntimeSpec/Actions.md#functioncallaction).
-From protocol version 85, gas is converted to tokens at the lower of the gas price of the receipt and the gas price of the current block. Before that, the gas price of the receipt is used.
+From protocol version 85, gas is converted to tokens at the lower of the gas price of the receipt and the gas price of the current block. Before that, the gas price of the current block is used.
 If the contract account no longer exists after the receipt is applied, the reward is burnt instead.
 From protocol version 87 (nearcore 2.14.0), contracts receive no gas reward, and all gas fees are burnt.
 
