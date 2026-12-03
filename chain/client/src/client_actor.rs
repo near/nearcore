@@ -1100,7 +1100,8 @@ impl ClientActor {
             return;
         };
         // Under spice the chunk executor announces the snapshot. Without spice the snapshot
-        // hash is the prev hash of the block that requested it, see `request_state_snapshot`.
+        // hash is the prev hash of the block that requested it, see `snapshot_hash_for_block`
+        // and `request_state_snapshot`.
         let epoch_height = match self.client.chain.get_block_header(&sync_hash) {
             Ok(header) if header.is_spice() => return,
             Ok(_) => self
