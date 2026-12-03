@@ -129,7 +129,7 @@ At the end of every epoch `T`, next algorithm gets executed to determine validat
 
 1. For every validator in `epoch[T]` determine `num_blocks_produced`, `num_chunks_produced` and `num_endorsements_produced` based on what they produced during the epoch.
 2. Remove validators of `epoch[T]` by the [kickout rules](#kickout-rules) below.
-3. Collect `proposals`. Also include every validator of epoch `T + 1` that step 2 did not remove. A validator whose proposal has zero stake is removed. For any other validator, take the stake of its new proposal, or its current stake if it made no new proposal, and add its reward for `epoch[T]`.
+3. Collect `proposals`. Also include every validator of epoch `T + 1` that step 2 did not remove. A validator whose proposal has zero stake is removed. For each remaining validator of epoch `T + 1`, take the stake of its new proposal, or its current stake if it made no new proposal, and add its reward for `epoch[T]`. A proposal from an account that is not a validator of epoch `T + 1` keeps its proposed stake, and no reward is added to it.
 4. Use the chunk/block producer selection algorithms outlined in [Selecting Chunk and Block Producers](../ChainSpec/SelectingBlockProducers.md).
 
 #### Kickout rules
@@ -163,8 +163,10 @@ Proposals that such a validator makes in epoch `T + 1` are ignored.
 **Early chunk producer exclusion.** From protocol version 87, a chunk producer can also lose its chunk slots during the epoch.
 The check starts when the last final block is at least 1000 blocks into the epoch. It uses the produced and missed chunk counts up to that block.
 A chunk producer is excluded on a shard if it has missed at least 100 chunks on that shard in this epoch and produced less than 80% of its expected chunks there.
-For the rest of the epoch, its chunk slots on that shard go to the other chunk producers of the shard.
-At least one chunk producer is always kept for each shard. The end-of-epoch stake exemption, and the rule that keeps one validator when all validators would be kicked out, do not apply to early exclusion.
+While it is excluded, its chunk slots on that shard go to the other chunk producers of the shard.
+The excluded set is computed again for every block, so it can change during the epoch.
+At least one chunk producer is always kept for each shard. If every chunk producer of a shard would be excluded, the one with the highest ratio of produced to expected chunks stays eligible, even if it was excluded before.
+The end-of-epoch stake exemption, and the rule that keeps one validator when all validators would be kicked out, do not apply to early exclusion.
 The excluded producer stays a validator until the end of the epoch. The end-of-epoch performance thresholds above then decide whether step 2 of the validator selection removes it.
 
 ### Validator Rewards Calculation
@@ -255,7 +257,12 @@ def end_of_epoch(..., reward):
 
 Up to protocol version 86, a contract account receives 30% of the gas burnt while executing its functions (`burnt_gas_reward` is 3/10).
 The reward is credited to the contract account after applying the corresponding receipt with [`FunctionCallAction`](../RuntimeSpec/Actions.md#functioncallaction).
-From protocol version 85, gas is converted to tokens at the lower of the gas price of the receipt and the gas price of the current block. Before that, the gas price of the current block is used.
+The gas price used to convert this gas to tokens changed over time:
+
+- Before protocol version 78, the gas price of the current block is used. If this price is higher than the price at which the gas was bought, the extra cost of the burnt gas is taken first from the gas refund and then from the reward.
+- From protocol version 78 to 84, the gas price of the receipt is used.
+- From protocol version 85, the lower of the gas price of the receipt and the gas price of the current block is used.
+
 If the contract account no longer exists after the receipt is applied, the reward is burnt instead.
 From protocol version 87 (nearcore 2.14.0), contracts receive no gas reward, and all gas fees are burnt.
 
