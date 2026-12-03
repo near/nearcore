@@ -299,7 +299,7 @@ impl TestManager {
         assert!(!self.manager.items.ids_in(..).any(|(_, indexed)| indexed == id));
         assert!(!self.is_pullable(id));
         assert!(!self.manager.pulls.holds_state_for(id));
-        assert!(!self.manager.delivered_items.contains(id));
+        assert!(!self.manager.delivered_items.contains_key(id));
         assert!(!self.manager.items.done_ids_in(..).any(|indexed| indexed == id));
     }
 

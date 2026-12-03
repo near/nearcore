@@ -43,8 +43,8 @@ use near_store::adapter::chain_store::ChainStoreAdapter;
 use orphans::OrphanPool;
 pub(crate) use policy::ServePolicies;
 use policy::{receipt_proof, witness};
-use pull::Pulls;
 pub(crate) use pull::{Config as PullConfig, PullRequest};
+use pull::{Deliveries, Pulls};
 pub use request::RequesterFault;
 pub(crate) use request::{CheckRequestError, DataRequestChecker, RequestedItem};
 use sender::AuthenticatedSender;
@@ -167,7 +167,7 @@ pub(crate) struct SpiceDataManager {
     /// All tracked items, in any state.
     items: Items,
     /// Items whose decode was handed to the consumer. Only their data can be "done".
-    delivered_items: HashSet<DataId>,
+    delivered_items: Deliveries,
     /// Handles pull recovery.
     pulls: Pulls,
     /// Tracks the heights observed.
@@ -196,7 +196,7 @@ impl SpiceDataManager {
             shard_tracker,
             validator_signer,
             items: Items::default(),
-            delivered_items: HashSet::new(),
+            delivered_items: Deliveries::new(),
             heights: ChainHeights::default(),
             orphans: OrphanPool::default(),
             processed_blocks: HashMap::new(),
@@ -283,34 +283,33 @@ impl SpiceDataManager {
     /// epoch data.
     fn track_block(&mut self, block: &Block) -> Result<Vec<Decoded>, Error> {
         let ids = self.needed_items(block.header())?;
-        let mut decoded = self.track_pushed(block.header(), ids)?;
-        decoded.extend(self.apply_core_statements(block)?);
-        decoded.extend(self.release_parked(block.header())?);
-        Ok(decoded)
-    }
-
-    /// Opens the items `block` makes pullable, tracking those this node may still track, and marks
-    /// done the witnesses of the chunks it certifies, dropping the parts parked for them. Returns
-    /// the data decoded from parked parts.
-    fn apply_core_statements(&mut self, block: &Block) -> Result<Vec<Decoded>, Error> {
-        let decoded = self.mark_pullable_by(block)?;
-        for id in witness::certified_by(block) {
-            self.mark_done(&id);
-            self.orphans.take(&id);
+        self.track_pushed(block.header(), ids)?;
+        let opened = self.apply_core_statements(block)?;
+        let mut decoded = self.release_parked(block.header())?;
+        for id in opened {
+            decoded.extend(self.hand_over_parked(&id));
         }
         Ok(decoded)
     }
 
+    /// Opens the items `block` makes pullable, tracking the witnesses this node may still track,
+    /// and marks done the witnesses of the chunks it certifies, dropping the parts parked for
+    /// them. Returns the witnesses it started tracking.
+    fn apply_core_statements(&mut self, block: &Block) -> Result<Vec<DataId>, Error> {
+        let opened = self.mark_pullable_by(block)?;
+        for id in witness::certified_by(block) {
+            self.mark_done(&id);
+            self.orphans.take(&id);
+        }
+        Ok(opened)
+    }
+
     /// Starts tracking each of `ids`, pushed to this node from `block`, that it doesn't already have
-    /// or track, and hands it the parts parked for it. Returns the data decoded.
-    fn track_pushed(
-        &mut self,
-        block: &BlockHeader,
-        ids: Vec<DataId>,
-    ) -> Result<Vec<Decoded>, Error> {
+    /// or track.
+    fn track_pushed(&mut self, block: &BlockHeader, ids: Vec<DataId>) -> Result<(), Error> {
         let height = block.height();
         if self.is_fork_at_or_below_final_head(block)? {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let new_items = ids
             .into_iter()
@@ -319,12 +318,10 @@ impl SpiceDataManager {
             })
             .map(|id| Ok((self.new_item(block, &id)?, id)))
             .collect::<Result<Vec<_>, Error>>()?;
-        let mut decoded = Vec::new();
         for (item, id) in new_items {
-            self.items.insert_push(id.clone(), item);
-            decoded.extend(self.hand_over_parked(&id));
+            self.items.insert_push(id, item);
         }
-        Ok(decoded)
+        Ok(())
     }
 
     /// Whether `block` is off the canonical chain at or below the final head, so it can never be
@@ -371,7 +368,7 @@ impl SpiceDataManager {
             }
         }
         self.handle_done_items();
-        self.pulls.receipt_proofs_to_issue(now, &self.items)
+        self.pulls.receipt_proofs_to_issue(now, &self.items, &mut self.delivered_items)
     }
 
     /// Tracks `id`, which the chunk executor misses, unless it is tracked or done, and makes it
@@ -409,17 +406,20 @@ impl SpiceDataManager {
     }
 
     /// Opens to pulling the items `block` makes pullable, first tracking the untracked witnesses
-    /// this node may still track. Returns the data decoded from their parked parts.
-    fn mark_pullable_by(&mut self, block: &Block) -> Result<Vec<Decoded>, Error> {
+    /// this node may still track. Returns the witnesses it started tracking.
+    fn mark_pullable_by(&mut self, block: &Block) -> Result<Vec<DataId>, Error> {
         let epoch_manager = self.epoch_manager.as_ref();
         let mut ids = receipt_proof::made_pullable_by(&self.chain_store, epoch_manager, block)?;
-        let mut decoded = Vec::new();
+        let mut opened = Vec::new();
         if let Some(me) = &self.me() {
             let witnesses = witness::made_pullable_by(&self.chain_store, epoch_manager, me, block)?;
             for id in &witnesses {
                 if !self.items.contains(id) && self.may_still_be_tracked(id)? {
                     let header = self.chain_store.get_block_header(id.block_hash())?;
-                    decoded.extend(self.track_pushed(&header, vec![id.clone()])?);
+                    self.track_pushed(&header, vec![id.clone()])?;
+                    if self.items.contains(id) {
+                        opened.push(id.clone());
+                    }
                 }
             }
             ids.extend(witnesses);
@@ -429,7 +429,7 @@ impl SpiceDataManager {
                 self.items.mark_pullable(&id);
             }
         }
-        Ok(decoded)
+        Ok(opened)
     }
 
     /// Handles a processed block. Returns the pull requests to send now and the data decoded
@@ -469,7 +469,10 @@ impl SpiceDataManager {
             self.orphans.drop_aged(final_height);
         }
         self.handle_done_items();
-        ProcessedBlockOutput { pull_requests: self.pulls.to_issue(now, &self.items), decoded }
+        ProcessedBlockOutput {
+            pull_requests: self.pulls.to_issue(now, &self.items, &mut self.delivered_items),
+            decoded,
+        }
     }
 
     /// The lowest height whose pushed items of each kind may still be needed.
@@ -574,8 +577,7 @@ impl SpiceDataManager {
         for part in verified {
             match item.insert_part(&encoder, id, producer_index, part) {
                 PartInsertResult::Decoded(data) => {
-                    self.delivered_items.insert(id.clone());
-                    self.pulls.record_delivery(id);
+                    self.delivered_items.insert(id.clone(), None);
                     return Ok(PartsOutcome::Decoded(data));
                 }
                 PartInsertResult::Garbage(error) => {
@@ -662,7 +664,7 @@ impl SpiceDataManager {
     /// Marks the delivered items that are done, and stops pulling them.
     fn handle_done_items(&mut self) {
         let done: Vec<DataId> =
-            self.delivered_items.iter().filter(|id| self.is_done(id)).cloned().collect();
+            self.delivered_items.keys().filter(|id| self.is_done(id)).cloned().collect();
         for id in done {
             self.mark_done(&id);
         }

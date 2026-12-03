@@ -63,20 +63,23 @@ pub(crate) fn may_still_be_tracked(
     let Some(header) = chain_store.get_block_header_if_exists(&chunk_id.block_hash) else {
         return Ok(false);
     };
+    // The epoch checks read cached epoch data, so they run before the store reads.
+    if !epoch_manager
+        .get_shard_layout(header.epoch_id())?
+        .shard_ids()
+        .any(|shard_id| shard_id == chunk_id.shard_id)
+        || !is_epoch_validator(epoch_manager, me, &header)?
+        || shards_applied_itself(shard_tracker, epoch_manager, &header)?
+            .contains(&chunk_id.shard_id)
+    {
+        return Ok(false);
+    }
     let store = chain_store.store();
     let certified = store.exists(
         DBCol::execution_results(),
         &get_execution_results_key(&chunk_id.block_hash, chunk_id.shard_id),
     );
-    Ok(!certified
-        && !is_done(&store, Some(me), chunk_id)
-        && epoch_manager
-            .get_shard_layout(header.epoch_id())?
-            .shard_ids()
-            .any(|shard_id| shard_id == chunk_id.shard_id)
-        && is_epoch_validator(epoch_manager, me, &header)?
-        && !shards_applied_itself(shard_tracker, epoch_manager, &header)?
-            .contains(&chunk_id.shard_id))
+    Ok(!certified && !is_done(&store, Some(me), chunk_id))
 }
 
 /// Whether `me` is a validator of `block`'s epoch.

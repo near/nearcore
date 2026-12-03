@@ -39,7 +39,6 @@ pub(super) const PARKED_BLOCK_MAX_AGE: BlockHeight = 256;
 #[derive(Debug)]
 pub(super) struct ParkedParts {
     sender: AuthenticatedSender,
-    id: DataId,
     commitment: SpiceDataCommitment,
     parts: Vec<SpiceDataPart>,
 }
@@ -53,11 +52,10 @@ impl ParkedParts {
     #[cfg(test)]
     pub(super) fn new(
         sender: AuthenticatedSender,
-        id: DataId,
         commitment: SpiceDataCommitment,
         parts: Vec<SpiceDataPart>,
     ) -> Self {
-        Self { sender, id, commitment, parts }
+        Self { sender, commitment, parts }
     }
 
     /// What parking the message costs its sender: the bytes its parts and their proofs hold,
@@ -114,21 +112,22 @@ struct ParkedItem {
 }
 
 impl OrphanPool {
-    /// Parks the parts of `parked` not yet parked under the same sender, item and commitment,
+    /// Parks the parts of `parked` for `id` not yet parked under the same sender, item and commitment,
     /// with this node's final head at `node_final_height`, unless its sender would go over
     /// `budget`.
     pub(super) fn park(
         &mut self,
+        id: DataId,
         mut parked: ParkedParts,
         budget: u64,
         node_final_height: BlockHeight,
     ) -> ParkOutcome {
-        let block_hash = *parked.id.block_hash();
+        let block_hash = *id.block_hash();
         let key = (parked.sender.account_id().clone(), parked.commitment.clone());
         let mut seen = self
             .blocks
             .get(&block_hash)
-            .and_then(|block| block.items.get(&parked.id))
+            .and_then(|block| block.items.get(&id))
             .and_then(|item| item.ordinals.get(&key))
             .cloned()
             .unwrap_or_default();
@@ -147,7 +146,7 @@ impl OrphanPool {
             self.by_parked_at.entry(node_final_height).or_default().insert(block_hash);
             ParkedBlock { parked_at: node_final_height, items: HashMap::new() }
         });
-        let item = block.items.entry(parked.id.clone()).or_default();
+        let item = block.items.entry(id).or_default();
         item.ordinals.insert(key, seen);
         item.messages.push(parked);
         ParkOutcome::Parked
@@ -226,6 +225,9 @@ impl SpiceDataManager {
             } else if !self.may_still_be_tracked(&id)? {
                 self.orphans.take(&id);
             }
+            // Kept parts are checked again only when their chunk is certified, so a dead fork's
+            // parts hold their sender's budget until the age limit; the budget bounds that, and
+            // re-checking every parked item at each trigger would cost a scan per block.
         }
         Ok(decoded)
     }
@@ -319,8 +321,8 @@ impl SpiceDataManager {
                 return Ok(PartsOutcome::NotWanted);
             }
         };
-        let parked = ParkedParts { sender, id, commitment, parts };
-        match self.orphans.park(parked, budget, final_height) {
+        let parked = ParkedParts { sender, commitment, parts };
+        match self.orphans.park(id, parked, budget, final_height) {
             ParkOutcome::Parked | ParkOutcome::AlreadyParked => Ok(PartsOutcome::Collecting),
             ParkOutcome::SenderOverCap => Ok(PartsOutcome::NotWanted),
         }

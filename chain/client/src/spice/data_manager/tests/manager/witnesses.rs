@@ -470,13 +470,7 @@ fn assert_fallback_push_is_delivered_at_the_opening_and_not_before(processed_bef
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn a_fallback_push_one_block_before_the_opening_is_delivered_at_the_opening_and_not_before() {
-    assert_fallback_push_is_delivered_at_the_opening_and_not_before(fallback_opening_index(1));
-}
-
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn a_fallback_push_five_blocks_before_the_opening_is_delivered_at_the_opening_and_not_before() {
+fn a_fallback_push_for_a_processed_block_is_delivered_at_the_opening_and_not_before() {
     assert_fallback_push_is_delivered_at_the_opening_and_not_before(fallback_opening_index(1) - 4);
 }
 
@@ -484,6 +478,59 @@ fn a_fallback_push_five_blocks_before_the_opening_is_delivered_at_the_opening_an
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn a_fallback_push_before_its_block_is_processed_is_delivered_at_the_opening_and_not_before() {
     assert_fallback_push_is_delivered_at_the_opening_and_not_before(0);
+}
+
+/// `manager` processes the blocks up to the fallback opening of the first block's chunk of shard
+/// 0. The parts pushed for its witness are not wanted, and the opening does not track it.
+fn assert_fallback_witness_is_not_parked_or_tracked(
+    mut manager: TestManager,
+    blocks: &[Arc<Block>],
+) {
+    let opening = fallback_opening_index(1);
+    let id = witness_id(&blocks[0], 0);
+    for block in &blocks[..opening] {
+        manager.on_block_processed(block);
+    }
+
+    for result in push_decoding_parts(&mut manager, &blocks[0]) {
+        assert_matches!(result, Ok(PartsOutcome::NotWanted));
+    }
+    let output = manager.manager.on_block_processed(blocks[opening].hash(), manager.clock.now());
+
+    assert_eq!(output.decoded, vec![]);
+    assert!(!manager.is_tracking(&id));
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_fallback_witness_is_not_parked_or_tracked_by_a_node_outside_the_epochs_validators() {
+    let (chain, blocks) = chain_with_fallback_validators(fallback_opening_index(1) + 1);
+    let outsider: AccountId = "outsider".parse().unwrap();
+    assert!(!fallback_validators().contains(&outsider));
+    let manager = TestManager::as_validator(&chain, 1, outsider);
+
+    assert_fallback_witness_is_not_parked_or_tracked(manager, &blocks);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_fallback_witness_is_not_parked_or_tracked_by_a_node_applying_its_shard() {
+    let (chain, blocks) = chain_with_fallback_validators(fallback_opening_index(1) + 1);
+    let me = non_designated_witness_validator(&chain, &blocks[0], 0);
+    let manager = TestManager::as_validator(&chain, 0, me);
+
+    assert_fallback_witness_is_not_parked_or_tracked(manager, &blocks);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_fallback_witness_is_not_parked_or_tracked_once_we_endorsed_it() {
+    let (chain, blocks) = chain_with_fallback_validators(fallback_opening_index(1) + 1);
+    let manager = fallback_validator_manager(&chain, &blocks[0]);
+    let id = witness_id(&blocks[0], 0);
+    store_endorsement(&manager.store, &id, &manager.manager.me().unwrap());
+
+    assert_fallback_witness_is_not_parked_or_tracked(manager, &blocks);
 }
 
 /// A node without a signer at its block's trigger tracks none of the block's witnesses. Once it

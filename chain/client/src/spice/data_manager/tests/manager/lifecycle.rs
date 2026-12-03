@@ -296,7 +296,7 @@ fn expiry_drops_the_expired_items_from_every_index() {
 
     manager.assert_forgotten(&expired);
     assert!(manager.is_pullable(&live));
-    assert!(manager.manager.delivered_items.contains(&live));
+    assert!(manager.manager.delivered_items.contains_key(&live));
 }
 
 #[test]

@@ -58,11 +58,12 @@ pub(super) struct Pulls {
     config: Config,
     /// The last request made to each producer for each item.
     requests: HashMap<DataId, HashMap<AccountId, Request>>,
-    /// Items handed to the consumer, with the first trigger after the handover; `None` until that
-    /// trigger. Their unbound producers are not asked while a request made at that trigger would
-    /// be outstanding.
-    deliveries: HashMap<DataId, Option<Instant>>,
 }
+
+/// Items handed to the consumer, with the first trigger after the handover; `None` until that
+/// trigger. Their unbound producers are not asked while a request made at that trigger would be
+/// outstanding.
+pub(super) type Deliveries = HashMap<DataId, Option<Instant>>;
 
 /// A request made to one producer for one item.
 struct Request {
@@ -74,12 +75,7 @@ struct Request {
 
 impl Pulls {
     pub(super) fn new(config: Config) -> Self {
-        Self { config, requests: HashMap::new(), deliveries: HashMap::new() }
-    }
-
-    /// Records that data decoded for `id` was handed to the consumer.
-    pub(super) fn record_delivery(&mut self, id: &DataId) {
-        self.deliveries.insert(id.clone(), None);
+        Self { config, requests: HashMap::new() }
     }
 
     /// Records a verified answer from `producer` for `id`.
@@ -90,18 +86,23 @@ impl Pulls {
         }
     }
 
-    /// Forgets the requests and the delivery recorded for `id`.
+    /// Forgets the requests recorded for `id`.
     pub(super) fn forget_requests(&mut self, id: &DataId) {
         self.requests.remove(id);
-        self.deliveries.remove(id);
     }
 
     /// The requests to issue at `now`, grouped by producer, those for pushed items first.
     /// Traverses the pullable pushed items of the `pulled_heights_of_pushed_items` lowest heights and the pullable
     /// pull-only items of the `pulled_heights_of_pull_only_items` lowest heights into each destination shard,
-    /// looked up in `items`. Records every request it returns as created at `now`.
-    pub(super) fn to_issue(&mut self, now: Instant, items: &Items) -> Vec<PullRequest> {
-        self.issue(now, items, |_| true)
+    /// looked up in `items`. Records every request it returns as created at `now`, and `now` as the
+    /// first trigger after each of `deliveries` that has none.
+    pub(super) fn to_issue(
+        &mut self,
+        now: Instant,
+        items: &Items,
+        deliveries: &mut Deliveries,
+    ) -> Vec<PullRequest> {
+        self.issue(now, items, deliveries, |_| true)
     }
 
     /// The requests `to_issue` returns, restricted to receipt proofs.
@@ -109,30 +110,32 @@ impl Pulls {
         &mut self,
         now: Instant,
         items: &Items,
+        deliveries: &mut Deliveries,
     ) -> Vec<PullRequest> {
-        self.issue(now, items, |id| matches!(id, DataId::ReceiptProof(_)))
+        self.issue(now, items, deliveries, |id| matches!(id, DataId::ReceiptProof(_)))
     }
 
     fn issue(
         &mut self,
         now: Instant,
         items: &Items,
+        deliveries: &mut Deliveries,
         included: fn(&DataId) -> bool,
     ) -> Vec<PullRequest> {
         let trigger = Trigger::new(now, self.config.request_timeout);
-        for delivered_at in self.deliveries.values_mut() {
+        for delivered_at in deliveries.values_mut() {
             delivered_at.get_or_insert(trigger.at);
         }
         let push_ids = items
             .lowest_pullable_pushed(self.config.pulled_heights_of_pushed_items)
             .filter(|id| included(id));
         let push_wants =
-            wants_by_producer(push_ids, items, &mut self.requests, &self.deliveries, &trigger);
+            wants_by_producer(push_ids, items, &mut self.requests, deliveries, &trigger);
         let pull_only_ids = items
             .lowest_pullable_pull_only(self.config.pulled_heights_of_pull_only_items)
             .filter(|id| included(id));
         let pull_only_wants =
-            wants_by_producer(pull_only_ids, items, &mut self.requests, &self.deliveries, &trigger);
+            wants_by_producer(pull_only_ids, items, &mut self.requests, deliveries, &trigger);
         // TODO(spice-data-distribution): send pull-only requests in a serve-side lane of their own,
         // so they cannot crowd out the requests for pushed items under the server's rate limit.
         push_wants
@@ -212,7 +215,7 @@ fn wants_by_producer<'a>(
     ids: impl Iterator<Item = &'a DataId>,
     items: &Items,
     requests: &mut HashMap<DataId, HashMap<AccountId, Request>>,
-    deliveries: &HashMap<DataId, Option<Instant>>,
+    deliveries: &Deliveries,
     trigger: &Trigger,
 ) -> BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>> {
     let mut wants_by_producer: BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>> =

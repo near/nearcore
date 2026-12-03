@@ -40,6 +40,18 @@ fn parked_parts(
     part_bytes: u64,
     proof_items: usize,
 ) -> ParkedParts {
+    parked_parts_for(&item_at(block), sender, ordinals, part_bytes, proof_items)
+}
+
+/// A message for `id` from `sender` with a part of `part_bytes` bytes and a proof of
+/// `proof_items` items for each of `ordinals`, under one commitment.
+fn parked_parts_for(
+    id: &DataId,
+    sender: &AccountId,
+    ordinals: &[u64],
+    part_bytes: u64,
+    proof_items: usize,
+) -> ParkedParts {
     let signer = create_test_signer(sender.as_str());
     let proof_item = MerklePathItem { hash: CryptoHash::default(), direction: Direction::Left };
     let parts = ordinals
@@ -55,10 +67,9 @@ fn parked_parts(
         root: CryptoHash::default(),
         encoded_length: 0,
     };
-    let id = item_at(block);
-    let data = signed_by(&signer, &id, &commitment, parts);
+    let data = signed_by(&signer, id, &commitment, parts);
     let (sender, verified) = AuthenticatedSender::verify(data, &[signer.public_key()]).unwrap();
-    ParkedParts::new(sender, id, verified.commitment, verified.parts)
+    ParkedParts::new(sender, verified.commitment, verified.parts)
 }
 
 fn block_hash(index: u64) -> CryptoHash {
@@ -76,13 +87,19 @@ fn small_messages_are_limited_in_count_per_sender() {
     let sender = producer(0);
     let max_messages = BUDGET / PARKED_MESSAGE_CHARGE;
     for index in 0..max_messages {
-        assert_eq!(pool.park(parked(index, &sender, 1), BUDGET, 0), ParkOutcome::Parked);
+        assert_eq!(
+            pool.park(item_at(index), parked(index, &sender, 1), BUDGET, 0),
+            ParkOutcome::Parked
+        );
     }
 
-    let result = pool.park(parked(max_messages, &sender, 1), BUDGET, 0);
+    let result = pool.park(item_at(max_messages), parked(max_messages, &sender, 1), BUDGET, 0);
 
     assert_eq!(result, ParkOutcome::SenderOverCap);
-    assert_eq!(pool.park(parked(max_messages, &producer(1), 1), BUDGET, 0), ParkOutcome::Parked);
+    assert_eq!(
+        pool.park(item_at(max_messages), parked(max_messages, &producer(1), 1), BUDGET, 0),
+        ParkOutcome::Parked
+    );
 }
 
 #[test]
@@ -90,12 +107,12 @@ fn a_message_over_the_fixed_charge_is_charged_its_bytes_alone() {
     let mut pool = OrphanPool::default();
     let sender = producer(0);
     let bytes = BUDGET - PARKED_MESSAGE_CHARGE;
-    assert_eq!(pool.park(parked(0, &sender, bytes), BUDGET, 0), ParkOutcome::Parked);
+    assert_eq!(pool.park(item_at(0), parked(0, &sender, bytes), BUDGET, 0), ParkOutcome::Parked);
 
-    let result = pool.park(parked(1, &sender, 1), BUDGET, 0);
+    let result = pool.park(item_at(1), parked(1, &sender, 1), BUDGET, 0);
 
     assert_eq!(result, ParkOutcome::Parked);
-    assert_eq!(pool.park(parked(2, &sender, 1), BUDGET, 0), ParkOutcome::SenderOverCap);
+    assert_eq!(pool.park(item_at(2), parked(2, &sender, 1), BUDGET, 0), ParkOutcome::SenderOverCap);
 }
 
 #[test]
@@ -105,10 +122,16 @@ fn a_merkle_proof_counts_toward_the_senders_cap() {
     let proof_items = MAX_MERKLE_PROOF_ITEMS;
     let part_bytes = BUDGET - (proof_items * size_of::<MerklePathItem>()) as u64;
 
-    let result = pool.park(parked_with_proof(0, &sender, part_bytes + 1, proof_items), BUDGET, 0);
+    let result = pool.park(
+        item_at(0),
+        parked_with_proof(0, &sender, part_bytes + 1, proof_items),
+        BUDGET,
+        0,
+    );
     assert_eq!(result, ParkOutcome::SenderOverCap);
 
-    let result = pool.park(parked_with_proof(0, &sender, part_bytes, proof_items), BUDGET, 0);
+    let result =
+        pool.park(item_at(0), parked_with_proof(0, &sender, part_bytes, proof_items), BUDGET, 0);
     assert_eq!(result, ParkOutcome::Parked);
 }
 
@@ -116,25 +139,50 @@ fn a_merkle_proof_counts_toward_the_senders_cap() {
 fn a_sender_can_park_a_full_cap_again_once_its_block_is_taken() {
     let mut pool = OrphanPool::default();
     let sender = producer(0);
-    assert_eq!(pool.park(full_cap(0, &sender), BUDGET, 0), ParkOutcome::Parked);
-    assert_eq!(pool.park(parked(1, &sender, 1), BUDGET, 0), ParkOutcome::SenderOverCap);
+    assert_eq!(pool.park(item_at(0), full_cap(0, &sender), BUDGET, 0), ParkOutcome::Parked);
+    assert_eq!(pool.park(item_at(1), parked(1, &sender, 1), BUDGET, 0), ParkOutcome::SenderOverCap);
 
     assert_eq!(pool.take(&item_at(0)).len(), 1);
 
-    assert_eq!(pool.park(full_cap(1, &sender), BUDGET, 0), ParkOutcome::Parked);
+    assert_eq!(pool.park(item_at(1), full_cap(1, &sender), BUDGET, 0), ParkOutcome::Parked);
 }
 
 #[test]
 fn a_sender_can_park_a_full_cap_again_once_its_block_ages_out() {
     let mut pool = OrphanPool::default();
     let sender = producer(0);
-    assert_eq!(pool.park(full_cap(0, &sender), BUDGET, 0), ParkOutcome::Parked);
-    assert_eq!(pool.park(parked(1, &sender, 1), BUDGET, 0), ParkOutcome::SenderOverCap);
+    assert_eq!(pool.park(item_at(0), full_cap(0, &sender), BUDGET, 0), ParkOutcome::Parked);
+    assert_eq!(pool.park(item_at(1), parked(1, &sender, 1), BUDGET, 0), ParkOutcome::SenderOverCap);
 
     pool.drop_aged(PARKED_BLOCK_MAX_AGE);
 
-    assert_eq!(pool.park(full_cap(1, &sender), BUDGET, PARKED_BLOCK_MAX_AGE), ParkOutcome::Parked);
+    assert_eq!(
+        pool.park(item_at(1), full_cap(1, &sender), BUDGET, PARKED_BLOCK_MAX_AGE),
+        ParkOutcome::Parked
+    );
     assert!(pool.take(&item_at(0)).is_empty());
+}
+
+#[test]
+fn taking_one_item_of_a_block_keeps_the_others_parked_and_charged_until_they_age_out() {
+    let mut pool = OrphanPool::default();
+    let sender = producer(0);
+    let other = DataId::receipt_proof(block_hash(0), ShardId::new(0), ShardId::new(2));
+    assert_eq!(pool.park(item_at(0), parked(0, &sender, 1), BUDGET, 0), ParkOutcome::Parked);
+    let other_parts = parked_parts_for(&other, &sender, &[0], 1, 0);
+    assert_eq!(pool.park(other.clone(), other_parts, BUDGET, 0), ParkOutcome::Parked);
+
+    assert_eq!(pool.take(&item_at(0)).len(), 1);
+
+    assert_eq!(pool.parked_ids(&block_hash(0)), vec![other]);
+    let result = pool.park(item_at(1), full_cap(1, &sender), BUDGET, 0);
+    assert_eq!(result, ParkOutcome::SenderOverCap);
+
+    pool.drop_aged(PARKED_BLOCK_MAX_AGE);
+
+    assert_eq!(pool.parked_ids(&block_hash(0)), vec![]);
+    let result = pool.park(item_at(1), full_cap(1, &sender), BUDGET, PARKED_BLOCK_MAX_AGE);
+    assert_eq!(result, ParkOutcome::Parked);
 }
 
 #[test]
@@ -142,11 +190,14 @@ fn one_sender_parking_for_many_blocks_does_not_displace_another_sender() {
     let mut pool = OrphanPool::default();
     let honest = producer(0);
     let flooder = producer(1);
-    assert_eq!(pool.park(parked(0, &honest, 1), BUDGET, 0), ParkOutcome::Parked);
+    assert_eq!(pool.park(item_at(0), parked(0, &honest, 1), BUDGET, 0), ParkOutcome::Parked);
     let max_messages = BUDGET / PARKED_MESSAGE_CHARGE;
     assert!(max_messages > 10, "the flood should outnumber the blocks the old pool kept");
     for index in 1..=max_messages {
-        assert_eq!(pool.park(parked(index, &flooder, 1), BUDGET, 0), ParkOutcome::Parked);
+        assert_eq!(
+            pool.park(item_at(index), parked(index, &flooder, 1), BUDGET, 0),
+            ParkOutcome::Parked
+        );
     }
 
     assert_eq!(pool.take(&item_at(0)).len(), 1);
@@ -158,7 +209,7 @@ fn a_parked_block_is_kept_one_height_before_the_age_limit_and_dropped_at_it() {
     let parked_at = 10;
     for index in 0..2 {
         assert_eq!(
-            pool.park(parked(index, &producer(0), 1), BUDGET, parked_at),
+            pool.park(item_at(index), parked(index, &producer(0), 1), BUDGET, parked_at),
             ParkOutcome::Parked
         );
     }
@@ -174,9 +225,12 @@ fn a_parked_block_is_kept_one_height_before_the_age_limit_and_dropped_at_it() {
 #[test]
 fn a_parked_block_ages_from_its_first_message() {
     let mut pool = OrphanPool::default();
-    assert_eq!(pool.park(parked(0, &producer(0), 1), BUDGET, 0), ParkOutcome::Parked);
+    assert_eq!(pool.park(item_at(0), parked(0, &producer(0), 1), BUDGET, 0), ParkOutcome::Parked);
     let later = PARKED_BLOCK_MAX_AGE - 1;
-    assert_eq!(pool.park(parked(0, &producer(1), 1), BUDGET, later), ParkOutcome::Parked);
+    assert_eq!(
+        pool.park(item_at(0), parked(0, &producer(1), 1), BUDGET, later),
+        ParkOutcome::Parked
+    );
 
     pool.drop_aged(PARKED_BLOCK_MAX_AGE);
 
@@ -193,10 +247,10 @@ fn a_producer_of_a_two_producer_item_parks_two_parts_of_the_largest_witness() {
         reed_solomon_part_length(witness::MAX_ENCODED_LENGTH as usize, data_parts) as u64;
     for index in 0..2 {
         let parked = parked_with_proof(index, &sender, largest_part, MAX_MERKLE_PROOF_ITEMS);
-        assert_eq!(pool.park(parked, budget, 0), ParkOutcome::Parked);
+        assert_eq!(pool.park(item_at(index), parked, budget, 0), ParkOutcome::Parked);
     }
 
-    let result = pool.park(parked(2, &sender, 0), budget, 0);
+    let result = pool.park(item_at(2), parked(2, &sender, 0), budget, 0);
 
     assert_eq!(result, ParkOutcome::SenderOverCap);
 }
@@ -206,13 +260,13 @@ fn a_replayed_message_is_not_charged_and_leaves_room_for_the_next_push() {
     let mut pool = OrphanPool::default();
     let sender = producer(0);
     let half = BUDGET / 2;
-    assert_eq!(pool.park(parked(0, &sender, half), BUDGET, 0), ParkOutcome::Parked);
+    assert_eq!(pool.park(item_at(0), parked(0, &sender, half), BUDGET, 0), ParkOutcome::Parked);
     for _ in 0..10 {
-        let result = pool.park(parked(0, &sender, half), BUDGET, 0);
+        let result = pool.park(item_at(0), parked(0, &sender, half), BUDGET, 0);
         assert_eq!(result, ParkOutcome::AlreadyParked);
     }
 
-    let result = pool.park(parked(1, &sender, half), BUDGET, 0);
+    let result = pool.park(item_at(1), parked(1, &sender, half), BUDGET, 0);
 
     assert_eq!(result, ParkOutcome::Parked);
     assert_eq!(pool.take(&item_at(0)).len(), 1);
@@ -223,13 +277,13 @@ fn messages_under_one_commitment_park_only_the_ordinals_not_yet_parked() {
     let mut pool = OrphanPool::default();
     let sender = producer(0);
     let push = parked_parts(0, &sender, &[0], 1, 0);
-    assert_eq!(pool.park(push, BUDGET, 0), ParkOutcome::Parked);
+    assert_eq!(pool.park(item_at(0), push, BUDGET, 0), ParkOutcome::Parked);
     let pull_answer = parked_parts(0, &sender, &[1, 2], 1, 0);
-    assert_eq!(pool.park(pull_answer, BUDGET, 0), ParkOutcome::Parked);
+    assert_eq!(pool.park(item_at(0), pull_answer, BUDGET, 0), ParkOutcome::Parked);
     let replayed_part = parked_parts(0, &sender, &[1], 1, 0);
-    assert_eq!(pool.park(replayed_part, BUDGET, 0), ParkOutcome::AlreadyParked);
+    assert_eq!(pool.park(item_at(0), replayed_part, BUDGET, 0), ParkOutcome::AlreadyParked);
 
-    let result = pool.park(parked_parts(0, &sender, &[2, 3], 1, 0), BUDGET, 0);
+    let result = pool.park(item_at(0), parked_parts(0, &sender, &[2, 3], 1, 0), BUDGET, 0);
 
     assert_eq!(result, ParkOutcome::Parked);
     let ordinals: Vec<Vec<u64>> = pool
