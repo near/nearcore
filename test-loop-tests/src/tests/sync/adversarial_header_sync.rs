@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
-fn test_invalid_header_in_header_sync_bans_peer() {
+fn test_invalid_header_in_header_sync_is_rejected() {
     init_test_logger();
 
     // Setup: a fresh node joins within the epoch sync horizon, so it header syncs from genesis.
@@ -44,5 +44,5 @@ fn test_invalid_header_in_header_sync_bans_peer() {
 
     // Check: the client rejects the first response with `BadBlockHeader`, and the node still syncs.
     run_until_synced(&mut env.test_loop, &env.node_datas, new_node_idx, 0);
-    assert_eq!(results.lock()[0], Err(ReasonForBan::BadBlockHeader));
+    assert_eq!(results.lock().first(), Some(&Err(ReasonForBan::BadBlockHeader)));
 }
