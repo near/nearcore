@@ -257,8 +257,11 @@ fn test_not_ban_peer_for_bad_vrf_value() {
     // block is rejected but the sender is not banned.
     let expected_bans = 0;
     let modify_block = |block: &mut Block, _: &AccountId, signer: &ValidatorSigner| {
-        block.set_vrf_value(Value([0u8; 32]));
-        // Keep the header consistent with the body, so only the VRF value is wrong.
+        let vrf_value = Value([0u8; 32]);
+        block.set_vrf_value(vrf_value);
+        // Keep the header consistent with the body and the VRF value, so only the VRF proof
+        // check fails.
+        block.mut_header().set_random_value(hash(vrf_value.0.as_ref()));
         let block_body_hash = block.compute_block_body_hash().unwrap();
         block.mut_header().set_block_body_hash(block_body_hash);
         block.mut_header().resign(signer);
