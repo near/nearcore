@@ -25,7 +25,7 @@ Aggregating blocks of the epoch computes the following sets:
 
 - `block_stats`/`chunk_stats`: uptime statistics in the form of `produced` and `expected` blocks/chunks for each validator of `T`
 - `proposals`: stake proposals made in epoch `T`. If an account made multiple proposals, the last one is used.
-- `slashes`: see [Slash set](#slash-set)
+- `slashes`: no longer computed, because slashing is disabled. See [Slash set](#slash-set).
 
 ### Slash set
 
@@ -55,12 +55,13 @@ It's kept in the slash set (and kickout sets) for two or three epochs depending 
 
 ### Kickout set
 
-`kickout[T+2]` contains validators of epoch `T+1` that stop being validators in `T+2`, and also accounts that are not
-necessarily validators of `T+1`, but are kept in slashing sets due to the rule described [above](#slash-set).
+`kickout[T+2]` contains validators of epoch `T+1` that stop being validators in `T+2`. The slash set rule
+[above](#slash-set) would also add accounts, but slashing is disabled, so it adds none.
 
 `kickout[T+2]` is computed the following way:
 
-1. `Slashed`: accounts in the slash set of the last block in `T`
+1. `Slashed`: no longer used. Slashing is disabled, so no account is kicked out for this reason. The code keeps the
+    reason only as `_UnusedSlashed`.
 2. `Unstaked`: accounts that remove their stake in epoch `T`, if their stake is non-zero for epoch `T+1`
 3. `NotEnoughBlocks/NotEnoughChunks/NotEnoughChunkEndorsements`: For each validator compute the ratio of blocks produced to expected blocks produced (same with chunks produced/expected).
     If the percentage is below `block_producer_kickout_threshold` (`chunk_producer_kickout_threshold`), the validator is kicked out.
@@ -72,7 +73,9 @@ necessarily validators of `T+1`, but are kept in slashing sets due to the rule d
     item, one validator is not kicked out for these reasons. It is the validator with the most produced blocks among
     the validators that are not in `kickout[T+1]`. If there are multiple, we choose the one with the lowest validator
     id in the epoch. If all validators of `T` are in `kickout[T+1]`, no validator is kept. The reasons in items 2 and 4
-    still apply to the kept validator.
+    still apply to the kept validator. On mainnet and testnet this exception never changes the result. Whenever some
+    validator is not in `kickout[T+1]`, the stake exemption in the next bullet already keeps at least one such validator. This exception matters
+    only when `validator_max_kickout_stake_perc` is 100.
     - Exception: The validators with the best production are exempt from the kickouts in this item, until the exempt
     validators hold at least `100 - validator_max_kickout_stake_perc` percent of the total stake of `T` (70% on
     mainnet). Validators in `kickout[T+1]` are never exempt. To choose the exempt validators, validators are sorted by
@@ -82,16 +85,16 @@ necessarily validators of `T+1`, but are kept in slashing sets due to the rule d
 4. `ProtocolVersionTooOld`: block producers whose latest block in epoch `T` voted for a protocol version lower than the
     version chosen for epoch `T+2`. The exceptions in item 3 do not apply to this reason.
 5. `NotEnoughStake`: computed after validator selection. Accounts who have stake in epoch `T+1`, but don't meet stake threshold for epoch `T+2`.
-6. `DidNotGetASeat`: computed after validator selection. Accounts who have stake in epoch `T+1`, meet stake threshold for epoch `T+2`, but didn't get any seats.
+6. `DidNotGetASeat`: no longer used. An account that has stake in epoch `T+1` but is not selected for `T+2` gets
+    `NotEnoughStake` instead.
 
 ### Processing proposals
 
 The set of proposals is processed by the validator selection algorithm, but before that, the set of proposals is adjusted
 the following way:
 
-1. If an account is in the slash set as of the end of `T`, or gets kicked out in epoch `T` for one of the reasons in items 2 to 4
-  of the [kickout set](#kickout-set), its proposal is ignored. If an account is in `kickout[T+1]` for `ProtocolVersionTooOld`,
-  its proposal is also ignored.
+1. If an account gets kicked out in epoch `T` for one of the reasons in items 2 to 4 of the [kickout set](#kickout-set),
+  its proposal is ignored. If an account is in `kickout[T+1]` for `ProtocolVersionTooOld`, its proposal is also ignored.
 2. If a validator is in `validators[T+1]`, and didn't make a proposal, add an implicit proposal with its stake in `T+1`.
 3. If a validator is in both `validators[T]` and `validators[T+1]`, and made a proposal in `T` (including implicit),
   then its reward for epoch `T` is automatically added to the proposal.

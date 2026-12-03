@@ -15,7 +15,7 @@ number of shards.
 
 The resharding is described in more detail in the following NEPs:
 
-* [NEP-0568](https://github.com/near/NEPs/pull/568) describes Resharding V3, the current design.
+* [NEP-0568](https://github.com/near/NEPs/blob/master/neps/nep-0568.md) describes Resharding V3, the current design.
 * [NEP-0508](https://github.com/near/NEPs/blob/master/neps/nep-0508.md) describes Resharding V2, an earlier design.
 * [NEP-0040](https://github.com/near/NEPs/blob/master/neps/archive/0040-split-states.md) describes the first design.
 
