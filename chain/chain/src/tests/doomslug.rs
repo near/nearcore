@@ -326,24 +326,81 @@ fn one_iter(
 }
 
 #[test]
-fn ultra_slow_test_fuzzy_doomslug_liveness_and_safety() {
-    for (time_to_gst_millis, height_goal) in
-        &[(0, 200), (1000, 200), (10000, 300), (100000, 400), (500000, 500)]
-    {
-        for delta in &[100, 300, 500, 1000, 2000, 4000] {
-            println!("Staring set of tests. Time to GST: {}, delta: {}", time_to_gst_millis, delta);
-            for _iter in 0..10 {
-                let (took, height) = one_iter(
-                    Duration::milliseconds(*time_to_gst_millis),
-                    Duration::milliseconds(*delta),
-                    *height_goal,
-                );
-                println!(
-                    " --> Took {} (simulated) milliseconds and {} heights",
-                    took.whole_milliseconds(),
-                    height
-                );
-            }
+fn slow_test_fuzzy_doomslug_liveness_and_safety_gst_0s() {
+    for delta in [100, 300, 500, 1000, 2000, 4000] {
+        println!("Staring set of tests. Time to GST: 0, delta: {}", delta);
+        for _iter in 0..10 {
+            let (took, height) =
+                one_iter(Duration::milliseconds(0), Duration::milliseconds(delta), 200);
+            println!(
+                " --> Took {} (simulated) milliseconds and {} heights",
+                took.whole_milliseconds(),
+                height
+            );
+        }
+    }
+}
+
+#[test]
+fn slow_test_fuzzy_doomslug_liveness_and_safety_gst_1s() {
+    for delta in [100, 300, 500, 1000, 2000, 4000] {
+        println!("Staring set of tests. Time to GST: 1000, delta: {}", delta);
+        for _iter in 0..10 {
+            let (took, height) =
+                one_iter(Duration::milliseconds(1000), Duration::milliseconds(delta), 200);
+            println!(
+                " --> Took {} (simulated) milliseconds and {} heights",
+                took.whole_milliseconds(),
+                height
+            );
+        }
+    }
+}
+
+#[test]
+fn slow_test_fuzzy_doomslug_liveness_and_safety_gst_10s() {
+    for delta in [100, 300, 500, 1000, 2000, 4000] {
+        println!("Staring set of tests. Time to GST: 10000, delta: {}", delta);
+        for _iter in 0..10 {
+            let (took, height) =
+                one_iter(Duration::milliseconds(10000), Duration::milliseconds(delta), 300);
+            println!(
+                " --> Took {} (simulated) milliseconds and {} heights",
+                took.whole_milliseconds(),
+                height
+            );
+        }
+    }
+}
+
+#[test]
+fn slow_test_fuzzy_doomslug_liveness_and_safety_gst_100s() {
+    for delta in [100, 300, 500, 1000, 2000, 4000] {
+        println!("Staring set of tests. Time to GST: 100000, delta: {}", delta);
+        for _iter in 0..10 {
+            let (took, height) =
+                one_iter(Duration::milliseconds(100000), Duration::milliseconds(delta), 400);
+            println!(
+                " --> Took {} (simulated) milliseconds and {} heights",
+                took.whole_milliseconds(),
+                height
+            );
+        }
+    }
+}
+
+#[test]
+fn slow_test_fuzzy_doomslug_liveness_and_safety_gst_500s() {
+    for delta in [100, 300, 500, 1000, 2000, 4000] {
+        println!("Staring set of tests. Time to GST: 500000, delta: {}", delta);
+        for _iter in 0..10 {
+            let (took, height) =
+                one_iter(Duration::milliseconds(500000), Duration::milliseconds(delta), 500);
+            println!(
+                " --> Took {} (simulated) milliseconds and {} heights",
+                took.whole_milliseconds(),
+                height
+            );
         }
     }
 }
