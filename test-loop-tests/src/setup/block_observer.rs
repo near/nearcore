@@ -38,8 +38,8 @@ impl<'a> ObservedBlock<'a> {
     }
 }
 
-/// Code that runs once per new head height of its `BlockSource`, while a `NodeRunner` runs the
-/// test loop. Returning `Break` removes the observer.
+/// Code that runs once per new head height of its `BlockSource`, after a test loop event.
+/// Returning `Break` removes the observer.
 pub type BlockObserver = Box<dyn FnMut(&ObservedBlock<'_>) -> ControlFlow<()>>;
 
 struct BlockObserverEntry {
@@ -48,7 +48,7 @@ struct BlockObserverEntry {
     observer: BlockObserver,
 }
 
-/// Observers of a `TestLoopEnv`, called in registration order.
+/// Observers of a `TestLoopEnv`, called in registration order after each test loop event.
 #[derive(Default)]
 pub(crate) struct BlockObservers {
     entries: Vec<BlockObserverEntry>,

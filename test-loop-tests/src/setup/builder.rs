@@ -31,8 +31,10 @@ use near_store::archive::cloud_storage::config::test_cloud_archival_config;
 use near_store::genesis::initialize_genesis_state;
 use near_store::test_utils::{TestNodeStorage, create_test_node_storage};
 use parking_lot::Mutex;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempDir;
@@ -514,12 +516,13 @@ impl TestLoopBuilder {
 
         Self::setup_sharded_rpc_pools(&datas, rpc_pool.as_deref(), &rpc_pool_fault_handles);
 
-        TestLoopEnv {
-            test_loop,
-            node_datas: datas,
-            shared_state,
-            block_observers: BlockObservers::default(),
-        }
+        let block_observers = Rc::new(RefCell::new(BlockObservers::default()));
+        let hook_observers = block_observers.clone();
+        let node_datas = shared_state.node_datas.clone();
+        test_loop.add_after_event_hook(move |data| {
+            hook_observers.borrow_mut().call_on_new_blocks(data, data.get(&node_datas));
+        });
+        TestLoopEnv { test_loop, node_datas: datas, shared_state, block_observers }
     }
 
     /// Wire each node's sharded RPC pool with clients pointing to other nodes.
@@ -574,6 +577,7 @@ impl TestLoopBuilder {
         let upgrade_schedule = self
             .upgrade_schedule
             .unwrap_or_else(|| get_protocol_upgrade_schedule(&genesis.config.chain_id));
+        let node_datas = self.test_loop.data.register_data(Vec::new());
         let shared_state = SharedState {
             genesis,
             rpc_config: self.rpc_config,
@@ -591,6 +595,7 @@ impl TestLoopBuilder {
             task_delay_fn: self.task_delay_fn.clone(),
             spice_endorsement_delay: Arc::new(Mutex::new(Default::default())),
             spice_partial_data_faults: Default::default(),
+            node_datas,
         };
         (self.test_loop, shared_state)
     }

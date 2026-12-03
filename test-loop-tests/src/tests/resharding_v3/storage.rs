@@ -29,18 +29,20 @@ fn slow_test_resharding_v3_storage_operations() {
     let mut test = TestReshardingParametersBuilder::default()
         .delay_flat_state_resharding(2)
         .epoch_length(13)
-        .on_each_request_node_block(storage_traffic.block_action())
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(AllChunksIncludedCheck::new(initial_num_shards))
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_parent),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(storage_traffic.block_action());
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(AllChunksIncludedCheck::new(initial_num_shards));
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     test.run_until_resharding_mapping_removed();
 
@@ -67,15 +69,17 @@ fn slow_test_resharding_v3_gas_key() {
     let mut test = TestReshardingParametersBuilder::default()
         .gas_key_account(&left_account, &left_nonces)
         .gas_key_account(&right_account, &right_nonces)
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     test.run_until_first_block_after_resharding();
     let first_height_of_new_layout = test.request_node().head().height;
@@ -133,15 +137,17 @@ fn slow_test_resharding_v3_load_memtrie() {
 
     let mut test = TestReshardingParametersBuilder::default()
         .load_memtries_for_tracked_shards(false)
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     test.run_until_resharding_mapping_removed();
 
@@ -167,15 +173,17 @@ fn slow_test_resharding_v3_slower_post_processing_tasks() {
     let mut test = TestReshardingParametersBuilder::default()
         .delay_flat_state_resharding(2)
         .epoch_length(INCREASED_EPOCH_LENGTH)
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     test.run_until_resharding_mapping_removed();
 
@@ -199,15 +207,17 @@ fn slow_test_resharding_v3_shard_shuffling_slower_post_processing_tasks() {
         .num_epochs_to_wait(INCREASED_TESTLOOP_NUM_EPOCHS_TO_WAIT)
         .delay_flat_state_resharding(2)
         .epoch_length(INCREASED_EPOCH_LENGTH)
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     test.run_until_resharding_mapping_removed();
 

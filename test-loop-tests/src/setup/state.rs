@@ -85,6 +85,9 @@ pub struct SharedState {
     pub spice_endorsement_delay: Arc<Mutex<SpiceEndorsementDelayState>>,
     /// Fault injection for spice data distribution, armed by tests.
     pub spice_partial_data_faults: SpicePartialDataFaultState,
+    /// The nodes set up so far, in `TestLoopEnv::node_datas` order, for code that only gets the
+    /// test loop data, like the block observers' after-event hook.
+    pub node_datas: TestLoopDataHandle<Vec<NodeExecutionData>>,
 }
 
 /// Shared state for the spice endorsement-delay network handler installed by

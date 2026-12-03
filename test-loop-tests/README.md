@@ -212,7 +212,7 @@ env.node_network(1).drop_messages(approvals());
 
 ### Block observers
 
-`env.on_each_block` registers code that runs once per new head height of one node, while a `NodeRunner` drives the test loop. Use it for checks or traffic that must run on each new block, next to the linear steps of the test body.
+`env.on_each_block` registers code that runs once per new head height of one node, after a test loop event. Use it for checks or traffic that must run on each new block, next to the linear steps of the test body.
 
 ```rust
 env.on_each_block(BlockSource::SlowestNode, move |block| {
@@ -228,7 +228,7 @@ env.validator_runner().run_for_number_of_blocks(5);
 - A `BlockSource::Node` observer stays with the node it was registered on: after a restart, register it again on the new identifier.
 - Returning `ControlFlow::Break(())` removes the observer.
 - An observer is called when its source node's head height differs from the height at its previous call, so a new block at the same height does not call it again. The height is kept per observer, across runners.
-- Observers run in registration order, inside the runner's stop condition, before it is checked. Direct `env.test_loop.run_*` calls do not run them, so setup and shutdown are not observed.
+- Observers run in registration order after each test loop event, however the loop is run (`env.test_loop.run_*` too), so before a runner checks its stop condition. They do not run once the env shuts down.
 
 See `src/tests/block_observers.rs` for the behavior these rules describe.
 

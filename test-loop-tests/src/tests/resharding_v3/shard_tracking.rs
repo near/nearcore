@@ -117,10 +117,12 @@ fn slow_test_resharding_v3_two_splits_one_after_another_at_single_node() {
         .second_resharding_boundary_account(Some(second_resharding_boundary_account))
         .tracked_shard_schedule(Some(tracked_shard_schedule))
         .epoch_length(TWO_RESHARDINGS_EPOCH_LENGTH)
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     test.run_until_resharding_mapping_removed();
 
@@ -159,15 +161,17 @@ fn slow_test_resharding_v3_state_cleanup() {
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
         .tracked_shard_schedule(Some(tracked_shard_schedule.clone()))
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
     delete_state_of_other_shards(&test.node(schedule_node_index), &tracked_shard_schedule);
@@ -211,15 +215,17 @@ fn slow_test_resharding_v3_do_not_track_children_after_resharding() {
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
         .tracked_shard_schedule(Some(tracked_shard_schedule.clone()))
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
     delete_state_of_other_shards(&test.node(schedule_node_index), &tracked_shard_schedule);
@@ -276,15 +282,17 @@ fn slow_test_resharding_v3_stop_track_child_for_5_epochs() {
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
         .tracked_shard_schedule(Some(tracked_shard_schedule.clone()))
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
     delete_state_of_other_shards(&test.node(schedule_node_index), &tracked_shard_schedule);
@@ -342,15 +350,17 @@ fn slow_test_resharding_v3_stop_track_child_for_5_epochs_with_sibling_in_between
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
         .tracked_shard_schedule(Some(tracked_shard_schedule.clone()))
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
     delete_state_of_other_shards(&test.node(schedule_node_index), &tracked_shard_schedule);
@@ -394,15 +404,17 @@ fn slow_test_resharding_v3_sync_child() {
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
         .tracked_shard_schedule(Some(tracked_shard_schedule.clone()))
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
     delete_state_of_other_shards(&test.node(schedule_node_index), &tracked_shard_schedule);
@@ -449,15 +461,17 @@ fn slow_test_resharding_v3_skip_when_no_children_tracked() {
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
         .tracked_shard_schedule(Some(tracked_shard_schedule))
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     // The node tracks no child shard after the split, so its resharding is skipped and the parent
     // shard's flat storage stays ready.
@@ -488,16 +502,18 @@ fn slow_test_resharding_v3_track_all_shards() {
     let mut test = TestReshardingParametersBuilder::default()
         .track_all_shards(true)
         .epoch_length(INCREASED_EPOCH_LENGTH)
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(AllChunksIncludedCheck::new(initial_num_shards))
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(AllChunksIncludedCheck::new(initial_num_shards));
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     test.run_until_resharding_mapping_removed();
 
@@ -518,15 +534,17 @@ fn slow_test_resharding_v3_shard_shuffling() {
     let mut test = TestReshardingParametersBuilder::default()
         .shuffle_shard_assignment_for_chunk_producers(true)
         .num_epochs_to_wait(INCREASED_TESTLOOP_NUM_EPOCHS_TO_WAIT)
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     test.run_until_resharding_mapping_removed();
 
@@ -569,15 +587,17 @@ fn slow_test_resharding_v3_shard_shuffling_untrack_then_track() {
         .num_clients(num_clients)
         .num_epochs_to_wait(num_epochs_to_wait)
         .tracked_shard_schedule(Some(tracked_shard_schedule.clone()))
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     // Genesis writes the state of every shard, so drop the shards this node does not track.
     delete_state_of_other_shards(&test.node(schedule_node_index), &tracked_shard_schedule);
@@ -611,16 +631,18 @@ fn slow_test_resharding_v3_shard_shuffling_intense() {
         .epoch_length(INCREASED_TESTLOOP_NUM_EPOCHS_TO_WAIT)
         .shuffle_shard_assignment_for_chunk_producers(true)
         .chunk_ranges_to_drop(chunk_ranges_to_drop)
-        .on_each_request_node_block(money_transfers.block_action())
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
+    test.on_each_request_node_block(money_transfers.block_action());
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     test.run_until_resharding_mapping_removed();
 

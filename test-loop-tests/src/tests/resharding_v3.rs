@@ -42,7 +42,6 @@ use near_primitives::views::FinalExecutionStatus;
 use near_store::ShardUId;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::mem::take;
 use std::ops::{ControlFlow, Range};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -127,10 +126,6 @@ struct TestReshardingParameters {
     // so that we can assert at the end of the test that the state of all other shards have been cleaned up.
     tracked_shard_schedule: Option<TrackedShardSchedule>,
     load_memtries_for_tracked_shards: bool,
-    /// Checks that run on each new block of the slowest node.
-    slowest_node_actions: Vec<Box<dyn BlockAction>>,
-    /// Checks and traffic that run on each new block of the request node.
-    request_node_actions: Vec<Box<dyn BlockAction>>,
     /// Gas keys to plant directly in genesis. Each tuple is
     /// `(account, gas-key public key, initial nonce per slot)`.
     gas_key_accounts: Vec<(AccountId, PublicKey, Vec<Nonce>)>,
@@ -162,8 +157,6 @@ struct TestReshardingParametersBuilder {
     track_all_shards: bool,
     tracked_shard_schedule: Option<TrackedShardSchedule>,
     load_memtries_for_tracked_shards: Option<bool>,
-    slowest_node_actions: Vec<Box<dyn BlockAction>>,
-    request_node_actions: Vec<Box<dyn BlockAction>>,
     gas_key_accounts: Vec<(AccountId, PublicKey, Vec<Nonce>)>,
     limit_outgoing_gas: bool,
     delay_flat_state_resharding: BlockHeightDelta,
@@ -382,8 +375,6 @@ impl TestReshardingParametersBuilder {
             track_all_shards: self.track_all_shards,
             tracked_shard_schedule,
             load_memtries_for_tracked_shards: self.load_memtries_for_tracked_shards.unwrap_or(true),
-            slowest_node_actions: self.slowest_node_actions,
-            request_node_actions: self.request_node_actions,
             gas_key_accounts: self.gas_key_accounts,
             limit_outgoing_gas: self.limit_outgoing_gas,
             delay_flat_state_resharding: self.delay_flat_state_resharding,
@@ -391,16 +382,6 @@ impl TestReshardingParametersBuilder {
             num_epochs_to_wait,
             second_resharding_boundary_account: self.second_resharding_boundary_account,
         }
-    }
-
-    fn on_each_slowest_node_block(mut self, action: impl BlockAction) -> Self {
-        self.slowest_node_actions.push(Box::new(action));
-        self
-    }
-
-    fn on_each_request_node_block(mut self, action: impl BlockAction) -> Self {
-        self.request_node_actions.push(Box::new(action));
-        self
     }
 
     fn gas_key_account(mut self, account_id: &AccountId, target_nonces: &[Nonce]) -> Self {
@@ -864,16 +845,18 @@ struct ReshardingTest {
     /// Node that sends transactions and answers queries: the RPC node, or the first client.
     request_node_index: usize,
     request_node_account_id: AccountId,
+    /// The nodes the per-block actions see as the request and archival nodes.
+    roles: NodeRoles,
     progress: Rc<RefCell<ReshardingProgress>>,
     num_epochs_to_wait: u64,
     epoch_length: BlockHeightDelta,
 }
 
 impl TestReshardingParametersBuilder {
-    /// Builds the test: genesis, epoch configs, env and the registered checks. The test body sends
-    /// its own setup transactions.
+    /// Builds the test: genesis, epoch configs and env. The test body sends its setup transactions,
+    /// then adds its per-block actions, so that they do not observe the setup.
     fn build_test(self) -> ReshardingTest {
-        let mut params = self.build();
+        let params = self.build();
         let mut builder = TestLoopBuilder::new();
         let tracked_shard_schedule = params.tracked_shard_schedule.clone();
 
@@ -1010,30 +993,11 @@ impl TestReshardingParametersBuilder {
                 resharding_actor.adv_task_delay_by_blocks = params.delay_flat_state_resharding;
             }
         }
-        for action in take(&mut params.request_node_actions) {
-            let source = BlockSource::Node(roles.request_node.clone());
-            install_block_action(&mut env, source, roles.clone(), action);
-        }
-        for action in take(&mut params.slowest_node_actions) {
-            install_block_action(&mut env, BlockSource::SlowestNode, roles.clone(), action);
-        }
-        install_block_action(
-            &mut env,
-            BlockSource::SlowestNode,
-            roles.clone(),
-            Box::new(SplitTracking { progress: progress.clone() }),
-        );
-        install_block_action(
-            &mut env,
-            BlockSource::SlowestNode,
-            roles,
-            Box::new(ParentMappingCheck { progress: progress.clone() }),
-        );
-
         ReshardingTest {
             env,
             request_node_index: client_index,
             request_node_account_id: client_account_id,
+            roles,
             progress,
             num_epochs_to_wait: params.num_epochs_to_wait,
             epoch_length: params.epoch_length,
@@ -1042,6 +1006,30 @@ impl TestReshardingParametersBuilder {
 }
 
 impl ReshardingTest {
+    /// Adds `action`, called on each new block of the request node. Tests add their actions after
+    /// their setup transactions, so that the actions do not observe the setup.
+    fn on_each_request_node_block(&self, action: impl BlockAction) {
+        let source = BlockSource::Node(self.roles.request_node.clone());
+        install_block_action(&self.env, source, self.roles.clone(), Box::new(action));
+    }
+
+    /// Adds `action`, called on each new block of the slowest live node.
+    fn on_each_slowest_node_block(&self, action: impl BlockAction) {
+        let source = BlockSource::SlowestNode;
+        install_block_action(&self.env, source, self.roles.clone(), Box::new(action));
+    }
+
+    /// Tracks the split for the `run_until_*` helpers. Every test adds it on the slowest node.
+    fn split_tracking(&self) -> SplitTracking {
+        SplitTracking { progress: self.progress.clone() }
+    }
+
+    /// Checks the parent mapping and marks the test complete. Every test adds it on the slowest
+    /// node.
+    fn parent_mapping_check(&self) -> ParentMappingCheck {
+        ParentMappingCheck { progress: self.progress.clone() }
+    }
+
     /// Node that sends transactions and answers queries.
     fn request_node(&self) -> TestLoopNode<'_> {
         self.env.node(self.request_node_index)

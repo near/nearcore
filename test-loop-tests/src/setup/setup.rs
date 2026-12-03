@@ -641,5 +641,6 @@ pub fn setup_client(
         node_data.register_drop_condition(&mut test_loop.data, chunks_storage.clone(), condition);
     }
 
+    test_loop.data.get_mut(&shared_state.node_datas).push(node_data.clone());
     node_data
 }

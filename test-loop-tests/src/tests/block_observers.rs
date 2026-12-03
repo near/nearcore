@@ -128,6 +128,28 @@ fn test_slowest_node_source_skips_killed_nodes() {
 }
 
 #[test]
+fn test_block_observers_follow_restarted_nodes() {
+    init_test_logger();
+    let mut env = TestLoopBuilder::new().enable_rpc().build();
+    let rpc_identifier = env.node_datas[env.rpc_data_idx()].identifier.clone();
+    let rpc_state = env.kill_node(&rpc_identifier);
+    env.restart_node("restarted_rpc", rpc_state);
+    let num_calls = Rc::new(Cell::new(0));
+    {
+        let num_calls = num_calls.clone();
+        env.on_each_block(BlockSource::Node("restarted_rpc".to_string()), move |block| {
+            assert_eq!(block.observed_node.node_data.identifier, "restarted_rpc");
+            num_calls.set(num_calls.get() + 1);
+            ControlFlow::Continue(())
+        });
+    }
+
+    env.validator_runner().run_for_number_of_blocks(3);
+
+    assert!(num_calls.get() > 0);
+}
+
+#[test]
 fn test_run_future_calls_block_observers() {
     init_test_logger();
     let mut env = TestLoopBuilder::new().build();
@@ -152,7 +174,7 @@ fn test_run_future_calls_block_observers() {
 }
 
 #[test]
-fn test_direct_test_loop_run_skips_block_observers() {
+fn test_direct_test_loop_run_calls_block_observers() {
     init_test_logger();
     let mut env = TestLoopBuilder::new().build();
     let num_calls = Rc::new(Cell::new(0));
@@ -166,5 +188,5 @@ fn test_direct_test_loop_run_skips_block_observers() {
 
     env.test_loop.run_for(Duration::seconds(3));
 
-    assert_eq!(num_calls.get(), 0);
+    assert!(num_calls.get() > 1);
 }

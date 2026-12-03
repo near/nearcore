@@ -425,7 +425,7 @@ pub(crate) struct NodeRoles {
 
 /// Registers `action`, called on each new block of `source`.
 pub(crate) fn install_block_action(
-    env: &mut TestLoopEnv,
+    env: &TestLoopEnv,
     source: BlockSource,
     roles: NodeRoles,
     mut action: Box<dyn BlockAction>,

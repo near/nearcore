@@ -129,18 +129,19 @@ fn slow_test_resharding_v3_delayed_receipts_left_child() {
     let burn_gas_traffic =
         BurnGasTraffic::new(vec![account.clone()], vec![account.clone()], Gas::from_teragas(275));
 
-    let mut test = TestReshardingParametersBuilder::default()
-        .on_each_request_node_block(burn_gas_traffic.block_action())
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
-        .build_test();
+    let mut test = TestReshardingParametersBuilder::default().build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&account),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(burn_gas_traffic.block_action());
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let resharding_height = test.run_until_resharding_block();
     assert_receipts_present(&test.request_node(), &[&account], ReceiptKind::Delayed);
@@ -204,11 +205,6 @@ fn test_resharding_v3_global_contract_base(
 
     let mut test = TestReshardingParametersBuilder::default()
         .epoch_length(INCREASED_EPOCH_LENGTH)
-        .on_each_request_node_block(burn_gas_traffic.block_action())
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     // The global contract has to be deployed before the account that uses it sends its first call.
@@ -219,6 +215,13 @@ fn test_resharding_v3_global_contract_base(
         test.submit_use_global_contract(&global_contract_user, identifier),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(burn_gas_traffic.block_action());
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let resharding_height = test.run_until_resharding_block();
     assert_receipts_present(&test.request_node(), &[&global_contract_user], ReceiptKind::Delayed);
@@ -249,17 +252,19 @@ fn slow_test_resharding_v3_delayed_receipts_right_child() {
 
     let mut test = TestReshardingParametersBuilder::default()
         .epoch_length(INCREASED_EPOCH_LENGTH)
-        .on_each_request_node_block(burn_gas_traffic.block_action())
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&account),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(burn_gas_traffic.block_action());
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let resharding_height = test.run_until_resharding_block();
     assert_receipts_present(&test.request_node(), &[&account], ReceiptKind::Delayed);
@@ -298,17 +303,19 @@ fn slow_test_resharding_v3_split_parent_buffered_receipts() {
     let mut test = TestReshardingParametersBuilder::default()
         .limit_outgoing_gas(true)
         .epoch_length(INCREASED_EPOCH_LENGTH)
-        .on_each_request_node_block(burn_gas_traffic.block_action())
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&receiver_account),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(burn_gas_traffic.block_action());
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let resharding_height = test.run_until_resharding_block();
     assert_receipts_present(&test.request_node(), &[&account_in_parent], ReceiptKind::Buffered);
@@ -344,20 +351,20 @@ fn slow_test_resharding_v3_buffered_receipts_towards_splitted_shard() {
         Gas::from_teragas(10),
     );
 
-    let mut test = TestReshardingParametersBuilder::default()
-        .limit_outgoing_gas(true)
-        .on_each_request_node_block(burn_gas_traffic.block_action())
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
-        .build_test();
+    let mut test = TestReshardingParametersBuilder::default().limit_outgoing_gas(true).build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&account_in_left_child),
         test.submit_deploy_test_contract(&account_in_right_child),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(burn_gas_traffic.block_action());
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let resharding_height = test.run_until_resharding_block();
     assert_receipts_present(
@@ -402,13 +409,7 @@ fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
     let receipt_size = 3_000_000;
     let num_heights_sending_receipts = 3;
 
-    let mut test = TestReshardingParametersBuilder::default()
-        .on_each_request_node_block(OutgoingReceiptBufferCheck::new())
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
-        .build_test();
+    let mut test = TestReshardingParametersBuilder::default().build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
@@ -416,6 +417,13 @@ fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
         test.submit_deploy_test_contract(&contract_in_stable_shard),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(OutgoingReceiptBufferCheck::new());
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let request_node_index = test.request_node_index();
     let mut calls = ContractCalls::new();
@@ -481,18 +489,19 @@ fn slow_test_resharding_v3_outgoing_receipts_towards_splitted_shard() {
         Gas::from_teragas(5),
     );
 
-    let mut test = TestReshardingParametersBuilder::default()
-        .on_each_request_node_block(burn_gas_traffic.block_action())
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
-        .build_test();
+    let mut test = TestReshardingParametersBuilder::default().build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&receiver_account),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(burn_gas_traffic.block_action());
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let resharding_height = test.run_until_resharding_block();
     let tx_check_height = resharding_height + DEFAULT_EPOCH_LENGTH;
@@ -526,17 +535,19 @@ fn slow_test_resharding_v3_outgoing_receipts_from_splitted_shard() {
 
     let mut test = TestReshardingParametersBuilder::default()
         .epoch_length(INCREASED_EPOCH_LENGTH)
-        .on_each_request_node_block(burn_gas_traffic.block_action())
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
         .build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&receiver_account),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(burn_gas_traffic.block_action());
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let resharding_height = test.run_until_resharding_block();
     let tx_check_height = resharding_height + INCREASED_EPOCH_LENGTH;
@@ -771,18 +782,19 @@ fn slow_test_resharding_v3_yield_resume() {
     let contract_in_right_child: AccountId = NEW_BOUNDARY_ACCOUNT.parse().unwrap();
     let contracts = [&contract_in_left_child, &contract_in_right_child];
 
-    let mut test = TestReshardingParametersBuilder::default()
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
-        .build_test();
+    let mut test = TestReshardingParametersBuilder::default().build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
         test.submit_deploy_test_contract(&contract_in_right_child),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let mut calls = ContractCalls::new();
     test.run_until_blocks_before_resharding_epoch_ends(5);
@@ -827,18 +839,19 @@ fn slow_test_resharding_v3_yield_resume_with_id() {
     let contract_in_right_child: AccountId = NEW_BOUNDARY_ACCOUNT.parse().unwrap();
     let contracts = [&contract_in_left_child, &contract_in_right_child];
 
-    let mut test = TestReshardingParametersBuilder::default()
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
-        .build_test();
+    let mut test = TestReshardingParametersBuilder::default().build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_latest_protocol_test_contract(&contract_in_left_child),
         test.submit_deploy_latest_protocol_test_contract(&contract_in_right_child),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let mut calls = ContractCalls::new();
     test.run_until_blocks_before_resharding_epoch_ends(5);
@@ -901,19 +914,20 @@ fn slow_test_resharding_v3_yield_timeout() {
     let contract_in_right_child: AccountId = NEW_BOUNDARY_ACCOUNT.parse().unwrap();
     let contracts = [&contract_in_left_child, &contract_in_right_child];
 
-    let mut test = TestReshardingParametersBuilder::default()
-        .short_yield_timeout(true)
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
-        .build_test();
+    let mut test =
+        TestReshardingParametersBuilder::default().short_yield_timeout(true).build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
         test.submit_deploy_test_contract(&contract_in_right_child),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let mut calls = ContractCalls::new();
     test.run_until_blocks_before_resharding_epoch_ends(5);
@@ -955,24 +969,25 @@ fn slow_test_resharding_v3_promise_yield_indices_gc_correctness() {
         NEW_BOUNDARY_ACCOUNT.parse().unwrap(),
     );
 
-    let mut test = TestReshardingParametersBuilder::default()
-        .on_each_request_node_block(IndicesTrieNodeReadableCheck::<PromiseYieldIndices>::new(
-            TrieKey::PromiseYieldIndices,
-            &shard_layout_after_resharding,
-            &contract_in_left_child,
-            &contract_in_right_child,
-        ))
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
-        .build_test();
+    let mut test = TestReshardingParametersBuilder::default().build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
         test.submit_deploy_test_contract(&contract_in_right_child),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(IndicesTrieNodeReadableCheck::<PromiseYieldIndices>::new(
+        TrieKey::PromiseYieldIndices,
+        &shard_layout_after_resharding,
+        &contract_in_left_child,
+        &contract_in_right_child,
+    ));
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let request_node_index = test.request_node_index();
     let mut calls = ContractCalls::new();
@@ -1030,24 +1045,25 @@ fn slow_test_resharding_v3_delayed_receipts_gc_correctness() {
     let num_calls_per_height = 5;
     let gas_to_burn_per_call = Gas::from_teragas(275);
 
-    let mut test = TestReshardingParametersBuilder::default()
-        .on_each_request_node_block(IndicesTrieNodeReadableCheck::<DelayedReceiptIndices>::new(
-            TrieKey::DelayedReceiptIndices,
-            &shard_layout_after_resharding,
-            &contract_in_left_child,
-            &contract_in_right_child,
-        ))
-        .on_each_request_node_block(deleted_account.block_action())
-        .on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards))
-        .on_each_slowest_node_block(ChainStateDebugPrint::new())
-        .on_each_slowest_node_block(trie_sanity_checks.block_action())
-        .build_test();
+    let mut test = TestReshardingParametersBuilder::default().build_test();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
         test.submit_deploy_test_contract(&contract_in_right_child),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
     ]);
+    test.on_each_request_node_block(IndicesTrieNodeReadableCheck::<DelayedReceiptIndices>::new(
+        TrieKey::DelayedReceiptIndices,
+        &shard_layout_after_resharding,
+        &contract_in_left_child,
+        &contract_in_right_child,
+    ));
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
+    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
+    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
+    test.on_each_slowest_node_block(test.split_tracking());
+    test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let request_node_index = test.request_node_index();
     let mut calls = ContractCalls::new();
