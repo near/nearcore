@@ -3,6 +3,7 @@ use crate::setup::drop_condition::DropCondition;
 use crate::setup::peer_manager_actor::HandlerResult;
 use crate::utils::account::{create_account_id, create_validator_id};
 use crate::utils::sharded_rpc::{assert_rpc_error, rpc_error_info};
+use assert_matches::assert_matches;
 use axum::http::StatusCode;
 use futures::FutureExt;
 use near_async::time::Duration;
@@ -175,6 +176,21 @@ fn test_rpc_adv_produce_blocks() {
             HandlerResult::Unhandled(request)
         });
     }
+    // Record the blocks node 0 sends for heights it does not own.
+    let epoch_manager = env.node(0).client().epoch_manager.clone();
+    let adversary_account = env.node_datas[0].account_id.clone();
+    let foreign_blocks: Arc<Mutex<Vec<CryptoHash>>> = Arc::new(Mutex::new(Vec::new()));
+    let foreign_blocks_clone = foreign_blocks.clone();
+    env.node_datas[0].register_override_handler(&mut env.test_loop.data, move |request| {
+        if let NetworkRequests::Block { block } = &request {
+            let header = block.header();
+            let producer = epoch_manager.get_block_producer(header.epoch_id(), header.height());
+            if producer.unwrap() != adversary_account {
+                foreign_blocks_clone.lock().push(*block.hash());
+            }
+        }
+        HandlerResult::Unhandled(request)
+    });
     env.node_runner(0).run_until_head_height(5);
 
     // Apply: ask node 0 for one block per validator. Most land at heights it does not own.
@@ -187,13 +203,19 @@ fn test_rpc_adv_produce_blocks() {
             Duration::seconds(5),
         )
         .unwrap();
-    assert!(matches!(response, Message::Response(response) if response.result.is_ok()));
+    assert_matches!(response, Message::Response(response) if response.result.is_ok());
 
     // Check: every other node bans node 0, and the chain keeps going without it.
     env.test_loop
         .run_until(|_| banned_by.lock().len() == num_validators - 1, Duration::seconds(10));
     let head_height = env.node(1).head().height;
     env.node_runner(1).run_until_head_height(head_height + 5);
+    // Check: the other nodes did not take any block node 0 sent for a height it does not own.
+    let foreign_blocks = foreign_blocks.lock().clone();
+    assert!(!foreign_blocks.is_empty());
+    for hash in foreign_blocks {
+        assert!(env.node(1).client().chain.get_block(&hash).is_err(), "node 1 took block {hash}");
+    }
 }
 
 /// `adv_switch_to_height` moves the head back to an older block, and the node builds a fork from
