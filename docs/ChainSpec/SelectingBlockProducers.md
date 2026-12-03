@@ -36,7 +36,9 @@ There are several desiderata for these algorithms:
 - All participants selected as chunk/block producers should be selected to produce at least one
   chunk/block during the epoch
 - It should be possible to determine which chunk/block producer is supposed to produce the
-  chunk/block at height $h$, for any $h$ within the epoch, in constant time
+  chunk/block at height $h$, for any $h$ within the epoch, in constant time. Since protocol version 87,
+  the chunk producer also depends on the chunk's grandparent block (defined in
+  [Excluding chunk producers that miss many chunks](#excluding-chunk-producers-that-miss-many-chunks)).
 - The number of distinct validators should be as large as is allowed by the
   scalability in the consensus algorithm (too large and the system would be too slow, too small and
   the system would be too centralized) $^{\dagger}$
@@ -70,7 +72,7 @@ There are several desiderata for these algorithms:
   role uses the protocol parameter `minimum_stake_ratio` as the lower bound (see below).
 
 In mainnet and testnet, `epoch_length` is set to `43200`. With $\text{PROBABILITY\_NEVER\_SELECTED}=0.001$,
-we obtain $s_\text{min} / S = 160/1000,000$ (1/6250). Mainnet and testnet used this value for `minimum_stake_ratio`
+we obtain $s_\text{min} / S = 160/1,000,000$ (1/6250). Mainnet and testnet used this value for `minimum_stake_ratio`
 up to protocol version 70. From protocol version 71 (nearcore 2.2.0), `minimum_stake_ratio` is 1/62500 (16 per
 million) on mainnet and testnet. With this value, the protocol does not guarantee the 0.001 bound.
 
@@ -90,14 +92,14 @@ lowest of the three role thresholds.
 
 ### Input
 
-- `max_num_validators: u16` max number of validators to be selected
+- `max_num_validators: u64` max number of validators to be selected
 - `min_stake_fraction: Ratio<u128>` minimum stake ratio for selected validator
 - `validator_proposals: Vec<ValidatorStake>` (proposed stakes for the next epoch from nodes sending
   staking transactions)
 
 ### Output
 
-- `(validators: Vec<ValidatorStake>, sampler: WeightedIndex)`
+- `(validators: Vec<ValidatorStake>, sampler: StakeWeightedIndex)`
 
 ### Steps
 
@@ -116,7 +118,7 @@ for v in sorted_proposals[0:max_num_validators]:
     else:
         break
 
-validator_sampler = WeightedIndex([v.stake for v in validators])
+validator_sampler = StakeWeightedIndex([v.stake for v in validators])
 
 return (validators, validator_sampler)
 ```
@@ -125,7 +127,7 @@ return (validators, validator_sampler)
 
 ### Input
 
-- `MAX_NUM_BP: u16` Max number of block producers, see Assumptions
+- `MAX_NUM_BP: u64` Max number of block producers, see Assumptions
 - `min_stake_fraction: Ratio<u128>` $s_\text{min} / S$, see Assumptions
 - `validator_proposals: Vec<ValidatorStake>` (proposed stakes for the next epoch from nodes sending
   staking transactions)
@@ -138,7 +140,7 @@ select_validators(MAX_NUM_BP, min_stake_fraction, validator_proposals)
 
 ### Input
 
-- `MAX_NUM_CP: u16` max number of chunk producers, see Assumptions
+- `MAX_NUM_CP: u64` max number of chunk producers, see Assumptions
 - `min_stake_fraction: Ratio<u128>` $s_\text{min} / S$, see Assumptions
 - `validator_proposals: Vec<ValidatorStake>` (proposed stakes for the next epoch from nodes sending
   staking transactions)
@@ -161,7 +163,8 @@ startup if its config tracks all shards. Validator nodes should set `tracked_sha
 
 ### Input
 
-- `chunk_producers: Vec<ValidatorStake>`
+- `chunk_producers: Vec<ValidatorStake>` the selected chunk producers, largest stake first. Equal stakes
+  are ordered by account ID, smallest first.
 - `num_shards: usize`
 - `min_validators_per_shard: usize`
 - `prev_assignment: Vec<Vec<ValidatorStake>>` chunk producers of each shard in the previous epoch
@@ -198,10 +201,17 @@ Otherwise, each chunk producer is assigned to exactly one shard:
   shard has fewer than `min_validators_per_shard` chunk producers. They also continue while the largest and
   smallest shards differ by more than one chunk producer, as long as the number of placements and moves is below
   `changes_limit`.
+- Sort the chunk producers of each shard in the order of `chunk_producers`: largest stake first, and
+  equal stakes by account ID, smallest first.
 - Return the shard assignments
 
 Each placement of a new chunk producer and each move counts toward `changes_limit`. These steps balance the number
 of chunk producers per shard, not their stake. On mainnet and testnet, `min_validators_per_shard` is 1.
+
+The order of chunk producers in each shard's assignment list matters. The shard's chunk producer sampler is built from that list in the same order.
+With a different order, the same seed can pick a different chunk producer. When some chunk producers are assigned to
+more than one shard (the first case above), the lists are not sorted. Each shard keeps its chunk producers in the
+order they were assigned.
 
 From protocol version 85 (nearcore 2.13.0), in an epoch where the shard layout changes, the first step builds the
 starting assignment by shard ID instead of shard index. A shard that did not change keeps its chunk producers. The
@@ -214,7 +224,7 @@ down). Before protocol version 85, an epoch with a new shard layout started from
 
 ### Input
 
-- `MAX_NUM_CV: u16` max number of chunk validators, see Assumptions
+- `MAX_NUM_CV: u64` max number of chunk validators, see Assumptions
 - `min_stake_fraction: Ratio<u128>` $s_\text{min} / S$, see Assumptions
 - `validator_proposals: Vec<ValidatorStake>` (proposed stakes for the next epoch from nodes sending
   staking transactions)
@@ -259,11 +269,9 @@ several mandates for the same shard, so a shard can have fewer distinct chunk va
 <!-- cspell:ignore Vose's byteorder -->
 We sample validators with probability proportional to their stake using the following data structure.
 
-- `weighted_sampler: WeightedIndex`
+- `weighted_sampler: StakeWeightedIndex`
   - Allow $O(1)$ sampling
-  - This structure will be based on the
-    [WeightedIndex](https://docs.rs/rand/latest/rand/distr/weighted/struct.WeightedIndex.html)
-    implementation (see a description of [Vose's Alias
+  - This structure is an alias table (see a description of [Vose's Alias
     Method](https://en.wikipedia.org/wiki/Alias_method) for details)
 
 This algorithm is applied using both block producers and chunk producers in the subsequent
@@ -274,7 +282,7 @@ algorithms for selecting a specific block producer and chunk producer at each he
 - `rng_seed: [u8; 32]`
   - See usages of this algorithm below to see how this seed is generated
 - `validators: Vec<ValidatorStake>`
-- `sampler: WeightedIndex`
+- `sampler: StakeWeightedIndex`
 
 ### Output
 
@@ -284,15 +292,15 @@ algorithms for selecting a specific block producer and chunk producer at each he
 
 ```python
 # The seed is used as an entropy source for the random numbers.
-# The first 8 bytes select a block producer uniformly.
+# The first 8 bytes select a validator uniformly.
 uniform_index = int.from_bytes(rng_seed[0:8], byteorder='little') % len(validators)
 
 # The next 16 bytes uniformly pick some weight between 0 and the total
-# weight (i.e. stake) of all block producers.
+# weight (i.e. stake) of all validators.
 let uniform_weight = int.from_bytes(rng_seed[8:24], byteorder='little') \
     % sampler.weight_sum()
 
-# Return either the uniformly selected block producer, or its "alias"
+# Return either the uniformly selected validator, or its "alias"
 # depending on the uniformly selected weight.
 index = uniform_index \
     if uniform_weight < sampler.no_alias_odds[uniform_index] \
@@ -309,10 +317,11 @@ return validators[index]
   - Height to compute the block producer for
   - Only heights within the epoch corresponding to the given block producers make sense as input
 - `block_producers: Vec<ValidatorStake>` (output from above)
-- `block_producer_sampler: WeightedIndex`
+- `block_producer_sampler: StakeWeightedIndex`
 - `epoch_rng_seed: [u8; 32]`
-  - Fixed seed for the epoch determined from Verified Random Function (VRF) output of last block in
-    the previous epoch
+  - Fixed seed for the epoch. For epoch $T + 2$, it comes from the Verified Random Function (VRF)
+    output of the last block of epoch $T$. Epoch $T + 2$ gets its seed and its validators when epoch
+    $T$ ends.
 
 ### Output
 
@@ -337,8 +346,8 @@ return select_validator(rng_seed=block_seed, validators=block_producers, sampler
   - Height to compute the chunk producers for
 - `epoch_rng_seed: [u8; 32]` (same as for selection of block producer at height $h$)
 - `shard_ids: Vec<ShardId>` the shard IDs of the shard layout, in order of shard index
-- `chunk_producer_sampler: Vec<WeightedIndex>` (one per shard, built from the stakes of the chunk
-  producers assigned to that shard)
+- `chunk_producer_sampler: Vec<StakeWeightedIndex>` (one per shard, built from the stakes of the chunk
+  producers assigned to that shard, in the order of `validator_shard_assignments`)
 - `validator_shard_assignments: Vec<Vec<ValidatorStake>>` (output from assigning chunk producers to shards)
 
 ### Output
