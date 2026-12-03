@@ -54,8 +54,6 @@ pub struct InfoHelper {
     started: Instant,
     /// Total number of blocks processed.
     num_blocks_processed: u64,
-    /// Total number of blocks processed.
-    num_chunks_in_blocks_processed: u64,
     /// Total gas used during period.
     gas_used: Gas,
     /// Telemetry event sender.
@@ -87,7 +85,6 @@ impl InfoHelper {
             pid: get_current_pid().ok(),
             started: clock.now(),
             num_blocks_processed: 0,
-            num_chunks_in_blocks_processed: 0,
             gas_used: Gas::ZERO,
             telemetry_sender,
             boot_time_seconds: clock.now_utc().unix_timestamp(),
@@ -121,7 +118,6 @@ impl InfoHelper {
         last_final_block_height_in_epoch: Option<BlockHeight>,
     ) {
         self.num_blocks_processed += 1;
-        self.num_chunks_in_blocks_processed += num_chunks;
         self.gas_used = self.gas_used.checked_add(gas_used).unwrap();
         metrics::GAS_USED.inc_by(gas_used.as_gas() as f64);
         metrics::BLOCKS_PROCESSED.inc();
@@ -325,7 +321,7 @@ impl InfoHelper {
         };
 
         let header_head = unwrap_or_return!(client.chain.header_head());
-        let validator_production_status = if is_syncing {
+        let validator_epoch_info = if is_syncing {
             // EpochManager::get_validator_info method (which is what runtime
             // adapter calls) is expensive when node is syncing so we’re simply
             // not collecting the statistics.  The statistics are used to update
@@ -334,14 +330,10 @@ impl InfoHelper {
             // manage to get get_validator_info fasts again (or return an error
             // if computation would be too slow), remove the ‘if is_syncing’
             // check.
-            Default::default()
+            None
         } else {
             let epoch_identifier = ValidatorInfoIdentifier::BlockHash(header_head.last_block_hash);
-            client
-                .epoch_manager
-                .get_validator_info(epoch_identifier)
-                .map(get_validator_production_status)
-                .unwrap_or_default()
+            client.epoch_manager.get_validator_info(epoch_identifier).ok()
         };
 
         let shard_layout = client.epoch_manager.get_shard_layout(&head.epoch_id).ok();
@@ -351,6 +343,11 @@ impl InfoHelper {
             InfoHelper::record_chunk_producers(&head, &client, shard_layout);
         }
         InfoHelper::record_block_producers(&head, &client);
+        if let Some(validator_epoch_info) = &validator_epoch_info {
+            InfoHelper::record_chunk_endorsements_per_shard(validator_epoch_info);
+        }
+        let validator_production_status =
+            validator_epoch_info.map(get_validator_production_status).unwrap_or_default();
 
         let next_epoch_id = Some(head.epoch_id);
         if self.epoch_id.ne(&next_epoch_id) {
@@ -468,7 +465,6 @@ impl InfoHelper {
 
         self.started = self.clock.now();
         self.num_blocks_processed = 0;
-        self.num_chunks_in_blocks_processed = 0;
         self.gas_used = Gas::ZERO;
 
         let telemetry_event = TelemetryEvent {
@@ -520,15 +516,12 @@ impl InfoHelper {
                             .with_label_values(&[stats.account_id.as_str(), &shard.to_string()])
                             .set(stats.num_produced_chunks_per_shard[i] as i64);
                     }
-                    for i in 0..stats.shards_endorsed.len() {
-                        let shard = stats.shards_endorsed[i];
-                        metrics::VALIDATORS_CHUNK_ENDORSEMENTS_EXPECTED_BY_SHARD
-                            .with_label_values(&[stats.account_id.as_str(), &shard.to_string()])
-                            .set(stats.num_expected_endorsements_per_shard[i] as i64);
-                        metrics::VALIDATORS_CHUNK_ENDORSEMENTS_PRODUCED_BY_SHARD
-                            .with_label_values(&[stats.account_id.as_str(), &shard.to_string()])
-                            .set(stats.num_produced_endorsements_per_shard[i] as i64);
-                    }
+                    metrics::VALIDATORS_CHUNK_ENDORSEMENTS_PRODUCED
+                        .with_label_values(&[stats.account_id.as_str()])
+                        .set(stats.num_produced_endorsements as i64);
+                    metrics::VALIDATORS_CHUNK_ENDORSEMENTS_EXPECTED
+                        .with_label_values(&[stats.account_id.as_str()])
+                        .set(stats.num_expected_endorsements as i64);
                 }
                 // If the validator is kicked out, remove the stats for it and for all shards in the current epoch.
                 ValidatorProductionStatus::Kickout(account_id) => {
@@ -540,20 +533,36 @@ impl InfoHelper {
                         .remove_label_values(&[account_id.as_str()]);
                     let _ = metrics::VALIDATORS_CHUNKS_EXPECTED
                         .remove_label_values(&[account_id.as_str()]);
+                    let _ = metrics::VALIDATORS_CHUNK_ENDORSEMENTS_PRODUCED
+                        .remove_label_values(&[account_id.as_str()]);
+                    let _ = metrics::VALIDATORS_CHUNK_ENDORSEMENTS_EXPECTED
+                        .remove_label_values(&[account_id.as_str()]);
                     if let Some(shard_layout) = shard_layout {
                         for shard in shard_layout.shard_ids() {
                             let _ = metrics::VALIDATORS_CHUNKS_EXPECTED_BY_SHARD
                                 .remove_label_values(&[account_id.as_str(), &shard.to_string()]);
                             let _ = metrics::VALIDATORS_CHUNKS_PRODUCED_BY_SHARD
                                 .remove_label_values(&[account_id.as_str(), &shard.to_string()]);
-                            let _ = metrics::VALIDATORS_CHUNK_ENDORSEMENTS_EXPECTED_BY_SHARD
-                                .remove_label_values(&[account_id.as_str(), &shard.to_string()]);
-                            let _ = metrics::VALIDATORS_CHUNK_ENDORSEMENTS_PRODUCED_BY_SHARD
-                                .remove_label_values(&[account_id.as_str(), &shard.to_string()]);
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// Sets the per-shard chunk endorsement metrics for the current epoch.
+    fn record_chunk_endorsements_per_shard(validator_epoch_info: &EpochValidatorInfo) {
+        // Reset metrics in case resharding retired a shard
+        metrics::CHUNK_ENDORSEMENTS_PRODUCED_BY_SHARD.reset();
+        metrics::CHUNK_ENDORSEMENTS_EXPECTED_BY_SHARD.reset();
+        for shard_stats in &validator_epoch_info.chunk_endorsements_per_shard {
+            let shard_id = shard_stats.shard_id.to_string();
+            metrics::CHUNK_ENDORSEMENTS_PRODUCED_BY_SHARD
+                .with_label_values(&[&shard_id])
+                .set(shard_stats.num_produced_endorsements as i64);
+            metrics::CHUNK_ENDORSEMENTS_EXPECTED_BY_SHARD
+                .with_label_values(&[&shard_id])
+                .set(shard_stats.num_expected_endorsements as i64);
         }
     }
 
@@ -879,14 +888,12 @@ struct ValidatorProductionStats {
     num_expected_blocks: NumBlocks,
     num_produced_chunks: NumBlocks,
     num_expected_chunks: NumBlocks,
+    num_produced_endorsements: NumBlocks,
+    num_expected_endorsements: NumBlocks,
     /// Shards this validator is assigned to as chunk producer in the current epoch.
     shards_produced: Vec<ShardId>,
-    /// Shards this validator is assigned to as chunk validator in the current epoch.
-    shards_endorsed: Vec<ShardId>,
     num_produced_chunks_per_shard: Vec<NumBlocks>,
     num_expected_chunks_per_shard: Vec<NumBlocks>,
-    num_produced_endorsements_per_shard: Vec<NumBlocks>,
-    num_expected_endorsements_per_shard: Vec<NumBlocks>,
 }
 
 impl ValidatorProductionStatus {
@@ -899,23 +906,17 @@ impl ValidatorProductionStatus {
             info.num_expected_chunks_per_shard.len(),
             "Number of shards must match number of shards expected to produce a chunk for"
         );
-        debug_assert_eq!(
-            info.shards_endorsed.len(),
-            info.num_expected_endorsements_per_shard.len(),
-            "Number of shards must match number of shards expected to produce a chunk for"
-        );
         Self::Validator(ValidatorProductionStats {
             account_id: info.account_id,
             num_produced_blocks: info.num_produced_blocks,
             num_expected_blocks: info.num_expected_blocks,
             num_produced_chunks: info.num_produced_chunks,
             num_expected_chunks: info.num_expected_chunks,
+            num_produced_endorsements: info.num_produced_endorsements,
+            num_expected_endorsements: info.num_expected_endorsements,
             shards_produced: info.shards_produced,
-            shards_endorsed: info.shards_endorsed,
             num_produced_chunks_per_shard: info.num_produced_chunks_per_shard,
             num_expected_chunks_per_shard: info.num_expected_chunks_per_shard,
-            num_produced_endorsements_per_shard: info.num_produced_endorsements_per_shard,
-            num_expected_endorsements_per_shard: info.num_expected_endorsements_per_shard,
         })
     }
 }

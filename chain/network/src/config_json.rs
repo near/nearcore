@@ -1,3 +1,4 @@
+use crate::config::{ConnectionEncoding, SignedStructFormat};
 use crate::network_protocol::PeerAddr;
 use crate::rate_limits::messages_limits;
 use crate::stun;
@@ -153,7 +154,7 @@ pub struct Config {
     /// Maximum number of peer states to keep in memory.
     #[serde(default = "default_peer_states_cache_size")]
     pub peer_states_cache_size: u32,
-    /// Maximum number of snapshot hosts to keep in memory.
+    /// Maximum number of snapshot hosts to keep in memory, not counting validators.
     #[serde(default = "default_snapshot_hosts_cache_size")]
     pub snapshot_hosts_cache_size: u32,
     // Remove peers that were not active for this amount of time.
@@ -193,6 +194,8 @@ pub struct Config {
     pub public_addrs: Vec<PeerAddr>,
     /// For local tests only (localnet). Allows specifying IPs from private range
     /// (which are not visible from the public internet) in public_addrs field.
+    /// Also lets the node take a private IP reported by its peers as its own address
+    /// for Tier3 state sync.
     #[serde(default)]
     pub allow_private_ip_in_public_addrs: bool,
     /// List of endpoints of trusted [STUN servers](https://datatracker.ietf.org/doc/html/rfc8489).
@@ -216,6 +219,9 @@ pub struct Config {
     /// connection. If unset, defaults to `DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_write_buffer_capacity_bytes: Option<usize>,
+    /// See `config::DecodeMemoryLimits`. Unset limits use the defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_memory_limits: Option<DecodeMemoryLimitsConfig>,
 
     /// Configuration for Tier1 network.
     /// Tier1 network is a special network between validator nodes that provides faster
@@ -227,6 +233,16 @@ pub struct Config {
     // Field names in here can change/disappear at any moment without warning.
     #[serde(default)]
     pub experimental: ExperimentalConfig,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodeMemoryLimitsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medium_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_bytes: Option<usize>,
 }
 
 fn default_tier1_enable_inbound() -> bool {
@@ -292,6 +308,10 @@ impl Default for Tier1Config {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct ExperimentalConfig {
     // If true - don't allow any inbound connections.
@@ -313,6 +333,9 @@ pub struct ExperimentalConfig {
     /// state sync connections. Format: "IP:port" (e.g. "203.0.113.5:24567").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier3_public_addr: Option<SocketAddr>,
+
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct_state_requests_disabled: bool,
 
     /// See `NetworkConfig`.
     /// Fields set here will override the NetworkConfig fields.
@@ -343,6 +366,12 @@ pub struct NetworkConfigOverrides {
     pub routing_graph_max_peers: Option<usize>,
     /// Maximum total number of edges stored in the routing graph.
     pub routing_graph_max_edges: Option<usize>,
+    /// See `NetworkTransitionConfig::connection_encoding`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_encoding: Option<ConnectionEncoding>,
+    /// See `NetworkTransitionConfig::signed_struct_format`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signed_struct_format: Option<SignedStructFormat>,
 }
 
 impl Default for Config {
@@ -375,6 +404,7 @@ impl Default for Config {
             trusted_stun_servers: default_trusted_stun_servers(),
             outgoing_queue_limiter_capacity_bytes: None,
             max_write_buffer_capacity_bytes: None,
+            decode_memory_limits: None,
             tier1: Tier1Config::default(),
             experimental: ExperimentalConfig::default(),
         }

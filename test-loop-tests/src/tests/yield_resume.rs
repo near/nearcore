@@ -12,15 +12,14 @@ use near_primitives::gas::Gas;
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{Receipt, ReceiptEnum, VersionedReceiptEnum};
 use near_primitives::types::{AccountId, Balance};
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::FinalExecutionStatus;
 use std::str::FromStr;
 
 // The height of the next block after environment setup is complete.
-// Under AccountCostIncrease the deploy_contract receipt also produces a refund receipt
-// that is processed in an additional block, so we wait one more block during setup.
+// The deploy_contract receipt also produces a refund receipt that is processed in an
+// additional block, so we wait one more block during setup.
 fn next_block_height_after_setup() -> u64 {
-    if ProtocolFeature::AccountCostIncrease.enabled(PROTOCOL_VERSION) { 4 } else { 3 }
+    4
 }
 
 fn get_outgoing_receipts_from_latest_executed_block(env: &TestLoopEnv) -> Vec<Receipt> {
@@ -108,8 +107,6 @@ fn prepare_env() -> TestLoopEnv {
     env.validator_runner().run_until_executed_height(setup_height);
     assert!(matches!(
         env.validator()
-            .client()
-            .chain
             .get_final_transaction_result(&deploy_contract_tx.get_hash())
             .unwrap()
             .status,
@@ -151,12 +148,7 @@ fn test_yield_then_resume_one_block_apart() {
         next_block_height += 1;
     }
     assert_eq!(
-        env.validator()
-            .client()
-            .chain
-            .get_partial_transaction_result(&yield_tx_hash)
-            .unwrap()
-            .status,
+        env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
         FinalExecutionStatus::Started
     );
     // The PromiseYield receipt is applied instantly, it's not an outgoing receipt.
@@ -187,12 +179,7 @@ fn test_yield_then_resume_one_block_apart() {
     // In the next block the callback is executed and the promise resolves to its final result.
     env.validator_runner().run_until_executed_height(next_block_height);
     assert_eq!(
-        env.validator()
-            .client()
-            .chain
-            .get_partial_transaction_result(&yield_tx_hash)
-            .unwrap()
-            .status,
+        env.validator().get_partial_transaction_result(&yield_tx_hash).unwrap().status,
         FinalExecutionStatus::SuccessValue(vec![16u8]),
     );
 
@@ -251,15 +238,14 @@ fn test_yield_then_resume_same_block() {
 
     {
         let node = env.validator();
-        let client = node.client();
         // Resumed callback executed, transaction finished successfully
         assert_eq!(
-            client.chain.get_partial_transaction_result(&yield_tx_hash).unwrap().status,
+            node.get_partial_transaction_result(&yield_tx_hash).unwrap().status,
             FinalExecutionStatus::SuccessValue(vec![16u8]),
         );
         // promise_yield_resume returned 1 (resumption succeeded)
         assert_eq!(
-            client.chain.get_partial_transaction_result(&resume_tx_hash).unwrap().status,
+            node.get_partial_transaction_result(&resume_tx_hash).unwrap().status,
             FinalExecutionStatus::SuccessValue(vec![1u8]),
         );
     }
@@ -299,14 +285,9 @@ fn test_yield_then_resume_two_actions() {
 
     {
         let node = env.validator();
-        let client = node.client();
         // promise_yield_resume returned 1 (resumption succeeded)
         assert_eq!(
-            client
-                .chain
-                .get_final_transaction_result(&yield_resume_transaction.get_hash())
-                .unwrap()
-                .status,
+            node.get_final_transaction_result(&yield_resume_transaction.get_hash()).unwrap().status,
             FinalExecutionStatus::SuccessValue(vec![1u8]),
         );
     }

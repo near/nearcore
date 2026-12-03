@@ -1,4 +1,4 @@
-use crate::archive::cloud_reader_trie_utils::BatchTrieUpdate;
+use crate::archive::cloud_reader_trie_utils::{BatchTrieUpdate, ChangedKey};
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
@@ -7,8 +7,10 @@ use near_primitives::errors::{EpochError, StorageError};
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ChunkHash;
 use near_primitives::state_part::StatePartId;
-use near_primitives::types::{BlockHeight, EpochHeight, EpochId, ShardId};
-use near_primitives::utils::index_to_bytes;
+use near_primitives::types::{
+    BlockHeight, EpochHeight, EpochId, RawStateChangesWithTrieKey, ShardId,
+};
+use near_primitives::utils::{chunk_transaction_outcome_ids, index_to_bytes};
 use near_store::adapter::cloud_archival_store::CloudReaderHead;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::archive::cloud_storage::{
@@ -31,6 +33,8 @@ pub enum CloudArchivalReaderError {
     Storage(#[from] StorageError),
     #[error("walked back to genesis without finding a state snapshot")]
     NoSnapshotFound,
+    #[error("state header for shard {shard_id} carries no chunk, which cloud archival needs")]
+    NoChunkInStateSyncHeader { shard_id: ShardId },
     #[error("no block below {start_height}, which must be above the first archived block")]
     NoAnchorBelow { start_height: BlockHeight },
     #[error("no state root for shard {shard_uid} under block {block_hash}")]
@@ -110,8 +114,8 @@ pub(crate) struct BlockBatchPull {
     pub end_height: BlockHeight,
     /// The epoch opening inside the batch.
     pub opening_epoch_id: Option<EpochId>,
-    /// The last block written, absent when none was.
-    pub last_present_block_hash: Option<CryptoHash>,
+    /// The blocks written, in height order.
+    pub block_hashes: Vec<CryptoHash>,
 }
 
 /// The last block of an epoch.
@@ -123,7 +127,8 @@ struct EpochEnd {
 
 /// Downloads the batch containing `start_height` and writes its block rows from there
 /// to the batch's end in one commit. When an epoch ends inside the batch, the epoch
-/// starting after it is pulled too.
+/// starting after it is pulled too. Then writes the blocks' epoch info aggregator rows in
+/// a second commit.
 pub(crate) async fn pull_block_batch(
     store: &Store,
     cloud_storage: &CloudStorage,
@@ -131,7 +136,7 @@ pub(crate) async fn pull_block_batch(
     start_height: BlockHeight,
 ) -> Result<BlockBatchPull, CloudArchivalReaderError> {
     let block_batch = cloud_storage.get_block_batch_for_height(start_height).await?;
-    let mut last_present_block_hash = None;
+    let mut block_hashes = Vec::new();
     let mut epoch_end: Option<EpochEnd> = None;
     let mut update = store.store_update();
     for block_height in start_height..=block_batch.end_height() {
@@ -139,7 +144,7 @@ pub(crate) async fn pull_block_batch(
             continue;
         };
         save_block_data(&mut update, block_data);
-        last_present_block_hash = Some(*block_data.block().header().hash());
+        block_hashes.push(*block_data.block().header().hash());
         if epoch_end.is_none()
             && epoch_manager.is_next_block_in_next_epoch(block_data.block_info())?
         {
@@ -153,13 +158,41 @@ pub(crate) async fn pull_block_batch(
     if let Some(epoch_end) = &epoch_end {
         pull_epoch_data(store, cloud_storage, &epoch_end.next_epoch_id).await?;
     }
+    // The rows are computed from the `BlockInfo` and `EpochInfo` committed above.
+    // TODO(cloud_archival): the recent reader has no gc, so it keeps the row of every block,
+    // but the `validators` endpoint reads only the head's row. A reader gc can delete the
+    // older rows.
+    let mut update = store.store_update();
+    epoch_manager.set_aggregated_epoch_stats_for_stored_blocks(
+        &mut update.epoch_store_update(),
+        blocks_with_aggregator_rows(store, epoch_manager, &block_hashes)?,
+    )?;
+    update.commit();
     let opening_epoch_id =
         epoch_end.filter(|end| end.height < block_batch.end_height()).map(|end| end.next_epoch_id);
-    Ok(BlockBatchPull {
-        end_height: block_batch.end_height(),
-        opening_epoch_id,
-        last_present_block_hash,
-    })
+    Ok(BlockBatchPull { end_height: block_batch.end_height(), opening_epoch_id, block_hashes })
+}
+
+/// Tail of `block_hashes` that gets epoch info aggregator rows. All of it when the first
+/// block's parent has a row, otherwise from the first epoch start on (empty without one).
+fn blocks_with_aggregator_rows<'a>(
+    store: &Store,
+    epoch_manager: &dyn EpochManagerAdapter,
+    block_hashes: &'a [CryptoHash],
+) -> Result<&'a [CryptoHash], EpochError> {
+    let Some(first_block_hash) = block_hashes.first() else {
+        return Ok(&[]);
+    };
+    let first_parent_hash = *epoch_manager.get_block_info(first_block_hash)?.prev_hash();
+    if store.exists(DBCol::AggregatedEpochStats, first_parent_hash.as_ref()) {
+        return Ok(block_hashes);
+    }
+    for (index, block_hash) in block_hashes.iter().enumerate() {
+        if epoch_manager.get_block_info(block_hash)?.epoch_first_block() == block_hash {
+            return Ok(&block_hashes[index..]);
+        }
+    }
+    Ok(&[])
 }
 
 /// Downloads `shard_uid`'s batch for the window `from_height` falls in and writes the
@@ -196,7 +229,7 @@ pub(crate) async fn pull_shard_batch(
     let mut update = store.store_update();
     for height in start_height..=shard_batch.end_height() {
         if let Some(shard_data) = shard_batch.get_data_at_height(height) {
-            save_shard_data(&mut update, shard_uid, shard_data);
+            save_shard_data(&mut update, shard_uid, height, shard_data);
         }
     }
     update.commit();
@@ -214,6 +247,7 @@ pub(crate) fn apply_batch_state_changes(
 ) -> Result<CryptoHash, CloudArchivalReaderError> {
     let start_height = from_height.max(shard_batch.start_height());
     let mut update = BatchTrieUpdate::new(tries, shard_uid, state_root);
+    update.read_ahead(&batch_trie_keys(shard_batch, start_height));
     for height in start_height..=shard_batch.end_height() {
         let Some(shard_data) = shard_batch.get_data_at_height(height) else {
             continue;
@@ -232,6 +266,33 @@ pub(crate) fn apply_batch_state_changes(
     // TODO(cloud_archival): consider one commit per window, so a retry refcounts once.
     update.commit();
     Ok(state_root)
+}
+
+/// The distinct trie keys `shard_batch` changes at or above `start_height`, each with
+/// whether some height leaves it deleted.
+fn batch_trie_keys(shard_batch: &ShardBatch, start_height: BlockHeight) -> Vec<ChangedKey> {
+    let mut keys = HashMap::new();
+    for height in start_height..=shard_batch.end_height() {
+        let Some(shard_data) = shard_batch.get_data_at_height(height) else {
+            continue;
+        };
+        add_trie_keys(&mut keys, shard_data.state_changes());
+    }
+    let mut changed_keys = Vec::new();
+    for (trie_key, deleted) in keys {
+        changed_keys.push(ChangedKey { trie_key, deleted });
+    }
+    changed_keys
+}
+
+/// Adds one height's changed keys to `keys`, flagging a key whose value the height leaves
+/// deleted.
+fn add_trie_keys(keys: &mut HashMap<Vec<u8>, bool>, state_changes: &[RawStateChangesWithTrieKey]) {
+    for change in state_changes {
+        // The last change is the value the height leaves, which is the one `apply` writes.
+        let deleted = change.changes.last().is_some_and(|last| last.data.is_none());
+        *keys.entry(change.trie_key.to_vec()).or_insert(false) |= deleted;
+    }
 }
 
 /// The state root `shard_uid` stands at under `block_hash`, which is the root the height
@@ -308,6 +369,8 @@ pub(crate) fn save_epoch_data(update: &mut StoreUpdate, epoch_data: &EpochData) 
 pub(crate) fn save_shard_data(
     update: &mut StoreUpdate,
     shard_uid: ShardUId,
+    // The height of the block `shard_data` belongs to, which includes its new chunk.
+    height: BlockHeight,
     shard_data: &ShardData,
 ) {
     let block_hash = shard_data.block_hash();
@@ -324,7 +387,7 @@ pub(crate) fn save_shard_data(
         update.trie_store_update().set_state_changes(row_key, changes);
     }
     if let Some(new_chunk) = shard_data.new_chunk() {
-        save_new_chunk_data(update, block_hash, shard_id, new_chunk);
+        save_new_chunk_data(update, block_hash, height, shard_id, new_chunk);
     }
 }
 
@@ -332,6 +395,8 @@ pub(crate) fn save_shard_data(
 fn save_new_chunk_data(
     update: &mut StoreUpdate,
     block_hash: &CryptoHash,
+    // The height of block `block_hash`.
+    height: BlockHeight,
     shard_id: ShardId,
     new_chunk: &NewChunkData,
 ) {
@@ -351,6 +416,8 @@ fn save_new_chunk_data(
         shard_id,
         new_chunk.transaction_result_for_block(),
     );
+    let external_calls = external_calls_with_outcome(new_chunk, height);
+    chain_store_update.set_external_call_hashes(block_hash, &external_calls);
     // TODO(cloud_archival): address the rc columns a re-pull counts twice, in case we
     // need gc at the reader.
     for transaction in chunk.to_transactions() {
@@ -361,6 +428,25 @@ fn save_new_chunk_data(
         let bytes = borsh::to_vec(receipt).expect("borsh cannot fail");
         update.increment_refcount(DBCol::Receipts, receipt.get_hash().as_ref(), &bytes);
     }
+}
+
+/// The unique id and the transaction hash of each external call in `new_chunk` that has an
+/// outcome, for the chunk included in the block at `height`.
+fn external_calls_with_outcome(
+    new_chunk: &NewChunkData,
+    height: BlockHeight,
+) -> Vec<(CryptoHash, CryptoHash)> {
+    let transactions = new_chunk.chunk().to_transactions();
+    let outcome_ids = new_chunk.transaction_result_for_block().iter().map(|(id, _)| *id);
+    let mut external_calls = Vec::new();
+    for (tx, id) in
+        transactions.iter().zip(chunk_transaction_outcome_ids(transactions, height, outcome_ids))
+    {
+        if let (Some(call), Some(id)) = (tx.as_unsigned(), id) {
+            external_calls.push((id, *call.hash()));
+        }
+    }
+    external_calls
 }
 
 /// First present block below `height`. Errors if no such block exists in cloud
@@ -409,7 +495,12 @@ pub async fn find_snapshot_at_or_before(
             // `height` below that block is served by the epoch under this one.
             // TODO(cloud_archival): stop here for a shard a resharding added, which is
             // reached by walking the recorded inverse changes down instead.
-            if header.chunk_height_included() <= height {
+            // TODO(spice): a spice header carries no chunk, and its snapshot sits at the
+            // sync block itself rather than at a chunk's height_included.
+            let chunk_height_included = header
+                .chunk_height_included()
+                .ok_or(CloudArchivalReaderError::NoChunkInStateSyncHeader { shard_id })?;
+            if chunk_height_included <= height {
                 return Ok((epoch_height, epoch_id));
             }
         }
@@ -444,4 +535,47 @@ pub(crate) async fn pull_epoch_data(
         "pulled epoch data"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add_trie_keys;
+    use near_primitives::trie_key::TrieKey;
+    use near_primitives::types::{
+        AccountId, RawStateChange, RawStateChangesWithTrieKey, StateChangeCause,
+    };
+    use std::collections::HashMap;
+
+    fn changed_key(index: u8, values: &[Option<u8>]) -> RawStateChangesWithTrieKey {
+        let account_id: AccountId = "test.near".parse().unwrap();
+        let mut changes = Vec::new();
+        for value in values {
+            let data = value.map(|value| vec![value]);
+            changes.push(RawStateChange { cause: StateChangeCause::InitialState, data });
+        }
+        RawStateChangesWithTrieKey {
+            trie_key: TrieKey::ContractData { account_id, key: vec![index] },
+            changes,
+        }
+    }
+
+    /// A key is flagged once a height leaves it deleted, whatever later heights do, and not
+    /// when a height deletes it and sets it again.
+    #[test]
+    fn test_add_trie_keys_flags_keys_a_height_leaves_deleted() {
+        let mut keys = HashMap::new();
+        add_trie_keys(
+            &mut keys,
+            &[
+                changed_key(0, &[None]),
+                changed_key(1, &[None, Some(1)]),
+                changed_key(2, &[Some(2)]),
+            ],
+        );
+        add_trie_keys(&mut keys, &[changed_key(0, &[Some(0)]), changed_key(2, &[Some(3)])]);
+
+        let key = |index| changed_key(index, &[]).trie_key.to_vec();
+        let expected = HashMap::from([(key(0), true), (key(1), false), (key(2), false)]);
+        assert_eq!(keys, expected);
+    }
 }

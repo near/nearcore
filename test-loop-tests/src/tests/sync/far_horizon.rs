@@ -18,7 +18,10 @@ use super::util::{
     track_sync_status, verify_balances_on_synced_node,
 };
 use crate::setup::builder::TestLoopBuilder;
+use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::utils::account::create_account_id;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::transactions::{execute_money_transfers, get_shared_block_hash, make_accounts};
 use near_async::messaging::Handler;
 use near_async::time::Duration;
@@ -28,7 +31,6 @@ use near_o11y::testonly::init_test_logger;
 use near_primitives::test_utils::{create_test_signer, create_user_test_signer};
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{AccountId, Balance, BlockId, BlockReference};
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 
 // Scenario: A fresh node starts with only genesis data while the network is
 // 5+ epochs ahead. The node must go through the complete far-horizon sync
@@ -46,8 +48,6 @@ use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 //   - New node runs for 2+ additional epochs after catch-up
 //   - Account balances match source validator
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_far_horizon_full_pipeline() {
     init_test_logger();
 
@@ -81,6 +81,8 @@ fn test_far_horizon_full_pipeline() {
 
     assert_far_horizon_sync_sequence(&sync_history.borrow());
     verify_balances_on_synced_node(&env.test_loop.data, &env.node_datas, new_node_idx, &accounts);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: After a fresh node catches up via far-horizon sync, a second
@@ -100,8 +102,6 @@ fn test_far_horizon_full_pipeline() {
 //   - new_node1 syncs despite new_node0 lacking old headers (epoch-synced)
 //   - Account balances match source validator on both nodes
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_far_horizon_chained_epoch_sync() {
     init_test_logger();
 
@@ -153,6 +153,8 @@ fn test_far_horizon_chained_epoch_sync() {
 
     env.node_runner(new_node1_idx).run_for_number_of_blocks(3 * epoch_length as usize);
     verify_balances_on_synced_node(&env.test_loop.data, &env.node_datas, new_node1_idx, &accounts);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: A non-genesis node (one that has progressed past genesis) falls
@@ -172,8 +174,6 @@ fn test_far_horizon_chained_epoch_sync() {
 //   - Node 0 detects it is stale, triggers EpochSyncDataReset, and gets denylisted
 //   - Node 0's head remains near the kill height (did not sync)
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_far_horizon_stale_node_shutdown() {
     init_test_logger();
 
@@ -202,6 +202,8 @@ fn test_far_horizon_stale_node_shutdown() {
         env.test_loop.is_denylisted(&restart_id),
         "stale node should have been denylisted via EpochSyncDataReset shutdown signal"
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: Same as above, but only one epoch past the horizon. The epoch sync
@@ -212,8 +214,6 @@ fn test_far_horizon_stale_node_shutdown() {
 // Assertions:
 //   - The restarted node is still denylisted via EpochSyncDataReset
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_far_horizon_stale_node_shutdown_one_epoch_past_horizon() {
     init_test_logger();
 
@@ -237,6 +237,8 @@ fn test_far_horizon_stale_node_shutdown_one_epoch_past_horizon() {
         env.test_loop.is_denylisted(&restart_id),
         "a node one epoch past the horizon should still reset its store"
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: An archival node that falls behind the network should NOT use
@@ -259,8 +261,6 @@ fn test_far_horizon_stale_node_shutdown_one_epoch_past_horizon() {
 //   - Sync status sequence does NOT include "EpochSync"
 //   - Near-horizon status sequence (BlockSync only)
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_far_horizon_archival_skips_epoch_sync() {
     init_test_logger();
 
@@ -315,6 +315,8 @@ fn test_far_horizon_archival_skips_epoch_sync() {
         result.is_ok(),
         "archival node should have block at height {early_height} via split store"
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: A fresh node doing far-horizon sync is killed mid-header-sync
@@ -330,8 +332,6 @@ fn test_far_horizon_archival_skips_epoch_sync() {
 // Assertions:
 //   - Restarted node catches up to network tip
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_far_horizon_restart_during_header_sync() {
     init_test_logger();
 
@@ -352,6 +352,9 @@ fn test_far_horizon_restart_during_header_sync() {
         .node_state_builder()
         .account_id(&new_account)
         .config_modifier(|config| {
+            // TODO(spice-test): track a shard, so the execution checks cover this node. The test
+            // network delivers spice data over direct links only, so with a single peer this node
+            // misses the other producers' receipt proofs and stops executing.
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
         })
         .build();
@@ -386,6 +389,8 @@ fn test_far_horizon_restart_during_header_sync() {
     let expected =
         vec!["AwaitingPeers", "NoSync", "HeaderSync", "StateSync", "BlockSync", "NoSync"];
     assert_eq!(*history.borrow(), expected, "unexpected restart recovery sync sequence");
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: A fresh node doing far-horizon sync is killed mid-state-sync
@@ -401,8 +406,6 @@ fn test_far_horizon_restart_during_header_sync() {
 // Assertions:
 //   - Restarted node catches up to network tip
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_far_horizon_restart_during_state_sync() {
     init_test_logger();
 
@@ -423,6 +426,9 @@ fn test_far_horizon_restart_during_state_sync() {
         .node_state_builder()
         .account_id(&new_account)
         .config_modifier(|config| {
+            // TODO(spice-test): track a shard, so the execution checks cover this node. The test
+            // network delivers spice data over direct links only, so with a single peer this node
+            // misses the other producers' receipt proofs and stops executing.
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
         })
         .build();
@@ -448,12 +454,10 @@ fn test_far_horizon_restart_during_state_sync() {
     // Headers were fully synced before kill, so HeaderSync completes instantly
     // (not observable as a distinct status) and the node enters StateSync directly.
     // With ContinuousEpochSync the node catches up fully and reaches NoSync.
-    let expected = if ProtocolFeature::ContinuousEpochSync.enabled(PROTOCOL_VERSION) {
-        vec!["AwaitingPeers", "NoSync", "StateSync", "BlockSync", "NoSync"]
-    } else {
-        vec!["AwaitingPeers", "NoSync", "StateSync", "BlockSync"]
-    };
+    let expected = vec!["AwaitingPeers", "NoSync", "StateSync", "BlockSync", "NoSync"];
     assert_eq!(*history.borrow(), expected, "unexpected restart recovery sync sequence");
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: A fresh node doing far-horizon sync is killed mid-block-sync
@@ -469,8 +473,6 @@ fn test_far_horizon_restart_during_state_sync() {
 // Assertions:
 //   - Restarted node catches up to network tip
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_far_horizon_restart_during_block_sync() {
     init_test_logger();
 
@@ -491,6 +493,9 @@ fn test_far_horizon_restart_during_block_sync() {
         .node_state_builder()
         .account_id(&new_account)
         .config_modifier(|config| {
+            // TODO(spice-test): track a shard, so the execution checks cover this node. The test
+            // network delivers spice data over direct links only, so with a single peer this node
+            // misses the other producers' receipt proofs and stops executing.
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
         })
         .build();
@@ -513,6 +518,8 @@ fn test_far_horizon_restart_during_block_sync() {
     restrict_to_single_peer(&env.shared_state, &env.node_datas, restarted_idx, 0);
 
     run_until_synced(&mut env.test_loop, &env.node_datas, restarted_idx, 0);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: A fresh node doing far-horizon sync is killed mid-state-sync
@@ -535,8 +542,6 @@ fn test_far_horizon_restart_during_block_sync() {
 // Assertions:
 //   - Restarted node is denylisted (data reset triggered)
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_far_horizon_restart_after_long_downtime() {
     init_test_logger();
 
@@ -592,6 +597,8 @@ fn test_far_horizon_restart_after_long_downtime() {
         env.test_loop.is_denylisted(restart_id),
         "node should have been denylisted via EpochSyncDataReset after long downtime"
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: Before a fresh node joins, some accounts submit staking
@@ -614,8 +621,6 @@ fn test_far_horizon_restart_after_long_downtime() {
 //   - Account balances match source validator (including staking accounts)
 //   - Full far-horizon sync status sequence
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_far_horizon_staking_state() {
     init_test_logger();
 
@@ -675,6 +680,9 @@ fn test_far_horizon_staking_state() {
     // accounts don't meet the validator seat price and their locked balance
     // returns to 0 at the epoch boundary.
     verify_balances_on_synced_node(&env.test_loop.data, &env.node_datas, new_node_idx, &accounts);
+    // TODO(spice-test): the test network delivers spice data over direct links only, so with a
+    // single peer this node misses the other producers' receipt proofs and stops executing.
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: While a fresh node is actively syncing through the far-horizon
@@ -695,8 +703,6 @@ fn test_far_horizon_staking_state() {
 //   - Sync status sequence is correct
 //   - At least some txs were injected (counter > 0)
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_far_horizon_tx_during_sync() {
     init_test_logger();
 
@@ -717,6 +723,9 @@ fn test_far_horizon_tx_during_sync() {
         .node_state_builder()
         .account_id(&new_account)
         .config_modifier(|config| {
+            // TODO(spice-test): track a shard, so the execution checks cover this node. The test
+            // network delivers spice data over direct links only, so with a single peer this node
+            // misses the other producers' receipt proofs and stops executing.
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
         })
         .build();
@@ -768,17 +777,19 @@ fn test_far_horizon_tx_during_sync() {
     env.node_runner(new_node_idx).run_for_number_of_blocks(2 * epoch_length as usize);
     assert_far_horizon_sync_sequence(&sync_history.borrow());
     assert!(tx_counter > 0, "expected at least some txs to be injected during sync");
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: A fresh node enters StateSync but state part downloads always
-// fail (an override handler drops StateRequestPart messages). The chain
+// fail (a network rule drops StateRequestPart messages). The chain
 // advances to a new epoch, making the sync hash stale. The node should
 // detect this and trigger recovery.
 //
 // Setup:
 //   - 4 validators, epoch_length=10, 4 shards
 //   - Network runs past the epoch sync horizon
-//   - Add a fresh node, install override handler that drops state part requests
+//   - Add a fresh node, add a network rule that drops state part requests
 //   - Node enters StateSync (parts blocked), record the sync hash
 //   - Advance the chain until validators have a different sync hash
 //
@@ -790,9 +801,8 @@ fn test_far_horizon_tx_during_sync() {
 #[test]
 #[cfg(feature = "test_features")]
 fn test_far_horizon_stale_sync_hash_detection() {
-    use crate::setup::peer_manager_actor::HandlerResult;
     use near_client::sync::state::sync_hash_stale_above_height;
-    use near_network::types::{NetworkRequests, NetworkResponses};
+    use near_network::types::NetworkRequests;
 
     init_test_logger();
 
@@ -820,14 +830,9 @@ fn test_far_horizon_stale_sync_hash_detection() {
     let new_node_idx = env.add_node("new_node", node_state);
 
     // Drop state part requests so state sync never completes.
-    env.node_datas[new_node_idx].register_override_handler(&mut env.test_loop.data, |request| {
-        match &request {
-            NetworkRequests::StateRequestPart { .. } => {
-                HandlerResult::Handled(NetworkResponses::NoResponse)
-            }
-            _ => HandlerResult::Unhandled(request),
-        }
-    });
+    env.node_network(new_node_idx).drop_messages(NetworkRequestsMatcher::new(|request| {
+        matches!(request, NetworkRequests::StateRequestPart { .. })
+    }));
 
     // Run until new node enters StateSync and record its sync hash.
     let mut node_sync_hash = None;
@@ -870,6 +875,8 @@ fn test_far_horizon_stale_sync_hash_detection() {
         validator_height > expected_threshold,
         "validator height {validator_height} should exceed threshold {expected_threshold}",
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: a far-behind node finishes state sync while it has not verified any peer at a
@@ -886,8 +893,6 @@ fn test_far_horizon_stale_sync_hash_detection() {
 //
 // The node must still reach the tip through a single uninterrupted BlockSync.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_far_horizon_block_sync_without_verified_peer_above_head() {
     init_test_logger();
 
@@ -917,14 +922,19 @@ fn test_far_horizon_block_sync_without_verified_peer_above_head() {
     // The chain is already well past `far_horizon_height` by now, so take the window from
     // where it actually is: the node syncs and catches up within the next couple of epochs.
     let tip = env.node(0).head().height;
-    env.shared_state
-        .network_shared_state
-        .suppress_block_delivery(&new_account, tip..tip + 2 * epoch_length);
+    let suppressed = env
+        .node_network_for_account(&new_account)
+        .drop_incoming(NetworkRequestsMatcher::block_broadcasts(tip..tip + 2 * epoch_length));
 
     let sync_history = track_sync_status(&mut env.test_loop, &env.node_datas, new_node_idx);
     run_until_synced(&mut env.test_loop, &env.node_datas, new_node_idx, 0);
 
-    let suppressed = env.shared_state.network_shared_state.suppressed_block_count(&new_account);
-    assert!(suppressed > 0, "height window {tip}..{} covered no broadcast", tip + 2 * epoch_length);
+    assert!(
+        suppressed.matched() > 0,
+        "height window {tip}..{} covered no broadcast",
+        tip + 2 * epoch_length
+    );
     assert_far_horizon_sync_sequence(&sync_history.borrow());
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }

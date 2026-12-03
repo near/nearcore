@@ -1,7 +1,9 @@
 use super::*;
+use crate::config::DecodeMemoryLimits;
 use crate::network_protocol::PeersResponse;
 use crate::network_protocol::testonly as data;
 use crate::network_protocol::{RoutedMessage, RoutedMessageBody};
+use crate::testonly::Rng as TestRng;
 use crate::testonly::make_rng;
 use crate::types::{Disconnect, HandshakeFailureReason, PeerMessage};
 use crate::types::{PartialEncodedChunkRequestMsg, PartialEncodedChunkResponseMsg};
@@ -54,9 +56,197 @@ fn bad_account_data_size() {
         },
         account_key: signer.public_key(),
         version: rng.r#gen(),
-        timestamp: clock.now_utc(),
+        timestamp: to_unix_nanos(clock.now_utc()),
     };
-    assert!(ad.sign(&signer.into()).is_err());
+    let signer = signer.into();
+    for encoding in ENCODINGS {
+        assert!(ad.clone().sign(&signer, encoding).is_err());
+    }
+}
+
+const ENCODINGS: [Encoding; 2] = [Encoding::Proto, Encoding::Borsh];
+
+/// Accepts structs signed in either encoding.
+const ACCEPT_BOTH: NetworkTransitionConfig = NetworkTransitionConfig::RELEASE_2_15;
+
+/// Makes an `OwnedAccount` of a new validator, signed using `encoding`.
+fn make_signed_owned_account(
+    rng: &mut TestRng,
+    clock: &time::Clock,
+    peer_id: PeerId,
+    encoding: Encoding,
+) -> SignedOwnedAccount {
+    let signer = data::make_validator_signer(rng);
+    OwnedAccount {
+        account_key: signer.public_key(),
+        peer_id,
+        timestamp: to_unix_nanos(clock.now_utc()),
+    }
+    .sign(&signer, encoding)
+}
+
+/// Messages with signed structs survive a round trip, whichever encoding was used to sign the
+/// structs. Borsh-signed structs are sent only in borsh-encoded messages.
+#[test]
+fn serialize_deserialize_signed_structs() {
+    let mut rng = make_rng(39521947542);
+    let mut clock = time::FakeClock::default();
+    let chain = data::Chain::make(&mut clock, &mut rng, 12);
+    for signed_encoding in ENCODINGS {
+        let mut handshake = data::make_handshake(&mut rng, &chain);
+        let owned_account = make_signed_owned_account(
+            &mut rng,
+            &clock.clock(),
+            handshake.sender_peer_id.clone(),
+            signed_encoding,
+        );
+        assert_eq!(owned_account.encoding(), signed_encoding);
+        owned_account.verify(&ACCEPT_BOTH).unwrap();
+        handshake.owned_account = Some(owned_account);
+
+        let accounts_data = (0..4)
+            .map(|_| {
+                Arc::new(data::make_signed_account_data(&mut rng, &clock.clock(), signed_encoding))
+            })
+            .collect::<Vec<_>>();
+        for d in &accounts_data {
+            assert_eq!(d.encoding(), signed_encoding);
+            d.verify(&ACCEPT_BOTH).unwrap();
+        }
+
+        let msgs = [
+            PeerMessage::Tier1Handshake(handshake),
+            PeerMessage::SyncAccountsData(SyncAccountsData {
+                accounts_data,
+                incremental: true,
+                requesting_full_sync: true,
+            }),
+        ];
+        for encoding in ENCODINGS {
+            // Borsh-signed structs can't be expressed in protobuf messages, see
+            // `proto_omits_borsh_signed_account_data`.
+            if signed_encoding == Encoding::Borsh && encoding == Encoding::Proto {
+                continue;
+            }
+            for m in &msgs {
+                let (_, m2) = PeerMessage::deserialize_frames(&m.serialize_with_encoding(encoding))
+                    .with_context(|| {
+                        format!("{m}, encoding={encoding:?}, signed={signed_encoding:?}")
+                    })
+                    .unwrap();
+                assert_eq!(*m, m2);
+                // The signed structs are still valid after the round trip.
+                match m2 {
+                    PeerMessage::Tier1Handshake(h) => {
+                        h.owned_account.unwrap().verify(&ACCEPT_BOTH).unwrap()
+                    }
+                    PeerMessage::SyncAccountsData(msg) => {
+                        for d in msg.accounts_data {
+                            d.verify(&ACCEPT_BOTH).unwrap();
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+/// AccountData signed over its borsh encoding can't be expressed in protobuf (and nodes which
+/// support only protobuf couldn't verify it anyway), so the protobuf encoding omits it.
+#[test]
+fn proto_omits_borsh_signed_account_data() {
+    let mut rng = make_rng(39521947542);
+    let clock = time::FakeClock::default();
+    let proto_signed =
+        Arc::new(data::make_signed_account_data(&mut rng, &clock.clock(), Encoding::Proto));
+    let borsh_signed =
+        Arc::new(data::make_signed_account_data(&mut rng, &clock.clock(), Encoding::Borsh));
+    let msg = PeerMessage::SyncAccountsData(SyncAccountsData {
+        accounts_data: vec![proto_signed.clone(), borsh_signed],
+        incremental: true,
+        requesting_full_sync: false,
+    });
+    let (_, got) =
+        PeerMessage::deserialize_frames(&msg.serialize_with_encoding(Encoding::Proto)).unwrap();
+    assert_eq!(
+        got,
+        PeerMessage::SyncAccountsData(SyncAccountsData {
+            accounts_data: vec![proto_signed],
+            incremental: true,
+            requesting_full_sync: false,
+        })
+    );
+}
+
+/// A protobuf-signed struct is sent together with the signed protobuf bytes, so verifying it
+/// checks that both match. A borsh-signed struct is verified against its borsh encoding,
+/// preceded by a signature differentiator.
+#[test]
+fn verify_signed_structs() {
+    let mut rng = make_rng(39521947542);
+    let clock = time::FakeClock::default();
+    for encoding in ENCODINGS {
+        let signed = data::make_signed_account_data(&mut rng, &clock.clock(), encoding);
+        signed.verify(&ACCEPT_BOTH).unwrap();
+        let got = SignedAccountData::try_from_slice(&borsh::to_vec(&signed).unwrap()).unwrap();
+        assert_eq!(got, signed);
+        got.verify(&ACCEPT_BOTH).unwrap();
+        // The signature covers the struct. In case of a protobuf signature, the signed bytes
+        // no longer match the changed struct.
+        let mut changed = signed;
+        changed.account_data.version += 1;
+        assert!(changed.verify(&ACCEPT_BOTH).is_err(), "{encoding:?}");
+
+        let peer_id = data::make_peer_id(&mut rng);
+        let signed = make_signed_owned_account(&mut rng, &clock.clock(), peer_id, encoding);
+        signed.verify(&ACCEPT_BOTH).unwrap();
+        let got = SignedOwnedAccount::try_from_slice(&borsh::to_vec(&signed).unwrap()).unwrap();
+        assert_eq!(got, signed);
+        got.verify(&ACCEPT_BOTH).unwrap();
+        let mut changed = signed;
+        changed.owned_account.timestamp += 1;
+        assert!(changed.verify(&ACCEPT_BOTH).is_err(), "{encoding:?}");
+    }
+
+    // A struct signed in an encoding which is not accepted is invalid.
+    let cases = [
+        (NetworkTransitionConfig::PROTOBUF_ONLY, true, false),
+        (NetworkTransitionConfig::RELEASE_2_15, true, true),
+        (NetworkTransitionConfig::RELEASE_2_16, true, true),
+        (NetworkTransitionConfig::RELEASE_2_17, false, true),
+    ];
+    for (transition, accepts_proto, accepts_borsh) in cases {
+        for (encoding, accepted) in
+            [(Encoding::Proto, accepts_proto), (Encoding::Borsh, accepts_borsh)]
+        {
+            let signed = data::make_signed_account_data(&mut rng, &clock.clock(), encoding);
+            assert_eq!(signed.verify(&transition).is_ok(), accepted, "{transition:?} {encoding:?}");
+            let peer_id = data::make_peer_id(&mut rng);
+            let signed = make_signed_owned_account(&mut rng, &clock.clock(), peer_id, encoding);
+            assert_eq!(signed.verify(&transition).is_ok(), accepted, "{transition:?} {encoding:?}");
+        }
+    }
+
+    // A signature can't be moved from one encoding to the other.
+    let signed = data::make_signed_account_data(&mut rng, &clock.clock(), Encoding::Proto);
+    let AccountKeySignature::Proto { signature, .. } = &signed.signature else { unreachable!() };
+    let mut moved = signed.clone();
+    moved.signature = AccountKeySignature::Borsh(signature.clone());
+    assert!(moved.verify(&ACCEPT_BOTH).is_err());
+
+    // The signature differentiator keeps a signature of the borsh encoding of the struct alone
+    // from being valid.
+    let signer = data::make_validator_signer(&mut rng);
+    let owned_account = OwnedAccount {
+        account_key: signer.public_key(),
+        peer_id: data::make_peer_id(&mut rng),
+        timestamp: to_unix_nanos(clock.now_utc()),
+    };
+    let signature = signer.sign_bytes(&borsh::to_vec(&owned_account).unwrap());
+    let signed =
+        SignedOwnedAccount { owned_account, signature: AccountKeySignature::Borsh(signature) };
+    assert!(signed.verify(&ACCEPT_BOTH).is_err());
 }
 
 #[test]
@@ -91,24 +281,26 @@ fn handshake_tracked_shards_too_many() {
 }
 
 #[test]
-fn serialize_deserialize_protobuf_only() {
-    let mut rng = make_rng(39521947542);
-    let mut clock = time::FakeClock::default();
-    let chain = data::Chain::make(&mut clock, &mut rng, 12);
-    let msgs = [
-        PeerMessage::Tier1Handshake(data::make_handshake(&mut rng, &chain)),
-        PeerMessage::SyncAccountsData(SyncAccountsData {
-            accounts_data: (0..4)
-                .map(|_| Arc::new(data::make_signed_account_data(&mut rng, &clock.clock())))
-                .collect(),
-            incremental: true,
-            requesting_full_sync: true,
-        }),
-    ];
-    for m in msgs {
-        let m2 = PeerMessage::deserialize(&m.serialize()).with_context(|| m.to_string()).unwrap();
-        assert_eq!(m, m2);
-    }
+fn trace_context_round_trips_span_context() {
+    use super::trace_context::TraceContext;
+    use opentelemetry::Context;
+    use opentelemetry::trace::{
+        SpanContext, SpanId, TraceContextExt as _, TraceFlags, TraceId, TraceState,
+    };
+
+    let span_context = SpanContext::new(
+        TraceId::from_bytes([1; 16]),
+        SpanId::from_bytes([2; 8]),
+        TraceFlags::SAMPLED,
+        true,
+        TraceState::default(),
+    );
+    let cx = Context::new().with_remote_span_context(span_context);
+    let trace_context = TraceContext::from_context(&cx).unwrap();
+    let extracted = trace_context.span_context();
+    assert_eq!(extracted.trace_id(), TraceId::from_bytes([1; 16]));
+    assert_eq!(extracted.span_id(), SpanId::from_bytes([2; 8]));
+    assert!(extracted.is_sampled());
 }
 
 #[test]
@@ -142,6 +334,7 @@ fn serialize_deserialize() -> anyhow::Result<()> {
         .into(),
     ));
     let msgs = [
+        PeerMessage::Tier1Handshake(data::make_handshake(&mut rng, &chain)),
         PeerMessage::Tier2Handshake(data::make_handshake(&mut rng, &chain)),
         PeerMessage::HandshakeFailure(
             data::make_peer_info(&mut rng),
@@ -171,20 +364,37 @@ fn serialize_deserialize() -> anyhow::Result<()> {
             part_or_header: PartOrHeader::Part { part_idx: 7 },
             body: StateRequestAckBody::WillRespond,
         }),
+        PeerMessage::SyncAccountsData(SyncAccountsData {
+            accounts_data: (0..4)
+                .map(|_| {
+                    Arc::new(data::make_signed_account_data(
+                        &mut rng,
+                        &clock.clock(),
+                        Encoding::Proto,
+                    ))
+                })
+                .collect(),
+            incremental: true,
+            requesting_full_sync: true,
+        }),
     ];
 
     // Check that serialize;deserialize = 1
-    for m in &msgs {
-        let m2 = PeerMessage::deserialize(&m.serialize()).with_context(|| m.to_string())?;
-        if *m != m2 {
-            bail!("deserialize(serialize({m}) = {m2}");
+    for encoding in [Encoding::Proto, Encoding::Borsh] {
+        for m in &msgs {
+            let frames = m.serialize_with_encoding(encoding);
+            let (_, m2) =
+                PeerMessage::deserialize_frames(&frames).with_context(|| m.to_string())?;
+            if *m != m2 {
+                bail!("deserialize(serialize({m}) = {m2}");
+            }
         }
     }
 
     // Test the unambiguous parsing argument described in
     // https://docs.google.com/document/d/1gCWmt9O-h_-5JDXIqbKxAaSS3Q9pryB1f9DDY1mMav4/edit#heading=h.x1awbr2acslb
     for m in &msgs {
-        let x = m.serialize();
+        let x = m.serialize_with_encoding(Encoding::Proto).body;
         assert!(x[0] >= 32, "serialize({})[0] = {:?}, want >= 32", m, x.get(0));
     }
 
@@ -205,18 +415,9 @@ fn deserialize_sync_routing_table_with_legacy_accounts() {
     };
     // Encoding of a legacy AnnounceAccount wrapper, whose field 1 held the borsh bytes.
     rtu.special_fields.mut_unknown_fields().add_length_delimited(2, vec![0x0a, 0x03, 1, 2, 3]);
-    let got = PeerMessage::deserialize(&proto_msg.write_to_bytes().unwrap()).unwrap();
+    let frames = PeerMessageFrames::proto(proto_msg.write_to_bytes().unwrap());
+    let (_, got) = PeerMessage::deserialize_frames(&frames).unwrap();
     assert_eq!(got, msg);
-}
-
-fn make_block_approval_message() -> RoutedMessage {
-    let mut rng = make_rng(19385389);
-    let signer = data::make_validator_signer(&mut rng);
-    let approval = Approval::new(CryptoHash::default(), 1, 1, &signer);
-    data::make_routed_message(
-        &mut rng,
-        TieredMessageBody::T1(Box::new(T1MessageBody::BlockApproval(approval))),
-    )
 }
 
 fn make_chunk_request_message() -> RoutedMessage {
@@ -230,56 +431,6 @@ fn make_chunk_request_message() -> RoutedMessage {
         })
         .into(),
     )
-}
-
-#[test]
-fn test_message_matching_hashes() {
-    let message_v3 = make_chunk_request_message();
-    let message_v1: RoutedMessage = message_v3.clone().msg_v1().into();
-    assert_eq!(message_v3.hash(), message_v1.hash());
-}
-
-/// Tests that messages get upgraded to V3 when a field that is not present in V1 is mutated.
-/// Also tests that RoutedMessageBody is upgraded to TieredMessageBody.
-#[test]
-fn test_upgrading_to_v3() {
-    let message_v3 = make_chunk_request_message();
-    let message_v1: RoutedMessage = message_v3.msg_v1().into();
-    let message_v2: RoutedMessage =
-        RoutedMessageV2 { msg: message_v1.clone().msg_v1(), created_at: None, num_hops: 0 }.into();
-
-    // Tier 2
-    let mut message = message_v1.clone();
-    assert!(matches!(message, RoutedMessage::V1(_)));
-    let _ = message.num_hops_mut();
-    assert!(matches!(message, RoutedMessage::V3(_)));
-
-    assert!(matches!(message_v1, RoutedMessage::V1(_)));
-    let body = message_v1.body_owned();
-    assert!(matches!(body, TieredMessageBody::T2(_)));
-
-    let mut message: RoutedMessage = message_v2.clone();
-    assert!(matches!(message, RoutedMessage::V2(_)));
-    let _ = message.num_hops_mut();
-    assert!(matches!(message, RoutedMessage::V3(_)));
-
-    assert!(matches!(message_v2, RoutedMessage::V2(_)));
-    let body = message_v2.body_owned();
-    assert!(matches!(body, TieredMessageBody::T2(_)));
-
-    // Tier 1
-    let message_v3 = make_block_approval_message();
-
-    let message_v1: RoutedMessage = message_v3.msg_v1().into();
-
-    let mut message = message_v1.clone();
-    assert!(matches!(message, RoutedMessage::V1(_)));
-    let _ = message.num_hops_mut();
-    assert!(matches!(message, RoutedMessage::V3(_)));
-
-    assert!(matches!(message_v1, RoutedMessage::V1(_)));
-    let body = message_v1.body_owned();
-    assert!(matches!(body, TieredMessageBody::T1(_)));
 }
 
 #[test]
@@ -303,19 +454,6 @@ fn test_body_conversion() {
     assert_eq!(routed_body, routed_body2);
 }
 
-#[cfg(not(feature = "nightly"))]
-#[test]
-fn test_t1_is_signed() {
-    let message = make_block_approval_message();
-    assert!(message.signature().is_some());
-}
-
-#[test]
-fn test_t2_is_signed() {
-    let message = make_chunk_request_message();
-    assert!(message.signature().is_some());
-}
-
 #[test]
 fn test_body_variant_granularity() {
     let message_v3 = make_chunk_request_message();
@@ -334,7 +472,7 @@ mod versioned_witness_tests {
     fn make_test_v1_witness() -> PartialEncodedStateWitness {
         let signer = create_test_signer("test_account");
         let prev_block_hash = CryptoHash::hash_bytes(b"prev_block");
-        let chunk_header = test_chunk_header(prev_block_hash, &signer, 0);
+        let chunk_header = test_chunk_header(prev_block_hash, &signer);
         PartialEncodedStateWitness::new(
             EpochId(CryptoHash::default()),
             chunk_header,
@@ -348,7 +486,7 @@ mod versioned_witness_tests {
     fn make_test_v2_witness() -> PartialEncodedStateWitnessV2 {
         let signer = create_test_signer("test_account");
         let prev_block_hash = CryptoHash::hash_bytes(b"prev_block");
-        let chunk_header = test_chunk_header(prev_block_hash, &signer, 0);
+        let chunk_header = test_chunk_header(prev_block_hash, &signer);
         PartialEncodedStateWitnessV2::new(
             EpochId(CryptoHash::default()),
             chunk_header,
@@ -617,4 +755,13 @@ fn snapshot_host_info_too_many_shards() {
         }
         other => panic!("expected TooManyShards, got: {other:?}"),
     }
+}
+
+#[test]
+fn default_decode_memory_limits() {
+    let limits = DecodeMemoryLimits::default();
+    assert_eq!(limits.low_bytes, 8 * MAX_SMALL_MESSAGE_SIZE);
+    assert_eq!(limits.medium_bytes, 8 * MAX_MEDIUM_MESSAGE_SIZE);
+    assert_eq!(limits.high_bytes, 8 * MAX_LARGE_MESSAGE_SIZE);
+    assert!(limits.high_bytes >= MAX_HUGE_MESSAGE_SIZE);
 }

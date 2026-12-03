@@ -116,8 +116,8 @@ impl ChunkTestFixture {
         let mock_grandparent_hash =
             if orphan_chunk { CryptoHash::hash_bytes(&[1]) } else { CryptoHash::default() };
 
-        // No ChunkProducers DB seeding needed: the fixture's height-1 chunks have
-        // no real grandparent, so anchored resolution falls back to the canonical sampler.
+        // No ChunkProducers DB row writing needed: the fixture's height-1 chunks have
+        // no real grandparent, so anchored resolution falls back to the plain sampler.
         let mock_shard_id = shard_layout.shard_ids().next().unwrap();
         let mock_epoch_id =
             epoch_manager.get_epoch_id_from_prev_block(&mock_ancestor_hash).unwrap();
@@ -181,7 +181,6 @@ impl ChunkTestFixture {
             None,
             &signer,
             &rs,
-            protocol_version,
         );
 
         let mock_encoded_chunk = mock_chunk.into_parts().1;
@@ -301,7 +300,6 @@ impl ChunkTestFixture {
             BandwidthRequests::empty(),
             None,
             &signer,
-            self.protocol_version,
         ));
         let encoded_chunk = EncodedShardChunk::V2(EncodedShardChunkV2 { header, content });
         let all_part_ords: Vec<u64> = (0..self.rs.total_shard_count()).map(|p| p as u64).collect();

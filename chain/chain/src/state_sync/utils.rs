@@ -1,8 +1,9 @@
+use crate::spice::core::{CertificationWindow, certification_window};
 use crate::types::BlockHeader;
 use crate::{Chain, ChainStoreAccess};
 use borsh::BorshDeserialize;
 use near_chain_primitives::error::Error;
-use near_primitives::block::Tip;
+use near_primitives::block::{Block, Tip};
 use near_primitives::hash::CryptoHash;
 use near_primitives::types::{BlockHeight, EpochHeight, EpochId};
 use near_store::adapter::StoreAdapter;
@@ -14,10 +15,10 @@ fn get_state_sync_new_chunks(store: &Store, block_hash: &CryptoHash) -> Option<V
     store.get_ser(DBCol::StateSyncNewChunks, block_hash.as_ref())
 }
 
-fn iter_state_sync_hashes_keys<'a>(
-    store: &'a Store,
-) -> impl Iterator<Item = Result<EpochId, std::io::Error>> + 'a {
-    store.iter(DBCol::StateSyncHashes).map(|(k, _v)| EpochId::try_from_slice(&k))
+fn iter_state_sync_hashes_keys<'a>(store: &'a Store) -> impl Iterator<Item = EpochId> + 'a {
+    store
+        .iter(DBCol::StateSyncHashes)
+        .map(|(k, _v)| EpochId::try_from_slice(&k).expect("borsh deserialization should not fail"))
 }
 
 /// Saves new chunk info and returns whether there are at least 2 chunks per shard in the epoch for header.prev_hash()
@@ -64,10 +65,9 @@ fn remove_old_epochs(
     store_update: &mut StoreUpdate,
     header: &BlockHeader,
     prev_header: &BlockHeader,
-) -> Result<(), Error> {
+) {
     let min_epoch_height_to_keep = cloud_head_epoch_height(store);
     for epoch_id in iter_state_sync_hashes_keys(store) {
-        let epoch_id = epoch_id?;
         if &epoch_id != header.epoch_id() && &epoch_id != prev_header.epoch_id() {
             if should_keep_sync_hash(store, &epoch_id, min_epoch_height_to_keep) {
                 continue;
@@ -75,7 +75,6 @@ fn remove_old_epochs(
             store_update.delete(DBCol::StateSyncHashes, epoch_id.as_ref());
         }
     }
-    Ok(())
 }
 
 /// Returns true if the sync hash for this epoch should be kept because the
@@ -100,21 +99,6 @@ fn cloud_head_epoch_height(store: &Store) -> Option<EpochHeight> {
     let block_info = store.epoch_store().get_block_info(&prev_epoch_end).ok()?;
     let epoch_info = store.epoch_store().get_epoch_info(block_info.epoch_id()).ok()?;
     Some(epoch_info.epoch_height())
-}
-
-/// Helper to turn DBNotFoundErr() into None. We might get DBNotFoundErr() in the case of epoch sync
-/// where we save individual headers without having all headers that belong to the epoch.
-fn maybe_get_block_header<T: ChainStoreAccess>(
-    chain_store: &T,
-    block_hash: &CryptoHash,
-) -> Result<Option<Arc<BlockHeader>>, Error> {
-    match chain_store.get_block_header(block_hash) {
-        Ok(block_header) => Ok(Some(block_header)),
-        // This might happen in the case of epoch sync where we save individual headers without having all
-        // headers that belong to the epoch.
-        Err(Error::DBNotFoundErr(_)) => Ok(None),
-        Err(e) => Err(e),
-    }
 }
 
 /// A shard's state at the sync block is reachable once the epoch holds this many new chunks
@@ -144,6 +128,70 @@ fn has_enough_new_chunks(store: &Store, block_hash: &CryptoHash) -> Option<bool>
     Some(every_shard_has_enough_new_chunks(&num_new_chunks))
 }
 
+/// The epoch's first block, walking back along the final chain from `last_final`, which must
+/// belong to `epoch_id`. `None` when a header on that walk is missing. The chain holds every
+/// header between a final block and the start of its epoch, so a missing one means the store
+/// is inconsistent.
+fn first_block_of_epoch<T: ChainStoreAccess>(
+    chain_store: &T,
+    last_final: Arc<BlockHeader>,
+    epoch_id: &EpochId,
+) -> Option<Arc<BlockHeader>> {
+    let mut first = last_final;
+    loop {
+        let Some(prev) = chain_store.get_block_header_if_exists(first.prev_hash()) else {
+            tracing::error!(
+                target: "state_sync",
+                ?epoch_id,
+                missing_header_hash = ?first.prev_hash(),
+                "header missing on the walk to the epoch's first block, no sync hash recorded",
+            );
+            return None;
+        };
+        if prev.epoch_id() != epoch_id || prev.height() == chain_store.get_genesis_height() {
+            return Some(first);
+        }
+        first = prev;
+    }
+}
+
+/// Records the epoch's first block as the sync hash, once it is final.
+///
+/// The non-spice rule below waits for two new chunks in every shard, because a chunk that is
+/// missing leaves that shard's state trailing the previous epoch, so an earlier block would
+/// not be a well-defined anchor for every shard. Spice blocks can miss chunks too, but the
+/// chunk executor applies every shard at every block and treats a missing chunk as an empty
+/// one - no transactions, incoming receipts still processed. So every shard advances at every
+/// height, and every (block, shard) gets an execution result that a later block certifies.
+/// That leaves nothing for the non-spice rule to protect against: the epoch's first block is
+/// the earliest well-defined anchor, and state sync no longer waits several blocks into the
+/// epoch. If spice ever stops executing missing chunks, this rule has to change with it.
+///
+/// Finality still matters: the sync hash must not move under a reorg, so the block is recorded
+/// only once `last_final_block` has reached this epoch.
+fn on_new_spice_header<T: ChainStoreAccess>(
+    chain_store: &T,
+    store_update: &mut StoreUpdate,
+    header: &BlockHeader,
+) {
+    let epoch_id = header.epoch_id();
+    let Some(last_final) = chain_store.get_block_header_if_exists(header.last_final_block()) else {
+        return;
+    };
+    if last_final.epoch_id() != epoch_id {
+        // Finality has not reached this epoch yet, so its first block is not final.
+        return;
+    }
+    if last_final.height() == chain_store.get_genesis_height() {
+        return;
+    }
+    let Some(first) = first_block_of_epoch(chain_store, last_final, epoch_id) else {
+        return;
+    };
+    store_update.set_ser(DBCol::StateSyncHashes, epoch_id.as_ref(), first.hash());
+    store_update.delete_all(DBCol::StateSyncNewChunks);
+}
+
 /// Save num new chunks info and store the state sync hash if it has been found. We store it only
 /// once it becomes final.
 /// This should only be called if DBCol::StateSyncHashes does not yet have an entry for header.epoch_id().
@@ -153,10 +201,14 @@ fn on_new_header<T: ChainStoreAccess>(
     chain_store: &T,
     store_update: &mut StoreUpdate,
     header: &BlockHeader,
-) -> Result<(), Error> {
+) {
+    if header.is_spice() {
+        return on_new_spice_header(chain_store, store_update, header);
+    }
+
     let done = save_epoch_new_chunks(chain_store, store_update, header);
     if !done {
-        return Ok(());
+        return;
     }
 
     // Now check if the sync hash is known and finalized. The sync hash is the block after the first block with at least 2
@@ -168,30 +220,30 @@ fn on_new_header<T: ChainStoreAccess>(
     let epoch_id = header.epoch_id();
     let last_final_hash = header.last_final_block();
 
-    let Some(mut sync) = maybe_get_block_header(chain_store, last_final_hash)? else {
-        return Ok(());
+    let Some(mut sync) = chain_store.get_block_header_if_exists(last_final_hash) else {
+        return;
     };
     loop {
-        let Some(sync_prev) = maybe_get_block_header(chain_store, sync.prev_hash())? else {
-            return Ok(());
+        let Some(sync_prev) = chain_store.get_block_header_if_exists(sync.prev_hash()) else {
+            return;
         };
         if sync_prev.epoch_id() != epoch_id
             || sync_prev.height() == chain_store.get_genesis_height()
         {
-            return Ok(());
+            return;
         }
         if has_enough_new_chunks(&chain_store.store(), sync_prev.hash()) != Some(true) {
-            return Ok(());
+            return;
         }
 
-        let Some(sync_prev_prev) = maybe_get_block_header(chain_store, sync_prev.prev_hash())?
+        let Some(sync_prev_prev) = chain_store.get_block_header_if_exists(sync_prev.prev_hash())
         else {
-            return Ok(());
+            return;
         };
         let Some(prev_prev_done) =
             has_enough_new_chunks(&chain_store.store(), sync_prev_prev.hash())
         else {
-            return Ok(());
+            return;
         };
 
         if !prev_prev_done {
@@ -199,7 +251,7 @@ fn on_new_header<T: ChainStoreAccess>(
             // valid sync block
             store_update.set_ser(DBCol::StateSyncHashes, epoch_id.as_ref(), sync.hash());
             store_update.delete_all(DBCol::StateSyncNewChunks);
-            return Ok(());
+            return;
         }
         sync = sync_prev;
     }
@@ -211,7 +263,8 @@ fn on_new_header<T: ChainStoreAccess>(
 ///
 /// Applies the same rule as `save_epoch_new_chunks`, counting from the epoch's first block to
 /// its last, and stops at the final head, above which a block can still be dropped. `None`
-/// while the chain cannot name the block yet.
+/// while the chain cannot name the block yet. Under spice the rule is just the epoch's first
+/// block, so the walk ends immediately.
 pub fn derive_epoch_sync_hash(
     chain_store: &ChainStoreAdapter,
     old_epoch_end: &CryptoHash,
@@ -222,6 +275,11 @@ pub fn derive_epoch_sync_hash(
     };
     let first_header = chain_store.get_block_header(&block_hash)?;
     let epoch_id = *first_header.epoch_id();
+    if first_header.is_spice() {
+        // Spice takes the epoch's first block, and `next_final_block` already held it to the
+        // final head. See `on_new_spice_header`.
+        return Ok(Some(block_hash));
+    }
     // The epoch's first block counts as none, whatever its own mask says, which is what
     // `on_new_epoch` stores for it.
     let mut num_new_chunks = vec![0u8; first_header.chunk_mask().len()];
@@ -263,30 +321,29 @@ pub(crate) fn update_sync_hashes<T: ChainStoreAccess>(
     chain_store: &T,
     store_update: &mut StoreUpdate,
     header: &BlockHeader,
-) -> Result<(), Error> {
+) {
     let sync_hash = chain_store.get_current_epoch_sync_hash(header.epoch_id());
     if sync_hash.is_some() || header.height() == chain_store.get_genesis_height() {
-        return Ok(());
+        return;
     }
 
-    let prev_header = match chain_store.get_block_header(header.prev_hash()) {
-        Ok(h) => h,
-        // During epoch sync, we save headers whose prev headers might not exist, so we just do nothing in this case.
-        // This means that we might not be able to state sync for this epoch, but for now this is not a problem.
-        Err(Error::DBNotFoundErr(_)) => return Ok(()),
-        Err(e) => return Err(e),
+    // During epoch sync, we save headers whose prev headers might not exist, so we just do nothing in this case.
+    // This means that we might not be able to state sync for this epoch, but for now this is not a problem.
+    let Some(prev_header) = chain_store.get_block_header_if_exists(header.prev_hash()) else {
+        return;
     };
 
     if prev_header.height() == chain_store.get_genesis_height() {
         on_new_epoch(store_update, header);
-        return Ok(());
+        return;
     }
     if prev_header.epoch_id() != header.epoch_id() {
         // Here we remove any sync hashes stored for old epochs after saving [0,...,0] in the StateSyncNewChunks
         // column for this block. This means we will no longer remember sync hashes for these old epochs, which
         // should be fine as we only care to state sync to (and provide state parts for) the latest state
         on_new_epoch(store_update, header);
-        return remove_old_epochs(&chain_store.store(), store_update, header, &prev_header);
+        remove_old_epochs(&chain_store.store(), store_update, header, &prev_header);
+        return;
     }
 
     on_new_header(chain_store, store_update, header)
@@ -343,6 +400,27 @@ impl Chain {
         Ok(self.chain_store.get_current_epoch_sync_hash(header.epoch_id()))
     }
 
+    /// Whether this node's header chain shows the chunks of the sync block `sync_hash` certified
+    /// by a final block.
+    ///
+    /// Always `true` without spice.
+    pub fn is_sync_block_certified_by_final_block(
+        &self,
+        sync_hash: &CryptoHash,
+    ) -> Result<bool, Error> {
+        let sync_header = self.get_block_header(sync_hash)?;
+        if !sync_header.is_spice() {
+            return Ok(true);
+        }
+        let header_head = self.get_block_header(&self.header_head()?.last_block_hash)?;
+
+        Ok(self.chain_store.get_block_header_if_exists(header_head.last_final_block()).is_some_and(
+            |last_final| {
+                last_final.prev_last_certified_block_epoch_id() == Some(sync_header.epoch_id())
+            },
+        ))
+    }
+
     /// Select the block hash we are using to sync state. It will sync with the state before applying the
     /// content of such block.
     pub fn find_sync_hash(&self) -> Result<Option<CryptoHash>, Error> {
@@ -371,12 +449,18 @@ impl Chain {
     ///
     ///  - set_state_finalize upon completing state sync
     ///  - collect_incoming_receipts_from_chunks when processing blocks after state sync
+    ///
+    /// Under spice it returns the certification window instead.
     pub fn get_extra_sync_block_hashes(&self, sync_prev_hash: &CryptoHash) -> Vec<CryptoHash> {
         // Get the sync prev block. It's possible that the block is not yet available.
         // It's ok because we will retry this method later.
         let Ok(sync_prev_block) = self.get_block(&sync_prev_hash) else {
             return vec![];
         };
+
+        if sync_prev_block.header().is_spice() {
+            return self.get_spice_certification_window_hashes(&sync_prev_block);
+        }
 
         let Some(min_height_included) = sync_prev_block.chunks().min_height_included() else {
             tracing::warn!(target: "sync", ?sync_prev_hash, "cannot find the min block height to sync from");
@@ -400,5 +484,25 @@ impl Chain {
             next_hash = *next_header.prev_hash();
         }
         extra_block_hashes
+    }
+
+    fn get_spice_certification_window_hashes(&self, sync_prev_block: &Block) -> Vec<CryptoHash> {
+        let window = certification_window(
+            &self.chain_store.store().chain_store(),
+            self.epoch_manager.as_ref(),
+            sync_prev_block.header().prev_hash(),
+        );
+        match window {
+            Ok(CertificationWindow::Complete(window)) => window,
+            // The missing body is downloaded next, and the next walk goes on past it.
+            Ok(CertificationWindow::MissingBody { mut known, missing }) => {
+                known.push(missing);
+                known
+            }
+            Err(err) => {
+                tracing::warn!(target: "sync", ?err, "cannot walk the spice certification window");
+                vec![]
+            }
+        }
     }
 }

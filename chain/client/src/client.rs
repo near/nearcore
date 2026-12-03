@@ -4,12 +4,12 @@
 
 use crate::chunk_distribution_network::{ChunkDistributionClient, ChunkDistributionNetwork};
 use crate::chunk_inclusion_tracker::ChunkInclusionTracker;
-#[cfg(feature = "test_features")]
 use crate::chunk_producer::AdvProduceChunksMode;
 use crate::chunk_producer::ChunkProducer;
 use crate::client_actor::ClientSenderForClient;
 use crate::debug::BlockProductionTracker;
 use crate::pending_transaction_queue::ShardedPendingTransactionQueue;
+use crate::spice::chunk_executor_actor::CatchupFinished;
 use crate::spice::timer::SpiceTimer;
 use crate::stateless_validation::chunk_endorsement::ChunkEndorsementTracker;
 use crate::stateless_validation::chunk_validation_actor::ChunkValidationSender;
@@ -29,8 +29,7 @@ use near_async::messaging::IntoAsyncSender;
 use near_async::messaging::{CanSend, Sender};
 use near_async::time::{Clock, Duration, Instant};
 use near_chain::chain::{
-    ApplyChunksDoneSender, BlockCatchUpRequest, BlockMissingChunks, BlocksCatchUpState,
-    VerifyBlockHashAndSignatureResult,
+    BlockCatchUpRequest, BlockMissingChunks, BlocksCatchUpState, VerifyBlockHashAndSignatureResult,
 };
 use near_chain::orphan::OrphanMissingChunks;
 use near_chain::resharding::types::ReshardingSender;
@@ -71,7 +70,9 @@ use near_primitives::sharding::{
     EncodedShardChunk, PartialEncodedChunk, ShardChunkHeader, ShardChunkWithEncoding,
     StateSyncInfo, StateSyncInfoV1,
 };
-use near_primitives::transaction::{SignedTransaction, TransactionEnvelope, ValidatedTransaction};
+use near_primitives::transaction::{
+    SignedTransaction, TransactionEnvelope, ValidatedTransactionEnvelope,
+};
 use near_primitives::types::{AccountId, ApprovalStake, BlockHeight, EpochId, NumBlocks};
 use near_primitives::unwrap_or_return;
 use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
@@ -94,7 +95,6 @@ pub const EPOCH_START_INFO_BLOCKS: u64 = 500;
 
 /// Defines whether in case of adversarial block production invalid blocks can
 /// be produced.
-#[cfg(feature = "test_features")]
 #[derive(PartialEq, Eq)]
 pub enum AdvProduceBlocksMode {
     All,
@@ -115,7 +115,6 @@ pub struct CatchupState {
 pub struct Client {
     /// Adversarial controls - should be enabled only to test disruptive
     /// behavior on chain.
-    #[cfg(feature = "test_features")]
     pub adv_produce_blocks: Option<AdvProduceBlocksMode>,
 
     /// Fast Forward accrued delta height used to calculate fast forwarded timestamps for each block.
@@ -149,7 +148,7 @@ pub struct Client {
     state_sync_future_spawner: Arc<dyn FutureSpawner>,
     /// Sender for catchup state sync requests.
     chain_sender_for_state_sync: ChainSenderForStateSync,
-    // Sender to be able to send a message to myself.
+    /// Sender to be able to send a message to myself.
     pub myself_sender: ClientSenderForClient,
     /// Blocks that have been re-broadcast recently. They should not be broadcast again.
     rebroadcasted_blocks: lru::LruCache<CryptoHash, ()>,
@@ -175,7 +174,7 @@ pub struct Client {
     pub chunk_endorsement_tracker: Arc<ChunkEndorsementTracker>,
     /// Adapter to send request to partial_witness_actor to distribute state witness.
     pub partial_witness_adapter: PartialWitnessSenderForClient,
-    // Optional value used for the Chunk Distribution Network Feature.
+    /// Optional value used for the Chunk Distribution Network Feature.
     chunk_distribution_network: Option<ChunkDistributionNetwork>,
     /// Upgrade schedule which determines when the client starts voting for new protocol versions.
     upgrade_schedule: ProtocolUpgradeVotingSchedule,
@@ -210,6 +209,7 @@ impl Client {
             .config
             .produce_chunk_add_transactions_time_limit
             .update(update_client_config.produce_chunk_add_transactions_time_limit);
+        is_updated |= self.config.ecc_time_share.update(update_client_config.ecc_time_share);
         is_updated |= self
             .config
             .block_production_tracking_delay
@@ -285,8 +285,6 @@ impl Client {
 pub struct AsyncComputationMultiSpawner {
     /// Spawner to run 'apply chunks' tasks (see `ApplyChunksSpawner` for default)
     apply_chunks: ApplyChunksSpawner,
-    /// Spawner to run 'epoch sync' tasks (defaults to `RayonAsyncComputationSpawner`)
-    epoch_sync: Arc<dyn AsyncComputationSpawner>,
     /// Spawner to run 'prepare transactions' tasks (defaults to `RayonAsyncComputationSpawner`)
     prepare_transactions: Arc<dyn AsyncComputationSpawner>,
     /// Spawner to run background memtrie loading tasks (defaults to `StdThreadAsyncComputationSpawner`)
@@ -297,7 +295,6 @@ impl Default for AsyncComputationMultiSpawner {
     fn default() -> Self {
         Self {
             apply_chunks: Default::default(),
-            epoch_sync: Arc::new(RayonAsyncComputationSpawner),
             prepare_transactions: Arc::new(RayonAsyncComputationSpawner),
             memtrie_loading: Default::default(),
         }
@@ -309,7 +306,6 @@ impl AsyncComputationMultiSpawner {
     pub fn all_custom(spawner: Arc<dyn AsyncComputationSpawner>) -> Self {
         Self {
             apply_chunks: ApplyChunksSpawner::Custom(spawner.clone()),
-            epoch_sync: spawner.clone(),
             prepare_transactions: spawner.clone(),
             memtrie_loading: MemtrieLoadingSpawner::Custom(spawner),
         }
@@ -375,14 +371,17 @@ impl Client {
             multi_spawner.memtrie_loading,
             validator_signer.clone(),
             resharding_sender.clone(),
-            Some(myself_sender.on_post_state_ready.clone()),
+            // Only early preparation uses the post state of a chunk, so without it the apply of a
+            // chunk need not copy anything for it.
+            config
+                .enable_early_prepare_transactions
+                .then(|| myself_sender.on_post_state_ready.clone()),
         )?;
         chain.init_flat_storage()?;
         let epoch_sync = EpochSync::new(
             clock.clone(),
             network_adapter.clone(),
             chain.genesis().clone(),
-            multi_spawner.epoch_sync,
             config.epoch_sync.clone(),
         );
         let header_sync = HeaderSync::new(
@@ -438,11 +437,13 @@ impl Client {
         let chunk_producer = ChunkProducer::new(
             clock.clone(),
             config.produce_chunk_add_transactions_time_limit.clone(),
+            config.ecc_time_share.clone(),
             &chain.chain_store(),
             epoch_manager.clone(),
             runtime_adapter.clone(),
             rng_seed,
             config.transaction_pool_size_limit,
+            config.ecc_pool_size_share,
             multi_spawner.prepare_transactions,
             config.spice_pending_transaction_queue_enabled(),
         );
@@ -469,7 +470,6 @@ impl Client {
         }
 
         let client = Self {
-            #[cfg(feature = "test_features")]
             adv_produce_blocks: None,
             #[cfg(feature = "sandbox")]
             accrued_fastforward_delta: 0,
@@ -487,7 +487,14 @@ impl Client {
             pending_approvals: lru::LruCache::new(
                 NonZeroUsize::new(num_block_producer_seats).unwrap(),
             ),
-            sync_handler: SyncHandler::new(config, epoch_sync, header_sync, state_sync, block_sync),
+            sync_handler: SyncHandler::new(
+                config,
+                epoch_sync,
+                header_sync,
+                state_sync,
+                block_sync,
+                rng_seed,
+            ),
             catchup_state_syncs: HashMap::new(),
             state_sync_future_spawner,
             chain_sender_for_state_sync,
@@ -532,7 +539,8 @@ impl Client {
     }
 
     /// Remove transactions for tracked chunks in `block` from the pool.
-    /// Returns the hashes of transactions referenced by those tracked chunks.
+    /// Returns the hashes of transactions referenced by those tracked chunks, for an external call
+    /// its hash without the state init.
     pub fn remove_transactions_for_block(
         &mut self,
         block: &Block,
@@ -551,14 +559,11 @@ impl Client {
                 let chunk = self.chain.get_chunk(&chunk_header.chunk_hash())?;
                 let transactions = chunk.to_transactions();
                 for tx in transactions {
-                    removed_hashes.push(tx.get_hash());
+                    let hash = *tx.id_hash();
+                    removed_hashes.push(hash);
                 }
                 let mut pool_guard = self.chunk_producer.sharded_tx_pool.lock();
-                // TODO(ecc): remove ECCs from the pool once it can hold them (#16473)
-                pool_guard.remove_transactions(
-                    shard_uid,
-                    transactions.iter().filter_map(TransactionEnvelope::as_signed),
-                );
+                pool_guard.remove_transactions(shard_uid, transactions);
             }
         }
         Ok(removed_hashes)
@@ -589,18 +594,23 @@ impl Client {
                 let validated_txs = chunk
                     .to_transactions()
                     .into_iter()
-                    .filter(|tx| !exclude.contains(&tx.get_hash()))
-                    // TODO(ecc): reintroduce ECCs once the pool can hold them
-                    .filter_map(|tx| tx.as_signed().cloned())
-                    .filter_map(|signed_tx| {
-                        match ValidatedTransaction::new(&config, signed_tx, protocol_version) {
+                    .filter(|tx| {
+                        let hash = *tx.id_hash();
+                        !exclude.contains(&hash)
+                    })
+                    .filter_map(|tx| {
+                        match ValidatedTransactionEnvelope::new(
+                            &config,
+                            tx.clone(),
+                            protocol_version,
+                        ) {
                             Ok(validated_tx) => Some(validated_tx),
-                            Err((err, signed_tx)) => {
+                            Err((err, tx)) => {
                                 tracing::debug!(
                                     target: "client",
-                                    ?signed_tx,
+                                    ?tx,
                                     ?err,
-                                    "validating signed tx failed with error"
+                                    "validating tx failed with error"
                                 );
                                 None
                             }
@@ -666,7 +676,7 @@ impl Client {
             let mut ptq = self.chunk_producer.pending_transaction_queue.lock();
             ptq.get_or_create(shard_uid).add_chunk_transactions(
                 *block.hash(),
-                // TODO(ecc): account ECCs against the contract's balance once they have a cost
+                // TODO(ecc): account ECCs against the contract's balance
                 transactions.iter().filter_map(TransactionEnvelope::as_signed),
                 &config,
                 gas_price,
@@ -719,7 +729,7 @@ impl Client {
                 let transactions = chunk.to_transactions();
                 pending_transaction_queue.lock().get_or_create(shard_uid).add_chunk_transactions(
                     *block_hash,
-                    // TODO(ecc): account ECCs against the contract's balance once they have a cost
+                    // TODO(ecc): account ECCs against the contract's balance
                     transactions.iter().filter_map(TransactionEnvelope::as_signed),
                     &config,
                     gas_price,
@@ -741,11 +751,8 @@ impl Client {
         account_id: &AccountId,
         next_block_proposer: &AccountId,
     ) -> Result<bool, Error> {
-        #[cfg(feature = "test_features")]
-        {
-            if self.adv_produce_blocks == Some(AdvProduceBlocksMode::All) {
-                return Ok(true);
-            }
+        if self.adv_produce_blocks == Some(AdvProduceBlocksMode::All) {
+            return Ok(true);
         }
 
         // If we are not block proposer, skip block production.
@@ -754,11 +761,8 @@ impl Client {
             return Ok(false);
         }
 
-        #[cfg(feature = "test_features")]
-        {
-            if self.adv_produce_blocks == Some(AdvProduceBlocksMode::OnlyValid) {
-                return Ok(true);
-            }
+        if self.adv_produce_blocks == Some(AdvProduceBlocksMode::OnlyValid) {
+            return Ok(true);
         }
 
         // If height is known already, don't produce new block for this height.
@@ -813,9 +817,6 @@ impl Client {
                 ?validator_pk,
                 "local validator key does not match expected validator key, skipping optimistic block production");
             let err = Error::BlockProducer("Local validator key mismatch".to_string());
-            #[cfg(not(feature = "test_features"))]
-            return Err(err);
-            #[cfg(feature = "test_features")]
             match self.adv_produce_blocks {
                 None | Some(AdvProduceBlocksMode::OnlyValid) => return Err(err),
                 Some(AdvProduceBlocksMode::All) => {}
@@ -1212,18 +1213,15 @@ impl Client {
         Ok(Some(block))
     }
 
-    /// A height that fails this test cannot change the sync decision, so it needs no proof.
-    pub(crate) fn peer_height_requires_sync(
-        &self,
-        peer_height: BlockHeight,
-        head_height: BlockHeight,
-    ) -> bool {
+    /// A peer must advertise above this height to start or continue sync. A height at
+    /// or below it cannot change the sync decision, so it needs no proof.
+    pub(crate) fn sync_trigger_height(&self, head_height: BlockHeight) -> BlockHeight {
         let threshold = if self.sync_handler.sync_status.is_syncing() {
             0
         } else {
             self.config.sync_height_threshold
         };
-        peer_height > head_height + threshold
+        head_height + threshold
     }
 
     /// Record `peer_id`'s verified height if the relayed block's approvals verify as
@@ -1233,7 +1231,7 @@ impl Client {
         let head_height = self.chain.head().map(|tip| tip.height).unwrap_or(0);
         self.verified_peer_heights.prune_at_or_below(head_height);
         let height = block.header().height();
-        if !self.peer_height_requires_sync(height, head_height) {
+        if height <= self.sync_trigger_height(head_height) {
             return;
         }
         self.verified_peer_heights.record_if_verified(peer_id, block.hash(), height, || {
@@ -1256,15 +1254,9 @@ impl Client {
             %was_requested
         )
     )]
-    pub fn receive_block(
-        &mut self,
-        block: Arc<Block>,
-        peer_id: PeerId,
-        was_requested: bool,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
-    ) {
+    pub fn receive_block(&mut self, block: Arc<Block>, peer_id: PeerId, was_requested: bool) {
         let hash = *block.hash();
-        let res = self.receive_block_impl(block, peer_id, was_requested, apply_chunks_done_sender);
+        let res = self.receive_block_impl(block, peer_id, was_requested);
         // Log the errors here. Note that the real error handling logic is already
         // done within process_block_impl, this is just for logging.
         if let Err(err) = res {
@@ -1304,7 +1296,6 @@ impl Client {
         block: Arc<Block>,
         peer_id: PeerId,
         was_requested: bool,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
     ) -> Result<(), near_chain::Error> {
         self.chain.blocks_delay_tracker.mark_block_received(&block);
         // To protect ourselves from spamming, we do a pre-check before doing
@@ -1331,13 +1322,13 @@ impl Client {
         self.verify_and_rebroadcast_block(&block, was_requested, &peer_id)?;
         let provenance =
             if was_requested { near_chain::Provenance::SYNC } else { near_chain::Provenance::NONE };
-        let res = self.start_process_block(block, provenance, apply_chunks_done_sender);
+        let res = self.start_process_block(block, provenance);
         match &res {
             Ok(()) => {}
             Err(near_chain::Error::Orphan) => {
-                tracing::debug!(target: "chain", ?prev_hash, "orphan error");
-                if !self.chain.is_orphan(&prev_hash) {
-                    tracing::debug!(target: "chain", "not orphan");
+                let is_orphan = self.chain.is_orphan(&prev_hash);
+                tracing::trace!(target: "chain", ?prev_hash, is_orphan, "orphan error");
+                if !is_orphan {
                     self.request_block(prev_hash, peer_id)
                 }
             }
@@ -1358,7 +1349,6 @@ impl Client {
     pub fn receive_optimistic_block(&mut self, block: OptimisticBlock, peer_id: &PeerId) {
         tracing::debug!(target: "client", ?block, ?peer_id, "received optimistic block");
 
-        // Pre-validate the optimistic block.
         if let Err(e) = self.chain.pre_check_optimistic_block(&block) {
             near_chain::metrics::NUM_INVALID_OPTIMISTIC_BLOCKS.inc();
             tracing::debug!(target: "client", ?e, "optimistic block is invalid");
@@ -1372,8 +1362,7 @@ impl Client {
             return;
         }
 
-        self.chain
-            .preprocess_optimistic_block(block, Some(self.myself_sender.apply_chunks_done.clone()));
+        self.chain.preprocess_optimistic_block(block, self.myself_sender.apply_chunks_done.clone());
     }
 
     /// To protect ourselves from spamming, we do some pre-check on block
@@ -1469,7 +1458,6 @@ impl Client {
     /// Start the processing of a block. Note that this function will return before
     /// the full processing is finished because applying chunks is done asynchronously
     /// in the rayon thread pool.
-    /// `apply_chunks_done_sender`: a callback that will be called when applying chunks is finished.
     #[instrument(
         level = "debug",
         target = "client",
@@ -1483,7 +1471,6 @@ impl Client {
         &mut self,
         block: MaybeValidated<Arc<Block>>,
         provenance: Provenance,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
     ) -> Result<(), near_chain::Error> {
         let mut block_processing_artifacts = BlockProcessingArtifact::default();
 
@@ -1492,7 +1479,7 @@ impl Client {
                 block,
                 provenance,
                 &mut block_processing_artifacts,
-                apply_chunks_done_sender,
+                self.myself_sender.apply_chunks_done.clone(),
             )
         };
 
@@ -1506,13 +1493,13 @@ impl Client {
     #[instrument(level = "debug", target = "client", skip_all, fields(%should_produce_chunk))]
     pub fn postprocess_ready_blocks(
         &mut self,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
         should_produce_chunk: bool,
     ) -> (Vec<CryptoHash>, HashMap<CryptoHash, near_chain::Error>) {
         let mut block_processing_artifacts = BlockProcessingArtifact::default();
-        let (accepted_blocks, errors) = self
-            .chain
-            .postprocess_ready_blocks(&mut block_processing_artifacts, apply_chunks_done_sender);
+        let (accepted_blocks, errors) = self.chain.postprocess_ready_blocks(
+            &mut block_processing_artifacts,
+            self.myself_sender.apply_chunks_done.clone(),
+        );
         if accepted_blocks.iter().any(|accepted_block| accepted_block.status.is_new_head()) {
             let head = self.chain.head().unwrap();
             let header_head = self.chain.header_head().unwrap();
@@ -1620,7 +1607,6 @@ impl Client {
         &mut self,
         partial_chunk: PartialEncodedChunk,
         decoded_chunk: DecodedChunk,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
     ) -> Result<(), Error> {
         let chunk_header = partial_chunk.cloned_header();
         self.chain.blocks_delay_tracker.mark_chunk_completed(&chunk_header);
@@ -1682,17 +1668,14 @@ impl Client {
             partial_chunk
         };
 
-        // TODO(#10569) We would like a proper error handling here instead of `expect`.
-        persist_chunk(Arc::new(filtered_partial_chunk), shard_chunk, self.chain.mut_chain_store())
-            .expect("Could not persist chunk");
+        persist_chunk(Arc::new(filtered_partial_chunk), shard_chunk, self.chain.mut_chain_store());
         // We're marking chunk as accepted.
         self.chain.blocks_with_missing_chunks.accept_chunk(&chunk_header.chunk_hash());
         self.chain.optimistic_block_chunks.add_chunk(&shard_layout, chunk_header);
         // If this was the last chunk that was missing for a block, it will be processed now.
-        self.process_blocks_with_missing_chunks(apply_chunks_done_sender);
+        self.process_blocks_with_missing_chunks();
 
-        self.chain
-            .maybe_process_optimistic_block(Some(self.myself_sender.apply_chunks_done.clone()));
+        self.chain.maybe_process_optimistic_block(self.myself_sender.apply_chunks_done.clone());
         Ok(())
     }
 
@@ -1711,9 +1694,7 @@ impl Client {
         );
         let mut update = self.chain.mut_chain_store().store_update();
         update.save_invalid_chunk(encoded_chunk);
-        if let Err(err) = update.commit() {
-            tracing::error!(target: "client", ?err, "error saving invalid chunk");
-        }
+        update.commit();
     }
 
     pub fn sync_block_headers(
@@ -1725,14 +1706,21 @@ impl Client {
                 "Cannot sync block headers during an epoch sync".to_owned(),
             ));
         };
-        self.chain.sync_block_headers(headers)?;
+        let head_before = self.chain.head().unwrap();
+        let header_head_before = self.chain.header_head().unwrap();
+
+        // sync_block_headers can move the head even if it fails halfway through the batch.
+        let result = self.chain.sync_block_headers(headers);
+
         let head = self.chain.head().unwrap();
         let header_head = self.chain.header_head().unwrap();
-        self.shards_manager_adapter.send(ShardsManagerRequestFromClient::UpdateChainHeads {
-            head: Tip::clone(&head),
-            header_head: Tip::clone(&header_head),
-        });
-        Ok(())
+        if head != head_before || header_head != header_head_before {
+            self.shards_manager_adapter.send(ShardsManagerRequestFromClient::UpdateChainHeads {
+                head: Tip::clone(&head),
+                header_head: Tip::clone(&header_head),
+            });
+        }
+        result
     }
 
     /// Checks if the latest hash known to Doomslug matches the current head, and updates it if not.
@@ -1885,8 +1873,7 @@ impl Client {
 
         let _ = self.check_and_update_doomslug_tip();
 
-        // If we produced the block, then it should have already been broadcasted.
-        // If received the block from another node then broadcast "header first" to minimize network traffic.
+        // If the block came from another node, collect the approvals that arrived before it.
         if provenance == Provenance::NONE {
             let endorsements = self
                 .pending_approvals
@@ -2037,11 +2024,8 @@ impl Client {
                             && reintroduce_head.hash() != remove_head.hash()
                     {
                         to_reintroduce.push(*reintroduce_head.hash());
-                        reintroduce_head = self
-                            .chain
-                            .get_block_header(reintroduce_head.prev_hash())
-                            .unwrap()
-                            .clone();
+                        reintroduce_head =
+                            self.chain.get_block_header(reintroduce_head.prev_hash()).unwrap();
                     }
                 }
 
@@ -2064,7 +2048,9 @@ impl Client {
                     }
                 }
 
-                // Reintroduce old-branch-only txs (skip overlap with new branch).
+                // Reintroduce old-branch-only txs (skip overlap with new branch). The blocks are
+                // ordered from the newest one, and each batch of ECCs goes ahead of
+                // everything waiting, so the ECCs end up in the order of arrival.
                 for to_reintroduce_hash in to_reintroduce {
                     if let Ok(block) = self.chain.get_block(&to_reintroduce_hash) {
                         match self.reintroduce_transactions_for_block(&block, &new_branch_txs) {
@@ -2127,11 +2113,6 @@ impl Client {
                 let transaction_validity_check =
                     self.chain.transaction_validity_check(block.header().clone().into());
 
-                #[cfg(not(feature = "test_features"))]
-                let chain_validate: &dyn Fn(&SignedTransaction) -> bool =
-                    &transaction_validity_check;
-
-                #[cfg(feature = "test_features")]
                 let chain_validate: &dyn Fn(&SignedTransaction) -> bool = {
                     match self.chunk_producer.adversarial.produce_mode {
                         Some(AdvProduceChunksMode::ProduceWithoutTxValidityCheck)
@@ -2234,7 +2215,7 @@ impl Client {
             Arc::clone(&partial_chunk_arc),
             Some(shard_chunk),
             self.chain.mut_chain_store(),
-        )?;
+        );
 
         self.chunk_inclusion_tracker
             .mark_chunk_header_ready_for_inclusion(chunk_header, validator_id);
@@ -2300,14 +2281,11 @@ impl Client {
 
     /// Check if any block with missing chunks is ready to be processed
     #[instrument(level = "debug", target = "client", skip_all)]
-    pub fn process_blocks_with_missing_chunks(
-        &mut self,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
-    ) {
+    pub fn process_blocks_with_missing_chunks(&mut self) {
         let mut blocks_processing_artifacts = BlockProcessingArtifact::default();
         self.chain.check_blocks_with_missing_chunks(
             &mut blocks_processing_artifacts,
-            apply_chunks_done_sender,
+            self.myself_sender.apply_chunks_done.clone(),
         );
         self.process_block_processing_artifact(blocks_processing_artifacts);
     }
@@ -2533,9 +2511,7 @@ impl Client {
             // note that iterate_state_sync_infos() collects everything into a Vec, so we're not
             // actually writing to the DB while actively iterating this column
             update.add_state_sync_info(StateSyncInfo::V1(state_sync_info.clone()));
-            // TODO: would be nice to be able to propagate context up the call stack so we can just log
-            // once at the top with all the info. Otherwise this error will look very cryptic
-            update.commit()?;
+            update.commit();
         }
         Ok(state_sync_info.sync_hash)
     }
@@ -2553,12 +2529,13 @@ impl Client {
         }
     }
 
-    /// Walks through all the ongoing state syncs for future epochs and processes them
+    /// Walks through all the ongoing state syncs for future epochs and processes them. Sends
+    /// `CatchupFinished` for each catchup that finishes.
     #[instrument(level = "debug", target = "client", skip_all)]
     pub fn run_catchup(
         &mut self,
         block_catch_up_task_scheduler: &Sender<BlockCatchUpRequest>,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        catchup_finished_sender: &Sender<CatchupFinished>,
     ) -> Result<(), Error> {
         for (epoch_first_block, mut state_sync_info) in
             self.chain.chain_store().iterate_state_sync_infos()?
@@ -2620,11 +2597,14 @@ impl Client {
                             &epoch_first_block,
                             &sync_hash,
                             &mut block_processing_artifacts,
-                            apply_chunks_done_sender.clone(),
+                            self.myself_sender.apply_chunks_done.clone(),
                             &catchup.done_blocks,
                         )?;
 
                         self.process_block_processing_artifact(block_processing_artifacts);
+
+                        self.catchup_state_syncs.remove(&sync_hash);
+                        catchup_finished_sender.send(CatchupFinished);
                     }
                 }
             }
@@ -2728,6 +2708,24 @@ impl Client {
         Ok(account_keys)
     }
 
+    /// The TIER1 accounts to feed to PeerManager. They normally come from the last processed
+    /// block, `head`. That is important because a validator which is still processing the final
+    /// blocks of an epoch while the header head has moved into the next one should not update
+    /// its TIER1 peer set yet.
+    ///
+    /// A node that is syncing can be many epochs behind on blocks, though, so the accounts come
+    /// from the latest header instead if it's ahead by two or more epochs.
+    fn get_network_tier1_accounts(&mut self, head: &Tip) -> Result<Arc<AccountKeys>, Error> {
+        let header_head = self.chain.header_head()?;
+        if header_head.epoch_id == head.epoch_id || header_head.epoch_id == head.next_epoch_id {
+            return self.get_tier1_accounts(head);
+        }
+        self.get_tier1_accounts(&header_head).or_else(|err| {
+            tracing::debug!(target: "client", ?err, "tier1 accounts of header head are not known yet");
+            self.get_tier1_accounts(head)
+        })
+    }
+
     /// We send the optimistic block to the chunk producers of the current and next epochs.
     pub(crate) fn get_optimistic_block_targets(
         &mut self,
@@ -2782,7 +2780,7 @@ impl Client {
             // and if the issue described above has been resolved.
             vec![]
         };
-        let tier1_accounts = self.get_tier1_accounts(&tip)?;
+        let tier1_accounts = self.get_network_tier1_accounts(&tip)?;
         let block = self.chain.get_block(&tip.last_block_hash)?;
         self.network_adapter.send(SetChainInfo(ChainInfo {
             block,

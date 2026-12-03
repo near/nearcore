@@ -40,12 +40,11 @@ impl Liars {
     /// Every liar completes its fake, which decodes to garbage.
     fn decode_fakes_as_garbage(&self, manager: &mut TestManager, id: &DataId) {
         for fake in &self.fakes {
-            let result = manager.manager.on_parts_received(
+            let result = manager.manager.receive_from(
                 &fake.producer,
                 id,
                 &fake.commitment,
                 parts_with_ordinals(&fake.parts, &[0, 1, 2]),
-                TOTAL_PARTS,
             );
             assert_matches!(result, Err(SenderFault::GarbageCommitment(_)));
         }
@@ -82,10 +81,10 @@ fn answer_requests(
             let ordinals: Vec<u64> = ordinals.iter().copied().collect();
             (honest.commitment.clone(), parts_with_ordinals(&honest.parts, &ordinals))
         });
-        match manager.manager.on_parts_received(&producer, id, &commitment, parts, TOTAL_PARTS) {
+        match manager.manager.receive_from(&producer, id, &commitment, parts) {
             Ok(PartsOutcome::Decoded(data)) => {
                 assert_eq!(producer, honest.producer);
-                assert_eq!(data, receipt_data(0, 1));
+                assert_eq!(data, decoded_data(id, receipt_data(0, 1)));
                 honest_decoded = true;
             }
             Err(SenderFault::GarbageCommitment(_)) => assert_ne!(producer, honest.producer),
@@ -107,7 +106,7 @@ fn single_honest_setup() -> (Vec<Arc<Block>>, DataId, TestManager, Liars, Produc
     let liars = Liars::new(liar_producers);
     let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
     manager.certify_up_to(1);
-    // The chain is dropped with the setup; the store outlives it inside the policies.
+    // The chain is dropped with the setup; the store outlives it inside the manager.
     let honest = ProducerParts {
         producer: honest_producer.clone(),
         ordinal: liar_producers.len() as u64,
@@ -139,7 +138,10 @@ fn a_single_honest_producer_whose_push_arrived_completes_at_the_next_block() {
     assert!(answer_requests(&mut manager, &id, requests, &liars, &honest));
 
     for fake in &liars.fakes {
-        assert_matches!(manager.item(&id).commitments[&fake.commitment], CommitmentState::Settled);
+        assert_matches!(
+            manager.item(&id).commitments().unwrap()[&fake.commitment],
+            CommitmentState::Settled
+        );
     }
 }
 

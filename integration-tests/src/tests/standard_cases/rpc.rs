@@ -1,5 +1,5 @@
 //! Runs standard test cases against testnet with several nodes running in separate threads.
-//! The communication is performed through `RPCUser` that uses the standard RPC API to communicate.
+//! The communication is performed through `RpcUser` that uses the standard RPC API to communicate.
 
 use crate::node::{Node, NodeConfig, ThreadNode, create_nodes_from_seeds};
 use crate::tests::standard_cases::*;
@@ -41,7 +41,7 @@ fn create_thread_nodes_rpc() -> Vec<ThreadNode> {
     nodes
 }
 
-/// Macro for running testnet tests using ThreadNode and RPCUser.
+/// Macro for running testnet tests using ThreadNode and RpcUser.
 macro_rules! run_testnet_test {
     ($f:expr) => {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -51,10 +51,14 @@ macro_rules! run_testnet_test {
             .expect("Failed to create Tokio runtime");
         let _guard = rt.enter();
         let mut nodes = create_thread_nodes_rpc();
+        // A stopped node closes its database asynchronously. The node
+        // directories are kept until all databases are closed.
+        let dirs: Vec<_> = nodes.iter().map(|node| node.dir.clone()).collect();
         let node = nodes.remove(0);
         $f(node);
         drop(nodes);
         near_store::db::RocksDB::block_until_all_instances_are_dropped();
+        drop(dirs);
     };
 }
 

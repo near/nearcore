@@ -2,7 +2,7 @@
 //! the chunks at the spice activation boundary.
 
 use crate::Chain;
-use crate::spice::boundary::applies_chunk_itself;
+use crate::spice::chunk_application::applies_chunk_itself;
 use crate::stateless_validation::chunk_validation::{
     validate_receipt_proof, validate_source_receipt_proofs,
 };
@@ -553,7 +553,7 @@ pub fn check_pre_spice_execution_result(
     if header.is_spice() {
         return Ok(PreSpiceExecutionResultCheck::NotCheckable);
     }
-    if !applies_chunk_itself(shard_tracker, epoch_manager, &header, chunk_id.shard_id)? {
+    if !applies_chunk_itself(shard_tracker, &header, chunk_id.shard_id) {
         return Ok(PreSpiceExecutionResultCheck::NotCheckable);
     }
     // A block this node never processed, e.g. one in the gap state sync leaves, can be
@@ -612,6 +612,7 @@ mod tests {
     use near_primitives::types::chunk_extra::ChunkExtra;
     use near_primitives::types::validator_stake::ValidatorStake;
     use near_primitives::types::{ChunkExecutionResult, SpiceChunkId};
+    use near_primitives::version::PROTOCOL_VERSION;
     use near_store::adapter::StoreAdapter;
     use std::sync::Arc;
 
@@ -634,8 +635,11 @@ mod tests {
         let shard_uid = shard_layout.shard_uids().next().unwrap();
         let shard_id = shard_uid.shard_id();
 
-        let receipts =
-            vec![Receipt::new_balance_refund(&"user".parse().unwrap(), Balance::from_near(1))];
+        let receipts = vec![Receipt::new_balance_refund(
+            &"user".parse().unwrap(),
+            Balance::from_near(1),
+            PROTOCOL_VERSION,
+        )];
         let extra_with_chunk = ChunkExtra::new_with_only_state_root(&CryptoHash::hash_bytes(b"a"));
         let extra_missing_chunk =
             ChunkExtra::new_with_only_state_root(&CryptoHash::hash_bytes(b"b"));
@@ -651,7 +655,7 @@ mod tests {
             &shard_uid,
             extra_missing_chunk.clone().into(),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let expected_root =
             merklize(&Chain::build_receipts_hashes(&receipts, &shard_layout).unwrap()).0;
@@ -709,7 +713,7 @@ mod tests {
             &shard_uid,
             ChunkExtra::new_with_only_state_root(&CryptoHash::hash_bytes(b"a")).into(),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let chain_store = chain.chain_store.store().chain_store();
         let tracking_all = ShardTracker::new(
@@ -809,8 +813,8 @@ mod tests {
             epoch_manager.record_block_info(block_info, *header.random_value()).unwrap();
         let mut store_update = chain.chain_store.store_update();
         store_update.save_block_header(header.clone()).unwrap();
-        store_update.merge(epoch_manager_update.into());
-        store_update.commit().unwrap();
+        store_update.merge(epoch_manager_update.store_update.into());
+        store_update.commit();
 
         let chain_store = chain.chain_store.store().chain_store();
         let tracking_all = ShardTracker::new(
@@ -874,7 +878,6 @@ mod tests {
             BandwidthRequests::empty(),
             None,
             &signer,
-            pre_spice_protocol_version(),
         ));
         *chunk_header.height_included_mut() = 1;
         let block_with_chunk = TestBlockBuilder::from_prev_block(

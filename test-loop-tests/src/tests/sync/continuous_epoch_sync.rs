@@ -1,10 +1,12 @@
 use crate::setup::builder::TestLoopBuilder;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
+use near_chain_configs::TrackedShardsConfig;
 use near_epoch_manager::epoch_sync::derive_epoch_sync_proof_from_last_block;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::epoch_sync::EpochSyncProof;
 use near_primitives::hash::CryptoHash;
 use near_primitives::types::AccountId;
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::epoch_store::EpochStoreAdapter;
 use std::cell::RefCell;
@@ -14,11 +16,6 @@ use std::rc::Rc;
 // Validate the updated proof against derive_epoch_sync_proof_from_last_block.
 #[test]
 fn test_epoch_sync_proof_update() {
-    // This test is only relevant when ContinuousEpochSync is enabled.
-    if !ProtocolFeature::ContinuousEpochSync.enabled(PROTOCOL_VERSION) {
-        return;
-    }
-
     init_test_logger();
     let epoch_length = 10;
     // validate_epoch_sync_proof uses derive_epoch_sync_proof_from_last_block which
@@ -39,6 +36,8 @@ fn test_epoch_sync_proof_update() {
         let head_hash = env.validator().head().last_block_hash;
         validate_epoch_sync_proof(&epoch_store, &head_hash);
     }
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Test that epoch sync proof is correctly updated even in presence of forks.
@@ -46,11 +45,6 @@ fn test_epoch_sync_proof_update() {
 #[test]
 fn test_epoch_sync_proof_update_with_forks() {
     use near_client::client_actor::AdvProduceBlockHeightSelection;
-
-    // This test is only relevant when ContinuousEpochSync is enabled.
-    if !ProtocolFeature::ContinuousEpochSync.enabled(PROTOCOL_VERSION) {
-        return;
-    }
 
     init_test_logger();
     let epoch_length = 10;
@@ -94,17 +88,14 @@ fn test_epoch_sync_proof_update_with_forks() {
         let head = chain_store.head().unwrap();
         validate_epoch_sync_proof(&chain_store.epoch_store(), &head.last_block_hash);
     }
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Test that a stale node (one that has data beyond genesis but is far behind the
 // network) triggers a data reset shutdown signal when it detects it needs epoch sync.
 #[test]
 fn test_epoch_sync_stale_node_triggers_reset() {
-    // This test is only relevant when ContinuousEpochSync is enabled.
-    if !ProtocolFeature::ContinuousEpochSync.enabled(PROTOCOL_VERSION) {
-        return;
-    }
-
     init_test_logger();
     let epoch_length = 10;
     // Use 4 validators so 3 remaining can continue after node 0 is killed.
@@ -138,6 +129,8 @@ fn test_epoch_sync_stale_node_triggers_reset() {
         "stale node head ({node0_head}) should be near kill height ({kill_height}), \
          indicating it was shut down for data reset rather than catching up"
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 
     tracing::info!(node0_head, "stale node data reset test passed");
 }
@@ -145,14 +138,7 @@ fn test_epoch_sync_stale_node_triggers_reset() {
 // Test that a fresh node (genesis-only) can bootstrap via epoch sync using the
 // ContinuousEpochSync proof path.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_epoch_sync_bootstrap_fresh_node() {
-    // This test is only relevant when ContinuousEpochSync is enabled.
-    if !ProtocolFeature::ContinuousEpochSync.enabled(PROTOCOL_VERSION) {
-        return;
-    }
-
     init_test_logger();
     let epoch_length = 10;
     let mut env = TestLoopBuilder::new().validators(4, 0).epoch_length(epoch_length).build();
@@ -168,6 +154,7 @@ fn test_epoch_sync_bootstrap_fresh_node() {
         .node_state_builder()
         .account_id(&account_id)
         .config_modifier(|config| {
+            config.tracked_shards_config = TrackedShardsConfig::AllShards;
             config.block_header_fetch_horizon = 8;
         })
         .build();
@@ -211,6 +198,8 @@ fn test_epoch_sync_bootstrap_fresh_node() {
         .map(|s| s.to_string())
         .collect::<Vec<_>>()
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: update_epoch_sync_proof is called when the stored proof is 2 epochs
@@ -229,10 +218,6 @@ fn test_epoch_sync_bootstrap_fresh_node() {
 //   - Updated proof matches a from-scratch derivation
 #[test]
 fn test_epoch_sync_proof_update_after_multi_epoch_gap() {
-    if !ProtocolFeature::ContinuousEpochSync.enabled(PROTOCOL_VERSION) {
-        return;
-    }
-
     init_test_logger();
     let epoch_length = 10;
     // Keep enough epochs for from-scratch proof derivation in validate_epoch_sync_proof.
@@ -267,6 +252,8 @@ fn test_epoch_sync_proof_update_after_multi_epoch_gap() {
         "proof should have advanced past the stale proof",
     );
     validate_epoch_sync_proof(&epoch_store, &env.validator().head().last_block_hash);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Validate that the epoch sync proof stored in epoch_store matches the one derived

@@ -37,7 +37,6 @@ pub(crate) struct BalanceMismatchError {
     pub actual: Balance,
 }
 
-// Returns the head with the smallest height
 pub(crate) fn get_smallest_height_head(clients: &[&Client]) -> Arc<Tip> {
     clients
         .iter()
@@ -150,8 +149,11 @@ pub(crate) fn execute_money_transfers_with_delay(
                     amount,
                     anchor_hash,
                 );
-                let process_tx_request =
-                    ProcessTxRequest { transaction: tx, is_forwarded: false, check_only: false };
+                let process_tx_request = ProcessTxRequest {
+                    transaction: tx.into(),
+                    is_forwarded: false,
+                    check_only: false,
+                };
                 node_data[i % num_clients].rpc_handler_sender.send(process_tx_request);
             },
         );
@@ -184,7 +186,7 @@ pub fn check_txs(
     let rpc = rpc_client(test_loop_data, node_datas, rpc_id);
 
     for &tx in txs {
-        let tx_outcome = rpc.chain.get_partial_transaction_result(&tx);
+        let tx_outcome = rpc.chain.chain_store().get_partial_transaction_result(&tx);
         let status = tx_outcome.as_ref().map(|o| o.status.clone());
         let status = status.unwrap();
         tracing::info!(target: "test", ?tx, ?status, "transaction status");
@@ -306,7 +308,7 @@ impl TransactionRunner {
         }
 
         if let Ok(final_res) =
-            client.chain.get_final_transaction_result(&self.transaction.get_hash())
+            client.chain.chain_store().get_final_transaction_result(&self.transaction.get_hash())
         {
             // Transaction execution is finished, save and return the final result.
             self.final_result = Some(Ok(final_res.clone()));
@@ -343,7 +345,7 @@ impl TransactionRunner {
         future_spawner: &TestLoopFutureSpawner,
     ) {
         let process_tx_request = ProcessTxRequest {
-            transaction: self.transaction.clone(),
+            transaction: self.transaction.clone().into(),
             is_forwarded: false,
             check_only: false,
         };

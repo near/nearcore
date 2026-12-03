@@ -630,7 +630,7 @@ impl BlockHeaderV1 {
     }
 }
 
-/// V1 -> V2: Remove `chunks_included` from `inner_reset`
+/// V1 -> V2: Remove `chunks_included` from `inner_rest`
 #[derive(
     BorshSerialize, BorshDeserialize, serde::Serialize, Debug, Clone, Eq, PartialEq, ProtocolSchema,
 )]
@@ -1183,7 +1183,7 @@ impl BlockHeader {
                 signature,
                 hash,
             })
-        } else if ProtocolFeature::DynamicResharding.enabled(current_protocol_version) {
+        } else {
             let inner_rest = BlockHeaderInnerRestV6 {
                 block_body_hash,
                 prev_chunk_outgoing_receipts_root,
@@ -1213,42 +1213,10 @@ impl BlockHeader {
                 signature,
                 hash,
             })
-        } else {
-            #[allow(deprecated)]
-            let inner_rest = BlockHeaderInnerRestV5 {
-                block_body_hash,
-                prev_chunk_outgoing_receipts_root,
-                chunk_headers_root,
-                chunk_tx_root,
-                challenges_root: Default::default(),
-                random_value,
-                prev_validator_proposals,
-                chunk_mask,
-                next_gas_price,
-                total_supply,
-                challenges_result: vec![],
-                last_final_block,
-                last_ds_final_block,
-                block_ordinal,
-                prev_height,
-                epoch_sync_data_hash,
-                approvals,
-                latest_protocol_version,
-                chunk_endorsements,
-            };
-            let (hash, signature) =
-                Self::compute_hash_and_sign(signature_source, prev_hash, &inner_lite, &inner_rest);
-            Self::BlockHeaderV5(BlockHeaderV5 {
-                prev_hash,
-                inner_lite,
-                inner_rest,
-                signature,
-                hash,
-            })
         }
     }
 
-    /// Helper function for `new_impl` and `old_impl` to compute the hash and signature of the hash from the block header parts.
+    /// Helper function for `new_impl` to compute the hash and signature of the hash from the block header parts.
     /// Exactly one of the `signer` and `signature` must be provided.
     /// If `signer` is given signs the header with given `prev_hash`, `inner_lite`, and `inner_rest` and returns the hash and signature of the header.
     /// If `signature` is given, uses the signature as is and only computes the hash.

@@ -1,6 +1,8 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
 use crate::utils::account::create_account_id;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::node::TestLoopNode;
 use crate::utils::transactions::{BalanceMismatchError, execute_money_transfers};
 use borsh::BorshDeserialize;
@@ -17,7 +19,7 @@ use near_primitives::epoch_sync::EpochSyncProof;
 use near_primitives::merkle::PartialMerkleTree;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::types::{AccountId, Balance, BlockHeightDelta};
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
+use near_store::DBCol;
 use near_store::adapter::StoreAdapter;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -76,6 +78,9 @@ fn bootstrap_node_via_epoch_sync(mut env: TestLoopEnv, source_node: usize) -> Te
         .node_state_builder()
         .account_id(&create_account_id(&identifier))
         .config_modifier(|config| {
+            // TODO(spice-test): track a shard, so the execution checks cover this node. The test
+            // network delivers spice data over direct links only, so with a single peer this node
+            // misses the other producers' receipt proofs and stops executing.
             // Enable epoch sync, and make the horizon small enough to trigger it.
             config.epoch_sync.epoch_sync_horizon_num_epochs = 3;
             // Make header sync horizon small enough to trigger it.
@@ -85,18 +90,13 @@ fn bootstrap_node_via_epoch_sync(mut env: TestLoopEnv, source_node: usize) -> Te
     let new_node_idx = env.add_node(&identifier, node_state);
 
     // Allow talking only with the source node.
-    let new_node_peer_id = env.node_datas[new_node_idx].peer_id.clone();
-    env.shared_state.network_shared_state.allow_all_requests();
-    for (index, data) in env.node_datas[..new_node_idx].iter().enumerate() {
-        if index != source_node {
-            env.shared_state
-                .network_shared_state
-                .disallow_requests(data.peer_id.clone(), new_node_peer_id.clone());
-            env.shared_state
-                .network_shared_state
-                .disallow_requests(new_node_peer_id.clone(), data.peer_id.clone());
-        }
-    }
+    let others: Vec<_> = env.node_datas[..new_node_idx]
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != source_node)
+        .map(|(_, data)| data.account_id.clone())
+        .collect();
+    env.node_network(new_node_idx).disconnect(&others);
 
     // Check that the new node will reach a high height as well.
     let client_sender = &env.node_datas[new_node_idx].client_sender;
@@ -132,6 +132,19 @@ fn bootstrap_node_via_epoch_sync(mut env: TestLoopEnv, source_node: usize) -> Te
         Duration::seconds(20),
     );
 
+    // Epoch sync writes the synced epoch's first block row without recording the block. It must
+    // equal the row the source node wrote when it recorded that block.
+    let new_node_store = env.node(new_node_idx).store();
+    let source_node_store = env.node(source_node).store();
+    let proof = new_node_store.epoch_store().get_epoch_sync_proof().unwrap().unwrap();
+    let synced_epoch_first_block = *proof.current_epoch.first_block_header_in_epoch.hash();
+    let new_node_row =
+        new_node_store.get(DBCol::AggregatedEpochStats, synced_epoch_first_block.as_ref()).unwrap();
+    let source_node_row = source_node_store
+        .get(DBCol::AggregatedEpochStats, synced_epoch_first_block.as_ref())
+        .unwrap();
+    assert_eq!(&*new_node_row, &*source_node_row);
+
     let current_height = env.node(0).head().height;
     // Run for at least two more epochs to make sure everything continues to be fine.
     env.node_runner(new_node_idx).run_until_head_height(current_height + 30);
@@ -148,44 +161,44 @@ fn bootstrap_node_via_epoch_sync(mut env: TestLoopEnv, source_node: usize) -> Te
 // Test that a new node that only has genesis can use Epoch Sync to bring itself
 // up to date.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_epoch_sync_from_genesis() {
     init_test_logger();
     let env = setup_initial_blockchain(20);
-    bootstrap_node_via_epoch_sync(env, 0);
+    let env = bootstrap_node_via_epoch_sync(env, 0);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Tests that after epoch syncing, we can use the new node to bootstrap another
 // node via epoch sync.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_epoch_sync_from_another_epoch_synced_node() {
     init_test_logger();
     let env = setup_initial_blockchain(20);
     let env = bootstrap_node_via_epoch_sync(env, 0);
-    bootstrap_node_via_epoch_sync(env, 4);
+    let env = bootstrap_node_via_epoch_sync(env, 4);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_epoch_sync_transaction_validity_period_one_epoch() {
     init_test_logger();
     let env = setup_initial_blockchain(10);
     let env = bootstrap_node_via_epoch_sync(env, 0);
-    bootstrap_node_via_epoch_sync(env, 4);
+    let env = bootstrap_node_via_epoch_sync(env, 4);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_epoch_sync_with_expired_transactions() {
     init_test_logger();
     let env = setup_initial_blockchain(1);
     let env = bootstrap_node_via_epoch_sync(env, 0);
-    bootstrap_node_via_epoch_sync(env, 4);
+    let env = bootstrap_node_via_epoch_sync(env, 4);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 impl TestLoopEnv {
@@ -255,21 +268,18 @@ fn sanity_check_epoch_sync_proof(
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_initial_epoch_sync_proof_sanity() {
     init_test_logger();
     let env = setup_initial_blockchain(20);
     let proof = env.derive_epoch_sync_proof(0);
     let final_head_height = env.chain_final_head_height(0);
     sanity_check_epoch_sync_proof(&proof, final_head_height, &env.shared_state.genesis.config, 2);
-    let proof_exists = ProtocolFeature::ContinuousEpochSync.enabled(PROTOCOL_VERSION);
-    env.assert_epoch_sync_proof_existence_on_disk(0, proof_exists);
+    env.assert_epoch_sync_proof_existence_on_disk(0, true);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_epoch_sync_proof_sanity_from_epoch_synced_node() {
     init_test_logger();
     let env = setup_initial_blockchain(20);
@@ -289,30 +299,29 @@ fn slow_test_epoch_sync_proof_sanity_from_epoch_synced_node() {
     assert_eq!(final_head_height_old, final_head_height_new);
     assert_eq!(old_proof, new_proof);
 
-    // On the original node, proof exists on disk only when ContinuousEpochSync is enabled.
-    let proof_exists = ProtocolFeature::ContinuousEpochSync.enabled(PROTOCOL_VERSION);
-    env.assert_epoch_sync_proof_existence_on_disk(0, proof_exists);
+    // On the original node, proof exists on disk.
+    env.assert_epoch_sync_proof_existence_on_disk(0, true);
     env.assert_header_existence(0, env.shared_state.genesis.config.genesis_height + 1, true);
 
     // On the new node we should have a proof but missing headers for the old epochs.
     env.assert_epoch_sync_proof_existence_on_disk(4, true);
     env.assert_header_existence(4, env.shared_state.genesis.config.genesis_height + 1, false);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_epoch_sync_proof_sanity_shorter_transaction_validity_period() {
     init_test_logger();
     let env = setup_initial_blockchain(10);
     let proof = env.derive_epoch_sync_proof(0);
     let final_head_height = env.chain_final_head_height(0);
     sanity_check_epoch_sync_proof(&proof, final_head_height, &env.shared_state.genesis.config, 1);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_epoch_sync_proof_sanity_zero_transaction_validity_period() {
     init_test_logger();
     let env = setup_initial_blockchain(0);
@@ -320,11 +329,11 @@ fn slow_test_epoch_sync_proof_sanity_zero_transaction_validity_period() {
     let final_head_height = env.chain_final_head_height(0);
     // The proof should still be for the previous epoch, for state sync purposes.
     sanity_check_epoch_sync_proof(&proof, final_head_height, &env.shared_state.genesis.config, 1);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_epoch_sync_proof_rejects_wrong_epoch_id() {
     init_test_logger();
     let env = setup_initial_blockchain(20);
@@ -349,11 +358,11 @@ fn slow_test_epoch_sync_proof_rejects_wrong_epoch_id() {
         }
         _ => panic!("expected InvalidEpochSyncProof, got: {err}"),
     }
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_epoch_sync_proof_rejects_wrong_epoch_id_middle_epoch() {
     init_test_logger();
     let env = setup_initial_blockchain(20);
@@ -378,11 +387,11 @@ fn slow_test_epoch_sync_proof_rejects_wrong_epoch_id_middle_epoch() {
         }
         _ => panic!("expected InvalidEpochSyncProof, got: {err}"),
     }
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_epoch_sync_proof_rejects_max_size_partial_merkle_tree() {
     init_test_logger();
     let env = setup_initial_blockchain(20);
@@ -414,4 +423,6 @@ fn slow_test_epoch_sync_proof_rejects_max_size_partial_merkle_tree() {
         }
         _ => panic!("expected InvalidEpochSyncProof, got: {err}"),
     }
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }

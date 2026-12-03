@@ -1,4 +1,4 @@
-use super::DataId;
+use super::{DataId, Decoded};
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_primitives::hash::hash;
 use near_primitives::merkle::{MerklePath, verify_path_with_index};
@@ -9,7 +9,7 @@ use near_primitives::reed_solomon::{
 use near_primitives::sharding::ReceiptProof;
 use near_primitives::spice::partial_data::SpiceDataCommitment;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
-use near_primitives::types::{AccountId, BlockHeight};
+use near_primitives::types::{AccountId, BlockHeight, EpochId};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -24,15 +24,31 @@ impl ReedSolomonEncoderSerialize for SpiceData {}
 
 impl ReedSolomonEncoderDeserialize for SpiceData {}
 
+#[derive(Debug)]
+pub(super) struct ItemProducer {
+    pub(super) account_id: AccountId,
+    /// The commitment of its first verified part; parts under any other are refused.
+    pub(super) commitment: Option<SpiceDataCommitment>,
+}
+
 /// An item produced by others and fetched by us.
 pub(crate) struct FetchItem {
     /// Height of the item's block.
     pub(crate) height: BlockHeight,
-    /// The item's producers, in the parts' encoding order, each with the commitment it backed
-    /// once one of its parts verified.
-    pub(super) producers: Vec<(AccountId, Option<SpiceDataCommitment>)>,
-    /// Tracks the state of commitments.
-    pub(super) commitments: HashMap<SpiceDataCommitment, CommitmentState>,
+    /// Epoch of the item's block.
+    pub(super) epoch_id: EpochId,
+    /// Epoch after the block's. Producers may sign with their keys in either.
+    pub(super) next_epoch_id: EpochId,
+    /// The item's producers, in the parts' encoding order.
+    pub(super) producers: Vec<ItemProducer>,
+    state: FetchState,
+}
+
+enum FetchState {
+    /// Each commitment seen, with its state.
+    Fetching(HashMap<SpiceDataCommitment, CommitmentState>),
+    /// The consumer has the item; parts are no longer taken.
+    Done,
 }
 
 #[derive(Debug)]
@@ -44,14 +60,45 @@ pub(super) enum CommitmentState {
 }
 
 impl FetchItem {
-    pub(crate) fn new(height: BlockHeight, producers: Vec<AccountId>) -> Self {
-        let producers = producers.into_iter().map(|producer| (producer, None)).collect();
-        Self { height, producers, commitments: HashMap::new() }
+    pub(crate) fn new(
+        height: BlockHeight,
+        epoch_id: EpochId,
+        next_epoch_id: EpochId,
+        producers: Vec<AccountId>,
+    ) -> Self {
+        let producers = producers
+            .into_iter()
+            .map(|account_id| ItemProducer { account_id, commitment: None })
+            .collect();
+        Self {
+            height,
+            epoch_id,
+            next_epoch_id,
+            producers,
+            state: FetchState::Fetching(HashMap::new()),
+        }
+    }
+
+    /// Drops the commitments; later parts are answered with `AlreadySettled`.
+    pub(super) fn mark_done(&mut self) {
+        self.state = FetchState::Done;
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        matches!(self.state, FetchState::Done)
+    }
+
+    /// Each commitment seen, with its state; `None` once the item is done.
+    pub(super) fn commitments(&self) -> Option<&HashMap<SpiceDataCommitment, CommitmentState>> {
+        match &self.state {
+            FetchState::Fetching(commitments) => Some(commitments),
+            FetchState::Done => None,
+        }
     }
 
     /// Each commitment still collecting parts, with the producers bound to it and its tracker.
     pub(super) fn live_pools(&self) -> impl Iterator<Item = (Vec<&AccountId>, &CodedTracker)> {
-        self.commitments.iter().filter_map(|(commitment, state)| match state {
+        self.commitments().into_iter().flatten().filter_map(|(commitment, state)| match state {
             CommitmentState::Tracking(tracker) => {
                 Some((self.contributors(commitment).into_iter().collect(), tracker))
             }
@@ -64,22 +111,28 @@ impl FetchItem {
         self.producers
             .iter()
             .enumerate()
-            .filter(|(_, (_, bound))| bound.is_none())
-            .map(|(ordinal, (producer, _))| (ordinal as u64, producer))
+            .filter(|(_, slot)| slot.commitment.is_none())
+            .map(|(ordinal, slot)| (ordinal as u64, &slot.account_id))
     }
 
     /// Senders contributed to `commitment`.
     pub(super) fn contributors(&self, commitment: &SpiceDataCommitment) -> HashSet<&AccountId> {
         self.producers
             .iter()
-            .filter(|(_, bound)| bound.as_ref() == Some(commitment))
-            .map(|(producer, _)| producer)
+            .filter(|slot| slot.commitment.as_ref() == Some(commitment))
+            .map(|slot| &slot.account_id)
             .collect()
+    }
+
+    /// Index of the producer with `account_id`; `None` if it is not a producer of the item.
+    pub(super) fn producer_index(&self, account_id: &AccountId) -> Option<usize> {
+        self.producers.iter().position(|slot| &slot.account_id == account_id)
     }
 
     /// Inserts a verified part sent by the producer at `producer_index`, under its commitment.
     /// Any claim binds the producer to the commitment; a claim of the wrong width or part length
-    /// settles the commitment as garbage. A decoding insert settles it in the same call.
+    /// settles the commitment as garbage. A decoding insert settles it in the same call. A done
+    /// item takes no part and binds no producer.
     pub(crate) fn insert_part(
         &mut self,
         encoder: &Arc<ReedSolomonEncoder>,
@@ -88,17 +141,18 @@ impl FetchItem {
         verified: VerifiedCodedPart,
     ) -> PartInsertResult {
         let VerifiedCodedPart { commitment, total_parts, ordinal, part } = verified;
-        let bound = &mut self.producers[producer_index].1;
-        if bound.as_ref().is_some_and(|backed| backed != &commitment) {
+        let FetchState::Fetching(commitments) = &mut self.state else {
+            return PartInsertResult::AlreadySettled;
+        };
+        let bound = &mut self.producers[producer_index].commitment;
+        if bound.as_ref().is_some_and(|bound| bound != &commitment) {
             return PartInsertResult::ConflictingCommitment;
         }
         *bound = Some(commitment.clone());
 
-        if matches!(self.commitments.get(&commitment), Some(CommitmentState::Settled)) {
+        if matches!(commitments.get(&commitment), Some(CommitmentState::Settled)) {
             return PartInsertResult::AlreadySettled;
         }
-        // TODO(spice-data-distribution): cap encoded_length against the max payload size;
-        // the only cap today is MAX_ENCODED_LENGTH inside the decode.
         let encoded_length =
             usize::try_from(commitment.encoded_length).expect("encoded length should fit in usize");
         // equal widths plus a verified proof imply the ordinal is in range
@@ -107,7 +161,7 @@ impl FetchItem {
         } else if part.len() != reed_solomon_part_length(encoded_length, encoder.data_parts()) {
             PartInsertResult::Garbage(AssembledDataError::WrongPartLength)
         } else {
-            let state = self.commitments.entry(commitment.clone()).or_insert_with(|| {
+            let state = commitments.entry(commitment.clone()).or_insert_with(|| {
                 CommitmentState::Tracking(CodedTracker::new(encoder.clone(), encoded_length))
             });
             let CommitmentState::Tracking(tracker) = state else {
@@ -117,7 +171,7 @@ impl FetchItem {
         };
         match &result {
             PartInsertResult::Decoded(_) | PartInsertResult::Garbage(_) => {
-                self.commitments.insert(commitment.clone(), CommitmentState::Settled);
+                commitments.insert(commitment.clone(), CommitmentState::Settled);
             }
             PartInsertResult::Accepted
             | PartInsertResult::Duplicate
@@ -163,16 +217,6 @@ impl VerifiedCodedPart {
         // the index check above bounds the ordinal by `total_parts`, a usize
         let ordinal = usize::try_from(ordinal).expect("verified ordinal fits in usize");
         Some(Self { commitment: commitment.clone(), total_parts, ordinal, part })
-    }
-
-    // TODO(spice-data-distribution): these accessors only feed the old witness ingress
-    // path; they go when witnesses move onto the engine (#16275).
-    pub(crate) fn ordinal(&self) -> usize {
-        self.ordinal
-    }
-
-    pub(crate) fn into_part(self) -> Box<[u8]> {
-        self.part
     }
 }
 
@@ -225,8 +269,7 @@ impl CodedTracker {
                         if hash(&borsh::to_vec(&data).unwrap()) != commitment.hash {
                             return Err(AssembledDataError::HashMismatch);
                         }
-                        id.verify_data(&data)?;
-                        Ok(data)
+                        id.verify_data(data)
                     });
                 match checked {
                     Ok(data) => PartInsertResult::Decoded(data),
@@ -245,10 +288,10 @@ pub(crate) enum PartInsertResult {
     /// The commitment was already settled, to data or to garbage; the part was not needed.
     AlreadySettled,
     /// The commitment decoded to this data, which matches the committed hash and the id.
-    Decoded(SpiceData),
+    Decoded(Decoded),
     /// The commitment settled without data.
     Garbage(AssembledDataError),
-    /// The sender already backed another commitment. Part ignored.
+    /// The sender already sent parts under another commitment. Part ignored.
     ConflictingCommitment,
 }
 
@@ -269,4 +312,6 @@ pub(crate) enum AssembledDataError {
     InvalidToShardId,
     #[error("decoded receipt proof from_shard_id is invalid")]
     InvalidFromShardId,
+    #[error("decoded witness is of another chunk")]
+    InvalidWitnessChunkId,
 }

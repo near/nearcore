@@ -1,5 +1,6 @@
-use super::encode::{EncodedData, encode};
-use super::{DATA_PARTS_RATIO, DataId, ServePolicies, ServePolicy, SpiceData};
+use super::encode::{EncodedData, EncodedLengthTooLarge, encode};
+use super::request::{RequestedItem, RequesterFault};
+use super::{DATA_PARTS_RATIO, DataId, ServePolicies, SpiceData, producers_in_epoch};
 use itertools::Itertools as _;
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
@@ -7,9 +8,8 @@ use near_primitives::reed_solomon::ReedSolomonEncoderCache;
 use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
 use near_primitives::types::AccountId;
 use near_store::adapter::chain_store::ChainStoreAdapter;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
-use strum::IntoStaticStr;
 
 /// A producer's push of data it produced: its own part, for every recipient.
 pub(crate) struct Push {
@@ -30,56 +30,41 @@ pub(crate) enum ServeOutcome {
     NotStored,
 }
 
-/// Why an inbound data request was rejected as malformed. A peer cannot produce any of these
-/// without violating the request grammar, so each is attributable to the sender.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, IntoStaticStr, thiserror::Error)]
-#[strum(serialize_all = "snake_case")]
-pub enum MalformedDataRequest {
-    #[error("no entries")]
-    NoEntries,
-    #[error("too many entries")]
-    TooManyEntries,
-    #[error("entry without ordinals")]
-    EntryWithoutOrdinals,
-    #[error("too many ordinals")]
-    TooManyOrdinals,
-    #[error("ordinal outside the producer set")]
-    OrdinalOutsideProducerSet,
-    #[error("shard id outside the shard layout")]
-    UnknownShard,
-    #[error("asked a node that does not produce the data")]
-    NotAProducer,
-}
-
-impl MalformedDataRequest {
-    pub fn as_str(self) -> &'static str {
-        self.into()
-    }
-}
-
-/// Why serving one requested item failed: malformed request, or a read on this node failed.
+/// Why serving one requested item failed: a requester fault, a read on this node failed, or the
+/// stored data is longer than any commitment for it may claim.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ServeError {
-    #[error("malformed request: {0}")]
-    Requester(#[from] MalformedDataRequest),
+    #[error("requester fault: {0}")]
+    Requester(#[from] RequesterFault),
     #[error("chain read failed: {0}")]
     Chain(#[from] Error),
+    #[error("stored data is too large to serve: {0}")]
+    DataTooLarge(#[from] EncodedLengthTooLarge),
+}
+
+/// Why a producer cannot push data it produced.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PushError {
+    #[error("chain read failed: {0}")]
+    Chain(#[from] Error),
+    #[error("data is too large to push: {0}")]
+    DataTooLarge(#[from] EncodedLengthTooLarge),
 }
 
 /// Computes the parts this node sends for the data it produces: its own part for a push,
 /// the requested parts for a pull. Encodes the data on each call.
-pub(crate) struct SpiceDataServer<P: ServePolicy = ServePolicies> {
+pub(crate) struct SpiceDataServer {
     encoders: ReedSolomonEncoderCache,
     chain_store: ChainStoreAdapter,
     epoch_manager: Arc<dyn EpochManagerAdapter>,
-    policies: P,
+    policies: ServePolicies,
 }
 
-impl<P: ServePolicy> SpiceDataServer<P> {
+impl SpiceDataServer {
     pub(crate) fn new(
         chain_store: ChainStoreAdapter,
         epoch_manager: Arc<dyn EpochManagerAdapter>,
-        policies: P,
+        policies: ServePolicies,
     ) -> Self {
         Self {
             encoders: ReedSolomonEncoderCache::new(DATA_PARTS_RATIO),
@@ -95,8 +80,13 @@ impl<P: ServePolicy> SpiceDataServer<P> {
         me: &AccountId,
         id: &DataId,
         data: &SpiceData,
-    ) -> Result<Push, Error> {
-        let producers = self.policies.producers(id)?;
+    ) -> Result<Push, PushError> {
+        let header = self.chain_store.get_block_header(id.block_hash())?;
+        let epoch_info =
+            self.epoch_manager.get_epoch_info(header.epoch_id()).map_err(Error::from)?;
+        let shard_layout =
+            self.epoch_manager.get_shard_layout(header.epoch_id()).map_err(Error::from)?;
+        let producers = producers_in_epoch(&epoch_info, &shard_layout, id)?;
         let recipients = self
             .policies
             .recipients(id)?
@@ -108,36 +98,37 @@ impl<P: ServePolicy> SpiceDataServer<P> {
             .position(|producer| producer == me)
             .expect("a node pushes only data it produced");
         let EncodedData { commitment, mut parts } =
-            encode(&self.encoders.entry(producers.len()), data);
+            encode(&self.encoders.entry(producers.len()), id, data)?;
         Ok(Push { recipients, commitment, part: parts.swap_remove(own_ordinal) })
     }
 
-    /// The requested `ordinals` of `id`, re-encoded from the stored data.
+    /// The requested parts of `item`, re-encoded from the stored data.
     pub(crate) fn requested_parts(
         &mut self,
         me: &AccountId,
-        id: &DataId,
-        ordinals: &BTreeSet<u64>,
+        item: &RequestedItem,
     ) -> Result<ServeOutcome, ServeError> {
+        let (id, ordinals) = (item.id(), item.ordinals());
         let header = self.chain_store.get_block_header(id.block_hash())?;
         let shard_layout =
             self.epoch_manager.get_shard_layout(header.epoch_id()).map_err(Error::from)?;
-        if !id.shard_endpoints().iter().all(|shard_id| shard_layout.shard_ids().contains(shard_id))
-        {
-            return Err(MalformedDataRequest::UnknownShard.into());
+        if !id.shard_ids().all(|shard_id| shard_layout.shard_ids().contains(&shard_id)) {
+            return Err(RequesterFault::UnknownShard.into());
         }
-        let producers = self.policies.producers(id)?;
+        let epoch_info =
+            self.epoch_manager.get_epoch_info(header.epoch_id()).map_err(Error::from)?;
+        let producers = producers_in_epoch(&epoch_info, &shard_layout, id)?;
         if !producers.contains(me) {
-            return Err(MalformedDataRequest::NotAProducer.into());
+            return Err(RequesterFault::NotAProducer.into());
         }
         if ordinals.last().is_some_and(|highest| *highest >= producers.len() as u64) {
-            return Err(MalformedDataRequest::OrdinalOutsideProducerSet.into());
+            return Err(RequesterFault::OrdinalOutsideProducerSet.into());
         }
         let Some(data) = self.policies.stored_data(id) else {
             return Ok(ServeOutcome::NotStored);
         };
         let EncodedData { commitment, parts } =
-            encode(&self.encoders.entry(producers.len()), &data);
+            encode(&self.encoders.entry(producers.len()), id, &data)?;
         let parts = parts.into_iter().filter(|part| ordinals.contains(&part.part_ord)).collect();
         Ok(ServeOutcome::Parts { commitment, parts })
     }

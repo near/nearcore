@@ -16,33 +16,25 @@ jobs:
       id-token: "write"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - id: gcp-auth
-        name: Authenticate with Google Cloud
-        continue-on-error: true
-        uses: "google-github-actions/auth@v2"
-        with:
-          workload_identity_provider: "projects/60246494556/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
-          service_account: "sccache-sa@nearone-services.iam.gserviceaccount.com"
-      - if: steps.gcp-auth.outcome == 'success'
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
-      - if: steps.gcp-auth.outcome == 'success'
-        run: |
-          echo "SCCACHE_GCS_BUCKET=nearone-sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_KEY_PREFIX=nearcore/ci" >> $GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+      - uses: ./.github/actions/setup-sccache
 
       # Install all the required tools
       - uses: taiki-e/install-action@7852930e42e73b6c323ae4435f5135b58754dfdd
         with:
           tool: just
 
-      - uses: ./.github/actions/install-clang
       - name: Build neard
+        # Fat LTO makes up most of the release build time and this job does not
+        # compare throughput numbers, so build without it. The overrides are
+        # limited to this step on purpose: the scheduled benchmarks in
+        # infra-ops build their own binary with the unmodified release profile.
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run:
           cargo build --release --features tx_generator --config .cargo/config.profiling.toml
 

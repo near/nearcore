@@ -44,20 +44,25 @@ pub(crate) fn replay_headers(
 
     for height in start_height..=end_height {
         if let Ok(block_hash) = chain_store.get_block_hash_by_height(height) {
-            let header = chain_store.get_block_header(&block_hash).unwrap().clone();
+            let header = chain_store.get_block_header(&block_hash).unwrap();
             tracing::trace!(%height, ?header, "height and header");
 
             let block_info = get_block_info(&header, &chain_store, epoch_manager.as_ref());
             epoch_manager_replay
                 .record_block_info(block_info, *header.random_value())
                 .unwrap()
+                .store_update
                 .commit();
 
-            if epoch_manager
-                .is_last_block_in_finished_epoch(&block_hash)
-                .expect("Could not determine if block is last block in epoch")
+            // Genesis has an `EpochInfo` for its hash but no epoch summary.
+            if !header.is_genesis()
+                && epoch_manager
+                    .is_last_block_in_finished_epoch(&block_hash)
+                    .expect("Could not determine if block is last block in epoch")
             {
-                let identifier = ValidatorInfoIdentifier::BlockHash(block_hash);
+                // `EpochId` reads the epoch summary (`DBCol::EpochValidatorInfo`), which is not
+                // GC'd, so it works for every finished epoch.
+                let identifier = ValidatorInfoIdentifier::EpochId(*header.epoch_id());
                 let original_validators =
                     epoch_manager.get_validator_info(identifier.clone()).unwrap();
                 let replayed_validators =

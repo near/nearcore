@@ -1,31 +1,30 @@
 use super::*;
-use crate::spice::tests::{build_to_last_pre_spice_block, save_and_record_block};
+use crate::spice::tests::save_and_record_block;
 use itertools::Itertools;
 use near_async::time::{Clock, Duration, FakeClock};
-use near_chain::test_utils::get_chain_with_genesis;
 use near_chain::{Block, Chain, ChainStoreAccess};
-use near_chain_configs::test_genesis::{TestGenesisBuilder, ValidatorsSpec};
-use near_chain_configs::{MutableConfigValue, TrackedShardsConfig};
+use near_chain_configs::MutableConfigValue;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_primitives::block_body::SpiceCoreStatement;
-use near_primitives::block_header::BlockHeader;
-use near_primitives::shard_layout::ShardLayout;
 use near_primitives::spice::partial_data::SpiceDataPart;
-use near_primitives::test_utils::pre_spice_protocol_version;
 use near_primitives::test_utils::{TestBlockBuilder, create_test_signer};
-use near_primitives::types::Balance;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{BlockHeight, EpochId};
-use near_primitives::types::{ChunkExecutionResult, SpiceChunkId};
-use near_store::Store;
+use near_primitives::types::{ChunkExecutionResult, SpiceChunkId, SpiceUncertifiedChunkInfo};
+use near_primitives::utils::get_execution_results_key;
 use near_store::adapter::StoreAdapter;
+use near_store::{DBCol, Store};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 mod batching;
 mod delivery;
+mod encoded_length;
 mod lifecycle;
+mod orphans;
 mod recovery;
 mod retries;
+mod witnesses;
 
 /// A block on `prev` whose core statements certify `chunk_ids`. Not validated or processed.
 fn certifying_block(prev: &Block, chunk_ids: &[SpiceChunkId]) -> Arc<Block> {
@@ -45,69 +44,17 @@ fn certifying_block(prev: &Block, chunk_ids: &[SpiceChunkId]) -> Arc<Block> {
         .build()
 }
 
-/// Writes `block` and its header to the chain's store, as block processing would.
-fn save_block(chain: &mut Chain, block: &Arc<Block>) {
-    let mut store_update = chain.mut_chain_store().store_update();
-    store_update.save_block_header(block.header().clone()).unwrap();
-    store_update.save_block(block.clone());
-    store_update.commit().unwrap();
-}
-
-/// The chain's policies with fixed producer lists in place of the chain's single
-/// chunk producer.
-struct TestPolicy {
-    chain_policies: FetchPolicies,
-    producers: Vec<AccountId>,
-    /// Producers for items from these shards, in place of `producers`.
-    producers_by_from_shard: HashMap<u64, Vec<AccountId>>,
-    /// Blocks whose `needed_items` fails.
-    failing_blocks: HashSet<CryptoHash>,
-}
-
-impl TestPolicy {
-    /// The chain's policies for a node that applies `shard`, with the fixed producers.
-    fn applying(chain: &Chain, shard: u64) -> Self {
-        Self {
-            chain_policies: chain_fetch_policies(chain, shard),
-            producers: producers(),
-            producers_by_from_shard: HashMap::new(),
-            failing_blocks: HashSet::new(),
-        }
-    }
-
-    fn producers_of(&self, id: &DataId) -> Vec<AccountId> {
-        let DataId::ReceiptProof { source, .. } = id;
-        let from_shard: u64 = source.shard_id.into();
-        self.producers_by_from_shard.get(&from_shard).unwrap_or(&self.producers).clone()
-    }
-}
-
-impl FetchPolicy for TestPolicy {
-    fn needed_items(&self, block: &BlockHeader) -> Result<Vec<(DataId, Vec<AccountId>)>, Error> {
-        if self.failing_blocks.contains(block.hash()) {
-            return Err(Error::Other("no items".to_string()));
-        }
-        Ok(self
-            .chain_policies
-            .needed_items(block)?
-            .into_iter()
-            .map(|(id, _)| {
-                let producers = self.producers_of(&id);
-                (id, producers)
-            })
-            .collect())
-    }
-
-    fn is_done(&self, id: &DataId) -> bool {
-        self.chain_policies.is_done(id)
-    }
-
-    fn made_pullable_by(&self, block: &Block) -> Result<Vec<DataId>, Error> {
-        self.chain_policies.made_pullable_by(block)
-    }
-
-    fn producers(&self, id: &DataId) -> Result<Vec<AccountId>, Error> {
-        Ok(self.producers_of(id))
+impl SpiceDataManager {
+    /// Receives `parts` for `id` in a message `sender`'s test signer signed.
+    fn receive_from(
+        &mut self,
+        sender: &AccountId,
+        id: &DataId,
+        commitment: &SpiceDataCommitment,
+        parts: Vec<SpiceDataPart>,
+    ) -> Result<PartsOutcome, SenderFault> {
+        let signer = create_test_signer(sender.as_str());
+        self.on_parts_received(signed_by(&signer, id, commitment, parts))
     }
 }
 
@@ -130,25 +77,21 @@ fn by_producer(requests: Vec<PullRequest>) -> WantsByProducer {
     by_producer
 }
 
-/// The requests as `producer -> ordinals` for the one item `id`.
+/// The requests for `id`, as `producer -> ordinals`.
 fn wants_for(requests: Vec<PullRequest>, id: &DataId) -> BTreeMap<AccountId, BTreeSet<u64>> {
     by_producer(requests)
         .into_iter()
-        .map(|(producer, mut wants)| {
-            let ordinals = wants.remove(id).unwrap_or_else(|| panic!("no wants for {id:?}"));
-            assert!(wants.is_empty(), "wants for other items: {wants:?}");
-            (producer, ordinals)
-        })
+        .filter_map(|(producer, mut wants)| Some((producer, wants.remove(id)?)))
         .collect()
 }
 
-/// A manager whose node applies one shard, shard 1 unless built with `applying`: it needs
-/// the proof from every other shard into that one, unless that proof is on disk. On the
-/// two-shard chain that is `(0 -> 1)` only. Nothing is certified until
+/// A manager whose node applies one shard, shard 1 unless built with `applying`, as a chunk producer
+/// of it: the proof from every other shard into that one is pushed to it, and it needs it unless
+/// that proof is on disk. On the two-shard chain that is `(0 -> 1)` only. Nothing is certified until
 /// `certify_up_to` says so, and nothing is finally executed until
 /// `set_final_execution_head` says so. Time stands still until `clock` is advanced.
 struct TestManager {
-    manager: SpiceDataManager<TestPolicy>,
+    manager: SpiceDataManager,
     clock: FakeClock,
     store: Store,
     /// The highest height `certify_up_to` certified.
@@ -165,14 +108,43 @@ impl TestManager {
         Self::with_pull_config(chain, shard, PullConfig::default())
     }
 
+    /// A manager whose node produces no chunk and applies `shard` without a push reaching it.
+    fn pull_only(chain: &Chain, shard: u64) -> Self {
+        Self::with_shard_tracker(
+            chain,
+            applying_shard_tracker(chain, shard),
+            Some(account("observer.near")),
+            PullConfig::default(),
+        )
+    }
+
     fn with_pull_config(chain: &Chain, shard: u64, pull_config: PullConfig) -> Self {
+        Self::with_shard_tracker(
+            chain,
+            applying_shard_tracker(chain, shard),
+            Some(shard_producer(shard, 0)),
+            pull_config,
+        )
+    }
+
+    fn with_shard_tracker(
+        chain: &Chain,
+        shard_tracker: ShardTracker,
+        me: Option<AccountId>,
+        pull_config: PullConfig,
+    ) -> Self {
         let store = chain.chain_store.store();
         let shard_layout = chain.epoch_manager.get_shard_layout(&EpochId::default()).unwrap();
         Self {
             manager: SpiceDataManager::new(
                 pull_config,
                 store.chain_store(),
-                TestPolicy::applying(chain, shard),
+                chain.epoch_manager.clone(),
+                shard_tracker,
+                MutableConfigValue::new(
+                    me.map(|me| Arc::new(create_test_signer(me.as_str()))),
+                    "validator_signer",
+                ),
             ),
             clock: FakeClock::default(),
             store,
@@ -181,8 +153,9 @@ impl TestManager {
         }
     }
 
-    /// Marks the tracked items pullable as a block certifying every shard's chunks of every
-    /// canonical block up to `height` would.
+    /// Certifies every shard's chunks of every canonical block up to `height`, as the block after
+    /// it would: the stored uncertified chunks of the canonical blocks above it drop them, and the
+    /// manager applies the core statements of a block certifying them.
     fn certify_up_to(&mut self, height: BlockHeight) {
         let chain_store = self.store.chain_store();
         let chunk_ids: Vec<SpiceChunkId> = (1..=height)
@@ -192,12 +165,80 @@ impl TestManager {
             })
             .collect();
         let head = chain_store.get_block(&chain_store.head().unwrap().last_block_hash).unwrap();
-        self.manager.mark_pullable_by(&certifying_block(&head, &chunk_ids)).unwrap();
+        self.drop_uncertified_chunks(height + 1..=head.header().height(), &chunk_ids);
+        self.manager.apply_core_statements(&certifying_block(&head, &chunk_ids)).unwrap();
         self.certified_height = self.certified_height.max(height);
+    }
+
+    /// Removes `chunk_ids` from the stored uncertified chunks of the canonical blocks at `heights`.
+    fn drop_uncertified_chunks(
+        &self,
+        heights: RangeInclusive<BlockHeight>,
+        chunk_ids: &[SpiceChunkId],
+    ) {
+        self.edit_uncertified_chunks(heights, |_, row| {
+            row.retain(|info| !chunk_ids.contains(&info.chunk_id))
+        });
+    }
+
+    /// Rewrites the stored uncertified chunks of the canonical blocks at `heights` with `edit`,
+    /// given each block's height. The column is written once, so each row is deleted before it is
+    /// rewritten.
+    fn edit_uncertified_chunks(
+        &self,
+        heights: RangeInclusive<BlockHeight>,
+        edit: impl Fn(BlockHeight, &mut Vec<SpiceUncertifiedChunkInfo>),
+    ) {
+        let chain_store = self.store.chain_store();
+        let col = DBCol::uncertified_chunks();
+        let mut rows = Vec::new();
+        for height in heights {
+            let Ok(block_hash) = chain_store.get_block_hash_by_height(height) else {
+                continue;
+            };
+            let Some(mut row) =
+                self.store.get_ser::<Vec<SpiceUncertifiedChunkInfo>>(col, block_hash.as_ref())
+            else {
+                continue;
+            };
+            edit(height, &mut row);
+            rows.push((block_hash, row));
+        }
+        let mut deletes = self.store.store_update();
+        for (block_hash, _) in &rows {
+            deletes.delete(col, block_hash.as_ref());
+        }
+        deletes.commit();
+        let mut inserts = self.store.store_update();
+        for (block_hash, row) in &rows {
+            inserts.insert_ser(col, block_hash.as_ref(), row);
+        }
+        inserts.commit();
+    }
+
+    /// A node with `me`'s account that applies `shard`.
+    fn as_validator(chain: &Chain, shard: u64, me: AccountId) -> Self {
+        Self::with_shard_tracker(
+            chain,
+            applying_shard_tracker(chain, shard),
+            Some(me),
+            PullConfig::default(),
+        )
     }
 
     fn set_final_execution_head(&self, block: &Block) {
         set_final_execution_head(&self.store, block);
+    }
+
+    /// Applies `change` to the proofs into `shard`, as the chunk executor sends it, and returns the
+    /// pull requests.
+    fn change_needs(&mut self, shard: u64, change: NeedChange) -> Vec<PullRequest> {
+        self.manager.on_receipt_proof_needs(ShardId::new(shard), change, self.clock.now())
+    }
+
+    /// The chunk executor misses the proofs from `sources` into `shard`.
+    fn need(&mut self, shard: u64, sources: &[SpiceChunkId]) -> Vec<PullRequest> {
+        self.change_needs(shard, NeedChange::Needed(sources.to_vec()))
     }
 
     /// Writes `block` to the store as the consensus final head.
@@ -211,6 +252,35 @@ impl TestManager {
         self.manager.track_block(block).unwrap();
     }
 
+    /// The chunk of `shard` in `block`, with its execution result stored as its certification does.
+    fn certified_chunk(&self, block: &Block, shard: u64) -> SpiceChunkId {
+        let chunk_id = SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(shard) };
+        let execution_result = ChunkExecutionResult {
+            chunk_extra: ChunkExtra::new_with_only_state_root(block.hash()),
+            outgoing_receipts_root: CryptoHash::default(),
+        };
+        let mut store_update = self.store.store_update();
+        store_update.insert_ser(
+            DBCol::execution_results(),
+            &get_execution_results_key(block.hash(), chunk_id.shard_id),
+            &execution_result,
+        );
+        store_update.commit();
+        chunk_id
+    }
+
+    /// The heights holding tracked receipt proofs, lowest first.
+    fn tracked_proof_heights(&self) -> Vec<BlockHeight> {
+        self.manager
+            .items
+            .ids_in(..)
+            .filter(|(_, id)| matches!(id, DataId::ReceiptProof(_)))
+            .map(|(height, _)| height)
+            .sorted()
+            .dedup()
+            .collect()
+    }
+
     fn is_tracking(&self, id: &DataId) -> bool {
         self.manager.is_tracking(id)
     }
@@ -220,27 +290,23 @@ impl TestManager {
     }
 
     fn is_pullable(&self, id: &DataId) -> bool {
-        self.manager.pulls.is_pullable(id)
+        self.manager.items.is_pullable(id)
     }
 
     /// Asserts no item and no index entry is left for `id`.
     fn assert_forgotten(&self, id: &DataId) {
         assert!(!self.is_tracking(id));
-        assert!(!self.manager.items_by_height.values().any(|ids| ids.contains(id)));
+        assert!(!self.manager.items.ids_in(..).any(|(_, indexed)| indexed == id));
         assert!(!self.is_pullable(id));
         assert!(!self.manager.pulls.holds_state_for(id));
-        assert!(!self.manager.delivered_items.contains(id));
+        assert!(!self.manager.delivered_items.contains_key(id));
+        assert!(!self.manager.items.done_ids_in(..).any(|indexed| indexed == id));
     }
 
     /// Tracks `block` and returns the id of the one proof the policy needs from it.
     fn track_needed_proof(&mut self, block: &Block) -> DataId {
         self.track_block(block);
         receipt_id(block, 0, 1)
-    }
-
-    /// Items from `from_shard` are served by `producers` instead of the default list.
-    fn set_producers_for(&mut self, from_shard: u64, producers: Vec<AccountId>) {
-        self.manager.policies.producers_by_from_shard.insert(from_shard, producers);
     }
 
     /// `block` was processed at the clock's current time.
@@ -252,7 +318,7 @@ impl TestManager {
             block.header().height(),
             self.certified_height
         );
-        self.manager.on_block_processed(block.hash(), self.clock.now())
+        self.manager.on_block_processed(block.hash(), self.clock.now()).pull_requests
     }
 
     /// Delivers `parts` and asserts the item keeps collecting.
@@ -263,8 +329,7 @@ impl TestManager {
         commitment: &SpiceDataCommitment,
         parts: Vec<SpiceDataPart>,
     ) {
-        let result =
-            self.manager.on_parts_received(sender, id, commitment, parts, TOTAL_PARTS).unwrap();
+        let result = self.manager.receive_from(sender, id, commitment, parts).unwrap();
         assert_matches!(result, PartsOutcome::Collecting);
     }
 
@@ -272,9 +337,8 @@ impl TestManager {
     fn deliver(&mut self, sender: &AccountId, id: &DataId, data: &SpiceData) {
         let (commitment, mut parts) = encode_to_wire(&encoder(), data);
         parts.truncate(DATA_PARTS);
-        let result =
-            self.manager.on_parts_received(sender, id, &commitment, parts, TOTAL_PARTS).unwrap();
-        assert_matches!(result, PartsOutcome::Decoded(decoded) if &decoded == data);
+        let result = self.manager.receive_from(sender, id, &commitment, parts).unwrap();
+        assert_matches!(result, PartsOutcome::Decoded(decoded) if decoded == decoded_data(id, data.clone()));
     }
 
     fn item(&self, id: &DataId) -> &FetchItem {
@@ -282,17 +346,15 @@ impl TestManager {
     }
 
     fn bound_commitment(&self, id: &DataId, producer: &AccountId) -> Option<&SpiceDataCommitment> {
-        let (_, bound) = self
-            .item(id)
-            .producers
-            .iter()
-            .find(|(account, _)| account == producer)
+        let item = self.item(id);
+        let index = item
+            .producer_index(producer)
             .unwrap_or_else(|| panic!("{producer} is not a producer of {id:?}"));
-        bound.as_ref()
+        item.producers[index].commitment.as_ref()
     }
 
     fn tracker(&self, id: &DataId, commitment: &SpiceDataCommitment) -> &CodedTracker {
-        match self.item(id).commitments.get(commitment) {
+        match self.item(id).commitments().and_then(|commitments| commitments.get(commitment)) {
             Some(CommitmentState::Tracking(tracker)) => tracker,
             other => panic!("commitment is not tracked: {other:?}"),
         }
@@ -313,7 +375,20 @@ fn encode_garbage_to_wire(encoded_length: usize) -> (SpiceDataCommitment, Vec<Sp
     wire_parts(parts, encoded_length as u64, CryptoHash::default())
 }
 
-/// The ids of the receipt proofs `policies` needs from `block`.
-fn needed_receipt_ids(policies: &FetchPolicies, block: &Block) -> HashSet<DataId> {
-    policies.needed_items(block.header()).unwrap().into_iter().map(|(id, _)| id).collect()
+/// The ids of the receipt proofs pushed to `me` that a node with `shard_tracker` needs from `block`.
+fn needed_receipt_ids(
+    chain: &Chain,
+    shard_tracker: &ShardTracker,
+    me: &AccountId,
+    block: &Block,
+) -> HashSet<DataId> {
+    receipt_proof::needed_items(
+        chain.epoch_manager.as_ref(),
+        shard_tracker,
+        Some(me),
+        block.header(),
+    )
+    .unwrap()
+    .into_iter()
+    .collect()
 }

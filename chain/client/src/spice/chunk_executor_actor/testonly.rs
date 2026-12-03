@@ -12,6 +12,7 @@ use near_chain::ChainGenesis;
 use near_chain::spice::chunk_application::ChunkPersistenceConfig;
 use near_chain::spice::core::SpiceCoreReader;
 use near_chain::spice::core_writer_actor::{ProcessedBlock, SpiceCoreWriterActor};
+use near_chain::state_snapshot_actor::SnapshotCallbacks;
 use near_chain::types::RuntimeAdapter;
 use near_chain_configs::MutableValidatorSigner;
 use near_epoch_manager::EpochManagerAdapter;
@@ -61,6 +62,7 @@ impl TestonlySyncChunkExecutorActor {
         network_adapter: PeerManagerAdapter,
         validator_signer: MutableValidatorSigner,
         chunk_persistence_config: ChunkPersistenceConfig,
+        snapshot_callbacks: Option<SnapshotCallbacks>,
     ) -> Self {
         let (actor_sc, actor_rc) = unbounded();
         let myself_sender = Sender::from_fn(move |event: ExecutorApplyChunksDone| {
@@ -94,6 +96,7 @@ impl TestonlySyncChunkExecutorActor {
                 move |message| produced_receipt_proofs.write().push_back(message)
             }),
             witness: noop().into_sender(),
+            receipt_proof_needs: noop().into_sender(),
         };
         Self {
             actor: ChunkExecutorActor::new(
@@ -109,6 +112,7 @@ impl TestonlySyncChunkExecutorActor {
                 core_writer_sender,
                 data_distributor_adapter,
                 chunk_persistence_config,
+                snapshot_callbacks,
             ),
             actor_rc,
             tasks_rc,
@@ -144,15 +148,18 @@ impl TestonlySyncChunkExecutorActor {
     fn run_internal_events(&mut self) {
         loop {
             let mut events_processed = 0;
-            while let Ok(Some(task)) = self.tasks_rc.try_next() {
+            while let Ok(task) = self.tasks_rc.try_recv() {
                 events_processed += 1;
                 task();
             }
-            while let Ok(Some(event)) = self.actor_rc.try_next() {
+            while let Ok(event) = self.actor_rc.try_recv() {
                 events_processed += 1;
                 let block_hash = event.block_hash;
+                let shard_uid = event.shard_uid;
                 let outgoing_proofs = self.actor.per_shard_apply_done(event);
-                self.actor.coordinator_post_apply(&block_hash, &outgoing_proofs).unwrap();
+                self.actor
+                    .coordinator_post_apply(&block_hash, shard_uid, &outgoing_proofs)
+                    .unwrap();
             }
             if events_processed == 0 {
                 break;

@@ -6,6 +6,7 @@ mod tests {
     use near_async::time::{Duration, FakeClock, Utc};
     use near_crypto::{KeyType, PublicKey};
     use near_epoch_manager::EpochManagerAdapter;
+    use near_epoch_manager::aggregated_epoch_stats::AggregatedEpochStats;
     use near_o11y::testonly::init_test_logger;
     use near_primitives::errors::EpochError;
     use near_primitives::hash::CryptoHash;
@@ -41,7 +42,6 @@ mod tests {
         }
     }
 
-    /// Verify that the ChunkProducers column is populated after processing a block.
     #[test]
     fn test_chunk_producers_populated_after_block_processing() {
         init_test_logger();
@@ -230,7 +230,7 @@ mod tests {
             .chain_store()
             .store()
             .get_ser(DBCol::ChunkProducers, &get_block_shard_id(&parent_hash, shard_id));
-        assert!(parent_row.is_some(), "parent row exists (seeded for later chunks)");
+        assert!(parent_row.is_some(), "parent row exists (written for later chunks)");
         assert_ne!(parent_row.unwrap().account_id().as_str(), "sentinel");
     }
 
@@ -316,12 +316,12 @@ mod tests {
         );
     }
 
-    /// A cross-epoch grandparent anchor resolves via the canonical sampler, ignoring its DB row.
+    /// A cross-epoch grandparent anchor resolves via the plain sampler, ignoring its DB row.
     #[test]
     // TestBlockBuilder does not maintain spice's prev_last_certified_block_epoch_id
     // across epoch boundaries, so header validation rejects the boundary block.
     #[cfg_attr(feature = "protocol_feature_spice", ignore)]
-    fn test_cross_epoch_anchor_resolves_canonically() {
+    fn test_cross_epoch_anchor_resolves_by_plain_sampling() {
         init_test_logger();
         let clock = FakeClock::new(Utc::from_unix_timestamp(1601510400).unwrap());
         clock.advance(Duration::milliseconds(3444));
@@ -384,7 +384,7 @@ mod tests {
                 .get_chunk_producer_info_from_prev_block(&parent_hash, shard_id)
                 .unwrap();
             let height = chain.get_block_header(&parent_hash).unwrap().height() + 1;
-            let canonical = epoch_manager
+            let plain = epoch_manager
                 .get_chunk_producer_info(&ChunkProductionKey {
                     epoch_id: chunk_epoch,
                     height_created: height,
@@ -393,17 +393,17 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 resolved.account_id(),
-                canonical.account_id(),
-                "cross-epoch anchor must resolve canonically",
+                plain.account_id(),
+                "cross-epoch anchor must resolve by plain sampling",
             );
             assert_ne!(resolved.account_id().as_str(), "sentinel");
         }
         assert!(cross_epoch_pairs > 0, "test must exercise at least one epoch boundary");
     }
 
-    /// Chunks at genesis + 1 have no real grandparent and resolve canonically.
+    /// Chunks at genesis + 1 have no real grandparent and resolve by plain sampling.
     #[test]
-    fn test_low_height_resolves_canonically() {
+    fn test_low_height_resolves_by_plain_sampling() {
         init_test_logger();
         let clock = FakeClock::new(Utc::from_unix_timestamp(1601510400).unwrap());
         let (chain, epoch_manager, _, _) = setup(clock.clock());
@@ -422,16 +422,16 @@ mod tests {
             let resolved = epoch_manager
                 .get_chunk_producer_info_from_prev_block(&genesis_hash, shard_id)
                 .unwrap();
-            let canonical = epoch_manager
+            let plain = epoch_manager
                 .get_chunk_producer_info(&ChunkProductionKey {
                     epoch_id,
                     height_created: genesis_height + 1,
                     shard_id,
                 })
                 .unwrap();
-            assert_eq!(resolved.account_id(), canonical.account_id());
+            assert_eq!(resolved.account_id(), plain.account_id());
 
-            // The wire sentinel (default hash) also routes to the canonical sampler.
+            // The wire sentinel (default hash) also routes to the plain sampler.
             let resolved = epoch_manager
                 .get_chunk_producer_info_anchored(
                     Some(&CryptoHash::default()),
@@ -440,7 +440,7 @@ mod tests {
                     shard_id,
                 )
                 .unwrap();
-            assert_eq!(resolved.account_id(), canonical.account_id());
+            assert_eq!(resolved.account_id(), plain.account_id());
         }
     }
 
@@ -475,8 +475,13 @@ mod tests {
                 .get_ser(DBCol::ChunkProducers, &get_block_shard_id(anchor, shard_id))
         };
 
+        let aggregator_row = |chain: &Chain, block: &CryptoHash| -> bool {
+            chain.chain_store().store().exists(DBCol::AggregatedEpochStats, block.as_ref())
+        };
+
         for anchor in &hashes {
             assert!(row(&chain, anchor).is_some(), "row should exist before GC for {anchor}");
+            assert!(aggregator_row(&chain, anchor), "aggregator row should exist for {anchor}");
         }
 
         // GCMode::Canonical clears block_hash.prev, so passing hashes[5] clears anchor hashes[4].
@@ -487,13 +492,18 @@ mod tests {
         store_update
             .clear_block_data(epoch_manager.as_ref(), input_hash, GCMode::Canonical(tries))
             .unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
 
         assert!(
             row(&chain, &cleared_anchor).is_none(),
             "below-boundary anchor row must be deleted"
         );
         assert!(row(&chain, &input_hash).is_some(), "canonical GC clears prev, not the input hash");
+        assert!(
+            !aggregator_row(&chain, &cleared_anchor),
+            "cleared block's aggregator row must be deleted"
+        );
+        assert!(aggregator_row(&chain, &input_hash), "input hash keeps its aggregator row");
 
         // The chunk built on hashes[7] anchors on its grandparent hashes[6].
         assert!(row(&chain, &hashes[6]).is_some(), "above-boundary anchor row must be retained");
@@ -554,6 +564,10 @@ mod tests {
                 .get_ser(DBCol::ChunkProducers, &get_block_shard_id(&fork_hash, shard_id))
         };
         assert!(row(&chain).is_some(), "fork's row should exist before GC");
+        let aggregator_row = |chain: &Chain| -> bool {
+            chain.chain_store().store().exists(DBCol::AggregatedEpochStats, fork_hash.as_ref())
+        };
+        assert!(aggregator_row(&chain), "fork's aggregator row should exist before GC");
 
         // GCMode::Fork clears the given block directly (no prev reassignment).
         let tries = chain.runtime_adapter.get_tries();
@@ -561,15 +575,16 @@ mod tests {
         store_update
             .clear_block_data(epoch_manager.as_ref(), fork_hash, GCMode::Fork(tries))
             .unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
 
         assert!(row(&chain).is_none(), "fork block's ChunkProducers rows must be deleted");
+        assert!(!aggregator_row(&chain), "fork block's aggregator row must be deleted");
     }
 
     /// clear_head_block_data (the undo-block path) deletes ChunkProducers exactly where it
     /// deletes BlockInfo: for the body head only. Header-only anchors above the body head keep
     /// both their BlockInfo and their ChunkProducers rows, so the rows stay valid and survive a
-    /// header re-sync. Mirroring BlockInfo lets re-processing the body head re-seed its row
+    /// header re-sync. Mirroring BlockInfo lets re-processing the body head rewrite its row
     /// cleanly.
     #[test]
     fn test_chunk_producers_garbage_collected_on_undo_block() {
@@ -616,15 +631,20 @@ mod tests {
                 .get_ser(DBCol::ChunkProducers, &get_block_shard_id(anchor, shard_id))
         };
 
+        let aggregator_row = |chain: &Chain, block: &CryptoHash| -> bool {
+            chain.chain_store().store().exists(DBCol::AggregatedEpochStats, block.as_ref())
+        };
+
         for anchor in [blocks[3].hash(), blocks[4].hash(), blocks[5].hash()] {
             for shard_id in shard_layout.shard_ids() {
                 assert!(row(&chain, anchor, shard_id).is_some(), "row should exist for {anchor}");
             }
+            assert!(aggregator_row(&chain, anchor), "aggregator row should exist for {anchor}");
         }
 
         let mut store_update = chain.mut_chain_store().store_update();
         store_update.clear_head_block_data(epoch_manager.as_ref()).unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
 
         // Body head (blocks[3]) row is deleted alongside its BlockInfo.
         for shard_id in shard_layout.shard_ids() {
@@ -634,6 +654,10 @@ mod tests {
                 blocks[3].hash()
             );
         }
+        assert!(
+            !aggregator_row(&chain, blocks[3].hash()),
+            "undo-block must delete the body head's aggregator row"
+        );
         // Header-only anchors keep their BlockInfo, so their ChunkProducers rows must stay
         // paired (retained).
         for anchor in [blocks[4].hash(), blocks[5].hash()] {
@@ -643,13 +667,15 @@ mod tests {
                     "undo-block must retain ChunkProducers for header-only anchor {anchor}"
                 );
             }
+            assert!(
+                aggregator_row(&chain, anchor),
+                "undo-block must retain the aggregator row of header-only anchor {anchor}"
+            );
         }
 
         // Re-syncing the headers restores the deleted body-head row and keeps the header-only
-        // ones. The body head re-seeds in-process only because has_block_info asks the store:
-        // clear_head_block_data deletes its BlockInfo there but not from the epoch manager's
-        // blocks_info cache, so a cache-based guard would report it as still recorded and skip
-        // the seeder, leaving the row orphaned until a restart.
+        // ones. clear_head_block_data deletes the body head's BlockInfo, so has_block_info
+        // reports it as not recorded and the row writer runs again.
         chain
             .sync_block_headers(blocks[3..=5].iter().map(|b| b.header().clone().into()).collect())
             .unwrap();
@@ -664,7 +690,7 @@ mod tests {
     }
 
     /// Normal canonical GC deletes ChunkProducers rows for header-only hashes (fork
-    /// siblings, synced-ahead headers never given a body). Those rows are seeded per header
+    /// siblings, synced-ahead headers never given a body). Those rows are written per header
     /// but are not covered by clear_block_data (which only clears block-body hashes); the
     /// clear_chunk_data_and_headers sweep must delete them before HeaderHashesByHeight is
     /// dropped, else they orphan permanently once the height index is gone.
@@ -701,7 +727,7 @@ mod tests {
         // plus a ChunkProducers row keyed by (fork_hash, shard_id).
         let mut store_update = chain.mut_chain_store().store_update();
         store_update.save_block_header(fork.header().clone()).unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
         let sentinel = ValidatorStake::new(
             "fork-cp".parse().unwrap(),
             PublicKey::empty(KeyType::ED25519),
@@ -712,6 +738,11 @@ mod tests {
             DBCol::ChunkProducers,
             &get_block_shard_id(&fork_hash, shard_id),
             &sentinel,
+        );
+        store_update.set_ser(
+            DBCol::AggregatedEpochStats,
+            fork_hash.as_ref(),
+            &AggregatedEpochStats::new(epoch_id, fork_hash),
         );
         store_update.commit();
 
@@ -729,11 +760,15 @@ mod tests {
         // deterministic way to exercise the header-only deletion.
         let mut store_update = chain.mut_chain_store().store_update();
         store_update.clear_chunk_data_and_headers(4).unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
 
         assert!(
             fork_row(&chain).is_none(),
             "header-only fork's ChunkProducers row must be deleted by the header sweep"
+        );
+        assert!(
+            !chain.chain_store().store().exists(DBCol::AggregatedEpochStats, fork_hash.as_ref()),
+            "header-only fork's aggregator row must be deleted by the header sweep"
         );
     }
 

@@ -45,8 +45,8 @@ pub(crate) fn save_and_record_block(chain: &mut Chain, block: &Arc<Block>) {
     );
     let epoch_manager_update =
         chain.epoch_manager.record_block_info(block_info, *block.header().random_value()).unwrap();
-    store_update.merge(epoch_manager_update.into());
-    store_update.commit().unwrap();
+    store_update.merge(epoch_manager_update.store_update.into());
+    store_update.commit();
 }
 
 /// A pre-spice genesis for the activation-boundary tests, with `producers` and
@@ -165,7 +165,6 @@ fn pre_spice_chunk_headers(
                 BandwidthRequests::empty(),
                 None,
                 &chunk_signer,
-                pre_spice_protocol_version(),
             ));
             *chunk_header.height_included_mut() = height;
             chunk_header

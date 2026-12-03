@@ -10,7 +10,9 @@ use crate::action::DeployGlobalContractAction;
 use crate::action::delegate::VersionedDelegateActionRef;
 use crate::errors::IntegerOverflowError;
 use crate::receipt::{Receipt, VersionedActionReceipt, VersionedReceiptEnum};
-use crate::transaction::{Action, DeployContractAction, Transaction};
+use crate::transaction::{
+    Action, DeployContractAction, ECC_METHOD_NAME, EccTransaction, Transaction,
+};
 use crate::types::{AccountId, Balance, Compute, Gas};
 use crate::universal_state_init::{RawStateInit, state_init_counts};
 use near_crypto::{KeyType, PublicKey};
@@ -86,6 +88,28 @@ fn gas_key_send_pk_len(config: &RuntimeConfig, public_key: &PublicKey) -> usize 
     }
 }
 
+/// Send fee of a function call whose method name and args together have `num_bytes`.
+pub fn function_call_send_fee(
+    fees: &RuntimeFeesConfig,
+    sender_is_receiver: bool,
+    num_bytes: u64,
+) -> ParameterCost {
+    let base_fee = fees.fee(ActionCosts::function_call_base).send_fee(sender_is_receiver);
+    let byte_fee = fees.fee(ActionCosts::function_call_byte).send_fee(sender_is_receiver);
+    let all_bytes_fee = byte_fee.checked_mul(num_bytes).unwrap();
+
+    base_fee.checked_add(all_bytes_fee).unwrap()
+}
+
+/// Exec fee of a function call whose method name and args together have `num_bytes`.
+pub fn function_call_exec_fee(fees: &RuntimeFeesConfig, num_bytes: u64) -> ParameterCost {
+    let base_fee = fees.fee(ActionCosts::function_call_base).exec_fee();
+    let byte_fee = fees.fee(ActionCosts::function_call_byte).exec_fee();
+    let all_bytes_fee = byte_fee.checked_mul(num_bytes).unwrap();
+
+    base_fee.checked_add(all_bytes_fee).unwrap()
+}
+
 /// Total sum of gas that needs to be burnt to send these actions.
 pub fn total_send_fees(
     config: &RuntimeConfig,
@@ -113,13 +137,7 @@ pub fn total_send_fees(
             FunctionCall(function_call_action) => {
                 let num_bytes = function_call_action.method_name.as_bytes().len() as u64
                     + function_call_action.args.len() as u64;
-                let base_fee =
-                    fees.fee(ActionCosts::function_call_base).send_fee(sender_is_receiver);
-                let byte_fee =
-                    fees.fee(ActionCosts::function_call_byte).send_fee(sender_is_receiver);
-                let all_bytes_fee = byte_fee.checked_mul(num_bytes).unwrap();
-
-                base_fee.checked_add(all_bytes_fee).unwrap()
+                function_call_send_fee(fees, sender_is_receiver, num_bytes)
             }
             Transfer(_) => {
                 // Account for implicit account creation
@@ -354,11 +372,7 @@ pub fn exec_fee(
         FunctionCall(function_call_action) => {
             let num_bytes = function_call_action.method_name.as_bytes().len() as u64
                 + function_call_action.args.len() as u64;
-            let base_fee = fees.fee(ActionCosts::function_call_base).exec_fee();
-            let byte_fee = fees.fee(ActionCosts::function_call_byte).exec_fee();
-            let all_bytes_fee = byte_fee.checked_mul(num_bytes).unwrap();
-
-            base_fee.checked_add(all_bytes_fee).unwrap()
+            function_call_exec_fee(fees, num_bytes)
         }
         Transfer(_) => {
             // Account for implicit account creation
@@ -461,6 +475,12 @@ fn permission_exec_fees(
     key_fee.checked_add(nonce_fee.total()).unwrap()
 }
 
+/// The price the gas attached to a chain's first receipts is bought at, given the gas price the
+/// chunk is applied with.
+pub fn receipt_gas_price(config: &RuntimeConfig, current_gas_price: Balance) -> Balance {
+    std::cmp::max(current_gas_price, config.min_gas_purchase_price)
+}
+
 /// Returns the total cost of converting a `tx` into a receipt, including the
 /// costs of the spawned receipts.
 pub fn tx_cost(
@@ -531,7 +551,7 @@ pub fn calculate_tx_cost(
     // Gas attached to the receipt is purchased at a price which should be at least as large as
     // min_gas_purchase_price. Later it might be burned at a lower price, in which case the price
     // difference will be refunded.
-    let receipt_gas_price = std::cmp::max(current_gas_price, config.min_gas_purchase_price);
+    let receipt_gas_price = receipt_gas_price(config, current_gas_price);
     let remaining_gas_amount = safe_gas_to_balance(receipt_gas_price, gas_remaining)?;
     let gas_cost = safe_add_balance(burnt_amount, remaining_gas_amount)?;
     let deposit_cost = total_deposit(actions)?;
@@ -545,6 +565,71 @@ pub fn calculate_tx_cost(
         gas_cost,
         deposit_cost,
         total_cost,
+    })
+}
+
+/// Describes what an external contract call burns before its method runs.
+#[derive(Debug, Clone)]
+pub struct EccCost {
+    /// Total amount of gas burnt by the fees of the call.
+    pub gas_burnt: Gas,
+    /// Total amount of the compute budget of a chunk used by the fees of the call.
+    pub compute_burnt: Compute,
+    /// The amount of tokens burnt by the fees of the call.
+    pub burnt_amount: Balance,
+}
+
+/// Returns the fees an external contract call pays before its method runs: the fees of a
+/// self-addressed function call with the same method name and input. There is no signature,
+/// so there is no signature verification fee.
+///
+/// An ECC is executed right away, so both the send and the exec fees are burnt at once.
+pub fn ecc_cost(
+    config: &RuntimeConfig,
+    ecc: &EccTransaction,
+    gas_price: Balance,
+) -> Result<EccCost, IntegerOverflowError> {
+    let fees = &config.fees;
+    let num_bytes = ECC_METHOD_NAME.len() as u64 + ecc.payload().len() as u64;
+    let receipt_fee = fees.fee(ActionCosts::new_action_receipt);
+    let burnt = receipt_fee
+        .send_fee(true)
+        .checked_add_result(receipt_fee.exec_fee())?
+        .checked_add_result(function_call_send_fee(fees, true, num_bytes))?
+        .checked_add_result(function_call_exec_fee(fees, num_bytes))?;
+    let burnt_amount = safe_gas_to_balance(gas_price, burnt.gas)?;
+    Ok(EccCost { gas_burnt: burnt.gas, compute_burnt: burnt.compute, burnt_amount })
+}
+
+/// Returns `cost`, the fees of an external call, plus those of a self-addressed
+/// `UniversalStateInit` action carrying the `state_init` it installs, all burnt at once, less the
+/// account creation fee: the transfer that created the uninitialized account paid it.
+pub fn ecc_cost_with_state_init(
+    config: &RuntimeConfig,
+    cost: &EccCost,
+    state_init: &RawStateInit,
+    gas_price: Balance,
+) -> Result<EccCost, IntegerOverflowError> {
+    let fees = &config.fees;
+    let fee = universal_state_init_fee(fees, state_init, |fee| fee.send_fee(true))?
+        .checked_add_result(universal_state_init_fee(fees, state_init, Fee::exec_fee)?)?;
+    let create_account = fees.fee(ActionCosts::create_account);
+    let creation = create_account.send_fee(true).checked_add_result(create_account.exec_fee())?;
+    let base_fee = fees.fee(ActionCosts::universal_state_init_base);
+    let base = base_fee.send_fee(true).checked_add_result(base_fee.exec_fee())?;
+    // Only the base fee prices account creation, so the per-entry and per-byte fees stay.
+    let creation = ParameterCost {
+        gas: creation.gas.min(base.gas),
+        compute: creation.compute.min(base.compute),
+    };
+    let fee = fee.checked_sub(creation).ok_or(IntegerOverflowError)?;
+    Ok(EccCost {
+        gas_burnt: cost.gas_burnt.checked_add_result(fee.gas)?,
+        compute_burnt: safe_add_compute(cost.compute_burnt, fee.compute)?,
+        burnt_amount: safe_add_balance(
+            cost.burnt_amount,
+            safe_gas_to_balance(gas_price, fee.gas)?,
+        )?,
     })
 }
 
@@ -676,7 +761,7 @@ pub fn total_deposit(actions: &[Action]) -> Result<Balance, IntegerOverflowError
 /// usage. What is not burnt may be forwarded to outgoing receipts or it may
 /// also be converted back to NEAR for a refund.
 ///
-/// Don't confuse this with `prepaid_exec_fees`, those are static fees that are
+/// Don't confuse this with `total_prepaid_exec_fees`, those are static fees that are
 /// burnt before execution happens.
 ///
 /// Naming isn't great but it is consistent with the user-visible error
@@ -775,16 +860,32 @@ pub fn compute_receipt_size(receipt: &Receipt) -> Result<u64, IntegerOverflowErr
     size.try_into().map_err(|_| IntegerOverflowError)
 }
 
+/// The size a receipt counts for bandwidth and congestion: its size, but at least
+/// `min_receipt_congestion_size`. This bounds how many receipts a shard receives per height, and
+/// so how many it pushes to its delayed queue after its limits.
+///
+/// The calculation is part of protocol and should only be modified with a
+/// protocol upgrade.
+pub fn compute_receipt_congestion_size(
+    receipt: &Receipt,
+    config: &RuntimeConfig,
+) -> Result<u64, IntegerOverflowError> {
+    let size = compute_receipt_size(receipt)?;
+    Ok(size.max(config.congestion_control_config.min_receipt_congestion_size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::TransferAction;
     use crate::action::delegate::{
         DelegateAction, DelegateActionV2, SignedDelegateAction, VersionedSignedDelegateAction,
     };
+    use crate::action::{FunctionCallAction, TransferAction};
     use crate::transaction::{TransactionNonce, TransactionV0};
     use crate::universal_state_init::{UniversalStateInit, UniversalStateInitV1};
+    use crate::version::ProtocolFeature;
     use near_crypto::{KeyType, PublicKeyHandle, SecretKey};
+    use near_parameters::RuntimeConfigStore;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
@@ -953,7 +1054,7 @@ mod tests {
         assert_eq!(pq.total_cost, pq_with_eq_compute.total_cost);
     }
 
-    /// With the base value (0, before `PostQuantumSignatures`) the charge is
+    /// With the base value (0) the charge is
     /// inert: an ML-DSA-65 signer costs exactly the same as ed25519.
     #[test]
     fn ml_dsa_65_verify_gas_zero_by_default() {
@@ -1056,5 +1157,119 @@ mod tests {
         let fees = universal_state_init_fees(1, &[]);
         let fee = universal_state_init_fee(&fees, &unsorted, Fee::exec_fee).unwrap();
         assert_eq!(fee.gas, Gas::from_gas(1 + num_bytes + 2));
+    }
+
+    /// The fees of a self-addressed function call with the method name and the args of `ecc`,
+    /// computed with the helpers used for ordinary transactions and receipts.
+    fn self_addressed_function_call_fees(
+        config: &RuntimeConfig,
+        ecc: &EccTransaction,
+    ) -> ParameterCost {
+        let contract_id = ecc.contract_id();
+        let action = Action::FunctionCall(Box::new(FunctionCallAction {
+            method_name: ECC_METHOD_NAME.to_string(),
+            args: ecc.payload().to_vec(),
+            gas: Gas::ZERO,
+            deposit: Balance::ZERO,
+        }));
+        let receipt_fee = config.fees.fee(ActionCosts::new_action_receipt);
+        receipt_fee
+            .send_fee(true)
+            .checked_add(receipt_fee.exec_fee())
+            .unwrap()
+            .checked_add(
+                total_send_fees(config, true, std::slice::from_ref(&action), contract_id).unwrap(),
+            )
+            .unwrap()
+            .checked_add(exec_fee(config, &action, contract_id).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn ecc_cost_matches_self_addressed_function_call() {
+        let config = RuntimeConfig::test();
+        let gas_price = Balance::from_yoctonear(100_000_000);
+        for payload_len in [0, 1, 1000] {
+            let ecc = EccTransaction::new("contract.near".parse().unwrap(), vec![7; payload_len]);
+            let cost = ecc_cost(&config, &ecc, gas_price).unwrap();
+            let expected = self_addressed_function_call_fees(&config, &ecc);
+            assert_eq!(cost.gas_burnt, expected.gas, "payload_len = {payload_len}");
+            assert_eq!(cost.compute_burnt, expected.compute, "payload_len = {payload_len}");
+            assert_eq!(
+                cost.burnt_amount,
+                safe_gas_to_balance(gas_price, expected.gas).unwrap(),
+                "payload_len = {payload_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn ecc_cost_of_empty_payload() {
+        let config = RuntimeConfig::test();
+        let fees = &config.fees;
+        let ecc = EccTransaction::new("contract.near".parse().unwrap(), vec![]);
+        let cost = ecc_cost(&config, &ecc, Balance::from_yoctonear(1)).unwrap();
+
+        let send_and_exec = |cost: ActionCosts| {
+            let fee = fees.fee(cost);
+            fee.send_fee(true).gas.as_gas() + fee.exec_fee().gas.as_gas()
+        };
+        let fixed = send_and_exec(ActionCosts::new_action_receipt)
+            + send_and_exec(ActionCosts::function_call_base);
+        let method_name_bytes =
+            send_and_exec(ActionCosts::function_call_byte) * ECC_METHOD_NAME.len() as u64;
+        assert_eq!(cost.gas_burnt, Gas::from_gas(fixed + method_name_bytes));
+    }
+
+    /// With the parameters of the version that enables external contract calls, the fees of the
+    /// largest payload leave most of the authorization budget to the contract. The payload here
+    /// is as large as the cap on a call's size, a bit larger than any call that keeps to it.
+    #[test]
+    fn ecc_cost_of_max_payload_fits_budget() {
+        let config_store = RuntimeConfigStore::new();
+        let protocol_version = ProtocolFeature::ExternalContractCalls.protocol_version();
+        let config = config_store.get_config(protocol_version);
+        let limit_config = &config.wasm_config.limit_config;
+        let payload = vec![0; config.external_calls_config.max_call_size as usize];
+        let ecc = EccTransaction::new("contract.near".parse().unwrap(), payload);
+        let cost = ecc_cost(config, &ecc, Balance::from_yoctonear(1)).unwrap();
+        assert!(
+            cost.gas_burnt.checked_mul(2).unwrap() < limit_config.max_gas_burnt_external,
+            "fees of the max payload {} use more than half of the budget {}",
+            cost.gas_burnt,
+            limit_config.max_gas_burnt_external,
+        );
+    }
+
+    /// An external call's install fees are those of a state init action less the account
+    /// creation fee, in gas and compute.
+    #[test]
+    fn ecc_cost_with_state_init_leaves_out_account_creation() {
+        let config_store = RuntimeConfigStore::new();
+        let protocol_version = ProtocolFeature::ExternalContractCalls.protocol_version();
+        let config = config_store.get_config(protocol_version);
+        let state_init = UniversalStateInit::V1(UniversalStateInitV1 {
+            code: None,
+            data: BTreeMap::from([(b"a".to_vec(), b"1".to_vec())]),
+            access_keys: BTreeSet::new(),
+        })
+        .to_raw();
+        let ecc = EccTransaction::new("contract.near".parse().unwrap(), vec![]);
+        let gas_price = Balance::from_yoctonear(1);
+        let cost = ecc_cost(config, &ecc, gas_price).unwrap();
+
+        let with_init = ecc_cost_with_state_init(config, &cost, &state_init, gas_price).unwrap();
+
+        let fees = &config.fees;
+        let action = universal_state_init_fee(fees, &state_init, |fee| fee.send_fee(true))
+            .unwrap()
+            .checked_add_result(universal_state_init_fee(fees, &state_init, Fee::exec_fee).unwrap())
+            .unwrap();
+        let create_account = fees.fee(ActionCosts::create_account);
+        let creation =
+            create_account.send_fee(true).checked_add_result(create_account.exec_fee()).unwrap();
+        let install = action.checked_sub(creation).unwrap();
+        assert_eq!(with_init.gas_burnt, cost.gas_burnt.checked_add(install.gas).unwrap());
+        assert_eq!(with_init.compute_burnt, cost.compute_burnt + install.compute);
     }
 }

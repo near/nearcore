@@ -1,5 +1,5 @@
-use crate::ApplyState;
 use crate::bandwidth_scheduler::BandwidthSchedulerOutput;
+use crate::{ApplyState, read_key_before_write};
 use bytesize::ByteSize;
 use itertools::Itertools;
 use near_primitives::bandwidth_scheduler::{
@@ -8,7 +8,7 @@ use near_primitives::bandwidth_scheduler::{
 use near_primitives::chunk_apply_stats::{ChunkApplyStatsV1, ReceiptSinkStats, ReceiptsStats};
 use near_primitives::congestion_info::{CongestionControl, CongestionInfo, CongestionInfoV1};
 use near_primitives::errors::{IntegerOverflowError, RuntimeError};
-use near_primitives::fees::{compute_receipt_congestion_gas, compute_receipt_size};
+use near_primitives::fees::{compute_receipt_congestion_gas, compute_receipt_congestion_size};
 use near_primitives::receipt::{Receipt, StateStoredReceipt, StateStoredReceiptMetadata};
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::types::ProtocolVersion;
@@ -294,7 +294,7 @@ impl ReceiptSinkV2WithInfo {
         state_update: &mut TrieUpdate,
     ) -> Result<(), RuntimeError> {
         let shard = receipt.receiver_shard_id(&self.info.shard_layout)?;
-        let size = compute_receipt_size(&receipt)?;
+        let size = compute_receipt_congestion_size(&receipt, &apply_state.config)?;
         let gas = compute_receipt_congestion_gas(&receipt, &apply_state.config)?;
 
         match ReceiptSinkV2::try_forward(
@@ -306,9 +306,16 @@ impl ReceiptSinkV2WithInfo {
             &mut self.sink.outgoing_receipts,
             apply_state,
             &mut self.sink.stats,
-        )? {
+        ) {
             ReceiptForwarding::Forwarded => (),
             ReceiptForwarding::NotForwarded(receipt) => {
+                if ProtocolFeature::ReadQueueKeysBeforePush
+                    .enabled(apply_state.current_protocol_version)
+                {
+                    let buffer = self.sink.outgoing_buffers.to_shard(shard);
+                    let key = buffer.trie_key(buffer.indices().next_available_index);
+                    read_key_before_write(state_update, &key)?;
+                }
                 self.sink.buffer_receipt(receipt, size, gas, state_update, shard)?;
             }
         }
@@ -353,7 +360,7 @@ impl ReceiptSinkV2 {
                 &mut self.outgoing_receipts,
                 apply_state,
                 &mut self.stats,
-            )? {
+            ) {
                 ReceiptForwarding::Forwarded => {
                     self.own_congestion_info.remove_receipt_bytes(size)?;
                     self.own_congestion_info.remove_buffered_receipt_gas(gas.as_gas().into())?;
@@ -397,7 +404,7 @@ impl ReceiptSinkV2 {
         outgoing_receipts: &mut Vec<Receipt>,
         apply_state: &ApplyState,
         stats: &mut ReceiptSinkStats,
-    ) -> Result<ReceiptForwarding, RuntimeError> {
+    ) -> ReceiptForwarding {
         // There is a bug which allows to create receipts that are above the size limit. Receipts
         // above the size limit might not fit under the maximum outgoing size limit. Let's pretend
         // that all receipts are at most `max_receipt_size` to avoid receipts getting stuck.
@@ -428,13 +435,8 @@ impl ReceiptSinkV2 {
             OutgoingLimit { gas: default_gas_limit, size: default_size_limit };
         let forward_limit = outgoing_limit.entry(shard).or_insert(default_outgoing_limit);
 
-        let admission_gas = if ProtocolFeature::ClampOutgoingGasAdmission
-            .enabled(apply_state.current_protocol_version)
-        {
-            gas.min(apply_state.config.congestion_control_config.allowed_shard_outgoing_gas)
-        } else {
-            gas
-        };
+        let admission_gas =
+            gas.min(apply_state.config.congestion_control_config.allowed_shard_outgoing_gas);
 
         if forward_limit.gas >= admission_gas && forward_limit.size >= size {
             tracing::trace!(target: "runtime", ?shard, receipt_id=?receipt.receipt_id(), "forwarding buffered receipt");
@@ -443,10 +445,10 @@ impl ReceiptSinkV2 {
             forward_limit.size -= size;
             stats.forwarded_receipts.entry(shard).or_default().add_receipt(size, gas);
 
-            Ok(ReceiptForwarding::Forwarded)
+            ReceiptForwarding::Forwarded
         } else {
             tracing::trace!(target: "runtime", ?shard, receipt_id=?receipt.receipt_id(), "not forwarding buffered receipt");
-            Ok(ReceiptForwarding::NotForwarded(receipt))
+            ReceiptForwarding::NotForwarded(receipt)
         }
     }
 
@@ -743,7 +745,7 @@ impl<'a> DelayedReceiptQueueWrapper<'a> {
         let config = &apply_state.config;
 
         let gas = compute_receipt_congestion_gas(&receipt, &config)?;
-        let size = compute_receipt_size(&receipt)? as u64;
+        let size = compute_receipt_congestion_size(receipt, config)?;
 
         // TODO It would be great to have this method take owned Receipt and
         // get rid of the Cow from the Receipt and StateStoredReceipt.
@@ -759,11 +761,11 @@ impl<'a> DelayedReceiptQueueWrapper<'a> {
 
     // With ReshardingV3, it's possible for a chunk to have delayed receipts that technically
     // belong to the sibling shard before a resharding event.
-    // Here, we filter all the receipts that don't belong to the current shard_id.
+    // Here, we answer whether a receipt belongs to the current shard_id.
     //
-    // The function follows the guidelines of standard iterator filter function
-    // We return true if we should retain the receipt and false if we should filter it.
-    fn receipt_filter_fn(&self, receipt: &StateStoredReceipt) -> bool {
+    // TODO(perf) - read the shard layout once per queue read, not per receipt,
+    // to avoid cloning it every time.
+    fn is_for_this_shard(&self, receipt: &StateStoredReceipt) -> bool {
         let shard_layout = self.epoch_info_provider.shard_layout(&self.epoch_id).unwrap();
         let receipt_shard_id = receipt.get_receipt().receiver_shard_id(&shard_layout).unwrap();
         receipt_shard_id == self.shard_id
@@ -772,7 +774,7 @@ impl<'a> DelayedReceiptQueueWrapper<'a> {
     pub(crate) fn pop(
         &mut self,
         trie_update: &mut TrieUpdate,
-    ) -> Result<Option<StateStoredReceipt<'_>>, RuntimeError> {
+    ) -> Result<Option<StateStoredReceipt<'static>>, RuntimeError> {
         // While processing receipts, we need to keep track of the gas and bytes
         // even for receipts that may be filtered out due to a resharding event
         loop {
@@ -793,21 +795,46 @@ impl<'a> DelayedReceiptQueueWrapper<'a> {
                 .ok_or(IntegerOverflowError)?;
 
             // Track gas and bytes for receipt above and return only receipt that belong to the shard.
-            if self.receipt_filter_fn(&receipt) {
+            if self.is_for_this_shard(&receipt) {
                 return Ok(Some(receipt));
             }
         }
         Ok(None)
     }
 
+    /// Undo the most recent pop when compilation defers the head receipt.
+    ///
+    /// Preserves its original metadata and position, including after resharding
+    /// filtered out receipts preceding it.
+    pub(crate) fn restore_front(
+        &mut self,
+        trie_update: &mut TrieUpdate,
+        receipt: &StateStoredReceipt<'_>,
+    ) -> Result<(), RuntimeError> {
+        self.queue.undo_last_pop(trie_update, receipt)?;
+        self.removed_delayed_gas = self
+            .removed_delayed_gas
+            .checked_sub(receipt.metadata().congestion_gas)
+            .ok_or(IntegerOverflowError)?;
+        self.removed_delayed_bytes = self
+            .removed_delayed_bytes
+            .checked_sub(receipt.metadata().congestion_size)
+            .ok_or(IntegerOverflowError)?;
+        Ok(())
+    }
+
+    /// Yields one item per queue entry read, so that a caller which bounds how
+    /// many entries it reads counts the entries left to a sibling shard too.
     pub(crate) fn peek_iter(
         &'a self,
         trie_update: &'a TrieUpdate,
-    ) -> impl Iterator<Item = StateStoredReceipt<'static>> + 'a {
-        self.queue
-            .iter(trie_update, false)
-            .map_while(Result::ok)
-            .filter(|receipt| self.receipt_filter_fn(receipt))
+    ) -> impl Iterator<Item = IteratedReceipt<StateStoredReceipt<'static>>> + 'a {
+        self.queue.iter(trie_update, false).map_while(Result::ok).map(|receipt| {
+            match self.is_for_this_shard(&receipt) {
+                true => IteratedReceipt::ForThisShard(receipt),
+                false => IteratedReceipt::ForOtherShard,
+            }
+        })
     }
 
     /// This function returns the maximum length of the delayed receipt queue.
@@ -831,6 +858,15 @@ impl<'a> DelayedReceiptQueueWrapper<'a> {
     }
 }
 
+/// One entry read from a receipt source.
+///
+/// A resharding leaves the delayed receipt queue of the parent in both children, so
+/// an entry read from the queue can belong to the sibling shard.
+pub(crate) enum IteratedReceipt<R> {
+    ForThisShard(R),
+    ForOtherShard,
+}
+
 fn int_overflow_to_storage_err(_err: IntegerOverflowError) -> StorageError {
     overflow_storage_err()
 }
@@ -852,8 +888,9 @@ mod tests {
     use near_crypto::{KeyType, PublicKey};
     use near_parameters::RuntimeConfig;
     use near_primitives::action::Action;
+    use near_primitives::fees::compute_receipt_size;
     use near_primitives::hash::CryptoHash;
-    use near_primitives::receipt::{ActionReceipt, ReceiptEnum, ReceiptV0};
+    use near_primitives::receipt::{ActionReceipt, DataReceipt, ReceiptEnum, ReceiptV0};
     use near_primitives::shard_layout::ShardUId;
     use near_primitives::types::{Balance, StateChangeCause};
     use near_store::test_utils::TestTriesBuilder;
@@ -1130,5 +1167,30 @@ mod tests {
             bits(&actual),
             bits(&child_only)
         );
+    }
+
+    #[test]
+    fn test_receipt_congestion_size_floor() {
+        let small = Receipt::V0(ReceiptV0 {
+            predecessor_id: "alice.near".parse().unwrap(),
+            receiver_id: "bob.near".parse().unwrap(),
+            receipt_id: CryptoHash::hash_borsh(1u64),
+            receipt: ReceiptEnum::Data(DataReceipt { data_id: CryptoHash::default(), data: None }),
+        });
+        let large = test_receipt(2);
+        let small_size = compute_receipt_size(&small).unwrap();
+        let large_size = compute_receipt_size(&large).unwrap();
+        let mut config = RuntimeConfig::test();
+
+        // Check: with no floor (before protocol version 89) a receipt counts its own size.
+        config.congestion_control_config.min_receipt_congestion_size = 0;
+        assert_eq!(compute_receipt_congestion_size(&small, &config).unwrap(), small_size);
+        assert_eq!(compute_receipt_congestion_size(&large, &config).unwrap(), large_size);
+
+        // Check: with a floor, a small receipt counts the floor and a large one its own size.
+        config.congestion_control_config.min_receipt_congestion_size = 1_000;
+        assert!(small_size < 1_000 && large_size > 1_000);
+        assert_eq!(compute_receipt_congestion_size(&small, &config).unwrap(), 1_000);
+        assert_eq!(compute_receipt_congestion_size(&large, &config).unwrap(), large_size);
     }
 }

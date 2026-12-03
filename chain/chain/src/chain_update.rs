@@ -16,9 +16,9 @@ use crate::types::{
 use crate::update_shard::{NewChunkResult, OldChunkResult, ShardUpdateResult};
 use near_chain_configs::ProtocolVersionCheckConfig;
 use near_chain_primitives::error::Error;
-use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::epoch_sync::update_epoch_sync_proof;
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
+use near_epoch_manager::{EpochEnd, EpochManagerAdapter, EpochManagerUpdate};
 use near_primitives::apply::ApplyChunkReason;
 use near_primitives::block::{Block, Tip};
 use near_primitives::block_header::BlockHeader;
@@ -28,7 +28,7 @@ use near_primitives::shard_layout::ShardUId;
 use near_primitives::sharding::{ReceiptProof, ShardChunk};
 use near_primitives::state_sync::{ReceiptProofResponse, ShardStateSyncResponseHeader};
 use near_primitives::types::chunk_extra::ChunkExtra;
-use near_primitives::types::{BlockHeight, EpochId, ShardId, SpiceChunkId};
+use near_primitives::types::{BlockHeight, ShardId, SpiceChunkId};
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::LightClientBlockView;
 use near_runtime::SignedValidPeriodTransactions;
@@ -65,42 +65,36 @@ impl<'a> ChainUpdate<'a> {
         ChainUpdate { epoch_manager, runtime_adapter, chain_store_update }
     }
 
-    pub fn check_protocol_version(
-        &self,
-        block_hash: &CryptoHash,
-        epoch_to_check: ProtocolVersionCheckConfig,
-    ) -> Result<(), Error> {
-        if !self.epoch_manager.is_next_block_epoch_start(block_hash)? {
-            return Ok(());
-        }
-        let epoch_id = match epoch_to_check {
-            ProtocolVersionCheckConfig::Next => self.epoch_manager.get_next_epoch_id(block_hash)?,
-            ProtocolVersionCheckConfig::NextNext => EpochId(*block_hash),
+    fn check_protocol_version(epoch_end: &EpochEnd, epoch_to_check: ProtocolVersionCheckConfig) {
+        let protocol_version = match epoch_to_check {
+            ProtocolVersionCheckConfig::Next => epoch_end.next_epoch_protocol_version,
+            ProtocolVersionCheckConfig::NextNext => epoch_end.next_next_epoch_protocol_version,
         };
-        // Note: this lookup comes from the epoch_manager's cache in case of the next next epoch,
-        // as it is not persisted to disk yet.
-        let protocol_version = self.epoch_manager.get_epoch_protocol_version(&epoch_id)?;
         if protocol_version > PROTOCOL_VERSION {
             panic!(
                 "The client protocol version is older than the protocol version of the network: {} > {}",
                 protocol_version, PROTOCOL_VERSION
             );
         }
-        Ok(())
     }
 
     /// Commit changes to the chain into the database.
-    pub fn commit(self) -> Result<(), Error> {
-        self.chain_store_update.commit()
+    pub fn commit(self) {
+        self.chain_store_update.commit();
     }
 
+    #[tracing::instrument(
+        level = "trace",
+        target = "chain",
+        skip_all,
+        fields(height = block.header().height()),
+    )]
     pub fn apply_chunk_postprocessing(
         &mut self,
         block: &Block,
         apply_results: Vec<ShardUpdateResult>,
         should_save_state_transition_data: bool,
     ) -> Result<(), Error> {
-        let _span = tracing::debug_span!(target: "chain", "apply_chunk_postprocessing", height=block.header().height()).entered();
         Self::bandwidth_scheduler_state_sanity_check(&apply_results);
         for result in apply_results {
             self.process_apply_chunk_result(block, result, should_save_state_transition_data)?;
@@ -108,7 +102,6 @@ impl<'a> ChainUpdate<'a> {
         Ok(())
     }
 
-    /// Process results of applying chunk
     fn process_apply_chunk_result(
         &mut self,
         block: &Block,
@@ -212,10 +205,10 @@ impl<'a> ChainUpdate<'a> {
     ) {
         self.chain_store_update.save_incoming_receipt(hash, shard_id, receipt_proof);
     }
-    /// This is the last step of process_block_single, where we take the preprocess block info
+    /// This is the last step of block processing, where we take the preprocess block info
     /// apply chunk results and store the results on chain.
     #[tracing::instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         "ChainUpdate::postprocess_block",
         skip_all
@@ -226,11 +219,12 @@ impl<'a> ChainUpdate<'a> {
         block_preprocess_info: BlockPreprocessInfo,
         apply_chunks_results: Vec<(ShardId, Result<ShardUpdateResult, Error>)>,
         should_save_state_transition_data: bool,
+        protocol_version_check: ProtocolVersionCheckConfig,
     ) -> Result<Option<Tip>, Error> {
         let prev_hash = block.header().prev_hash();
         let results = apply_chunks_results.into_iter().map(|(shard_id, x)| {
             if let Err(err) = &x {
-                tracing::warn!(target: "chain", %shard_id, hash = %block.hash(), %err, "error in applying chunk for block");
+                tracing::debug!(target: "chain", %shard_id, hash = %block.hash(), %err, "error in applying chunk for block");
             }
             x
         }).collect::<Result<Vec<_>, Error>>()?;
@@ -240,7 +234,7 @@ impl<'a> ChainUpdate<'a> {
             block_preprocess_info;
 
         if !is_caught_up {
-            tracing::debug!(target: "chain", %prev_hash, hash = %*block.hash(), "add block to catch up");
+            tracing::trace!(target: "chain", %prev_hash, hash = %*block.hash(), "add block to catch up");
             self.chain_store_update.add_block_to_catchup(*prev_hash, *block.hash());
         }
 
@@ -266,27 +260,25 @@ impl<'a> ChainUpdate<'a> {
             self.epoch_manager.get_epoch_protocol_version(block.header().epoch_id())?;
         let block_info =
             BlockInfo::from_header(block.header(), last_finalized_height, current_protocol_version);
-        let epoch_manager_update =
+        let EpochManagerUpdate { store_update: epoch_store_update, epoch_end } =
             self.epoch_manager.record_block_info(block_info, *block.header().random_value())?;
-        self.chain_store_update.merge(epoch_manager_update.into());
+        self.chain_store_update.merge(epoch_store_update.into());
 
-        if ProtocolFeature::ContinuousEpochSync.enabled(PROTOCOL_VERSION) {
-            // If this is the first block of the epoch, update epoch sync proof.
-            // We use prev_hash (not last_final_block) because last_final_block can skip
-            // over epoch boundaries when heights are skipped (e.g. dead validator's turn),
-            // causing the proof update to be missed for that epoch.
-            // prev_hash of the first block in epoch T is always the last block of epoch T-1.
-            //
-            // The downside of using prev_hash is that due to forks we may end up hitting the
-            // epoch boundary multiple times, but that's alright as update_epoch_sync_proof
-            // is idempotent.
-            if self.epoch_manager.is_next_block_epoch_start(prev_hash)? {
-                tracing::debug!(block_hash = ?block.hash(), "updating epoch sync proof");
-                let epoch_store = self.chain_store_update.store().epoch_store();
-                let epoch_manager_update =
-                    update_epoch_sync_proof(&epoch_store, block.header().epoch_id())?;
-                self.chain_store_update.merge(epoch_manager_update.into());
-            }
+        // If this is the first block of the epoch, update epoch sync proof.
+        // We use prev_hash (not last_final_block) because last_final_block can skip
+        // over epoch boundaries when heights are skipped (e.g. dead validator's turn),
+        // causing the proof update to be missed for that epoch.
+        // prev_hash of the first block in epoch T is always the last block of epoch T-1.
+        //
+        // The downside of using prev_hash is that due to forks we may end up hitting the
+        // epoch boundary multiple times, but that's alright as update_epoch_sync_proof
+        // is idempotent.
+        if self.epoch_manager.is_next_block_epoch_start(prev_hash)? {
+            tracing::debug!(block_hash = ?block.hash(), "updating epoch sync proof");
+            let epoch_store = self.chain_store_update.store().epoch_store();
+            let epoch_manager_update =
+                update_epoch_sync_proof(&epoch_store, block.header().epoch_id())?;
+            self.chain_store_update.merge(epoch_manager_update.into());
         }
 
         // Add validated block to the db, even if it's not the canonical fork.
@@ -294,12 +286,18 @@ impl<'a> ChainUpdate<'a> {
         self.chain_store_update.inc_block_refcount(prev_hash)?;
 
         let prev_header = self.chain_store_update.get_previous_header(block.header())?;
+        // The last pre-spice block ends a pre-spice epoch whose next epoch is spice.
+        let is_last_pre_spice_block = epoch_end.as_ref().is_some_and(|epoch_end| {
+            !ProtocolFeature::Spice.enabled(current_protocol_version)
+                && ProtocolFeature::Spice.enabled(epoch_end.next_epoch_protocol_version)
+        });
         let mut boundary_update = self.chain_store_update.store().store_update();
         seed_activation_boundary(
             &mut boundary_update,
             self.epoch_manager.as_ref(),
             &block,
             &prev_header,
+            is_last_pre_spice_block,
         )?;
         self.chain_store_update.merge(boundary_update);
 
@@ -328,7 +326,7 @@ impl<'a> ChainUpdate<'a> {
             // On the epoch switch record the epoch light client block
             // Note that we only do it if `res.is_some()`, i.e. if the current block is the head.
             // This is necessary because the computation of the light client block relies on
-            // `ColNextBlockHash`-es populated, and they are only populated for the canonical
+            // `NextBlockHashes` populated, and they are only populated for the canonical
             // chain. We need to be careful to avoid a situation when the first block of the epoch
             // never becomes a tip of the canonical chain.
             // Presently the epoch boundary is defined by the height, and the fork choice rule
@@ -349,6 +347,9 @@ impl<'a> ChainUpdate<'a> {
             SHARD_LAYOUT_NUM_SHARDS.set(shard_layout.shard_ids().count() as i64);
             if let Some(certification_lag) = spice_certification_lag {
                 metrics::SPICE_CERTIFICATION_LAG.set(certification_lag as i64);
+            }
+            if let Some(epoch_end) = &epoch_end {
+                Self::check_protocol_version(epoch_end, protocol_version_check);
             }
         }
         Ok(res)
@@ -377,7 +378,7 @@ impl<'a> ChainUpdate<'a> {
         if header.height() > header_head.height {
             let tip = Tip::from_header(header);
             self.chain_store_update.save_header_head(&tip)?;
-            tracing::debug!(target: "chain", last_block_hash = ?tip.last_block_hash, height = %tip.height, "header head updated");
+            tracing::trace!(target: "chain", last_block_hash = ?tip.last_block_hash, height = %tip.height, "header head updated");
             metrics::HEADER_HEAD_HEIGHT.set(tip.height as i64);
 
             Ok(Some(tip))
@@ -397,7 +398,7 @@ impl<'a> ChainUpdate<'a> {
         if last_final_block_header.height() > final_head.height {
             let tip = Tip::from_header(&last_final_block_header);
             self.record_chunk_certifying_blocks(&last_final_block_header, final_head.height)?;
-            self.chain_store_update.save_final_head(&tip)?;
+            self.chain_store_update.save_final_head(&tip);
             Ok(Some(tip))
         } else {
             Ok(None)
@@ -461,7 +462,7 @@ impl<'a> ChainUpdate<'a> {
         if header.height() > head.height {
             let tip = Tip::from_header(header);
 
-            self.chain_store_update.save_body_head(&tip)?;
+            self.chain_store_update.save_body_head(&tip);
             metrics::BLOCK_HEIGHT_HEAD.set(tip.height as i64);
             metrics::BLOCK_ORDINAL_HEAD.set(header.block_ordinal() as i64);
             let now_ns = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
@@ -469,7 +470,7 @@ impl<'a> ChainUpdate<'a> {
             let lag = (now_ns.saturating_sub(block_ns) as f64 / 1_000_000_000.0).max(0.0);
             metrics::HEAD_LAG_SECONDS.set(lag);
             metrics::HEAD_LAG_SECONDS_HIST.observe(lag);
-            tracing::debug!(target: "chain", last_block_hash = ?tip.last_block_hash, height = %tip.height, "head updated");
+            tracing::trace!(target: "chain", last_block_hash = ?tip.last_block_hash, height = %tip.height, "head updated");
             Ok(Some(tip))
         } else {
             Ok(None)
@@ -494,6 +495,12 @@ impl<'a> ChainUpdate<'a> {
             ),
             ShardStateSyncResponseHeader::V2(shard_state_header) => {
                 (shard_state_header.chunk, shard_state_header.incoming_receipts_proofs)
+            }
+            // Spice finalizes through `Chain::set_spice_state_finalize`, which applies no chunk.
+            ShardStateSyncResponseHeader::V3(_) => {
+                return Err(Error::Other(
+                    "set_state_finalize failed: spice headers carry no chunk to apply".into(),
+                ));
             }
         };
 
@@ -527,6 +534,11 @@ impl<'a> ChainUpdate<'a> {
         } else {
             block_header.next_gas_price()
         };
+        // Genesis has no previous block; its chunks carry no external calls.
+        let (prev_block_height, prev_block_timestamp) = prev_block_header
+            .as_ref()
+            .map(|header| (header.height(), header.raw_timestamp()))
+            .unwrap_or_default();
 
         let chunk_header = chunk.cloned_header();
         let gas_limit = chunk_header.gas_limit();
@@ -547,7 +559,7 @@ impl<'a> ChainUpdate<'a> {
             .get_tries()
             .maybe_pin_memtrie_root(shard_uid, chunk_header.prev_state_root())?;
         let apply_result = self.runtime_adapter.apply_chunk(
-            RuntimeStorageConfig::new(chunk_header.prev_state_root(), true),
+            RuntimeStorageConfig::new(chunk_header.prev_state_root()),
             ApplyChunkReason::UpdateTrackedShard,
             ApplyChunkShardContext {
                 shard_uid,
@@ -561,6 +573,8 @@ impl<'a> ChainUpdate<'a> {
                 block_type: BlockType::Normal,
                 height: chunk_header.height_included(),
                 prev_block_hash: *chunk_header.prev_block_hash(),
+                prev_block_height,
+                prev_block_timestamp,
                 block_timestamp: block_header.raw_timestamp(),
                 gas_price,
                 random_seed: *block_header.random_value(),
@@ -639,7 +653,7 @@ impl<'a> ChainUpdate<'a> {
             .maybe_pin_memtrie_root(shard_uid, *chunk_extra.state_root())?;
 
         let apply_result = self.runtime_adapter.apply_chunk(
-            RuntimeStorageConfig::new(*chunk_extra.state_root(), true),
+            RuntimeStorageConfig::new(*chunk_extra.state_root()),
             ApplyChunkReason::UpdateTrackedShard,
             ApplyChunkShardContext {
                 shard_uid,
@@ -651,6 +665,7 @@ impl<'a> ChainUpdate<'a> {
             },
             ApplyChunkBlockContext::from_header(
                 &block_header,
+                &prev_block_header,
                 prev_block_header.next_gas_price(),
                 block.block_congestion_info(),
                 block.block_bandwidth_requests(),

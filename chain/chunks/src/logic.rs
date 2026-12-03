@@ -224,7 +224,7 @@ pub fn persist_chunk(
     partial_chunk: Arc<PartialEncodedChunk>,
     shard_chunk: Option<ShardChunk>,
     store: &mut ChainStore,
-) -> Result<(), Error> {
+) {
     let mut update = store.store_update();
     if !update.partial_chunk_exists(&partial_chunk.chunk_hash()) {
         update.save_partial_chunk(partial_chunk);
@@ -234,7 +234,7 @@ pub fn persist_chunk(
             update.save_chunk(shard_chunk);
         }
     }
-    update.commit().map_err(Error::from)
+    update.commit();
 }
 
 #[cfg(test)]

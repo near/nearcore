@@ -255,6 +255,7 @@ mod tests {
     use near_primitives::types::{
         AccountId, Balance, BlockExecutionResults, BlockHeight, ShardId, SpiceChunkId,
     };
+    use near_primitives::version::PROTOCOL_VERSION;
     use near_store::adapter::StoreAdapter;
     use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
@@ -349,8 +350,8 @@ mod tests {
         let deposit = 100 * u128::from(height) + u128::from(from_shard_index);
         let amount = Balance::from_yoctonear(deposit);
         let receipts = vec![
-            Receipt::new_balance_refund(&test_receiver(), amount),
-            Receipt::new_balance_refund(&other_receiver(), amount),
+            Receipt::new_balance_refund(&test_receiver(), amount, PROTOCOL_VERSION),
+            Receipt::new_balance_refund(&other_receiver(), amount, PROTOCOL_VERSION),
         ];
         let (root, proofs) = Chain::create_receipts_proofs_from_outgoing_receipts(
             &shard_layout,
@@ -400,7 +401,6 @@ mod tests {
                     BandwidthRequests::empty(),
                     None,
                     &signer,
-                    pre_spice_protocol_version(),
                 ));
                 *chunk_header.height_included_mut() = height;
                 chunk_header
@@ -565,7 +565,7 @@ mod tests {
                     Arc::new(vec![proof]),
                 );
             }
-            store_update.commit().unwrap();
+            store_update.commit();
         }
 
         fn record_pre_spice_state_transitions(&mut self, replay_post_state_root: CryptoHash) {
@@ -599,7 +599,7 @@ mod tests {
                 ContractUpdates::default(),
             );
             store_update.save_chunk_extra(&boundary_hash, &shard_uid, replay_chunk_extra.into());
-            store_update.commit().unwrap();
+            store_update.commit();
         }
 
         /// The witness a chunk producer of the target shard assembles from what it
@@ -914,7 +914,7 @@ mod tests {
             CryptoHash::hash_bytes(b"forged receipts hash"),
             ContractUpdates::default(),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let err = boundary_chain.producer_witness().unwrap_err();
         assert!(err.to_string().contains("source receipt proofs hash to"), "{err}");
@@ -1107,6 +1107,7 @@ mod tests {
                 proof.0.push(Receipt::new_balance_refund(
                     &"smuggled".parse().unwrap(),
                     Balance::from_near(1),
+                    PROTOCOL_VERSION,
                 ));
             }
         }

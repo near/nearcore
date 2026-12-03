@@ -1,7 +1,8 @@
 use crate::stateless_validation::validate::{
-    ChunkRelevance, validate_chunk_contract_accesses, validate_partial_encoded_contract_deploys,
-    validate_partial_encoded_state_witness,
+    ChunkRelevance, validate_chunk_contract_accesses, validate_contract_code_request,
+    validate_partial_encoded_contract_deploys, validate_partial_encoded_state_witness,
 };
+use assert_matches::assert_matches;
 use near_async::time::Clock;
 use near_async::time::{Duration, FakeClock, Utc};
 use near_chain::test_utils::{process_block_sync, setup, setup_with_tx_validity_period_at_version};
@@ -13,8 +14,8 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::{ShardChunkHeader, ShardChunkHeaderV3};
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::contract_distribution::{
-    ChunkContractAccesses, MainTransitionKey, PartialEncodedContractDeploys,
-    PartialEncodedContractDeploysPart,
+    ChunkContractAccesses, CodeHash, ContractCodeRequest, MAX_CONTRACTS_PER_REQUEST,
+    MainTransitionKey, PartialEncodedContractDeploys, PartialEncodedContractDeploysPart,
 };
 use near_primitives::stateless_validation::partial_witness::{
     PartialEncodedStateWitnessV2, VersionedPartialEncodedStateWitness,
@@ -24,7 +25,7 @@ use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::BlockHeight;
 use near_primitives::types::{Balance, Gas, ShardId};
 use near_primitives::validator_signer::ValidatorSigner;
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature, ProtocolVersion};
+use near_primitives::version::{ProtocolFeature, ProtocolVersion};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -97,7 +98,6 @@ fn v2_witness_with_height_mismatch_is_rejected() {
         BandwidthRequests::empty(),
         None,
         signer.as_ref(),
-        PROTOCOL_VERSION,
     ));
 
     // The signed anchor matches the genesis parent's prev hash (the default value), so
@@ -183,7 +183,6 @@ fn v2_witness_parent_absent_accepted_only_at_anchor_offset() {
             BandwidthRequests::empty(),
             None,
             witness_signer,
-            PROTOCOL_VERSION,
         ));
         VersionedPartialEncodedStateWitness::V2(PartialEncodedStateWitnessV2::new(
             epoch_id,
@@ -311,7 +310,6 @@ fn v2_witness_with_parent_known_and_skipped_slot_is_accepted() {
         BandwidthRequests::empty(),
         None,
         signer.as_ref(),
-        PROTOCOL_VERSION,
     ));
 
     let witness = VersionedPartialEncodedStateWitness::V2(PartialEncodedStateWitnessV2::new(
@@ -372,7 +370,6 @@ fn v2_witness_with_anchor_mismatch_is_rejected() {
         BandwidthRequests::empty(),
         None,
         signer.as_ref(),
-        PROTOCOL_VERSION,
     ));
 
     let witness = VersionedPartialEncodedStateWitness::V2(PartialEncodedStateWitnessV2::new(
@@ -438,7 +435,6 @@ fn v2_witness_with_default_anchor_above_genesis_plus_one_is_rejected() {
         BandwidthRequests::empty(),
         None,
         signer.as_ref(),
-        PROTOCOL_VERSION,
     ));
 
     let witness = VersionedPartialEncodedStateWitness::V2(PartialEncodedStateWitnessV2::new(
@@ -470,9 +466,9 @@ fn v2_witness_with_default_anchor_above_genesis_plus_one_is_rejected() {
     );
 }
 
-/// A V1 contract-accesses message signed by the canonical producer is accepted.
+/// A V1 contract-accesses message signed by the plain-sampled producer is accepted.
 #[test]
-fn v1_accesses_from_canonical_producer_is_accepted() {
+fn v1_accesses_from_plain_sampled_producer_is_accepted() {
     let (chain, _epoch_manager, _runtime, signer) = setup(Clock::real());
     let genesis_hash = *chain.genesis().hash();
     let genesis_height = chain.genesis().height();
@@ -603,7 +599,7 @@ fn v2_accesses_with_wrong_signer_is_rejected() {
 
 /// A valid V2 accesses message at genesis + 1 is accepted (the happy path). Parent =
 /// genesis (known), so the tight path runs and the key matches the parent exactly; the
-/// default anchor routes the producer lookup through the canonical sampler. Acceptance
+/// default anchor routes the producer lookup through the plain sampler. Acceptance
 /// here does not isolate the known-parent branch (an unknown parent at this height with
 /// a default anchor is also accepted); the anchored DB-row branch has its own test.
 #[test]
@@ -764,7 +760,7 @@ fn v2_accesses_resolves_anchored_db_row() {
         "accesses signed by the anchored DB-row producer must validate"
     );
 
-    // Control: signed by the canonical producer (harness signer) must be rejected,
+    // Control: signed by the plain-sampled producer (harness signer) must be rejected,
     // because the anchored row points at `anchored_producer`.
     let rejected = make_accesses(
         ChunkProductionKey { shard_id, epoch_id, height_created },
@@ -783,7 +779,7 @@ fn v2_accesses_resolves_anchored_db_row() {
             ),
             Err(Error::Other(_))
         ),
-        "accesses signed by the non-anchored canonical producer must be rejected"
+        "accesses signed by the non-anchored plain-sampled producer must be rejected"
     );
 }
 
@@ -808,9 +804,9 @@ fn make_deploys(
     )
 }
 
-/// A V1 contract-deploys message signed by the canonical producer is accepted.
+/// A V1 contract-deploys message signed by the plain-sampled producer is accepted.
 #[test]
-fn v1_deploys_from_canonical_producer_is_accepted() {
+fn v1_deploys_from_plain_sampled_producer_is_accepted() {
     let (chain, _epoch_manager, _runtime, signer) = setup(Clock::real());
     let genesis_hash = *chain.genesis().hash();
     let genesis_height = chain.genesis().height();
@@ -924,7 +920,7 @@ fn v2_deploys_with_wrong_signer_is_rejected() {
 
 /// A valid V2 deploys message at genesis + 1 is accepted (the happy path). Parent =
 /// genesis (known), so the tight path runs and the key matches the parent exactly; the
-/// default anchor routes the producer lookup through the canonical sampler. Acceptance
+/// default anchor routes the producer lookup through the plain sampler. Acceptance
 /// here does not isolate the known-parent branch (an unknown parent at this height with
 /// a default anchor is also accepted); the anchored DB-row branch has its own test.
 #[test]
@@ -1087,6 +1083,62 @@ fn v2_deploys_resolves_anchored_db_row() {
             ),
             Err(Error::Other(_))
         ),
-        "deploys signed by the non-anchored canonical producer must be rejected"
+        "deploys signed by the non-anchored plain-sampled producer must be rejected"
     );
+}
+
+/// A contract code request for the genesis epoch's only chunk validator, carrying `contracts`
+/// verbatim so a test can repeat a hash. Height sits one above genesis, inside the relevance
+/// window.
+fn make_contract_code_request(
+    chain: &Chain,
+    contracts: Vec<CodeHash>,
+    signer: &ValidatorSigner,
+) -> ContractCodeRequest {
+    let genesis_hash = *chain.genesis().hash();
+    let shard_id = ShardId::new(0);
+    let epoch_id = chain.epoch_manager.get_epoch_id_from_prev_block(&genesis_hash).unwrap();
+    let key =
+        ChunkProductionKey { shard_id, epoch_id, height_created: chain.genesis().height() + 1 };
+    let main_transition = MainTransitionKey { block_hash: genesis_hash, shard_id };
+    ContractCodeRequest::new_with_contract_list(key, contracts, main_transition, signer)
+}
+
+fn code_hash(seed: &[u8]) -> CodeHash {
+    CodeHash(CryptoHash::hash_bytes(seed))
+}
+
+#[test]
+fn contract_code_request_with_distinct_hashes_is_accepted() {
+    let (chain, _epoch_manager, _runtime, signer) = setup(Clock::real());
+    let contracts = vec![code_hash(b"contract_a"), code_hash(b"contract_b")];
+    let request = make_contract_code_request(&chain, contracts, signer.as_ref());
+
+    let store = chain.chain_store().store();
+    let result = validate_contract_code_request(chain.epoch_manager.as_ref(), &request, &store);
+    assert_matches!(result, Ok(ChunkRelevance::Relevant));
+}
+
+#[test]
+fn contract_code_request_with_repeated_hash_is_rejected() {
+    let (chain, _epoch_manager, _runtime, signer) = setup(Clock::real());
+    let repeated = code_hash(b"contract_a");
+    let contracts = vec![repeated.clone(), code_hash(b"contract_b"), repeated];
+    let request = make_contract_code_request(&chain, contracts, signer.as_ref());
+
+    let store = chain.chain_store().store();
+    let result = validate_contract_code_request(chain.epoch_manager.as_ref(), &request, &store);
+    assert_matches!(result, Err(Error::Other(_)));
+}
+
+#[test]
+fn contract_code_request_over_contract_limit_is_rejected() {
+    let (chain, _epoch_manager, _runtime, signer) = setup(Clock::real());
+    let contracts =
+        (0..MAX_CONTRACTS_PER_REQUEST + 1).map(|i| code_hash(&i.to_le_bytes())).collect::<Vec<_>>();
+    let request = make_contract_code_request(&chain, contracts, signer.as_ref());
+
+    let store = chain.chain_store().store();
+    let result = validate_contract_code_request(chain.epoch_manager.as_ref(), &request, &store);
+    assert_matches!(result, Err(Error::Other(_)));
 }
