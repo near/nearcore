@@ -10,7 +10,7 @@ use near_store::contract::ContractStorage;
 use near_vm_runner::logic::errors::{CompilationError, VMRunnerError};
 use near_vm_runner::{
     CompilePriority, Contract as _, ContractCode, ContractPrecompilatonResult,
-    ContractRuntimeCache, config_cache_key_signature, precompile_contract,
+    ContractRuntimeCache, config_cache_key_signature, contract_cached, precompile_contract,
     try_precompile_contract_with_priority,
 };
 use parking_lot::Mutex;
@@ -91,16 +91,26 @@ fn spawn_cache_warming(
     spawn_warming(Box::new(move || Some(code)), config, cache_handle);
 }
 
-/// Lazy warming spawn used by the pipelining path
+/// Lazy warming spawn used by the pipelining path. Fetches the code only if
+/// the contract is not compiled under `config` yet.
 pub(crate) fn spawn_lazy_cache_warming(
     storage: ContractStorage,
     identifier: RuntimeContractIdentifier,
     config: Arc<Config>,
     cache_handle: Box<dyn ContractRuntimeCache>,
 ) {
+    let lookup_config = Arc::clone(&config);
+    let lookup_cache = cache_handle.handle();
     spawn_warming(
         // Warming fetches code speculatively, without receipt loading charges or size metadata.
-        Box::new(move || RuntimeContractExt { storage, identifier }.get_code()),
+        Box::new(move || {
+            let code_hash = identifier.hash();
+            let cached = contract_cached(lookup_config, lookup_cache.as_ref(), code_hash);
+            if cached.unwrap_or(false) {
+                return None;
+            }
+            RuntimeContractExt { storage, identifier }.get_code()
+        }),
         config,
         cache_handle,
     );

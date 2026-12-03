@@ -1,4 +1,5 @@
 use super::{NightshadeRuntime, RuntimeOptions};
+use bytesize::ByteSize;
 use near_chain_configs::{
     DEFAULT_GC_NUM_EPOCHS_TO_KEEP, DEFAULT_STATE_PARTS_COMPRESSION_LEVEL, GenesisConfig,
     default_view_access_keys_limit,
@@ -6,7 +7,7 @@ use near_chain_configs::{
 use near_epoch_manager::EpochManagerHandle;
 use near_parameters::RuntimeConfigStore;
 use near_primitives::gas::Gas;
-use near_store::{StateSnapshotConfig, Store, TrieConfig};
+use near_store::{ContractCodeCache, StateSnapshotConfig, Store, TrieConfig};
 use near_vm_runner::{
     ContractRuntimeCache, FilesystemContractRuntimeCache, noop_background_spawner,
 };
@@ -53,6 +54,12 @@ impl NightshadeRuntime {
         save_receipt_to_tx: bool,
         max_gas_burnt_view: Option<Gas>,
     ) -> Arc<Self> {
+        let contract_code_cache = ContractCodeCache::open(
+            &home_dir.join("contract.code"),
+            ByteSize::gib(1).as_u64(),
+            noop_background_spawner(),
+        )
+        .expect("contract code cache");
         Self::new(
             store,
             compiled_contract_cache,
@@ -72,6 +79,7 @@ impl NightshadeRuntime {
             RuntimeOptions {
                 is_cloud_archival_writer,
                 save_receipt_to_tx,
+                contract_code_cache,
                 ..RuntimeOptions::default()
             },
         )

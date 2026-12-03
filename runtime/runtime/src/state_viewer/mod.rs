@@ -39,8 +39,8 @@ use near_primitives_core::deterministic_account_id::{
 };
 use near_store::trie::AccessOptions;
 use near_store::{
-    Trie, TrieAccess, TrieUpdate, get_access_key, get_access_key_by_handle, get_account,
-    get_gas_key_nonce,
+    ContractCodeCache, Trie, TrieAccess, TrieUpdate, get_access_key, get_access_key_by_handle,
+    get_account, get_gas_key_nonce,
 };
 use near_vm_runner::logic::{ExecutionMode, ProtocolVersion, ReturnData};
 use near_vm_runner::{CompilePriority, ContractCode, ContractRuntimeCache};
@@ -539,6 +539,8 @@ impl TrieViewer {
             next_wasm_config: None,
             vm_generation: Default::default(),
             cache: view_state.cache,
+            // View calls run on nodes that track the shard, the trie has the code.
+            contract_code_cache: ContractCodeCache::disabled(),
             is_new_chunk: false,
             save_receipt_to_tx: false,
             congestion_info: Default::default(),

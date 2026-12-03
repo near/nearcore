@@ -87,13 +87,13 @@ use near_store::trie::receipts_column_helper::DelayedReceiptQueue;
 use near_store::trie::update::TrieUpdateResult;
 use near_store::trie::{AccessOptions, NewTrieNodes};
 use near_store::{
-    ContractCompilationAdmission, PartialStorage, StorageError, Trie, TrieAccess, TrieChanges,
-    TrieUpdate, get, get_access_key, get_account, get_gas_key_nonce, get_postponed_receipt,
-    get_promise_yield_receipt, get_promise_yield_status, get_pure, get_received_data,
-    get_received_data_size, get_yield_id_for_data_id, has_received_data, remove_postponed_receipt,
-    remove_promise_yield_receipt, remove_promise_yield_status, remove_yield_id_mappings, set,
-    set_access_key, set_access_key_by_handle, set_account, set_gas_key_nonce,
-    set_postponed_receipt, set_promise_yield_receipt, set_received_data,
+    ContractCodeCache, ContractCompilationAdmission, PartialStorage, StorageError, Trie,
+    TrieAccess, TrieChanges, TrieUpdate, get, get_access_key, get_account, get_gas_key_nonce,
+    get_postponed_receipt, get_promise_yield_receipt, get_promise_yield_status, get_pure,
+    get_received_data, get_received_data_size, get_yield_id_for_data_id, has_received_data,
+    remove_postponed_receipt, remove_promise_yield_receipt, remove_promise_yield_status,
+    remove_yield_id_mappings, set, set_access_key, set_access_key_by_handle, set_account,
+    set_gas_key_nonce, set_postponed_receipt, set_promise_yield_receipt, set_received_data,
 };
 use near_vm_runner::CompilePriority;
 use near_vm_runner::ContractCode;
@@ -250,6 +250,8 @@ pub struct ApplyState {
     pub vm_generation: VmGeneration,
     /// Cache for compiled contracts.
     pub cache: Option<Box<dyn ContractRuntimeCache>>,
+    /// Cache for raw contract code.
+    pub contract_code_cache: ContractCodeCache,
     /// Cache for trie node accesses.
     pub trie_access_tracker_state: Arc<ext::AccountingState>,
     /// Whether the chunk being applied is new.
@@ -303,6 +305,10 @@ impl ApplyState {
             next_wasm_config: None,
             vm_generation,
             cache,
+            // The dry run can only be executed on chunk producers and in view
+            // calls. In both cases the node tracks the shard and the contract
+            // code is available in the trie. Code Cache is not needed.
+            contract_code_cache: ContractCodeCache::disabled(),
             trie_access_tracker_state: Default::default(),
             is_new_chunk: true,
             save_receipt_to_tx: false,
@@ -3802,7 +3808,8 @@ impl<'a> ApplyProcessingState<'a> {
     ) -> Self {
         let protocol_version = apply_state.current_protocol_version;
         let prefetcher = TriePrefetcher::new_if_enabled(&trie, &apply_state.config.wasm_config);
-        let state_update = TrieUpdate::new(trie);
+        let contract_code_cache = apply_state.contract_code_cache.clone();
+        let state_update = TrieUpdate::new_with_contract_code_cache(trie, contract_code_cache);
         let total = TotalResourceGuard {
             span: tracing::Span::current(),
             // This contains the gas "burnt" for refund receipts. Even though we don't actually

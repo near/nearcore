@@ -64,6 +64,11 @@ near-primitives-core.workspace = true
 near-schema-checker-lib.workspace = true
 near-time.workspace = true
 
+# `near_cache::LruFileCache` uses POSIX file APIs and does not exist on
+# Windows. There `ContractCodeCache` is an always-disabled stand-in.
+[target.'cfg(not(windows))'.dependencies]
+near-cache.workspace = true
+
 [dev-dependencies]
 assert_matches.workspace = true
 bencher.workspace = true

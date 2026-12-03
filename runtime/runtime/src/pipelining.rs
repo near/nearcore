@@ -321,6 +321,21 @@ impl ReceiptPreparationPipeline {
                         // Storage failures and early aborts are handled by demand preparation.
                         continue;
                     };
+                    // Reuse successfully prepared metadata for optional next-epoch warming.
+                    // Loading-gas affordability filters scheduling, warming itself is not
+                    // charged to the receipt and does not affect its execution outcome.
+                    // Warming does not need the code length, which a chunk
+                    // validator that tracks no shard may be unable to look up.
+                    if let (Some(next_config), Some(cache_for_warming)) =
+                        (self.next_wasm_config.as_ref(), self.contract_cache.as_ref())
+                    {
+                        spawn_lazy_cache_warming(
+                            self.storage.clone(),
+                            code_ext.identifier.clone(),
+                            Arc::clone(next_config),
+                            cache_for_warming.handle(),
+                        );
+                    }
                     let Ok(code_len) = code_ext.identifier.resolve_code_len(
                         state_update,
                         AccessOptions::NO_SIDE_EFFECTS,
@@ -337,19 +352,6 @@ impl ReceiptPreparationPipeline {
                         .try_submit(code_ext.identifier.hash(), code_len.unwrap_or(0))
                     {
                         return PreparationSubmission::BudgetBlocked;
-                    }
-                    // Reuse successfully prepared metadata for optional next-epoch warming.
-                    // Loading-gas affordability filters scheduling, warming itself is not
-                    // charged to the receipt and does not affect its execution outcome.
-                    if let (Some(next_config), Some(cache_for_warming)) =
-                        (self.next_wasm_config.as_ref(), self.contract_cache.as_ref())
-                    {
-                        spawn_lazy_cache_warming(
-                            self.storage.clone(),
-                            code_ext.identifier.clone(),
-                            Arc::clone(next_config),
-                            cache_for_warming.handle(),
-                        );
                     }
                     let config = Arc::clone(&self.config.wasm_config);
                     let cache = self.contract_cache.as_ref().map(|c| c.handle());

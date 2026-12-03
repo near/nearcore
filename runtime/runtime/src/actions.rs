@@ -952,6 +952,7 @@ mod tests {
     use near_primitives::universal_state_init::RawStateInit;
     use near_primitives::version::PROTOCOL_VERSION;
     use near_primitives::version::ProtocolFeature;
+    use near_store::ContractCodeCache;
     use near_store::test_utils::TestTriesBuilder;
     use std::sync::Arc;
 
@@ -1316,6 +1317,7 @@ mod tests {
             next_wasm_config: None,
             vm_generation: Default::default(),
             cache: None,
+            contract_code_cache: ContractCodeCache::disabled(),
             is_new_chunk: false,
             save_receipt_to_tx: false,
             congestion_info: BlockCongestionInfo::default(),

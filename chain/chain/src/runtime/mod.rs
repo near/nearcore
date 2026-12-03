@@ -73,9 +73,9 @@ use near_store::db::metadata::DbKind;
 use near_store::flat::FlatStorageManager;
 use near_store::trie::{FindSplitError, SnapshotError, find_trie_split, total_mem_usage};
 use near_store::{
-    ApplyStatePartResult, COLD_HEAD_KEY, DBCol, ShardTries, StateSnapshotConfig, Store, Trie,
-    TrieAccess, TrieConfig, TrieUpdate, WrappedTrieChanges, get_access_key, get_account,
-    get_gas_key_nonce,
+    ApplyStatePartResult, COLD_HEAD_KEY, ContractCodeCache, DBCol, ShardTries, StateSnapshotConfig,
+    Store, Trie, TrieAccess, TrieConfig, TrieUpdate, WrappedTrieChanges, get_access_key,
+    get_account, get_gas_key_nonce,
 };
 use near_vm_runner::ContractCode;
 use near_vm_runner::{
@@ -114,6 +114,7 @@ pub struct NightshadeRuntime {
     runtime_config_store: Arc<RuntimeConfigStore>,
     store: Store,
     compiled_contract_cache: Box<dyn ContractRuntimeCache>,
+    contract_code_cache: ContractCodeCache,
     tries: ShardTries,
     trie_viewer: TrieViewer,
     pub runtime: Runtime,
@@ -140,6 +141,8 @@ pub struct RuntimeOptions {
     pub save_receipt_to_tx: bool,
     /// The cache of applied external calls to share. A runtime without one starts its own.
     pub external_call_cache: Option<ExternalCallCache>,
+    /// The cache of raw contract code.
+    pub contract_code_cache: ContractCodeCache,
 }
 
 impl Default for RuntimeOptions {
@@ -148,6 +151,7 @@ impl Default for RuntimeOptions {
             is_cloud_archival_writer: false,
             save_receipt_to_tx: true,
             external_call_cache: None,
+            contract_code_cache: ContractCodeCache::disabled(),
         }
     }
 }
@@ -168,8 +172,12 @@ impl NightshadeRuntime {
         state_parts_compression_lvl: i32,
         options: RuntimeOptions,
     ) -> Arc<Self> {
-        let RuntimeOptions { is_cloud_archival_writer, save_receipt_to_tx, external_call_cache } =
-            options;
+        let RuntimeOptions {
+            is_cloud_archival_writer,
+            save_receipt_to_tx,
+            external_call_cache,
+            contract_code_cache,
+        } = options;
         let external_call_cache =
             external_call_cache.unwrap_or_else(|| ExternalCallCache::new(store.clone()));
         let runtime_config_store = match runtime_config_store {
@@ -203,6 +211,7 @@ impl NightshadeRuntime {
         Arc::new(NightshadeRuntime {
             genesis_config: genesis_config.clone(),
             compiled_contract_cache,
+            contract_code_cache,
             runtime_config_store: Arc::new(runtime_config_store),
             store,
             tries,
@@ -833,6 +842,7 @@ impl NightshadeRuntime {
             next_wasm_config,
             vm_generation: self.runtime_config_store.vm_generation(current_protocol_version),
             cache: Some(self.compiled_contract_cache.handle()),
+            contract_code_cache: self.contract_code_cache.clone(),
             is_new_chunk,
             save_receipt_to_tx,
             congestion_info,
@@ -2212,6 +2222,10 @@ impl RuntimeAdapter for NightshadeRuntime {
         self.compiled_contract_cache.as_ref()
     }
 
+    fn contract_code_cache(&self) -> &ContractCodeCache {
+        &self.contract_code_cache
+    }
+
     fn on_protocol_version_update(&self, new_protocol_version: ProtocolVersion) {
         let cache = self.compiled_contract_cache.handle();
         let job = move || cache.on_protocol_version_update(new_protocol_version);
@@ -2243,7 +2257,9 @@ impl RuntimeAdapter for NightshadeRuntime {
             let tx = tx.clone();
             let config = Arc::clone(&runtime_config.wasm_config);
             let cache = self.compiled_contract_cache.handle();
+            let code_cache = self.contract_code_cache.clone();
             compilation_pool.spawn_boxed(Box::new(move || {
+                code_cache.put(&code);
                 precompile_contract_with_priority(
                     &code,
                     config,

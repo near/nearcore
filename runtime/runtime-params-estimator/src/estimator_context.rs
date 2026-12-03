@@ -27,7 +27,7 @@ use near_store::flat::{
     BlockInfo, FlatStateChanges, FlatStateDelta, FlatStateDeltaMetadata, FlatStorage,
     FlatStorageManager, FlatStorageReadyStatus, FlatStorageStatus,
 };
-use near_store::{ShardTries, ShardUId, StateSnapshotConfig, TrieUpdate};
+use near_store::{ContractCodeCache, ShardTries, ShardUId, StateSnapshotConfig, TrieUpdate};
 use near_store::{TrieCache, TrieCachingStorage, TrieConfig};
 use near_vm_runner::FilesystemContractRuntimeCache;
 use near_vm_runner::logic::LimitConfig;
@@ -207,6 +207,7 @@ impl<'c> EstimatorContext<'c> {
             next_wasm_config: None,
             vm_generation: Default::default(),
             cache: Some(Box::new(cache)),
+            contract_code_cache: ContractCodeCache::disabled(),
             is_new_chunk: true,
             save_receipt_to_tx: false,
             congestion_info,

@@ -384,8 +384,8 @@ mod tests {
     };
     use near_primitives::version::PROTOCOL_VERSION;
     use near_store::{
-        ShardTries, ShardUId, Trie, TrieUpdate, get_access_key, get_account, get_gas_key_nonce,
-        set_access_key, set_account,
+        ContractCodeCache, ShardTries, ShardUId, Trie, TrieUpdate, get_access_key, get_account,
+        get_gas_key_nonce, set_access_key, set_account,
     };
     use std::collections::HashSet;
     use std::num::NonZeroU32;
@@ -427,6 +427,7 @@ mod tests {
             next_wasm_config: None,
             vm_generation: Default::default(),
             cache: None,
+            contract_code_cache: ContractCodeCache::disabled(),
             is_new_chunk: false,
             save_receipt_to_tx: false,
             congestion_info: BlockCongestionInfo::default(),

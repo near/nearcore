@@ -51,7 +51,7 @@ use near_schema_checker_lib::ProtocolSchema;
 use near_store::TrieUpdate;
 use near_store::flat::FlatStorageManager;
 pub use near_store::trie::mem::memtries::MaybePinnedMemtrieRoot;
-use near_store::{PartialStorage, ShardTries, Store, Trie, WrappedTrieChanges};
+use near_store::{ContractCodeCache, PartialStorage, ShardTries, Store, Trie, WrappedTrieChanges};
 use near_vm_runner::ContractCode;
 use near_vm_runner::ContractRuntimeCache;
 use num_rational::Rational32;
@@ -797,11 +797,14 @@ pub trait RuntimeAdapter: Send + Sync {
 
     fn compiled_contract_cache(&self) -> &dyn ContractRuntimeCache;
 
+    fn contract_code_cache(&self) -> &ContractCodeCache;
+
     /// Things to do on the protocol version change. Better be idempotent: the caller may invoke it
     /// repeatedly for the same `new_protocol_version`, across restarts for example.
     fn on_protocol_version_update(&self, new_protocol_version: ProtocolVersion);
 
     /// Precompiles the contracts and stores them in the compiled contract cache.
+    /// Their code goes to the contract code cache.
     fn precompile_contracts(
         &self,
         epoch_id: &EpochId,

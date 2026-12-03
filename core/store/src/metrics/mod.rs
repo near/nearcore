@@ -500,6 +500,46 @@ pub static STORAGE_MISSING_CONTRACTS_COUNT: LazyLock<IntCounterVec> = LazyLock::
     .unwrap()
 });
 
+pub static CONTRACT_CODE_CACHE_HITS: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_contract_code_cache_hits_total",
+        "Number of contract code reads served by the contract code cache",
+    )
+    .unwrap()
+});
+
+pub static CONTRACT_CODE_CACHE_MISSES: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_contract_code_cache_misses_total",
+        "Number of contract code reads the contract code cache could not serve",
+    )
+    .unwrap()
+});
+
+pub static CONTRACT_CODE_CACHE_HASH_MISMATCHES: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_contract_code_cache_hash_mismatches_total",
+        "Number of contract code cache files that did not match their code hash",
+    )
+    .unwrap()
+});
+
+pub static CONTRACT_CODE_CACHE_PUTS: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_contract_code_cache_puts_total",
+        "Number of contracts written to the contract code cache",
+    )
+    .unwrap()
+});
+
+pub static CONTRACT_CODE_CACHE_PUT_FAILURES: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_contract_code_cache_put_failures_total",
+        "Number of contracts that could not be written to the contract code cache",
+    )
+    .unwrap()
+});
+
 pub static ROCKS_ITERATOR_TIME_HISTOGRAM: LazyLock<Histogram> = LazyLock::new(|| {
     try_create_histogram_with_buckets(
         "near_rocksdb_iterator_seconds",

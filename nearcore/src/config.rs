@@ -59,7 +59,7 @@ use near_primitives::version::PROTOCOL_VERSION;
 use near_rosetta_rpc::RosettaRpcConfig;
 use near_store::archive::cloud_storage::config::{CloudArchivalConfig, CloudStorageContext};
 use near_store::config::SplitStorageConfig;
-use near_store::{StateSnapshotConfig, Store, TrieConfig};
+use near_store::{ContractCodeCache, StateSnapshotConfig, Store, TrieConfig};
 use near_telemetry::TelemetryConfig;
 use near_vm_runner::{ContractRuntimeCache, FilesystemContractRuntimeCache};
 use num_rational::Rational32;
@@ -421,6 +421,9 @@ pub struct Config {
     pub max_loaded_contracts: usize,
     /// Maximum allowed total size of the on-disk compiled-contract cache entries.
     pub contract_cache_max_size: ByteSize,
+    /// Maximum allowed total size of the on-disk raw contract code cache. Zero
+    /// disables the cache.
+    pub contract_code_cache_max_size: ByteSize,
     /// Save observed instances of ChunkStateWitness to the database in DBCol::LatestChunkStateWitnesses.
     /// Saving the latest witnesses is useful for analysis and debugging.
     /// This option can cause extra load on the database and is not recommended for production use.
@@ -451,6 +454,16 @@ pub struct Config {
     ///
     /// Use [`Self::contract_cache_path()`] to access this field.
     pub(crate) contract_cache_path: Option<PathBuf>,
+
+    /// Location of the contract code cache.
+    ///
+    /// This cache can be manually emptied occasionally to keep storage usage
+    /// down and does not need to be included into snapshots or dumps.
+    ///
+    /// Path is interpreted relative to `home_dir`.
+    ///
+    /// Use [`Self::contract_code_cache_path()`] to access this field.
+    pub(crate) contract_code_cache_path: Option<PathBuf>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     /// If true, transactions for the next chunk will be prepared early, right after the previous chunk's
@@ -553,8 +566,10 @@ impl Default for Config {
             orphan_state_witness_max_size: default_orphan_state_witness_max_size(),
             max_loaded_contracts: 256,
             contract_cache_max_size: ByteSize::gb(128),
+            contract_code_cache_max_size: ByteSize::gb(4),
             enable_compiler_daemon: false,
             contract_cache_path: None,
+            contract_code_cache_path: None,
             save_latest_witnesses: false,
             save_invalid_witnesses: false,
             transaction_request_handler_threads: 4,
@@ -704,6 +719,15 @@ impl Config {
         } else {
             let store_path = self.store.path.as_deref().unwrap_or_else(|| "data".as_ref());
             [store_path, "contract.cache".as_ref()].into_iter().collect()
+        }
+    }
+
+    pub fn contract_code_cache_path(&self) -> PathBuf {
+        if let Some(explicit) = &self.contract_code_cache_path {
+            explicit.clone()
+        } else {
+            let store_path = self.store.path.as_deref().unwrap_or_else(|| "data".as_ref());
+            [store_path, "contract.code".as_ref()].into_iter().collect()
         }
     }
 
@@ -1019,6 +1043,11 @@ impl NightshadeRuntime {
             config.config.contract_cache_max_size.as_u64(),
             Arc::new(|task| background_runtime_tasks().spawn_boxed(task)),
         )?;
+        let contract_code_cache = ContractCodeCache::open(
+            &home_dir.join(config.config.contract_code_cache_path()),
+            config.config.contract_code_cache_max_size.as_u64(),
+            Arc::new(|task| background_runtime_tasks().spawn_boxed(task)),
+        )?;
         Ok(NightshadeRuntime::new(
             store,
             ContractRuntimeCache::handle(&contract_cache),
@@ -1036,6 +1065,7 @@ impl NightshadeRuntime {
                 is_cloud_archival_writer: config.client_config.cloud_archival_writer.is_some(),
                 save_receipt_to_tx: config.client_config.save_receipt_to_tx,
                 external_call_cache,
+                contract_code_cache,
             },
         ))
     }

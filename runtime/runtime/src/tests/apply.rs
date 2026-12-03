@@ -86,10 +86,11 @@ use near_store::trie::outgoing_metadata::{OutgoingMetadatas, ReceiptGroupsConfig
 use near_store::trie::receipts_column_helper::{ShardsOutgoingReceiptBuffer, TrieQueue};
 use near_store::trie::{AccessOptions, NewTrieNodes};
 use near_store::{
-    KeyLookupMode, MissingTrieValueContext, PartialStorage, ShardTries, StorageError, Trie,
-    TrieAccess, TrieUpdate, enqueue_promise_yield_timeout, get_access_key, get_account,
-    get_gas_key_nonce, get_postponed_receipt, get_received_data, has_promise_yield_receipt,
-    remove_account, set_access_key, set_account, set_gas_key_nonce, set_promise_yield_indices,
+    ContractCodeCache, KeyLookupMode, MissingTrieValueContext, PartialStorage, ShardTries,
+    StorageError, Trie, TrieAccess, TrieUpdate, enqueue_promise_yield_timeout, get_access_key,
+    get_account, get_gas_key_nonce, get_postponed_receipt, get_received_data,
+    has_promise_yield_receipt, remove_account, set_access_key, set_account, set_gas_key_nonce,
+    set_promise_yield_indices,
 };
 use near_vm_runner::logic::HostError;
 use near_vm_runner::logic::errors::FunctionCallError as VMFunctionCallError;
@@ -229,6 +230,7 @@ fn setup_runtime_for_shard(
         next_wasm_config: None,
         vm_generation: Default::default(),
         cache: Some(Box::new(contract_cache)),
+        contract_code_cache: ContractCodeCache::disabled(),
         is_new_chunk: true,
         save_receipt_to_tx: false,
         congestion_info,
@@ -7870,6 +7872,7 @@ fn test_access_key_allowance_not_mutated_on_failed_tx() {
         next_wasm_config: None,
         vm_generation: Default::default(),
         cache: Some(Box::new(contract_cache)),
+        contract_code_cache: ContractCodeCache::disabled(),
         is_new_chunk: true,
         save_receipt_to_tx: false,
         congestion_info: BlockCongestionInfo::new(shards_congestion_info),
@@ -9778,6 +9781,7 @@ mod self_signed_state_init {
             next_wasm_config: None,
             vm_generation: Default::default(),
             cache: Some(Box::new(FilesystemContractRuntimeCache::test().unwrap())),
+            contract_code_cache: ContractCodeCache::disabled(),
             is_new_chunk: true,
             save_receipt_to_tx: false,
             congestion_info: BlockCongestionInfo::new(shards_congestion_info),
