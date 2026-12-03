@@ -244,6 +244,39 @@ fn parts_for_an_untracked_item_of_a_processed_block_are_not_wanted() {
     assert_matches!(receive(&mut manager), Ok(PartsOutcome::NotWanted));
 }
 
+/// A producer's charge covers only parts that may still be used: the trigger that finds no use
+/// for what it parked frees it, so its next push parks at once rather than after the age limit.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_producer_whose_parked_parts_are_swept_can_park_its_next_push() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(1, 1));
+    // Pushed to this node, which produces its source chunk itself.
+    let unneeded = receipt_id(&blocks[0], 1, 1);
+    let sender = &shard_producers(1)[1];
+    let result = manager.manager.receive_from(sender, &unneeded, &commitment, parts.clone());
+    assert_matches!(result, Ok(PartsOutcome::Collecting));
+    // The parked parts and the next push are each charged the minimum; the filler leaves room for
+    // one of them alone.
+    let mut filler = parts[0].clone();
+    filler.part = vec![0; (sender_budget(TOTAL_PARTS) - 2 * PARKED_MESSAGE_CHARGE + 1) as usize]
+        .into_boxed_slice();
+    filler.merkle_proof = vec![];
+    let unknown = DataId::receipt_proof(hash(b"unknown block"), ShardId::new(1), ShardId::new(1));
+    let result = manager.manager.receive_from(sender, &unknown, &commitment, vec![filler]);
+    assert_matches!(result, Ok(PartsOutcome::Collecting));
+    let next_id = receipt_id(&blocks[1], 1, 1);
+    let push_next = |manager: &mut TestManager| {
+        manager.manager.receive_from(sender, &next_id, &commitment, parts.clone())
+    };
+    assert_matches!(push_next(&mut manager), Ok(PartsOutcome::NotWanted));
+
+    manager.track_block(&blocks[0]);
+
+    assert_matches!(push_next(&mut manager), Ok(PartsOutcome::Collecting));
+}
+
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn parts_for_a_stored_block_not_processed_yet_are_parked_after_a_higher_block_is_tracked() {

@@ -130,8 +130,9 @@ fn encode_garbage(encoded_length: usize) -> (SpiceDataCommitment, Vec<VerifiedCo
 
 /// Commitments of `item` still collecting parts.
 fn tracked_commitments(item: &FetchItem) -> HashSet<&SpiceDataCommitment> {
-    item.commitments
-        .iter()
+    item.commitments()
+        .into_iter()
+        .flatten()
         .filter(|(_, state)| matches!(state, CommitmentState::Tracking(_)))
         .map(|(commitment, _)| commitment)
         .collect()

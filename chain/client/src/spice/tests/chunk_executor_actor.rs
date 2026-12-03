@@ -463,7 +463,7 @@ fn produce_block(actors: &mut [TestActor], prev_block: &Block) -> Arc<Block> {
         for chunk_header in &chunks {
             store_update.save_chunk(ShardChunk::new(chunk_header.clone(), vec![], vec![]));
         }
-        store_update.commit().unwrap();
+        store_update.commit();
     }
     let block_producer = actors[0]
         .actor
@@ -1763,7 +1763,7 @@ fn test_is_descendant_of_final_execution_head_with_long_forks() {
         let mut store_update = chain.chain_store.store_update();
         store_update.save_block(block.clone());
         store_update.save_block_header(block.header().clone()).unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
         block
     };
 
@@ -1807,7 +1807,7 @@ fn test_is_descendant_of_final_execution_head_returns_false_for_final_execution_
     let mut store_update = chain.chain_store.store_update();
     store_update.save_block(block.clone());
     store_update.save_block_header(block.header().clone()).unwrap();
-    store_update.commit().unwrap();
+    store_update.commit();
     let store = chain.chain_store.store();
     let mut spice_head_update = store.store_update();
     spice_head_update
@@ -1832,7 +1832,7 @@ fn build_saved_block(
     let mut store_update = chain.chain_store.store_update();
     store_update.save_block(block.clone());
     store_update.save_block_header(block.header().clone()).unwrap();
-    store_update.commit().unwrap();
+    store_update.commit();
     block
 }
 
@@ -2094,7 +2094,7 @@ impl BoundaryActor {
                 .into(),
             );
         }
-        store_update.commit().unwrap();
+        store_update.commit();
     }
 
     /// Records the state transition of each shard's chunk of the last pre-spice block,
@@ -2126,7 +2126,7 @@ impl BoundaryActor {
                 ContractUpdates::default(),
             );
         }
-        store_update.commit().unwrap();
+        store_update.commit();
     }
 
     /// Builds, saves and records in the epoch manager a first spice block on top of
@@ -2300,7 +2300,7 @@ fn test_boundary_bootstrap_reruns_on_startup_from_head() {
     boundary.seed_pre_spice_apply_artifacts(*boundary.last_pre_spice.hash(), &shard_uids);
     let mut store_update = boundary.test_actor.chain.chain_store.store_update();
     store_update.save_head(&Tip::from_header(boundary.last_pre_spice.header())).unwrap();
-    store_update.commit().unwrap();
+    store_update.commit();
 
     boundary.test_actor.actor.start_actor(&mut FakeDelayedActionRunner::default());
 
@@ -2327,7 +2327,7 @@ fn test_boundary_bootstrap_reruns_on_startup_from_forks() {
     let mut store_update = chain.chain_store.store_update();
     store_update.save_head(&Tip::from_header(sibling.header())).unwrap();
     store_update.save_final_head(&Tip::from_header(fork_point.header()));
-    store_update.commit().unwrap();
+    store_update.commit();
     boundary.seed_pre_spice_apply_artifacts(*boundary.last_pre_spice.hash(), &shard_uids);
     boundary.seed_pre_spice_apply_artifacts(*sibling.hash(), &shard_uids);
 
@@ -2351,7 +2351,7 @@ fn test_boundary_bootstrap_reruns_on_startup_after_first_spice_block() {
     seed_execution_heads(&boundary.test_actor.chain, &boundary.last_pre_spice, &first_spice);
     let mut store_update = boundary.test_actor.chain.chain_store.store_update();
     store_update.save_head(&Tip::from_header(first_spice.header())).unwrap();
-    store_update.commit().unwrap();
+    store_update.commit();
 
     boundary.test_actor.actor.start_actor(&mut FakeDelayedActionRunner::default());
 
@@ -2608,7 +2608,7 @@ impl CatchUpTest {
         for chunk_header in block.chunks().iter_raw() {
             chain_store_update.save_chunk(ShardChunk::new(chunk_header.clone(), vec![], vec![]));
         }
-        chain_store_update.commit().unwrap();
+        chain_store_update.commit();
         let sync_header = self.sync_block.header();
         let mut store_update = chain.chain_store.store().store_update();
         for from_shard_id in chain.epoch_manager.shard_ids(sync_header.epoch_id()).unwrap() {

@@ -655,7 +655,7 @@ mod tests {
             &shard_uid,
             extra_missing_chunk.clone().into(),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let expected_root =
             merklize(&Chain::build_receipts_hashes(&receipts, &shard_layout).unwrap()).0;
@@ -713,7 +713,7 @@ mod tests {
             &shard_uid,
             ChunkExtra::new_with_only_state_root(&CryptoHash::hash_bytes(b"a")).into(),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let chain_store = chain.chain_store.store().chain_store();
         let tracking_all = ShardTracker::new(
@@ -814,7 +814,7 @@ mod tests {
         let mut store_update = chain.chain_store.store_update();
         store_update.save_block_header(header.clone()).unwrap();
         store_update.merge(epoch_manager_update.store_update.into());
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let chain_store = chain.chain_store.store().chain_store();
         let tracking_all = ShardTracker::new(

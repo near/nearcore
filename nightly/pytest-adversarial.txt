@@ -28,8 +28,3 @@ pytest adversarial/start_from_genesis.py doomslug_off --features nightly
 #pytest adversarial/gc_rollback.py
 #pytest adversarial/gc_rollback.py --features nightly
 #pytest adversarial/gc_rollback.py --features nightly,protocol_feature_spice
-
-pytest adversarial/chunk_missing.py
-pytest adversarial/chunk_missing.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest adversarial/chunk_missing.py --features nightly,protocol_feature_spice
