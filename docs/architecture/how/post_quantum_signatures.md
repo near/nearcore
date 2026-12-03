@@ -1,9 +1,15 @@
 # Post-Quantum Signatures (ML-DSA-65)
 
+<!-- cspell:ignore crockford -->
+
 This document captures the load-bearing design decisions and known caveats of
 the post-quantum transaction-signature integration. It does not document every
-code change; for that, read the stabilization commit (protocol version 85) and
-the cross-references below.
+code change; for that, read the integration PR
+([#15731](https://github.com/near/nearcore/pull/15731)), the stabilization PR
+([#15878](https://github.com/near/nearcore/pull/15878), protocol version 85),
+the specification in
+[NEP-645](https://github.com/near/NEPs/blob/master/neps/nep-0645.md), and the
+cross-references below.
 
 ## Summary
 
@@ -18,8 +24,11 @@ transaction-signature work. It is available from protocol version 87
 (nearcore 2.14.0).
 
 Scope of the integration: transaction signing, access keys, and the
-`ml_dsa_verify` host function. Validator keys, block/chunk signatures, and
-implicit-account derivation remain unchanged and are out of scope.
+`ml_dsa_verify` host function. Validator keys and block/chunk signatures remain
+unchanged and are out of scope. NEAR-style and ETH-style implicit accounts are
+also unchanged. `0u` universal accounts (protocol version 88, see
+[#16096](https://github.com/near/nearcore/issues/16096)) can be created with
+ML-DSA-65 full-access keys already installed (§4).
 
 ## Key design decisions
 
@@ -28,33 +37,35 @@ implicit-account derivation remain unchanged and are out of scope.
 - **ML-DSA-65** is the medium of the three FIPS 204 variants (44 / 65 / 87).
   NIST Security Category 3 (~192-bit classical, ~96-bit Grover-equivalent).
   Sizes: pubkey 1952 B, signature 3309 B, raw private key 4032 B.
-- Implementation: `aws-lc-rs::unstable::signature::ML_DSA_65`, backed by
-  `aws-lc-sys` (AWS-LC). Library was Trail-of-Bits–recommended; per-meeting
-  briefing, 2026-05-06.
-- The `unstable` cargo feature is required to expose the PQDSA APIs; the gate
-  reflects that AWS-LC may evolve these APIs. Pinning a version range is
-  acceptable for the initial integration; rebench on every version bump.
+- Implementation: `aws_lc_rs::signature::ML_DSA_65` from `aws-lc-rs`, backed
+  by `aws-lc-sys` (AWS-LC). nearcore uses the crate's default features. The
+  library was recommended by Trail of Bits.
+- Before `aws-lc-rs` 1.18.1, ML-DSA was available only behind the `unstable`
+  cargo feature, and nearcore pinned an exact version. From 1.18.1 it is in the
+  stable `signature` module, and the `unstable` names are deprecated aliases.
+- The workspace `Cargo.toml` now requires `aws-lc-rs = "1.18.2"`, which allows
+  any compatible 1.x release, so a `Cargo.lock` update alone can change the
+  version. Rerun the ML-DSA-65 benchmarks whenever the locked version changes.
 
-### 2. Protocol gating
+### 2. Protocol gating (historical)
 
-The feature was initially gated behind `ProtocolFeature::PostQuantumSignatures`
-across three admission points:
+ML-DSA-65 was gated behind `ProtocolFeature::PostQuantumSignatures` until
+protocol version 85. The first design checked three admission points:
+ML-DSA-65 as a transaction signer, `AddKey` with an ML-DSA-65 key, and a
+`Delegate` action with an ML-DSA-65 inner signer. Later the check moved to
+`Action::post_quantum_signatures_required`, called from `check_valid_for_config`
+(transaction admission) and `validate_actions_with_mode` (every action,
+including receipts that contracts create).
 
-- Whether ML-DSA-65 is permitted as a transaction signer
-  (`core/primitives/src/transaction.rs::check_valid_for_config`).
-- Whether `AddKey` may register an ML-DSA-65 access key
-  (`runtime/runtime/src/verifier.rs::validate_add_key_action`).
-- Whether a `DelegateAction` may carry an ML-DSA-65 inner signer
-  (`runtime/runtime/src/verifier.rs::validate_delegate_action`).
+The feature and its checks were removed when `MIN_SUPPORTED_PROTOCOL_VERSION`
+reached 85. No admission point checks for ML-DSA-65 anymore. The `AddKey` and
+`Delegate` checks in `validate_add_key_action` and `validate_delegate_action`
+now live in `runtime/runtime/src/action_validation.rs`.
 
-Borsh deserialization of `PublicKey::MLDSA65` and `Signature::MLDSA65` is
-**not** gated - once a value enters state it must always parse - but the
-action-validation gates ensured no ML-DSA-65 value could enter state on a
-pre-feature protocol. Practically that means: at the moment of activation
-no ML-DSA-65 access keys existed in state, so the runtime doesn't have to
-handle a mixed population of "legacy keys we tolerated before the gate
-existed" and "keys added under the new rules" - every ML-DSA-65 key in
-state was added under the new rules.
+Borsh deserialization of `PublicKey::MLDSA65` and `Signature::MLDSA65` was
+never gated, because a value that has entered state must always parse. The
+gates ensured that no ML-DSA-65 value could enter state before activation, so
+every ML-DSA-65 key in state was added under the current rules.
 
 ### 3. `PublicKey` enum extension and `PublicKeyHandle` split
 
@@ -66,25 +77,31 @@ tag `2`:
   verification. Reports `key_type() == KeyType::MLDSA65`.
 
 The hash form does **not** live on `PublicKey`. It lives on a separate
-`PublicKeyHandle` enum, which is the type used by the trie-key layer and view-API
-responses:
+`PublicKeyHandle` enum, which is the type used by the trie-key layer, view-API
+responses and the state init of `0u` accounts (§4):
 
 - `PublicKeyHandle::ED25519(ED25519PublicKey)` - borsh tag `0`, byte-identical to
   `PublicKey::ED25519`'s encoding.
 - `PublicKeyHandle::SECP256K1(Secp256K1PublicKey)` - borsh tag `1`, byte-identical
   to `PublicKey::SECP256K1`'s encoding.
-- `PublicKeyHandle::MlDsa65Hash(MlDsa65PublicKeyHandle)` - borsh tag `3`, 32-byte
-  SHA3-256 digest. Appears only as a result of parsing a trie key (e.g.
-  `view_access_key_list`) or constructed via `From<&PublicKey>` from a known
-  full ML-DSA-65 pubkey. Cannot sign, cannot verify, never appears in
-  transactions or actions.
+- `PublicKeyHandle::MlDsa65(MlDsa65PublicKeyHandle)` - borsh tag `3` (named
+  `KeyTag::MlDsa65Hash` in the code), holding a 32-byte SHA3-256 digest. It
+  comes from parsing a trie key (e.g. `view_access_key_list`), from
+  `From<&PublicKey>` on a known full ML-DSA-65 pubkey, or from decoding a `0u`
+  account's state init. It cannot sign and cannot verify.
 
 The tag spaces are deliberately disjoint across the two types: `PublicKey`
 owns `{0, 1, 2}`, `PublicKeyHandle` owns `{0, 1, 3}`. Tag `2` (full ML-DSA-65 key)
 is reserved on `PublicKey` and is by construction never written into the
-trie; tag `3` (hash) is reserved on `PublicKeyHandle` and never appears on the
-wire. This makes "a full ML-DSA-65 key in the trie" and "an ML-DSA-65 hash
-in a transaction" both unrepresentable at the type level.
+trie; tag `3` (hash) is reserved on `PublicKeyHandle` and never decodes as a
+`PublicKey`. This makes "a full ML-DSA-65 key in the trie" and "an ML-DSA-65
+hash used as a signing key" both unrepresentable at the type level.
+
+Before protocol version 88 the hash form never appeared in transactions or
+actions. From protocol version 88, a `UniversalStateInit` action carries an
+encoded state init whose full-access keys are `PublicKeyHandle` values, so the
+hash form travels inside it, in transactions and receipts. From protocol
+version 89, an `EccTransaction` can carry a state init too.
 
 Boxed inner storage (`Box<[u8; 1952]>`, `Box<[u8; 3309]>`, `Box<[u8; 4032]>`)
 is mandatory: an inline-sized variant would inflate every `PublicKey` /
@@ -104,12 +121,20 @@ encoding for an `AccessKey` entry is:
 Domain tag: `b"near:ml-dsa-65-pubkey-hash:v1"`, hashed before the pubkey
 bytes. Prevents collisions with other SHA-3 uses in the protocol.
 
-Choice of SHA3-256: a 256-bit digest has been decided to be secure enough for
-the access-key lookup. The decisive property is that the digest is short enough
-to be encoded into a NEAR account id, so the hash can be used directly as an
-(implicit) account id. This keeps the door open to creating ML-DSA-65 access
-keys for implicit accounts in the future from the account id alone - without
-having to carry or store the full 1952-byte pubkey.
+SHA3-256 was chosen because a 256-bit digest is secure enough for the
+access-key lookup. A short digest also lets a key be named without its full
+1952-byte pubkey.
+
+`0u` universal accounts (protocol version 88) use the short digest to name
+keys. A `0u` account is created from a state init (`UniversalStateInit`): the
+account's initial contract code, storage and full-access keys. The state init
+lists those keys as `PublicKeyHandle` values, so an ML-DSA-65 key is installed
+from its hash alone (`runtime/runtime/src/universal_account_id.rs`). The
+account id is not the key hash. It is `0u` followed by the Crockford base32
+encoding of the SHA3-256 of the raw state-init bytes. So the account id depends
+on every key, the code and the data in the state init. Any account can also
+add an ML-DSA-65 key with `AddKey`, which has been possible since protocol
+version 85.
 
 Storage impact: an ML-DSA-65 access key occupies 33 bytes in the trie key
 portion versus 1953 if stored raw - about a 98% reduction. Storage stake
@@ -123,22 +148,43 @@ ML-DSA-65 entries. Wallets and indexers must know their own pubkey to match
 chain entries to known keys. This matches the model already in use for
 ETH-style implicit accounts.
 
-Migration is zero, because the trie cannot contain any ML-DSA-65 entry on a
-pre-feature protocol - the action-validation gates prevent it.
+No migration was needed, because the trie could not contain any ML-DSA-65
+entry before activation. The action-validation gates (§2) prevented it.
 
 ### 5. Storage usage and fee plumbing
 
-The storage-stake calculation
-(`runtime/runtime/src/access_keys.rs::access_key_storage_usage`) and the
-gas-key fee helpers (`gas_key_*_fee` in `runtime/runtime/src/config.rs`) use
-`PublicKey::trie_id_len()` rather than `PublicKey::len()`:
+`PublicKey` has two lengths:
 
 - `len()` reports the borsh-encoded length (33 / 65 / 1953 across the
   three `PublicKey` variants).
 - `trie_id_len()` reports the on-trie length (33 / 65 / **33**).
 
-The two diverge only for `PublicKey::MLDSA65`. Every storage-stake and
-trie-byte-priced fee path was updated to call `trie_id_len()`.
+The two diverge only for `PublicKey::MLDSA65`.
+
+The storage-stake calculation
+(`runtime/runtime/src/access_keys.rs::access_key_storage_usage`) uses
+`trie_id_len()`, and so does the state init of a `0u` account.
+
+The gas-key fee helpers (`gas_key_*_fee` in `core/parameters/src/cost.rs`) are
+called from `core/primitives/src/fees.rs` (transaction path) and
+`runtime/near-vm-runner/src/logic/host.rs` (host-function path). Two of them
+depend on the key length: the send fee of `TransferToGasKey` and
+`WithdrawFromGasKey`, and the exec fee of those actions and of adding a gas
+key. On stable protocol versions, two cases use the wrong length:
+
+- In the transaction path, the `TransferToGasKey` / `WithdrawFromGasKey` send
+  (transmission) fee is priced on `trie_id_len()`, which is the 33-byte handle
+  length, instead of the 1953-byte wire length.
+- In the host-function path, the gas-key exec (storage) fee is priced on
+  `len()`, which is the 1953-byte wire length, instead of the 33-byte handle
+  length. This applies to both the transfer and the add-key host functions.
+
+The other cases already use the right length: the host-function send fee uses
+`len()`, and the transaction-path exec fees use `trie_id_len()`. The
+`FixMlDsaCostCharging` protocol feature (nightly only, protocol version 157)
+fixes the two cases above. Until it is stabilized, they apply on stable
+networks. For ed25519 and secp256k1 keys the two lengths are equal, so
+nothing changes for them.
 
 ### 6. Variable-time verify
 
@@ -153,7 +199,14 @@ integration:
   signature content - **verified by benchmark**: verify time is flat across
   all signature hint-weights (and a single fixed signature reproduces the
   whole distribution), so no maliciously-crafted signature can blow up
-  verification time. Measured single-core on an Intel Core Ultra 9 185H.
+  verification time. Measured single-core on an Intel Core Ultra 9 185H,
+  with `aws-lc-rs` 1.16.2.
+- Later library versions are faster on CPUs with AVX2. From `aws-lc-rs`
+  1.18.1, AWS-LC uses an AVX2 backend where available.
+  [#16420](https://github.com/near/nearcore/pull/16420) measured the
+  worst-case mean dropping from about 111 µs to about 45 µs with AVX2, on an
+  AMD Ryzen 9 5950X, and no change without AVX2. AVX2 is not a hardware
+  requirement for nodes, so pricing should keep covering the slower path.
 - Pricing: charged as **gas at transaction conversion** via the
   `ml_dsa_65_verification_cost` runtime parameter (100 Ggas - the extra
   verification cost of ML-DSA-65 over the classical schemes: ~2x the measured
@@ -164,6 +217,13 @@ integration:
   the resulting receipts; in-contract cross-contract calls are unaffected. See
   the verification-pricing note under "Resolved during integration" for the
   full mechanism.
+- Compute for a `Delegate` action's inner signature: the receiver's shard
+  verifies that signature, in `apply_delegate_action`. On stable protocol
+  versions, its verification compute is counted on the signer's shard, when
+  the transaction is converted to a receipt. The `FixMlDsaCostCharging`
+  protocol feature (nightly only, protocol version 157) counts it on the
+  receiver's shard instead, against that shard's compute limit. In both cases,
+  the verification gas is burnt at that conversion.
 
 ### 7. `ml_dsa_verify` host function
 
@@ -196,8 +256,9 @@ Gas:
 - **Validator / staking keys** remain ed25519-only. `is_valid_staking_key`
   (`core/crypto/src/key_conversion.rs`) returns false for any ML-DSA-65
   variant.
-- **Implicit accounts** (NEAR-style and ETH-style) unchanged. PQ implicit
-  accounts are a separate research item.
+- **Implicit accounts** (NEAR-style and ETH-style) are unchanged. `0u`
+  universal accounts (protocol version 88) can be created with ML-DSA-65
+  full-access keys listed in their state init; see §4.
 - **Host functions / on-chain verification primitives**: out of scope for the
   initial transaction-signature integration - `ml_dsa_verify` landed afterwards
   under its own config gate, see §7.
@@ -208,45 +269,43 @@ Gas:
 ## Caveats
 
 1. **Borsh tag 2 is irreversibly assigned to `PublicKey::MLDSA65`** and
-   tag 3 to `PublicKeyHandle::MlDsa65Hash`. Once any block on a network has
+   tag 3 to `PublicKeyHandle::MlDsa65`. Once any block on a network has
    accepted an ML-DSA-65 transaction or AddKey, the tag-2 → full-pubkey and
    tag-3 → hash decodings are part of the chain's history.
 
 2. **`PublicKey::trie_id_len()` is a new contract** that all
    storage-cost code must respect. Callers that still use `len()` for
-   trie-storage costing will misprice ML-DSA-65 keys by ~1900 bytes.
+   trie-storage costing will misprice ML-DSA-65 keys by ~1900 bytes. See §5
+   for the gas-key fee paths that do not yet follow this contract on stable
+   protocol versions.
 
-3. **The `unstable` cargo feature on `aws-lc-rs`.** Reaching for ML-DSA APIs
-   requires it. We don't know the API stability commitment; rebench on each
-   version bump and consider pinning.
-
-4. **Variable-time verify**: bounded but real. Gas pricing must cover the
+3. **Variable-time verify**: bounded but real. Gas pricing must cover the
    worst-case observed verify, not the average - this applies to both
    `ml_dsa_65_verification_cost` (§6) and `wasm_ml_dsa_verify_base` (§7).
 
-5. **`view_access_key_list` returns hashes, not pubkeys**, for ML-DSA-65
+4. **`view_access_key_list` returns hashes, not pubkeys**, for ML-DSA-65
    entries. Public-facing wallets/explorers need to know their own pubkey to
    reconcile.
 
-6. **`Bs58` helper now allocates** (was stack-bounded to 96 bytes via
+5. **`Bs58` helper now allocates** (was stack-bounded to 96 bytes via
    `debug_assert!`). ML-DSA-65 pubkeys/signatures exceed that bound by
    ~20×; the dynamic allocation is necessary. ed25519/secp256k1 display
    paths still hit the heap once each but the impact is negligible.
 
-7. **The hash form is structurally separated from the wire form.** The
-   trie returns a `PublicKeyHandle::MlDsa65Hash`, which is a distinct type from
+6. **The hash form is structurally separated from the full-key form.** The
+   trie returns a `PublicKeyHandle::MlDsa65`, which is a distinct type from
    `PublicKey`; `Signature::verify` cannot even be expressed against a
    `PublicKeyHandle`. Code paths that fetch an access key from state and then
    want to verify a signature against it must obtain the full pubkey from
    the wire (the transaction or action carries it).
 
-8. **Schema hash cascade.** Adding the new variants to `PublicKey` and
+7. **Schema hash cascade.** Adding the new variants to `PublicKey` and
    `Signature` changed their `ProtocolSchema` hashes, which cascaded to
    every containing type (`Transaction`, `Action`, `Receipt`, etc.).
-   `res/protocol_schema.toml` was regenerated when the variants were
-   introduced; stabilization changes only protocol-version numbers, not
-   type structure, so it needed no further schema update (the schema check
-   reports no changes).
+   `tools/protocol-schema-check/res/protocol_schema.toml` was regenerated when
+   the variants were introduced. Stabilization changes only protocol-version
+   numbers, not type structure. So the schema needed no further update, and
+   the schema check reports no changes.
 
 ## Resolved during integration
 
@@ -275,6 +334,13 @@ so the history is legible:
   (full-access and function-call key end-to-end) and
   `ml_dsa_verification_cost.rs` (outer-tx and inner-delegate gas charge) cover
   the protocol-boundary behaviour.
+- **View-RPC lookup.** No separate hash lookup endpoint was added.
+  `view_access_key` and `view_gas_key_nonces` take the full public key, and
+  `view_access_key_list` returns ML-DSA-65 keys as `ml-dsa-65-hash:<bs58>`.
+- **Post-quantum accounts.** `0u` universal accounts (protocol version 88)
+  can be created with ML-DSA-65 full-access keys, installed from their hashes
+  (§4). The account id is derived from the whole state init, not from a single
+  key hash.
 
 ### Size axis (accounting done, pricing deferred)
 
@@ -292,6 +358,12 @@ its own, independent of any later pricing decision. A per-byte component on
 `AddKey`/`DeleteKey` for the ~1952-byte pubkey they carry on the wire is in the
 same deferred bucket.
 
+Action receipts carry the signer's full key: in the `signer_public_key` field,
+or in `AuthorizationContext::AccessKey` in `ActionReceiptV3` (protocol version
+89). So for an ML-DSA-65 signer, `signer_account_pk` returns the 1953-byte
+borsh-encoded key, and the contract pays the register-write cost for every
+one of those bytes.
+
 ## Remaining follow-ups (post-stabilization)
 
 These do not block stabilization and are tracked as follow-up work:
@@ -302,13 +374,6 @@ These do not block stabilization and are tracked as follow-up work:
     other `show-keys` subcommands print - is rejected. Every other mirror and
     fork-network entry point maps ML-DSA-65 keys via `map_key_handle`.
 
-2. **Wallet/SDK story for the view-RPC change.** Add the
-   `near-api-js`/`near-cli-rs` side of the change (external repos), document
-   the hash format, and decide whether to expose a separate
-   `view_access_key_hash` endpoint or keep everything inside the `public_key`
-   field with the new prefix.
-
-3. **Implicit-account derivation for PQ keys.** Briefing's open question (1).
-    Not part of this feature, but the access-key hashing here has set the
-    precedent (SHA3-256, domain-separated) that implicit-account derivation
-    should probably follow.
+2. **Wallet/SDK support for the hash form.** Add support for the
+   `ml-dsa-65-hash:<bs58>` key format to `near-api-js` and `near-cli-rs`
+   (external repos). The RPC side is decided; see "View-RPC lookup" above.
