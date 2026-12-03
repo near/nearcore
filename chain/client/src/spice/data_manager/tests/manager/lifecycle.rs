@@ -296,7 +296,7 @@ fn expiry_drops_the_expired_items_from_every_index() {
 
     manager.assert_forgotten(&expired);
     assert!(manager.is_pullable(&live));
-    assert!(manager.manager.delivered_items.contains(&live));
+    assert!(manager.manager.delivered_items.contains_key(&live));
 }
 
 #[test]
@@ -486,16 +486,11 @@ fn a_rejected_fake_delivery_leaves_the_honest_commitment_pulled_until_it_decodes
     );
 
     // The honest tracker asks its one backer for the gaps; the liar, bound to a
-    // settled commitment, is not asked.
+    // settled commitment, is not asked, and the unbound producers wait out the delivery.
     let requests = manager.on_block_processed(&blocks[1]);
     assert_eq!(
         wants_for(requests, &id),
-        BTreeMap::from([
-            (honest.clone(), ordinals(&[0, 2, 3, 4])),
-            (producers[2].clone(), ordinals(&[2])),
-            (producers[3].clone(), ordinals(&[3])),
-            (producers[4].clone(), ordinals(&[4])),
-        ])
+        BTreeMap::from([(honest.clone(), ordinals(&[0, 2, 3, 4]))])
     );
     let result = manager.manager.receive_from(
         honest,
@@ -513,6 +508,28 @@ fn a_rejected_fake_delivery_leaves_the_honest_commitment_pulled_until_it_decodes
     save_proof(&chain, &blocks[0], &honest_data);
     assert_eq!(manager.on_block_processed(&blocks[1]), vec![]);
     assert!(!manager.is_pullable(&id));
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_rejected_fake_delivery_leaves_the_unbound_producers_asked_after_the_request_timeout() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let id = manager.track_needed_proof(&blocks[0]);
+    manager.certify_up_to(1);
+    let liar = &producers()[0];
+    // The consumer rejects the fake, so nothing is saved.
+    manager.deliver(liar, &id, &other_receipt_data(0, 1));
+
+    let request_timeout = PullConfig::default().request_timeout;
+    assert_eq!(wants_for(manager.on_block_processed(&blocks[1]), &id), BTreeMap::new());
+    manager.clock.advance(request_timeout - Duration::milliseconds(1));
+    assert_eq!(wants_for(manager.on_block_processed(&blocks[1]), &id), BTreeMap::new());
+
+    manager.clock.advance(Duration::milliseconds(1));
+    let mut unbound = own_ordinal_pulls();
+    unbound.remove(liar);
+    assert_eq!(wants_for(manager.on_block_processed(&blocks[1]), &id), unbound);
 }
 
 #[test]

@@ -3,7 +3,8 @@ mod serve;
 
 use bytesize::ByteSize;
 pub(in crate::spice::data_manager) use fetch::{
-    is_done, is_pushed_to, lowest_needed_height, made_pullable_by, needed_items,
+    is_done, is_pushed_to, lowest_needed_height, made_pullable_by, may_still_be_tracked,
+    needed_items,
 };
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;

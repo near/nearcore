@@ -138,7 +138,10 @@ fn a_single_honest_producer_whose_push_arrived_completes_at_the_next_block() {
     assert!(answer_requests(&mut manager, &id, requests, &liars, &honest));
 
     for fake in &liars.fakes {
-        assert_matches!(manager.item(&id).commitments[&fake.commitment], CommitmentState::Settled);
+        assert_matches!(
+            manager.item(&id).commitments().unwrap()[&fake.commitment],
+            CommitmentState::Settled
+        );
     }
 }
 
