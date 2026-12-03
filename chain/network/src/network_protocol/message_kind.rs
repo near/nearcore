@@ -9,9 +9,12 @@ use super::{
     PeerMessage, T1MessageBody, T2MessageBody, TieredMessageBody,
 };
 use borsh::{BorshDeserialize, BorshSerialize};
+use near_schema_checker_lib::ProtocolSchema;
 
 /// Kind of a `PeerMessage`.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum PeerMessageKind {

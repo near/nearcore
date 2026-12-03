@@ -1,5 +1,6 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_primitives_core::hash::CryptoHash;
+use near_schema_checker_lib::ProtocolSchema;
 
 mod block;
 #[cfg(feature = "solomon")]
@@ -9,7 +10,9 @@ pub use block::{genesis_block, prod_genesis_block};
 #[cfg(feature = "solomon")]
 pub use chunk::{genesis_chunks, prod_genesis_chunks};
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, Eq, PartialEq, Default)]
+#[derive(
+    BorshSerialize, BorshDeserialize, Clone, Debug, Eq, PartialEq, Default, ProtocolSchema,
+)]
 pub struct GenesisId {
     /// Chain Id
     pub chain_id: String,
