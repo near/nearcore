@@ -8,6 +8,7 @@ mod far_horizon;
 mod gc;
 mod header_head_epoch;
 mod near_horizon;
+mod state_snapshot_restart;
 // `pub(crate)` for the shuffling assertions, reused by `tests::early_kickout_e2e`.
 pub(crate) mod state_sync;
 mod state_sync_chunk_shard_ids;

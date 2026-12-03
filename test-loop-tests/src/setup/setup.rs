@@ -44,7 +44,7 @@ use near_primitives::network::PeerId;
 use near_primitives::test_utils::create_test_signer;
 use near_store::adapter::StoreAdapter;
 use near_store::config::SplitStorageConfig;
-use near_store::{StoreConfig, TrieConfig};
+use near_store::{StateSnapshotConfig, StoreConfig, TrieConfig};
 use near_vm_runner::{
     ContractRuntimeCache, FilesystemContractRuntimeCache, NoContractRuntimeCache,
 };
@@ -120,17 +120,17 @@ pub fn setup_client(
         .as_ref()
         .map(|writer_config| writer_config.snapshot_every_n_epochs)
         .unwrap_or(1);
+    let state_snapshot_handle = storage.state_snapshot_handle.clone();
     let runtime_adapter = NightshadeRuntime::test_with_trie_config(
-        &homedir,
         storage.hot_store.clone(),
         ContractRuntimeCache::handle(&contract_cache),
         &genesis.config,
         epoch_manager.clone(),
         runtime_config_store.clone(),
         TrieConfig::from_store_config(&store_config),
+        StateSnapshotConfig::in_memory(state_snapshot_handle.clone(), snapshot_every_n_epochs),
         client_config.gc.gc_num_epochs_to_keep,
         client_config.cloud_archival_writer.is_some(),
-        snapshot_every_n_epochs,
         client_config.save_receipt_to_tx,
         client_config.max_gas_burnt_view,
     );
@@ -225,16 +225,18 @@ pub fn setup_client(
                 validator_signer.clone(),
             );
             let view_runtime_adapter = NightshadeRuntime::test_with_trie_config(
-                &homedir,
                 split_store.clone(),
                 ContractRuntimeCache::handle(&contract_cache),
                 &genesis.config,
                 view_epoch_manager.clone(),
                 runtime_config_store.clone(),
                 TrieConfig::from_store_config(&store_config),
+                StateSnapshotConfig::enabled_with_cadence(
+                    homedir.join("data"),
+                    snapshot_every_n_epochs,
+                ),
                 client_config.gc.gc_num_epochs_to_keep,
                 client_config.cloud_archival_writer.is_some(),
-                snapshot_every_n_epochs,
                 client_config.save_receipt_to_tx,
                 client_config.max_gas_burnt_view,
             );
@@ -605,6 +607,7 @@ pub fn setup_client(
         identifier: identifier.to_string(),
         account_id,
         peer_id,
+        state_snapshot_handle,
         client_sender,
         view_client_sender,
         state_request_sender,
