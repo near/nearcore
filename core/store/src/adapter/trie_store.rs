@@ -1,5 +1,6 @@
 use super::{StoreAdapter, StoreUpdateAdapter, StoreUpdateHolder};
 use crate::db::DBSlice;
+use crate::db::STATE_SNAPSHOT_SHARDS_KEY;
 use crate::{DBCol, KeyForStateChanges, STATE_SNAPSHOT_KEY, Store, StoreUpdate, TrieChanges};
 use borsh::BorshDeserialize;
 use near_primitives::errors::{MissingTrieValue, MissingTrieValueContext, StorageError};
@@ -86,6 +87,11 @@ impl TrieStoreAdapter {
         Ok(val)
     }
 
+    /// The shards included in the state snapshot. Empty if the snapshot did not save them.
+    pub fn get_state_snapshot_shards(&self) -> Vec<ShardUId> {
+        self.store.get_ser(DBCol::BlockMisc, STATE_SNAPSHOT_SHARDS_KEY).unwrap_or_default()
+    }
+
     #[cfg(test)]
     pub fn iter_raw_bytes(&self) -> crate::db::DBIterator<'_> {
         self.store.iter_raw_bytes(DBCol::State)
@@ -159,8 +165,15 @@ impl<'a> TrieStoreUpdateAdapter<'a> {
         let key = STATE_SNAPSHOT_KEY;
         match hash {
             Some(hash) => self.store_update.set_ser(DBCol::BlockMisc, key, &hash),
-            None => self.store_update.delete(DBCol::BlockMisc, key),
+            None => {
+                self.store_update.delete(DBCol::BlockMisc, key);
+                self.store_update.delete(DBCol::BlockMisc, STATE_SNAPSHOT_SHARDS_KEY);
+            }
         }
+    }
+
+    pub fn set_state_snapshot_shards(&mut self, shard_uids: &[ShardUId]) {
+        self.store_update.set_ser(DBCol::BlockMisc, STATE_SNAPSHOT_SHARDS_KEY, shard_uids);
     }
 
     pub fn set_trie_changes(

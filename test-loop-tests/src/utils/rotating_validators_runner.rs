@@ -123,6 +123,12 @@ impl RotatingValidatorsRunner {
         self.run_for_an_epoch_with_condition(env, &mut |_| false);
     }
 
+    pub fn run_for_epochs(&mut self, env: &mut TestLoopEnv, num_epochs: usize) {
+        for _ in 0..num_epochs {
+            self.run_for_an_epoch(env);
+        }
+    }
+
     /// Run for an epoch rotating validators.
     fn run_for_an_epoch_with_condition(
         &mut self,
@@ -147,7 +153,7 @@ impl RotatingValidatorsRunner {
                 // In case some nodes are misbehaving we are sending transaction to each one.
                 for tx_processor_sender in &tx_processor_senders {
                     let process_tx_request = ProcessTxRequest {
-                        transaction: tx.clone(),
+                        transaction: tx.clone().into(),
                         is_forwarded: false,
                         check_only: false,
                     };
@@ -280,7 +286,6 @@ impl RotatingValidatorsRunner {
         )
     }
 
-    /// Returns accounts of all validators.
     pub fn all_validators_accounts(&self) -> Vec<AccountId> {
         self.validators.iter().flatten().map(|v| v.account.clone()).collect()
     }

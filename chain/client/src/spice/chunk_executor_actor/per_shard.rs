@@ -26,13 +26,14 @@ use near_chain::{
 };
 use near_chain_configs::MutableValidatorSigner;
 use near_epoch_manager::EpochManagerAdapter;
+use near_epoch_manager::shard_tracker::ShardTracker;
 use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
 use near_network::types::PeerManagerAdapter;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sandbox::state_patch::SandboxStatePatch;
 use near_primitives::shard_layout::ShardLayout;
-use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardChunkHeader};
+use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardChunkHeader, StateSyncInfo};
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::{CodeHash, ContractUpdates};
@@ -42,6 +43,7 @@ use near_primitives::types::{
 };
 use near_primitives::validator_signer::ValidatorSigner;
 use near_runtime::SignedValidPeriodTransactions;
+use near_store::DBCol;
 use near_store::ShardUId;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
@@ -64,6 +66,7 @@ struct ChunkExecutionData {
 pub(crate) struct PerShardDeps {
     pub(crate) runtime_adapter: Arc<dyn RuntimeAdapter>,
     pub(crate) epoch_manager: Arc<dyn EpochManagerAdapter>,
+    pub(crate) shard_tracker: ShardTracker,
     pub(crate) network_adapter: PeerManagerAdapter,
     pub(crate) core_writer_sender: Sender<SpiceChunkEndorsementMessage>,
     pub(crate) data_distributor_adapter: SpiceDataDistributorAdapter,
@@ -80,6 +83,7 @@ pub(crate) struct PerShardChunkExecutor {
     transaction_validity_period: NumBlocks,
     runtime_adapter: Arc<dyn RuntimeAdapter>,
     epoch_manager: Arc<dyn EpochManagerAdapter>,
+    shard_tracker: ShardTracker,
     network_adapter: PeerManagerAdapter,
     core_writer_sender: Sender<SpiceChunkEndorsementMessage>,
     data_distributor_adapter: SpiceDataDistributorAdapter,
@@ -89,22 +93,51 @@ pub(crate) struct PerShardChunkExecutor {
     apply_chunks_spawner: Arc<dyn AsyncComputationSpawner>,
     apply_done_sender: Sender<ExecutorApplyChunksDone>,
     blocks_in_execution: HashSet<CryptoHash>,
-    parked_blocks: BTreeSet<(BlockHeight, CryptoHash)>,
+    /// The blocks waiting to be applied, lowest height first.
+    pub(super) parked_blocks: BTreeSet<(BlockHeight, CryptoHash)>,
     /// Network-path receipt proofs buffered until they can be verified.
     /// Local-path proofs never go here — they are already on disk.
     unverified_receipts: UnverifiedReceiptTracker,
+    /// Height of the shard's final execution head: the last final block of the highest block this
+    /// executor applied. Kept in memory.
+    final_execution_head: Option<BlockHeight>,
+    /// For a shard the node catches up for the next epoch, the sync block after which the canonical
+    /// blocks were last parked again, see `ChunkExecutorActor::replay_caught_up_shards`.
+    pub(super) replayed_after_sync_block: Option<CryptoHash>,
+    /// The height up to which the parked blocks off the canonical chain were dropped: at or below
+    /// the final execution head, such a block is never applied.
+    forks_dropped_up_to: BlockHeight,
 }
 
 /// Outcome of a per-shard `try_apply` attempt for a single parked block.
 enum ApplyOutcome {
     /// Dispatched to the apply spawner (or already in flight).
     Scheduled,
-    /// Block is no longer relevant for this shard (past the final execution
-    /// head, not in this shard's layout, or already applied on disk).
+    /// Block is no longer relevant for this shard (neither canonical nor a descendant of the final
+    /// execution head, not in this shard's layout, or already applied on disk).
     Dropped,
-    /// Inputs not yet on disk (prev chunk execution result, prev chunk extra, or receipts missing).
-    /// Re-driven by a later receipt / endorsement / sibling apply.
+    /// Cannot be applied yet: inputs not yet on disk (prev chunk execution result or prev chunk
+    /// extra), or the shard's catchup not finished. Re-driven by a later
+    /// processed block / receipt / endorsement / sibling apply.
     NotReady,
+    /// Cannot be applied yet: the receipt proofs from these chunks of the parent block are missing,
+    /// and this node does not save them by applying the chunks itself. The parent's execution
+    /// results are stored, so the chunks are certified.
+    MissingReceiptProofs { sources: Vec<SpiceChunkId> },
+}
+
+/// The receipt proofs `to_shard`'s executor misses to apply its parked blocks.
+#[must_use]
+pub(crate) struct MissingReceiptProofs {
+    pub(crate) to_shard: ShardId,
+    pub(crate) sources: Vec<SpiceChunkId>,
+}
+
+/// What postprocessing an applied chunk produced.
+pub(crate) struct AppliedChunk {
+    pub(crate) receipt_proofs: Vec<ReceiptProof>,
+    /// The shard's final execution head, if applying the chunk moved it.
+    pub(crate) final_execution_head: Option<BlockHeight>,
 }
 
 struct ChunkApplicationContext<'a> {
@@ -129,6 +162,7 @@ impl PerShardChunkExecutor {
         let PerShardDeps {
             runtime_adapter,
             epoch_manager,
+            shard_tracker,
             network_adapter,
             core_writer_sender,
             data_distributor_adapter,
@@ -142,6 +176,7 @@ impl PerShardChunkExecutor {
             transaction_validity_period,
             runtime_adapter,
             epoch_manager,
+            shard_tracker,
             network_adapter,
             core_writer_sender,
             data_distributor_adapter,
@@ -152,6 +187,9 @@ impl PerShardChunkExecutor {
             apply_done_sender,
             blocks_in_execution: HashSet::new(),
             parked_blocks: BTreeSet::new(),
+            replayed_after_sync_block: None,
+            forks_dropped_up_to: 0,
+            final_execution_head: None,
             unverified_receipts: UnverifiedReceiptTracker::default(),
         }
     }
@@ -163,13 +201,22 @@ impl PerShardChunkExecutor {
         self.shard_uid
     }
 
-    /// Park `block` and try to drain — the per-shard half of the coordinator
-    /// routing a processed block to this shard.
-    pub(crate) fn handle_processed_block(&mut self, block: &Block) {
+    /// Park `block` and try to apply it — the per-shard half of the coordinator routing a processed
+    /// block to this shard. Returns the sources of the receipt proofs it misses.
+    pub(crate) fn handle_processed_block(&mut self, block: &Block) -> MissingReceiptProofs {
+        let header = block.header();
+        self.park_block(header);
+        let sources = self.try_apply_parked((header.height(), *header.hash()));
+        MissingReceiptProofs { to_shard: self.shard_uid.shard_id(), sources }
+    }
+
+    /// Park the block of `header` without draining, so that a run of blocks can be parked before
+    /// one drain.
+    pub(crate) fn park_block(&mut self, header: &BlockHeader) {
         // The parent's execution results may already be available (e.g. catching
         // up), so verify-drain any receipts buffered against it before parking, so
         // this block can find its incoming receipts on disk.
-        let prev_block_hash = *block.header().prev_hash();
+        let prev_block_hash = *header.prev_hash();
         if let Err(err) = self.unverified_receipts.try_drain(
             &self.chain_store,
             &self.core_reader,
@@ -177,38 +224,37 @@ impl PerShardChunkExecutor {
         ) {
             tracing::error!(target: "chunk_executor", ?err, %prev_block_hash, "failed to drain unverified receipts on processed block");
         }
-        self.parked_blocks.insert((block.header().height(), *block.hash()));
-        self.try_apply_pending();
+        self.parked_blocks.insert((header.height(), *header.hash()));
     }
 
     /// Network receipt arrival for this shard: buffer it, verify-drain if ready,
-    /// then re-drive the parked queue.
+    /// then retry the parked children of `source_block`. Returns the sources of the receipt proofs
+    /// the tried blocks miss.
     pub(crate) fn handle_incoming_receipt(
         &mut self,
         source_block: CryptoHash,
         receipt_proof: ReceiptProof,
-    ) -> Result<(), Error> {
+    ) -> Result<MissingReceiptProofs, Error> {
         self.unverified_receipts.insert(source_block, receipt_proof);
         self.unverified_receipts.try_drain(&self.chain_store, &self.core_reader, &source_block)?;
-        self.try_apply_pending();
-        Ok(())
+        Ok(self.try_apply_children(&source_block))
     }
 
     /// The chunk execution result for `source_block` landed: drain receipts buffered
-    /// against it and re-drive this shard's parked queue.
+    /// against it and retry its parked children. Returns the sources of the receipt proofs the tried
+    /// blocks miss.
     pub(crate) fn handle_execution_result_endorsed(
         &mut self,
         source_block: &CryptoHash,
-    ) -> Result<(), Error> {
+    ) -> Result<MissingReceiptProofs, Error> {
         self.unverified_receipts.try_drain(&self.chain_store, &self.core_reader, source_block)?;
-        self.try_apply_pending();
-        Ok(())
+        Ok(self.try_apply_children(source_block))
     }
 
-    /// Drop receipts buffered against source blocks at or below the final
-    /// execution head — they can never be applied.
-    pub(crate) fn prune_unverified_receipts_below_final_head(&mut self) -> Result<(), Error> {
-        self.unverified_receipts.prune_below_final_head(&self.chain_store)
+    /// Hashes of the parked blocks (test accessor).
+    #[cfg(test)]
+    pub(crate) fn parked_block_hashes(&self) -> Vec<CryptoHash> {
+        self.parked_blocks.iter().map(|(_, block_hash)| *block_hash).collect()
     }
 
     /// Number of source blocks with buffered receipts (test accessor).
@@ -217,27 +263,90 @@ impl PerShardChunkExecutor {
         self.unverified_receipts.len()
     }
 
-    /// Apply every parked block that is ready, lowest height first. Applying a
-    /// block can make the next height ready, and a higher fork block can be ready
-    /// while a lower one waits, so we scan past `NotReady`. Cross-shard
-    /// dependencies are re-driven by the next receipt / endorsement / sibling apply.
-    pub(crate) fn try_apply_pending(&mut self) {
+    /// Apply every parked block that is ready, lowest height first, which a finished catchup and
+    /// blocks parked again need: no event about a parent retries them. Applying a block can make
+    /// the next height ready, and a higher fork block can be ready while a lower one waits, so we
+    /// scan past `NotReady`. Cross-shard dependencies are re-driven by the next receipt /
+    /// endorsement / sibling apply. Returns the sources of the receipt proofs the tried
+    /// blocks miss.
+    pub(crate) fn try_apply_all_parked(&mut self) -> MissingReceiptProofs {
         let parked: Vec<(BlockHeight, CryptoHash)> = self.parked_blocks.iter().copied().collect();
+        let mut sources = Vec::new();
         for entry in parked {
-            match self.try_apply(&entry.1) {
-                Ok(ApplyOutcome::NotReady) => continue,
-                Ok(ApplyOutcome::Scheduled | ApplyOutcome::Dropped) => {
-                    self.parked_blocks.remove(&entry);
-                }
+            sources.extend(self.try_apply_parked(entry));
+        }
+        MissingReceiptProofs { to_shard: self.shard_uid.shard_id(), sources }
+    }
+
+    /// Drops the parked blocks off the canonical chain at or below `final_execution_head_height`,
+    /// which are never applied. Each height is checked once, when the final execution head first passes it.
+    pub(crate) fn drop_forks_up_to(&mut self, final_execution_head_height: BlockHeight) {
+        if final_execution_head_height <= self.forks_dropped_up_to {
+            return;
+        }
+
+        let forks: Vec<(BlockHeight, CryptoHash)> = self
+            .parked_blocks
+            .range((self.forks_dropped_up_to + 1, CryptoHash::default())..)
+            .copied()
+            .take_while(|(height, _)| *height <= final_execution_head_height)
+            .filter(|(height, hash)| !is_canonical(&self.chain_store, *height, hash))
+            .collect();
+        for fork in forks {
+            self.parked_blocks.remove(&fork);
+        }
+
+        self.forks_dropped_up_to = final_execution_head_height;
+    }
+
+    /// Apply the parked children of `block_hash` that are ready: applying a block, landing its
+    /// execution result or receiving receipts from it can make only its children ready. Returns
+    /// the sources of the receipt proofs the tried blocks miss.
+    pub(crate) fn try_apply_children(&mut self, block_hash: &CryptoHash) -> MissingReceiptProofs {
+        let mut children = Vec::new();
+        let mut sources = Vec::new();
+        for child_hash in self.chain_store.get_all_next_block_hashes(block_hash) {
+            match self.chain_store.get_block_header(&child_hash) {
+                Ok(child) => children.push((child.height(), child_hash)),
                 Err(err) => {
-                    // Leave this block parked (a transient error may clear) but keep
-                    // draining the rest of the queue — one bad block must not strand
-                    // ready siblings.
-                    tracing::error!(target: "chunk_executor", ?err, block_hash=%entry.1, shard_id=%self.shard_uid.shard_id(), "per-shard apply failed");
-                    continue;
+                    tracing::error!(target: "chunk_executor", ?err, %child_hash, "failed to read the header of a child block");
                 }
             }
         }
+        for child in children {
+            sources.extend(self.try_apply_parked(child));
+        }
+        MissingReceiptProofs { to_shard: self.shard_uid.shard_id(), sources }
+    }
+
+    /// Try to apply the parked block `entry`, and remove it once it is scheduled or dropped.
+    /// Returns the sources of the receipt proofs it misses.
+    fn try_apply_parked(&mut self, entry: (BlockHeight, CryptoHash)) -> Vec<SpiceChunkId> {
+        if !self.parked_blocks.contains(&entry) {
+            return Vec::new();
+        }
+        match self.try_apply(&entry.1) {
+            Ok(ApplyOutcome::NotReady) => {}
+            // TODO(spice-data-distribution): consider declaring the proofs the next parked blocks
+            // need too.
+            Ok(ApplyOutcome::MissingReceiptProofs { sources }) => return sources,
+            Ok(ApplyOutcome::Scheduled | ApplyOutcome::Dropped) => {
+                self.parked_blocks.remove(&entry);
+            }
+            Err(err) => {
+                // Leave the block parked and keep draining the queue. Its parent's next apply,
+                // execution result or receipts try it again, and so do a restart and a finished
+                // catchup.
+                tracing::error!(
+                    target: "chunk_executor",
+                    ?err,
+                    block_hash=%entry.1,
+                    shard_id=%self.shard_uid.shard_id(),
+                    "per-shard apply failed",
+                );
+            }
+        }
+        Vec::new()
     }
 
     /// Readiness checks for this shard's chunk in `block` (prev chunk execution result, prev chunk
@@ -250,7 +359,7 @@ impl PerShardChunkExecutor {
         let shard_uid = self.shard_uid;
         let shard_id = shard_uid.shard_id();
         let block = self.chain_store.get_block(block_hash)?;
-        if !is_descendant_of_final_execution_head(&self.chain_store, block.header()) {
+        if !is_canonical_or_descends_from_final_execution_head(&self.chain_store, block.header()) {
             return Ok(ApplyOutcome::Dropped);
         }
         // Resharding: this shard may be absent from `block`'s layout (split/merged
@@ -266,6 +375,10 @@ impl PerShardChunkExecutor {
         // a crash between per-shard commits.
         if self.chunk_extra_exists(block_hash, &shard_uid)? {
             return Ok(ApplyOutcome::Dropped);
+        }
+        if is_catching_up(&self.chain_store, self.epoch_manager.as_ref(), block.header(), shard_id)?
+        {
+            return Ok(ApplyOutcome::NotReady);
         }
 
         let prev_block_hash = *block.header().prev_hash();
@@ -300,7 +413,22 @@ impl PerShardChunkExecutor {
             );
             if proofs.len() != prev_block_shard_layout.num_shards() as usize {
                 tracing::debug!(target: "chunk_executor", %block_hash, %prev_block_hash, ?shard_uid, have=proofs.len(), want=prev_block_shard_layout.num_shards(), "not ready: missing incoming receipts");
-                return Ok(ApplyOutcome::NotReady);
+                let mut sources = Vec::new();
+                for from_shard_id in prev_block_shard_layout.shard_ids() {
+                    if proofs.iter().any(|proof| proof.1.from_shard_id == from_shard_id)
+                        || self.saves_receipt_proofs_from(prev_block.header(), from_shard_id)?
+                    {
+                        continue;
+                    }
+                    sources.push(SpiceChunkId {
+                        block_hash: prev_block_hash,
+                        shard_id: from_shard_id,
+                    });
+                }
+                if sources.is_empty() {
+                    return Ok(ApplyOutcome::NotReady);
+                }
+                return Ok(ApplyOutcome::MissingReceiptProofs { sources });
             }
             proofs
         };
@@ -398,18 +526,67 @@ impl PerShardChunkExecutor {
     }
 
     /// Apply-done callback for this shard: clear the in-flight marker, then
-    /// postprocess and return the outgoing receipt proofs for fanout.
+    /// postprocess.
     pub(crate) fn handle_apply_chunks_done(
         &mut self,
         block_hash: CryptoHash,
         apply_result: Result<ShardUpdateResult, FailedToApplyChunkError>,
-    ) -> Result<Vec<ReceiptProof>, Error> {
+    ) -> Result<AppliedChunk, Error> {
         assert!(self.blocks_in_execution.remove(&block_hash));
         let result = match apply_result {
             Ok(result) => result,
             Err(err) => panic!("failed to apply block {block_hash:?}: {err}"),
         };
         self.apply_chunk_postprocessing_and_emit(block_hash, result)
+    }
+
+    /// Moves the shard's final execution head to the last final block of `block_hash`, which the
+    /// shard applied, drops the receipts buffered from the blocks below it, and returns the new
+    /// head's height if it moved. The head is a final block, as the final execution head is: below
+    /// it no fork can become canonical, and the shard applied every canonical block.
+    fn advance_final_execution_head(
+        &mut self,
+        block_hash: &CryptoHash,
+    ) -> Result<Option<BlockHeight>, Error> {
+        let last_final_block = *self.chain_store.get_block_header(block_hash)?.last_final_block();
+        if last_final_block == CryptoHash::default() {
+            return Ok(None);
+        }
+        let last_final_height = self.chain_store.get_block_header(&last_final_block)?.height();
+        if self.final_execution_head.is_some_and(|head| head >= last_final_height) {
+            return Ok(None);
+        }
+        self.final_execution_head = Some(last_final_height);
+        self.unverified_receipts.prune_below(&self.chain_store, last_final_height)?;
+        Ok(Some(last_final_height))
+    }
+
+    /// Whether this node saves the receipt proofs from `source_shard`'s chunk in `source_block` by
+    /// applying it: it applies that shard at the block without catching it up, and has not applied
+    /// the block in that shard yet. A shard state synced at the block never applies it, though its
+    /// chunk extra there exists.
+    fn saves_receipt_proofs_from(
+        &self,
+        source_block: &BlockHeader,
+        source_shard: ShardId,
+    ) -> Result<bool, Error> {
+        let Some(shard_uid) = self
+            .shard_tracker
+            .tracked_shard_uids_this_or_next_epoch(source_block.prev_hash())?
+            .into_iter()
+            .find(|shard_uid| shard_uid.shard_id() == source_shard)
+        else {
+            return Ok(false);
+        };
+        if is_catching_up(
+            &self.chain_store,
+            self.epoch_manager.as_ref(),
+            source_block,
+            source_shard,
+        )? {
+            return Ok(false);
+        }
+        Ok(!self.chunk_extra_exists(source_block.hash(), &shard_uid)?)
     }
 
     fn send_outgoing_receipts(&self, block: &Block, receipt_proofs: Vec<ReceiptProof>) {
@@ -420,23 +597,22 @@ impl PerShardChunkExecutor {
     }
 
     /// Postprocess one applied chunk for this shard: persist artifacts, emit the
-    /// endorsement / witness / outgoing receipts, and return the produced receipt
-    /// proofs so the coordinator can do local-path fanout. Block-level
-    /// postprocessing stays on the coordinator.
+    /// endorsement / witness / outgoing receipts, and advance the shard's final execution head.
+    /// Block-level postprocessing stays on the coordinator.
     fn apply_chunk_postprocessing_and_emit(
-        &self,
+        &mut self,
         block_hash: CryptoHash,
         result: ShardUpdateResult,
-    ) -> Result<Vec<ReceiptProof>, Error> {
+    ) -> Result<AppliedChunk, Error> {
         let block = self.chain_store.get_block(&block_hash)?;
-        if !is_descendant_of_final_execution_head(&self.chain_store, block.header()) {
+        if !is_canonical_or_descends_from_final_execution_head(&self.chain_store, block.header()) {
             tracing::warn!(
                 target: "chunk_executor",
                 ?block_hash,
                 block_height=%block.header().height(),
-                "encountered too old block application; discarding",
+                "discarding the application of a block that can no longer become canonical",
             );
-            return Ok(Vec::new());
+            return Ok(AppliedChunk { receipt_proofs: Vec::new(), final_execution_head: None });
         }
 
         tracing::debug!(target: "chunk_executor",
@@ -505,7 +681,12 @@ impl PerShardChunkExecutor {
             &self.config,
         )?;
         store_update.commit();
-        Ok(receipt_proofs)
+        let final_execution_head =
+            self.advance_final_execution_head(&block_hash).unwrap_or_else(|err| {
+                tracing::error!(target: "chunk_executor", ?err, %block_hash, "failed to advance the shard's final execution head");
+                None
+            });
+        Ok(AppliedChunk { receipt_proofs, final_execution_head })
     }
 
     fn build_chunk_endorsement(
@@ -797,6 +978,30 @@ fn new_execution_result(
     ChunkExecutionResult { chunk_extra, outgoing_receipts_root }
 }
 
+/// Whether the block `hash` at `height` is on the canonical chain.
+pub(super) fn is_canonical(
+    chain_store: &ChainStoreAdapter,
+    height: BlockHeight,
+    hash: &CryptoHash,
+) -> bool {
+    chain_store.get_block_hash_by_height(height).is_ok_and(|canonical| &canonical == hash)
+}
+
+/// Whether `header` is the final execution head, a block before it on the canonical chain, or a
+/// descendant of it.
+fn is_canonical_or_descends_from_final_execution_head(
+    chain_store: &ChainStoreAdapter,
+    header: &BlockHeader,
+) -> bool {
+    let final_execution_head = chain_store
+        .spice_final_execution_head()
+        .expect("spice final execution head is seeded at genesis or at spice activation");
+    if header.height() <= final_execution_head.height {
+        return is_canonical(chain_store, header.height(), header.hash());
+    }
+    is_descendant_of_final_execution_head(chain_store, header)
+}
+
 pub(crate) fn is_descendant_of_final_execution_head(
     chain_store: &ChainStoreAdapter,
     header: &BlockHeader,
@@ -819,4 +1024,20 @@ pub(crate) fn is_descendant_of_final_execution_head(
         height = header.height();
     }
     height == final_execution_head.height
+}
+
+/// Whether `shard_id`, a shard tracked from the epoch after `header`'s, is still being caught up
+/// during `header`'s epoch. Its
+/// catchup is finished only once `finish_catchup_blocks` deletes the state sync info of the epoch's
+/// first block: a restart before that syncs the shard again, which wipes any state applied on top.
+pub(crate) fn is_catching_up(
+    chain_store: &ChainStoreAdapter,
+    epoch_manager: &dyn EpochManagerAdapter,
+    header: &BlockHeader,
+    shard_id: ShardId,
+) -> Result<bool, Error> {
+    let epoch_first_block = *epoch_manager.get_block_info(header.hash())?.epoch_first_block();
+    let state_sync_info: Option<StateSyncInfo> =
+        chain_store.store().get_ser(DBCol::StateDlInfos, epoch_first_block.as_ref());
+    Ok(state_sync_info.is_some_and(|info| info.shards().contains(&shard_id)))
 }

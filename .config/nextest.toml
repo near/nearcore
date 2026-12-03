@@ -20,6 +20,13 @@ slow-timeout = { period = "30s", terminate-after = 3, grace-period = "1s" }
 filter = 'test(/^(.*::ultra_slow_test|ultra_slow_test)/)'
 slow-timeout = { period = "30m", terminate-after = 2, grace-period = "1s" }
 
+# This test keeps 128 threads busy until they run out of gas. Tests running next to it get a small
+# share of the CPU and time out, so it runs first and alone.
+[[profile.default.overrides]]
+filter = 'package(near-vm-runner) & test(=tests::regression_tests::slow_test_parallel_runtime_invocations)'
+threads-required = "num-test-threads"
+priority = 100
+
 
 # Unfortunately no support for inheriting profiles yet:
 # https://github.com/nextest-rs/nextest/issues/387
@@ -43,3 +50,10 @@ slow-timeout = { period = "30s", terminate-after = 3, grace-period = "1s" }
 [[profile.ci.overrides]]
 filter = 'test(/^(.*::ultra_slow_test|ultra_slow_test)/)'
 slow-timeout = { period = "30m", terminate-after = 2, grace-period = "1s" }
+
+# This test keeps 128 threads busy until they run out of gas. Tests running next to it get a small
+# share of the CPU and time out, so it runs first and alone.
+[[profile.ci.overrides]]
+filter = 'package(near-vm-runner) & test(=tests::regression_tests::slow_test_parallel_runtime_invocations)'
+threads-required = "num-test-threads"
+priority = 100

@@ -147,6 +147,7 @@ The `src/examples/` directory contains minimal self-contained tests demonstratin
 | `archival.rs` | Archival node with cold storage |
 | `gas_limit.rs` | Gas limit behavior verification |
 | `delayed_receipts.rs` | Creating and observing delayed receipts |
+| `network_rules.rs` | Dropping, observing, delaying and holding back the requests a node sends or receives |
 | `missing_chunk.rs` | Triggering missing chunks using adversarial messages |
 | `validator_rotation.rs` | Validator rotation across epochs |
 | `resharding.rs` | Dynamic resharding (manual genesis setup) |
@@ -167,6 +168,49 @@ env.restart_node(&new_identifier, killed_state);
 let new_node_state = env.node_state_builder().account_id(&new_account_id).build();
 env.add_node(identifier, new_node_state);
 ```
+
+### Network rules
+
+A rule drops or observes the requests that match a `NetworkRequestsMatcher` until its
+`RuleHandle` is removed. Rules are added through `env.node_network(idx)` or
+`env.node_network_for_account(&account_id)`. They are keyed by account, so they survive a node
+restart. See `src/setup/network_rules.rs`.
+
+| Method | Applies to |
+| --- | --- |
+| `drop_messages` / `observe_messages` | what the node sends, once per request |
+| `drop_incoming` / `observe_incoming` | what reaches the node, once per sender |
+| `drop_messages_to(&to, ..)` | what the node sends `to` alone |
+| `disconnect(&peers)` | everything between the node and `peers`, both ways, answers included |
+
+```rust
+let rule = env.node_network(2).drop_messages(NetworkRequestsMatcher::new(|request| {
+    matches!(request, NetworkRequests::ChunkEndorsement(..))
+}));
+env.node_runner(0).run_for_number_of_blocks(5);
+assert!(rule.matched() > 0);
+rule.remove();
+
+// Delay node 1's approvals by a second: observe, then drop, then re-send the copy.
+let sender = env.node_network(1).sender();
+env.node_network(1).observe_messages(approvals(), move |request| {
+    sender.send_after(request.clone(), Duration::seconds(1))
+});
+env.node_network(1).drop_messages(approvals());
+```
+
+- Rules run in the order they were added: an observer added before a drop sees what it drops.
+- A rule never delays or holds a request. A test drops it and sends a copy later with
+  `node_network(i).sender()`, which sends as the node past its outgoing rules, through the
+  delivery rules of the recipients. The re-sent request gets no answer, so a state sync request
+  can't be delayed this way.
+- Neither incoming rules nor `drop_messages_to` affect the other recipients of a broadcast.
+- Dropping a block broadcast does not keep the block from the network: peers can still
+  fetch it by hash. To keep peers from fetching it, a test also drops the `BlockRequest`s for it.
+- `env.add_drop_condition` returns one handle for a drop condition on every account,
+  including nodes added later.
+- `register_override_handler` is still available for tests that deliver messages
+  themselves.
 
 ## Utilities
 

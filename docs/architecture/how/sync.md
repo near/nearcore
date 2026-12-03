@@ -43,9 +43,35 @@ when the claim could change the decision:
 A peer with no proved height reads as level with our head, so it stays a
 candidate to download from but never sets the target. Once the head has not
 advanced for about one epoch, the node falls back to the unvalidated claimed
-heights, because the validator sets it knows no longer cover the tip. During
+heights, because the validator sets it knows no longer cover the tip. The
+target is then the lower median of those heights. If some peers advertise
+above the height that starts sync, only those count. Of the peers that count,
+those that failed recently are left out, unless all of them failed. During
 block sync the node's own header head can also set the target, since header
 sync has already validated it.
+
+The target height selects the sync phase and download targets. Only an epoch
+sync proof can cause a data reset.
+
+### Choosing a peer to ask
+
+Candidates are connected peers whose advertised head is above ours and is not a
+known invalid block. `PeerSelector` picks a random suitable candidate that
+advertises at least the lower median of the suitable candidates' heights minus
+`PEER_HEIGHT_WINDOW`. The median moves only when more than half of the
+candidates advertise above it, so a few peers that claim a very high height
+cannot push the other peers out. It skips peers that failed in the last
+`PEER_FAILURE_COOLDOWN_SECONDS`, unless all candidates failed.
+
+A peer fails when:
+
+- Epoch sync: the request times out, or the proof is not usable.
+- Header sync: the batch is below the expected rate after the timeout. A batch
+  is complete when the header head reaches the end of the batch or the peer's
+  advertised head.
+- State sync: a sync block request times out.
+- Block sync: a requested block does not arrive in time and is still on the
+  canonical chain.
 
 ### The two horizons
 
@@ -98,8 +124,8 @@ how far behind they are — they need the full block history and cannot use epoc
 sync. This means an archival node that falls far behind will do header + block
 sync over the entire gap, which can be slow.
 
-The entry decision is made once when sync starts. It is not re-evaluated during
-sync — the current path completes naturally.
+The entry decision is made once when sync starts. A stale sync hash (Step 3)
+and an epoch sync proof inside the horizon ("Stale node handling") change it.
 
 ### Far horizon: full pipeline
 
@@ -149,6 +175,29 @@ After headers are synced, the node downloads the full state snapshot at a
 sync hash (near the beginning of the most recent epoch). For each shard the
 node tracks, it downloads state parts from peers and assembles the full state.
 
+Nodes learn about snapshot hosts through gossip. Each node that creates a state
+snapshot signs a `SnapshotHostInfo` and broadcasts it, and every node forwards
+each info it stores to all of its Tier 2 peers. The local cache has a fixed
+number of slots (`snapshot_hosts_cache_size`). A host keeps its slot while it
+keeps publishing, and a new host is admitted only into a free slot, so a peer
+cannot push known hosts out by flooding infos signed with fresh keys. Infos
+that get no slot are dropped before their signatures are checked and are not
+forwarded. The node's own info and the infos of validators' nodes, as listed in
+their `AccountData`, take reserved slots that don't count toward the limit. A
+validator's node is dropped once its `AccountData` stops listing it, so each
+validator holds at most one.
+
+Infos are kept only for epochs within one epoch of the latest block header. The
+client reports that header's epoch to the network once header sync has caught
+up, which happens before state sync starts, and again whenever it changes. Until
+the first report, infos for any epoch are accepted. When it arrives, infos
+outside the window are discarded, so an info claiming a far-future epoch cannot
+hold a slot indefinitely.
+
+While the node is more than an epoch behind on blocks, the network also takes
+the set of validators from the latest header rather than from the last
+processed block, so it recognizes the current validators during state sync.
+
 State header and part requests are sent to snapshot hosts over Tier 3. The
 requester opens a Tier 3 connection to the address the host advertises and
 sends its requests over it, and the host sends the acknowledgements and the
@@ -194,13 +243,28 @@ epoch sync boundary and the sync point are not processed. This is fine for
 non-archival nodes, as that data would be garbage collected after a few epochs
 anyway.
 
+When state sync completes, the node deletes indexed block and chunk data below
+the new storage tails in the same database transaction that advances those
+tails. The garbage collection loops start at the tails, so skipped heights have
+to be collected before the tails advance past them; afterwards nothing would
+ever visit them again.
+
 This step never runs on archival nodes — they need the complete history and
 cannot have gaps.
 
-If state sync takes too long and the network advances past the sync hash's
-epoch, state parts become unavailable from peers. When the node detects this
-(the network tip is more than one epoch ahead of the sync hash), it triggers
-the same data-reset-and-restart flow used for stale nodes.
+State sync also downloads the sync hash block, its previous block, and extra
+blocks for incoming receipts. The node validates each block before it saves it.
+If the block hash or signature is invalid, the node bans the peer that sent it.
+
+State parts are limited in size and entry count. The chunk headers in the state
+header must be at the requested shard's index in their block. Receipt proofs in
+the state header must have a `from_shard_id` whose shard index matches their
+merkle path index.
+
+If the network moves past the sync hash's epoch, peers no longer serve its state
+parts. When the verified highest height is above
+`sync_hash_height + epoch_length + STALE_SYNC_HASH_THRESHOLD` (100), state sync
+stops and the node returns to epoch sync.
 
 ##### State sync under spice
 
@@ -265,10 +329,13 @@ process.
 The node handles this by:
 
 1. Downloading and validating the epoch sync proof
-2. Writing a `.EPOCH_SYNC_DATA_RESET` marker file
-3. Shutting down actors and re-executing the process (via `exec` on Unix;
+2. Checking that the proof shows the head beyond the horizon
+   (`EpochSync::proof_shows_head_beyond_horizon`). If not, the node keeps its
+   store and continues with block sync.
+3. Writing a `.EPOCH_SYNC_DATA_RESET` marker file
+4. Shutting down actors and re-executing the process (via `exec` on Unix;
    on non-Unix platforms, the operator must restart manually)
-4. On the new startup, the marker is detected, the data directory is wiped,
+5. On the new startup, the marker is detected, the data directory is wiped,
    and the node starts fresh on the far-horizon path from genesis
 
 ### Restart recovery
@@ -374,18 +441,20 @@ so catchup can finish within an epoch.
 
 In other words, there are three modes for applying chunks and two code paths,
 either through the normal `process_block` (blue) or through `catchup_blocks`
-(orange). When `process_block`, either that the shard states for the next epoch
-are ready, corresponding to `IsCaughtUp` and all shards the node is tracking in
-this, or will be tracking in the next, epoch will be applied, or when the
-states are not ready, corresponding to `NotCaughtUp`, then only the shards for
-this epoch will be applied. When `catchup_blocks`, shards for the next epoch
-will be applied.
+(orange). The catch-up shards are the ones the node will track in the next
+epoch but tracks in neither this epoch nor the one before, so their state comes
+from state sync. When `process_block`, either the state of the catch-up shards
+is ready, corresponding to `IncludeCatchupShards`, and all shards the node is
+tracking in this, or will be tracking in the next, epoch will be applied, or it
+is not ready, corresponding to `ExcludeCatchupShards`, and all of them but the
+catch-up shards will be applied. When `catchup_blocks`, only the catch-up
+shards will be applied, corresponding to `OnlyCatchupShards`.
 
 ```rust
 enum ApplyChunksMode {
-    IsCaughtUp,
-    CatchingUp,
-    NotCaughtUp,
+    IncludeCatchupShards,
+    ExcludeCatchupShards,
+    OnlyCatchupShards,
 }
 ```
 

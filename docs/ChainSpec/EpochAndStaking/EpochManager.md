@@ -11,7 +11,7 @@ is defined by `EpochInfo` for `T+1` and the information aggregated from blocks o
 - `validators`: the list of validators selected for epoch `T+2`
 - `validator_to_index`: Mapping from account id to index in `validators`
 - `block_producers_settlement`: defines the mapping from height to block producer
-- `chunk_producers_settlement`: defines the base mapping from height and shard id to chunk producer. From protocol version 87 on, this mapping can be overridden within the epoch, see [Early chunk producer reassignment](#early-chunk-producer-reassignment)
+- `chunk_producers_settlement`: defines the base mapping from height and shard id to chunk producer. From protocol version 87 on, this mapping can be overridden within the epoch, see [Early kickout](#early-kickout)
 - `hidden_validators_settlement`: TODO
 - `fishermen`, `fishermen_to_index`: TODO. disabled on mainnet through a large `fishermen_threshold` in config
 - `stake_change`: TODO
@@ -106,31 +106,55 @@ The adjusted set of proposals is used to compute the seat price, and determine `
 
 Rewards calculation is described in the [Economics](../../Economics/Economics.md#validator-rewards-calculation) section.
 
-## Early chunk producer reassignment
+## Early kickout
+
+<a id="early-chunk-producer-reassignment"></a>
 
 The [kickout set](#kickout-set) only takes effect at an epoch boundary, so a chunk producer that
 stops producing keeps its slots for the rest of the epoch. From protocol version 87 on, the
 protocol also reassigns chunk producer slots *within* an epoch.
 
-A chunk producer is excluded on a shard when both hold for its stats in the current epoch:
+A chunk producer is blacklisted on a shard when both hold for its stats in the current epoch:
 
 - it missed at least 100 chunks on that shard, and
 - its produced-to-expected ratio on that shard is below 80%.
 
 Exclusion is per shard, and stats never cross an epoch boundary. A 1000-block grace window
 at the start of each epoch delays the first possible exclusion, so a producer cannot be
-excluded before roughly block 1000 of an epoch. A safety valve keeps the least-bad producer
-eligible when the rule would exclude every distinct producer on a shard, so a shard can never
-run out of chunk producers.
+excluded before roughly block 1000 of an epoch. The keep-one rule keeps the producer with the
+highest produced-to-expected ratio eligible when the rule would exclude every distinct
+producer on a shard, so a shard can never run out of chunk producers.
 
 The chunk producer for the chunks anchored at a block is sampled with the excluded producers
 removed, and the result is persisted in `DBCol::ChunkProducers` keyed by
 `(anchor_block_hash, shard_id)`. The anchor is the chunk's grandparent block, so a chunk at
 height `h` reads the row written for the block at height `h - 2`. Chunk validation reads that
 row verbatim rather than re-sampling, which is what makes the assignment identical on every
-node: the exclusion set is derived from the anchor's last-final block, which is
+node: the blacklist is derived from the anchor's last-final block, which is
 header-derived and therefore the same everywhere for a canonical anchor.
 
 Within the first two blocks of an epoch the anchor belongs to the previous epoch. The
-exclusion set is provably empty there, because stats do not cross the boundary, so those
-chunks fall back to the plain settlement sampler.
+blacklist is provably empty there, because stats do not cross the boundary, so those
+chunks fall back to plain sampling.
+
+### Terminology
+
+The code and its comments use the following terms. Earlier names are listed so that older PRs,
+issues and discussions can still be followed.
+
+| Term | Meaning | Earlier names |
+|---|---|---|
+| Early kickout | The mechanism in this section (`ProtocolFeature::EarlyKickout`). The [kickout set](#kickout-set) is the epoch-end kickout. | early chunk producer reassignment, mid-epoch kickout, EK |
+| Blacklist | The producers excluded on a shard: the miss and ratio thresholds, the grace window and the keep-one rule above (`ChunkProducerBlacklist`). The raw blacklist size is the count before the keep-one rule. | candidate, raw candidate count, frozen candidate |
+| Keep-one rule | When the thresholds would exclude every distinct producer on a shard, the best-ratio producer (highest produced-to-expected ratio) stays eligible. | safety valve, least-bad producer |
+| Plain sampling | Sampling a chunk producer from the epoch's settlement, ignoring the blacklist (`sample_chunk_producer`). A slot is reassigned when its plain sample is blacklisted. | canonical sampler, plain pick |
+| Anchor | The chunk's grandparent block. It fixes the chunk's producer, which is looked up with `get_chunk_producer_info_anchored`. Anchors in the previous epoch fall back to plain sampling. | grandparent anchor, `SeedAnchor`, cross-epoch anchor rule |
+| Anchor epoch | The anchor's own epoch, whose validator set the anchored chunks are sampled from (`AnchorEpoch`). | `SampleEpoch` |
+| Basis | The anchor's last final block. The blacklist for an anchor is derived from the stats up to its basis, not up to the anchor itself. | |
+| Chunk producer row | The `DBCol::ChunkProducers` entry for `(anchor, shard)`. It is written with the anchor's `BlockInfo` (`write_chunk_producer_rows`), or for the first block after epoch sync. | seed, seeding, seeder, seeded row |
+| Anchored messages | From protocol version 87, `PartialEncodedChunkV3`, `PartialEncodedStateWitnessV2`, and V2 contract accesses and deploys carry the anchor. `PartialEncodedChunkForwardMsg` does not: it carries the producer's signature and only `prev_block_hash`. | |
+| Version gate | Drops partial witnesses and contract accesses and deploys whose message version is wrong for the epoch. Partial encoded chunks are not gated. | kickout gate |
+| Aggregator walk | Collecting epoch stats up to a block by walking back to the in-memory aggregator. The blacklist uses the stats up to the anchor's last final block. | seed walk, epoch walk |
+
+Metric names keep the earlier vocabulary (for example
+`near_early_kickout_safety_valve_fired_total`).

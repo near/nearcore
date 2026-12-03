@@ -253,7 +253,7 @@ impl ReplayController {
                 shard_id,
                 replay_output.outgoing_receipts,
             );
-            let _ = store_update.commit()?;
+            store_update.commit();
         }
 
         Ok(ReplayBlockOutput::Replayed(block, total_gas_burnt))
@@ -296,7 +296,7 @@ impl ReplayController {
         )?;
 
         let shard_id = shard_uid.shard_id();
-        let shard_context = self.get_shard_context(shard_uid)?;
+        let shard_context = self.get_shard_context(shard_uid);
 
         let storage_context = StorageContext {
             storage_data_source: StorageDataSource::DbTrieOnly,
@@ -470,15 +470,15 @@ impl ReplayController {
             shuffle_receipt_proofs(&mut receipts, get_receipts_shuffle_salt(block));
             store_update.save_incoming_receipt(&block_hash, shard_id, Arc::new(receipts));
         }
-        store_update.commit().unwrap();
+        store_update.commit();
         Ok(())
     }
 
     /// Generates a ShardContext specific to replaying the blocks, which indicates that
     /// we care about all the shards and should always apply chunk.
-    fn get_shard_context(&self, shard_uid: ShardUId) -> Result<ShardContext> {
+    fn get_shard_context(&self, shard_uid: ShardUId) -> ShardContext {
         let shard_context = ShardContext { shard_uid, should_apply_chunk: true };
-        Ok(shard_context)
+        shard_context
     }
 
     /// Saves the ChunkExtras for the shards in the genesis block.
@@ -494,7 +494,7 @@ impl ReplayController {
             self.epoch_manager.as_ref(),
             &mut store_update,
         )?;
-        let _ = store_update.commit()?;
+        store_update.commit();
         Ok(())
     }
 }

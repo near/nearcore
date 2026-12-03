@@ -15,8 +15,6 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const AGGREGATOR_KEY: &[u8] = b"AGGREGATOR";
-
 /// Configuration for dynamic resharding feature
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DynamicReshardingConfig {
@@ -262,7 +260,6 @@ pub struct AllEpochConfigTestOverrides {
 #[derive(Debug, Clone)]
 pub struct AllEpochConfig {
     /// Store for EpochConfigs, provides configs per protocol version.
-    /// Initialized only for production, ie. when `use_protocol_version` is true.
     config_store: EpochConfigStore,
     /// Chain Id. Some parameters are specific to certain chains.
     chain_id: String,

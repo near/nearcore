@@ -8,11 +8,14 @@
 
 use super::util::{TEST_EPOCH_SYNC_HORIZON, run_until_synced, track_sync_status};
 use crate::setup::builder::TestLoopBuilder;
+use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::setup::peer_manager_actor::ClientSenderForTestLoopNetwork;
 use crate::setup::peer_manager_actor::TestLoopNetworkBlockInfo;
 use crate::setup::state::NodeExecutionData;
 use crate::tests::sync::util::far_horizon_height;
 use crate::utils::account::create_account_id;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::transactions::{execute_money_transfers, make_accounts};
 use near_async::messaging::{CanSend, Sender};
 use near_async::time::Duration;
@@ -30,8 +33,6 @@ use near_primitives::types::BlockHeight;
 use std::sync::Arc;
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_synced_node_ignores_unverified_far_ahead_height() {
     init_test_logger();
 
@@ -90,11 +91,11 @@ fn test_synced_node_ignores_unverified_far_ahead_height() {
         sync_history.borrow(),
     );
     assert!(!env.test_loop.is_denylisted("victim"), "victim must not be wiped");
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_genesis_node_bootstraps() {
     init_test_logger();
 
@@ -130,11 +131,11 @@ fn test_genesis_node_bootstraps() {
         ["AwaitingPeers", "NoSync", "EpochSync", "HeaderSync", "StateSync", "BlockSync", "NoSync"]
             .map(String::from);
     assert_eq!(sync_history.borrow().as_slice(), expected.as_slice());
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_stale_node_syncs() {
     init_test_logger();
 
@@ -184,11 +185,11 @@ fn test_stale_node_syncs() {
         env.test_loop.is_denylisted(restart_id),
         "stale node should reach epoch sync and trigger the data reset"
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_node_inside_the_horizon_keeps_its_store_despite_far_ahead_claim() {
     init_test_logger();
 
@@ -243,6 +244,8 @@ fn test_node_inside_the_horizon_keeps_its_store_despite_far_ahead_claim() {
         restarted_head > head_before,
         "node should follow the chain, head stuck at {head_before}"
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
@@ -289,6 +292,8 @@ fn test_max_prev_height_does_not_abort_node() {
         "victim must not enter any sync phase after the max prev_height claim, saw {:?}",
         sync_history.borrow(),
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 /// One `PeerMessage::Block` from `peer`, as `NetworkState::handle_peer_message`
@@ -329,13 +334,10 @@ fn block_with_raised_height(block: &Block, height: BlockHeight) -> Arc<Block> {
 // 5 under that feature, making the threshold reachable with epoch_length=10.
 #[test]
 #[cfg(feature = "test_features")]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
-    use crate::setup::peer_manager_actor::HandlerResult;
     use near_client::SyncStatus;
     use near_client::sync::state::sync_hash_stale_above_height;
-    use near_network::types::{NetworkRequests, NetworkResponses};
+    use near_network::types::NetworkRequests;
 
     init_test_logger();
 
@@ -363,14 +365,9 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
     let victim_idx = env.add_node("victim", node_state);
 
     // Drop state part requests so state sync stays in progress.
-    env.node_datas[victim_idx].register_override_handler(&mut env.test_loop.data, |request| {
-        match &request {
-            NetworkRequests::StateRequestPart { .. } => {
-                HandlerResult::Handled(NetworkResponses::NoResponse)
-            }
-            _ => HandlerResult::Unhandled(request),
-        }
-    });
+    env.node_network(victim_idx).drop_messages(NetworkRequestsMatcher::new(|request| {
+        matches!(request, NetworkRequests::StateRequestPart { .. })
+    }));
 
     env.node_runner(victim_idx).run_until(
         |node| matches!(node.client().sync_handler.sync_status, SyncStatus::StateSync(_)),
@@ -412,6 +409,8 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
     };
     assert_eq!(state_sync_status.sync_hash, victim_sync_hash);
     assert!(!env.test_loop.is_denylisted("victim"), "victim must not be wiped");
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Scenario: a node bootstrapping from genesis is fed a fabricated far-ahead peer
@@ -423,8 +422,6 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
 //   - Advertise a height many epochs ahead, from a peer id nobody vouches for
 //   - Add a fresh node and let the full pipeline run
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_bootstrapping_node_syncs_despite_far_ahead_claim() {
     init_test_logger();
 
@@ -467,5 +464,72 @@ fn test_bootstrapping_node_syncs_despite_far_ahead_claim() {
     relay_block_from_peer(&env.node_datas[syncer_idx], &attacker, fake_block);
 
     run_until_synced(&mut env.test_loop, &env.node_datas, syncer_idx, 0);
+    assert!(!env.test_loop.is_denylisted("syncer"), "syncer must not be wiped");
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
+}
+
+// Scenario: two peers advertise the same fabricated far-ahead height and never
+// answer. They are fewer than half of the candidates, so the median stays at the
+// honest head, and the honest peers stay in the window.
+//
+// Setup:
+//   - 4 validators, epoch_length=10, 4 shards, network past the epoch sync horizon
+//   - Two unresponsive peers advertise a height many epochs ahead
+//   - Add a fresh node with the default epoch sync timeout
+#[test]
+// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn slow_test_bootstrapping_node_syncs_despite_two_unresponsive_far_ahead_peers() {
+    init_test_logger();
+
+    let epoch_length = 10;
+    let accounts = make_accounts(100);
+    let mut env = TestLoopBuilder::new()
+        .validators(4, 0)
+        .num_shards(4)
+        .epoch_length(epoch_length)
+        .add_user_accounts(&accounts, Balance::from_near(1_000_000))
+        .build();
+
+    execute_money_transfers(&mut env.test_loop, &env.node_datas, &accounts).unwrap();
+    env.node_runner(0).run_until_head_height(far_horizon_height(epoch_length));
+
+    let syncer_account = create_account_id("syncer");
+    let node_state = env
+        .node_state_builder()
+        .account_id(&syncer_account)
+        .config_modifier(|config| {
+            config.tracked_shards_config = TrackedShardsConfig::AllShards;
+            config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
+        })
+        .build();
+    env.add_node("syncer", node_state);
+    let syncer_idx = env.node_datas.len() - 1;
+
+    let head = env.node(0).head();
+    let head_block = env.node(0).client().chain.get_block(&head.last_block_hash).unwrap();
+    let fake_block = block_with_raised_height(&head_block, head.height + 10_000 * epoch_length);
+    for seed in ["far_ahead_peer_one", "far_ahead_peer_two"] {
+        let far_ahead_peer = PeerInfo {
+            id: PeerId::new(SecretKey::from_seed(KeyType::ED25519, seed).public_key()),
+            addr: None,
+            account_id: None,
+        };
+        env.shared_state.network_shared_state.mark_unresponsive(&far_ahead_peer.id);
+        relay_block_from_peer(&env.node_datas[syncer_idx], &far_ahead_peer, fake_block.clone());
+    }
+
+    let syncer_handle = env.node_datas[syncer_idx].client_sender.actor_handle();
+    let source_handle = env.node_datas[0].client_sender.actor_handle();
+    let sync_deadline = Duration::minutes(5);
+    env.test_loop.run_until(
+        |data| {
+            let syncer_height = data.get(&syncer_handle).client.chain.head().unwrap().height;
+            let source_height = data.get(&source_handle).client.chain.head().unwrap().height;
+            syncer_height == source_height
+        },
+        sync_deadline,
+    );
     assert!(!env.test_loop.is_denylisted("syncer"), "syncer must not be wiped");
 }
