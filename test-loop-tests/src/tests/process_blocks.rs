@@ -35,7 +35,6 @@ fn check_bans_for_modified_block(
     init_test_logger();
 
     let mut env = TestLoopBuilder::new().validators(NUM_VALIDATORS, 0).epoch_length(100).build();
-    let epoch_manager = env.node(0).client().epoch_manager.clone();
     let client_senders: HashMap<_, _> = env
         .node_datas
         .iter()
@@ -52,7 +51,6 @@ fn check_bans_for_modified_block(
         let modify_block = modify_block.clone();
         let sent_blocks = sent_blocks.clone();
         let banned_by = banned_by.clone();
-        let epoch_manager = epoch_manager.clone();
         let client_senders = client_senders.clone();
         let my_account_id = node.account_id.clone();
         let my_peer_id = node.peer_id.clone();
@@ -74,15 +72,12 @@ fn check_bans_for_modified_block(
                     }
                     return HandlerResult::Unhandled(NetworkRequests::Block { block });
                 }
-                let (bp, _) = epoch_manager
-                    .get_block_producer_info(block.header().epoch_id(), bad_block_send_height)
-                    .unwrap()
-                    .account_and_stake();
+                // Only the producer sends the block first, so this node is the producer.
                 let mut modified_block = block.clone();
                 modify_block(
                     Arc::make_mut(&mut modified_block),
-                    &bp,
-                    &create_test_signer(bp.as_str()),
+                    &my_account_id,
+                    &create_test_signer(my_account_id.as_str()),
                 );
                 *sent_blocks.write() =
                     Some((block.clone(), modified_block.clone(), my_peer_id.clone()));
@@ -116,7 +111,7 @@ fn check_bans_for_modified_block(
     env.node_runner(0).run_until_head_height(25);
 
     assert_eq!(banned_by.read().len(), expected_bans, "was_requested: {was_requested}");
-    let (original_block, _, _) = sent_blocks.read().clone().unwrap();
+    let (original_block, modified_block, _) = sent_blocks.read().clone().unwrap();
     for node_index in 0..NUM_VALIDATORS {
         let chain = &env.node(node_index).client().chain;
         assert_eq!(
@@ -124,6 +119,14 @@ fn check_bans_for_modified_block(
             Some(*original_block.hash()),
             "node {node_index} lacks the original block, was_requested: {was_requested}"
         );
+        // A modified block with its own hash must not be stored. One with the original's hash
+        // is covered by the check above.
+        if modified_block.hash() != original_block.hash() {
+            assert!(
+                chain.get_block(modified_block.hash()).is_err(),
+                "node {node_index} took the modified block, was_requested: {was_requested}"
+            );
+        }
     }
 }
 
@@ -217,6 +220,19 @@ fn test_ban_peer_for_not_enough_approvals() {
     let modify_block = |block: &mut Block, _: &AccountId, signer: &ValidatorSigner| {
         block.mut_header().set_approvals(vec![None; NUM_VALIDATORS]);
         block.mut_header().resign(signer);
+    };
+    for was_requested in [false, true] {
+        check_bans_for_modified_block(was_requested, expected_bans, modify_block);
+    }
+}
+
+#[test]
+fn test_ban_peer_for_body_hash_mismatch() {
+    // Every node other than the sender bans it once.
+    let expected_bans = NUM_VALIDATORS - 1;
+    let modify_block = |block: &mut Block, _: &AccountId, _: &ValidatorSigner| {
+        // The body no longer matches the header's `block_body_hash`, and the hash stays the same.
+        block.set_vrf_value(Value([0u8; 32]));
     };
     for was_requested in [false, true] {
         check_bans_for_modified_block(was_requested, expected_bans, modify_block);

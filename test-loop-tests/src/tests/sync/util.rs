@@ -191,7 +191,7 @@ pub fn throttle_header_sync(
 
 /// Answers a node's header requests from the peer's ViewClient (same as the default handler), but
 /// passes each answer through `modify_headers` before sending it back. Returns the client's result
-/// for each answer, in order; an `Err` means the client bans the peer.
+/// for each answer, in order; an `Err` is the reason the network layer would ban the peer for.
 pub fn modify_header_responses(
     test_loop: &mut TestLoopV2,
     shared_state: &SharedState,
@@ -222,7 +222,10 @@ pub fn modify_header_responses(
         let modify_headers = modify_headers.clone();
         let results = results_clone.clone();
         future_spawner.spawn("modified header response", async move {
-            let headers = modify_headers(future.await.unwrap().unwrap());
+            let Ok(Some(headers)) = future.await else {
+                return;
+            };
+            let headers = modify_headers(headers);
             // The node may be killed before it answers.
             let response = BlockHeadersResponse(headers, peer_id).span_wrap();
             if let Ok(result) = responder.send_async(response).await {

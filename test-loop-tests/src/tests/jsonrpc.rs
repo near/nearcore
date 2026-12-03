@@ -7,6 +7,7 @@ use near_network::types::{NetworkRequests, ReasonForBan};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
 use near_primitives::serialize::to_base64;
+use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, Balance, BlockId};
 use parking_lot::Mutex;
 use serde_json::json;
@@ -92,22 +93,25 @@ fn test_rpc_adv_produce_blocks() {
             HandlerResult::Unhandled(request)
         });
     }
-    // Record the blocks node 0 sends for heights it does not own.
+    // Record the blocks node 0 signs for heights it does not own. Blocks it only forwards are
+    // signed by their producers.
     let epoch_manager = env.node(0).client().epoch_manager.clone();
     let adversary_account = env.node_datas[0].account_id.clone();
+    let adversary_key = create_test_signer(adversary_account.as_str()).public_key();
     let foreign_blocks: Arc<Mutex<Vec<CryptoHash>>> = Arc::new(Mutex::new(Vec::new()));
     let foreign_blocks_clone = foreign_blocks.clone();
     env.node_datas[0].register_override_handler(&mut env.test_loop.data, move |request| {
         if let NetworkRequests::Block { block } = &request {
             let header = block.header();
             let producer = epoch_manager.get_block_producer(header.epoch_id(), header.height());
-            if producer.unwrap() != adversary_account {
+            let signed_by_adversary =
+                header.signature().verify(header.hash().as_ref(), &adversary_key);
+            if producer.unwrap() != adversary_account && signed_by_adversary {
                 foreign_blocks_clone.lock().push(*block.hash());
             }
         }
         HandlerResult::Unhandled(request)
     });
-    env.node_runner(0).run_until_head_height(5);
 
     // Apply: ask node 0 for one block per validator. Most land at heights it does not own.
     let num_blocks = num_validators;
@@ -126,10 +130,13 @@ fn test_rpc_adv_produce_blocks() {
         .run_until(|_| banned_by.lock().len() == num_validators - 1, Duration::seconds(10));
     let head_height = env.node(1).head().height;
     env.node_runner(1).run_until_head_height(head_height + 5);
-    // Check: the other nodes did not take any block node 0 sent for a height it does not own.
+    // Check: the other nodes did not take any block node 0 signed for a height it does not own.
     let foreign_blocks = foreign_blocks.lock().clone();
     assert!(!foreign_blocks.is_empty());
-    for hash in foreign_blocks {
-        assert!(env.node(1).client().chain.get_block(&hash).is_err(), "node 1 took block {hash}");
+    for node_index in 1..num_validators {
+        for hash in &foreign_blocks {
+            let chain = &env.node(node_index).client().chain;
+            assert!(chain.get_block(hash).is_err(), "node {node_index} took block {hash}");
+        }
     }
 }
