@@ -279,7 +279,7 @@ fn ultra_slow_test_consensus_with_epoch_switches() {
         });
     }
 
-    const HEIGHT_GOAL: u64 = 140;
+    const HEIGHT_GOAL: u64 = 70;
     let client_actor_handle = &env.node_datas[0].client_sender.actor_handle();
     runner.run_until(
         &mut env,

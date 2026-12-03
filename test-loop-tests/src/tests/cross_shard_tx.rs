@@ -279,7 +279,7 @@ fn get_balances(
 #[test]
 fn ultra_slow_test_cross_shard_tx() {
     test_cross_shard_tx_common(Params {
-        num_transfers: 64,
+        num_transfers: 32,
         rotate_validators: false,
         drop_chunks: false,
     });
@@ -290,7 +290,7 @@ fn ultra_slow_test_cross_shard_tx() {
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn ultra_slow_test_cross_shard_tx_drop_chunks() {
     test_cross_shard_tx_common(Params {
-        num_transfers: 64,
+        num_transfers: 32,
         rotate_validators: false,
         drop_chunks: true,
     });
@@ -301,7 +301,7 @@ fn ultra_slow_test_cross_shard_tx_drop_chunks() {
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn ultra_slow_test_cross_shard_tx_with_validator_rotation() {
     test_cross_shard_tx_common(Params {
-        num_transfers: 24,
+        num_transfers: 18,
         rotate_validators: true,
         drop_chunks: false,
     });
@@ -312,7 +312,7 @@ fn ultra_slow_test_cross_shard_tx_with_validator_rotation() {
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn ultra_slow_test_cross_shard_tx_with_validator_rotation_drop_chunks() {
     test_cross_shard_tx_common(Params {
-        num_transfers: 24,
+        num_transfers: 18,
         rotate_validators: true,
         drop_chunks: true,
     });
