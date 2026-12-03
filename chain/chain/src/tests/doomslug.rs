@@ -8,7 +8,8 @@ use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{ApprovalStake, Balance, BlockHeight};
 use num_rational::Rational32;
-use rand::{Rng, thread_rng};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng, thread_rng};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use time::ext::InstantExt as _;
@@ -17,9 +18,9 @@ fn block_hash(height: BlockHeight, ord: usize) -> CryptoHash {
     hash(([height.to_le_bytes(), ord.to_le_bytes()].concat()).as_ref())
 }
 
-fn get_msg_delivery_time(now: Instant, gst: Instant, delta: Duration) -> Instant {
+fn get_msg_delivery_time(rng: &mut StdRng, now: Instant, gst: Instant, delta: Duration) -> Instant {
     std::cmp::max(now, gst)
-        + Duration::milliseconds(thread_rng().gen_range(0..delta.whole_milliseconds() as i64) as i64)
+        + Duration::milliseconds(rng.gen_range(0..delta.whole_milliseconds() as i64) as i64)
 }
 
 /// The earliest time at which a message gets delivered or a doomslug timer fires.
@@ -58,11 +59,14 @@ fn num_ticks_until(now: Instant, deadline: Instant, tick: Duration) -> u32 {
 /// * `delta`       - max message delay
 /// * `height_goal` - the appearance of a block at this (or higher) height with finality
 ///                   will end the test
+/// * `seed`        - seed for message delays and dropped approvals
 fn one_iter(
+    seed: u64,
     time_to_gst: Duration,
     delta: Duration,
     height_goal: BlockHeight,
 ) -> (Duration, BlockHeight) {
+    let mut rng = StdRng::seed_from_u64(seed);
     let account_ids = ["test1", "test2", "test3", "test4", "test5", "test6", "test7", "test8"];
     let stakes = account_ids
         .iter()
@@ -140,7 +144,7 @@ fn one_iter(
                 }
 
                 // Generally make 20% of the remaining approvals to drop
-                if thread_rng().gen_range(0..10) < 2 {
+                if rng.gen_range(0..10) < 2 {
                     continue;
                 }
 
@@ -187,7 +191,8 @@ fn one_iter(
         // 3. Process timers
         for (i, ds) in doomslugs.iter_mut().enumerate() {
             for approval in ds.process_timer(&signers[i]) {
-                approval_queue.push((approval, get_msg_delivery_time(clock.now(), gst, delta)));
+                approval_queue
+                    .push((approval, get_msg_delivery_time(&mut rng, clock.now(), gst, delta)));
             }
         }
 
@@ -240,7 +245,7 @@ fn one_iter(
                                 target_height,
                                 whom,
                                 last_final_height,
-                                get_msg_delivery_time(clock.now(), gst, delta),
+                                get_msg_delivery_time(&mut rng, clock.now(), gst, delta),
                                 block_hash,
                             );
                             block_queue.push(block_info);
@@ -330,8 +335,10 @@ fn slow_test_fuzzy_doomslug_liveness_and_safety_gst_0s() {
     for delta in [100, 300, 500, 1000, 2000, 4000] {
         println!("Staring set of tests. Time to GST: 0, delta: {}", delta);
         for _iter in 0..10 {
+            let seed: u64 = thread_rng().r#gen();
+            println!("RNG seed: {seed}. If the test fails, pass it to one_iter to reproduce.");
             let (took, height) =
-                one_iter(Duration::milliseconds(0), Duration::milliseconds(delta), 200);
+                one_iter(seed, Duration::milliseconds(0), Duration::milliseconds(delta), 200);
             println!(
                 " --> Took {} (simulated) milliseconds and {} heights",
                 took.whole_milliseconds(),
@@ -346,8 +353,10 @@ fn slow_test_fuzzy_doomslug_liveness_and_safety_gst_1s() {
     for delta in [100, 300, 500, 1000, 2000, 4000] {
         println!("Staring set of tests. Time to GST: 1000, delta: {}", delta);
         for _iter in 0..10 {
+            let seed: u64 = thread_rng().r#gen();
+            println!("RNG seed: {seed}. If the test fails, pass it to one_iter to reproduce.");
             let (took, height) =
-                one_iter(Duration::milliseconds(1000), Duration::milliseconds(delta), 200);
+                one_iter(seed, Duration::milliseconds(1000), Duration::milliseconds(delta), 200);
             println!(
                 " --> Took {} (simulated) milliseconds and {} heights",
                 took.whole_milliseconds(),
@@ -362,8 +371,10 @@ fn slow_test_fuzzy_doomslug_liveness_and_safety_gst_10s() {
     for delta in [100, 300, 500, 1000, 2000, 4000] {
         println!("Staring set of tests. Time to GST: 10000, delta: {}", delta);
         for _iter in 0..10 {
+            let seed: u64 = thread_rng().r#gen();
+            println!("RNG seed: {seed}. If the test fails, pass it to one_iter to reproduce.");
             let (took, height) =
-                one_iter(Duration::milliseconds(10000), Duration::milliseconds(delta), 300);
+                one_iter(seed, Duration::milliseconds(10000), Duration::milliseconds(delta), 300);
             println!(
                 " --> Took {} (simulated) milliseconds and {} heights",
                 took.whole_milliseconds(),
@@ -378,8 +389,10 @@ fn slow_test_fuzzy_doomslug_liveness_and_safety_gst_100s() {
     for delta in [100, 300, 500, 1000, 2000, 4000] {
         println!("Staring set of tests. Time to GST: 100000, delta: {}", delta);
         for _iter in 0..10 {
+            let seed: u64 = thread_rng().r#gen();
+            println!("RNG seed: {seed}. If the test fails, pass it to one_iter to reproduce.");
             let (took, height) =
-                one_iter(Duration::milliseconds(100000), Duration::milliseconds(delta), 400);
+                one_iter(seed, Duration::milliseconds(100000), Duration::milliseconds(delta), 400);
             println!(
                 " --> Took {} (simulated) milliseconds and {} heights",
                 took.whole_milliseconds(),
@@ -394,8 +407,10 @@ fn slow_test_fuzzy_doomslug_liveness_and_safety_gst_500s() {
     for delta in [100, 300, 500, 1000, 2000, 4000] {
         println!("Staring set of tests. Time to GST: 500000, delta: {}", delta);
         for _iter in 0..10 {
+            let seed: u64 = thread_rng().r#gen();
+            println!("RNG seed: {seed}. If the test fails, pass it to one_iter to reproduce.");
             let (took, height) =
-                one_iter(Duration::milliseconds(500000), Duration::milliseconds(delta), 500);
+                one_iter(seed, Duration::milliseconds(500000), Duration::milliseconds(delta), 500);
             println!(
                 " --> Took {} (simulated) milliseconds and {} heights",
                 took.whole_milliseconds(),
