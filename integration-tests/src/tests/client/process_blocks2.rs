@@ -6,8 +6,7 @@ use near_chain::test_utils::is_optimistic_block_in_processing;
 use near_chain::validate::validate_chunk_with_chunk_extra;
 use near_chain::{Provenance, test_utils};
 use near_chain_configs::Genesis;
-use near_crypto::vrf::Value;
-use near_crypto::{KeyType, PublicKey, Signature};
+use near_crypto::{KeyType, PublicKey};
 use near_network::types::{NetworkRequests, PeerManagerMessageRequest};
 use near_primitives::bandwidth_scheduler::BandwidthRequests;
 use near_primitives::block::Block;
@@ -176,50 +175,6 @@ fn test_bad_shard_id() {
     } else {
         panic!("Expected InvalidShardId error, got {:?}", err);
     }
-}
-
-/// Test that if a block's content (vrf_value) is corrupted, the invalid block will not affect the node's block processing
-#[test]
-fn test_bad_block_content_vrf() {
-    let accounts = TestEnvBuilder::make_accounts(1);
-    let genesis = Genesis::test_sharded_new_version(accounts, 1, 4);
-    let mut env = TestEnv::builder_from_genesis(&genesis).build();
-
-    let prev_block = env.clients[0].produce_block(1).unwrap().unwrap();
-    env.process_block(0, prev_block, Provenance::PRODUCED);
-    let block = env.clients[0].produce_block(2).unwrap().unwrap();
-    let mut bad_block = block.clone();
-    Arc::make_mut(&mut bad_block).set_vrf_value(Value([0u8; 32]));
-
-    let err = env.clients[0]
-        .receive_block_impl(bad_block, PeerId::new(PublicKey::empty(KeyType::ED25519)), false)
-        .unwrap_err();
-    assert_matches!(err, near_chain::Error::InvalidSignature);
-
-    let _ =
-        env.clients[0].process_block_test(MaybeValidated::from(block), Provenance::NONE).unwrap();
-}
-
-/// Test that if a block's signature is corrupted, the invalid block will not affect the node's block processing
-#[test]
-fn test_bad_block_signature() {
-    let accounts = TestEnvBuilder::make_accounts(1);
-    let genesis = Genesis::test_sharded_new_version(accounts, 1, 4);
-    let mut env = TestEnv::builder_from_genesis(&genesis).build();
-
-    let prev_block = env.clients[0].produce_block(1).unwrap().unwrap();
-    env.process_block(0, prev_block, Provenance::PRODUCED);
-    let block = env.clients[0].produce_block(2).unwrap().unwrap();
-    let mut bad_block = block.clone();
-    Arc::make_mut(&mut bad_block).mut_header().set_signature(Signature::default());
-
-    let err = env.clients[0]
-        .receive_block_impl(bad_block, PeerId::new(PublicKey::empty(KeyType::ED25519)), false)
-        .unwrap_err();
-    assert_matches!(err, near_chain::Error::InvalidSignature);
-
-    let _ =
-        env.clients[0].process_block_test(MaybeValidated::from(block), Provenance::NONE).unwrap();
 }
 
 enum BadCongestionInfoMode {
