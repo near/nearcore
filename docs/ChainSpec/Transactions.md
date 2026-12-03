@@ -11,12 +11,17 @@ Before producing a chunk, transactions are ordered and validated again. This is 
 
 ## Transaction ordering
 
-The transaction pool groups transactions by `(signer_id, signer_public_key)`.
+The transaction pool groups signed transactions by `(signer_id, signer_public_key)`.
 The `signer_id` is the account ID of the user who signed the transaction, the `signer_public_key` is the public key of the account's access key that was used to sign the transactions.
 A transaction signed with a gas key is grouped by `(signer_id, signer_public_key, nonce_index)` instead.
-Transactions within a group are not ordered.
+Signed transactions within a group are not ordered.
 
-Validators do not check the order of transactions in a chunk. Chunk producers order them as follows:
+From protocol version 89, the pool also holds external contract calls.
+An external contract call is a transaction with no signer, public key, nonce or signature.
+The pool groups external contract calls by the contract they call.
+A group of external contract calls keeps them in the order they arrived.
+
+Validators do not check the order of transactions in a chunk. Chunk producers order signed transactions as follows:
 
 - transactions are ordered in batches.
 - within a batch all transactions keys should be different.
@@ -26,6 +31,9 @@ Validators do not check the order of transactions in a chunk. Chunk producers or
 Note:
 
 - the order within a batch is undefined. Each node should use a unique secret seed for that ordering to prevent users from finding the lowest keys, and then using that information to take advantage of every node.
+
+External contract calls come after all signed transactions.
+A chunk holds at most one external contract call to each contract.
 
 Transaction pool provides a draining structure that allows it to pull transactions in a proper order.
 
@@ -41,10 +49,15 @@ This is done to quickly filter out transactions that have an invalid signature o
 
 ### Before adding to a chunk
 
-A chunk producer selects the transactions for a chunk. The selection is limited by two criteria:
+A chunk producer selects the transactions for a chunk. It stops adding signed transactions when it reaches one of these limits:
 
-- the maximum number of transactions for a chunk. 
-- the total gas burnt for transactions within a chunk.
+- the limit on the total gas burnt by the transactions in a chunk. Congestion control can lower this limit.
+- the limit on the total size of the transactions in a chunk, `combined_transactions_size_limit`.
+- the soft limit on the size of the state read while validating new transactions, `new_transactions_validation_state_size_soft_limit`.
+- a time limit that the node operator sets.
+
+External contract calls have separate limits.
+They can still be added after the gas limit or the size limit stops the signed transactions.
 
 To order and filter transactions, the chunk producer gets a pool iterator and passes it to the runtime adapter.
 The runtime adapter pulls transactions one by one.
@@ -283,14 +296,26 @@ In total there were only 3 valid transactions that resulted in one batch.
 
 Validators do not check the order of transactions in a chunk.
 
-Chunk validators check each transaction of a new chunk against the runtime config of the current protocol version.
-A chunk is invalid if one of its transactions is larger than `max_transaction_size`, or uses a feature that the current protocol version does not enable.
+Chunk validators check the new transactions of a chunk against the runtime config of the chunk's protocol version.
+They do not check signatures.
+A chunk is invalid if one of these is true:
+
+- A signed transaction is larger than `max_transaction_size`, counting its signature.
+- The chunk holds an external contract call before protocol version 89.
+- An external contract call is larger than `max_transaction_size` or `max_external_call_size`.
+- The chunk holds more than one external contract call to the same contract, or more than `max_external_calls_per_chunk` external contract calls in total.
+- Its external contract calls together take more than `external_calls_chunk_transactions_size_share` of `combined_transactions_size_limit`.
 
 The runtime does all other checks when it applies the chunk.
-For example, it checks that the transaction has not expired, and that its nonce is greater than the current nonce of its key.
+For a signed transaction, these checks cover the signature, the expiry, the nonce, the actions, and the protocol features those actions require.
+The nonce must be greater than the current nonce of the key.
+If the transaction sets `nonce_mode` to `Strict`, the nonce must be exactly one greater.
+An external contract call has no signature, nonce or expiry.
 From protocol version 74 (nearcore 2.5.0), a transaction that fails a check at apply time does not make the chunk invalid.
 From protocol version 74 to 82, the runtime skipped such a transaction, and it got no execution outcome.
 From protocol version 83 (nearcore 2.11.0), such a transaction gets a failed execution outcome.
 
-From protocol version 85 (nearcore 2.13.0), the runtime skips a transaction if its hash already appeared earlier in the same chunk.
-The skipped transaction gets no execution outcome.
+The runtime skips some transactions, and they get no execution outcome:
+
+- From protocol version 85 (nearcore 2.13.0), a transaction whose hash already appeared earlier in the same chunk. For an external contract call, the hash leaves out its optional `state_init` field (see [Block](../DataStructures/Block.md)).
+- From protocol version 89 (nearcore 2.15.0), a transaction whose signer is in another shard. For an external contract call, the shard is the shard of the contract's account. Before protocol version 89, such a transaction got a failed execution outcome.

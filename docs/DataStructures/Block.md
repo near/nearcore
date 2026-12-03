@@ -29,7 +29,8 @@ pub enum BlockBody {
 pub struct BlockBodyV2 {
     /// Headers of chunks in the block
     pub chunks: Vec<ShardChunkHeader>,
-    /// Deprecated. Always empty.
+    /// Deprecated. New blocks leave it empty.
+    /// From protocol version 89, a block with a non-empty list is invalid.
     pub challenges: Vec<Challenge>,
 
     /// Data to confirm the correctness of randomness beacon output
@@ -62,7 +63,9 @@ pub enum BlockHeader {
     BlockHeaderV5(BlockHeaderV5),
     /// New blocks use it from protocol version 85.
     BlockHeaderV6(BlockHeaderV6),
-    /// Used only with the Spice protocol feature in nearcore 2.13.0. nearcore 2.14.0 does not produce it.
+    /// nearcore 2.13.0 used `BlockHeaderV7` only with the Spice protocol feature.
+    /// No stable protocol version enables Spice, and nearcore 2.15 does not produce this version.
+    /// From protocol version 87, a block with this header is invalid.
     BlockHeaderV7(BlockHeaderV7),
     /// Used only with the Spice protocol feature, which no stable protocol version enables.
     BlockHeaderV8(BlockHeaderV8),
@@ -237,7 +240,8 @@ pub enum ShardChunk {
 pub struct ShardChunkV2 {
     pub chunk_hash: ChunkHash,
     pub header: ShardChunkHeader,
-    pub transactions: Vec<SignedTransaction>,
+    /// Signed transactions. From protocol version 89, also external contract calls.
+    pub transactions: Vec<TransactionEnvelope>,
     /// Outgoing receipts produced by the previous chunk of this shard.
     pub prev_outgoing_receipts: Vec<Receipt>,
 }
@@ -300,6 +304,15 @@ Here `StateRoot` is another name for `CryptoHash`, and `ChunkHash` is a 32-byte 
 `Gas` is encoded as a `u64`.
 `CongestionInfo` and `BandwidthRequests` are versioned enums like `ValidatorStake`, so their encoding also starts with a one-byte version tag.
 `TrieSplit` holds `boundary_account: AccountId`, `left_memory: u64` and `right_memory: u64`.
+
+`TransactionEnvelope` is either a `SignedTransaction` or an `EccTransaction`.
+An `EccTransaction` is an external contract call.
+It has no signer, public key, nonce or signature.
+A chunk can hold external contract calls from protocol version 89.
+Inside a `TransactionEnvelope`, a `SignedTransaction` is encoded directly, with no leading tag byte.
+An `EccTransaction` is encoded as the byte `0xFF`, the version byte `0`, and then `contract_id: AccountId`, `payload: Vec<u8>` and `state_init: Option<RawStateInit>`.
+`RawStateInit` is encoded as a `Vec<u8>`.
+No signed transaction starts with `0xFF`, so the first byte tells the two kinds apart.
 
 The chunk RPC returns `prev_outcome_root`, `prev_gas_used`, `prev_balance_burnt`, `prev_outgoing_receipts_root` and `prev_validator_proposals` without the `prev_` prefix.
 
