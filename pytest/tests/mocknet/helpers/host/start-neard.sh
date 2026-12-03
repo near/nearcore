@@ -7,7 +7,8 @@
 # from. traffic-source.env keeps them for later starts. A start with any of
 # them replaces the saved source, and --source-rpc-backup goes back to
 # SOURCE_HOME, the RPC backup home. --source-cloud-archive without
-# --source-home reads through READER_HOME, which make-reader-home.sh makes.
+# --source-home reads through READER_HOME. If it does not exist yet,
+# make-reader-home.sh makes it, with the bucket from the instance metadata.
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/common.sh"
 lock_host
@@ -62,16 +63,34 @@ fi
 
 require_state ready
 
-if [ "$source_cloud_archive" = 1 ] && [ -z "$source_home" ]; then
-    source_home=$READER_HOME
-fi
-
-old_binary=$(readlink "$BINARIES_DIR/current")
+# Checked before anything changes, so a failed start leaves the host as it was.
 if [ -n "$binary_idx" ]; then
     if [[ ! $binary_idx =~ ^[0-9]+$ ]] || [ ! -e "$BINARIES_DIR/neard$binary_idx" ]; then
         echo "no neard binary with index $binary_idx" >&2
         exit 1
     fi
+fi
+
+if [ "$source_cloud_archive" = 1 ] && [ -z "$source_home" ]; then
+    source_home=$READER_HOME
+fi
+
+if [ "$IS_TRAFFIC" = 1 ]; then
+    # The traffic host of a forknet made for the cloud archive has no source disk.
+    if { [ "$source_rpc_backup" = 1 ] || { [ "$set_source" = 0 ] && [ ! -f "$FORKNET_HOME/traffic-source.env" ]; }; } &&
+        [ ! -d "$SOURCE_HOME" ]; then
+        echo "no RPC backup at $SOURCE_HOME, start the traffic with --source-cloud-archive" >&2
+        exit 1
+    fi
+    # A running mirror reads another source then. The source change below
+    # restarts it. If the reader home cannot be made, it keeps running.
+    if [ "$source_home" = "$READER_HOME" ] && [ ! -f "$READER_HOME/config.json" ]; then
+        bash "$FORKNET_HOME/make-reader-home.sh"
+    fi
+fi
+
+old_binary=$(readlink "$BINARIES_DIR/current")
+if [ -n "$binary_idx" ]; then
     ln -sfn "neard$binary_idx" "$BINARIES_DIR/current"
 fi
 new_binary=$(readlink "$BINARIES_DIR/current")

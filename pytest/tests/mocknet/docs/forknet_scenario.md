@@ -27,6 +27,31 @@ python tests/mocknet/forknet_scenario.py --unique-id token --test-case Example s
 python tests/mocknet/forknet_scenario.py --unique-id token --test-case Example destroy
 ```
 
+## Traffic source
+
+The traffic generator replays mainnet transactions from one of two sources (see
+[mirror](mirror.md#traffic-source)):
+
+* `disk`: the RPC backup on the traffic host's source disk. The default.
+* `cloud`: a mainnet cloud archive bucket. `create` asks for a traffic host
+  without the source disk, and `start` runs `start-traffic
+  --source-cloud-archive`. The start height must be a block the bucket holds.
+  `TestReleaseCandidate` and `TestCloudArchiveStream` use it.
+
+A test case sets its default in `self.traffic_source`. `--traffic-source`
+overrides it. It goes before the command, and `create` and `start` need the
+same value, since a `disk` start fails on a traffic host made without the
+source disk:
+
+```bash
+python tests/mocknet/forknet_scenario.py --unique-id UNIQUE-ID --test-case Example --traffic-source cloud create
+python tests/mocknet/forknet_scenario.py --unique-id UNIQUE-ID --test-case Example --traffic-source cloud start --neard-binary-url $NEARD_BINARY_URL
+```
+
+With `cloud`, the traffic generator's binary must have `neard mirror run
+--source-cloud-archive`. The traffic generator runs the upgrade binary if the
+test has one, else the start binary.
+
 ## Adding testcase
 The test case functions will be executed sequentially in the order defined in [forknet_scenario.py](../forknet_scenario.py).
 To add a new test scenario:
@@ -54,6 +79,7 @@ To add a new test scenario:
       self.has_archival = True  # Enable archival nodes
       self.has_state_dumper = False  # Enable state dumper
       self.regions = None  # List of GCP regions, None for default
+      self.traffic_source = 'disk'  # 'disk' or 'cloud', see Traffic source
       # Set base binary URL for initial network state
       self.neard_binary_url = 'https://...'
    ```

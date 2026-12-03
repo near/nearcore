@@ -23,6 +23,13 @@ from utils import ScheduleMode, PartitionSelector
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[2] / 'lib'))
 from configured_logger import logger
 
+# Where the traffic generator reads the mainnet blocks it replays.
+# disk: the RPC backup on the traffic source disk.
+# cloud: a cloud archive bucket. The traffic host has no source disk. Its host
+#   scripts make the reader home, with the bucket that the forknet Terraform
+#   puts in the traffic VM's metadata.
+TRAFFIC_SOURCES = ('disk', 'cloud')
+
 
 def time_to_str(time):
     return time.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
@@ -93,15 +100,9 @@ class TestSetup:
                                                 None)
         self.has_archival = False
         self.has_state_dumper = False
-        # Where the traffic generator reads the source chain from: the RPC
-        # backup on the traffic source disk by default, or a cloud archive
-        # bucket (`mirror.py start-traffic --source-cloud-archive`). With the
-        # bucket, `create` asks for a traffic host without the source disk.
-        # The reader home must exist on it before start: make-reader-home.sh,
-        # see docs/mirror.md.
-        self.source_cloud_archive: bool = False
-        # A source home on the traffic host other than the default one.
-        self.source_home: Optional[str] = None
+        # One of TRAFFIC_SOURCES. `create` and `start` use it, and
+        # `forknet_scenario.py --traffic-source` overrides it.
+        self.traffic_source = 'disk'
         self.tracing_server = False
         # The GCP regions to be used for the nodes.
         self.regions = None
@@ -349,10 +350,14 @@ class TestSetup:
         """
         mirror start-traffic
         """
+        if self.traffic_source not in TRAFFIC_SOURCES:
+            raise ValueError(f'unknown traffic source {self.traffic_source}')
         start_nodes_args = copy.deepcopy(self.args)
         start_nodes_args.batch_interval_millis = None
-        start_nodes_args.source_cloud_archive = self.source_cloud_archive
-        start_nodes_args.source_home = self.source_home
+        # Explicit for disk too: the traffic host keeps the source of the
+        # last start-traffic, also across new tests.
+        start_nodes_args.source_cloud_archive = self.traffic_source == 'cloud'
+        start_nodes_args.source_rpc_backup = self.traffic_source == 'disk'
         start_traffic_cmd(CommandContext(start_nodes_args))
 
     def _schedule_upgrade_nodes_every_n_minutes(self, minutes):

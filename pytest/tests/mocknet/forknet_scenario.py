@@ -22,6 +22,7 @@ import mocknet_ssh
 mocknet_ssh.set_default_ssh_control_persist('10m')
 
 from forknet_scenarios import get_test_case, get_available_test_cases
+from forknet_scenarios.base import TRAFFIC_SOURCES
 
 CHAIN_ID = "mainnet"
 MOCKNET_STORE_PATH = os.getenv("MOCKNET_STORE_PATH",
@@ -79,8 +80,7 @@ def handle_create(test_setup, dump_workflow_params=None):
         workflow_params[
             "tracing_server"] = "true" if test_setup.tracing_server else "false"
     # A traffic host for the cloud archive source gets no RPC backup disk.
-    workflow_params[
-        "traffic_source"] = "cloud" if test_setup.source_cloud_archive else "disk"
+    workflow_params["traffic_source"] = test_setup.traffic_source
 
     if dump_workflow_params:
         json.dump(workflow_params, dump_workflow_params)
@@ -211,6 +211,13 @@ def main():
     )
 
     parser.add_argument(
+        '--traffic-source',
+        choices=TRAFFIC_SOURCES,
+        help=
+        'Where the traffic generator reads mainnet blocks: disk (RPC backup on the traffic source disk) or cloud (cloud archive bucket, no source disk). Overrides the test case default. Pass the same value to create and start.',
+    )
+
+    parser.add_argument(
         '--start-height',
         type=int,
         help=
@@ -270,6 +277,8 @@ def main():
     args = parser.parse_args()
 
     test_setup = get_test_case(args.test_case, args)
+    if args.traffic_source is not None:
+        test_setup.traffic_source = args.traffic_source
     # Route to appropriate handler based on command
     if args.command == 'create':
         handle_create(test_setup,

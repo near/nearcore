@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Runs the forknet host scripts in helpers/host/ with the local bash and jq, in
-a temporary forknet home. Fake neard, gsutil, systemctl, systemd-run and flock
-come first on PATH; the fake systemd-run runs the script in the foreground.
+a temporary forknet home. Fake neard, gsutil, systemctl, systemd-run, flock and
+curl come first on PATH; the fake systemd-run runs the script in the
+foreground.
 NayDuck runs this in the merge queue and nightly (nightly/pytest-mocknet.txt).
 
     python3 pytest/tests/mocknet/test_host_scripts.py
@@ -73,6 +74,15 @@ esac
     'flock':
         r'''
 exec python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX)' "$1"
+''',
+    # Serves the instance metadata attribute NAME from $FAKE_DIR/metadata/NAME.
+    # Exits like `curl -f` on a 404 when it does not exist.
+    'curl':
+        r'''
+for arg; do url=$arg; done
+attribute="$FAKE_DIR/metadata/${url##*/}"
+[ -f "$attribute" ] || exit 22
+cat "$attribute"
 ''',
     # Runs the command in the foreground and appends the -p properties and the
     # command to $FAKE_DIR/systemd-run.
@@ -231,10 +241,16 @@ class HostScriptsTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual((self.home / 'setup.env').read_text(), setup_env)
 
-    def make_traffic_host(self):
+    def make_traffic_host(self, source_disk=True):
         host_env = self.home / 'host.env'
         host_env.write_text(host_env.read_text().replace(
             'IS_TRAFFIC=0', 'IS_TRAFFIC=1'))
+        if source_disk:
+            (self.dir / 'source').mkdir()
+
+    def set_metadata(self, name, value):
+        (self.dir / 'metadata').mkdir(exist_ok=True)
+        (self.dir / 'metadata' / name).write_text(value)
 
     def test_traffic_source(self):
         # Setup: this host is the traffic generator, and neard runs.
@@ -242,6 +258,20 @@ class HostScriptsTest(unittest.TestCase):
         self.new_test()
         self.run_script('start-neard.sh')
         self.read_log()
+
+        # A start that fails, here without a bucket for the default reader
+        # home or with a missing binary, leaves neard and the source as they
+        # were.
+        for args in [('--source-cloud-archive',),
+                     ('--binary-idx', 7, '--source-cloud-archive',
+                      '--source-home', '/reader')]:
+            r = self.run_script('start-neard.sh', *args, check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertTrue((self.dir / 'active').exists())
+            self.assertFalse((self.home / 'traffic-source.env').exists())
+        self.assertIn('no neard binary with index 7', r.stderr)
+        self.assertFalse((self.near / 'cloud-archive-reader').exists())
+        self.assertFalse(self.log.exists())
 
         # A cloud archive source restarts neard; the same source again does
         # not, and a plain start keeps it.
@@ -272,10 +302,12 @@ class HostScriptsTest(unittest.TestCase):
         self.new_test()
 
         # The reader home comes from `neard init --chain-id mainnet`, with
-        # the bucket in its config.
+        # the bucket in its config. Without an argument, the bucket comes
+        # from the instance metadata.
         r = self.run_script('make-reader-home.sh', check=False)
         self.assertIn('no cloud archive bucket', r.stderr)
-        self.run_script('make-reader-home.sh', 'archive')
+        self.set_metadata('cloud-archive-bucket', 'archive')
+        self.run_script('make-reader-home.sh')
         reader = self.near / 'cloud-archive-reader'
         config = json.loads((reader / 'config.json').read_text())
         self.assertEqual(config['cloud_archival'], {
@@ -309,6 +341,34 @@ class HostScriptsTest(unittest.TestCase):
         r = self.run_script('make-reader-home.sh', 'archive', check=False)
         self.assertIn('stop it before making the reader home again', r.stderr)
         self.assertTrue((reader / 'config.json').exists())
+
+    def test_cloud_archive_without_source_disk(self):
+        # Setup: a traffic generator without the source disk, and a bucket in
+        # the instance metadata.
+        self.make_traffic_host(source_disk=False)
+        self.set_metadata('cloud-archive-bucket', 'archive')
+        self.new_test()
+
+        # The RPC backup source fails early.
+        for args in [(), ('--source-rpc-backup',)]:
+            r = self.run_script('start-neard.sh', *args, check=False)
+            self.assertIn('no RPC backup at', r.stderr)
+        self.assertFalse((self.dir / 'active').exists())
+
+        # The first cloud archive start makes the reader home.
+        self.run_script('start-neard.sh', '--source-cloud-archive')
+        reader = self.near / 'cloud-archive-reader'
+        config = json.loads((reader / 'config.json').read_text())
+        self.assertEqual(config['cloud_archival']['location'],
+                         {'GCS': {
+                             'bucket': 'archive'
+                         }})
+        self.assertTrue((self.dir / 'active').exists())
+
+        # A plain start keeps the source and the reader home.
+        (reader / 'data').mkdir()
+        self.run_script('start-neard.sh')
+        self.assertTrue((reader / 'data').exists())
 
     def test_binaries(self):
         # A local binary is linked and made executable.
