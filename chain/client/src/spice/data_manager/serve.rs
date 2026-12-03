@@ -151,7 +151,7 @@ impl SpiceDataServer {
         };
         let EncodedData { commitment, parts } =
             encode(&self.encoders.entry(producers.len()), id, &data)?;
-        let part_length = parts[0].part.len() as u64;
+        let part_length = parts.first().expect("the producer set is not empty").part.len() as u64;
         let parts: Vec<_> =
             parts.into_iter().filter(|part| ordinals.contains(&part.part_ord)).collect();
         if let Some(pending) = pending {

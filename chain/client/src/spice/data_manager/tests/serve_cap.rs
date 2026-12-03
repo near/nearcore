@@ -61,6 +61,18 @@ fn one_part_over_the_cap_is_over_and_charges_nothing() {
 }
 
 #[test]
+fn the_cap_comes_from_the_producer_set_not_the_first_request() {
+    let mut served = ServedBytes::default();
+    let validator = account("validator.near");
+    assert_eq!(serve(&mut served, &validator, 1, 0), None);
+    assert_eq!(serve(&mut served, &validator, PRODUCERS, 0), None);
+    assert_eq!(serve(&mut served, &validator, PRODUCERS - 1, 0), None);
+
+    assert_eq!(served.served(HEIGHT, &id(), &validator), Some(CAP));
+    assert_eq!(serve(&mut served, &validator, 1, 0), Some(PART_LENGTH));
+}
+
+#[test]
 fn two_accounts_on_one_item_are_charged_independently() {
     let mut served = ServedBytes::default();
     let (first, second) = (account("first.near"), account("second.near"));
