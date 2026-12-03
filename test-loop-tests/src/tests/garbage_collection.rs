@@ -170,28 +170,26 @@ fn test_gc_removes_forks() {
     let fork_height = env.validator().head().height + 2;
     env = env.drop(DropCondition::BlocksByHeight(HashSet::from([fork_height])));
     env.validator_runner().run_until_head_height(fork_height + 1);
+    // The canonical chain skips the fork height, and only the producer has the dropped block.
+    assert!(env.validator().client().chain.get_block_hash_by_height(fork_height).is_err());
     let fork_blocks: Vec<(usize, CryptoHash)> = (0..num_validators)
         .flat_map(|node_index| {
-            let chain_store = env.node(node_index).client().chain.chain_store.clone();
-            let canonical = chain_store.get_block_hash_by_height(fork_height).ok();
-            let blocks = chain_store.get_all_block_hashes_by_height(fork_height);
-            blocks
-                .values()
-                .flatten()
-                .filter(|hash| Some(**hash) != canonical)
-                .map(|hash| (node_index, *hash))
-                .collect::<Vec<_>>()
+            let blocks = env
+                .node(node_index)
+                .client()
+                .chain
+                .chain_store
+                .get_all_block_hashes_by_height(fork_height);
+            blocks.values().flatten().map(|hash| (node_index, *hash)).collect::<Vec<_>>()
         })
         .collect();
-    assert!(!fork_blocks.is_empty());
+    let [(producer_index, fork_block)] = fork_blocks[..] else {
+        panic!("expected one fork block, got {fork_blocks:?}")
+    };
 
-    // Check: once GC moves past the fork, every node has removed its fork blocks.
-    for node_index in 0..num_validators {
-        env.node_runner(node_index)
-            .run_until(|node| node.tail() > fork_height, Duration::seconds(120));
-    }
-    for (node_index, hash) in fork_blocks {
-        let chain_store = &env.node(node_index).client().chain.chain_store;
-        assert!(chain_store.get_block(&hash).is_err(), "fork block {hash} was not removed");
-    }
+    // Check: once GC moves past the fork, the producer has removed the fork block.
+    env.node_runner(producer_index)
+        .run_until(|node| node.tail() > fork_height, Duration::seconds(120));
+    let chain_store = &env.node(producer_index).client().chain.chain_store;
+    assert!(chain_store.get_block(&fork_block).is_err());
 }
