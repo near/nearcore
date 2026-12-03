@@ -1,5 +1,6 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
+use crate::setup::peer_manager_actor::HandlerResult;
 use crate::utils::account::{create_account_id, create_validator_id};
 use crate::utils::sharded_rpc::{assert_rpc_error, rpc_error_info};
 use axum::http::StatusCode;
@@ -11,6 +12,7 @@ use near_jsonrpc_primitives::message::Message;
 use near_jsonrpc_primitives::types::config::RpcProtocolConfigRequest;
 use near_jsonrpc_primitives::types::receipts::{ReceiptReference, RpcReceiptRequest};
 use near_jsonrpc_primitives::types::transactions::{RpcTransactionStatusRequest, TransactionInfo};
+use near_network::types::{NetworkRequests, ReasonForBan};
 use near_o11y::testonly::init_test_logger;
 use near_parameters::{RuntimeConfigStore, RuntimeConfigView};
 use near_primitives::errors::{InvalidTxError, TxExecutionError};
@@ -22,8 +24,10 @@ use near_primitives::types::{
 };
 use near_primitives::version::PROTOCOL_VERSION;
 use near_primitives::views::TxExecutionStatus;
+use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Get a block by height using jsonrpc
 #[test]
@@ -145,6 +149,51 @@ fn test_rpc_broadcast_tx_commit_transfer() {
         "expected SuccessValue in status, got {:?}",
         outcome.status
     );
+}
+
+/// `adv_produce_blocks` with `only_valid = false` makes the node produce blocks at heights it does
+/// not own, and every other node bans it.
+#[test]
+fn test_rpc_adv_produce_blocks() {
+    init_test_logger();
+
+    // Setup: four validators, so the other three keep the chain going after they ban node 0.
+    let num_validators = 4;
+    let mut env = TestLoopBuilder::new().validators(num_validators, 0).epoch_length(10).build();
+    let adversary = env.node_datas[0].peer_id.clone();
+    let banned_by: Arc<Mutex<HashSet<AccountId>>> = Arc::new(Mutex::new(HashSet::new()));
+    for node in &env.node_datas[1..] {
+        let adversary = adversary.clone();
+        let banned_by = banned_by.clone();
+        let account_id = node.account_id.clone();
+        node.register_override_handler(&mut env.test_loop.data, move |request| {
+            if let NetworkRequests::BanPeer { peer_id, ban_reason } = &request {
+                assert_eq!(peer_id, &adversary);
+                assert_eq!(ban_reason, &ReasonForBan::BadBlockHeader);
+                banned_by.lock().insert(account_id.clone());
+            }
+            HandlerResult::Unhandled(request)
+        });
+    }
+    env.node_runner(0).run_until_head_height(5);
+
+    // Apply: ask node 0 for one block per validator. Most land at heights it does not own.
+    let num_blocks = num_validators;
+    let request = Message::request("adv_produce_blocks".to_string(), json!([num_blocks, false]));
+    let response = env
+        .node_runner(0)
+        .run_with_jsonrpc_client(
+            |client| client.transport.send_jsonrpc_request(request, false),
+            Duration::seconds(5),
+        )
+        .unwrap();
+    assert!(matches!(response, Message::Response(response) if response.result.is_ok()));
+
+    // Check: every other node bans node 0, and the chain keeps going without it.
+    env.test_loop
+        .run_until(|_| banned_by.lock().len() == num_validators - 1, Duration::seconds(10));
+    let head_height = env.node(1).head().height;
+    env.node_runner(1).run_until_head_height(head_height + 5);
 }
 
 /// `adv_switch_to_height` moves the head back to an older block, and the node builds a fork from
