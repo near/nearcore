@@ -8,8 +8,8 @@ use crate::spice::chunk_validator_actor::{
 use crate::spice::data_manager::{
     CheckRequestError, DATA_PARTS_RATIO, DataRequestChecker, Decoded, EncodedData,
     EncodedLengthTooLarge, PartsOutcome, ProcessedBlockOutput, PullConfig, PullRequest, Push,
-    PushError, RequestedItem, SenderFault, ServeError, ServeOutcome, ServePolicies, SpiceData,
-    SpiceDataManager, SpiceDataServer, encode,
+    PushError, RequestedItem, Requester, SenderFault, ServeError, ServeOutcome, ServePolicies,
+    SpiceData, SpiceDataManager, SpiceDataServer, encode,
 };
 pub use crate::spice::data_manager::{DataId, NeedChange, RequesterFault};
 use lru::LruCache;
@@ -768,9 +768,7 @@ impl SpiceDataDistributorActor {
             ) {
                 continue;
             }
-            if let Err(err) =
-                self.serve_requested_item(signer.as_ref(), &item, requester.account_id())
-            {
+            if let Err(err) = self.serve_requested_item(signer.as_ref(), &item, &requester) {
                 self.record_requester_fault(&err);
                 tracing::debug!(target: "spice_data_distribution", ?err, data_id = ?item.id(), ?requester, "not serving data request");
             }
@@ -782,13 +780,14 @@ impl SpiceDataDistributorActor {
         &mut self,
         signer: &ValidatorSigner,
         item: &RequestedItem,
-        requester: &AccountId,
+        requester: &Requester,
     ) -> Result<(), Error> {
         let id = item.id();
-        let (commitment, parts) = match self
-            .data_server
-            .requested_parts(signer.validator_id(), item)
-        {
+        let (commitment, parts) = match self.data_server.requested_parts(
+            signer.validator_id(),
+            requester,
+            item,
+        ) {
             Ok(ServeOutcome::Parts { commitment, parts }) => (commitment, parts),
             Ok(ServeOutcome::NotStored) => {
                 // TODO(spice): Make sure we send requests for data only after we know it may be
@@ -824,7 +823,10 @@ impl SpiceDataDistributorActor {
             };
             let accesses_msg = SpiceChunkContractAccesses::new(chunk_id.clone(), accesses, signer);
             self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
-                NetworkRequests::SpiceChunkContractAccesses(vec![requester.clone()], accesses_msg),
+                NetworkRequests::SpiceChunkContractAccesses(
+                    vec![requester.account_id().clone()],
+                    accesses_msg,
+                ),
             ));
         }
         self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
@@ -835,7 +837,7 @@ impl SpiceDataDistributorActor {
                     parts,
                     signer,
                 ),
-                recipients: HashSet::from([requester.clone()]),
+                recipients: HashSet::from([requester.account_id().clone()]),
             },
         ));
         Ok(())

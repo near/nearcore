@@ -1,6 +1,8 @@
 use super::encode::{EncodedData, EncodedLengthTooLarge, encode};
-use super::request::{RequestedItem, RequesterFault};
+use super::request::{RequestedItem, Requester, RequesterFault};
+use super::serve_cap::{CapClass, ServedBytes};
 use super::{DATA_PARTS_RATIO, DataId, ServePolicies, SpiceData, producers_in_epoch};
+use crate::metrics;
 use itertools::Itertools as _;
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
@@ -58,6 +60,8 @@ pub(crate) struct SpiceDataServer {
     chain_store: ChainStoreAdapter,
     epoch_manager: Arc<dyn EpochManagerAdapter>,
     policies: ServePolicies,
+    /// Charged for pulls by verified requesters; records below the GC tail are dropped.
+    served_bytes: ServedBytes,
 }
 
 impl SpiceDataServer {
@@ -71,6 +75,7 @@ impl SpiceDataServer {
             chain_store,
             epoch_manager,
             policies,
+            served_bytes: ServedBytes::default(),
         }
     }
 
@@ -102,10 +107,13 @@ impl SpiceDataServer {
         Ok(Push { recipients, commitment, part: parts.swap_remove(own_ordinal) })
     }
 
-    /// The requested parts of `item`, re-encoded from the stored data.
+    /// The requested parts of `item`, re-encoded from the stored data. A verified requester is
+    /// charged for the parts it gets, until a request would take it past its cap for the item;
+    /// that request is counted, then served uncharged.
     pub(crate) fn requested_parts(
         &mut self,
         me: &AccountId,
+        requester: &Requester,
         item: &RequestedItem,
     ) -> Result<ServeOutcome, ServeError> {
         let (id, ordinals) = (item.id(), item.ordinals());
@@ -121,15 +129,39 @@ impl SpiceDataServer {
         if !producers.contains(me) {
             return Err(RequesterFault::NotAProducer.into());
         }
-        if ordinals.last().is_some_and(|highest| *highest >= producers.len() as u64) {
-            return Err(RequesterFault::OrdinalOutsideProducerSet.into());
-        }
+        let requested = item.parts_in_range(producers.len() as u64)?;
+        let height = header.height();
+        let pending = match requester {
+            Requester::Verified(account) => {
+                match self.served_bytes.class(height, id, account, requested) {
+                    CapClass::Within(pending) => Some(pending),
+                    CapClass::Over { cost } => {
+                        tracing::debug!(target: "spice_data_distribution", ?id, ?requester, cost, "request over the serve cap");
+                        metrics::SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES
+                            .with_label_values(&[<&'static str>::from(id)])
+                            .inc_by(cost);
+                        None
+                    }
+                }
+            }
+            Requester::Unverified(_) => None,
+        };
         let Some(data) = self.policies.stored_data(id) else {
             return Ok(ServeOutcome::NotStored);
         };
         let EncodedData { commitment, parts } =
             encode(&self.encoders.entry(producers.len()), id, &data)?;
-        let parts = parts.into_iter().filter(|part| ordinals.contains(&part.part_ord)).collect();
+        let part_length = parts[0].part.len() as u64;
+        let parts: Vec<_> =
+            parts.into_iter().filter(|part| ordinals.contains(&part.part_ord)).collect();
+        if let Some(pending) = pending {
+            self.served_bytes.charge(pending, part_length, self.chain_store.tail());
+        }
         Ok(ServeOutcome::Parts { commitment, parts })
+    }
+
+    #[cfg(test)]
+    pub(super) fn served_bytes(&self) -> &ServedBytes {
+        &self.served_bytes
     }
 }

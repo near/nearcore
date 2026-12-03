@@ -41,6 +41,7 @@ mod orphans;
 mod request;
 mod sender;
 mod serve;
+mod serve_cap;
 
 /// Data parts of the encoder every test here uses: `max((5 * DATA_PARTS_RATIO) as usize, 1)`.
 const DATA_PARTS: usize = 3;

@@ -932,6 +932,16 @@ pub static SPICE_INVALID_CHUNK_REPLACED_WITH_EMPTY_TOTAL: LazyLock<IntCounterVec
         .unwrap()
     });
 
+pub static SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES: LazyLock<IntCounterVec> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "near_spice_data_serve_over_cap_requested_bytes_total",
+            "Bytes requested by spice data requests over the requester's serve cap, by kind",
+            &["kind"],
+        )
+        .unwrap()
+    });
+
 pub static SPICE_DATA_REQUEST_FAULTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     try_create_int_counter_vec(
         "near_spice_data_request_faults_total",
