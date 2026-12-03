@@ -94,9 +94,13 @@ class TestSetup:
         self.has_archival = False
         self.has_state_dumper = False
         # Where the traffic generator reads the source chain from: the RPC
-        # backup home by default, or a cloud archive reader home on the traffic
-        # host (`mirror.py start-traffic --source-cloud-archive`).
+        # backup on the traffic source disk by default, or a cloud archive
+        # bucket (`mirror.py start-traffic --source-cloud-archive`). With the
+        # bucket, `create` asks for a traffic host without the source disk.
+        # The reader home must exist on it before start: make-reader-home.sh,
+        # see docs/mirror.md.
         self.source_cloud_archive: bool = False
+        # A source home on the traffic host other than the default one.
         self.source_home: Optional[str] = None
         self.tracing_server = False
         # The GCP regions to be used for the nodes.
@@ -343,7 +347,7 @@ class TestSetup:
 
     def start_network(self):
         """
-        mirror start-nodes
+        mirror start-traffic
         """
         start_nodes_args = copy.deepcopy(self.args)
         start_nodes_args.batch_interval_millis = None
