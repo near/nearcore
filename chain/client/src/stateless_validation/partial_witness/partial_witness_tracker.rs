@@ -216,7 +216,7 @@ impl CacheEntry {
         partial_witness: VersionedPartialEncodedStateWitness,
         encoder: Arc<ReedSolomonEncoder>,
     ) {
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "client",
             "process_witness_part",
             height = partial_witness.chunk_production_key().height_created,
@@ -238,7 +238,7 @@ impl CacheEntry {
         };
         let key = partial_witness.chunk_production_key();
         if parts.encoded_length() != partial_witness.encoded_length() {
-            tracing::warn!(
+            tracing::debug!(
                 target: "client",
                 ?key,
                 expected = parts.encoded_length(),
@@ -250,7 +250,7 @@ impl CacheEntry {
         let part_ord = partial_witness.part_ord();
         let part = partial_witness.into_part();
         let create_decode_span = move || {
-            tracing::debug_span!(
+            tracing::trace_span!(
                 target: "client",
                 "decode_witness_parts",
                 height = key.height_created,
@@ -262,7 +262,7 @@ impl CacheEntry {
         match parts.insert_part(part_ord, part, Some(Box::new(create_decode_span))) {
             InsertPartResult::Accepted => {}
             InsertPartResult::PartAlreadyAvailable => {
-                tracing::warn!(
+                tracing::debug!(
                     target: "client",
                     ?key,
                     part_ord,
@@ -270,7 +270,7 @@ impl CacheEntry {
                 );
             }
             InsertPartResult::InvalidPartOrd => {
-                tracing::warn!(
+                tracing::debug!(
                     target: "client",
                     ?key,
                     part_ord,
@@ -302,7 +302,7 @@ impl CacheEntry {
                 };
             }
             AccessedContractsState::Requested { .. } | AccessedContractsState::Received(_) => {
-                tracing::warn!(target: "client", "already received accessed contract hashes");
+                tracing::debug!(target: "client", "already received accessed contract hashes");
             }
         }
     }
@@ -326,7 +326,7 @@ impl CacheEntry {
                     .filter(|hash| !contract_hashes.contains(*hash))
                     .collect_vec();
                 if !unrequested.is_empty() {
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "client",
                         ?unrequested,
                         "received contract codes that were not requested"
@@ -344,7 +344,7 @@ impl CacheEntry {
                 }
                 let size = total_code_size(received.values());
                 if size > MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE {
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "client",
                         size,
                         "accumulated contract code exceeds the per-request cap, giving up on the request"
@@ -357,11 +357,11 @@ impl CacheEntry {
                 }
             }
             AccessedContractsState::Unknown => {
-                tracing::warn!(target: "client", "received accessed contracts without sending a request");
+                tracing::debug!(target: "client", "received accessed contracts without sending a request");
                 return;
             }
             AccessedContractsState::Received(_) => {
-                tracing::warn!(target: "client", "already received accessed contract codes");
+                tracing::debug!(target: "client", "already received accessed contract codes");
                 return;
             }
         };
@@ -575,7 +575,7 @@ impl PartialEncodedStateWitnessTracker {
         &self,
         partial_witness: VersionedPartialEncodedStateWitness,
     ) -> Result<(), Error> {
-        tracing::debug!(target: "client", ?partial_witness, "store_partial_encoded_state_witness");
+        tracing::trace!(target: "client", ?partial_witness, "store_partial_encoded_state_witness");
         let chunk_key = partial_witness.chunk_production_key();
         let encoder = self.get_encoder(&chunk_key)?;
         let key = WitnessCacheKey::new(chunk_key, partial_witness.prev_prev_block_hash());
@@ -589,7 +589,7 @@ impl PartialEncodedStateWitnessTracker {
         anchor: Option<&CryptoHash>,
         hashes: HashSet<CodeHash>,
     ) -> Result<(), Error> {
-        tracing::debug!(target: "client", ?key, ?anchor, ?hashes, "store_accessed_contract_hashes");
+        tracing::trace!(target: "client", ?key, ?anchor, ?hashes, "store_accessed_contract_hashes");
         let update = CacheUpdate::AccessedContractHashes(hashes);
         self.process_update(TrackerUpdate::Keyed(WitnessCacheKey::new(key, anchor), update))
     }
@@ -599,7 +599,7 @@ impl PartialEncodedStateWitnessTracker {
         key: ChunkProductionKey,
         codes: Vec<CodeBytes>,
     ) -> Result<(), Error> {
-        tracing::debug!(target: "client", ?key, codes_len = codes.len(), "store_accessed_contract_codes");
+        tracing::trace!(target: "client", ?key, codes_len = codes.len(), "store_accessed_contract_codes");
         let codes: HashMap<CodeHash, CodeBytes> =
             codes.into_iter().map(|code| (code.hash(), code)).collect();
         self.process_update(TrackerUpdate::Contracts { chunk: key, codes })
@@ -624,7 +624,7 @@ impl PartialEncodedStateWitnessTracker {
             TrackerUpdate::Contracts { chunk, codes } => {
                 let keys = shard_tracker.find_pending_contracts(&chunk, &codes);
                 if keys.is_empty() {
-                    tracing::debug!(
+                    tracing::trace!(
                         target: "client",
                         ?chunk,
                         "received contract codes nothing is waiting for"
@@ -652,7 +652,7 @@ impl PartialEncodedStateWitnessTracker {
     /// Whether the witness at `key` has already been decoded and handed on.
     fn is_processed(shard_tracker: &ShardWitnessTracker, key: &WitnessCacheKey) -> bool {
         if shard_tracker.processed_witnesses.contains(key) {
-            tracing::debug!(
+            tracing::trace!(
                 target: "client",
                 ?key,
                 "received data for already processed witness"
@@ -745,7 +745,7 @@ impl PartialEncodedStateWitnessTracker {
                 match &first_err {
                     None => first_err = Some(err),
                     Some(_) => {
-                        tracing::warn!(target: "client", ?err, "failed to deliver witness")
+                        tracing::debug!(target: "client", ?err, "failed to deliver witness")
                     }
                 }
             }
@@ -782,7 +782,7 @@ impl PartialEncodedStateWitnessTracker {
             };
 
             let (mut witness, raw_witness_size) = {
-                let _span = tracing::debug_span!(
+                let _span = tracing::trace_span!(
                     target: "client",
                     "decode_state_witness",
                     height = key.chunk.height_created,
@@ -792,7 +792,7 @@ impl PartialEncodedStateWitnessTracker {
                 match self.decode_state_witness(&encoded_witness, key.chunk.shard_id) {
                     Ok(decoded) => decoded,
                     Err(err) => {
-                        tracing::error!(target: "client", ?err, ?key, "failed to decode witness");
+                        tracing::debug!(target: "client", ?err, ?key, "failed to decode witness");
                         return Err(err);
                     }
                 }
@@ -810,8 +810,8 @@ impl PartialEncodedStateWitnessTracker {
                 &mut witness.mut_main_state_transition().base_state;
             values.extend(contracts.into_iter().map(|code| code.0.into()));
 
-            tracing::debug!(target: "client", ?key, "sending encoded witness to chunk validation actor");
-            let _span = tracing::debug_span!(
+            tracing::trace!(target: "client", ?key, "sending encoded witness to chunk validation actor");
+            let _span = tracing::trace_span!(
                 target: "client",
                 "send_witness_to_chunk_validation_actor",
                 chunk_hash = ?witness.chunk_header().chunk_hash(),

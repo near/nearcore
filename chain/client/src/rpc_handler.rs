@@ -144,7 +144,7 @@ impl RpcHandlerActor {
             Err(err) => {
                 let signer = self.validator_signer.get();
                 let me = signer.as_ref().map(|signer| signer.validator_id());
-                tracing::debug!(target: "client", ?me, ?tx, ?err, "failed to process tx");
+                tracing::trace!(target: "client", ?me, ?tx, ?err, "failed to process tx");
                 ProcessTxResponse::InternalError(err.to_string())
             }
         }
@@ -162,7 +162,7 @@ impl RpcHandlerActor {
         if let TransactionEnvelope::Unsigned(ecc) = tx
             && self.runtime.external_call_cache().is_repeat(ecc.hash_without_state_init())
         {
-            tracing::debug!(target: "client", tx_hash = ?tx.get_hash(), "repeat of an ECC that ran");
+            tracing::trace!(target: "client", tx_hash = ?tx.get_hash(), "repeat of an ECC that ran");
             return Ok(ProcessTxResponse::ValidTx);
         }
         let head = self.chain_store.head()?;
@@ -179,7 +179,7 @@ impl RpcHandlerActor {
             tx.block_hash(),
             self.config.transaction_validity_period,
         ) {
-            tracing::debug!(target: "client", ?tx, "invalid tx: expired or from a different fork");
+            tracing::trace!(target: "client", ?tx, "invalid tx: expired or from a different fork");
             return Ok(ProcessTxResponse::InvalidTx(e));
         }
         let gas_price = cur_block_header.next_gas_price();
@@ -218,7 +218,7 @@ impl RpcHandlerActor {
         ) {
             Ok(validated_tx) => validated_tx,
             Err((err, tx)) => {
-                tracing::debug!(target: "client", tx_hash = ?tx.get_hash(), ?err, "invalid tx during basic validation");
+                tracing::trace!(target: "client", tx_hash = ?tx.get_hash(), ?err, "invalid tx during basic validation");
                 return Ok(ProcessTxResponse::InvalidTx(err));
             }
         };
@@ -293,7 +293,7 @@ impl RpcHandlerActor {
                 ),
             };
             if let Err(err) = state_check {
-                tracing::debug!(target: "client", ?err, "invalid tx");
+                tracing::trace!(target: "client", ?err, "invalid tx");
                 return Ok(ProcessTxResponse::InvalidTx(err));
             }
             if check_only {
@@ -355,7 +355,7 @@ impl RpcHandlerActor {
         }
         if is_forwarded {
             // Received forwarded transaction but we are not tracking the shard
-            tracing::debug!(target: "client", ?me, %shard_id, tx_hash = ?tx.get_hash(), "received forwarded transaction but no tracking shard");
+            tracing::trace!(target: "client", ?me, %shard_id, tx_hash = ?tx.get_hash(), "received forwarded transaction but no tracking shard");
             return Ok(ProcessTxResponse::Dropped);
         }
         // We are not tracking this shard, so there is no way to validate this tx. Just rerouting.
