@@ -3,7 +3,7 @@
 use crate::setup::builder::{ArchivalKind, TestLoopBuilder};
 use crate::setup::drop_condition::DropCondition;
 use crate::setup::env::TestLoopEnv;
-use crate::setup::peer_manager_actor::HandlerResult;
+use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::utils::account::{archival_account_id, create_account_id, create_validator_ids};
 use crate::utils::cloud_archival::{apply_writer_settings, get_cloud_storage};
 use crate::utils::node::TestLoopNode;
@@ -22,7 +22,7 @@ use near_jsonrpc_primitives::types::light_client::RpcLightClientExecutionProofRe
 use near_jsonrpc_primitives::types::query::RpcQueryRequest;
 use near_jsonrpc_primitives::types::receipts::{ReceiptReference, RpcReceiptToTxRequest};
 use near_jsonrpc_primitives::types::transactions::{RpcTransactionStatusRequest, TransactionInfo};
-use near_network::types::{NetworkRequests, NetworkResponses};
+use near_network::types::NetworkRequests;
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
 use near_o11y::testonly::init_test_logger;
 use near_parameters::{RuntimeConfig, RuntimeConfigStore};
@@ -54,9 +54,8 @@ use near_primitives::views::{
 use near_primitives_core::serialize::to_base64;
 use near_store::adapter::StoreAdapter;
 use near_store::archive::cloud_storage::bucket_config::BucketConfig;
-use std::cell::RefCell;
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 fn ecc(contract_id: &AccountId) -> EccTransaction {
@@ -254,13 +253,9 @@ fn test_send_tx_times_out_early_for_ecc_on_rpc_without_the_shard() {
     let contract_id = create_account_id("contract");
     let mut env = setup_two_shards(&[&contract_id], false);
     // The test network does not route status queries, and the node never reads the answer.
-    let rpc_data_idx = env.rpc_data_idx();
-    env.node_datas[rpc_data_idx].register_override_handler(&mut env.test_loop.data, |request| {
-        match request {
-            NetworkRequests::TxStatus(..) => HandlerResult::Handled(NetworkResponses::NoResponse),
-            request => HandlerResult::Unhandled(request),
-        }
-    });
+    env.node_network(env.rpc_data_idx()).drop_messages(NetworkRequestsMatcher::new(|request| {
+        matches!(request, NetworkRequests::TxStatus(..))
+    }));
 
     let call = EccTransaction::new(contract_id, vec![1]);
     let error = env
@@ -282,15 +277,16 @@ fn test_rpc_forwards_ecc_to_producers_of_the_contracts_shard() {
     let contracts = [create_account_id("a-contract"), create_account_id("contract")];
     let mut env = setup_two_shards(&[&contracts[0], &contracts[1]], true);
 
-    let forwarded: Rc<RefCell<Vec<(AccountId, CryptoHash)>>> = Rc::default();
+    let forwarded: Arc<Mutex<Vec<(AccountId, CryptoHash)>>> = Arc::default();
     let forwarded_clone = forwarded.clone();
-    let rpc_data_idx = env.rpc_data_idx();
-    env.node_datas[rpc_data_idx].register_override_handler(&mut env.test_loop.data, move |nr| {
-        if let NetworkRequests::ForwardTx(target, tx) = &nr {
-            forwarded_clone.borrow_mut().push((target.clone(), tx.get_hash()));
-        }
-        HandlerResult::Unhandled(nr)
-    });
+    env.node_network(env.rpc_data_idx()).observe_messages(
+        NetworkRequestsMatcher::new(|request| matches!(request, NetworkRequests::ForwardTx(..))),
+        move |request| {
+            if let NetworkRequests::ForwardTx(target, tx) = request {
+                forwarded_clone.lock().push((target.clone(), tx.get_hash()));
+            }
+        },
+    );
 
     let client = env.rpc_node().client();
     let head = env.rpc_node().head();
@@ -307,13 +303,13 @@ fn test_rpc_forwards_ecc_to_producers_of_the_contracts_shard() {
     );
 
     for (contract_id, producers) in contracts.iter().zip(&producers) {
-        forwarded.borrow_mut().clear();
+        forwarded.lock().clear();
         let ecc = EccTransaction::new(contract_id.clone(), vec![1, 2, 3]);
         let response = env.rpc_node().process_tx(ecc.clone(), false);
         assert_eq!(response, ProcessTxResponse::RequestRouted);
         env.rpc_runner().run_for_number_of_blocks(1);
 
-        let forwarded = forwarded.borrow();
+        let forwarded = forwarded.lock();
         assert!(!forwarded.is_empty(), "the ECC to {contract_id} was not forwarded");
         for (target, hash) in forwarded.iter() {
             assert!(producers.contains(target), "{contract_id}: sent to {target}");

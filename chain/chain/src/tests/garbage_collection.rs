@@ -136,7 +136,7 @@ fn do_fork(
             prev_state_roots[shard_id as usize] = new_root;
             trie_changes_shards.push(trie_changes_data);
         }
-        store_update.commit().unwrap();
+        store_update.commit();
         states.push((block.clone(), prev_state_roots.clone(), trie_changes_shards));
         prev_block = block.clone();
     }
@@ -769,7 +769,7 @@ fn add_block(
         )
         .unwrap();
     store_update.merge(epoch_manager_update.store_update.into());
-    store_update.commit().unwrap();
+    store_update.commit();
     *prev_block = block.clone();
 }
 
@@ -814,7 +814,7 @@ fn test_clear_old_data_fixed_height() {
             .clear_block_data(epoch_manager.as_ref(), *blocks[5].hash(), GCMode::Canonical(trie))
             .is_ok()
     );
-    store_update.commit().unwrap();
+    store_update.commit();
 
     assert!(chain.get_block(blocks[4].hash()).is_err());
     assert!(chain.get_block(blocks[5].hash()).is_ok());
@@ -854,7 +854,7 @@ fn test_fork_chunk_tail_updates() {
         let mut store_update = chain.mut_chain_store().store_update();
         assert_eq!(store_update.tail(), 0);
         store_update.update_tail(1);
-        store_update.commit().unwrap();
+        store_update.commit();
     }
     // Chunk tail should be auto updated to genesis (if not set) and fork_tail to the tail.
     {
@@ -866,12 +866,12 @@ fn test_fork_chunk_tail_updates() {
     {
         let mut store_update = chain.mut_chain_store().store_update();
         store_update.update_fork_tail(3);
-        store_update.commit().unwrap();
+        store_update.commit();
     }
     {
         let mut store_update = chain.mut_chain_store().store_update();
         store_update.update_tail(2);
-        store_update.commit().unwrap();
+        store_update.commit();
     }
     {
         let store_update = chain.mut_chain_store().store_update();
@@ -916,7 +916,7 @@ fn test_clear_head_block_data_spice_witnesses() {
 
     let mut chain_store_update = chain.mut_chain_store().store_update();
     chain_store_update.clear_head_block_data(epoch_manager.as_ref()).unwrap();
-    chain_store_update.commit().unwrap();
+    chain_store_update.commit();
 
     let store = chain.chain_store().store();
     for shard_id in shard_layout.shard_ids() {
@@ -959,7 +959,7 @@ fn test_state_sync_tail_update_clears_skipped_heights() {
         .unwrap();
     store_update.update_tail(new_tail);
     store_update.update_chunk_tail(new_chunk_tail);
-    store_update.commit().unwrap();
+    store_update.commit();
 
     assert!(chain.get_block(blocks[0].hash()).is_ok());
     for block in &blocks[1..new_tail as usize] {
@@ -1035,7 +1035,7 @@ fn test_state_sync_tail_update_keeps_epoch_sync_proof_inputs() {
         .unwrap();
     store_update.update_tail(new_tail);
     store_update.update_chunk_tail(new_tail);
-    store_update.commit().unwrap();
+    store_update.commit();
 
     assert!(
         chain.get_block_header(&last_block_hash_in_ppe).is_ok(),
@@ -1104,7 +1104,7 @@ fn test_state_sync_tail_update_deletes_unneeded_headers_and_chunk_producers() {
         .unwrap();
     store_update.update_tail(new_tail);
     store_update.update_chunk_tail(new_tail);
-    store_update.commit().unwrap();
+    store_update.commit();
 
     // Epoch first blocks and the three blocks before each. Block 1 starts the genesis epoch.
     let mut boundary_heights = HashSet::from([1]);

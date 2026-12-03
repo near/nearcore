@@ -1326,9 +1326,9 @@ impl Client {
         match &res {
             Ok(()) => {}
             Err(near_chain::Error::Orphan) => {
-                tracing::debug!(target: "chain", ?prev_hash, "orphan error");
-                if !self.chain.is_orphan(&prev_hash) {
-                    tracing::debug!(target: "chain", "not orphan");
+                let is_orphan = self.chain.is_orphan(&prev_hash);
+                tracing::trace!(target: "chain", ?prev_hash, is_orphan, "orphan error");
+                if !is_orphan {
                     self.request_block(prev_hash, peer_id)
                 }
             }
@@ -1668,9 +1668,7 @@ impl Client {
             partial_chunk
         };
 
-        // TODO(#10569) We would like a proper error handling here instead of `expect`.
-        persist_chunk(Arc::new(filtered_partial_chunk), shard_chunk, self.chain.mut_chain_store())
-            .expect("Could not persist chunk");
+        persist_chunk(Arc::new(filtered_partial_chunk), shard_chunk, self.chain.mut_chain_store());
         // We're marking chunk as accepted.
         self.chain.blocks_with_missing_chunks.accept_chunk(&chunk_header.chunk_hash());
         self.chain.optimistic_block_chunks.add_chunk(&shard_layout, chunk_header);
@@ -1696,9 +1694,7 @@ impl Client {
         );
         let mut update = self.chain.mut_chain_store().store_update();
         update.save_invalid_chunk(encoded_chunk);
-        if let Err(err) = update.commit() {
-            tracing::error!(target: "client", ?err, "error saving invalid chunk");
-        }
+        update.commit();
     }
 
     pub fn sync_block_headers(
@@ -2219,7 +2215,7 @@ impl Client {
             Arc::clone(&partial_chunk_arc),
             Some(shard_chunk),
             self.chain.mut_chain_store(),
-        )?;
+        );
 
         self.chunk_inclusion_tracker
             .mark_chunk_header_ready_for_inclusion(chunk_header, validator_id);
@@ -2515,9 +2511,7 @@ impl Client {
             // note that iterate_state_sync_infos() collects everything into a Vec, so we're not
             // actually writing to the DB while actively iterating this column
             update.add_state_sync_info(StateSyncInfo::V1(state_sync_info.clone()));
-            // TODO: would be nice to be able to propagate context up the call stack so we can just log
-            // once at the top with all the info. Otherwise this error will look very cryptic
-            update.commit()?;
+            update.commit();
         }
         Ok(state_sync_info.sync_hash)
     }

@@ -3253,8 +3253,7 @@ mod test {
             Arc::new(fixture.make_partial_encoded_chunk(&fixture.all_part_ords)),
             None,
             &mut fixture.chain_store,
-        )
-        .unwrap();
+        );
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3287,7 +3286,7 @@ mod test {
         let mut update = fixture.chain_store.store_update();
         let shard_chunk = fixture.mock_encoded_chunk.decode_chunk().unwrap();
         update.save_chunk(shard_chunk);
-        update.commit().unwrap();
+        update.commit();
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3332,8 +3331,7 @@ mod test {
             Arc::new(fixture.make_partial_encoded_chunk(partial_ords)),
             None,
             &mut fixture.chain_store,
-        )
-        .unwrap();
+        );
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
                 chunk_hash: fixture.mock_chunk_header.chunk_hash().clone(),
@@ -3378,7 +3376,7 @@ mod test {
         let mut update = fixture.chain_store.store_update();
         let shard_chunk = fixture.mock_encoded_chunk.decode_chunk().unwrap();
         update.save_chunk(shard_chunk);
-        update.commit().unwrap();
+        update.commit();
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3425,8 +3423,7 @@ mod test {
             Arc::new(fixture.make_partial_encoded_chunk(partial_ords)),
             None,
             &mut fixture.chain_store,
-        )
-        .unwrap();
+        );
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
                 chunk_hash: fixture.mock_chunk_header.chunk_hash().clone(),
@@ -3511,7 +3508,7 @@ mod test {
         let mut update = fixture.chain_store.store_update();
         let shard_chunk = fixture.mock_encoded_chunk.decode_chunk().unwrap();
         update.save_chunk(shard_chunk);
-        update.commit().unwrap();
+        update.commit();
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3545,7 +3542,7 @@ mod test {
         let mut update = fixture.chain_store.store_update();
         let shard_chunk = fixture.mock_encoded_chunk.decode_chunk().unwrap();
         update.save_chunk(shard_chunk);
-        update.commit().unwrap();
+        update.commit();
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {

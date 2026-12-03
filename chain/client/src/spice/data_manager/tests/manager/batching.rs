@@ -121,7 +121,7 @@ fn a_request_holds_at_most_the_witness_limit_of_witnesses() {
     let mut pulls = Pulls::new(PullConfig::default());
 
     let requests: Vec<PullRequest> = pulls
-        .to_issue(Clock::real().now(), &items)
+        .to_issue(Clock::real().now(), &items, &mut Deliveries::new())
         .into_iter()
         .filter(|request| request.producer == producer(0))
         .collect();

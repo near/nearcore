@@ -1,8 +1,8 @@
 use crate::setup::builder::TestLoopBuilder;
-use crate::setup::peer_manager_actor::HandlerResult;
+use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::utils::account::create_account_id;
 use near_async::time::Duration;
-use near_network::types::{NetworkRequests, NetworkResponses};
+use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
 use near_parameters::RuntimeConfigStore;
 use near_primitives::action::{Action, DeployContractAction, FunctionCallAction};
@@ -99,24 +99,16 @@ fn slow_test_withheld_first_chunk_after_vm_config_upgrade_does_not_stall_shard()
     );
     let producer =
         epoch_manager.get_chunk_producer_info(&withheld_chunk).unwrap().take_account_id();
-    env.node_datas[env.account_data_idx(&producer)].register_override_handler(
-        &mut env.test_loop.data,
-        move |request| {
-            let withheld = match &request {
-                NetworkRequests::PartialEncodedStateWitness(parts) => {
-                    parts.iter().all(|(_, part)| part.chunk_production_key() == withheld_chunk)
-                }
-                NetworkRequests::ChunkContractAccesses(_, accesses) => {
-                    accesses.chunk_production_key() == &withheld_chunk
-                }
-                _ => false,
-            };
-            if withheld {
-                HandlerResult::Handled(NetworkResponses::NoResponse)
-            } else {
-                HandlerResult::Unhandled(request)
+    let withheld = env.node_network_for_account(&producer).drop_messages(
+        NetworkRequestsMatcher::new(move |request| match request {
+            NetworkRequests::PartialEncodedStateWitness(parts) => {
+                parts.iter().all(|(_, part)| part.chunk_production_key() == withheld_chunk)
             }
-        },
+            NetworkRequests::ChunkContractAccesses(_, accesses) => {
+                accesses.chunk_production_key() == &withheld_chunk
+            }
+            _ => false,
+        }),
     );
 
     // The call puts the contract in the chunk's accesses, the redeploy in its deploys.
@@ -136,6 +128,7 @@ fn slow_test_withheld_first_chunk_after_vm_config_upgrade_does_not_stall_shard()
     let tx_hash = env.node(0).submit_tx(call_then_redeploy);
     let last_height = upgrade_height + 5;
     env.node_runner(0).run_until_head_height(last_height);
+    assert!(withheld.matched() > 0, "the producer sent no witness or accesses to withhold");
 
     let node = env.node(0);
     let tx_block = node.block(node.execution_outcome_with_proof(tx_hash).block_hash);

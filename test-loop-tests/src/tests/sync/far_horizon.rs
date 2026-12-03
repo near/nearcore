@@ -18,6 +18,7 @@ use super::util::{
     track_sync_status, verify_balances_on_synced_node,
 };
 use crate::setup::builder::TestLoopBuilder;
+use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::utils::account::create_account_id;
 use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::execution::assert_execution_kept_up;
@@ -781,14 +782,14 @@ fn test_far_horizon_tx_during_sync() {
 }
 
 // Scenario: A fresh node enters StateSync but state part downloads always
-// fail (an override handler drops StateRequestPart messages). The chain
+// fail (a network rule drops StateRequestPart messages). The chain
 // advances to a new epoch, making the sync hash stale. The node should
 // detect this and trigger recovery.
 //
 // Setup:
 //   - 4 validators, epoch_length=10, 4 shards
 //   - Network runs past the epoch sync horizon
-//   - Add a fresh node, install override handler that drops state part requests
+//   - Add a fresh node, add a network rule that drops state part requests
 //   - Node enters StateSync (parts blocked), record the sync hash
 //   - Advance the chain until validators have a different sync hash
 //
@@ -800,9 +801,8 @@ fn test_far_horizon_tx_during_sync() {
 #[test]
 #[cfg(feature = "test_features")]
 fn test_far_horizon_stale_sync_hash_detection() {
-    use crate::setup::peer_manager_actor::HandlerResult;
     use near_client::sync::state::sync_hash_stale_above_height;
-    use near_network::types::{NetworkRequests, NetworkResponses};
+    use near_network::types::NetworkRequests;
 
     init_test_logger();
 
@@ -830,14 +830,9 @@ fn test_far_horizon_stale_sync_hash_detection() {
     let new_node_idx = env.add_node("new_node", node_state);
 
     // Drop state part requests so state sync never completes.
-    env.node_datas[new_node_idx].register_override_handler(&mut env.test_loop.data, |request| {
-        match &request {
-            NetworkRequests::StateRequestPart { .. } => {
-                HandlerResult::Handled(NetworkResponses::NoResponse)
-            }
-            _ => HandlerResult::Unhandled(request),
-        }
-    });
+    env.node_network(new_node_idx).drop_messages(NetworkRequestsMatcher::new(|request| {
+        matches!(request, NetworkRequests::StateRequestPart { .. })
+    }));
 
     // Run until new node enters StateSync and record its sync hash.
     let mut node_sync_hash = None;
@@ -927,15 +922,18 @@ fn test_far_horizon_block_sync_without_verified_peer_above_head() {
     // The chain is already well past `far_horizon_height` by now, so take the window from
     // where it actually is: the node syncs and catches up within the next couple of epochs.
     let tip = env.node(0).head().height;
-    env.shared_state
-        .network_shared_state
-        .suppress_block_delivery(&new_account, tip..tip + 2 * epoch_length);
+    let suppressed = env
+        .node_network_for_account(&new_account)
+        .drop_incoming(NetworkRequestsMatcher::block_broadcasts(tip..tip + 2 * epoch_length));
 
     let sync_history = track_sync_status(&mut env.test_loop, &env.node_datas, new_node_idx);
     run_until_synced(&mut env.test_loop, &env.node_datas, new_node_idx, 0);
 
-    let suppressed = env.shared_state.network_shared_state.suppressed_block_count(&new_account);
-    assert!(suppressed > 0, "height window {tip}..{} covered no broadcast", tip + 2 * epoch_length);
+    assert!(
+        suppressed.matched() > 0,
+        "height window {tip}..{} covered no broadcast",
+        tip + 2 * epoch_length
+    );
     assert_far_horizon_sync_sequence(&sync_history.borrow());
     assert_execution_kept_up(&env);
     assert_certification_kept_up(&env);

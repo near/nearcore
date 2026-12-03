@@ -1945,7 +1945,7 @@ impl Handler<NetworkAdversarialMessage, Option<u64>> for ViewClientActor {
                 chain_store_update
                     .adv_save_latest_known(height)
                     .expect("adv method should not fail");
-                chain_store_update.commit().expect("adv method should not fail");
+                chain_store_update.commit();
             }
             _ => panic!("invalid adversary message"),
         }

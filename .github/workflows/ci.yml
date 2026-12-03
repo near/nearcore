@@ -1,6 +1,6 @@
 name: CI
 
-#cspell:ignore SCCACHE endgroup etime ppid
+#cspell:ignore endgroup etime ppid
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -30,22 +30,26 @@ jobs:
             os: warp-ubuntu-2404-x64-16x
             type: stable
             run_on_pr: true
+            build_jobs: 32
           # TODO(spice): Once the feature is close to release make it part of nightly.
           - name: Linux Spice
             id: linux-spice
             os: warp-ubuntu-2404-x64-16x
             type: spice
             run_on_pr: true
+            build_jobs: 32
           - name: Linux Nightly
             id: linux-nightly
             os: warp-ubuntu-2404-x64-16x
             type: nightly
             run_on_pr: true
+            build_jobs: 32
           - name: MacOS
             id: macos
             os: warp-macos-latest-arm64-6x
             type: stable
             run_on_pr: false
+            build_jobs: 18
     timeout-minutes: 90
     permissions:
       contents: "read"
@@ -58,21 +62,7 @@ jobs:
           persist-credentials: false
 
       - if: github.event_name != 'pull_request' || matrix.run_on_pr
-        id: gcp-auth
-        name: Authenticate with Google Cloud
-        continue-on-error: true
-        uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2.1.13
-        with:
-          workload_identity_provider: "projects/60246494556/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
-          service_account: "sccache-sa@nearone-services.iam.gserviceaccount.com"
-      - if: (github.event_name != 'pull_request' || matrix.run_on_pr) && steps.gcp-auth.outcome == 'success'
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
-      - if: (github.event_name != 'pull_request' || matrix.run_on_pr) && steps.gcp-auth.outcome == 'success'
-        run: |
-          echo "SCCACHE_GCS_BUCKET=nearone-sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_KEY_PREFIX=nearcore/ci" >> $GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+        uses: ./.github/actions/setup-sccache
 
       # Install all the required tools
       - if: github.event_name != 'pull_request' || matrix.run_on_pr
@@ -80,15 +70,17 @@ jobs:
         with:
           tool: just,cargo-nextest,cargo-llvm-cov
 
-      - if: github.event_name != 'pull_request' || matrix.run_on_pr
-        uses: ./.github/actions/install-clang
-
       # Run the tests
       - name: just nextest-slow ${{ matrix.type }} (with coverage)
         if: (github.event_name != 'pull_request' || matrix.run_on_pr)
         # The slowest healthy run of this step takes ~31 minutes (macOS). Fail
         # before the merge queue's 60 minute limit removes the whole group.
         timeout-minutes: 45
+        env:
+          # More build jobs than cores, because much of the build waits on
+          # sccache downloads rather than the CPU. sccache leaves CARGO_BUILD_*
+          # out of its cache key.
+          CARGO_BUILD_JOBS: ${{ matrix.build_jobs }}
         run: |
           mkdir -p coverage/codecov
           # If the step is still running after 35 minutes it is most likely
@@ -152,21 +144,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - id: gcp-auth
-        name: Authenticate with Google Cloud
-        continue-on-error: true
-        uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2.1.13
-        with:
-          workload_identity_provider: "projects/60246494556/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
-          service_account: "sccache-sa@nearone-services.iam.gserviceaccount.com"
-      - if: steps.gcp-auth.outcome == 'success'
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
-      - if: steps.gcp-auth.outcome == 'success'
-        run: |
-          echo "SCCACHE_GCS_BUCKET=nearone-sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_KEY_PREFIX=nearcore/ci" >> $GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+      - uses: ./.github/actions/setup-sccache
       - uses: WarpBuilds/setup-python@6cfa838faedb1152a7dc8626f00fdc041d8ebd82 # v5.1.4
         with:
           python-version: 3.11
@@ -180,7 +158,6 @@ jobs:
       - run: cargo llvm-cov show-env --no-rustc-wrapper | grep -v RUSTFLAGS | tr -d "'" >> "$GITHUB_ENV"
       - run: echo "RUSTC_WORKSPACE_WRAPPER=$PWD/scripts/coverage-wrapper-rustc" >> "$GITHUB_ENV"
       - run: echo "CARGO=1" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/install-clang
       - run: cargo build --profile dev-release -p neard --bin neard --features nightly
       # Note: We're not running spin_up_cluster.py for non-nightly
       # because spinning up non-nightly clusters is already covered
@@ -205,26 +182,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - id: gcp-auth
-        name: Authenticate with Google Cloud
-        continue-on-error: true
-        uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2.1.13
-        with:
-          workload_identity_provider: "projects/60246494556/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
-          service_account: "sccache-sa@nearone-services.iam.gserviceaccount.com"
-      - if: steps.gcp-auth.outcome == 'success'
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
-      - if: steps.gcp-auth.outcome == 'success'
-        run: |
-          echo "SCCACHE_GCS_BUCKET=nearone-sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_KEY_PREFIX=nearcore/ci" >> $GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+      - uses: ./.github/actions/setup-sccache
       - run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
       - uses: taiki-e/install-action@e797ba6a25dbd8669057e123b02812e16138589e
         with:
           tool: just
-      - uses: ./.github/actions/install-clang
       - run: just check-protocol-schema
 
   py_style_check:
@@ -278,25 +240,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - id: gcp-auth
-        name: Authenticate with Google Cloud
-        continue-on-error: true
-        uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2.1.13
-        with:
-          workload_identity_provider: "projects/60246494556/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
-          service_account: "sccache-sa@nearone-services.iam.gserviceaccount.com"
-      - if: steps.gcp-auth.outcome == 'success'
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
-      - if: steps.gcp-auth.outcome == 'success'
-        run: |
-          echo "SCCACHE_GCS_BUCKET=nearone-sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_KEY_PREFIX=nearcore/ci" >> $GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+      - uses: ./.github/actions/setup-sccache
       - uses: taiki-e/install-action@e797ba6a25dbd8669057e123b02812e16138589e
         with:
           tool: just
-      - uses: ./.github/actions/install-clang
       - run: just check-cargo-clippy
 
   doctests:
@@ -309,25 +256,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - id: gcp-auth
-        name: Authenticate with Google Cloud
-        continue-on-error: true
-        uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2.1.13
-        with:
-          workload_identity_provider: "projects/60246494556/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
-          service_account: "sccache-sa@nearone-services.iam.gserviceaccount.com"
-      - if: steps.gcp-auth.outcome == 'success'
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
-      - if: steps.gcp-auth.outcome == 'success'
-        run: |
-          echo "SCCACHE_GCS_BUCKET=nearone-sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_KEY_PREFIX=nearcore/ci" >> $GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+      - uses: ./.github/actions/setup-sccache
       - uses: taiki-e/install-action@e797ba6a25dbd8669057e123b02812e16138589e
         with:
           tool: just
-      - uses: ./.github/actions/install-clang
       - run: just doctests
 
   spellcheck:
@@ -404,21 +336,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - id: gcp-auth
-        name: Authenticate with Google Cloud
-        continue-on-error: true
-        uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2.1.13
-        with:
-          workload_identity_provider: "projects/60246494556/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
-          service_account: "sccache-sa@nearone-services.iam.gserviceaccount.com"
-      - if: steps.gcp-auth.outcome == 'success'
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
-      - if: steps.gcp-auth.outcome == 'success'
-        run: |
-          echo "SCCACHE_GCS_BUCKET=nearone-sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_KEY_PREFIX=nearcore/ci" >> $GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+      - uses: ./.github/actions/setup-sccache
       - uses: taiki-e/install-action@e797ba6a25dbd8669057e123b02812e16138589e
         with:
           tool: just
@@ -434,25 +352,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - id: gcp-auth
-        name: Authenticate with Google Cloud
-        continue-on-error: true
-        uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2.1.13
-        with:
-          workload_identity_provider: "projects/60246494556/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
-          service_account: "sccache-sa@nearone-services.iam.gserviceaccount.com"
-      - if: steps.gcp-auth.outcome == 'success'
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
-      - if: steps.gcp-auth.outcome == 'success'
-        run: |
-          echo "SCCACHE_GCS_BUCKET=nearone-sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_KEY_PREFIX=nearcore/ci" >> $GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+      - uses: ./.github/actions/setup-sccache
       - uses: taiki-e/install-action@e797ba6a25dbd8669057e123b02812e16138589e
         with:
           tool: just
-      - uses: ./.github/actions/install-clang
       - run: just check-nearcore-no-default-features
 
   check_udeps:
@@ -465,25 +368,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - id: gcp-auth
-        name: Authenticate with Google Cloud
-        continue-on-error: true
-        uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2.1.13
-        with:
-          workload_identity_provider: "projects/60246494556/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
-          service_account: "sccache-sa@nearone-services.iam.gserviceaccount.com"
-      - if: steps.gcp-auth.outcome == 'success'
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
-      - if: steps.gcp-auth.outcome == 'success'
-        run: |
-          echo "SCCACHE_GCS_BUCKET=nearone-sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_KEY_PREFIX=nearcore/ci" >> $GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+      - uses: ./.github/actions/setup-sccache
       - uses: taiki-e/install-action@e797ba6a25dbd8669057e123b02812e16138589e
         with:
           tool: just,cargo-udeps
-      - uses: ./.github/actions/install-clang
       - run: just check-cargo-udeps
 
   cargo_audit:
@@ -545,10 +433,19 @@ jobs:
           - name: Linux
             id: linux
             os: warp-ubuntu-2404-x64-8x
-          - name: Windows
-            id: win
+          # Windows is split in two parts that run in parallel, see
+          # `publishable_part_1` in the Justfile.
+          - name: Windows 1/2
+            id: win-1
             os: windows-latest
+            part: 1
+          - name: Windows 2/2
+            id: win-2
+            os: windows-latest
+            part: 2
     timeout-minutes: 30
+    env:
+      PUBLISHABLE_PART: ${{ matrix.part }}
     permissions:
       contents: "read"
       id-token: "write"
@@ -563,35 +460,18 @@ jobs:
         if: steps.run-job.outcome == 'success'
         with:
           persist-credentials: false
-      - id: gcp-auth
+      - uses: ./.github/actions/setup-sccache
         if: steps.run-job.outcome == 'success'
-        name: Authenticate with Google Cloud
-        continue-on-error: true
-        uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2.1.13
-        with:
-          workload_identity_provider: "projects/60246494556/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
-          service_account: "sccache-sa@nearone-services.iam.gserviceaccount.com"
-      - if: steps.run-job.outcome == 'success' && steps.gcp-auth.outcome == 'success'
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
-      - if: steps.run-job.outcome == 'success' && steps.gcp-auth.outcome == 'success'
+      # sccache spawns rustc with all arguments on the command line, which
+      # for near-runtime exceeds the Windows limit of 32767 characters
+      # (os error 206). Most of the length is repeated target directory
+      # paths, so use a short one at the root of the workspace drive.
+      - if: steps.run-job.outcome == 'success' && runner.os == 'Windows' && env.RUSTC_WRAPPER == 'sccache'
         # The default shell on Windows is PowerShell, where `$GITHUB_ENV` is an
-        # unset variable and the writes below are silently discarded.
+        # unset variable and the write below is silently discarded.
         shell: bash
         run: |
-          echo "SCCACHE_GCS_BUCKET=nearone-sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_KEY_PREFIX=nearcore/ci" >> $GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
-          # sccache spawns rustc with all arguments on the command line, which
-          # for near-runtime exceeds the Windows limit of 32767 characters
-          # (os error 206). Most of the length is repeated target directory
-          # paths, so use a short one at the root of the workspace drive.
-          if [ "$RUNNER_OS" == "Windows" ]; then
-            echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE:0:2}\\t" >> $GITHUB_ENV
-          fi
-      # near-store (with its default `rocksdb` feature) builds librocksdb-sys.
-      - uses: ./.github/actions/install-clang
-        if: steps.run-job.outcome == 'success'
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE:0:2}\\t" >> $GITHUB_ENV
       - uses: taiki-e/install-action@e797ba6a25dbd8669057e123b02812e16138589e
         if: steps.run-job.outcome == 'success'
         with:
@@ -602,6 +482,7 @@ jobs:
         run: just check-publishable-separately --no-default-features
       - if: steps.run-job.outcome == 'success'
         run: just check-publishable-separately --all-features
+
   openapi_spec:
     name: "OpenAPI Spec"
     runs-on: ubuntu-latest

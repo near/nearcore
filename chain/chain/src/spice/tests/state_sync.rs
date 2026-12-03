@@ -55,7 +55,7 @@ fn test_state_sync_rebuilds_uncertified_chunks_under_staggered_certification() {
     // A syncing node has the sync block's header from header sync.
     let mut store_update = chain.chain_store.store_update();
     store_update.save_block_header(sync_block.header().clone()).unwrap();
-    store_update.commit().unwrap();
+    store_update.commit();
 
     for row in assert_state_sync_rebuilds_uncertified_chunks(&mut chain, &sync_block) {
         assert!(row.iter().any(|chunk| !chunk.present_endorsements.is_empty()), "{row:?}");

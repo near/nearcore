@@ -43,15 +43,19 @@ impl ItemMap {
     }
 
     fn mark_done(&mut self, id: &DataId) {
-        if let Some(item) = self.items.get(id) {
+        if let Some(item) = self.items.get_mut(id) {
+            item.mark_done();
             self.done.entry(item.height).or_default().insert(id.clone());
         }
     }
 
     fn is_marked_done(&self, id: &DataId) -> bool {
-        self.items
-            .get(id)
-            .is_some_and(|item| self.done.get(&item.height).is_some_and(|ids| ids.contains(id)))
+        let Some(item) = self.items.get(id) else {
+            return false;
+        };
+        let indexed = self.done.get(&item.height).is_some_and(|ids| ids.contains(id));
+        debug_assert_eq!(indexed, item.is_done(), "the done index matches the item's state");
+        indexed
     }
 
     fn done_ids_in(&self, heights: impl RangeBounds<BlockHeight>) -> impl Iterator<Item = &DataId> {
@@ -159,7 +163,8 @@ impl Items {
         }
     }
 
-    /// Marks the tracked item `id` done; does nothing for an untracked one.
+    /// Marks the tracked item `id` done and drops the parts it holds; does nothing for an untracked
+    /// one.
     pub(super) fn mark_done(&mut self, id: &DataId) {
         if let Some(map) = self.map_of_mut(id) {
             map.mark_done(id);

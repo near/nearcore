@@ -64,9 +64,6 @@ near-primitives-core.workspace = true
 near-schema-checker-lib.workspace = true
 near-time.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
-rocksdb = { workspace = true, optional = true, features = ["bindgen-runtime"] }
-
 [dev-dependencies]
 assert_matches.workspace = true
 bencher.workspace = true
