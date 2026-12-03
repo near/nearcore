@@ -148,6 +148,7 @@ impl StateSnapshot {
 pub struct InMemoryStateSnapshotHandle(Arc<Mutex<Option<Store>>>);
 
 impl InMemoryStateSnapshotHandle {
+    #[cfg(feature = "rocksdb")]
     fn get(&self) -> Option<Store> {
         self.0.lock().clone()
     }

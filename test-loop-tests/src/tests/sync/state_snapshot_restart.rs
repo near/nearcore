@@ -13,7 +13,7 @@ fn state_snapshot_hash(node: &TestLoopNode) -> Option<CryptoHash> {
 fn test_state_snapshot_kept_after_restart() {
     init_test_logger();
 
-    let mut env = TestLoopBuilder::new().validators(4, 0).epoch_length(10).build();
+    let mut env = TestLoopBuilder::new().build();
     let account = env.node_datas[0].account_id.clone();
     let identifier = env.node_datas[0].identifier.clone();
 
