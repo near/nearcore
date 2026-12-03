@@ -19,8 +19,8 @@ pub enum ExternalConnection {
     Filesystem { root_dir: PathBuf },
     /// GCS client (SDK for signed calls, plain HTTP for anonymous downloads).
     GCS {
-        // Uploads, listing, and signed downloads. Requires valid credentials
-        // to be specified through env variable.
+        // Uploads, listing, and signed downloads. Requires valid credentials,
+        // either from `credentials_file` in config.json or from the environment.
         gcs_client: Arc<object_store::gcp::GoogleCloudStorage>,
         // May be used for anonymously downloading state parts.
         reqwest_client: Arc<reqwest::Client>,
@@ -50,7 +50,8 @@ impl ExternalConnection {
 
     /// Create a connection for the given storage location.
     /// For S3, `s3_access_config` is required; `credentials_file` is used only for RW.
-    /// For GCS, `credentials_file` (if provided) overrides SERVICE_ACCOUNT.
+    /// For GCS, `credentials_file` (if provided) is passed to the client builder and
+    /// overrides SERVICE_ACCOUNT.
     pub fn new(
         location: &ExternalStorageLocation,
         credentials_file: Option<PathBuf>,
@@ -80,23 +81,18 @@ impl ExternalConnection {
                 ExternalConnection::Filesystem { root_dir: root_dir.clone() }
             }
             ExternalStorageLocation::GCS { bucket, .. } => {
-                if let Some(credentials_file) = credentials_file {
+                if let Some(credentials_file) = &credentials_file {
                     if let Ok(var) = std::env::var("SERVICE_ACCOUNT") {
                         tracing::warn!(target: "external", %var, ?credentials_file, "environment variable `SERVICE_ACCOUNT` is set, but `credentials_file` in config.json overrides it");
                         println!(
                             "Environment variable 'SERVICE_ACCOUNT' is set to {var}, but 'credentials_file' in config.json overrides it to '{credentials_file:?}'"
                         );
                     }
-                    // SAFE: no threads *yet*.
-                    unsafe { std::env::set_var("SERVICE_ACCOUNT", &credentials_file) };
-                    tracing::info!(target: "external", ?credentials_file, "set the environment variable `SERVICE_ACCOUNT`");
+                    tracing::info!(target: "external", ?credentials_file, "using GCS credentials file");
                 }
                 ExternalConnection::GCS {
                     gcs_client: Arc::new(
-                        object_store::gcp::GoogleCloudStorageBuilder::from_env()
-                            .with_bucket_name(bucket)
-                            .build()
-                            .unwrap(),
+                        gcs_client_builder(bucket, credentials_file.as_deref()).build().unwrap(),
                     ),
                     reqwest_client: Arc::new(reqwest::Client::default()),
                     bucket: bucket.clone(),
@@ -292,6 +288,23 @@ pub fn create_s3_bucket_read_write(
     create_s3_bucket(bucket, region, timeout, creds)
 }
 
+/// Configure a GCS client builder for `bucket`.
+///
+/// Credentials come from the environment (see `GoogleCloudStorageBuilder::from_env`).
+/// If `credentials_file` is given, it is passed to the builder directly and takes
+/// precedence over any service account path from the environment.
+fn gcs_client_builder(
+    bucket: &str,
+    credentials_file: Option<&std::path::Path>,
+) -> object_store::gcp::GoogleCloudStorageBuilder {
+    let mut builder =
+        object_store::gcp::GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
+    if let Some(credentials_file) = credentials_file {
+        builder = builder.with_service_account_path(credentials_file.to_string_lossy());
+    }
+    builder
+}
+
 /// Build an S3 bucket client and set request timeout.
 fn create_s3_bucket(
     bucket: &str,
@@ -303,4 +316,53 @@ fn create_s3_bucket(
     // Ensure requests finish in finite amount of time.
     bucket.set_request_timeout(Some(timeout));
     Ok(bucket)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes a service account file that `object_store` accepts without network access.
+    fn write_offline_service_account(dir: &tempfile::TempDir) -> PathBuf {
+        let path = dir.path().join("service_account.json");
+        std::fs::write(
+            &path,
+            r#"{"disable_oauth": true, "client_email": "", "private_key": "", "private_key_id": "", "gcs_base_url": "http://localhost:1"}"#,
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn gcs_credentials_file_does_not_modify_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials_file = write_offline_service_account(&dir);
+        let before = std::env::var_os("SERVICE_ACCOUNT");
+
+        let location = ExternalStorageLocation::GCS { bucket: "test-bucket".to_string() };
+        let connection = ExternalConnection::new(&location, Some(credentials_file), None);
+
+        assert!(matches!(connection, ExternalConnection::GCS { .. }));
+        assert_eq!(std::env::var_os("SERVICE_ACCOUNT"), before);
+    }
+
+    #[test]
+    fn gcs_credentials_file_is_passed_to_builder() {
+        use object_store::gcp::GoogleConfigKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let credentials_file = write_offline_service_account(&dir);
+
+        let builder = gcs_client_builder("test-bucket", Some(&credentials_file));
+
+        assert_eq!(
+            builder.get_config_value(&GoogleConfigKey::ServiceAccount),
+            Some(credentials_file.to_string_lossy().into_owned()),
+        );
+        assert_eq!(
+            builder.get_config_value(&GoogleConfigKey::Bucket),
+            Some("test-bucket".to_string())
+        );
+        builder.build().unwrap();
+    }
 }
