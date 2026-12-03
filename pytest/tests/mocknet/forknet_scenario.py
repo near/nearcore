@@ -78,6 +78,9 @@ def handle_create(test_setup, dump_workflow_params=None):
     if test_setup.tracing_server != None:
         workflow_params[
             "tracing_server"] = "true" if test_setup.tracing_server else "false"
+    # A traffic host for the cloud archive source gets no RPC backup disk.
+    workflow_params[
+        "traffic_source"] = "cloud" if test_setup.source_cloud_archive else "disk"
 
     if dump_workflow_params:
         json.dump(workflow_params, dump_workflow_params)

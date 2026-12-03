@@ -31,8 +31,11 @@ case "$1 $2" in
     mkdir -p "$home"
     echo '{"network": {"addr": "0.0.0.0:24567"}}' >"$home/config.json"
     echo '{"public_key": "node"}' >"$home/node_key.json"
-    if [ -n "$3" ]; then
+    if [ "$2" = --account-id ]; then
         echo "{\"account_id\": \"$3\"}" >"$home/validator_key.json"
+    fi
+    if [ "$2" = --chain-id ]; then
+        echo "{\"chain_id\": \"$3\"}" >"$home/genesis.json"
     fi
     ;;
 "database make-snapshot") mkdir -p "$4/data" && cp -r "$home/data/." "$4/data/" ;;
@@ -228,21 +231,20 @@ class HostScriptsTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual((self.home / 'setup.env').read_text(), setup_env)
 
-    def test_traffic_source(self):
-        # Setup: this host is the traffic generator, and neard runs.
+    def make_traffic_host(self):
         host_env = self.home / 'host.env'
         host_env.write_text(host_env.read_text().replace(
             'IS_TRAFFIC=0', 'IS_TRAFFIC=1'))
+
+    def test_traffic_source(self):
+        # Setup: this host is the traffic generator, and neard runs.
+        self.make_traffic_host()
         self.new_test()
         self.run_script('start-neard.sh')
         self.read_log()
 
         # A cloud archive source restarts neard; the same source again does
         # not, and a plain start keeps it.
-        r = self.run_script('start-neard.sh',
-                            '--source-cloud-archive',
-                            check=False)
-        self.assertIn('needs --source-home', r.stderr)
         self.run_script('start-neard.sh', '--source-cloud-archive',
                         '--source-home', '/reader')
         self.run_script('start-neard.sh', '--source-cloud-archive',
@@ -263,6 +265,50 @@ class HostScriptsTest(unittest.TestCase):
             self.read_log()[-1],
             f'neard mirror run --source-home {self.dir}/source '
             f'--target-home {self.near} --no-secret')
+
+    def test_reader_home(self):
+        # Setup: this host is the traffic generator.
+        self.make_traffic_host()
+        self.new_test()
+
+        # The reader home comes from `neard init --chain-id mainnet`, with
+        # the bucket in its config.
+        r = self.run_script('make-reader-home.sh', check=False)
+        self.assertIn('no cloud archive bucket', r.stderr)
+        self.run_script('make-reader-home.sh', 'archive')
+        reader = self.near / 'cloud-archive-reader'
+        config = json.loads((reader / 'config.json').read_text())
+        self.assertEqual(config['cloud_archival'], {
+            'location': {
+                'GCS': {
+                    'bucket': 'archive'
+                }
+            },
+            'reader': {}
+        })
+        self.assertEqual(config['tracked_shards_config'], 'AllShards')
+        self.assertTrue(config['archive'] and config['save_trie_changes'])
+        self.assertEqual((reader / 'genesis.json').read_text().strip(),
+                         '{"chain_id": "mainnet"}')
+        self.assertTrue((reader / 'node_key.json').exists())
+
+        # new-test keeps it.
+        self.new_test()
+        self.assertTrue((reader / 'config.json').exists())
+
+        # --source-cloud-archive without --source-home reads through it.
+        self.run_script('start-neard.sh', '--source-cloud-archive')
+        self.read_log()
+        self.run_script('run-neard.sh')
+        self.assertEqual(self.read_log(), [
+            f'neard mirror run --source-home {reader} --target-home {self.near} '
+            '--source-cloud-archive --no-secret'
+        ])
+
+        # The mirror may have the store open, so neard must be stopped.
+        r = self.run_script('make-reader-home.sh', 'archive', check=False)
+        self.assertIn('stop it before making the reader home again', r.stderr)
+        self.assertTrue((reader / 'config.json').exists())
 
     def test_binaries(self):
         # A local binary is linked and made executable.

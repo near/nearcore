@@ -30,12 +30,6 @@ class TestCloudArchiveStream(TestSetup):
         self.tracing_server = False
         self.regions = "europe-west4"
         self.genesis_protocol_version = 88
-        # The traffic generator streams the source chain out of the cloud
-        # archive bucket named in the reader home's config.json. The reader
-        # home must already exist on the traffic host (config.json,
-        # genesis.json and node_key.json; its store is bootstrapped from the
-        # bucket on the first start, without state). A later improvement is for
-        # the host scripts to create it from the source genesis before the source disk
-        # goes away.
+        # The reader home must exist on the traffic host before start:
+        # make-reader-home.sh, see docs/mirror.md.
         self.source_cloud_archive = True
-        self.source_home = '/home/ubuntu/reader2'

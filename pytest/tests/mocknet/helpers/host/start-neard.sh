@@ -6,7 +6,8 @@
 # The --source-* flags set where the traffic generator reads the source chain
 # from. traffic-source.env keeps them for later starts. A start with any of
 # them replaces the saved source, and --source-rpc-backup goes back to
-# SOURCE_HOME, the RPC backup home.
+# SOURCE_HOME, the RPC backup home. --source-cloud-archive without
+# --source-home reads through READER_HOME, which make-reader-home.sh makes.
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/common.sh"
 lock_host
@@ -54,18 +55,16 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# neard mirror run fails without a source home, and the forknet gets no
-# traffic.
-if [ "$source_cloud_archive" = 1 ] && [ -z "$source_home" ]; then
-    echo "--source-cloud-archive needs --source-home, a cloud archive reader home" >&2
-    exit 1
-fi
 if [ "$source_rpc_backup" = 1 ] && { [ "$source_cloud_archive" = 1 ] || [ -n "$source_home" ]; }; then
     echo "--source-rpc-backup cannot be combined with other --source-* flags" >&2
     exit 1
 fi
 
 require_state ready
+
+if [ "$source_cloud_archive" = 1 ] && [ -z "$source_home" ]; then
+    source_home=$READER_HOME
+fi
 
 old_binary=$(readlink "$BINARIES_DIR/current")
 if [ -n "$binary_idx" ]; then
