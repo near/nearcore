@@ -68,5 +68,5 @@ fn test_state_snapshot_announced_after_restart() {
 
     // Check: the restarted validator announced the snapshot it held, with the same shards.
     let announced = announced.lock();
-    assert!(announced.contains(&expected), "expected {expected:?}, announced {announced:?}");
+    assert_eq!(*announced, vec![expected]);
 }
