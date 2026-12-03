@@ -1,5 +1,5 @@
-//! A peer that answers header sync with an invalid header is banned, and the syncing node still
-//! syncs from honest answers.
+//! The client rejects a header sync response that has an invalid header with `BadBlockHeader`, and
+//! the node still syncs from honest responses.
 
 use super::util::{TEST_EPOCH_SYNC_HORIZON, modify_header_responses, run_until_synced};
 use crate::setup::builder::TestLoopBuilder;
@@ -42,7 +42,7 @@ fn test_invalid_header_in_header_sync_bans_peer() {
         },
     );
 
-    // Check: the client bans the peer for the first response, and the node still syncs.
+    // Check: the client rejects the first response with `BadBlockHeader`, and the node still syncs.
     run_until_synced(&mut env.test_loop, &env.node_datas, new_node_idx, 0);
     assert_eq!(results.lock()[0], Err(ReasonForBan::BadBlockHeader));
 }
