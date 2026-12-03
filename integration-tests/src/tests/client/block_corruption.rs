@@ -236,9 +236,12 @@ fn check_process_flipped_block_fails_on_bit(
     check_corrupt_block(env, block_vec, correct_block, corrupted_bit_idx)
 }
 
+const FLIPPED_BLOCK_PARTS: usize = 4;
+
 /// Produce a block. Flip a bit in it.
 /// Check that corrupt block cannot be processed. Check that correct block can be processed after.
-/// Do it for every bit in the block independently.
+/// Do it for every bit `part + k * FLIPPED_BLOCK_PARTS` in the block independently. The tests for
+/// all parts together check every bit.
 ///
 /// Checks are performed for all bits even if some of them fail.
 /// Results are accumulated in `errs` and `oks` vectors, that are printed at the end of the test.
@@ -248,12 +251,10 @@ fn check_process_flipped_block_fails_on_bit(
 ///
 /// `oks` are printed to check the sanity of the test.
 /// This vector should include various validation errors that correspond to data changed with a bit flip.
-#[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
-fn ultra_slow_test_check_process_flipped_block_fails() {
+fn check_process_flipped_block_fails(part: usize) {
     // Note: intentionally not initializing logging because otherwise this test logs too much and is too slow.
-    let mut corrupted_bit_idx = 0;
+    let mut corrupted_bit_idx = part;
+    let mut num_checked_bits = 0;
     // List of reasons `check_process_flipped_block_fails_on_bit` returned `Err`.
     // Should be empty.
     let mut errs = vec![];
@@ -273,12 +274,12 @@ fn ultra_slow_test_check_process_flipped_block_fails() {
 
     loop {
         // Reset env once in a while to avoid excessive memory usage.
-        if corrupted_bit_idx % 1_000 == 0 {
+        if num_checked_bits % 1_000 == 0 {
             env = create_env();
         }
 
-        if corrupted_bit_idx % 100 == 0 {
-            eprintln!("Progress: {} bits", corrupted_bit_idx);
+        if num_checked_bits % 100 == 0 {
+            eprintln!("Progress: {} bits", num_checked_bits);
         }
         let res = check_process_flipped_block_fails_on_bit(&mut env, corrupted_bit_idx);
         if let Ok(res) = &res {
@@ -291,7 +292,8 @@ fn ultra_slow_test_check_process_flipped_block_fails() {
             Err(e) => errs.push(e),
             Ok(o) => oks.push(o),
         }
-        corrupted_bit_idx += 1;
+        corrupted_bit_idx += FLIPPED_BLOCK_PARTS;
+        num_checked_bits += 1;
     }
     tracing::info!("all of the errors:");
     for err in &errs {
@@ -310,4 +312,32 @@ fn ultra_slow_test_check_process_flipped_block_fails() {
             .count()
             > 0
     );
+}
+
+#[test]
+// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn slow_test_check_process_flipped_block_fails_part0() {
+    check_process_flipped_block_fails(0);
+}
+
+#[test]
+// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn slow_test_check_process_flipped_block_fails_part1() {
+    check_process_flipped_block_fails(1);
+}
+
+#[test]
+// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn slow_test_check_process_flipped_block_fails_part2() {
+    check_process_flipped_block_fails(2);
+}
+
+#[test]
+// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn slow_test_check_process_flipped_block_fails_part3() {
+    check_process_flipped_block_fails(3);
 }
