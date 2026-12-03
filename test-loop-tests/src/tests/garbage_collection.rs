@@ -171,7 +171,12 @@ fn test_gc_removes_forks() {
     env = env.drop(DropCondition::BlocksByHeight(HashSet::from([fork_height])));
     env.validator_runner().run_until_head_height(fork_height + 1);
     // The canonical chain skips the fork height, and only the producer has the dropped block.
-    assert!(env.validator().client().chain.get_block_hash_by_height(fork_height).is_err());
+    // This needs another node to produce the next block: the producer of the dropped block
+    // would build on it, and peers would fetch it as the missing parent.
+    assert!(
+        env.validator().client().chain.get_block_hash_by_height(fork_height).is_err(),
+        "the producer of the next height built on the dropped block"
+    );
     let fork_blocks: Vec<(usize, CryptoHash)> = (0..num_validators)
         .flat_map(|node_index| {
             let blocks = env
