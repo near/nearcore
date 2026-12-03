@@ -7,7 +7,7 @@ use crate::spice::core_writer_actor::{ProcessedBlock, SpiceCoreWriterActor};
 use crate::test_utils::{
     get_chain_with_genesis, get_fake_next_block_chunk_headers, process_block_sync,
 };
-use crate::{BlockProcessingArtifact, Chain, Provenance};
+use crate::{BlockProcessingArtifact, Chain, Error, Provenance};
 use assert_matches::assert_matches;
 use itertools::Itertools as _;
 use near_async::messaging::{Handler as _, IntoSender as _, noop};
@@ -18,14 +18,14 @@ use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::bandwidth_scheduler::BandwidthRequests;
-use near_primitives::block::Block;
+use near_primitives::block::{Approval, Block};
 use near_primitives::block_body::{SpiceCoreStatement, SpiceCoreStatements};
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::epoch_manager::EpochConfigStore;
 use near_primitives::errors::InvalidSpiceCoreStatementsError;
 use near_primitives::gas::Gas;
 use near_primitives::hash::CryptoHash;
-use near_primitives::merkle::merklize;
+use near_primitives::merkle::{PartialMerkleTree, merklize};
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::sharding::ShardChunkHeader;
@@ -383,7 +383,7 @@ fn test_core_statements_for_next_block_contains_new_execution_results() {
     for validator in &validators {
         let endorsement = test_chunk_endorsement(&validator, &block, chunk_header);
         core_writer_actor
-            .handle(SpiceChunkEndorsementMessage(endorsement.clone(), RecvMessagePermit::none()));
+            .handle(SpiceChunkEndorsementMessage(endorsement, RecvMessagePermit::none()));
     }
 
     let execution_result = test_execution_result_for_chunk(&chunk_header);
@@ -428,7 +428,7 @@ fn test_core_statements_for_next_block_with_execution_results_creates_valid_bloc
     for validator in &validators {
         let endorsement = test_chunk_endorsement(&validator, &block, chunk_header);
         core_writer_actor
-            .handle(SpiceChunkEndorsementMessage(endorsement.clone(), RecvMessagePermit::none()));
+            .handle(SpiceChunkEndorsementMessage(endorsement, RecvMessagePermit::none()));
     }
 
     let core_statements = core_reader.core_statements_for_next_block(block.header()).unwrap();
@@ -566,7 +566,7 @@ fn test_core_statements_for_next_block_contains_no_already_included_execution_re
     for validator in &validators {
         let endorsement = test_chunk_endorsement(&validator, &block, chunk_header);
         core_writer_actor
-            .handle(SpiceChunkEndorsementMessage(endorsement.clone(), RecvMessagePermit::none()));
+            .handle(SpiceChunkEndorsementMessage(endorsement, RecvMessagePermit::none()));
     }
 
     let core_statements = core_reader.core_statements_for_next_block(block.header()).unwrap();
@@ -613,7 +613,7 @@ fn test_core_statements_for_next_block_contains_no_endorsements_for_included_exe
     for validator in validators {
         let endorsement = test_chunk_endorsement(&validator, &block, chunk_header);
         core_writer_actor
-            .handle(SpiceChunkEndorsementMessage(endorsement.clone(), RecvMessagePermit::none()));
+            .handle(SpiceChunkEndorsementMessage(endorsement, RecvMessagePermit::none()));
     }
 
     let core_statements = core_reader.core_statements_for_next_block(block.header()).unwrap();
@@ -799,7 +799,7 @@ fn test_credit_chunk_endorsement_stats_skips_departed_validators() {
     // `departed` was ignored: it touched no slot and caused no panic.
 }
 
-fn run_record_uncertified_chunks_for_block(chain: &mut Chain, block: &Block) {
+pub(super) fn run_record_uncertified_chunks_for_block(chain: &mut Chain, block: &Block) {
     let mut chain_store_update = chain.chain_store.store_update();
     assert!(
         record_uncertified_chunks_for_block(
@@ -809,7 +809,7 @@ fn run_record_uncertified_chunks_for_block(chain: &mut Chain, block: &Block) {
         )
         .is_ok()
     );
-    chain_store_update.commit().unwrap();
+    chain_store_update.commit();
 }
 
 #[test]
@@ -1596,6 +1596,57 @@ fn test_process_block_with_designated_endorsements_split_between_results() {
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_process_block_with_execution_result_for_nonexistent_shard() {
+    let (mut chain, _core_reader) = setup();
+    let genesis = chain.genesis_block();
+    let block = build_block(&mut chain, &genesis, vec![]);
+    process_block(&mut chain, block.clone());
+
+    let mut core_statements = block_certification_core_statements(&block);
+    let invalid_index = core_statements.len();
+    core_statements.push(execution_result_core_statement(*block.hash(), ShardId::new(999)));
+    // Approvals and block merkle root let the block pass header validation as a block received
+    // from the network.
+    let next_height = block.header().height() + 1;
+    let approvals = chain
+        .epoch_manager
+        .get_epoch_block_approvers_ordered(block.hash())
+        .unwrap()
+        .iter()
+        .map(|approver| {
+            let signer = create_test_signer(approver.account_id.as_str());
+            let approval =
+                Approval::new(*block.hash(), block.header().height(), next_height, &signer);
+            Some(Box::new(approval.signature))
+        })
+        .collect();
+    let mut block_merkle_tree =
+        PartialMerkleTree::clone(&chain.chain_store().get_block_merkle_tree(block.hash()).unwrap());
+    let next_block = block_builder(&chain, &block)
+        .spice_core_statements(core_statements)
+        .approvals(approvals)
+        .block_merkle_tree(&mut block_merkle_tree)
+        .build();
+    let result = process_block_sync(
+        &mut chain,
+        next_block.into(),
+        Provenance::NONE,
+        &mut BlockProcessingArtifact::default(),
+    );
+    assert_matches!(
+        result,
+        Err(Error::InvalidSpiceCoreStatements(err)) if matches!(
+            *err,
+            InvalidSpiceCoreStatementsError::InvalidCoreStatement {
+                index,
+                reason: "execution results included without enough corresponding endorsement",
+            } if index == invalid_index
+        )
+    );
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_get_newly_certified_block_execution_results_for_next_block_with_no_certifications() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -2065,7 +2116,7 @@ fn save_chunk_extra_for_block(
     let shard_uid = ShardUId::from_shard_id_and_layout(shard_id, &shard_layout);
     let mut store_update = chain.chain_store.store_update();
     store_update.save_chunk_extra(block.hash(), &shard_uid, Arc::new(chunk_extra));
-    store_update.commit().unwrap();
+    store_update.commit();
 }
 
 fn save_execution_result_for_block(

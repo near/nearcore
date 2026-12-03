@@ -557,6 +557,75 @@ async fn no_shards_not_broadcast() {
     wait_for_host_info(&mut peer2, &info2, &[]).await;
 }
 
+/// Test that PeerManager forwards only the hosts it stored, and that hosts which got no slot
+/// in its cache are neither admitted nor forwarded when they arrive again.
+#[tokio::test]
+async fn full_cache_forwards_only_stored_hosts() {
+    init_test_logger();
+    let mut rng = make_rng(921853233);
+    let rng = &mut rng;
+    let mut clock = time::FakeClock::default();
+    let chain = Arc::new(data::Chain::make(&mut clock, rng, 10));
+    let clock = clock.clock();
+    let clock = &clock;
+
+    let mut pm_config = chain.make_config(rng);
+    pm_config.snapshot_hosts.snapshot_hosts_cache_size = 2;
+    let pm = peer_manager::testonly::start(
+        clock.clone(),
+        near_store::db::TestDB::new(),
+        pm_config,
+        chain.clone(),
+    )
+    .await;
+
+    tracing::info!(target:"test", "connect peers, expect initial sync to be empty");
+    let mut peer1 =
+        pm.start_inbound(chain.clone(), chain.make_config(rng)).await.handshake(clock).await;
+    let empty_sync_msg = peer1.events.recv_until(take_sync_snapshot_msg).await;
+    assert_eq!(empty_sync_msg.hosts, vec![]);
+
+    let mut peer2 =
+        pm.start_inbound(chain.clone(), chain.make_config(rng)).await.handshake(clock).await;
+    let empty_sync_msg = peer2.events.recv_until(take_sync_snapshot_msg).await;
+    assert_eq!(empty_sync_msg.hosts, vec![]);
+
+    let addr = data::make_addr(rng);
+    let make_info = |key: &SecretKey, epoch_height: EpochHeight| {
+        Arc::new(SnapshotHostInfo::new(
+            PeerId::new(key.public_key()),
+            CryptoHash::hash_borsh(epoch_height),
+            epoch_height,
+            vec![ShardId::new(0)],
+            addr,
+            key,
+        ))
+    };
+    let keys = (0..5).map(|_| data::make_secret_key(rng)).collect_vec();
+    let hosts = keys.iter().map(|key| make_info(key, 1)).collect_vec();
+    let msg = PeerMessage::SyncSnapshotHosts(SyncSnapshotHosts { hosts: hosts.clone() });
+    let mut pm_events = pm.events.from_now();
+
+    tracing::info!(target:"test", "send more hosts than the cache has slots for, only the stored ones are forwarded");
+    peer1.send(msg.clone()).await;
+    let got = peer2.events.recv_until(take_sync_snapshot_msg).await;
+    let want = vec![hosts[0].clone(), hosts[1].clone()];
+    assert_eq!(got.hosts.as_set(), want.as_set());
+    pm_events.recv_until(|ev| take_sync_snapshot_msg(ev).filter(|m| m.hosts == hosts)).await;
+
+    tracing::info!(target:"test", "send the same hosts again, then renew a stored host");
+    peer1.send(msg).await;
+    pm_events.recv_until(|ev| take_sync_snapshot_msg(ev).filter(|m| m.hosts == hosts)).await;
+    let renewed = make_info(&keys[0], 2);
+    peer1
+        .send(PeerMessage::SyncSnapshotHosts(SyncSnapshotHosts { hosts: vec![renewed.clone()] }))
+        .await;
+
+    // The renewal is the next host peer2 hears about, so nothing from the repeated message
+    // was forwarded.
+    wait_for_host_info(&mut peer2, &renewed, &[]).await;
+}
+
 /// Test that PeerManager doesn't advertise a snapshot until it knows its own public address.
 #[tokio::test]
 async fn no_public_addr_not_broadcast() {
@@ -611,6 +680,63 @@ async fn no_public_addr_not_broadcast() {
     let addr = **pm.cfg.node_addr.as_ref().unwrap();
     assert_eq!(pm.with_state(|s| async move { *s.my_public_addr.read() }).await, Some(addr));
     let _: () = pm.actor.send_async(snapshot_created()).await.unwrap();
+    let want = SnapshotHostInfo::new(
+        pm.peer_info().id,
+        sync_hash,
+        epoch_height,
+        shards,
+        addr,
+        &pm.cfg.node_key,
+    );
+    wait_for_host_info(&mut peer1, &want, &[]).await;
+}
+
+/// Test that a snapshot created before the public address is known is advertised once the
+/// address is learned, without another `SnapshotCreated`. This happens at startup, when the
+/// client announces the snapshot it already holds before any peer has voted on the address.
+#[tokio::test]
+async fn snapshot_advertised_once_public_addr_known() {
+    init_test_logger();
+    let mut rng = make_rng(921853233);
+    let rng = &mut rng;
+    let mut clock = time::FakeClock::default();
+    let chain = Arc::new(data::Chain::make(&mut clock, rng, 10));
+    let clock = clock.clock();
+    let clock = &clock;
+
+    tracing::info!(target:"test", "create a peer manager without peers, so that it doesn't know its public address");
+    let pm = peer_manager::testonly::start(
+        clock.clone(),
+        near_store::db::TestDB::new(),
+        chain.make_config(rng),
+        chain.clone(),
+    )
+    .await;
+    assert_eq!(pm.with_state(|s| async move { *s.my_public_addr.read() }).await, None);
+
+    tracing::info!(target:"test", "create a snapshot once, before the address is known");
+    let sync_hash = CryptoHash::hash_borsh(rng.r#gen::<u64>());
+    let epoch_height: EpochHeight = rng.r#gen();
+    let shards = vec![ShardId::new(0)];
+    let new_epoch_event = PeerManagerMessageRequest::NetworkRequests(
+        NetworkRequests::SnapshotHostEvent(SnapshotHostEvent::ChainProgressed { epoch_height }),
+    );
+    let snapshot_created =
+        PeerManagerMessageRequest::NetworkRequests(NetworkRequests::SnapshotHostEvent(
+            SnapshotHostEvent::SnapshotCreated { sync_hash, epoch_height, shards: shards.clone() },
+        ));
+    let _: () = pm.actor.send_async(new_epoch_event).await.unwrap();
+    let _: () = pm.actor.send_async(snapshot_created).await.unwrap();
+
+    tracing::info!(target:"test", "connect a peer, the peer manager learns its public address from it");
+    let mut peer1 =
+        pm.start_inbound(chain.clone(), chain.make_config(rng)).await.handshake(clock).await;
+    let empty_sync_msg = peer1.events.recv_until(take_sync_snapshot_msg).await;
+    assert_eq!(empty_sync_msg.hosts, vec![]);
+
+    tracing::info!(target:"test", "expect the snapshot to be advertised with the learned address");
+    // The retry runs on a real timer, so this waits up to `SNAPSHOT_CREATED_RETRY_PERIOD`.
+    let addr = **pm.cfg.node_addr.as_ref().unwrap();
     let want = SnapshotHostInfo::new(
         pm.peer_info().id,
         sync_hash,

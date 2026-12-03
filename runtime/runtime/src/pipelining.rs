@@ -1,4 +1,5 @@
 use crate::cache_warming::{cache_keys_differ, spawn_lazy_cache_warming};
+use crate::contract_code::RuntimeContractIdentifier;
 use crate::contract_preparation::{
     ContractPreparation, prepare_contract_metadata, prepare_function_call,
 };
@@ -35,6 +36,10 @@ pub(crate) struct ReceiptPreparationPipeline {
     /// The task itself may be run in the current thread, a separate thread or forced in any other
     /// way.
     map: BTreeMap<PrepareTaskKey, Arc<PrepareTask>>,
+
+    /// Best-effort cap on unique code bytes submitted to the pipeline during this chunk.
+    /// This is local scheduling policy, not consensus admission.
+    pipeline_submission_budget: PipelineSubmissionBudget,
 
     /// List of Receipt receiver IDs that must not be prepared for this chunk.
     ///
@@ -89,6 +94,41 @@ pub(crate) struct ReceiptPreparationPipeline {
     current_protocol_version: ProtocolVersion,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PreparationSubmission {
+    Skipped,
+    Submitted,
+    BudgetBlocked,
+}
+
+#[derive(Default)]
+struct PipelineSubmissionBudget {
+    submitted_hashes: HashSet<CryptoHash>,
+    submitted_bytes: u64,
+    submission_limit: u64,
+    // Stop on the first rejection, even if a later, smaller contract might fit.
+    // This bounds budget-induced lookahead across all receipt queues in an apply.
+    lookahead_stopped: bool,
+}
+
+impl PipelineSubmissionBudget {
+    fn try_submit(&mut self, hash: CryptoHash, code_len: u64) -> bool {
+        if self.lookahead_stopped {
+            return false;
+        }
+        if self.submitted_hashes.contains(&hash) {
+            return true;
+        }
+        if code_len > self.submission_limit.saturating_sub(self.submitted_bytes) {
+            self.lookahead_stopped = true;
+            return false;
+        }
+        self.submitted_hashes.insert(hash);
+        self.submitted_bytes = self.submitted_bytes.saturating_add(code_len);
+        true
+    }
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PrepareTaskKey {
     receipt_id: CryptoHash,
@@ -99,11 +139,20 @@ struct PrepareTask {
     status: Mutex<PrepareTaskStatus>,
     condvar: Condvar,
     created: Instant,
-    /// Hash of the contract identifier captured at submit time.
+    /// Contract identifier the receiver resolved to at submit time.
     ///
-    /// Defense in depth: if the receiver's code hash unexpectedly changes between
-    /// preparation and execution, the stale prepared artifact is discarded.
-    expected_hash: CryptoHash,
+    /// `get_contract` uses the task only for a call that resolves to the same
+    /// identifier. Equal code hashes are not enough. The pool thread reads
+    /// the code by hash as soon as the task is submitted. If the receiver
+    /// switches within the chunk to another identifier, and a deploy later
+    /// in the chunk puts the same bytes under it, the hashes match but the
+    /// read ran before the deploy. A chunk validator has that code only from
+    /// the deploy: `record_contract_call` announces no code that the
+    /// pre-chunk trie lacks under the call's identifier. So on a validator
+    /// whose compiled contract cache lacks the code, the read fails, and the
+    /// failure is stored in the task. Rejecting the task prepares the call
+    /// inline, after the deploy.
+    identifier: RuntimeContractIdentifier,
 }
 
 enum PrepareTaskStatus {
@@ -138,6 +187,17 @@ impl ReceiptPreparationPipeline {
             map: Default::default(),
             block_accounts: Default::default(),
             block_global_contracts: Default::default(),
+            pipeline_submission_budget: PipelineSubmissionBudget {
+                // This local submission cap is separate from consensus
+                // admission and we could choose a completely different number
+                // here. But we use the same value as
+                // `max_cold_contract_bytes_per_chunk` here, aiming for a
+                // worst-case 1:2 ratio for used:unused pipeline work.
+                // TODO(async-compilation): measure lookahead and tune the
+                // number. especially since it includes hot contract code
+                submission_limit: config.max_cold_contract_bytes_per_chunk,
+                ..Default::default()
+            },
             config,
             next_wasm_config,
             contract_cache,
@@ -156,25 +216,34 @@ impl ReceiptPreparationPipeline {
     /// applying a chunk ran out of gas or compute cost,) this work would eventually get lost, so
     /// for the most part it is best to submit work with limited look-ahead.
     ///
-    /// Returns `true` if the receipt is interesting and that pipelining has acted on it in some
-    /// way. Currently `true` is returned for any receipts containing `Action::DeployContract` (in
-    /// which case no further processing for the receiver account will be done), and
-    /// `Action::FunctionCall` (provided the account has not been blocked.)
+    /// Returns `Submitted` if pipelining acted on the receipt, including blocking an account
+    /// whose code identity may change. `Skipped` allows lookahead to continue. `BudgetBlocked`
+    /// stops all further speculative lookahead for this apply. Demand preparation is unaffected.
     ///
     /// This uses non-view gas accounting. View calls bypass this pipeline entirely.
-    pub(crate) fn submit(&mut self, receipt: &Receipt, state_update: &TrieUpdate) -> bool {
+    pub(crate) fn submit(
+        &mut self,
+        receipt: &Receipt,
+        state_update: &TrieUpdate,
+    ) -> PreparationSubmission {
+        if self.lookahead_stopped() {
+            return PreparationSubmission::BudgetBlocked;
+        }
         let account_id = receipt.receiver_id();
         if self.block_accounts.contains(account_id) {
-            return false;
+            return PreparationSubmission::Skipped;
         }
         let actions = match receipt.receipt() {
             ReceiptEnum::Action(a) | ReceiptEnum::PromiseYield(a) => &a.actions,
             ReceiptEnum::ActionV2(a) | ReceiptEnum::PromiseYieldV2(a) => &a.actions,
+            ReceiptEnum::ActionV3(a) | ReceiptEnum::PromiseYieldV3(a) => &a.actions,
             ReceiptEnum::GlobalContractDistribution(global_contract_data) => {
                 self.block_global_contracts.insert(global_contract_data.id().clone());
-                return false;
+                return PreparationSubmission::Skipped;
             }
-            ReceiptEnum::Data(_) | ReceiptEnum::PromiseResume(_) => return false,
+            ReceiptEnum::Data(_) | ReceiptEnum::PromiseResume(_) => {
+                return PreparationSubmission::Skipped;
+            }
         };
         let mut any_function_calls = false;
         let mut account = None;
@@ -196,7 +265,8 @@ impl ReceiptPreparationPipeline {
                     // FIXME: instead of blocking these accounts, move the handling of
                     // code-identity-changing actions into here, so that the necessary data
                     // dependencies can be established.
-                    return self.block_accounts.insert(account_id);
+                    self.block_accounts.insert(account_id);
+                    return PreparationSubmission::Submitted;
                 }
                 Action::FunctionCall(function_call) => {
                     let account = if let Some(account) = &account {
@@ -251,6 +321,23 @@ impl ReceiptPreparationPipeline {
                         // Storage failures and early aborts are handled by demand preparation.
                         continue;
                     };
+                    let Ok(code_len) = code_ext.identifier.resolve_code_len(
+                        state_update,
+                        AccessOptions::NO_SIDE_EFFECTS,
+                        &self.chain_id,
+                        self.current_protocol_version,
+                    ) else {
+                        // Demand preparation handles storage failures.
+                        continue;
+                    };
+                    // Count all submitted code conservatively, even local cache hits. Never
+                    // refund completed work or mutate consensus admission during lookahead.
+                    if !self
+                        .pipeline_submission_budget
+                        .try_submit(code_ext.identifier.hash(), code_len.unwrap_or(0))
+                    {
+                        return PreparationSubmission::BudgetBlocked;
+                    }
                     // Reuse successfully prepared metadata for optional next-epoch warming.
                     // Loading-gas affordability filters scheduling, warming itself is not
                     // charged to the receipt and does not affect its execution outcome.
@@ -269,25 +356,26 @@ impl ReceiptPreparationPipeline {
                     let method_name = function_call.method_name.clone();
                     let status = Mutex::new(PrepareTaskStatus::Pending);
                     let created = Instant::now();
-                    let expected_hash = code_ext.identifier.hash();
                     let task = Arc::new(PrepareTask {
                         status,
                         condvar: Condvar::new(),
                         created,
-                        expected_hash,
+                        identifier: code_ext.identifier.clone(),
                     });
                     self.map.insert(key, Arc::clone(&task));
                     PIPELINING_ACTIONS_SUBMITTED.inc_by(1);
                     let shard_id = self.shard_id;
                     let priority = self.priority;
                     contract_compilation_pool().spawn_boxed(Box::new(move || {
-                        let task_status = {
+                        {
+                            // Only claim a task nobody has started. Overwriting any other status
+                            // would lose a result or a wakeup of the thread waiting for it.
                             let mut status = task.status.lock();
-                            std::mem::replace(&mut *status, PrepareTaskStatus::Working)
-                        };
-                        let PrepareTaskStatus::Pending = task_status else {
-                            return;
-                        };
+                            let PrepareTaskStatus::Pending = *status else {
+                                return;
+                            };
+                            *status = PrepareTaskStatus::Working;
+                        }
                         PIPELINING_ACTIONS_TASK_DELAY_TIME
                             .inc_by(task.created.elapsed().as_secs_f64());
                         let start = Instant::now();
@@ -319,7 +407,15 @@ impl ReceiptPreparationPipeline {
                 | Action::WithdrawFromGasKey(_) => {}
             }
         }
-        return any_function_calls;
+        if any_function_calls {
+            PreparationSubmission::Submitted
+        } else {
+            PreparationSubmission::Skipped
+        }
+    }
+
+    pub(crate) fn lookahead_stopped(&self) -> bool {
+        self.pipeline_submission_budget.lookahead_stopped
     }
 
     /// Prepare contract metadata using this pipeline's configuration and storage.
@@ -339,7 +435,8 @@ impl ReceiptPreparationPipeline {
             account_id,
             account,
             state_update,
-            function_call,
+            &function_call.method_name,
+            function_call.gas,
             // TODO(ecc): Make speculative preparation work for ECC
             &ExecutionMode::Internal,
             access,
@@ -372,6 +469,10 @@ impl ReceiptPreparationPipeline {
                 .actions
                 .get(action_index)
                 .expect("indexing receipt actions by an action_index failed!"),
+            ReceiptEnum::ActionV3(r) | ReceiptEnum::PromiseYieldV3(r) => r
+                .actions
+                .get(action_index)
+                .expect("indexing receipt actions by an action_index failed!"),
             ReceiptEnum::GlobalContractDistribution(_)
             | ReceiptEnum::Data(_)
             | ReceiptEnum::PromiseResume(_) => {
@@ -384,10 +485,7 @@ impl ReceiptPreparationPipeline {
         let key = PrepareTaskKey { receipt_id: receipt.get_hash(), action_index };
         // The receipt hash and action index already identify the prepaid gas budget.
         // The caller handles early aborts, including absent code, before this path.
-        let Some(task) = self.map.get(&key).filter(|t| {
-            // Identical code hashes imply identical source bytes and length.
-            t.expected_hash == code_ext.identifier.hash()
-        }) else {
+        let Some(task) = self.map.get(&key).filter(|t| t.identifier == code_ext.identifier) else {
             let start = Instant::now();
             if !self.block_accounts.contains(account_id) {
                 tracing::debug!(
@@ -458,5 +556,44 @@ impl ReceiptPreparationPipeline {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PipelineSubmissionBudget;
+    use near_primitives::hash::CryptoHash;
+
+    #[test]
+    fn pipeline_submission_budget_counts_unique_code_and_rejects_without_reserving() {
+        let mut budget = PipelineSubmissionBudget { submission_limit: 10, ..Default::default() };
+        let first = CryptoHash([1; 32]);
+        let second = CryptoHash([2; 32]);
+        let third = CryptoHash([3; 32]);
+        assert!(budget.try_submit(first, 6), "first receipt must be admitted");
+        assert!(budget.try_submit(first, 6), "duplicate admission should not be rejected");
+        assert!(!budget.try_submit(second, 5), "breached budget must be rejected");
+        assert_eq!(budget.submitted_bytes, 6);
+        assert!(!budget.submitted_hashes.contains(&second));
+        assert!(!budget.try_submit(third, 4), "lookahead must remain stopped after rejection");
+        assert_eq!(budget.submitted_bytes, 6);
+        assert!(!budget.try_submit(first, 6), "duplicates after rejection must be denied");
+        assert!(!budget.try_submit(second, 5), "later submissions must remain rejected");
+        assert!(budget.lookahead_stopped);
+    }
+
+    #[test]
+    fn pipeline_submission_budget_handles_zero_and_max_limits() {
+        let first = CryptoHash([1; 32]);
+        let second = CryptoHash([2; 32]);
+        let mut budget = PipelineSubmissionBudget::default();
+        assert!(!budget.try_submit(first, 1));
+        assert!(!budget.try_submit(second, 0));
+
+        let mut budget =
+            PipelineSubmissionBudget { submission_limit: u64::MAX, ..Default::default() };
+        assert!(budget.try_submit(first, u64::MAX));
+        assert!(!budget.try_submit(second, 1));
+        assert_eq!(budget.submitted_bytes, u64::MAX);
     }
 }

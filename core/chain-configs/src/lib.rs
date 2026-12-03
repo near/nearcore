@@ -10,14 +10,15 @@ pub mod test_utils;
 mod updatable_config;
 
 pub use client_config::{
-    BLOCK_HORIZON, ChunkDistributionNetworkConfig, ChunkDistributionUris, ClientConfig,
-    CloudArchivalReaderConfig, CloudArchivalWriterConfig, DEFAULT_GC_NUM_EPOCHS_TO_KEEP,
-    DEFAULT_STATE_PARTS_COMPRESSION_LEVEL, DumpConfig, EpochSyncConfig, ExternalStorageLocation,
-    GCConfig, InterruptHandle, LogSummaryStyle, MIN_GC_NUM_EPOCHS_TO_KEEP,
-    ProtocolVersionCheckConfig, ReshardingConfig, ReshardingHandle, StateSyncConfig,
-    SyncConcurrency, SyncConfig, TrackedShardsConfig, default_archival_writer_polling_interval,
-    default_block_request_timeout, default_chunk_validation_threads, default_chunk_wait_mult,
-    default_chunks_cache_height_horizon, default_enable_early_prepare_transactions,
+    AdversarialMode, BLOCK_HORIZON, ChunkDistributionNetworkConfig, ChunkDistributionUris,
+    ClientConfig, CloudArchivalReaderConfig, CloudArchivalWriterConfig,
+    DEFAULT_GC_NUM_EPOCHS_TO_KEEP, DEFAULT_STATE_PARTS_COMPRESSION_LEVEL, DumpConfig,
+    EpochSyncConfig, ExternalStorageLocation, GCConfig, InterruptHandle, LogSummaryStyle,
+    MIN_GC_NUM_EPOCHS_TO_KEEP, ProtocolVersionCheckConfig, ReshardingConfig, ReshardingHandle,
+    StateSyncConfig, SyncConcurrency, SyncConfig, TrackedShardsConfig,
+    default_archival_writer_polling_interval, default_block_request_timeout,
+    default_chunk_validation_threads, default_chunk_wait_mult, default_chunks_cache_height_horizon,
+    default_ecc_pool_size_share, default_ecc_time_share, default_enable_early_prepare_transactions,
     default_enable_multiline_logging, default_epoch_sync,
     default_header_sync_expected_height_per_second, default_header_sync_initial_timeout,
     default_header_sync_progress_timeout, default_header_sync_stall_ban_timeout,

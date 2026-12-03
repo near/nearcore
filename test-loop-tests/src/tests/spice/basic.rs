@@ -1,6 +1,6 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
-use crate::setup::peer_manager_actor::HandlerResult;
+use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::utils::account::{
     create_account_id, create_account_ids, create_validators_spec, validators_spec_clients,
 };
@@ -308,7 +308,7 @@ fn setup_spice_env_with_execution_delay() -> (TestLoopEnv, AccountId) {
     let clients = validators_spec_clients(&validators_spec);
 
     let producer_account = clients[0].clone();
-    let mut env = TestLoopBuilder::new().validators_spec(validators_spec).delay_warmup().build();
+    let env = TestLoopBuilder::new().validators_spec(validators_spec).delay_warmup().build();
 
     let execution_delay = 4;
     env.delay_endorsements_propagation(execution_delay);
@@ -459,7 +459,7 @@ fn test_restart_producer_node() {
         shard_layout.account_id_to_shard_id(&receiver)
     );
 
-    let mut env = TestLoopBuilder::new()
+    let env = TestLoopBuilder::new()
         .validators(num_producers, num_validators)
         .shard_layout(shard_layout.clone())
         .add_user_account(&sender, Balance::from_near(10))
@@ -509,9 +509,9 @@ fn test_restart_producer_node() {
     assert_eq!(view_account_result.amount, Balance::from_near(1));
 }
 
-/// After `add_node`, call `delay_endorsements_propagation` again so the new
-/// peer manager actor picks up the endorsement-delay handler. Installation is
-/// tracked per node identifier, so existing nodes aren't instrumented twice.
+/// After `add_node`, call `delay_endorsements_propagation` again so the new node's account
+/// gets its endorsement-delay rule. Rules are tracked per account, so existing nodes aren't
+/// instrumented twice, and a restarted node keeps the rule of its account.
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_delay_endorsements_propagation_instruments_added_node() {
@@ -519,28 +519,26 @@ fn test_spice_delay_endorsements_propagation_instruments_added_node() {
 
     let validators_spec = create_validators_spec(2, 0);
     let clients = validators_spec_clients(&validators_spec);
-    let mut env = TestLoopBuilder::new().validators_spec(validators_spec).delay_warmup().build();
+    let env = TestLoopBuilder::new().validators_spec(validators_spec).delay_warmup().build();
 
     env.delay_endorsements_propagation(2);
     let mut env = env.warmup();
     env.node_runner(0).run_until_head_height(5);
 
-    let delay_state = env.shared_state.spice_endorsement_delay.clone();
-    let original_identifier = env.get_node_data_by_account_id(&clients[0]).identifier.clone();
-    assert!(delay_state.lock().installed_for.contains(&original_identifier));
+    let has_rule = |env: &TestLoopEnv, account: &AccountId| {
+        get_node_data(&env.node_datas, account).endorsement_delay().rule.get().is_some()
+    };
+    assert!(has_rule(&env, &clients[0]));
 
     let new_account = create_account_id("new_node");
     let new_identifier = "new_node";
     let node_state = env.node_state_builder().account_id(&new_account).build();
     env.add_node(new_identifier, node_state);
-    assert!(!delay_state.lock().installed_for.contains(new_identifier));
+    assert!(!has_rule(&env, &new_account));
 
-    // Re-run to pick up the new peer; existing identifiers are not
-    // re-registered (idempotent).
+    // Re-run to cover the new account; the accounts covered before keep their one rule.
     env.delay_endorsements_propagation(2);
-    let installed_now = delay_state.lock().installed_for.clone();
-    assert!(installed_now.contains(new_identifier));
-    assert!(installed_now.contains(&original_identifier));
+    assert!(has_rule(&env, &new_account));
 
     // Chain keeps progressing.
     env.node_runner(0).run_for_number_of_blocks(5);
@@ -557,7 +555,7 @@ fn test_restart_validator_node() {
     let sender = create_account_id("sender");
     let receiver = create_account_id("receiver");
 
-    let mut env = TestLoopBuilder::new()
+    let env = TestLoopBuilder::new()
         .validators(num_producers, num_validators)
         .add_user_account(&sender, Balance::from_near(10))
         .add_user_account(&receiver, Balance::from_near(0))
@@ -700,10 +698,9 @@ fn test_spice_chain_with_missing_chunks() {
             if sent_txs.len() < accounts.len() {
                 return false;
             }
-            let client = node.client();
             for tx_hash in sent_txs.iter() {
                 if !finalized_txs.contains(tx_hash)
-                    && client.chain.get_final_transaction_result(tx_hash).is_ok()
+                    && node.get_final_transaction_result(tx_hash).is_ok()
                 {
                     finalized_txs.insert(*tx_hash);
                 }
@@ -771,27 +768,28 @@ fn test_spice_validator_only_does_not_distribute_witness_and_receipts() {
     let num_producers = 2;
     let num_validators = 2;
 
-    let mut env = TestLoopBuilder::new()
+    let env = TestLoopBuilder::new()
         .validators(num_producers, num_validators)
         .num_shards(2)
         .delay_warmup()
         .build();
 
-    // Register override handlers on validator-only nodes to track any
+    // Add observing rules on validator-only nodes to track any
     // SpicePartialData messages they attempt to send. These messages are the
     // downstream network effect of handling SpiceDistributorOutgoingReceipts
     // and SpiceDistributorStateWitness, so their absence proves no distribution
     // happened.
     let spice_data_sent_count = Arc::new(AtomicUsize::new(0));
     for i in num_producers..env.node_datas.len() {
-        let node_data = &env.node_datas[i];
         let counter = spice_data_sent_count.clone();
-        node_data.register_override_handler(&mut env.test_loop.data, move |request| {
-            if matches!(&request, NetworkRequests::SpicePartialData { .. }) {
+        env.node_network(i).observe_messages(
+            NetworkRequestsMatcher::new(|request| {
+                matches!(request, NetworkRequests::SpicePartialData { .. })
+            }),
+            move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
-            }
-            HandlerResult::Unhandled(request)
-        });
+            },
+        );
     }
 
     let mut env = env.warmup();
@@ -817,24 +815,25 @@ fn test_spice_validator_only_sends_endorsements() {
     let num_producers = 2;
     let num_validators = 2;
 
-    let mut env = TestLoopBuilder::new()
+    let env = TestLoopBuilder::new()
         .validators(num_producers, num_validators)
         .num_shards(2)
         .delay_warmup()
         .build();
 
-    // Register override handlers on validator-only nodes to count outgoing
+    // Add observing rules on validator-only nodes to count outgoing
     // SpiceChunkEndorsement messages.
     let endorsement_count = Arc::new(AtomicUsize::new(0));
     for i in num_producers..env.node_datas.len() {
-        let node_data = &env.node_datas[i];
         let counter = endorsement_count.clone();
-        node_data.register_override_handler(&mut env.test_loop.data, move |request| {
-            if matches!(&request, NetworkRequests::SpiceChunkEndorsement(..)) {
+        env.node_network(i).observe_messages(
+            NetworkRequestsMatcher::new(|request| {
+                matches!(request, NetworkRequests::SpiceChunkEndorsement(..))
+            }),
+            move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
-            }
-            HandlerResult::Unhandled(request)
-        });
+            },
+        );
     }
 
     let mut env = env.warmup();
@@ -884,8 +883,11 @@ fn schedule_send_money_txs(
                     anchor_hash,
                 );
                 sent_txs.lock().insert(tx.get_hash());
-                let process_tx_request =
-                    ProcessTxRequest { transaction: tx, is_forwarded: false, check_only: false };
+                let process_tx_request = ProcessTxRequest {
+                    transaction: tx.into(),
+                    is_forwarded: false,
+                    check_only: false,
+                };
                 node_data[i % clients.len()].rpc_handler_sender.send(process_tx_request);
             },
         );
@@ -1006,7 +1008,7 @@ fn test_spice_block_rejected_on_chunk_execution_root_mismatch() {
 fn test_spice_chunk_certifying_block_index() {
     init_test_logger();
 
-    let mut env = TestLoopBuilder::new().validators(2, 0).delay_warmup().build();
+    let env = TestLoopBuilder::new().validators(2, 0).delay_warmup().build();
     // Certification lags consensus, so at the final head older chunks are
     // certified by final blocks while recent ones are not certified yet.
     env.delay_endorsements_propagation(4);
@@ -1048,4 +1050,22 @@ fn test_spice_chunk_certifying_block_index() {
         let expected = certified_by_final.get(chunk_id).copied();
         assert_eq!(chain_store.get_chunk_certifying_block(chunk_id), expected);
     }
+}
+
+/// Endorsements of blocks processed before the handler was installed are already overdue, so
+/// installing the delay on a running chain does not hold them forever.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_delay_endorsements_propagation_installed_on_a_running_chain_keeps_certifying() {
+    init_test_logger();
+
+    let mut env = TestLoopBuilder::new().validators(4, 2).build();
+
+    env.delay_endorsements_propagation(4);
+    let certified = env.node(0).last_certified_block_header().height();
+
+    env.node_runner(0).run_for_number_of_blocks(12);
+
+    let certified_after = env.node(0).last_certified_block_header().height();
+    assert!(certified_after >= certified + 4, "certification stalled at {certified_after}");
 }

@@ -587,23 +587,6 @@ impl Database for RocksDB {
     fn deserialized_column_cache(&self) -> Arc<deserialized_column::Cache> {
         Arc::clone(&self.cache)
     }
-
-    fn ingest_external_sst_files(
-        &self,
-        col: DBCol,
-        paths: &[PathBuf],
-        move_files: bool,
-    ) -> anyhow::Result<()> {
-        let cf = self.cf_handle(col);
-        let mut opts = ::rocksdb::IngestExternalFileOptions::default();
-        opts.set_move_files(move_files);
-        // Required when ingesting SST files from a live DB (non-zero sequence numbers).
-        // cspell:ignore seqno
-        opts.set_allow_global_seqno(true);
-        self.db
-            .ingest_external_file_cf_opts(&cf, &opts, paths.to_vec())
-            .with_context(|| format!("failed to ingest SST files into {col:?}"))
-    }
 }
 
 /// Logs the `CURRENT` pointer and the `MANIFEST` it references after
@@ -784,7 +767,11 @@ fn rocksdb_column_options(col: DBCol, store_config: &StoreConfig, temp: Temperat
     opts.set_block_based_table_factory(&rocksdb_block_based_options(store_config, col));
 
     if temp == Temperature::Hot && col.is_rc() {
-        opts.set_merge_operator("refcount merge", RocksDB::refcount_merge, RocksDB::refcount_merge);
+        let merge =
+            move |key: &[u8], existing: Option<&[u8]>, operands: &::rocksdb::MergeOperands| {
+                RocksDB::refcount_merge(col, key, existing, operands)
+            };
+        opts.set_merge_operator("refcount merge", merge, merge);
         opts.set_compaction_filter("empty value filter", RocksDB::empty_value_compaction_filter);
     }
 
@@ -924,11 +911,12 @@ impl RocksDB {
     /// Merge adds refcounts, zero refcount becomes empty value.
     /// Empty values get filtered by get methods, and removed by compaction.
     pub(crate) fn refcount_merge(
+        col: DBCol,
         _new_key: &[u8],
         existing: Option<&[u8]>,
         operands: &::rocksdb::MergeOperands,
     ) -> Option<Vec<u8>> {
-        Some(refcount::refcount_merge(existing, operands))
+        Some(refcount::refcount_merge(col, existing, operands))
     }
 
     /// Compaction filter for DBCol::State

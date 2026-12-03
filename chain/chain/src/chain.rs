@@ -20,7 +20,11 @@ use crate::signature_verification::{
     verify_block_header_signature_with_epoch_manager, verify_block_vrf,
     verify_chunk_header_signature_by_hash,
 };
-use crate::spice::core::SpiceCoreReader;
+use crate::spice::boundary::write_boundary_uncertified_chunks;
+use crate::spice::core::{
+    SpiceCoreReader, record_uncertified_chunks_by_advancing,
+    record_uncertified_chunks_by_replaying_certification_window,
+};
 use crate::state_snapshot_actor::{SnapshotCallbacks, request_state_snapshot};
 use crate::state_sync::ChainStateSyncAdapter;
 use crate::stateless_validation::chunk_endorsement::{
@@ -84,10 +88,7 @@ use near_primitives::state_sync::{ReceiptProofResponse, ShardStateSyncResponseHe
 use near_primitives::stateless_validation::state_witness::{
     ChunkStateWitness, ChunkStateWitnessSize,
 };
-use near_primitives::transaction::{
-    ExecutionOutcomeWithIdAndProof, SignedTransaction, TransactionEnvelope,
-};
-#[cfg(feature = "test_features")]
+use near_primitives::transaction::{SignedTransaction, TransactionEnvelope};
 use near_primitives::types::Gas;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{
@@ -95,11 +96,7 @@ use near_primitives::types::{
 };
 use near_primitives::utils::MaybeValidated;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
-use near_primitives::views::{
-    BlockStatusView, DroppedReason, ExecutionOutcomeWithIdView, ExecutionStatusView,
-    FinalExecutionOutcomeView, FinalExecutionOutcomeWithReceiptView, FinalExecutionStatus,
-    LightClientBlockView, SignedTransactionView,
-};
+use near_primitives::views::{BlockStatusView, DroppedReason, LightClientBlockView};
 use near_runtime::{PostState, PostStateReadyCallback, SignedValidPeriodTransactions};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
@@ -324,7 +321,7 @@ pub struct Chain {
     /// Determines whether client should exit if the protocol version is not supported
     /// in the next or next next epoch.
     protocol_version_check: ProtocolVersionCheckConfig,
-    /// Used to receive `PostStateReady` messages from the runtime.
+    /// Used to receive `PostStateReadyMessage` messages from the runtime.
     on_post_state_ready_sender: Option<PostStateReadySender>,
     #[cfg(feature = "test_features")]
     pub test_paused_blocks: crate::block_processing_utils::TestPausedBlocks,
@@ -332,6 +329,9 @@ pub struct Chain {
     /// need a node-scoped signal instead of the process-global metric.
     #[cfg(feature = "test_features")]
     pub failed_optimistic_block_applies: std::sync::atomic::AtomicU64,
+    /// Subset of `failed_optimistic_block_applies` whose error is `Error::InvalidReceipt`.
+    #[cfg(feature = "test_features")]
+    pub invalid_receipt_optimistic_block_applies: std::sync::atomic::AtomicU64,
     #[cfg(feature = "test_features")]
     pub adv_corrupt_state_sync_chunk_extra: bool,
 }
@@ -476,6 +476,8 @@ impl Chain {
             #[cfg(feature = "test_features")]
             failed_optimistic_block_applies: Default::default(),
             #[cfg(feature = "test_features")]
+            invalid_receipt_optimistic_block_applies: Default::default(),
+            #[cfg(feature = "test_features")]
             adv_corrupt_state_sync_chunk_extra: false,
         })
     }
@@ -538,7 +540,7 @@ impl Chain {
                     // Reset header head and "sync" head to be consistent with current block head.
                     let mut store_update = chain_store.store_update();
                     store_update.save_header_head(&block_head)?;
-                    store_update.commit()?;
+                    store_update.commit();
                     header_head = block_head.clone();
                 }
 
@@ -663,11 +665,12 @@ impl Chain {
             #[cfg(feature = "test_features")]
             failed_optimistic_block_applies: Default::default(),
             #[cfg(feature = "test_features")]
+            invalid_receipt_optimistic_block_applies: Default::default(),
+            #[cfg(feature = "test_features")]
             adv_corrupt_state_sync_chunk_extra: false,
         })
     }
 
-    #[cfg(feature = "test_features")]
     pub fn adv_disable_doomslug(&mut self) {
         self.doomslug_threshold_mode = DoomslugThresholdMode::NoApprovals
     }
@@ -721,9 +724,9 @@ impl Chain {
         create_light_client_block_view(&final_block_header, chain_store, Some(next_block_producers))
     }
 
-    pub fn save_block(&mut self, block: MaybeValidated<Arc<Block>>) -> Result<(), Error> {
+    pub fn save_block(&mut self, block: MaybeValidated<Arc<Block>>) {
         if self.chain_store.get_block(block.hash()).is_ok() {
-            return Ok(());
+            return;
         }
         let mut chain_store_update = ChainStoreUpdate::new(&mut self.chain_store);
 
@@ -731,21 +734,19 @@ impl Chain {
         // We don't need to increase refcount for `prev_hash` at this point
         // because this is the block before State Sync.
 
-        chain_store_update.commit()?;
-        Ok(())
+        chain_store_update.commit();
     }
 
     fn save_block_hash_processed(&mut self, block_hash: CryptoHash) {
         self.processed_hashes.put(block_hash, ());
     }
 
-    fn save_block_height_processed(&mut self, block_height: BlockHeight) -> Result<(), Error> {
+    fn save_block_height_processed(&mut self, block_height: BlockHeight) {
         let mut chain_store_update = ChainStoreUpdate::new(&mut self.chain_store);
         if !chain_store_update.is_height_processed(block_height) {
             chain_store_update.save_block_height_processed(block_height);
         }
-        chain_store_update.commit()?;
-        Ok(())
+        chain_store_update.commit();
     }
 
     fn maybe_mark_block_invalid(&mut self, block_hash: CryptoHash, error: &Error) {
@@ -783,6 +784,12 @@ impl Chain {
         block: &Block,
     ) -> Result<(), Error> {
         let epoch_id = block.header().epoch_id();
+        let protocol_version = epoch_manager.get_epoch_protocol_version(epoch_id)?;
+        if ProtocolFeature::RejectBlockChallenges.enabled(protocol_version)
+            && block.challenges_present()
+        {
+            return Err(Error::InvalidChallenge);
+        }
         let shard_layout = epoch_manager.get_shard_layout(&epoch_id)?;
 
         for (shard_index, chunk_header) in block.chunks().iter().enumerate() {
@@ -929,7 +936,7 @@ impl Chain {
         }
         let spice_epoch = ProtocolFeature::Spice.enabled(epoch_protocol_version);
         if spice_epoch != header.is_spice() {
-            tracing::warn!(
+            tracing::debug!(
                 target: "chain",
                 %spice_epoch,
                 header_is_spice = %header.is_spice(),
@@ -943,7 +950,7 @@ impl Chain {
         if ProtocolFeature::RejectBlockHeaderV7BeforeSpice.enabled(epoch_protocol_version)
             && matches!(header, BlockHeader::BlockHeaderV7(_))
         {
-            tracing::warn!(
+            tracing::debug!(
                 target: "chain",
                 %epoch_protocol_version,
                 "block header v7 is not valid in this epoch"
@@ -1064,7 +1071,7 @@ impl Chain {
     /// based on this. We will update these once we get the block back after
     /// requesting it.
     pub fn process_block_header(&self, header: &BlockHeader) -> Result<(), Error> {
-        tracing::debug!(target: "chain", block_hash=?header.hash(), height=header.height(), "process_block_header");
+        tracing::trace!(target: "chain", block_hash=?header.hash(), height=header.height(), "process_block_header");
 
         if let BlockKnowledge::Known(err) = self.check_block_known(header.hash()) {
             return Err(Error::BlockKnown(err));
@@ -1258,7 +1265,7 @@ impl Chain {
     ///              use this sender as a way to receive notifications when apply chunks are done
     ///              so it can call postprocess_ready_blocks.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(?provenance, height=block.header().height())
@@ -1268,7 +1275,7 @@ impl Chain {
         block: MaybeValidated<Arc<Block>>,
         provenance: Provenance,
         block_processing_artifacts: &mut BlockProcessingArtifact,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) -> Result<(), Error> {
         let block_height = block.header().height();
         let block_received_time = self.clock.now();
@@ -1290,18 +1297,15 @@ impl Chain {
         // Save the block as processed even if it failed. This is used to filter out the
         // incoming blocks that are not requested but already processed.
         self.save_block_hash_processed(hash);
-        if let Err(e) = self.save_block_height_processed(block_height) {
-            tracing::warn!(target: "chain", %block_height, ?e, "failed to save processed height");
-        }
+        self.save_block_height_processed(block_height);
 
         res
     }
 
-    /// Preprocess an optimistic block.
     pub fn preprocess_optimistic_block(
         &mut self,
         block: OptimisticBlock,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) {
         // Validate the optimistic block.
         // Discard the block if it is old or not created by the right producer.
@@ -1317,7 +1321,7 @@ impl Chain {
 
     pub fn maybe_process_optimistic_block(
         &mut self,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) {
         let Some((block, chunks)) = self.optimistic_block_chunks.take_latest_ready_block() else {
             return;
@@ -1329,7 +1333,7 @@ impl Chain {
         self.blocks_delay_tracker.record_optimistic_block_ready(block_height);
         if self.is_height_processed(block_height) {
             metrics::NUM_DROPPED_OPTIMISTIC_BLOCKS_BECAUSE_OF_PROCESSED_HEIGHT.inc();
-            tracing::debug!(
+            tracing::trace!(
                 target: "chain", prev_block_hash = ?prev_block_hash,
                 hash = ?block_hash, height = block_height,
                 "dropping optimistic block, the height was already processed"
@@ -1339,7 +1343,7 @@ impl Chain {
 
         match self.process_optimistic_block(block, chunks, apply_chunks_done_sender) {
             Ok(()) => {
-                tracing::debug!(
+                tracing::trace!(
                     target: "chain", prev_block_hash = ?prev_block_hash,
                     hash = ?block_hash, height = block_height,
                     "processed optimistic block"
@@ -1347,7 +1351,7 @@ impl Chain {
             }
             Err(err) => {
                 metrics::NUM_FAILED_OPTIMISTIC_BLOCKS.inc();
-                tracing::warn!(
+                tracing::debug!(
                     target: "chain", err = ?err,
                     prev_block_hash = ?prev_block_hash,
                     hash = ?block_hash, height = block_height,
@@ -1358,7 +1362,7 @@ impl Chain {
     }
 
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(
@@ -1372,7 +1376,7 @@ impl Chain {
         &mut self,
         block: OptimisticBlock,
         chunk_headers: Vec<ShardChunkHeader>,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) -> Result<(), Error> {
         let block_height = block.height();
         let prev_block_hash = *block.prev_block_hash();
@@ -1404,6 +1408,8 @@ impl Chain {
                 block_type: BlockType::Optimistic,
                 height: block_height,
                 prev_block_hash: *block.prev_block_hash(),
+                prev_block_height: prev_block.header().height(),
+                prev_block_timestamp: prev_block.header().raw_timestamp(),
                 block_timestamp: block.block_timestamp(),
                 gas_price: prev_block.header().next_gas_price(),
                 random_seed: *block.random_value(),
@@ -1430,9 +1436,9 @@ impl Chain {
                 &prev_block,
                 prev_chunk_header,
                 if is_caught_up {
-                    ApplyChunksMode::IsCaughtUp
+                    ApplyChunksMode::IncludeCatchupShards
                 } else {
-                    ApplyChunksMode::NotCaughtUp
+                    ApplyChunksMode::ExcludeCatchupShards
                 },
                 incoming_receipts,
                 storage_context,
@@ -1476,11 +1482,11 @@ impl Chain {
     /// If there are no blocks that are ready to be postprocessed, it returns immediately
     /// with an empty list. Even if there are blocks being processed, it does not wait
     /// for these blocks to be ready.
-    #[instrument(level = "debug", target = "chain", skip_all)]
+    #[instrument(level = "trace", target = "chain", skip_all)]
     pub fn postprocess_ready_blocks(
         &mut self,
         block_processing_artifacts: &mut BlockProcessingArtifact,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) -> (Vec<AcceptedBlock>, HashMap<CryptoHash, Error>) {
         let mut accepted_blocks = vec![];
         let mut errors = HashMap::new();
@@ -1526,11 +1532,10 @@ impl Chain {
 
     /// Processes headers and adds them to store for syncing.
     pub fn sync_block_headers(&mut self, mut headers: Vec<Arc<BlockHeader>>) -> Result<(), Error> {
-        // Sort headers by heights.
         headers.sort_by_key(|left| left.height());
 
         if let (Some(first_header), Some(last_header)) = (headers.first(), headers.last()) {
-            tracing::info!(
+            tracing::trace!(
                 target: "chain",
                 num_headers = headers.len(),
                 first_hash = ?first_header.hash(),
@@ -1577,24 +1582,16 @@ impl Chain {
                 *header.random_value(),
             )?;
             chain_store_update.merge(epoch_manager_update.store_update.into());
-            chain_store_update.commit()?;
+
+            if header.height() > chain_store_update.header_head()?.height {
+                let tip = Tip::from_header(header);
+                chain_store_update.save_header_head(&tip)?;
+                metrics::HEADER_HEAD_HEIGHT.set(tip.height as i64);
+            }
+            chain_store_update.commit();
         }
 
-        let mut chain_update = self.chain_update();
-        if let Some(header) = headers.last() {
-            // Update header_head if it's the new tip
-            chain_update.update_header_head(header)?;
-        }
-        chain_update.commit()
-    }
-
-    /// Returns if given block header is on the current chain.
-    ///
-    /// This is done by fetching header by height and checking that it's the
-    /// same one as provided.
-    fn is_on_current_chain(&self, header: &BlockHeader) -> Result<bool, Error> {
-        let chain_header = self.get_block_header_by_height(header.height())?;
-        Ok(chain_header.hash() == header.hash())
+        Ok(())
     }
 
     fn determine_status(&self, head: Option<&Tip>, prev_head: &Tip) -> BlockStatus {
@@ -1619,7 +1616,7 @@ impl Chain {
         }
     }
 
-    /// Set the new head after state sync was completed if it is indeed newer.
+    /// Set the new head after state sync was completed.
     /// Check for potentially unlocked orphans after this update.
     #[instrument(
         level = "debug",
@@ -1631,7 +1628,7 @@ impl Chain {
         &mut self,
         sync_hash: CryptoHash,
         block_processing_artifacts: &mut BlockProcessingArtifact,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) -> Result<(), Error> {
         // Get header we were syncing into.
         let header = self.get_block_header(&sync_hash)?;
@@ -1651,20 +1648,54 @@ impl Chain {
         let new_chunk_tail = tail_block.chunks().min_height_included().unwrap();
         tracing::debug!(target: "sync", ?new_tail, ?new_chunk_tail, "adjusting tail for sync blocks");
 
+        // The sync block is processed next. It starts from its parent's uncertified chunks and
+        // credits its parent's endorsements against its grandparent's, and this node processed
+        // neither block. The rows are written before the heads move: after a crash in between, the
+        // next state sync writes them again, skipping the ones already there.
+        if header.is_spice() {
+            let chain_store = self.chain_store.store().chain_store();
+            if prev_block.header().is_spice() {
+                record_uncertified_chunks_by_replaying_certification_window(
+                    &chain_store,
+                    self.epoch_manager.as_ref(),
+                    prev_block.header().prev_hash(),
+                )?;
+                record_uncertified_chunks_by_advancing(
+                    &chain_store,
+                    self.epoch_manager.as_ref(),
+                    &prev_block,
+                )?;
+            } else {
+                // The sync block is the first spice block, so its parent is the last pre-spice
+                // block, whose row block processing would have seeded.
+                let mut store_update = chain_store.store().store_update();
+                write_boundary_uncertified_chunks(
+                    &mut store_update,
+                    self.epoch_manager.as_ref(),
+                    prev_block.header(),
+                )?;
+                store_update.commit();
+            }
+        }
+
         let tip = Tip::from_header(prev_block.header());
         let final_head = Tip::from_header(self.genesis.header());
+        let epoch_manager = self.epoch_manager.clone();
         // Update related heads now.
         let mut chain_store_update = self.mut_chain_store().store_update();
-        chain_store_update.save_body_head(&tip)?;
+        chain_store_update.save_body_head(&tip);
         // Reset final head to genesis since at this point we don't have the last final block.
-        chain_store_update.save_final_head(&final_head)?;
-        // TODO(#16264): the gc loops start at tail and chunk_tail, so nothing collects the heights
-        // this skips. Leaks blocks, chunks, partial chunks and their receipt refcounts.
+        chain_store_update.save_final_head(&final_head);
+        chain_store_update.clear_data_before_state_sync_tail_update(
+            epoch_manager.as_ref(),
+            tail_block_hash,
+            new_chunk_tail,
+        )?;
         // New Tail can not be earlier than `prev_block.header.inner_lite.height`
         chain_store_update.update_tail(new_tail);
         // New Chunk Tail can not be earlier than minimum of height_created in Block `prev_block`
         chain_store_update.update_chunk_tail(new_chunk_tail);
-        chain_store_update.commit()?;
+        chain_store_update.commit();
 
         if header.is_spice() {
             let execution_head = Tip::from_header(&header);
@@ -1689,7 +1720,7 @@ impl Chain {
     // Unlike start_process_block() this function doesn't update metrics for
     // successful blocks processing.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(block_height=block.header().height())
@@ -1699,7 +1730,7 @@ impl Chain {
         block: MaybeValidated<Arc<Block>>,
         provenance: Provenance,
         block_processing_artifact: &mut BlockProcessingArtifact,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
         block_received_time: Instant,
     ) -> Result<(), Error> {
         let block_height = block.header().height();
@@ -1770,7 +1801,7 @@ impl Chain {
                         let orphan = Orphan { block, provenance, added: self.clock.now() };
                         self.blocks_with_missing_chunks
                             .add_block_with_missing_chunks(orphan, missing_chunk_hashes.clone());
-                        tracing::debug!(
+                        tracing::trace!(
                             target: "chain",
                             ?block_hash,
                             chunk_hashes=missing_chunk_hashes.iter().map(|h| format!("{:?}", h)).join(","),
@@ -1782,7 +1813,7 @@ impl Chain {
                         self.blocks_delay_tracker.mark_block_pending_execution(&block_hash);
                         let orphan = Orphan { block, provenance, added: self.clock.now() };
                         self.blocks_pending_execution.add_block(orphan);
-                        tracing::debug!(
+                        tracing::trace!(
                             target: "chain",
                             ?block_hash,
                             "process block: optimistic block in processing"
@@ -1844,7 +1875,7 @@ impl Chain {
         block_height: BlockHeight,
         work: Vec<UpdateShardJob>,
         apply_chunks_still_applying: ApplyChunksStillApplying,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) {
         // Track all children using `parent_span`, as they may be processed in parallel.
         let parent_span = Span::current();
@@ -1871,16 +1902,14 @@ impl Chain {
                 .observe((clock.now().signed_duration_since(start_time)).as_seconds_f64());
             sc.send((block, results)).unwrap();
             drop(apply_chunks_still_applying);
-            if let Some(sender) = apply_chunks_done_sender {
-                sender.send(ApplyChunksDoneMessage {}.span_wrap());
-            }
+            apply_chunks_done_sender.send(ApplyChunksDoneMessage {}.span_wrap());
         };
         let jobs = work
             .into_iter()
             .map(|(shard_id, cached_shard_update_key, task)| {
                 let parent_span = parent_span.clone();
                 let boxed: Box<dyn FnOnce() -> _ + Send> = Box::new(move || {
-                    let span = tracing::debug_span!(
+                    let span = tracing::trace_span!(
                         target: "chain",
                         parent: &parent_span,
                         "apply_chunk",
@@ -1896,7 +1925,7 @@ impl Chain {
         PendingShardJobs::run(task_name, self.apply_chunks_spawner.clone(), jobs, on_done);
     }
 
-    #[instrument(level = "debug", target = "chain", skip_all)]
+    #[instrument(level = "trace", target = "chain", skip_all)]
     fn postprocess_block_only(
         &mut self,
         block: Arc<Block>,
@@ -1917,7 +1946,7 @@ impl Chain {
             should_save_state_transition_data,
             protocol_version_check,
         )?;
-        chain_update.commit()?;
+        chain_update.commit();
         self.sandbox_patches.mark_committed(sandbox_patch_gen);
         Ok(new_head)
     }
@@ -1926,7 +1955,7 @@ impl Chain {
     /// Check that if accepting the block unlocks any orphans in the orphan pool and start
     /// the processing of those blocks.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(height, tag_block_production = true)
@@ -1936,7 +1965,7 @@ impl Chain {
         block_hash: CryptoHash,
         apply_results: Vec<(ShardId, Result<ShardUpdateResult, Error>)>,
         block_processing_artifacts: &mut BlockProcessingArtifact,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) -> Result<AcceptedBlock, Error> {
         let timer = metrics::BLOCK_POSTPROCESSING_TIME.start_timer();
         let (block, block_preprocess_info) =
@@ -2013,7 +2042,7 @@ impl Chain {
                 // during catchup of this block.
                 cares_about_shard
             };
-            tracing::debug!(target: "chain", %shard_id, need_storage_update);
+            tracing::trace!(target: "chain", %shard_id, need_storage_update);
 
             if need_storage_update {
                 self.resharding_manager.start_resharding(
@@ -2119,7 +2148,7 @@ impl Chain {
         block_height: BlockHeight,
         apply_result: Vec<((ShardId, CachedShardUpdateKey), Result<ShardUpdateResult, Error>)>,
         block_processing_artifacts: &mut BlockProcessingArtifact,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) {
         let (optimistic_block, optimistic_block_info) = self.blocks_in_processing.remove_optimistic(&block_height).unwrap_or_else(|| {
             panic!(
@@ -2134,7 +2163,7 @@ impl Chain {
         for ((shard_id, cached_shard_update_key), apply_result) in apply_result {
             match apply_result {
                 Ok(result) => {
-                    tracing::debug!(
+                    tracing::trace!(
                         target: "chain",
                         ?prev_block_hash,
                         %block_height,
@@ -2149,7 +2178,12 @@ impl Chain {
                     #[cfg(feature = "test_features")]
                     self.failed_optimistic_block_applies
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    tracing::warn!(
+                    #[cfg(feature = "test_features")]
+                    if matches!(e, Error::InvalidReceipt(_)) {
+                        self.invalid_receipt_optimistic_block_applies
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    tracing::debug!(
                         target: "chain", ?e,
                         ?prev_block_hash, %block_height, %shard_id,
                         ?cached_shard_update_key,
@@ -2228,7 +2262,7 @@ impl Chain {
                     "last final block body not available, likely right after state sync",
                 );
             } else {
-                tracing::warn!(
+                tracing::error!(
                     target: "chain",
                     %last_final_block_hash,
                     "get_new_flat_storage_head could not get last final block",
@@ -2320,7 +2354,7 @@ impl Chain {
         let flat_storage_manager = self.runtime_adapter.get_flat_storage_manager();
         if flat_storage_manager.get_flat_storage_for_shard(shard_uid).is_some() {
             if let Some(new_flat_head) = self.get_new_flat_storage_head(block, shard_uid)? {
-                flat_storage_manager.update_flat_storage_for_shard(shard_uid, new_flat_head)?;
+                flat_storage_manager.update_flat_storage_for_shard(shard_uid, new_flat_head);
             }
         }
 
@@ -2415,11 +2449,13 @@ impl Chain {
     /// to process the block and the block is valid.
     /// Note that this function does NOT introduce any changes to chain state.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(
             height = block.header().height(),
+            block_hash = ?block.header().hash(),
+            num_approvals = block.header().num_approvals(),
             tag_block_production = true
         )
     )]
@@ -2434,8 +2470,6 @@ impl Chain {
 
         // see if the block is already in processing or if there are too many blocks being processed
         self.blocks_in_processing.add_dry_run(&BlockToApply::Normal(*block.hash()))?;
-
-        tracing::debug!(target: "chain", height=header.height(), num_approvals = header.num_approvals(), "preprocess_block");
 
         // Check that we know the epoch of the block before we try to get the header
         // (so that a block from unknown epoch doesn't get marked as an orphan)
@@ -2501,7 +2535,7 @@ impl Chain {
         let (is_caught_up, state_sync_info) =
             self.get_catchup_and_state_sync_infos(Some(header.hash()), &prev_hash, prev_prev_hash)?;
 
-        tracing::debug!(target: "chain", block_hash = ?header.hash(), is_caught_up=is_caught_up, "processing block");
+        tracing::trace!(target: "chain", is_caught_up=is_caught_up, "processing block");
 
         // Check the header is valid before we proceed with the full block.
         self.validate_header(header, provenance)?;
@@ -2527,9 +2561,24 @@ impl Chain {
 
         let protocol_version =
             self.epoch_manager.get_epoch_protocol_version(block.header().epoch_id())?;
+        // Core statements are validated before being used to compute newly certified execution
+        // results for the gas price and total supply checks below.
+        // TODO(spice): Consider enforcing this order in the type system.
         let newly_certified_block_execution_results = if ProtocolFeature::Spice
             .enabled(protocol_version)
         {
+            if !block.is_spice_block() {
+                return Err(Error::Other(
+                    "encountered non-spice block with spice feature enabled".to_string(),
+                ));
+            }
+            validate_spice_chunk_execution_root(
+                block.header().chunk_execution_root(),
+                block.spice_core_statements(),
+            )?;
+            self.spice_core_reader.validate_core_statements_in_block(&block).map_err(Box::new)?;
+            self.spice_core_reader.validate_prev_last_certified_block_epoch_id(header)?;
+            self.spice_core_reader.validate_spice_chunk_endorsement_stats(header)?;
             Some(
                 self.spice_core_reader.get_newly_certified_block_execution_results_for_next_block(
                     &prev,
@@ -2537,6 +2586,11 @@ impl Chain {
                 )?,
             )
         } else {
+            if block.is_spice_block() {
+                return Err(Error::Other(
+                    "encountered spice block without spice feature enabled".to_string(),
+                ));
+            }
             None
         };
 
@@ -2605,27 +2659,6 @@ impl Chain {
         // Check if block can be finalized and drop it otherwise.
         self.check_if_finalizable(header)?;
 
-        if ProtocolFeature::Spice.enabled(protocol_version) {
-            if !block.is_spice_block() {
-                return Err(Error::Other(
-                    "encountered non-spice block with spice feature enabled".to_string(),
-                ));
-            }
-            validate_spice_chunk_execution_root(
-                block.header().chunk_execution_root(),
-                block.spice_core_statements(),
-            )?;
-            self.spice_core_reader.validate_core_statements_in_block(&block).map_err(Box::new)?;
-            self.spice_core_reader.validate_prev_last_certified_block_epoch_id(header)?;
-            self.spice_core_reader.validate_spice_chunk_endorsement_stats(header)?;
-        } else {
-            if block.is_spice_block() {
-                return Err(Error::Other(
-                    "encountered spice block without spice feature enabled".to_string(),
-                ));
-            }
-        }
-
         let apply_chunk_work = self.apply_chunks_preprocessing(
             block,
             &prev_block,
@@ -2633,7 +2666,11 @@ impl Chain {
             // If we have the state for shards in the next epoch already downloaded, apply the state transition
             // for these states as well
             // otherwise put the block into the permanent storage, waiting for be caught up
-            if is_caught_up { ApplyChunksMode::IsCaughtUp } else { ApplyChunksMode::NotCaughtUp },
+            if is_caught_up {
+                ApplyChunksMode::IncludeCatchupShards
+            } else {
+                ApplyChunksMode::ExcludeCatchupShards
+            },
             invalid_chunks,
         )?;
 
@@ -2680,8 +2717,10 @@ impl Chain {
             Some(block_hash) => self.shard_tracker.get_state_sync_info(block_hash, prev_hash)?,
             None => None,
         };
-        tracing::debug!(
-            target: "chain", ?block_hash, shards_to_sync=?state_sync_info.as_ref().map(|s| s.shards()),
+        tracing::trace!(
+            target: "chain",
+            ?block_hash,
+            shards_to_sync = ?state_sync_info.as_ref().map(|s| s.shards()),
             "checked for shards to sync for epoch t+1 upon processing first block of epoch t"
         );
         Ok((state_sync_info.is_none(), state_sync_info))
@@ -2699,11 +2738,11 @@ impl Chain {
     pub fn check_blocks_with_missing_chunks(
         &mut self,
         block_processing_artifact: &mut BlockProcessingArtifact,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) {
         let blocks = self.blocks_with_missing_chunks.ready_blocks();
         if !blocks.is_empty() {
-            tracing::debug!(target: "chain", blocks_count = %blocks.len(), "got blocks that were missing chunks but now are ready");
+            tracing::trace!(target: "chain", blocks_count = %blocks.len(), "got blocks that were missing chunks but now are ready");
         }
         for block in blocks {
             let block_hash = *block.block.header().hash();
@@ -2716,11 +2755,11 @@ impl Chain {
             );
             match res {
                 Ok(_) => {
-                    tracing::debug!(target: "chain", %block_hash, height, "accepted block with missing chunks");
+                    tracing::trace!(target: "chain", %block_hash, height, "accepted block with missing chunks");
                     self.blocks_delay_tracker.mark_block_completed_missing_chunks(&block_hash);
                 }
-                Err(_) => {
-                    tracing::debug!(target: "chain", %block_hash, height, "declined block with missing chunks is declined");
+                Err(err) => {
+                    tracing::trace!(target: "chain", %block_hash, height, ?err, "declined block with missing chunks");
                 }
             }
         }
@@ -2772,7 +2811,7 @@ impl Chain {
         let mut height = chunk_height_included;
         let mut chain_update = self.chain_update();
         let shard_uid = chain_update.set_state_finalize(shard_id, sync_hash, shard_state_header)?;
-        chain_update.commit()?;
+        chain_update.commit();
 
         // We restored the state on height `shard_state_header.chunk.header.height_included`.
         // Now we should build a chain up to height of `sync_hash` block.
@@ -2782,7 +2821,7 @@ impl Chain {
             // Result of successful execution of set_state_finalize_on_height is bool,
             // should we commit and continue or stop.
             if chain_update.set_state_finalize_on_height(height, shard_id, sync_hash)? {
-                chain_update.commit()?;
+                chain_update.commit();
             } else {
                 break;
             }
@@ -2957,8 +2996,7 @@ impl Chain {
                 match self.block_catch_up_postprocess(&queued_block, results) {
                     Ok(_) => {
                         let mut saw_one = false;
-                        for next_block_hash in
-                            self.chain_store.get_blocks_to_catchup(&queued_block).clone()
+                        for next_block_hash in self.chain_store.get_blocks_to_catchup(&queued_block)
                         {
                             saw_one = true;
                             blocks_catch_up_state.pending_blocks.push(next_block_hash);
@@ -2972,7 +3010,7 @@ impl Chain {
                         blocks_catch_up_state.done_blocks.push(queued_block);
                     }
                     Err(err) => {
-                        tracing::error!(target: "chain", ?err, "error processing block during catch up, retrying");
+                        tracing::warn!(target: "chain", ?err, "error processing block during catch up, retrying");
                         blocks_catch_up_state.pending_blocks.push(queued_block);
                     }
                 }
@@ -2981,8 +3019,8 @@ impl Chain {
         blocks_catch_up_state.processed_blocks = processed_blocks;
 
         for pending_block in blocks_catch_up_state.pending_blocks.drain(..) {
-            let block = self.chain_store.get_block(&pending_block)?.clone();
-            let prev_block = self.chain_store.get_block(block.header().prev_hash())?.clone();
+            let block = self.chain_store.get_block(&pending_block)?;
+            let prev_block = self.chain_store.get_block(block.header().prev_hash())?;
             let prev_hash = *prev_block.hash();
 
             let receipts_by_shard = self.collect_incoming_receipts_from_chunks(
@@ -2995,7 +3033,7 @@ impl Chain {
                 &block,
                 &prev_block,
                 &receipts_by_shard,
-                ApplyChunksMode::CatchingUp,
+                ApplyChunksMode::OnlyCatchupShards,
                 &mut Vec::new(),
             )?;
             metrics::SCHEDULED_CATCHUP_BLOCK.set(block.header().height() as i64);
@@ -3069,8 +3107,8 @@ impl Chain {
         prev_block_header: &BlockHeader,
         is_new_chunk: bool,
     ) -> ApplyChunkBlockContext {
-        // Before `FixApplyChunks` feature, gas price was taken from current
-        // block by mistake. Preserve it for backwards compatibility.
+        // For old chunks, gas price is taken from the current block by mistake.
+        // Preserved for backwards compatibility.
         let gas_price = if is_new_chunk {
             prev_block_header.next_gas_price()
         } else {
@@ -3085,6 +3123,7 @@ impl Chain {
 
         ApplyChunkBlockContext::from_header(
             block_header,
+            prev_block_header,
             gas_price,
             congestion_info,
             bandwidth_requests,
@@ -3121,7 +3160,7 @@ impl Chain {
             results,
             should_save_state_transition_data,
         )?;
-        chain_update.commit()?;
+        chain_update.commit();
 
         let epoch_id = block.header().epoch_id();
         for shard_id in self.epoch_manager.shard_ids(epoch_id)? {
@@ -3145,6 +3184,12 @@ impl Chain {
     }
 
     /// Apply transactions in chunks for the next epoch in blocks that were blocked on the state sync
+    #[instrument(
+        level = "trace",
+        target = "chain",
+        skip_all,
+        fields(?epoch_first_block),
+    )]
     pub fn finish_catchup_blocks(
         &mut self,
         epoch_first_block: &CryptoHash,
@@ -3152,11 +3197,9 @@ impl Chain {
         // descendant blocks to the search when they're not equal to this hash, and then removing everything we see in that search
         _catchup_start_block: &CryptoHash,
         block_processing_artifacts: &mut BlockProcessingArtifact,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
         affected_blocks: &[CryptoHash],
     ) -> Result<(), Error> {
-        tracing::debug!(?epoch_first_block, "finishing catching up blocks after syncing pre");
-
         let first_block = self.chain_store.get_block(epoch_first_block)?;
 
         let mut chain_store_update = ChainStoreUpdate::new(&mut self.chain_store);
@@ -3169,182 +3212,18 @@ impl Chain {
             .remove_block_to_catchup(*first_block.header().prev_hash(), *epoch_first_block);
 
         for block_hash in affected_blocks {
-            tracing::debug!(target: "chain", ?block_hash, "catching up: removing prev from the queue");
+            tracing::trace!(target: "chain", ?block_hash, "catching up: removing prev from the queue");
             chain_store_update.remove_prev_block_to_catchup(*block_hash);
         }
         chain_store_update.remove_state_sync_info(*epoch_first_block);
 
-        chain_store_update.commit()?;
+        chain_store_update.commit();
 
         for hash in affected_blocks {
             self.check_orphans(*hash, block_processing_artifacts, apply_chunks_done_sender.clone());
         }
 
         Ok(())
-    }
-
-    /// Returns execution status based on the list of currently existing outcomes
-    fn get_execution_status(
-        &self,
-        outcomes: &[ExecutionOutcomeWithIdView],
-        transaction_hash: &CryptoHash,
-    ) -> FinalExecutionStatus {
-        if outcomes.is_empty() {
-            return FinalExecutionStatus::NotStarted;
-        }
-        let mut looking_for_id = *transaction_hash;
-        let num_outcomes = outcomes.len();
-        outcomes
-            .iter()
-            .find_map(|outcome_with_id| {
-                if outcome_with_id.id == looking_for_id {
-                    match &outcome_with_id.outcome.status {
-                        ExecutionStatusView::Unknown if num_outcomes == 1 => {
-                            Some(FinalExecutionStatus::NotStarted)
-                        }
-                        ExecutionStatusView::Unknown => Some(FinalExecutionStatus::Started),
-                        ExecutionStatusView::Failure(e) => {
-                            Some(FinalExecutionStatus::Failure(e.clone()))
-                        }
-                        ExecutionStatusView::SuccessValue(v) => {
-                            Some(FinalExecutionStatus::SuccessValue(v.clone()))
-                        }
-                        ExecutionStatusView::SuccessReceiptId(id) => {
-                            looking_for_id = *id;
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(FinalExecutionStatus::Started)
-    }
-
-    /// Collect all the execution outcomes existing at the current moment
-    /// Fails if there are non executed receipts, and require_all_outcomes == true
-    fn get_recursive_transaction_results(
-        &self,
-        outcomes: &mut Vec<ExecutionOutcomeWithIdView>,
-        id: &CryptoHash,
-        require_all_outcomes: bool,
-    ) -> Result<(), Error> {
-        let outcome = match self.get_execution_outcome(id) {
-            Ok(outcome) => outcome,
-            Err(err) => return if require_all_outcomes { Err(err) } else { Ok(()) },
-        };
-        outcomes.push(ExecutionOutcomeWithIdView::from(outcome));
-        let outcome_idx = outcomes.len() - 1;
-        for idx in 0..outcomes[outcome_idx].outcome.receipt_ids.len() {
-            let id = outcomes[outcome_idx].outcome.receipt_ids[idx];
-            self.get_recursive_transaction_results(outcomes, &id, require_all_outcomes)?;
-        }
-        Ok(())
-    }
-
-    /// Returns FinalExecutionOutcomeView for the given transaction.
-    /// Waits for the end of the execution of all corresponding receipts
-    pub fn get_final_transaction_result(
-        &self,
-        transaction_hash: &CryptoHash,
-    ) -> Result<FinalExecutionOutcomeView, Error> {
-        let mut outcomes = Vec::new();
-        self.get_recursive_transaction_results(&mut outcomes, transaction_hash, true)?;
-        let status = self.get_execution_status(&outcomes, transaction_hash);
-        let receipts_outcome = outcomes.split_off(1);
-        let transaction = self.chain_store.get_transaction(transaction_hash).ok_or_else(|| {
-            Error::DBNotFoundErr(format!("Transaction {} is not found", transaction_hash))
-        })?;
-        let transaction = signed_transaction_view(transaction)?;
-        let transaction_outcome = outcomes.pop().unwrap();
-        Ok(FinalExecutionOutcomeView { status, transaction, transaction_outcome, receipts_outcome })
-    }
-
-    /// Returns the `FinalExecutionOutcomeView` for the given transaction,
-    /// assembled from whatever execution outcomes exist so far (it does not
-    /// wait for all receipts to finish).
-    ///
-    /// Errors with `DBNotFoundErr` if the transaction is unknown to this node
-    /// *or* has no execution outcome yet. Use
-    /// [`Self::get_partial_transaction_result_option`] when those two cases
-    /// need to be told apart.
-    pub fn get_partial_transaction_result(
-        &self,
-        transaction_hash: &CryptoHash,
-    ) -> Result<FinalExecutionOutcomeView, Error> {
-        self.get_partial_transaction_result_option(transaction_hash)?.ok_or_else(|| {
-            Error::DBNotFoundErr(format!(
-                "Transaction {} has no execution outcome",
-                transaction_hash
-            ))
-        })
-    }
-
-    /// Returns the `Ok(Some(FinalExecutionOutcomeView))` for the given
-    /// transaction, assembled from whatever execution outcomes exist so far (it
-    /// does not wait for all receipts to finish).
-    ///
-    /// Returns `Ok(None)` if the transaction is recorded on chain but has no
-    /// execution outcome yet (included, not executed), and `Err(DBNotFoundErr)`
-    /// if the transaction is not in the store at all.
-    pub fn get_partial_transaction_result_option(
-        &self,
-        transaction_hash: &CryptoHash,
-    ) -> Result<Option<FinalExecutionOutcomeView>, Error> {
-        let transaction = self.chain_store.get_transaction(transaction_hash).ok_or_else(|| {
-            Error::DBNotFoundErr(format!("Transaction {} is not found", transaction_hash))
-        })?;
-        let transaction = signed_transaction_view(transaction)?;
-
-        let mut outcomes = Vec::new();
-        self.get_recursive_transaction_results(&mut outcomes, transaction_hash, false)?;
-        if outcomes.is_empty() {
-            // The transaction is in the store (included in a chunk) but its execution outcome has
-            // not been recorded yet, so there is no result to assemble.
-            return Ok(None);
-        }
-
-        let status = self.get_execution_status(&outcomes, transaction_hash);
-        let receipts_outcome = outcomes.split_off(1);
-        let transaction_outcome = outcomes.pop().unwrap();
-        Ok(Some(FinalExecutionOutcomeView {
-            status,
-            transaction,
-            transaction_outcome,
-            receipts_outcome,
-        }))
-    }
-
-    /// Returns corresponding receipts for provided outcome
-    /// The incoming list in receipts_outcome may be partial
-    pub fn get_transaction_result_with_receipt(
-        &self,
-        outcome: FinalExecutionOutcomeView,
-    ) -> Result<FinalExecutionOutcomeWithReceiptView, Error> {
-        let receipt_id_from_transaction =
-            outcome.transaction_outcome.outcome.receipt_ids.get(0).cloned();
-        let is_local_receipt = outcome.transaction.signer_id == outcome.transaction.receiver_id;
-
-        let receipts = outcome
-            .receipts_outcome
-            .iter()
-            .filter_map(|outcome| {
-                if Some(outcome.id) == receipt_id_from_transaction && is_local_receipt {
-                    None
-                } else {
-                    Some(
-                        self.chain_store
-                            .get_receipt(&outcome.id)
-                            .map(|r| Receipt::clone(&r).into())
-                            .ok_or_else(|| {
-                                Error::DBNotFoundErr(format!("Receipt {} is not found", outcome.id))
-                            }),
-                    )
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(FinalExecutionOutcomeWithReceiptView { final_outcome: outcome, receipts })
     }
 
     pub fn check_blocks_final_and_canonical<'a>(
@@ -3354,7 +3233,7 @@ impl Chain {
         let last_final_block_hash = *self.head_header()?.last_final_block();
         let last_final_height = self.get_block_header(&last_final_block_hash)?.height();
         for hdr in block_headers {
-            if hdr.height() > last_final_height || !self.is_on_current_chain(hdr)? {
+            if hdr.height() > last_final_height || !self.chain_store.is_on_current_chain(hdr)? {
                 return Err(Error::Other(format!("{} not on current chain", hdr.hash())));
             }
         }
@@ -3429,7 +3308,7 @@ impl Chain {
     /// Creates jobs which will update shards for the given block and incoming
     /// receipts aggregated for it.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(block_hash=%block.header().hash())
@@ -3491,13 +3370,13 @@ impl Chain {
         for (shard_index, (block_context, cached_shard_update_key)) in
             update_shard_args.into_iter().enumerate()
         {
-            // Take the sandbox patch from the tracker for this shard.  Only
+            // Take the sandbox patch from the tracker for this shard. Only
             // shards with a new chunk receive the patch — old-chunk shards
-            // would silently drop it in the runtime.  The CatchingUp mode
-            // never consumes sandbox patches.
+            // would silently drop it in the runtime. The OnlyCatchupShards
+            // mode never consumes sandbox patches.
             let shard_has_new_chunk =
                 chunk_headers.get(shard_index).map_or(false, |h| h.is_new_chunk(block_height));
-            let state_patch = if mode != ApplyChunksMode::CatchingUp {
+            let state_patch = if mode != ApplyChunksMode::OnlyCatchupShards {
                 self.sandbox_patches.take_for_shard(shard_has_new_chunk)
             } else {
                 SandboxStatePatch::default()
@@ -3595,7 +3474,7 @@ impl Chain {
 
     /// This method returns the closure that is responsible for updating a shard.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         skip_all,
         fields(prev_hash=%prev_block.hash(), block_height=block.height)
@@ -3632,7 +3511,7 @@ impl Chain {
                 shard_id,
                 matches!(block.block_type, BlockType::Normal),
             ) {
-                tracing::debug!(target: "chain", %shard_id, ?cached_shard_update_key, "using cached shard update result");
+                tracing::trace!(target: "chain", %shard_id, ?cached_shard_update_key, "using cached shard update result");
                 return Ok(Some((
                     shard_id,
                     cached_shard_update_key,
@@ -3640,7 +3519,7 @@ impl Chain {
                 )));
             }
         }
-        tracing::debug!(target: "chain", %shard_id, ?cached_shard_update_key, "creating shard update job");
+        tracing::trace!(target: "chain", %shard_id, ?cached_shard_update_key, "creating shard update job");
 
         // For missing chunks we look up `prev_chunk_extra` once and reuse it
         // for both the pin's prev-state root and `OldChunkData`. The pin
@@ -3664,7 +3543,7 @@ impl Chain {
                 chunk_header,
             )
             .map_err(|err| {
-                tracing::warn!(
+                tracing::debug!(
                     target: "chain",
                     ?err,
                     %shard_id,
@@ -3702,6 +3581,7 @@ impl Chain {
                 cached_shard_update_key,
                 chunk_headers,
                 &chunk_transactions,
+                chunk_header.gas_limit(),
             );
 
             let transactions: SignedValidPeriodTransactions =
@@ -3767,6 +3647,7 @@ impl Chain {
         cached_shard_update_key: CachedShardUpdateKey,
         chunk_headers: &Chunks,
         chunk_transactions: &[TransactionEnvelope],
+        chunk_gas_limit: Gas,
     ) -> Option<PostStateReadyCallback> {
         let Some(sender) = &self.on_post_state_ready_sender else {
             return None;
@@ -3795,9 +3676,10 @@ impl Chain {
         // PrepareTransactionsBlockContext used to prepare transactions for the next block after the
         // one that is being currently processed. We might not have a full block here here
         // (sometimes it's optimistic), but we can build the context from the available data.
-        // Assume that next epoch id is the same as the current one. This will not be true on epoch
-        // boundaries, but that is ok. On epoch id mismatch the result of early transaction
-        // preparation will be ignored.
+        // Assume that next epoch id is the same as the current one, and that the next block does
+        // not start an epoch. This will not be true on epoch boundaries, but that is ok. On
+        // a mismatch of the context the result of early transaction preparation will be ignored.
+        // The flag is what tells a boundary where the epoch ids match, after genesis.
         let Some(next_gas_price) = chunk_headers
             .compute_gas_used_checked()
             .zip(chunk_headers.compute_gas_limit_checked())
@@ -3812,7 +3694,7 @@ impl Chain {
                 )
             })
         else {
-            tracing::debug!(
+            tracing::trace!(
                 target: "chain",
                 height = block.height,
                 shard_id = %shard_uid.shard_id(),
@@ -3820,17 +3702,34 @@ impl Chain {
             );
             return None;
         };
+        let Ok(epoch_info) = self.epoch_manager.get_epoch_info(&epoch_id) else {
+            tracing::debug!(
+                target: "chain",
+                height = block.height,
+                shard_id = %shard_uid.shard_id(),
+                "no epoch info; skipping early transaction preparation"
+            );
+            return None;
+        };
         let next_chunk_prepare_context = PrepareTransactionsBlockContext {
             next_gas_price,
             height: block.height,
+            timestamp: block.block_timestamp,
+            // `block` is the parent of the next chunk's block, and it is in `epoch_id`.
+            epoch_id,
+            epoch_height: epoch_info.epoch_height(),
             next_epoch_id: epoch_id,
+            starts_new_epoch: false,
             congestion_info: block.congestion_info.clone(),
+            // The next chunk of the shard has the gas limit of this one.
+            gas_limit: chunk_gas_limit,
         };
 
         // Transactions included in the current chunk, they aren't removed from the pool yet and
-        // should be skipped when preparing the next chunk.
+        // should be skipped when preparing the next chunk. An external call is skipped by its hash
+        // without the state init, so a copy with the init and one without are the same call.
         let tx_hashes: HashSet<CryptoHash> =
-            chunk_transactions.iter().map(|tx| tx.get_hash()).collect();
+            chunk_transactions.iter().map(|tx| *tx.id_hash()).collect();
 
         let sender = sender.clone();
         let prev_block_header: BlockHeader = prev_block.header().clone();
@@ -3999,13 +3898,11 @@ impl Chain {
         self.chain_store.final_head()
     }
 
-    /// Gets a block by hash.
     #[inline]
     pub fn get_block(&self, hash: &CryptoHash) -> Result<Arc<Block>, Error> {
         self.chain_store.get_block(hash)
     }
 
-    /// Gets the block at chain head
     pub fn get_head_block(&self) -> Result<Arc<Block>, Error> {
         let tip = self.head()?;
         self.chain_store.get_block(&tip.last_block_hash)
@@ -4028,7 +3925,6 @@ impl Chain {
         self.chain_store.get_block_hash_by_height(height)
     }
 
-    /// Gets a block header by hash.
     #[inline]
     pub fn get_block_header(&self, hash: &CryptoHash) -> Result<Arc<BlockHeader>, Error> {
         self.chain_store.get_block_header(hash)
@@ -4043,7 +3939,6 @@ impl Chain {
         self.chain_store.get_block_header_by_height(height)
     }
 
-    /// Get previous block header.
     #[inline]
     pub fn get_previous_header(&self, header: &BlockHeader) -> Result<Arc<BlockHeader>, Error> {
         self.chain_store.get_previous_header(header).map_err(|e: Error| match e {
@@ -4137,7 +4032,6 @@ impl Chain {
         &mut self.chain_store
     }
 
-    /// Returns genesis block.
     #[inline]
     pub fn genesis_block(&self) -> Arc<Block> {
         Arc::clone(&self.genesis)
@@ -4235,22 +4129,6 @@ impl Chain {
         Ok(good_sync_hash.as_ref() == Some(sync_hash))
     }
 
-    /// Get transaction result for given hash of transaction or receipt id
-    /// Chain may not be canonical yet
-    pub fn get_execution_outcome(
-        &self,
-        id: &CryptoHash,
-    ) -> Result<ExecutionOutcomeWithIdAndProof, Error> {
-        let outcomes = self.chain_store.get_outcomes_by_id(id)?;
-        outcomes
-            .into_iter()
-            .find(|outcome| match self.get_block_header(&outcome.block_hash) {
-                Ok(header) => self.is_on_current_chain(&header).unwrap_or(false),
-                Err(_) => false,
-            })
-            .ok_or_else(|| Error::DBNotFoundErr(format!("EXECUTION OUTCOME: {}", id)))
-    }
-
     pub fn group_receipts_by_shard(
         receipts: Vec<Receipt>,
         shard_layout: &ShardLayout,
@@ -4327,22 +4205,8 @@ impl Chain {
     }
 }
 
-/// The view of a transaction looked up from the store by its hash.
-fn signed_transaction_view(
-    transaction: Arc<TransactionEnvelope>,
-) -> Result<SignedTransactionView, Error> {
-    // TODO(ecc): show ECCs in tx status once they have execution outcomes
-    let transaction_hash = transaction.get_hash();
-    let signed_tx = Arc::unwrap_or_clone(transaction).into_signed().ok_or_else(|| {
-        Error::Other(format!(
-            "transaction {transaction_hash} is an external contract call, which has no execution result yet"
-        ))
-    })?;
-    Ok(signed_tx.into())
-}
-
 #[instrument(
-    level = "debug",
+    level = "trace",
     target = "chain",
     skip_all,
     fields(%block_height, ?block)

@@ -6,7 +6,7 @@ use crate::types::{AcceptedBlock, ChainConfig, ChainGenesis};
 use crate::{ApplyChunksSpawner, DoomslugThresholdMode};
 use crate::{BlockProcessingArtifact, Provenance};
 use near_async::futures::RayonAsyncComputationSpawner;
-use near_async::messaging::{IntoMultiSender, noop};
+use near_async::messaging::{IntoMultiSender, IntoSender, noop};
 use near_async::time::Clock;
 use near_chain_configs::test_genesis::{
     TestEpochConfigBuilder, TestGenesisBuilder, ValidatorsSpec,
@@ -153,10 +153,15 @@ pub fn process_block_sync(
     block_processing_artifacts: &mut BlockProcessingArtifact,
 ) -> Result<Vec<AcceptedBlock>, Error> {
     let block_hash = *block.hash();
-    chain.start_process_block_async(block, provenance, block_processing_artifacts, None)?;
+    chain.start_process_block_async(
+        block,
+        provenance,
+        block_processing_artifacts,
+        noop().into_sender(),
+    )?;
     wait_for_block_in_processing(chain, &block_hash).unwrap();
     let (accepted_blocks, errors) =
-        chain.postprocess_ready_blocks(block_processing_artifacts, None);
+        chain.postprocess_ready_blocks(block_processing_artifacts, noop().into_sender());
     // This is in test, we should never get errors when postprocessing blocks
     debug_assert!(errors.is_empty());
     Ok(accepted_blocks)
@@ -250,10 +255,8 @@ pub fn display_chain(me: &Option<AccountId>, chain: &mut Chain, tail: bool) {
     );
     let mut headers = vec![];
     for (key, _) in chain_store.store().iter(DBCol::BlockHeader) {
-        let header = chain_store
-            .get_block_header(&CryptoHash::try_from(key.as_ref()).unwrap())
-            .unwrap()
-            .clone();
+        let header =
+            chain_store.get_block_header(&CryptoHash::try_from(key.as_ref()).unwrap()).unwrap();
         if !tail || header.height() + 10 > head.height {
             headers.push(header);
         }
@@ -266,7 +269,7 @@ pub fn display_chain(me: &Option<AccountId>, chain: &mut Chain, tail: bool) {
             // Genesis block.
             tracing::debug!(height = %header.height(), hash = %format_hash(*header.hash()));
         } else {
-            let parent_header = chain_store.get_block_header(header.prev_hash()).unwrap().clone();
+            let parent_header = chain_store.get_block_header(header.prev_hash()).unwrap();
             let maybe_block = chain_store.get_block(header.hash()).ok();
             let epoch_id = epoch_manager.get_epoch_id_from_prev_block(header.prev_hash()).unwrap();
             let block_producer =
@@ -427,6 +430,19 @@ pub fn produce_spice_block_certifying_parent(chain: &mut Chain, prev_block: &Blo
         )
     };
     let block = build_spice_test_block(chain, prev_block, statements, &[]);
+    process_block_sync(
+        chain,
+        block.clone().into(),
+        Provenance::PRODUCED,
+        &mut BlockProcessingArtifact::default(),
+    )
+    .unwrap();
+    block
+}
+
+/// Produces and processes a spice block on `prev_block` that certifies nothing.
+pub fn produce_spice_block_certifying_nothing(chain: &mut Chain, prev_block: &Block) -> Arc<Block> {
+    let block = build_spice_test_block(chain, prev_block, vec![], &[]);
     process_block_sync(
         chain,
         block.clone().into(),
@@ -647,6 +663,7 @@ mod test {
     use near_primitives::shard_layout::ShardLayout;
     use near_primitives::sharding::ReceiptList;
     use near_primitives::types::{AccountId, Balance, NumShards};
+    use near_primitives::version::PROTOCOL_VERSION;
     use rand::Rng;
     use std::convert::TryFrom;
 
@@ -668,8 +685,9 @@ mod test {
 
     fn test_build_receipt_hashes_with_num_shard(num_shards: NumShards) {
         let shard_layout = ShardLayout::multi_shard(num_shards, 0);
-        let create_receipt_from_receiver_id =
-            |receiver_id| Receipt::new_balance_refund(&receiver_id, Balance::ZERO);
+        let create_receipt_from_receiver_id = |receiver_id| {
+            Receipt::new_balance_refund(&receiver_id, Balance::ZERO, PROTOCOL_VERSION)
+        };
         let mut rng = rand::thread_rng();
         let receipts = (0..3000)
             .map(|_| {

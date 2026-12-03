@@ -69,12 +69,14 @@ impl ShardTries {
         ));
 
         let mut store_update = self.store_update();
+        let included_shard_uids = state_snapshot_lock.as_ref().unwrap().get_included_shard_uids();
         store_update.set_state_snapshot_hash(Some(snapshot_hash));
+        store_update.set_state_snapshot_shards(&included_shard_uids);
         store_update.commit();
 
         metrics::HAS_STATE_SNAPSHOT.set(1);
         tracing::info!(target: "state_snapshot", ?snapshot_hash, "made a checkpoint");
-        Ok(Some(state_snapshot_lock.as_ref().unwrap().get_included_shard_uids()))
+        Ok(Some(included_shard_uids))
     }
 
     /// Read RocksDB for the latest available snapshot hash, if available, open base_path+snapshot_hash for the state snapshot
@@ -109,14 +111,17 @@ impl ShardTries {
         let flat_storage_manager = FlatStorageManager::new(store.flat_store());
 
         let shard_indexes_and_uids = get_shard_indexes_and_uids_fn(snapshot_hash)?;
-        let mut guard = self.state_snapshot().write();
-        *guard = Some(StateSnapshot::new(
+        let mut state_snapshot = StateSnapshot::new(
             store,
             snapshot_hash,
             flat_storage_manager,
             &shard_indexes_and_uids,
             None,
-        ));
+        );
+        // Without the block, `new` cannot tell which shards the snapshot includes. Use the
+        // list saved when the snapshot was taken.
+        state_snapshot.included_shard_uids = self.store().get_state_snapshot_shards();
+        *self.state_snapshot().write() = Some(state_snapshot);
         metrics::HAS_STATE_SNAPSHOT.set(1);
         tracing::info!(target: "runtime", ?snapshot_hash, ?snapshot_path, "detected and opened a state snapshot");
         Ok(())

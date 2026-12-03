@@ -48,10 +48,9 @@ use near_store::{StoreConfig, TrieConfig};
 use near_vm_runner::{
     ContractRuntimeCache, FilesystemContractRuntimeCache, NoContractRuntimeCache,
 };
-use nearcore::state_sync::StateSyncDumper;
+use nearcore::state_sync_dumper::StateSyncDumper;
 use parking_lot::RwLock;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use tokio::sync::broadcast;
 
 #[allow(clippy::large_stack_frames)]
@@ -61,8 +60,13 @@ pub fn setup_client(
     node_state: NodeSetupState,
     shared_state: &SharedState,
 ) -> NodeExecutionData {
-    let NodeSetupState { account_id, client_config, storage, validator_signer: custom_signer } =
-        node_state;
+    let NodeSetupState {
+        account_id,
+        client_config,
+        storage,
+        validator_signer: custom_signer,
+        store_config,
+    } = node_state;
     let is_archival = client_config.archive;
     let SharedState {
         genesis,
@@ -73,7 +77,6 @@ pub fn setup_client(
         upgrade_schedule,
         chunks_storage,
         drop_conditions,
-        load_memtries_for_tracked_shards,
         disable_compiled_contract_cache,
         task_delay_fn,
         ..
@@ -94,11 +97,7 @@ pub fn setup_client(
     let homedir = NodeExecutionData::homedir(tempdir, identifier);
     std::fs::create_dir_all(&homedir).expect("Unable to create homedir");
 
-    let store_config = StoreConfig {
-        path: Some(homedir.clone()),
-        load_memtries_for_tracked_shards: *load_memtries_for_tracked_shards,
-        ..Default::default()
-    };
+    let store_config = StoreConfig { path: Some(homedir.clone()), ..store_config };
 
     let sync_jobs_actor = SyncJobsActor::new(
         client_adapter.as_multi_sender(),
@@ -176,10 +175,11 @@ pub fn setup_client(
     const DEFAULT_TASK_DELAY: Duration = Duration::milliseconds(80);
     let task_delay_fn = task_delay_fn.clone();
     let acc = account_id.clone();
+    let task_delay = move |task_name: &str| {
+        task_delay_fn.as_ref().and_then(|f| f(&acc, task_name)).unwrap_or(DEFAULT_TASK_DELAY)
+    };
     let multi_spawner = AsyncComputationMultiSpawner::all_custom(Arc::new(
-        test_loop.async_computation_spawner(identifier, move |task_name| {
-            task_delay_fn.as_ref().and_then(|f| f(&acc, task_name)).unwrap_or(DEFAULT_TASK_DELAY)
-        }),
+        test_loop.async_computation_spawner(identifier, task_delay.clone()),
     ));
 
     let chunk_validation_client_sender = LateBoundSender::<ChunkValidationSender>::new();
@@ -297,9 +297,9 @@ pub fn setup_client(
         client_config.orphan_state_witness_max_size.as_u64(),
     );
     let chunk_executor_sender = if cfg!(feature = "protocol_feature_spice") {
-        chunk_executor_adapter.as_sender()
+        chunk_executor_adapter.as_multi_sender()
     } else {
-        noop().into_sender()
+        noop().into_multi_sender()
     };
     let spice_chunk_validator_sender = if cfg!(feature = "protocol_feature_spice") {
         spice_chunk_validator_adapter.as_sender()
@@ -432,8 +432,7 @@ pub fn setup_client(
         storage.cloud_storage.as_ref(),
         shard_tracker.clone(),
         epoch_manager.clone(),
-    )
-    .unwrap();
+    );
     let cloud_archival_writer_handle = test_loop.data.register_data(cloud_archival_writer_handle);
 
     let resharding_actor = ReshardingActor::new(
@@ -481,7 +480,7 @@ pub fn setup_client(
         shard_tracker.clone(),
         network_adapter.as_multi_sender(),
         validator_signer.clone(),
-        Arc::new(test_loop.async_computation_spawner(identifier, |_| Duration::milliseconds(80))),
+        Arc::new(test_loop.async_computation_spawner(identifier, task_delay)),
         chunk_executor_adapter.as_sender(),
         spice_core_writer_adapter.as_sender(),
         spice_data_distributor_adapter.as_multi_sender(),
@@ -586,6 +585,7 @@ pub fn setup_client(
 
     let peer_manager_sender =
         test_loop.data.register_actor(identifier, peer_manager_actor, Some(network_adapter));
+    network_shared_state.rules().register_peer_manager(&account_id, peer_manager_sender.clone());
 
     let jsonrpc_router = create_testloop_jsonrpc_router(
         shared_state.rpc_config.clone(),
@@ -623,7 +623,8 @@ pub fn setup_client(
         cloud_archival_writer_handle,
         jsonrpc_transport,
         sharded_rpc_pool,
-        expected_execution_delay: Arc::new(AtomicU64::new(0)),
+        store_config,
+        endorsement_delay: Default::default(),
         pending_nonces: Default::default(),
     };
 
@@ -635,9 +636,11 @@ pub fn setup_client(
         network_shared_state.mark_archival(&node_data.peer_id);
     }
 
-    // Register all accumulated drop conditions
-    for condition in drop_conditions {
-        node_data.register_drop_condition(&mut test_loop.data, chunks_storage.clone(), condition);
+    // Register all accumulated drop conditions. A restarted node's account keeps the rules
+    // of the conditions added before, so it only gets the ones added since.
+    let network_rules = network_shared_state.rules();
+    for added in drop_conditions {
+        added.register(&node_data, &test_loop.data, chunks_storage.clone(), &network_rules);
     }
 
     node_data

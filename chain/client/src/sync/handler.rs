@@ -10,6 +10,7 @@ use near_chain::{BlockProcessingArtifact, Chain, ChainStoreAccess};
 use near_chain_configs::ClientConfig;
 use near_client_primitives::types::{EpochSyncStatus, StateSyncStatus, SyncStatus};
 use near_epoch_manager::shard_tracker::ShardTracker;
+use near_primitives::epoch_info::RngSeed;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
 use near_store::adapter::StoreAdapter;
@@ -48,12 +49,13 @@ impl SyncHandler {
         header_sync: HeaderSync,
         state_sync: StateSync,
         block_sync: BlockSync,
+        rng_seed: RngSeed,
     ) -> Self {
         Self {
             config,
             peer_selector: PeerSelector::new(
                 Duration::seconds(PEER_FAILURE_COOLDOWN_SECONDS),
-                StdRng::from_entropy(),
+                StdRng::from_seed(rng_seed),
             ),
             sync_status: SyncStatus::AwaitingPeers,
             epoch_sync,
@@ -69,14 +71,14 @@ impl SyncHandler {
     ///
     ///   EpochSync → HeaderSync → StateSync → BlockSync → NoSync
     ///
-    /// Near horizon (within `epoch_sync_horizon`): enters at BlockSync.
+    /// Near horizon (within `epoch_sync_horizon_num_epochs`): enters at BlockSync.
     ///   Both header sync and block sync are called each tick. Header sync
     ///   fetches batches of headers, populating the `NextBlockHashes` chain.
     ///   Block sync walks that chain via `get_next_block_hash()` — when no
     ///   headers exist ahead it gets `DBNotFoundErr` and waits until the
     ///   next 2s timeout retry, so it naturally self-paces behind header sync.
     ///
-    /// Far horizon (beyond `epoch_sync_horizon`): enters at EpochSync.
+    /// Far horizon (beyond `epoch_sync_horizon_num_epochs`): enters at EpochSync.
     ///   After epoch sync completes, headers advance past the epoch boundary,
     ///   state sync downloads state at the sync hash, and finally block sync
     ///   catches up.
@@ -85,7 +87,7 @@ impl SyncHandler {
         chain: &mut Chain,
         shard_tracker: &ShardTracker,
         peers: &SyncPeers,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) -> Result<Option<SyncHandlerRequest>, near_chain::Error> {
         let &SyncPeers { highest_height, ref peers_ahead, .. } = peers;
         if matches!(self.sync_status, SyncStatus::NoSync | SyncStatus::AwaitingPeers) {
