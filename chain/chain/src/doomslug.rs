@@ -424,6 +424,12 @@ impl Doomslug {
         self.threshold_mode = DoomslugThresholdMode::NoApprovals
     }
 
+    /// Forgets the tip, so that the next `set_tip` can move it to a lower height.
+    /// Used when the chain head is switched back to an older block.
+    pub fn adv_reset_tip(&mut self) {
+        self.tip = DoomslugTip { block_hash: CryptoHash::default(), height: 0 };
+    }
+
     /// Returns the `(hash, height)` of the current tip. Currently is only used by tests.
     pub fn get_tip(&self) -> (CryptoHash, BlockHeight) {
         (self.tip.block_hash, self.tip.height)

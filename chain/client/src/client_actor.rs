@@ -555,6 +555,9 @@ impl Handler<NetworkAdversarialMessage, Option<u64>> for ClientActor {
                     .adv_save_latest_known(height)
                     .expect("adv method should not fail");
                 chain_store_update.commit();
+                self.client.doomslug.adv_reset_tip();
+                // The node produces blocks at the same heights again.
+                self.client.block_production_info = crate::debug::BlockProductionTracker::new();
                 None
             }
             NetworkAdversarialMessage::AdvGetSavedBlocks => {
