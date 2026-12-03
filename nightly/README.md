@@ -46,7 +46,7 @@ expensive tests only.  Those are the tests which are normally ignored unless
 their name is prefixed with `ultra_slow_test` like so:
 
     #[test]
-    fn ultra_slow_test_gc_boundaries_large() {
+    fn ultra_slow_test_my_feature() {
         /* ... */
     }
 
