@@ -1088,6 +1088,48 @@ impl ClientActor {
         if let Err(err) = self.client.send_network_chain_info() {
             tracing::error!(target: "client", ?err, "failed to update network chain info");
         }
+
+        self.announce_existing_state_snapshot();
+    }
+
+    /// A node announces its state snapshot when it takes it, and nodes keep the hosts they
+    /// learn in memory only. When every node restarts (forknet restored from a disk snapshot),
+    /// nobody knows who serves state parts. Announce the snapshot this node already holds,
+    /// once, at startup.
+    fn announce_existing_state_snapshot(&self) {
+        let Some((sync_hash, shard_uids)) =
+            self.client.runtime_adapter.get_tries().state_snapshot_hash_and_shards()
+        else {
+            return;
+        };
+        // Under spice the chunk executor announces the snapshot. Without spice the snapshot
+        // hash is the prev hash of the block that requested it, see `snapshot_hash_for_block`
+        // and `request_state_snapshot`.
+        let epoch_height = match self.client.chain.get_block_header(&sync_hash) {
+            Ok(header) if header.is_spice() => return,
+            Ok(_) => self
+                .client
+                .epoch_manager
+                .get_epoch_height_from_prev_block(&sync_hash)
+                .map_err(near_chain::Error::from),
+            Err(err) => Err(err),
+        };
+        let epoch_height = match epoch_height {
+            Ok(epoch_height) => epoch_height,
+            Err(err) => {
+                tracing::warn!(target: "state_snapshot", ?err, %sync_hash, "cannot announce the existing state snapshot");
+                return;
+            }
+        };
+        let shards: Vec<_> = shard_uids.iter().map(|uid| uid.shard_id()).collect();
+        tracing::info!(target: "state_snapshot", %sync_hash, epoch_height, ?shards, "announcing the existing state snapshot");
+        self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
+            NetworkRequests::SnapshotHostEvent(SnapshotHostEvent::SnapshotCreated {
+                sync_hash,
+                epoch_height,
+                shards,
+            }),
+        ));
     }
 
     /// Process the sandbox fast forward request. If the change in block height is past an epoch,
