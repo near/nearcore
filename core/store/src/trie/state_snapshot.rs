@@ -282,17 +282,10 @@ impl ShardTries {
         let _timer = metrics::DELETE_STATE_SNAPSHOT_ELAPSED.start_timer();
 
         // Checking if state snapshots are enabled is already done on actor level, hence the warning
-        let state_snapshots_dir = match self.state_snapshot_config() {
-            StateSnapshotConfig::Disabled => {
-                tracing::warn!(target: "state_snapshot", "state snapshots are disabled");
-                return;
-            }
-            StateSnapshotConfig::Enabled { state_snapshots_dir, .. } => Some(state_snapshots_dir),
-            StateSnapshotConfig::InMemory { handle, .. } => {
-                handle.set(None);
-                None
-            }
-        };
+        if let StateSnapshotConfig::Disabled = self.state_snapshot_config() {
+            tracing::warn!(target: "state_snapshot", "state snapshots are disabled");
+            return;
+        }
 
         // get snapshot_hash after acquiring write lock
         let mut state_snapshot_lock = self.state_snapshot().write();
@@ -301,16 +294,20 @@ impl ShardTries {
             *state_snapshot_lock = None;
         }
 
-        // This will delete all existing snapshots from file system. Will retry 3 times
-        if let Some(state_snapshots_dir) = state_snapshots_dir {
-            for _ in 0..3 {
-                match self.delete_all_state_snapshots(state_snapshots_dir) {
-                    Ok(_) => break,
-                    Err(err) => {
-                        tracing::error!(target: "state_snapshot", ?err, "failed to delete the old state snapshot from file system or from rocksdb")
+        match self.state_snapshot_config() {
+            StateSnapshotConfig::Disabled => unreachable!("checked above"),
+            StateSnapshotConfig::Enabled { state_snapshots_dir, .. } => {
+                // This will delete all existing snapshots from file system. Will retry 3 times
+                for _ in 0..3 {
+                    match self.delete_all_state_snapshots(state_snapshots_dir) {
+                        Ok(_) => break,
+                        Err(err) => {
+                            tracing::error!(target: "state_snapshot", ?err, "failed to delete the old state snapshot from file system or from rocksdb")
+                        }
                     }
                 }
             }
+            StateSnapshotConfig::InMemory { handle, .. } => handle.set(None),
         }
 
         let mut store_update = self.store_update();
