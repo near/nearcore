@@ -191,6 +191,7 @@ jobs:
           # without github_token the action tries to mint a token via the
           # Claude Code GitHub App, which is not installed on this repo
           github_token: ${{ github.token }}
+          allow_fork_prs: "true"
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           prompt: ${{ env.REVIEW_PROMPT }}
           settings: |
