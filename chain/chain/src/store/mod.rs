@@ -56,6 +56,7 @@ use utils::{
 };
 
 pub mod latest_witnesses;
+mod transaction_results;
 pub mod utils;
 
 /// Filter receipts mode for incoming receipts collection.
@@ -121,6 +122,8 @@ pub trait ChainStoreAccess {
     ) -> Option<ChunkApplyStats>;
     /// Get block header.
     fn get_block_header(&self, h: &CryptoHash) -> Result<Arc<BlockHeader>, Error>;
+    /// Get block header, or `None` when the store does not hold it.
+    fn get_block_header_if_exists(&self, h: &CryptoHash) -> Option<Arc<BlockHeader>>;
     /// Returns hash of the block on the main chain for given height.
     fn get_block_hash_by_height(&self, height: BlockHeight) -> Result<CryptoHash, Error>;
     /// Returns hash of the earliest block whose state the node can still serve.
@@ -372,7 +375,7 @@ impl ChainStore {
     /// Get outgoing receipts that will be *sent* from shard `shard_id` from block whose prev block
     /// is `prev_block_hash`
     /// Note that the meaning of outgoing receipts here are slightly different from
-    /// `save_outgoing_receipts` or `get_outgoing_receipts`.
+    /// `get_outgoing_receipts`.
     /// There, outgoing receipts for a shard refers to receipts that are generated
     /// from the shard from block `prev_block_hash`.
     /// Here, outgoing receipts for a shard refers to receipts that will be sent from this shard
@@ -475,7 +478,7 @@ impl ChainStore {
         }
     }
 
-    /// For a given transaction, it expires if the block that the chunk points to is more than `validity_period`
+    /// For a given transaction, it expires if the block that the chunk points to is more than `transaction_validity_period`
     /// ahead of the block that has `base_block_hash`.
     pub fn check_transaction_validity_period(
         &self,
@@ -485,7 +488,7 @@ impl ChainStore {
         check_transaction_validity_period(
             &self.store,
             prev_block_header,
-            base_block_hash,
+            Some(base_block_hash),
             self.transaction_validity_period,
         )
     }
@@ -924,6 +927,10 @@ impl ChainStoreAccess for ChainStore {
         ChainStoreAdapter::get_block_header(self, h)
     }
 
+    fn get_block_header_if_exists(&self, h: &CryptoHash) -> Option<Arc<BlockHeader>> {
+        ChainStoreAdapter::get_block_header_if_exists(self, h)
+    }
+
     /// Returns hash of the block on the main chain for given height.
     fn get_block_hash_by_height(&self, height: BlockHeight) -> Result<CryptoHash, Error> {
         ChainStoreAdapter::get_block_hash_by_height(self, height)
@@ -1218,7 +1225,7 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         self.get_block_header(header.prev_hash())
     }
 
-    /// Get state root hash after applying header with given hash.
+    /// Get chunk extra info for given block hash + shard uid.
     fn get_chunk_extra(
         &self,
         block_hash: &CryptoHash,
@@ -1251,6 +1258,14 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
             Ok(header)
         } else {
             self.chain_store.get_block_header(hash)
+        }
+    }
+
+    fn get_block_header_if_exists(&self, hash: &CryptoHash) -> Option<Arc<BlockHeader>> {
+        if let Some(header) = self.chain_store_cache_update.headers.get(hash).cloned() {
+            Some(header)
+        } else {
+            self.chain_store.get_block_header_if_exists(hash)
         }
     }
 
@@ -1422,20 +1437,18 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
 impl<'a> ChainStoreUpdate<'a> {
     /// Update both header and block body head.
     pub fn save_head(&mut self, t: &Tip) -> Result<(), Error> {
-        self.save_body_head(t)?;
+        self.save_body_head(t);
         self.save_header_head(t)
     }
 
     /// Update block body head and latest known height.
-    pub fn save_body_head(&mut self, t: &Tip) -> Result<(), Error> {
+    pub fn save_body_head(&mut self, t: &Tip) {
         self.try_save_latest_known(t.height);
         self.head = Some(t.clone().into());
-        Ok(())
     }
 
-    pub fn save_final_head(&mut self, t: &Tip) -> Result<(), Error> {
+    pub fn save_final_head(&mut self, t: &Tip) {
         self.final_head = Some(t.clone().into());
-        Ok(())
     }
 
     /// Updates fields in the ChainStore that store information about the
@@ -1521,7 +1534,6 @@ impl<'a> ChainStoreUpdate<'a> {
         }
     }
 
-    #[cfg(feature = "test_features")]
     pub fn adv_save_latest_known(&mut self, height: BlockHeight) -> Result<(), Error> {
         let header = self.get_block_header_by_height(height)?;
         let tip = Tip::from_header(&header);
@@ -1762,7 +1774,7 @@ impl<'a> ChainStoreUpdate<'a> {
     }
 
     #[tracing::instrument(level = "debug", target = "store", "ChainUpdate::finalize", skip_all)]
-    fn finalize(&mut self) -> Result<StoreUpdate, Error> {
+    fn finalize(&mut self) -> StoreUpdate {
         let mut store_update = self.store().store_update();
         {
             let _span = tracing::trace_span!(target: "store", "write_col_misc").entered();
@@ -1827,7 +1839,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     &hash_set,
                 );
                 for header in headers {
-                    crate::state_sync::update_sync_hashes(self, &mut store_update, header)?;
+                    crate::state_sync::update_sync_hashes(self, &mut store_update, header);
                 }
             }
             for ((block_hash, shard_uid), chunk_extra) in
@@ -1986,11 +1998,6 @@ impl<'a> ChainStoreUpdate<'a> {
             let mut affected_catchup_blocks = HashSet::new();
             for (prev_hash, hash) in self.remove_blocks_to_catchup.drain(..) {
                 assert!(!affected_catchup_blocks.contains(&prev_hash));
-                if affected_catchup_blocks.contains(&prev_hash) {
-                    return Err(Error::Other(
-                        "Multiple changes to the store affect the same catchup block".to_string(),
-                    ));
-                }
                 affected_catchup_blocks.insert(prev_hash);
 
                 let mut prev_table = self.chain_store.get_blocks_to_catchup(&prev_hash);
@@ -2013,22 +2020,12 @@ impl<'a> ChainStoreUpdate<'a> {
             }
             for prev_hash in self.remove_prev_blocks_to_catchup.drain(..) {
                 assert!(!affected_catchup_blocks.contains(&prev_hash));
-                if affected_catchup_blocks.contains(&prev_hash) {
-                    return Err(Error::Other(
-                        "Multiple changes to the store affect the same catchup block".to_string(),
-                    ));
-                }
                 affected_catchup_blocks.insert(prev_hash);
 
                 store_update.delete(DBCol::BlocksToCatchup, prev_hash.as_ref());
             }
             for (prev_hash, new_hash) in self.add_blocks_to_catchup.drain(..) {
                 assert!(!affected_catchup_blocks.contains(&prev_hash));
-                if affected_catchup_blocks.contains(&prev_hash) {
-                    return Err(Error::Other(
-                        "Multiple changes to the store affect the same catchup block".to_string(),
-                    ));
-                }
                 affected_catchup_blocks.insert(prev_hash);
 
                 let mut prev_table = self.chain_store.get_blocks_to_catchup(&prev_hash);
@@ -2067,14 +2064,13 @@ impl<'a> ChainStoreUpdate<'a> {
         for other in self.store_updates.drain(..) {
             store_update.merge(other);
         }
-        Ok(store_update)
+        store_update
     }
 
     #[tracing::instrument(level = "debug", target = "store", "ChainStoreUpdate::commit", skip_all)]
-    pub fn commit(mut self) -> Result<(), Error> {
-        let store_update = self.finalize()?;
+    pub fn commit(mut self) {
+        let store_update = self.finalize();
         store_update.commit();
-        Ok(())
     }
 }
 
@@ -2110,7 +2106,7 @@ mod tests {
             [TestBlockBuilder::from_prev_block(Clock::real(), &genesis, signer.clone()).build()];
         let mut store_update = chain.mut_chain_store().store_update();
         store_update.save_block_header(short_fork[0].header().clone()).unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let short_fork_head = short_fork[0].header().clone();
         assert!(
@@ -2142,7 +2138,7 @@ mod tests {
             store_update.save_block_header(block.header().clone()).unwrap();
             store_update.update_height(block.header().height(), *block.hash()).unwrap();
             long_fork.push(block);
-            store_update.commit().unwrap();
+            store_update.commit();
         }
         let valid_base_hash = long_fork[1].hash();
         let cur_header = &long_fork.last().unwrap().header();
@@ -2198,7 +2194,7 @@ mod tests {
             store_update.save_block_header(block.header().clone()).unwrap();
             store_update.update_height(block.header().height(), *block.hash()).unwrap();
             blocks.push(block);
-            store_update.commit().unwrap();
+            store_update.commit();
         }
         let valid_base_hash = blocks[1].hash();
         let cur_header = &blocks.last().unwrap().header();
@@ -2226,7 +2222,7 @@ mod tests {
         let mut store_update = chain.mut_chain_store().store_update();
         store_update.save_block_header(new_block.header().clone()).unwrap();
         store_update.update_height(new_block.header().height(), *new_block.hash()).unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
         assert_eq!(
             chain
                 .chain_store()
@@ -2261,7 +2257,7 @@ mod tests {
             prev_block = block.clone();
             store_update.save_block_header(block.header().clone()).unwrap();
             short_fork.push(block);
-            store_update.commit().unwrap();
+            store_update.commit();
         }
 
         let short_fork_head = short_fork.last().unwrap().header().clone();
@@ -2291,7 +2287,7 @@ mod tests {
             prev_block = block.clone();
             store_update.save_block_header(block.header().clone()).unwrap();
             long_fork.push(block);
-            store_update.commit().unwrap();
+            store_update.commit();
         }
         let long_fork_head = &long_fork.last().unwrap().header();
         assert_eq!(

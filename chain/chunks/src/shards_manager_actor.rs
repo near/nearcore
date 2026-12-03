@@ -23,7 +23,7 @@
 //! requesting it.
 //!
 //! ** Requesting for chunks
-//! `ShardManager` keeps a request pool that stores all requests for chunks that are not completed
+//! `ShardsManagerActor` keeps a request pool that stores all requests for chunks that are not completed
 //! yet. The requests are managed at the chunk level, instead of individual parts and receipts.
 //! A new request can be added by sending it a message RequestChunks or RequestChunksForOrphan
 //! (depending on whether the parent block is known). If it is not in the pool yet,
@@ -75,7 +75,7 @@
 //!    (see validate_chunk_proofs)
 //!
 //! We also guarantee that all entries stored inside ShardsManager::encoded_chunks have the chunk header
-//! at least "partially" validated by `validate_chunk_header` (see the comments there for what "partial"
+//! at least "partially" validated by `validate_chunk_header_preliminary` (see the comments there for what "partial"
 //! validation means).
 
 use crate::adapter::ShardsManagerRequestFromClient;
@@ -276,7 +276,6 @@ impl RequestPool {
     }
 }
 
-#[cfg(feature = "test_features")]
 #[derive(Debug)]
 pub enum AdvDistributeChunksMode {
     /// Only send chunk parts to the block producer for the chunk's height,
@@ -320,7 +319,6 @@ pub struct ShardsManagerActor {
     chain_header_head: Tip,
     chunk_request_retry_period: Duration,
 
-    #[cfg(feature = "test_features")]
     pub adv_distribute_chunks_mode: Option<AdvDistributeChunksMode>,
 }
 
@@ -358,7 +356,6 @@ impl HandlerWithContext<ShardsManagerRequestFromNetwork> for ShardsManagerActor 
     }
 }
 
-#[cfg(feature = "test_features")]
 impl Handler<AdvDistributeChunksMode> for ShardsManagerActor {
     fn handle(&mut self, msg: AdvDistributeChunksMode) {
         tracing::info!(target: "adversary", mode = ?msg, "setting adversary distribute chunks mode");
@@ -445,7 +442,6 @@ impl ShardsManagerActor {
             chain_head: initial_chain_head,
             chain_header_head: initial_chain_header_head,
             chunk_request_retry_period,
-            #[cfg(feature = "test_features")]
             adv_distribute_chunks_mode: None,
         }
     }
@@ -702,11 +698,16 @@ impl ShardsManagerActor {
         // Check if we are the *next* chunk producer (height_created + 1), since
         // that's who forwarded parts are sent to. This is a speculative lookup
         // (no block hash for the next height), so use height-based computation.
+        let next_height = height_created.checked_add(1).ok_or_else(|| {
+            EpochError::ChunkProducerSelectionError(format!(
+                "next chunk height overflows, height_created {height_created}"
+            ))
+        })?;
         let next_chunk_producer = self
             .epoch_manager
             .get_chunk_producer_info(&ChunkProductionKey {
                 epoch_id,
-                height_created: height_created + 1,
+                height_created: next_height,
                 shard_id,
             })?
             .take_account_id();
@@ -947,7 +948,6 @@ impl ShardsManagerActor {
         route_back: CryptoHash,
         me: Option<&AccountId>,
     ) {
-        #[cfg(feature = "test_features")]
         if matches!(
             self.adv_distribute_chunks_mode,
             Some(AdvDistributeChunksMode::WithholdFromNonBlockProducer)
@@ -2190,9 +2190,11 @@ impl ShardsManagerActor {
         let shard_id = chunk_header.shard_id();
         let mut accounts_forwarded_to = HashSet::new();
         accounts_forwarded_to.insert(me.clone());
+        let next_chunk_height =
+            current_chunk_height.checked_add(1).ok_or(Error::InvalidChunkHeader)?;
         let next_chunk_producer = self
             .epoch_manager
-            .get_chunk_producer_info_anchored(anchor, epoch_id, current_chunk_height + 1, shard_id)?
+            .get_chunk_producer_info_anchored(anchor, epoch_id, next_chunk_height, shard_id)?
             .take_account_id();
         for bp in block_producers {
             let bp_account_id = bp.take_account_id();
@@ -2344,7 +2346,6 @@ impl ShardsManagerActor {
                 );
 
             if Some(&to_whom) != me {
-                #[cfg(feature = "test_features")]
                 if matches!(
                     self.adv_distribute_chunks_mode,
                     Some(AdvDistributeChunksMode::WithholdFromNonBlockProducer)
@@ -2359,7 +2360,7 @@ impl ShardsManagerActor {
                 }
                 self.peer_manager_adapter.send(PeerManagerMessageRequest::NetworkRequests(
                     NetworkRequests::PartialEncodedChunkMessage {
-                        account_id: to_whom.clone(),
+                        account_id: to_whom,
                         partial_encoded_chunk,
                     },
                 ));
@@ -3252,8 +3253,7 @@ mod test {
             Arc::new(fixture.make_partial_encoded_chunk(&fixture.all_part_ords)),
             None,
             &mut fixture.chain_store,
-        )
-        .unwrap();
+        );
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3286,7 +3286,7 @@ mod test {
         let mut update = fixture.chain_store.store_update();
         let shard_chunk = fixture.mock_encoded_chunk.decode_chunk().unwrap();
         update.save_chunk(shard_chunk);
-        update.commit().unwrap();
+        update.commit();
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3331,8 +3331,7 @@ mod test {
             Arc::new(fixture.make_partial_encoded_chunk(partial_ords)),
             None,
             &mut fixture.chain_store,
-        )
-        .unwrap();
+        );
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
                 chunk_hash: fixture.mock_chunk_header.chunk_hash().clone(),
@@ -3377,7 +3376,7 @@ mod test {
         let mut update = fixture.chain_store.store_update();
         let shard_chunk = fixture.mock_encoded_chunk.decode_chunk().unwrap();
         update.save_chunk(shard_chunk);
-        update.commit().unwrap();
+        update.commit();
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3424,8 +3423,7 @@ mod test {
             Arc::new(fixture.make_partial_encoded_chunk(partial_ords)),
             None,
             &mut fixture.chain_store,
-        )
-        .unwrap();
+        );
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
                 chunk_hash: fixture.mock_chunk_header.chunk_hash().clone(),
@@ -3510,7 +3508,7 @@ mod test {
         let mut update = fixture.chain_store.store_update();
         let shard_chunk = fixture.mock_encoded_chunk.decode_chunk().unwrap();
         update.save_chunk(shard_chunk);
-        update.commit().unwrap();
+        update.commit();
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3544,7 +3542,7 @@ mod test {
         let mut update = fixture.chain_store.store_update();
         let shard_chunk = fixture.mock_encoded_chunk.decode_chunk().unwrap();
         update.save_chunk(shard_chunk);
-        update.commit().unwrap();
+        update.commit();
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3687,6 +3685,16 @@ mod test {
             result,
             Ok(false),
             "should return false when `me` isn't the next chunk producer"
+        );
+
+        assert_matches!(
+            shards_manager.should_wait_for_chunk_forwarding(
+                &ancestor_hash,
+                BlockHeight::MAX,
+                fixture.mock_chunk_header.shard_id(),
+                Some(&chunk_only_producer),
+            ),
+            Err(EpochError::ChunkProducerSelectionError(_))
         );
 
         // Symmetric positive case: when `me` IS the next chunk producer, returns Ok(true).

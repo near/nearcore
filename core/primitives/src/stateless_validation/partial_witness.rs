@@ -13,11 +13,7 @@ use std::fmt::{Debug, Formatter};
 
 /// Represents max allowed size of the compressed state witness,
 /// corresponds to EncodedChunkStateWitness struct size.
-/// The value is set to max network message size when `test_features`
-/// is enabled to make it possible to test blockchain behavior with
-/// arbitrary large witness (see #11703).
-pub const MAX_COMPRESSED_STATE_WITNESS_SIZE: ByteSize =
-    ByteSize::mib(if cfg!(feature = "test_features") { 512 } else { 48 });
+pub const MAX_COMPRESSED_STATE_WITNESS_SIZE: ByteSize = ByteSize::mib(48);
 
 /// Represents the Reed Solomon erasure encoded parts of the `EncodedChunkStateWitness`.
 /// These are created and signed by the chunk producer and sent to the chunk validators.
@@ -69,6 +65,12 @@ impl PartialEncodedStateWitness {
     }
 
     pub fn verify(&self, public_key: &PublicKey) -> bool {
+        // Reject a cross-type replay where a peer's serialization of a different signed
+        // struct happens to decode as this inner: the differentiator, always the last
+        // field, would carry the source type's constant instead of ours.
+        if self.inner.signature_differentiator != PartialEncodedStateWitnessInner::DIFFERENTIATOR {
+            return false;
+        }
         let data = borsh::to_vec(&self.inner).unwrap();
         self.signature.verify(&data, public_key)
     }
@@ -102,6 +104,8 @@ pub struct PartialEncodedStateWitnessInner {
 }
 
 impl PartialEncodedStateWitnessInner {
+    const DIFFERENTIATOR: &'static str = "PartialEncodedStateWitness";
+
     fn new(
         epoch_id: EpochId,
         chunk_header: ShardChunkHeader,
@@ -116,7 +120,7 @@ impl PartialEncodedStateWitnessInner {
             part_ord,
             part: part.into_boxed_slice(),
             encoded_length,
-            signature_differentiator: "PartialEncodedStateWitness".to_owned(),
+            signature_differentiator: Self::DIFFERENTIATOR.to_owned(),
         }
     }
 }
@@ -181,6 +185,10 @@ impl PartialEncodedStateWitnessV2 {
     }
 
     pub fn verify(&self, public_key: &PublicKey) -> bool {
+        if self.inner.signature_differentiator != PartialEncodedStateWitnessInnerV2::DIFFERENTIATOR
+        {
+            return false;
+        }
         let data = borsh::to_vec(&self.inner).unwrap();
         self.signature.verify(&data, public_key)
     }
@@ -219,6 +227,9 @@ pub struct PartialEncodedStateWitnessInnerV2 {
 }
 
 impl PartialEncodedStateWitnessInnerV2 {
+    // Distinct from V1 so a V1 signature cannot be grafted onto a V2 struct.
+    const DIFFERENTIATOR: &'static str = "PartialEncodedStateWitnessV2";
+
     fn new(
         epoch_id: EpochId,
         chunk_header: ShardChunkHeader,
@@ -236,7 +247,7 @@ impl PartialEncodedStateWitnessInnerV2 {
             part_ord,
             part: part.into_boxed_slice(),
             encoded_length,
-            signature_differentiator: "PartialEncodedStateWitnessV2".to_owned(),
+            signature_differentiator: Self::DIFFERENTIATOR.to_owned(),
         }
     }
 }

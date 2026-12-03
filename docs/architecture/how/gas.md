@@ -85,6 +85,20 @@ too small, the transaction fails with a `NotEnoughGasKeyBalance` error. Gas
 refunds for such a transaction go back to the gas key balance. If the gas key
 no longer exists, they go to the account balance.
 
+Protocol upgrades can also change the static fees, the gas costs of creating a
+receipt and of executing its actions. A receipt's gas is purchased with the fees
+of the protocol version it is created at. Since `PinReceiptFees` (protocol
+version 89), action receipts record that version as `creation_protocol_version`,
+and the runtime charges and refunds their static fees with the fees of that
+version, also when they execute after a fee change. A receipt created by a
+contract records the version it was created at, since the contract paid its
+static fees with the fees of that version. The receipt of the inner actions of a
+meta transaction records the version of the relayer's receipt, which prepaid
+them. Only the compute costs of the fees, which limit the work done in a chunk,
+follow the current fees. Before `PinReceiptFees`, refunds were computed with the
+current fees, so a receipt that executed after a fee increase could be refunded
+gas it never purchased.
+
 #### Earlier gas pricing
 
 Gas is bought once at the beginning, but the gas price may change during
@@ -189,8 +203,8 @@ per call.
 
 ### Gas in External Contract Calls
 
-External contract calls (the `ExternalContractCalls` protocol feature, not yet
-stable) let a contract authorize a call from a user who has no balance. The
+External contract calls (the `ExternalContractCalls` protocol feature) let a
+contract authorize a call from a user who has no balance. The
 contract pays for the gas, so there is no `attached_gas` and the
 `prepaid_gas()` host function fails. Instead, two limits apply:
 
@@ -199,30 +213,164 @@ contract pays for the gas, so there is no `attached_gas` and the
 - The gas burnt plus the gas attached to outgoing promises can be at most
   `max_total_prepaid_gas`.
 
-The contract pays for all the gas the call uses from its balance, at the gas
-price of the call: the gas it burns, the gas attached to function calls, and
-the execution fees of all actions and receipts. As in other calls, the VM only
-counts the gas against the fixed limits above; the runtime charges the
-contract after the call, and rejects the call if the balance can't pay. A
-rejected call pays nothing, so the VM doesn't need to stop a call as soon as
-the balance runs out: the call can't do more unpaid work than any call the
-contract rejects. While the call runs, its balance is the real balance of the
-contract, which it can spend on deposits and transfers; if it doesn't leave
-enough to pay for the fees and the gas, the call is rejected. This is the same
-way storage staking is checked after a call. A promise gets
-exactly the gas it was created with: unspent gas is not distributed by weight,
-because there is no prepaid gas to distribute.
+The contract pays for all the gas the call uses from its balance. The gas it
+burns costs the gas price of the block, the price signed transactions in the
+chunk pay. The gas attached to function calls and the execution fees of all
+actions and receipts cost the price a signed transaction buys that gas at, the
+block's gas price or `min_gas_purchase_price` if that is higher, which the
+receipts carry. As in other calls, the VM only counts the gas against
+the fixed limits above; the runtime charges the contract after the call, and
+rejects the call if the balance can't pay. A rejected call pays nothing, so
+the VM doesn't need to stop a call as soon as the balance runs out: the call
+can't do more unpaid work than any call the contract rejects. While the call
+runs, its balance is the real balance of the contract, which it can spend on
+deposits and transfers; if it doesn't leave enough to pay for the fees and the
+gas, the call is rejected. This is the same way storage staking is checked
+after a call. A promise gets exactly the gas it was created with: unspent gas
+is not distributed by weight, because there is no prepaid gas to distribute.
 
 Before the method runs, the call burns the fees of a self-addressed function
 call with the same method name and input: receipt creation, the function call
 base fee, and the per-byte fee for the method name and the payload, each with
 its send and execution part. There is no signature, so there is no signature
 verification fee. The fees count toward `max_gas_burnt_external`, so a larger
-payload leaves less of the budget to the method. With the largest payload the
-fees are about 8 Tgas. The contract must be able to afford the fees, or the
-call is rejected before any contract code is loaded. Like the rest of the
-call, the fees are charged after the call, and only if the contract accepts
-it.
+payload leaves less of the budget to the method. With the largest payload, up
+to the 20 KiB cap on a call's size, the fees are about 1.3 Tgas. The contract
+must exist, have a contract deployed or get one from the call's state init
+(below), and be able to afford the fees, or the call is rejected before any
+contract code is loaded.
+
+A call may carry the state init of a universal account. If the account is not
+initialized yet, the call installs the state init right before the method runs,
+and also burns the fees of a `UniversalStateInit` action with it. Those fees
+count toward `max_gas_burnt_external` too, and a call whose fees use all of it
+is rejected before the install. If the contract rejects the call, the install
+is rolled back. An account that is initialized already ignores the state init,
+and the chunk producer packs the call without it. Like the rest of the call,
+all these fees are charged after the call, and only if the contract accepts it.
+
+A rejected call pays nothing, but it isn't free for the chunk. The compute of
+the work validators did on it, fees included, counts toward the chunk's
+compute limit, so that work stays bounded. This holds even for a call rejected
+before any contract code runs, for example because the contract's account
+doesn't exist or has no contract: validators still check it, so the compute of
+its fees counts. The one exception is a call rejected because the chunk's
+external calls reached one of their shares, described below. A rejected call
+burns no gas, though, and its outcome reports no gas burnt: nobody pays for it,
+so it doesn't add to the chunk's gas used or move the next gas price, which
+everyone else pays. An honest chunk producer runs each call before including it
+and leaves out the ones that would be rejected. An accepted call's fees and the
+gas it burns count toward the chunk's gas like any other.
+
+Since a rejected call costs nobody anything, further limits bound the work
+validators do on external calls, per call and per chunk. Besides
+`max_gas_burnt_external`, a call is limited in:
+
+- its size: at most `max_external_call_size`, 20 KiB. A larger call is
+  invalid.
+- the storage proof its run records: at most
+  `max_external_call_recorded_size`, 50 KiB. A read that records the trie node
+  crossing the limit fails the call with `RecordedStorageExceeded`, and a value
+  whose length would cross it isn't read at all. The limit applies to the
+  install of a state init and the run, not to reading the contract's account
+  before them.
+
+  A contract's storage can sit deep in the trie. In the worst case, a
+  64-character account, the path takes about 39 KB, which leaves a run about
+  11.9 KB for its own reads. A state init that installs a global contract by
+  its publisher's account id records the path to that contract too, so a
+  wallet's state init should name its global contract by code hash.
+
+  Each removal counts a fixed 2000 bytes, the estimate the per-receipt storage
+  proof limit uses too, even for a key that isn't there. So removals are costly
+  in an external call: it can remove no more than 25 keys, and fewer, as the
+  trie nodes it reads count as well. Larger cleanups belong in the receipts the
+  call creates.
+
+All the external calls of a chunk together get a share of the chunk's limits:
+
+| Limit | Share | With the current limits |
+| ----- | ----- | ----------------------- |
+| `combined_transactions_size_limit` | `external_calls_chunk_transactions_size_share`, 1/40 | about 100 KiB |
+| the chunk's compute limit, its gas limit | `external_calls_chunk_compute_share`, 2/5 | 400 Tgas of a 1000 Tgas chunk |
+| `main_storage_proof_size_soft_limit` | `external_calls_chunk_storage_proof_share`, 1/10 | 400 KB |
+
+Each share fits five calls that use as much of it as a call can.
+
+The size share is a validity rule, checked along with the size of each call: a
+chunk whose external calls take more is invalid. So is a chunk with two
+external calls to the same contract, and a chunk with more than
+`max_external_calls_per_chunk` external calls, 100, however small they are.
+The chunk producer keeps to these rules when it packs calls: one call per
+contract, the size share and the number of calls.
+
+The compute and storage proof shares are checked at apply, before each call.
+What a call uses is known only once it ran, so a call is admitted as long as
+the calls before it in the chunk are still below both shares, and the chunk
+can pass a share by at most one call. A call admitted counts toward the shares
+whatever comes of it, rejected or accepted: the compute of its fees and its
+run, and the storage proof recorded from reading the contract's account to the
+end of the run. A call that finds a share reached is rejected with
+`ExternalCallChunkShareReached` before anything is read for it, not even the
+contract's account, so it adds nothing to the storage proof. Only such a call
+adds nothing to the shares; a call rejected after it was admitted counts
+toward them like any other. A call refused for its own validity, such as one
+with a malformed state init, counts the compute of its fees toward the compute
+share without the share check, and records no storage proof;
+`max_external_calls_per_chunk` bounds how many such calls a chunk holds.
+
+Unlike every other rejected call, a call rejected because a share was reached
+counts no compute toward the chunk, not even that of its fees. This is on
+purpose: rejecting it takes far less work than the fees stand for, less than
+reading an account. If it counted the compute of its fees, a chunk producer
+could fill its chunk's compute limit with calls it knows will be rejected, so
+that the chunk processes no receipts, at no cost to anyone and with the chunk
+still produced and rewarded. The work of rejecting such calls is bounded by
+`max_external_calls_per_chunk` instead.
+
+The producer puts signed transactions into the chunk first, and then runs the
+calls one at a time on a thread of their own, on the state at the start of the
+chunk. A call sees its contract's balance after the signed transactions ahead of
+it in the chunk, and only the state read by a call that is accepted counts toward
+the chunk's storage proof. The producer counts each accepted call toward the
+compute and storage proof shares as apply does, and takes no more calls once one
+of them has no room, leaving the rest in the pool. It counts the storage proof
+of each call alone, so a trie node shared with an earlier call counts again, and
+a chunk may hold fewer calls than apply would admit. A contract's run stops only
+when it ends or runs out of gas, so the producer waits for a call only for what
+is left of the time limit for adding transactions
+(`produce_chunk_add_transactions_time_limit`) after the signed ones, and at most
+`ecc_time_share` of it (1/2 by default). A call that is not done by then is left
+out of the chunk and runs on in the background, and the producer takes no other
+call until it is done. The call is dropped from the pool if it had the whole
+share to itself, since it would not finish next time either, and stays in the
+pool otherwise. `ecc_pool_size_share` (1/10 by default) is the
+share of the transaction pool that calls may fill. Setting either share to zero
+keeps calls out of chunks, or out of the pool.
+
+Early preparation of the next chunk starts before the changes of the parent
+chunk are in a trie, so the calls would read what the parent wrote from those
+pending changes, which records nothing, while apply reads it from the trie. The
+producer runs the calls on a trie at the parent's new state root instead. Its
+nodes are the ones that the parent's apply sends once it has finalized its
+changes, and the store has the rest, so the calls read and record what apply
+does. The first call waits for the nodes, until the end of the time limit for
+the whole preparation, or for the time of the calls if there is no such limit,
+and the time of the calls starts when the nodes are there. If they do not come
+in time, if the apply of the parent fails, or if the preparation is cancelled,
+no call goes into that chunk and the calls stay in the pool. The trie has no
+memtrie, so its reads come from the store and are slower. Signed transactions
+still read what the parent wrote from the pending changes, which records
+nothing.
+
+An accepted call's promises become receipts, as a function call's do. Every
+receipt in the chain they start has the contract as its signer and names the
+external call as what authorized it, so gas refunds go to the contract's
+balance and `signer_account_pk` fails. Only the fees and the gas the call burnt
+count as burnt; the gas attached to the receipts travels with them. A call that
+creates a yielded promise is rejected, since the yield's id would differ
+between the chunk producer's run and apply; a call that resumes a yield is
+accepted.
 
 ### Contract Reward
 

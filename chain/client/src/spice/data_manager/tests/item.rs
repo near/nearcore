@@ -50,8 +50,11 @@ fn part_of_the_wrong_width_settles_its_commitment_and_binds_its_sender() {
 
     assert_matches!(in_range, PartInsertResult::Garbage(AssembledDataError::WrongTotalParts));
     assert_matches!(out_of_range, PartInsertResult::Garbage(AssembledDataError::WrongTotalParts));
-    assert_matches!(item.commitments[&in_range_commitment], CommitmentState::Settled);
-    assert_matches!(item.commitments[&out_of_range_commitment], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&in_range_commitment], CommitmentState::Settled);
+    assert_matches!(
+        item.commitments().unwrap()[&out_of_range_commitment],
+        CommitmentState::Settled
+    );
     assert!(tracked_commitments(&item).is_empty());
     // The claim bound its sender, so it may not back another commitment.
     let result = item.insert_part(&encoder, &item_id(), alice, second_parts.remove(0));
@@ -86,7 +89,7 @@ fn part_of_the_wrong_length_settles_its_commitment_and_binds_its_sender() {
             commit_parts(bad_parts, encoded_length as u64, CryptoHash::default());
         let result = item.insert_part(&encoder, &item_id(), sender, bad_verified.remove(0));
         assert_matches!(result, PartInsertResult::Garbage(AssembledDataError::WrongPartLength));
-        assert_matches!(item.commitments[&bad], CommitmentState::Settled);
+        assert_matches!(item.commitments().unwrap()[&bad], CommitmentState::Settled);
         assert_eq!(item.contributors(&bad), HashSet::from([&producer(sender)]));
     }
 
@@ -94,7 +97,7 @@ fn part_of_the_wrong_length_settles_its_commitment_and_binds_its_sender() {
     let (huge, mut huge_verified) = commit_parts(raw_parts, u64::MAX, CryptoHash::default());
     let result = item.insert_part(&encoder, &item_id(), carol, huge_verified.remove(0));
     assert_matches!(result, PartInsertResult::Garbage(AssembledDataError::WrongPartLength));
-    assert_matches!(item.commitments[&huge], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&huge], CommitmentState::Settled);
 
     assert!(tracked_commitments(&item).is_empty());
     // Each claim bound its sender; an uninvolved sender may still open a commitment.
@@ -163,8 +166,8 @@ fn decode_settles_the_commitment_and_refuses_later_parts_under_it() {
 
     let data = decode(&mut item, &encoder, parts, backers.clone());
 
-    assert_matches!(data, SpiceData::ReceiptProof(_));
-    assert_matches!(item.commitments[&commitment], CommitmentState::Settled);
+    assert_matches!(data, Decoded::ReceiptProof(..));
+    assert_matches!(item.commitments().unwrap()[&commitment], CommitmentState::Settled);
     assert!(tracked_commitments(&item).is_empty());
     assert_eq!(item.contributors(&commitment).len(), DATA_PARTS);
     // A re-sent part under the settled commitment is not needed, from anyone.
@@ -176,6 +179,27 @@ fn decode_settles_the_commitment_and_refuses_later_parts_under_it() {
     let result = item.insert_part(&encoder, &item_id(), backers.start, other_parts.remove(0));
     assert_matches!(result, PartInsertResult::ConflictingCommitment);
     assert!(tracked_commitments(&item).is_empty());
+}
+
+#[test]
+fn a_done_item_refuses_every_part_and_binds_no_producer() {
+    let encoder = encoder();
+    let (_, settled_parts) = encode(&encoder, &receipt_data(0, 1));
+    let (_, mut fresh_parts) = encode(&encoder, &other_receipt_data(0, 1));
+    let unbound = DATA_PARTS;
+    let mut item = item_with_producers(DATA_PARTS + 1);
+    decode(&mut item, &encoder, settled_parts, 0..DATA_PARTS);
+
+    item.mark_done();
+
+    for part in fresh_parts.drain(..DATA_PARTS) {
+        let result = item.insert_part(&encoder, &item_id(), unbound, part);
+        assert_matches!(result, PartInsertResult::AlreadySettled);
+    }
+    assert_eq!(
+        item.unbound_producers().map(|(ordinal, _)| ordinal).collect::<Vec<_>>(),
+        [unbound as u64]
+    );
 }
 
 #[test]
@@ -193,10 +217,10 @@ fn second_commitment_decodes_after_the_first_settled() {
     let first_decoded = decode(&mut item, &encoder, first_parts, first_backers);
     let second_decoded = decode(&mut item, &encoder, second_parts, second_backers);
 
-    assert_eq!(first_decoded, first_data);
-    assert_eq!(second_decoded, second_data);
-    assert_matches!(item.commitments[&first], CommitmentState::Settled);
-    assert_matches!(item.commitments[&second], CommitmentState::Settled);
+    assert_eq!(first_decoded, decoded_data(&item_id(), first_data));
+    assert_eq!(second_decoded, decoded_data(&item_id(), second_data));
+    assert_matches!(item.commitments().unwrap()[&first], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&second], CommitmentState::Settled);
 }
 
 #[test]
@@ -215,7 +239,7 @@ fn decoded_data_not_matching_the_committed_hash_is_garbage() {
     };
     assert_matches!(error, AssembledDataError::HashMismatch);
     assert_eq!(item.contributors(&lying).len(), DATA_PARTS);
-    assert_matches!(item.commitments[&lying], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&lying], CommitmentState::Settled);
 }
 
 #[test]
@@ -232,7 +256,7 @@ fn decoded_data_not_matching_its_id_is_garbage() {
     };
     assert_matches!(error, AssembledDataError::InvalidToShardId);
     assert_eq!(item.contributors(&other).len(), DATA_PARTS);
-    assert_matches!(item.commitments[&other], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&other], CommitmentState::Settled);
 }
 
 #[test]
@@ -248,7 +272,7 @@ fn decoded_data_from_another_source_shard_is_garbage() {
         panic!("mismatched commitment did not report garbage: {result:?}");
     };
     assert_matches!(error, AssembledDataError::InvalidFromShardId);
-    assert_matches!(item.commitments[&other], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&other], CommitmentState::Settled);
 }
 
 #[test]
@@ -273,7 +297,7 @@ fn garbage_decode_settles_the_commitment_and_leaves_the_others_tracked() {
     };
     assert_matches!(error, AssembledDataError::Undecodable);
     assert_eq!(item.contributors(&garbage).len(), DATA_PARTS);
-    assert_matches!(item.commitments[&garbage], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&garbage], CommitmentState::Settled);
     assert_eq!(tracked_commitments(&item), HashSet::from([&honest]));
     // A re-sent garbage part under the settled commitment is not needed.
     for (part, sender) in late_garbage_parts.into_iter().zip([liars.start, fresh]) {
@@ -304,4 +328,38 @@ fn garbage_backer_stays_bound_to_the_settled_commitment() {
     // An uninvolved sender still may.
     let result = item.insert_part(&encoder, &item_id(), fresh, second_garbage_parts.remove(0));
     assert_matches!(result, PartInsertResult::Accepted);
+}
+
+#[test]
+fn a_decoded_witness_is_paired_with_its_chunk() {
+    let chunk_id = SpiceChunkId { block_hash: CryptoHash::default(), shard_id: ShardId::new(0) };
+    let data = witness_data_for(chunk_id.clone());
+
+    let decoded = DataId::Witness(chunk_id.clone()).verify_data(data);
+
+    assert_matches!(
+        decoded,
+        Ok(Decoded::Witness(witness)) if witness.chunk_id() == &chunk_id
+    );
+}
+
+#[test]
+fn a_decoded_witness_of_another_chunk_is_garbage() {
+    let chunk_id = SpiceChunkId { block_hash: CryptoHash::default(), shard_id: ShardId::new(0) };
+    let other_chunk_id = SpiceChunkId { shard_id: ShardId::new(1), ..chunk_id };
+
+    let decoded = DataId::Witness(chunk_id).verify_data(witness_data_for(other_chunk_id));
+
+    assert_matches!(decoded, Err(AssembledDataError::InvalidWitnessChunkId));
+}
+
+#[test]
+fn decoded_data_of_another_kind_than_its_id_is_garbage() {
+    let chunk_id = SpiceChunkId { block_hash: CryptoHash::default(), shard_id: ShardId::new(0) };
+
+    let witness_as_proof = item_id().verify_data(witness_data_for(chunk_id.clone()));
+    let proof_as_witness = DataId::Witness(chunk_id).verify_data(receipt_data(0, 1));
+
+    assert_matches!(witness_as_proof, Err(AssembledDataError::IdAndDataMismatch));
+    assert_matches!(proof_as_witness, Err(AssembledDataError::IdAndDataMismatch));
 }

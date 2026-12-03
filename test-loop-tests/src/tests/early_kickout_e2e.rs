@@ -50,6 +50,8 @@ use crate::tests::sync::util::{TEST_EPOCH_SYNC_HORIZON, far_horizon_height};
 use crate::utils::account::{
     create_account_id, create_validator_id, create_validators_spec, validators_spec_clients,
 };
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::node::{NodeRunner, TestLoopNode};
 use crate::utils::setups::derive_new_epoch_config_from_boundary;
 use crate::utils::transactions::{execute_money_transfers, make_accounts};
@@ -90,10 +92,10 @@ const TEST_EPOCH_GRACE_BLOCKS: u64 = 20;
 const TEST_MIN_MISSES: u64 = 5;
 
 /// Asserts `EarlyKickout` is enabled for the genesis protocol version, then shrinks the
-/// early-kickout gate for the calling thread — which is the thread the whole test-loop
+/// early-kickout thresholds (miss floor and grace window) for the calling thread — which is the thread the whole test-loop
 /// chain runs on. Hold the returned guard for the whole test; it restores the production
 /// values when dropped, panic or not.
-fn shrink_early_kickout_gate(
+fn shrink_early_kickout_thresholds(
     min_misses: u64,
     epoch_grace_blocks: u64,
 ) -> EarlyKickoutThresholdGuard {
@@ -105,7 +107,7 @@ fn shrink_early_kickout_gate(
 }
 
 /// A chunk producer on a shard that holds at least one other producer, so blacklisting it
-/// leaves a clean replacement. Keeps the all-blacklisted safety valve out of the picture; it
+/// leaves a clean replacement. Keeps the all-blacklisted keep-one rule out of the picture; it
 /// would suppress the reassignment these tests are about.
 fn pick_target_with_replacement(
     epoch_manager: &Arc<dyn EpochManagerAdapter>,
@@ -177,7 +179,7 @@ struct ReassignmentScan {
 /// it that the grandparent anchor is in the same epoch) for the target's own scheduled
 /// slots on `shard`. For each slot whose grandparent anchor blacklists the target, the
 /// DB-backed resolver must return exactly the blacklist-aware sample — the same
-/// `sample_chunk_producer_excluding` pick the production seeder stores — which is never
+/// `sample_chunk_producer_excluding` pick the production row writer stores — which is never
 /// the target. Mirrors the epoch-manager anti-flap unit test, end-to-end over the real
 /// chain. Stops after two reassigned slots; the callers only need existence, not
 /// exhaustiveness.
@@ -222,7 +224,7 @@ fn scan_reassigned_target_slots(
                         .expect("anchor blacklists the target on this shard");
                     let expected_id = epoch_info
                         .sample_chunk_producer_excluding(shard_layout, shard, height, excluded)
-                        .expect("a healthy replacement must remain (safety-valve guard upstream)");
+                        .expect("a healthy replacement must remain (keep-one guard upstream)");
                     assert_ne!(
                         expected_id, target_id,
                         "excluding sampler must exclude the blacklisted target"
@@ -324,7 +326,7 @@ fn scan_layout_history(
 ///
 /// Setup: 4 block+chunk producers over 2 shards (balance-shards puts 2
 /// producers on each shard, so blacklisting one always leaves a clean
-/// replacement and never trips the all-blacklisted safety valve),
+/// replacement and never trips the all-blacklisted keep-one rule),
 /// `kickouts_standard_80_percent`, and an epoch long enough that the induced
 /// miss crosses the mid-epoch thresholds well before the epoch boundary.
 ///
@@ -339,7 +341,7 @@ fn scan_layout_history(
 fn test_early_kickout_reassignment() {
     init_test_logger();
 
-    let _thresholds = shrink_early_kickout_gate(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
+    let _thresholds = shrink_early_kickout_thresholds(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
 
     // A 50%-share producer clears the grace and the miss floor within ~40 heights.
     // A 200-block epoch leaves comfortable margin so the reassignment lands
@@ -412,7 +414,7 @@ fn test_early_kickout_reassignment() {
     let target_shard_index = shard_layout.get_shard_index(target_shard).unwrap();
     assert!(
         epoch_info.chunk_producers_settlement()[target_shard_index].len() >= 2,
-        "target shard must retain a non-blacklisted producer (safety-valve guard)"
+        "target shard must retain a non-blacklisted producer (keep-one guard)"
     );
 
     let blacklist =
@@ -480,7 +482,7 @@ fn test_early_kickout_reassignment() {
 /// epoch-sync proof applies, the `EpochStart` row it writes for the synced epoch
 /// exists and matches the source — without the fix the test dies here, in
 /// seconds, instead of timing out on catch-up; (1) after catch-up, walking the
-/// canonical chain from the head back to the epoch-sync-seeded first block,
+/// canonical chain from the head back to the epoch-sync-written first block,
 /// every `ChunkProducers` row matches the source — across the synced epoch this
 /// pins the blacklist-activation height and the reassigned producer per shard —
 /// and the synced epoch's validator stats (which feed `next_bp_hash`) match the
@@ -491,11 +493,10 @@ fn test_early_kickout_reassignment() {
 /// The 151->152 activation edge is intentionally not exercised here; it is
 /// covered by the epoch-manager unit tests and the cold-storage boundary test.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_early_kickout_epoch_sync_bootstrap() {
     init_test_logger();
 
-    let _thresholds = shrink_early_kickout_gate(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
+    let _thresholds = shrink_early_kickout_thresholds(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
 
     let epoch_length = 100;
     let target_account = create_validator_id(0);
@@ -586,7 +587,7 @@ fn slow_test_early_kickout_epoch_sync_bootstrap() {
         assert_eq!(
             source_height,
             Some(height),
-            "seeded EpochStart height disagrees with the source for epoch {epoch_id:?}"
+            "written EpochStart height disagrees with the source for epoch {epoch_id:?}"
         );
         (epoch_id, height)
     };
@@ -595,7 +596,7 @@ fn slow_test_early_kickout_epoch_sync_bootstrap() {
     // below would target the wrong epoch. Fail fast here instead.
     assert!(
         synced_epoch_start > epoch_length,
-        "seeded epoch starts at {synced_epoch_start} - epoch sync did not run"
+        "written epoch starts at {synced_epoch_start} - epoch sync did not run"
     );
 
     // Bring the fresh node to the network tip (epoch sync -> header -> state ->
@@ -622,7 +623,7 @@ fn slow_test_early_kickout_epoch_sync_bootstrap() {
     );
 
     // Assertion 1: walk the canonical chain from the catch-up head back to the
-    // epoch-sync-seeded first block, comparing every `ChunkProducers` row against
+    // epoch-sync-written first block, comparing every `ChunkProducers` row against
     // the source. "Node joined" alone is too weak: attribution can diverge
     // (crediting the kicked-out producer for chunks its replacement made) well
     // before a wrong `next_bp_hash` surfaces. Across the synced epoch, row parity
@@ -651,7 +652,7 @@ fn slow_test_early_kickout_epoch_sync_bootstrap() {
             assert!(
                 height >= synced_epoch_start,
                 "walk stepped below the synced epoch start {synced_epoch_start} without \
-                 landing on it (reached {height}); wrong fork or missing seeded block"
+                 landing on it (reached {height}); wrong fork or missing written block"
             );
             let in_synced_epoch = header.epoch_id() == &synced_epoch_id;
             let shard_layout = synced_em.get_shard_layout(header.epoch_id()).unwrap();
@@ -729,7 +730,7 @@ fn slow_test_early_kickout_epoch_sync_bootstrap() {
         let synced_info =
             synced_em.get_validator_info(ValidatorInfoIdentifier::EpochId(synced_epoch_id)).expect(
                 "synced node must compute validator info for the synced epoch \
-                 (EpochOutOfBounds means the seeded EpochStart row is missing)",
+                 (EpochOutOfBounds means the written EpochStart row is missing)",
             );
         let source_info = source_em
             .get_validator_info(ValidatorInfoIdentifier::EpochId(synced_epoch_id))
@@ -868,6 +869,8 @@ fn slow_test_early_kickout_epoch_sync_bootstrap() {
           blacklisting_anchors={blacklisting_anchors})",
         synced_head.height
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 /// State sync under an ACTIVE early kickout.
@@ -881,7 +884,6 @@ fn slow_test_early_kickout_epoch_sync_bootstrap() {
 /// never runs. Here the grace is shrunk, and the blacklist has to rebuild from each epoch's own
 /// stats since it resets at every boundary.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_early_kickout_state_sync_under_active_kickout() {
     init_test_logger();
 
@@ -889,12 +891,12 @@ fn slow_test_early_kickout_state_sync_under_active_kickout() {
     // must be short, and every epoch has to clear its own grace window.
     const GRACE_BLOCKS: u64 = 5;
     const MIN_MISSES: u64 = 3;
-    let _thresholds = shrink_early_kickout_gate(MIN_MISSES, GRACE_BLOCKS);
+    let _thresholds = shrink_early_kickout_thresholds(MIN_MISSES, GRACE_BLOCKS);
 
     // Fits grace, miss accumulation and a post-blacklist runway in one epoch.
     let epoch_length = 30;
     // 2 producers per shard, needed twice over: the stopped target always has a healthy
-    // replacement, so the safety valve never fires and the shard never stalls; and the schedule
+    // replacement, so the keep-one rule never fires and the shard never stalls; and the schedule
     // rotates with height, so the anchor-offset half of the oracle can bite.
     let validators_spec = create_validators_spec(6, 0);
     let clients = validators_spec_clients(&validators_spec);
@@ -971,12 +973,12 @@ fn slow_test_early_kickout_state_sync_under_active_kickout() {
         assert_walk_window(&walk, epoch_length / 2, &label);
         assert_blacklist_read_everywhere(&walk, &label);
         // Both directions: reassigned rows prove this node exercised the active-blacklist
-        // row-seeding path, plain rows prove the probe is not blanket-accepting deviation. Each
+        // row-writing path, plain rows prove the probe is not blanket-accepting deviation. Each
         // side is recomputed from this node's own accessor, never from another node's copy of
         // the row.
         assert!(
             walk.reassigned_rows > 0,
-            "{label}: no row was reassigned away from a blacklisted plain pick, so the \
+            "{label}: no row was reassigned away from a blacklisted plain sample, so the \
              active blacklist was never exercised ({walk:?})"
         );
         assert!(
@@ -985,6 +987,8 @@ fn slow_test_early_kickout_state_sync_under_active_kickout() {
              reassignment from a blanket deviation ({walk:?})"
         );
     }
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 /// Early kickout across a resharding split.
@@ -1019,7 +1023,7 @@ fn slow_test_early_kickout_state_sync_under_active_kickout() {
 fn slow_test_early_kickout_across_resharding() {
     init_test_logger();
 
-    let _thresholds = shrink_early_kickout_gate(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
+    let _thresholds = shrink_early_kickout_thresholds(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
 
     // Genesis runs one version back, so EarlyKickout must already be active there:
     // for the pre-split kickout and the row writes under the base layout.
@@ -1041,7 +1045,7 @@ fn slow_test_early_kickout_across_resharding() {
 
     // 8 equal stakes so balance-assignment puts 4 producers on each base shard. Skewed
     // stakes would be harmful here: stake balancing can isolate a whale alone on a
-    // shard, and the keep-one safety valve would then block the reassignment.
+    // shard, and the keep-one rule would then block the reassignment.
     let validators_spec = create_validators_spec(8, 0);
     let clients = validators_spec_clients(&validators_spec);
     let genesis = TestLoopBuilder::new_genesis_builder()
@@ -1102,7 +1106,7 @@ fn slow_test_early_kickout_across_resharding() {
         let parent_settlement =
             &genesis_epoch_info.chunk_producers_settlement()[parent_shard_index];
         // Fixture precondition, loud fail if balance-assignment ever changes. Distinct
-        // ids, not `len()`: the keep-one valve counts distinct producers, so a duplicate
+        // ids, not `len()`: the keep-one rule counts distinct producers, so a duplicate
         // entry would satisfy a length check vacuously. The post-split guards below
         // check the child settlements independently.
         assert_eq!(
@@ -1196,7 +1200,7 @@ fn slow_test_early_kickout_across_resharding() {
          {parent_shard_id}, got {target_child_shard}"
     );
     let target_child_index = new_shard_layout.get_shard_index(target_child_shard).unwrap();
-    // Distinct ids for the same reason as the parent guard: the keep-one valve counts
+    // Distinct ids for the same reason as the parent guard: the keep-one rule counts
     // distinct producers.
     assert!(
         split_epoch_info.chunk_producers_settlement()[target_child_index]
@@ -1204,7 +1208,7 @@ fn slow_test_early_kickout_across_resharding() {
             .collect::<HashSet<_>>()
             .len()
             >= 2,
-        "target's child shard must retain a healthy replacement (safety-valve guard)"
+        "target's child shard must retain a healthy replacement (keep-one guard)"
     );
 
     // Blacklist-reset proof, part 1: at the first finalized observation inside the split
@@ -1262,7 +1266,7 @@ fn slow_test_early_kickout_across_resharding() {
     }
     // Blacklist-reset proof, part 2: the trigger came from misses accumulated INSIDE the
     // split epoch. Stats are read at the blacklist's own basis — the anchor's last-final
-    // block, the same basis `get_chunk_producer_blacklist` and the production seeder use —
+    // block, the same basis `get_chunk_producer_blacklist` and the production row writer use —
     // not at the newer post-trigger hash, so the floor check pins the exact stats that
     // produced the observed blacklist.
     let trigger_basis_hash = *epoch_manager

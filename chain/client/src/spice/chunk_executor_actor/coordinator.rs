@@ -2,14 +2,22 @@
 //! upstream events to the per-shard executors, and runs the disk-driven
 //! execution-head advance / block postprocessing.
 
-use super::per_shard::{PerShardChunkExecutor, PerShardDeps};
-use crate::spice::data_distributor_actor::SpiceDataDistributorAdapter;
-use crate::spice::data_manager::DataId;
+use super::per_shard::{
+    AppliedChunk, MissingReceiptProofs, PerShardChunkExecutor, PerShardDeps, is_canonical,
+    is_catching_up, is_descendant_of_final_execution_head,
+};
+use crate::spice::data_distributor_actor::{
+    NeedChange, SpiceDataDistributorAdapter, SpiceReceiptProofNeeds,
+};
+use crate::spice::data_manager::ReceiptProofId;
 use near_async::futures::AsyncComputationSpawner;
 use near_async::messaging::IntoSender as _;
-use near_async::messaging::{Handler, Sender};
+use near_async::messaging::{CanSend, Handler, Sender};
+use near_async::{MultiSend, MultiSenderFrom};
 use near_chain::spice::activation::{spice_enabled_at_head_on_startup, spice_enabled_for_block};
-use near_chain::spice::block_application::apply_block_postprocessing;
+use near_chain::spice::block_application::{
+    apply_block_postprocessing, apply_shard_postprocessing,
+};
 use near_chain::spice::chunk_application::ChunkPersistenceConfig;
 use near_chain::spice::core::SpiceCoreReader;
 use near_chain::spice::core_writer_actor::{ExecutionResultEndorsed, ProcessedBlock};
@@ -25,14 +33,16 @@ use near_network::types::{
     NetworkRequests, PeerManagerAdapter, PeerManagerMessageRequest, SnapshotHostEvent,
 };
 use near_primitives::block::Block;
+use near_primitives::block_header::BlockHeader;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
-use near_primitives::types::{NumBlocks, ShardId, SpiceChunkId};
+use near_primitives::types::{BlockHeight, NumBlocks, ShardId};
 use near_store::ShardUId;
 use near_store::Store;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use std::sync::Arc;
 use tracing::instrument;
 
@@ -62,16 +72,23 @@ pub struct ChunkExecutorActor {
     /// `ShardUId` so per-shard state can't be conflated across shard layouts.
     /// Each owns its own network-receipt buffer (no coordinator-side receipt state).
     per_shard_executors: HashMap<ShardUId, PerShardChunkExecutor>,
+    /// The final head's height when executors were last evicted: eviction runs when the final
+    /// head moves, see [`Self::reconcile_tracked_shards`].
+    last_eviction_height: BlockHeight,
 
     pub(crate) validator_signer: MutableValidatorSigner,
     pub(crate) core_reader: SpiceCoreReader,
+
+    /// The blocks postprocessed since this actor started, in order.
+    #[cfg(test)]
+    pub(crate) postprocessed_blocks: Vec<CryptoHash>,
 }
 
 /// Message with incoming unverified receipts corresponding to the block.
 #[derive(Debug, PartialEq)]
 pub struct ExecutorIncomingUnverifiedReceipts {
     /// Id the proof was delivered under.
-    pub data_id: DataId,
+    pub id: ReceiptProofId,
     pub receipt_proof: ReceiptProof,
 }
 
@@ -93,6 +110,17 @@ impl FailedToApplyChunkError {
     pub(crate) fn new(shard_id: ShardId, err: Error) -> Self {
         Self { shard_id, err }
     }
+}
+
+/// The client finished catching up shards for the next epoch.
+#[derive(Debug)]
+pub struct CatchupFinished;
+
+/// The messages the client sends the chunk executor.
+#[derive(Clone, MultiSend, MultiSenderFrom)]
+pub struct ChunkExecutorSenderForClient {
+    pub processed_block: Sender<ProcessedBlock>,
+    pub catchup_finished: Sender<CatchupFinished>,
 }
 
 impl ChunkExecutorActor {
@@ -117,6 +145,9 @@ impl ChunkExecutorActor {
         // `ChainStore` gate its own write methods, which spice never calls
         // (writes go through `apply_chunk_postprocessing` with `ChunkPersistenceConfig`).
         let chain_store = store.chain_store();
+        let last_eviction_height = chain_store
+            .final_head()
+            .map_or_else(|_| chain_store.get_genesis_height(), |final_head| final_head.height);
         Self {
             chain_store,
             transaction_validity_period: genesis.transaction_validity_period,
@@ -127,6 +158,7 @@ impl ChunkExecutorActor {
             apply_chunks_spawner,
             myself_sender,
             per_shard_executors: HashMap::new(),
+            last_eviction_height,
             validator_signer,
             core_reader,
             data_distributor_adapter,
@@ -134,6 +166,8 @@ impl ChunkExecutorActor {
             config,
             snapshot_callbacks,
             advertised_snapshot: None,
+            #[cfg(test)]
+            postprocessed_blocks: Vec::new(),
         }
     }
 
@@ -142,6 +176,7 @@ impl ChunkExecutorActor {
         PerShardDeps {
             runtime_adapter: self.runtime_adapter.clone(),
             epoch_manager: self.epoch_manager.clone(),
+            shard_tracker: self.shard_tracker.clone(),
             network_adapter: self.network_adapter.clone(),
             core_writer_sender: self.core_writer_sender.clone(),
             data_distributor_adapter: self.data_distributor_adapter.clone(),
@@ -225,26 +260,57 @@ impl ChunkExecutorActor {
         Ok(())
     }
 
-    /// Spawn executors for shards tracked this or next epoch and evict ones no
-    /// longer tracked. The this-or-next-epoch set matches the
-    /// `should_apply_chunk(IsCaughtUp, ..)` gate the monolithic executor used:
-    /// a shard rotating in next epoch must keep executing through the boundary
-    /// so it can endorse, otherwise certification stalls at the rotation.
-    /// Eviction is immediate; the apply-done handler's graceful-drop guard covers
-    /// any in-flight apply that lands after eviction.
-    fn reconcile_tracked_shards(&mut self, prev_hash: &CryptoHash) -> Result<(), Error> {
+    /// Spawn executors for the shards `block` applies, those tracked this or next epoch, and
+    /// return them. The this-or-next-epoch set matches the
+    /// `should_apply_chunk(IncludeCatchupShards, ..)` gate the monolithic executor used: a shard
+    /// rotating in next epoch must keep executing through the boundary so it can endorse,
+    /// otherwise certification stalls at the rotation.
+    ///
+    /// When the final head moves, evict the executors of shards that no block from the final head
+    /// up to the head applies, and tell the data distributor that the receipt proofs into them are
+    /// no longer needed: the node applies them at no block from there on. A fork block can then
+    /// never evict an executor the canonical chain needs. The apply-done handler's graceful-drop
+    /// guard covers any in-flight apply that lands after eviction.
+    fn reconcile_tracked_shards(&mut self, prev_hash: &CryptoHash) -> Result<Vec<ShardUId>, Error> {
         let tracked = self.shard_tracker.tracked_shard_uids_this_or_next_epoch(prev_hash)?;
         for shard_uid in &tracked {
             self.get_or_create_per_shard_executor(*shard_uid);
         }
-        let tracked_set: HashSet<ShardUId> = tracked.iter().copied().collect();
-        self.per_shard_executors.retain(|shard_uid, _| tracked_set.contains(shard_uid));
-        Ok(())
+        let final_head = self.chain_store.final_head()?;
+        if final_head.height <= self.last_eviction_height {
+            return Ok(tracked);
+        }
+
+        let mut applied = HashSet::new();
+        for block_hash in iter::once(final_head.last_block_hash)
+            .chain(self.chain_store.get_processed_descendants(&final_head)?)
+        {
+            applied.extend(self.shard_tracker.tracked_shard_uids_this_or_next_epoch(
+                self.chain_store.get_block_header(&block_hash)?.prev_hash(),
+            )?);
+        }
+
+        let evicted: Vec<ShardUId> = self
+            .per_shard_executors
+            .keys()
+            .filter(|shard_uid| !applied.contains(shard_uid))
+            .copied()
+            .collect();
+        for shard_uid in evicted {
+            self.per_shard_executors.remove(&shard_uid);
+            self.data_distributor_adapter.send(SpiceReceiptProofNeeds {
+                to_shard: shard_uid.shard_id(),
+                change: NeedChange::NoLongerNeeded,
+            });
+        }
+        self.last_eviction_height = final_head.height;
+
+        Ok(tracked)
     }
 
-    /// Route a processed block: reconcile the tracked-shard set, then hand the
-    /// block to every tracked shard's executor (each drains its own receipt
-    /// buffer for the parent block).
+    /// Route a processed block: reconcile the tracked-shard set and hand the block to
+    /// every tracked shard's executor (each drains its own receipt buffer for the
+    /// parent block).
     #[instrument(target = "chunk_executor", level = "debug", skip_all, fields(%block_hash))]
     pub(crate) fn handle_processed_block(&mut self, block_hash: &CryptoHash) -> Result<(), Error> {
         // A block from a pre-spice epoch was already executed synchronously as part
@@ -256,9 +322,12 @@ impl ChunkExecutorActor {
         }
         let block = self.chain_store.get_block(block_hash)?;
         let prev_block_hash = *block.header().prev_hash();
-        self.reconcile_tracked_shards(&prev_block_hash)?;
-        for executor in self.per_shard_executors.values_mut() {
-            executor.handle_processed_block(&block);
+        let tracked = self.reconcile_tracked_shards(&prev_block_hash)?;
+        for shard_uid in &tracked {
+            if let Some(executor) = self.per_shard_executors.get_mut(shard_uid) {
+                let missing = executor.handle_processed_block(&block);
+                send_missing_receipt_proofs(&self.data_distributor_adapter, missing);
+            }
         }
         // A node tracking zero shards schedules no applies, so the apply-done
         // postprocess trigger never fires; postprocess the block here instead.
@@ -266,6 +335,118 @@ impl ChunkExecutorActor {
             self.postprocess_block(block_hash)?;
         }
         Ok(())
+    }
+
+    /// Parks again the canonical blocks after the sync block, up to the final execution head, in
+    /// the executor of each shard this node has caught up for the next epoch. Only a shard that
+    /// lost its parked blocks, to a restart, needs it, so it runs at startup and when a catchup
+    /// finishes; the caller retries the parked blocks.
+    fn replay_caught_up_shards(&mut self, block_hash: &CryptoHash) -> Result<(), Error> {
+        let sync_hash = *self.epoch_manager.get_block_info(block_hash)?.epoch_first_block();
+        if sync_hash == CryptoHash::default() {
+            return Ok(());
+        }
+        let sync_header = self.chain_store.get_block_header(&sync_hash)?;
+        self.replay_caught_up_shards_from(&sync_header)?;
+        if sync_header.is_genesis() {
+            return Ok(());
+        }
+        let prev_sync_hash =
+            *self.epoch_manager.get_block_info(sync_header.prev_hash())?.epoch_first_block();
+        if prev_sync_hash == CryptoHash::default() {
+            return Ok(());
+        }
+        let prev_sync_header = self.chain_store.get_block_header(&prev_sync_hash)?;
+        self.replay_caught_up_shards_from(&prev_sync_header)
+    }
+
+    fn replay_caught_up_shards_from(&mut self, sync_header: &BlockHeader) -> Result<(), Error> {
+        let sync_hash = *sync_header.hash();
+        if sync_header.is_genesis() || !sync_header.is_spice() {
+            // No catchup syncs at genesis, and a pre-spice catchup applies the shard in block
+            // processing.
+            return Ok(());
+        }
+        let final_execution_head = self.chain_store.spice_final_execution_head()?;
+        if final_execution_head.height <= sync_header.height() {
+            // Here the final execution head is at or below the sync block, so every block after the
+            // sync block is above it and is parked by normal processing or startup.
+            return Ok(());
+        }
+
+        let chunk_store = self.chain_store.chunk_store();
+        for (shard_uid, executor) in &mut self.per_shard_executors {
+            // Skip a shard already replayed for this sync block, one tracked in the sync block's
+            // epoch or applied at its parent, which is applied block by block, and one that has
+            // applied the final execution head already.
+            if executor.replayed_after_sync_block == Some(sync_hash)
+                || self
+                    .shard_tracker
+                    .cares_about_shard(sync_header.prev_hash(), shard_uid.shard_id())
+                || chunk_store.get_chunk_extra(sync_header.prev_hash(), shard_uid).is_ok()
+                || chunk_store
+                    .get_chunk_extra(&final_execution_head.last_block_hash, shard_uid)
+                    .is_ok()
+            {
+                continue;
+            }
+
+            // State sync writes the chunk extra at the sync block last, after the shard's state,
+            // flat storage and memtrie, but the shard is only caught up once its catchup is done.
+            if chunk_store.get_chunk_extra(&sync_hash, shard_uid).is_err()
+                || is_catching_up(
+                    &self.chain_store,
+                    self.epoch_manager.as_ref(),
+                    sync_header,
+                    shard_uid.shard_id(),
+                )?
+            {
+                continue;
+            }
+
+            // The shard never applies a block at or below the sync block, which is final here.
+            executor.parked_blocks.retain(|(height, _)| *height > sync_header.height());
+            let mut block_hash = sync_hash;
+            while block_hash != final_execution_head.last_block_hash {
+                let Ok(next) = self.chain_store.get_next_block_hash(&block_hash) else {
+                    break;
+                };
+                let Ok(header) = self.chain_store.get_block_header(&next) else {
+                    break;
+                };
+                if header.height() > final_execution_head.height {
+                    break;
+                }
+
+                executor.park_block(&header);
+                block_hash = next;
+            }
+
+            executor.replayed_after_sync_block = Some(sync_hash);
+        }
+
+        Ok(())
+    }
+
+    /// Parks again the blocks of the shards caught up for the next epoch, which a restart loses,
+    /// and retries every parked block, which no event about a parent does once a catchup finishes.
+    /// Runs at startup and when a catchup finishes.
+    pub(crate) fn retry_caught_up_shards(&mut self) {
+        let result = self
+            .chain_store
+            .head()
+            .and_then(|head| self.replay_caught_up_shards(&head.last_block_hash));
+        if let Err(err) = result {
+            tracing::error!(
+                target: "chunk_executor",
+                ?err,
+                "failed to park again the blocks of caught-up shards",
+            );
+        }
+        for executor in self.per_shard_executors.values_mut() {
+            let missing = executor.try_apply_all_parked();
+            send_missing_receipt_proofs(&self.data_distributor_adapter, missing);
+        }
     }
 
     /// Route an apply-done callback to its source shard and return the outgoing
@@ -281,12 +462,18 @@ impl ChunkExecutorActor {
             return Vec::new();
         };
         match executor.handle_apply_chunks_done(block_hash, apply_result) {
-            Ok(proofs) => {
-                // Re-drive this shard's own queue: the just-applied block can make
-                // its next-height successor (same shard) ready. Cross-shard wakeup
-                // is handled by the fanout in `coordinator_post_apply`.
-                executor.try_apply_pending();
-                proofs
+            Ok(AppliedChunk { receipt_proofs, final_execution_head }) => {
+                if let Some(height) = final_execution_head {
+                    self.data_distributor_adapter.send(SpiceReceiptProofNeeds {
+                        to_shard: shard_uid.shard_id(),
+                        change: NeedChange::NoLongerNeededBelow(height),
+                    });
+                }
+                // The just-applied block can make its children in this shard ready.
+                // Cross-shard wakeup is handled by the fanout in `coordinator_post_apply`.
+                let missing = executor.try_apply_children(&block_hash);
+                send_missing_receipt_proofs(&self.data_distributor_adapter, missing);
+                receipt_proofs
             }
             Err(err) => {
                 tracing::error!(target: "chunk_executor", ?err, %block_hash, ?shard_uid, "per-shard apply postprocessing failed");
@@ -301,9 +488,30 @@ impl ChunkExecutorActor {
     pub(crate) fn coordinator_post_apply(
         &mut self,
         block_hash: &CryptoHash,
+        shard_uid: ShardUId,
         outgoing_proofs: &[ReceiptProof],
     ) -> Result<(), Error> {
-        self.try_progress_receiving_shards(outgoing_proofs);
+        self.try_progress_receiving_shards(block_hash, outgoing_proofs);
+        // Block postprocessing follows the shards tracked this epoch: a shard caught up for the
+        // next epoch also applies blocks they have postprocessed already, and postprocessing one
+        // again would move the execution head metric back. A canonical block at or below the
+        // final execution head is final, though, so such a shard's own flat head and memtrie roots
+        // follow it. A fork the head passed is not.
+        let header = self.chain_store.get_block_header(block_hash)?;
+        if !self.shard_tracker.tracked_shard_uids(header.prev_hash())?.contains(&shard_uid) {
+            if is_descendant_of_final_execution_head(&self.chain_store, &header)
+                || !is_canonical(&self.chain_store, header.height(), header.hash())
+            {
+                return Ok(());
+            }
+            apply_shard_postprocessing(
+                self.runtime_adapter.as_ref(),
+                &self.chain_store,
+                shard_uid,
+                &header,
+            );
+            return Ok(());
+        }
         // Each tracked shard's apply-done lands here; postprocess the block once all
         // of them are applied. `postprocess_block` is idempotent, so being driven here
         // repeatedly is harmless.
@@ -313,14 +521,19 @@ impl ChunkExecutorActor {
         Ok(())
     }
 
-    /// Local-path fanout: the receipts in `outgoing_proofs` are already on disk, so
-    /// re-check the parked queue of each locally tracked receiving shard.
-    fn try_progress_receiving_shards(&mut self, outgoing_proofs: &[ReceiptProof]) {
+    /// Local-path fanout: the receipts `block_hash` sends in `outgoing_proofs` are already on disk,
+    /// so retry the parked children of `block_hash` in each locally tracked receiving shard.
+    fn try_progress_receiving_shards(
+        &mut self,
+        block_hash: &CryptoHash,
+        outgoing_proofs: &[ReceiptProof],
+    ) {
         let destinations: HashSet<ShardId> =
             outgoing_proofs.iter().map(|proof| proof.1.to_shard_id).collect();
         for to_shard_id in destinations {
             if let Some(executor) = self.executor_for_shard_id(to_shard_id) {
-                executor.try_apply_pending();
+                let missing = executor.try_apply_children(block_hash);
+                send_missing_receipt_proofs(&self.data_distributor_adapter, missing);
             }
         }
     }
@@ -354,6 +567,8 @@ impl ChunkExecutorActor {
     }
 
     fn postprocess_block(&mut self, block_hash: &CryptoHash) -> Result<(), Error> {
+        #[cfg(test)]
+        self.postprocessed_blocks.push(*block_hash);
         let block = self.chain_store.get_block(block_hash)?;
         // Before `apply_block_postprocessing`, which is what advances the flat head: the
         // snapshot request freezes the flat heads where they are, at or below the sync block,
@@ -368,10 +583,10 @@ impl ChunkExecutorActor {
             &self.chain_store,
             &block,
         )?;
-        // The final execution head may have advanced; drop receipts buffered
-        // against source blocks at or below it — they can never be applied.
+        // The final execution head may have moved past parked forks, which are then never applied.
+        let final_execution_head = self.chain_store.spice_final_execution_head()?;
         for executor in self.per_shard_executors.values_mut() {
-            executor.prune_unverified_receipts_below_final_head()?;
+            executor.drop_forks_up_to(final_execution_head.height);
         }
 
         if let Err(err) = self.advertise_snapshot_if_certified() {
@@ -400,10 +615,10 @@ impl ChunkExecutorActor {
             return Ok(());
         }
 
-        if !shard_uids.iter().all(|shard_uid| {
-            let chunk_id = SpiceChunkId { block_hash: sync_hash, shard_id: shard_uid.shard_id() };
-            self.chain_store.get_chunk_certifying_block(&chunk_id).is_some()
-        }) {
+        if !self.chain_store.are_chunks_certified(
+            &sync_hash,
+            shard_uids.iter().map(|shard_uid| shard_uid.shard_id()),
+        ) {
             // Not every snapshotted chunk is certified yet.
             return Ok(());
         }
@@ -477,17 +692,10 @@ impl ChunkExecutorActor {
 
     fn all_tracked_shards_applied(&self, block_hash: &CryptoHash) -> Result<bool, Error> {
         let prev_hash = *self.chain_store.get_block_header(block_hash)?.prev_hash();
-        let chunk_store = self.chain_store.chunk_store();
         // Gate on shards tracked THIS epoch only: a shard tracked solely for the
         // next epoch has no current-epoch chunk extra and would stall the head.
-        for shard_uid in self.shard_tracker.tracked_shard_uids(&prev_hash)? {
-            match chunk_store.get_chunk_extra(block_hash, &shard_uid) {
-                Ok(_) => {}
-                Err(Error::DBNotFoundErr(_)) => return Ok(false),
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(true)
+        self.chain_store
+            .are_chunks_applied(block_hash, self.shard_tracker.tracked_shard_uids(&prev_hash)?)
     }
 
     fn process_all_ready_blocks(&mut self) -> Result<(), Error> {
@@ -510,6 +718,20 @@ impl ChunkExecutorActor {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn parked_blocks(&self, shard_id: ShardId) -> Vec<CryptoHash> {
+        self.per_shard_executors
+            .iter()
+            .filter(|(shard_uid, _)| shard_uid.shard_id() == shard_id)
+            .flat_map(|(_, executor)| executor.parked_block_hashes())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn park_block(&mut self, shard_uid: ShardUId, header: &BlockHeader) {
+        self.get_or_create_per_shard_executor(shard_uid).park_block(header);
     }
 
     #[cfg(test)]
@@ -560,13 +782,16 @@ impl near_async::messaging::Actor for ChunkExecutorActor {
                 "failed when trying to process all ready blocks on startup",
             );
         }
+        self.retry_caught_up_shards();
     }
 }
 
 impl Handler<ExecutorIncomingUnverifiedReceipts> for ChunkExecutorActor {
     fn handle(&mut self, receipts: ExecutorIncomingUnverifiedReceipts) {
-        let ExecutorIncomingUnverifiedReceipts { data_id, receipt_proof } = receipts;
-        let DataId::ReceiptProof { source, to_shard } = &data_id;
+        let ExecutorIncomingUnverifiedReceipts {
+            id: ReceiptProofId { source, to_shard: to_shard_id },
+            receipt_proof,
+        } = receipts;
         let block_hash = source.block_hash;
         tracing::debug!(
             target: "chunk_executor",
@@ -576,7 +801,6 @@ impl Handler<ExecutorIncomingUnverifiedReceipts> for ChunkExecutorActor {
         );
         // Route to the destination shard's executor, which owns the buffer for
         // receipts addressed to it.
-        let to_shard_id = *to_shard;
         if let Err(err) = self.create_executor_if_shard_tracked(to_shard_id, &block_hash) {
             tracing::error!(target: "chunk_executor", ?err, %block_hash, ?to_shard_id, "failed to look up tracking for an incoming receipt");
         }
@@ -586,8 +810,11 @@ impl Handler<ExecutorIncomingUnverifiedReceipts> for ChunkExecutorActor {
             tracing::debug!(target: "chunk_executor", %block_hash, ?to_shard_id, "receipt for untracked shard; dropping");
             return;
         };
-        if let Err(err) = executor.handle_incoming_receipt(block_hash, receipt_proof) {
-            tracing::error!(target: "chunk_executor", ?err, ?block_hash, "failed while handling incoming receipt");
+        match executor.handle_incoming_receipt(block_hash, receipt_proof) {
+            Ok(missing) => send_missing_receipt_proofs(&self.data_distributor_adapter, missing),
+            Err(err) => {
+                tracing::error!(target: "chunk_executor", ?err, ?block_hash, "failed while handling incoming receipt");
+            }
         }
     }
 }
@@ -607,19 +834,41 @@ impl Handler<ExecutionResultEndorsed> for ChunkExecutorActor {
         // A landed chunk execution result lets each shard verify receipts buffered
         // against this source block and unblock parked children gated on it.
         for executor in self.per_shard_executors.values_mut() {
-            if let Err(err) = executor.handle_execution_result_endorsed(&block_hash) {
-                tracing::error!(target: "chunk_executor", ?err, ?block_hash, "failed while handling execution result endorsed");
+            match executor.handle_execution_result_endorsed(&block_hash) {
+                Ok(missing) => send_missing_receipt_proofs(&self.data_distributor_adapter, missing),
+                Err(err) => {
+                    tracing::error!(target: "chunk_executor", ?err, ?block_hash, "failed while handling execution result endorsed");
+                }
             }
         }
+    }
+}
+
+impl Handler<CatchupFinished> for ChunkExecutorActor {
+    fn handle(&mut self, CatchupFinished: CatchupFinished) {
+        self.retry_caught_up_shards();
     }
 }
 
 impl Handler<ExecutorApplyChunksDone> for ChunkExecutorActor {
     fn handle(&mut self, msg: ExecutorApplyChunksDone) {
         let block_hash = msg.block_hash;
+        let shard_uid = msg.shard_uid;
         let outgoing_proofs = self.per_shard_apply_done(msg);
-        if let Err(err) = self.coordinator_post_apply(&block_hash, &outgoing_proofs) {
+        if let Err(err) = self.coordinator_post_apply(&block_hash, shard_uid, &outgoing_proofs) {
             tracing::error!(target:"chunk_executor", ?err, ?block_hash, "failed to handle apply chunks done");
         }
+    }
+}
+
+/// Tells the data distributor which receipt proofs a shard's executor misses.
+fn send_missing_receipt_proofs(
+    data_distributor_adapter: &SpiceDataDistributorAdapter,
+    missing: MissingReceiptProofs,
+) {
+    let MissingReceiptProofs { to_shard, sources } = missing;
+    if !sources.is_empty() {
+        data_distributor_adapter
+            .send(SpiceReceiptProofNeeds { to_shard, change: NeedChange::Needed(sources) });
     }
 }

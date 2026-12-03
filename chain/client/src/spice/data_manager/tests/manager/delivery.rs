@@ -30,7 +30,7 @@ fn parts_signed_with_a_key_not_valid_for_the_items_block_are_rejected_and_change
 
     assert_matches!(result, Err(SenderFault::InvalidSignature));
     let result = manager.receive_from(&producers()[0], &id, &commitment, parts);
-    assert_matches!(result, Ok(PartsOutcome::Decoded(data)) if data == receipt_data(0, 1));
+    assert_matches!(result, Ok(PartsOutcome::Decoded(data)) if data == decoded_data(&id, receipt_data(0, 1)));
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn received_data_is_delivered_on_decode_and_its_commitment_settled() {
 
     let delivered = manager.receive_from(&producers()[0], &id, &commitment, parts).unwrap();
 
-    assert_matches!(delivered, PartsOutcome::Decoded(data) if data == receipt_data(0, 1));
+    assert_matches!(delivered, PartsOutcome::Decoded(data) if data == decoded_data(&id, receipt_data(0, 1)));
     // Nothing more can arrive under a decoded commitment, so a re-pushed part cannot
     // deliver twice. The item stays until it expires.
     let result = manager.receive_from(&producers()[1], &id, &commitment, late_part);
@@ -69,10 +69,13 @@ fn a_second_commitment_for_a_delivered_id_is_delivered_too() {
     let second_delivered =
         manager.receive_from(&producers()[1], &id, &second, second_parts).unwrap();
 
-    assert_matches!(first_delivered, PartsOutcome::Decoded(data) if data == receipt_data(0, 1));
+    assert_matches!(
+        first_delivered,
+        PartsOutcome::Decoded(data) if data == decoded_data(&id, receipt_data(0, 1))
+    );
     assert_matches!(
         second_delivered,
-        PartsOutcome::Decoded(data) if data == other_receipt_data(0, 1)
+        PartsOutcome::Decoded(data) if data == decoded_data(&id, other_receipt_data(0, 1))
     );
 }
 
@@ -125,7 +128,7 @@ fn a_message_with_a_failing_part_is_rejected_whole_whatever_the_position() {
         );
         // Enough good parts to decode were in the message; none landed and the sender
         // is not bound.
-        assert!(manager.item(&id).commitments.is_empty());
+        assert!(manager.item(&id).commitments().unwrap().is_empty());
         assert!(manager.bound_commitment(&id, &producer).is_none());
     }
 }
@@ -147,7 +150,7 @@ fn a_message_with_more_parts_than_total_is_rejected_before_any_proof_check() {
     let result = manager.manager.receive_from(&producer, &id, &commitment, message);
 
     assert_matches!(result, Err(SenderFault::TooManyParts));
-    assert!(manager.item(&id).commitments.is_empty());
+    assert!(manager.item(&id).commitments().unwrap().is_empty());
     assert!(manager.bound_commitment(&id, &producer).is_none());
 }
 
@@ -168,7 +171,7 @@ fn a_repeated_ordinal_rejects_the_message_whole() {
     // Enough distinct parts to decode were in the message; none landed and the sender is
     // not bound.
     assert_matches!(result, Err(SenderFault::DuplicateOrdinal));
-    assert!(manager.item(&id).commitments.is_empty());
+    assert!(manager.item(&id).commitments().unwrap().is_empty());
     assert!(manager.bound_commitment(&id, &producer).is_none());
 }
 
@@ -186,7 +189,7 @@ fn a_message_from_a_sender_that_is_not_a_producer_is_rejected_before_any_proof_c
     let result = manager.manager.receive_from(&account("stranger.near"), &id, &commitment, message);
 
     assert_matches!(result, Err(SenderFault::NotAProducer));
-    assert!(manager.item(&id).commitments.is_empty());
+    assert!(manager.item(&id).commitments().unwrap().is_empty());
     // The item is untouched: a producer's parts still decode it.
     manager.deliver(&producers()[0], &id, &receipt_data(0, 1));
 }
@@ -200,14 +203,14 @@ fn an_empty_message_is_a_sender_fault_whether_or_not_the_id_is_tracked() {
     let producer = producers()[0].clone();
     let mut manager = TestManager::new(&chain);
     let tracked = manager.track_needed_proof(&blocks[0]);
-    assert!(manager.manager.items.contains_key(&tracked));
-    assert!(!manager.manager.items.contains_key(&untracked));
+    assert!(manager.manager.items.contains(&tracked));
+    assert!(!manager.manager.items.contains(&untracked));
 
     for id in [&tracked, &untracked] {
         let result = manager.manager.receive_from(&producer, id, &commitment, vec![]);
         assert_matches!(result, Err(SenderFault::EmptyMessage));
     }
-    assert!(manager.item(&tracked).commitments.is_empty());
+    assert!(manager.item(&tracked).commitments().unwrap().is_empty());
     assert!(manager.bound_commitment(&tracked, &producer).is_none());
 }
 
@@ -228,6 +231,6 @@ fn a_message_over_the_per_message_cap_is_too_many_parts() {
         let result = manager.manager.receive_from(&producer, id, &commitment, message.clone());
         assert_matches!(result, Err(SenderFault::TooManyParts));
     }
-    assert!(manager.item(&tracked).commitments.is_empty());
+    assert!(manager.item(&tracked).commitments().unwrap().is_empty());
     assert!(manager.bound_commitment(&tracked, &producer).is_none());
 }

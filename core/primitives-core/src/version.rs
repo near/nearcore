@@ -70,6 +70,11 @@ pub enum ProtocolFeature {
     /// `CodeDoesNotExist`. Previously chunk validators rejected such a state
     /// witness as incomplete, which stalled the shard.
     FailCallToMissingGlobalContract,
+    /// BLS12-381 host functions with a per-element cost and the yield resume
+    /// host functions accept input from a register (`len == u64::MAX`).
+    /// Before, they charged gas for `u64::MAX` bytes before they read the
+    /// register, and failed with `IntegerOverflow`.
+    FixRegisterInputCharging,
     /// A bandwidth request for a destination shard that is listed as its own parent
     /// no longer chains that shard's outgoing buffer onto itself.
     FixSelfMappedShardBandwidthRequest,
@@ -103,6 +108,47 @@ pub enum ProtocolFeature {
     /// its own key can then not run again with the same hash. See `initial_nonce_value` in
     /// `near-runtime`.
     RaiseInitialAccessKeyNonce,
+    /// Reject blocks whose body carries a non-empty deprecated `challenges` field.
+    RejectBlockChallenges,
+    /// Track protocol-level contract warmness and cold compilation bytes,
+    /// limiting how many cold contract bytes can be compiled per chunk.
+    /// (not fully implemented, yet. only stabilize when it is fully implemented,
+    /// including payment for new state)
+    ContractCompilationStatus,
+    /// Charge every trie node and value a contract storage operation visits as
+    /// `touching_trie_node`, in one charge. Before, nodes the chunk had already visited were
+    /// charged separately as `read_cached_trie_node`. That costs the same, but when a call that
+    /// created a promise runs out of gas, the split charge burns less. Once
+    /// `MIN_SUPPORTED_PROTOCOL_VERSION` passes this version, the per-chunk trie accounting cache
+    /// (`AccountingState` in `near-runtime`) can be deleted.
+    ChargeAllTrieNodesAsTouched,
+    /// Adds `creation_protocol_version` to action receipts and pins the
+    /// execution fees of the receipt to its creation protocol version.
+    /// This ensures that the fees prepaid at creation match the fees that are
+    /// charged during execution.
+    PinReceiptFees,
+    /// Read each gas key nonce before `DeleteKey` removes it, so the storage
+    /// proof limits count the trie nodes that the removal records.
+    ReadGasKeyNoncesBeforeRemoval,
+    /// Read each key that links an action receipt to its input data before writing it:
+    /// `PostponedReceiptId`, `PendingDataCount` and `PostponedReceipt` when an action
+    /// receipt is postponed, `PromiseYieldReceipt` when a yielded receipt is stored, and
+    /// `ReceivedData` when data arrives. The storage proof limits then count the trie nodes
+    /// that the insert records.
+    ReadDataDependencyKeysBeforeWrite,
+    /// Apply skips, with no outcome, a chunk's transaction whose routing account (the signer, or
+    /// the contract of an ECC) belongs to another shard. Before, it failed with an outcome that
+    /// shares its id with the outcome of the same transaction in its own shard.
+    SkipForeignShardTransactions,
+    /// An action receipt with a single `DeleteAccount` action is instant only when its receiver is
+    /// its predecessor. Before, every such receipt was instant, so a delete of another account ran
+    /// on the sender's shard instead of being forwarded to the receiver's shard.
+    InstantDeleteAccountOnlyForSelf,
+    /// Read the key of each push to an outgoing receipt buffer and to the `PromiseYield`
+    /// timeout queue before writing it. A push writes a new key without reading it, so its
+    /// trie nodes are recorded only when the state update is finalized, after the storage
+    /// proof limits are checked. The read records the same nodes now, so the limits count them.
+    ReadQueueKeysBeforePush,
 }
 
 impl ProtocolFeature {
@@ -129,14 +175,24 @@ impl ProtocolFeature {
             ProtocolFeature::FixContractLoadingCost => 89,
             ProtocolFeature::RaiseInitialAccessKeyNonce => 89,
             ProtocolFeature::RaisePerReceiptStorageProofLimit => 89,
+            ProtocolFeature::FixRegisterInputCharging => 89,
+            ProtocolFeature::PinReceiptFees => 89,
+            ProtocolFeature::ReadGasKeyNoncesBeforeRemoval => 89,
+            ProtocolFeature::ReadDataDependencyKeysBeforeWrite => 89,
+            ProtocolFeature::ExternalContractCalls => 89,
+            ProtocolFeature::SkipForeignShardTransactions => 89,
+            ProtocolFeature::RejectBlockChallenges => 89,
+            ProtocolFeature::ChargeAllTrieNodesAsTouched => 89,
+            ProtocolFeature::InstantDeleteAccountOnlyForSelf => 89,
+            ProtocolFeature::ReadQueueKeysBeforePush => 89,
 
             // Nightly features:
             // TODO(#11201): When stabilizing this feature in mainnet, also remove the temporary code
             // that always enables this for mocknet (see config_mocknet function).
             ProtocolFeature::ShuffleShardAssignments => 143,
-            ProtocolFeature::ExternalContractCalls => 150,
             ProtocolFeature::FixMlDsaCostCharging => 157,
             ProtocolFeature::ReceiptPromiseInputSizeLimit => 157,
+            ProtocolFeature::ContractCompilationStatus => 158,
             // Spice is setup to include nightly, but not be part of it for now so that features
             // that are released before spice can be tested properly.
             ProtocolFeature::Spice => 180,
@@ -184,7 +240,7 @@ pub fn assert_supported_protocol_version(current_protocol_version: ProtocolVersi
 const STABLE_PROTOCOL_VERSION: ProtocolVersion = 89;
 
 // On nightly, pick big enough version to support all features.
-const NIGHTLY_PROTOCOL_VERSION: ProtocolVersion = 157;
+const NIGHTLY_PROTOCOL_VERSION: ProtocolVersion = 159;
 
 // TODO(spice): Once spice is mature and close to release make it part of nightly - at the point in
 // time cargo feature for spice should be removed as well.

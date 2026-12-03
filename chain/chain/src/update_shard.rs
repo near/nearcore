@@ -120,6 +120,22 @@ pub fn process_shard_update(
 
 /// Applies new chunk, which includes applying transactions from chunk and
 /// receipts filtered from outgoing receipts from previous chunks.
+#[tracing::instrument(
+    level = "trace",
+    parent = parent_span.clone(),
+    target = "chain",
+    skip_all,
+    fields(
+        height = data.block.height,
+        shard_id = %shard_context.shard_uid.shard_id(),
+        chunk_hash = ?data.chunk_hash,
+        block_type = ?data.block.block_type,
+        ?apply_reason,
+        transactions_num = data.transactions.len(),
+        incoming_receipts_num = data.receipts.len(),
+        tag_block_production = true,
+    ),
+)]
 pub fn apply_new_chunk(
     apply_reason: ApplyChunkReason,
     parent_span: &tracing::Span,
@@ -140,25 +156,9 @@ pub fn apply_new_chunk(
         storage_context,
     } = data;
     let shard_uid = shard_context.shard_uid;
-    let shard_id = shard_uid.shard_id();
-    let _span = tracing::debug_span!(
-        target: "chain",
-        parent: parent_span,
-        "apply_new_chunk",
-        height = block.height,
-        %shard_id,
-        ?chunk_hash,
-        block_type = ?block.block_type,
-        ?apply_reason,
-        transactions_num = transactions.len(),
-        incoming_receipts_num = receipts.len(),
-        tag_block_production = true)
-    .entered();
-
     let _timer = chunk_hash.map(|chunk_hash| CryptoHashTimer::new(Clock::real(), chunk_hash.0));
     let storage_config = RuntimeStorageConfig {
         state_root: prev_state_root,
-        use_flat_storage: true,
         source: storage_context.storage_data_source,
         state_patch: storage_context.state_patch,
     };
@@ -187,6 +187,19 @@ pub fn apply_new_chunk(
 /// Applies shard update corresponding to missing chunk.
 /// (logunov) From what I know, the state update may include only validator
 /// accounts update on epoch start.
+#[tracing::instrument(
+    level = "trace",
+    parent = parent_span.clone(),
+    target = "chain",
+    skip_all,
+    fields(
+        height = data.block.height,
+        shard_id = %shard_context.shard_uid.shard_id(),
+        block_type = ?data.block.block_type,
+        ?apply_reason,
+        tag_block_production = true,
+    ),
+)]
 pub fn apply_old_chunk(
     apply_reason: ApplyChunkReason,
     parent_span: &tracing::Span,
@@ -197,21 +210,9 @@ pub fn apply_old_chunk(
 ) -> Result<OldChunkResult, Error> {
     let OldChunkData { prev_chunk_extra, block, storage_context } = data;
     let shard_uid = shard_context.shard_uid;
-    let shard_id = shard_uid.shard_id();
-    let _span = tracing::debug_span!(
-        target: "chain",
-        parent: parent_span,
-        "apply_old_chunk",
-        height = block.height,
-        %shard_id,
-        block_type = ?block.block_type,
-        ?apply_reason,
-        tag_block_production = true)
-    .entered();
 
     let storage_config = RuntimeStorageConfig {
         state_root: *prev_chunk_extra.state_root(),
-        use_flat_storage: true,
         source: storage_context.storage_data_source,
         state_patch: storage_context.state_patch,
     };

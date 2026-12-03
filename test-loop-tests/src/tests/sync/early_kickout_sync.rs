@@ -9,7 +9,7 @@
 //! sampler ignores the height when the settlement holds a single entry; cases A and C run
 //! more validators than shards for that reason.
 //!
-//! Adjacent coverage: the epoch-manager unit tests own "seeding writes rows" and
+//! Adjacent coverage: the epoch-manager unit tests own "writing rows" and
 //! the error on a miss (`chain/chain/src/tests/chunk_producers.rs`,
 //! `test_resolution_errors_on_anchor_db_miss`); `tests::early_kickout_e2e` owns sync
 //! under an *active* kickout, where rows deviate from the plain schedule.
@@ -29,6 +29,8 @@ use crate::tests::early_kickout_probe::{
     walk_anchor_rows,
 };
 use crate::utils::account::{create_account_id, create_validators_spec, validators_spec_clients};
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::transactions::{execute_money_transfers, make_accounts};
 use borsh::BorshDeserialize;
 use near_chain_configs::TrackedShardsConfig;
@@ -58,14 +60,12 @@ fn assert_inside_grace_window(walk: &AnchorWalk, label: &str) {
 // so a missing same-epoch row rejects the block and stalls `run_until_synced`. The
 // probes turn that into a positive assertion.
 #[test]
-// TODO(spice-test): mirrors a sync scenario spice marks incompatible; assess and fix for spice.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_early_kickout_far_horizon_observer() {
     init_test_logger();
 
     let epoch_length = 10;
     let accounts = make_accounts(100);
-    // Two shards against four validators: two producers per shard, so the canonical
+    // Two shards against four validators: two producers per shard, so the plain
     // schedule rotates with height and the oracle can detect a wrong anchor offset.
     let mut env = TestLoopBuilder::new()
         .validators(4, 0)
@@ -96,7 +96,7 @@ fn slow_test_early_kickout_far_horizon_observer() {
     run_until_synced(&mut env.test_loop, &env.node_datas, new_node_idx, 0);
 
     // Probe H — header-only region, above the state-sync tail down to the synced epoch
-    // start. Reachable only by a header walk, and where the epoch-sync-seeded rows live.
+    // start. Reachable only by a header walk, and where the epoch-sync-written rows live.
     //
     // Runs before the extra epochs below: the rows survive them today
     // (`DEFAULT_GC_NUM_EPOCHS_TO_KEEP` is 5, margin about one epoch), but that is a
@@ -128,7 +128,7 @@ fn slow_test_early_kickout_far_horizon_observer() {
         assert_eq!(
             source_low,
             Some(low),
-            "seeded EpochStart height disagrees with the source for epoch {low_epoch_id:?}"
+            "written EpochStart height disagrees with the source for epoch {low_epoch_id:?}"
         );
         let walk = walk_anchor_rows(&node, start, low).unwrap_or_else(|err| {
             panic!("header-only probe failed before reaching the floor {low}: {err:?}")
@@ -181,6 +181,9 @@ fn slow_test_early_kickout_far_horizon_observer() {
 
     assert_far_horizon_sync_sequence(&sync_history.borrow());
     verify_balances_on_synced_node(&env.test_loop.data, &env.node_datas, new_node_idx, &accounts);
+    // TODO(spice-test): the test network delivers spice data over direct links only, so with a
+    // single peer this node misses the other producers' receipt proofs and stops executing.
+    assert_certification_kept_up(&env);
 }
 
 // Case B — validator state sync via shard shuffling (true producer catchup).
@@ -192,8 +195,6 @@ fn slow_test_early_kickout_far_horizon_observer() {
 // That single producer per shard also means the schedule does not rotate with height
 // here, so this case cannot detect a wrong anchor offset. Cases A and C carry that.
 #[test]
-// TODO(spice-test): mirrors a sync scenario spice marks incompatible; assess and fix for spice.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_early_kickout_state_sync_shuffling() {
     init_test_logger();
 
@@ -225,10 +226,12 @@ fn slow_test_early_kickout_state_sync_shuffling() {
         assert_inside_grace_window(&walk, &label);
         assert_blacklist_read_everywhere(&walk, &label);
     }
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 // Case C — the 151 -> 152 activation edge, crossed by a node that block-synced from
-// genesis: the early epochs resolve through the canonical sampler with no rows at all,
+// genesis: the early epochs resolve through the plain sampler with no rows at all,
 // then the vote lands the client version and rows become mandatory.
 //
 // Near-horizon rather than far-horizon on purpose. The vote jumps straight to the
@@ -237,8 +240,6 @@ fn slow_test_early_kickout_state_sync_shuffling() {
 // would sit one height inside the window and drift out on any timing change, leaving
 // the pre-activation assertions vacuous.
 #[test]
-// TODO(spice-test): mirrors a sync scenario spice marks incompatible; assess and fix for spice.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_early_kickout_activation_edge_block_sync() {
     init_test_logger();
 
@@ -275,6 +276,7 @@ fn slow_test_early_kickout_activation_edge_block_sync() {
         .node_state_builder()
         .account_id(&new_account)
         .config_modifier(|config| {
+            config.tracked_shards_config = TrackedShardsConfig::AllShards;
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
         })
         .build();
@@ -321,4 +323,6 @@ fn slow_test_early_kickout_activation_edge_block_sync() {
 
     assert_shard_shuffling_happened(&env, &clients);
     tracing::info!(target: "test", activation_height, ?walk, "activation edge probe complete");
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }

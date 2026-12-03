@@ -13,7 +13,6 @@ pub use crate::network_protocol::{
 };
 use crate::recv_permit::RecvMessagePermit;
 use crate::routing::routing_table_view::RoutingTableInfo;
-use crate::spice::data_distribution::SpiceDataRequest;
 use near_async::messaging::{AsyncSender, Sender};
 use near_async::{MultiSend, MultiSenderFrom, time};
 use near_crypto::PublicKey;
@@ -25,6 +24,7 @@ use near_primitives::network::PeerId;
 use near_primitives::optimistic_block::OptimisticBlock;
 use near_primitives::sharding::PartialEncodedChunkWithArcReceipts;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
+use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::SpicePartialData;
 use near_primitives::state_part::StatePartIndex;
 use near_primitives::state_sync::{PartOrHeader, StateRequestAckBody};
@@ -36,7 +36,7 @@ use near_primitives::stateless_validation::contract_distribution::{
 };
 use near_primitives::stateless_validation::partial_witness::VersionedPartialEncodedStateWitness;
 use near_primitives::stateless_validation::state_witness::ChunkStateWitnessAck;
-use near_primitives::transaction::SignedTransaction;
+use near_primitives::transaction::TransactionEnvelope;
 use near_primitives::types::{AccountId, BlockHeight, EpochHeight, ShardId};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
@@ -225,7 +225,8 @@ impl From<NetworkResponses> for PeerManagerMessageResponse {
 
 #[derive(Clone, strum::AsRefStr, Debug, Eq, PartialEq)]
 pub enum SnapshotHostEvent {
-    /// Triggered when the chain head progresses. Updates the epoch height threshold for discarding old snapshot infos.
+    /// Epoch of the latest block header, sent once header sync has caught up with the network
+    /// and again whenever it changes. Bounds the epochs of the snapshot infos the network keeps.
     ChainProgressed { epoch_height: EpochHeight },
     /// Triggers the network to broadcast the snapshot host info to all peers.
     SnapshotCreated { sync_hash: CryptoHash, epoch_height: EpochHeight, shards: Vec<ShardId> },
@@ -283,7 +284,7 @@ pub enum NetworkRequests {
     /// Forwarding a chunk part to a validator tracking the shard
     PartialEncodedChunkForward { account_id: AccountId, forward: PartialEncodedChunkForwardMsg },
     /// Valid transaction but since we are not validators we send this transaction to current validators.
-    ForwardTx(AccountId, SignedTransaction),
+    ForwardTx(AccountId, TransactionEnvelope),
     /// Query transaction status
     TxStatus(AccountId, AccountId, CryptoHash),
     /// Acknowledgement to a chunk's state witness, sent back to the originating chunk producer.
@@ -322,11 +323,6 @@ pub enum NetworkRequests {
     SpiceContractCodeRequest(AccountId, SpiceContractCodeRequest),
     /// SPICE: Message from chunk producer to chunk validator with requested contract code.
     SpiceContractCodeResponse(AccountId, SpiceContractCodeResponse),
-}
-
-#[derive(Debug, strum::IntoStaticStr)]
-pub enum StateSyncEvent {
-    StatePartReceived(ShardId, StatePartIndex),
 }
 
 /// Combines peer address info, chain.
@@ -421,7 +417,6 @@ pub struct PeerManagerAdapter {
     pub request_sender: Sender<PeerManagerMessageRequest>,
     pub request_with_permit_sender: Sender<NetworkRequestWithPermit>,
     pub set_chain_info_sender: Sender<SetChainInfo>,
-    pub state_sync_event_sender: Sender<StateSyncEvent>,
 }
 
 #[derive(Clone, MultiSend, MultiSenderFrom)]
