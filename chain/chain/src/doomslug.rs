@@ -70,6 +70,13 @@ struct DoomslugTip {
     height: BlockHeight,
 }
 
+impl DoomslugTip {
+    /// The tip before Doomslug has seen any block. `set_tip` accepts any height after it.
+    fn unset() -> Self {
+        Self { block_hash: CryptoHash::default(), height: 0 }
+    }
+}
+
 struct DoomslugApprovalsTracker {
     clock: Clock,
     witness: HashMap<AccountId, (Approval, Utc)>,
@@ -405,7 +412,7 @@ impl Doomslug {
                 0,
                 &metrics::LARGEST_THRESHOLD_HEIGHT,
             ),
-            tip: DoomslugTip { block_hash: CryptoHash::default(), height: 0 },
+            tip: DoomslugTip::unset(),
             endorsement_pending: false,
             timer: DoomslugTimer {
                 started: clock.now(),
@@ -422,6 +429,14 @@ impl Doomslug {
 
     pub fn adv_disable(&mut self) {
         self.threshold_mode = DoomslugThresholdMode::NoApprovals
+    }
+
+    /// Prepares for the chain head to switch back to the block at `height`. Forgets the tip, so
+    /// that the next `set_tip` can move it to a lower height, and lowers the largest target
+    /// height, so that the node approves blocks above `height` again.
+    pub fn adv_switch_to_height(&mut self, height: BlockHeight) {
+        self.tip = DoomslugTip::unset();
+        self.largest_target_height.set(height);
     }
 
     /// Returns the `(hash, height)` of the current tip. Currently is only used by tests.

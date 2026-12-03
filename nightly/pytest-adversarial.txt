@@ -22,9 +22,3 @@ pytest adversarial/start_from_genesis.py doomslug_off --features nightly
 #pytest adversarial/start_from_genesis.py overtake doomslug_off
 #pytest adversarial/start_from_genesis.py overtake doomslug_off --features nightly
 #pytest adversarial/start_from_genesis.py overtake doomslug_off --features nightly,protocol_feature_spice
-
-# TODO(#4618): Those tests are currently broken.  Comment out while we’re
-# working on a fix.
-#pytest adversarial/gc_rollback.py
-#pytest adversarial/gc_rollback.py --features nightly
-#pytest adversarial/gc_rollback.py --features nightly,protocol_feature_spice
