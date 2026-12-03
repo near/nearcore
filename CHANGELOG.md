@@ -12,6 +12,7 @@
 * A migration that raises `DB_VERSION` from 53 to 54 rewrites the stored epoch info aggregator in the layout that keeps chunk endorsement stats per validator and per shard, instead of per validator in each shard. A node cannot roll back to a release at version 53. ([#16608](https://github.com/near/nearcore/pull/16608))
 * The epoch statistics behind validator kickout and early chunk producer reassignment are now stored per block in the new hot-only `DBCol::AggregatedEpochStats` column, so reading them no longer walks back to the epoch start. A migration that raises `DB_VERSION` from 54 to 55 writes the rows for the final head's epoch and the blocks above the final head. A node cannot roll back to a release at version 54. ([#16655](https://github.com/near/nearcore/pull/16655))
 * **Important note for operators:** do not run `neard undo-block` with the previous release right before upgrading to this release. The migration does not write rows for the header-only blocks that `undo-block` leaves behind, and the node then cannot record their children. ([#16655](https://github.com/near/nearcore/pull/16655))
+* Indexer: `FailedToFetchData` is split into `Retriable` and `NonRetriable`, with an `is_retriable()` helper, in place of the single `String` variant. The streamer stops retrying a height at once when the error is non-retriable, for example a receipt that is gone from the store; it then skips the height with `skip_broken_blocks`, or terminates as before. Code that matched `FailedToFetchData::String` must match both new variants.
 
 ## [2.15.0]
 
