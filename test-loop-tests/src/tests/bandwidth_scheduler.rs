@@ -58,7 +58,7 @@ use testlib::bandwidth_scheduler::{
 };
 
 #[test]
-fn ultra_slow_test_bandwidth_scheduler_three_shards_random_receipts() {
+fn slow_test_bandwidth_scheduler_three_shards_random_receipts() {
     let scenario = TestScenarioBuilder::new()
         .num_shards(3)
         .default_link_generator(|| Box::new(RandomReceiptSizeGenerator))

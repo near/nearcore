@@ -30,7 +30,7 @@ use std::sync::Arc;
 /// Periodically verify finality is not violated.
 /// This test is designed to reproduce finality bugs on the epoch boundaries.
 #[test]
-fn ultra_slow_test_consensus_with_epoch_switches() {
+fn slow_test_consensus_with_epoch_switches() {
     init_test_logger();
 
     let seed: u64 = thread_rng().r#gen();

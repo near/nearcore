@@ -351,7 +351,7 @@ fn test_gc_remove_fork_small() {
 }
 
 #[test]
-fn ultra_slow_test_gc_remove_fork_large() {
+fn slow_test_gc_remove_fork_large() {
     test_gc_remove_fork_common(20)
 }
 
@@ -397,7 +397,7 @@ fn test_gc_not_remove_fork_small() {
 }
 
 #[test]
-fn ultra_slow_test_gc_not_remove_fork_large() {
+fn slow_test_gc_not_remove_fork_large() {
     test_gc_not_remove_fork_common(20)
 }
 
@@ -481,7 +481,7 @@ fn test_gc_boundaries_small() {
 }
 
 #[test]
-fn ultra_slow_test_gc_boundaries_large() {
+fn slow_test_gc_boundaries_large() {
     test_gc_boundaries_common(20)
 }
 
@@ -509,7 +509,7 @@ fn slow_test_gc_random_small() {
 }
 
 #[test]
-fn ultra_slow_test_gc_random_large() {
+fn slow_test_gc_random_large() {
     test_gc_random_common(25);
 }
 
@@ -541,7 +541,7 @@ fn test_gc_pine_small() {
 }
 
 #[test]
-fn ultra_slow_test_gc_pine() {
+fn slow_test_gc_pine() {
     for max_changes in 1..=20 {
         let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
         for i in 1..100 {
@@ -573,7 +573,7 @@ fn test_gc_star_small() {
 }
 
 #[test]
-fn ultra_slow_test_gc_star_large() {
+fn slow_test_gc_star_large() {
     test_gc_star_common(20)
 }
 
