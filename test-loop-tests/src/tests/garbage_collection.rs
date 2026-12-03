@@ -187,10 +187,8 @@ fn test_gc_removes_forks() {
 
     // Check: once GC moves past the fork, every node has removed its fork blocks.
     for node_index in 0..num_validators {
-        env.node_runner(node_index).run_until(
-            |node| node.client().chain.chain_store.tail() > fork_height,
-            Duration::seconds(120),
-        );
+        env.node_runner(node_index)
+            .run_until(|node| node.tail() > fork_height, Duration::seconds(120));
     }
     for (node_index, hash) in fork_blocks {
         let chain_store = &env.node(node_index).client().chain.chain_store;
