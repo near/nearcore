@@ -1,5 +1,5 @@
 use super::*;
-use crate::spice::data_manager::serve_cap::{CapClass, ServedBytes};
+use crate::spice::data_manager::serve_cap::ServedBytes;
 
 const HEIGHT: BlockHeight = 10;
 const PART_LENGTH: u64 = 100;
@@ -11,32 +11,30 @@ fn id() -> DataId {
     DataId::receipt_proof(CryptoHash::default(), ShardId::new(0), ShardId::new(1))
 }
 
-/// Classes a request and charges it if it fits, as the server does after serving it. Returns
+/// Charges a request if it is not over the cap, as the server does after serving it. Returns
 /// the cost of a request over the cap.
 fn serve_at(
     served: &mut ServedBytes,
     height: BlockHeight,
     account: &AccountId,
     parts: u64,
-    tail: BlockHeight,
+    lowest_kept: BlockHeight,
 ) -> Option<u64> {
     let requested = requested_item(&id(), (0..parts).collect()).parts_in_range(PRODUCERS).unwrap();
-    match served.class(height, &id(), account, requested) {
-        CapClass::Within(pending) => {
-            served.charge(pending, PART_LENGTH, tail);
-            None
-        }
-        CapClass::Over { cost } => Some(cost),
+    let over_cap = served.over_cap(height, &id(), account, requested);
+    if over_cap.is_none() {
+        served.charge(height, &id(), account, requested, PART_LENGTH, lowest_kept);
     }
+    over_cap
 }
 
 fn serve(
     served: &mut ServedBytes,
     account: &AccountId,
     parts: u64,
-    tail: BlockHeight,
+    lowest_kept: BlockHeight,
 ) -> Option<u64> {
-    serve_at(served, HEIGHT, account, parts, tail)
+    serve_at(served, HEIGHT, account, parts, lowest_kept)
 }
 
 #[test]
@@ -85,7 +83,7 @@ fn two_accounts_on_one_item_are_charged_independently() {
 }
 
 #[test]
-fn records_below_the_tail_are_dropped_and_one_at_the_tail_is_kept() {
+fn records_below_the_lowest_kept_height_are_dropped_and_one_at_it_is_kept() {
     let mut served = ServedBytes::default();
     let validator = account("validator.near");
     let below = HEIGHT - 1;

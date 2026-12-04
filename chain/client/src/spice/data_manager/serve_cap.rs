@@ -3,7 +3,8 @@ use super::request::PartsInRange;
 use near_primitives::types::{AccountId, BlockHeight};
 use std::collections::{BTreeMap, HashMap};
 
-/// How many times over a verified requester may be served every part of an item.
+/// How many times over a verified requester is served every part of an item as a validator;
+/// past that, its requests for the item are treated as unverified.
 const SERVES_PER_PART: u64 = 2;
 
 /// Bytes this node served each verified requester per item, kept by the item's block height.
@@ -19,81 +20,48 @@ struct ServedRecord {
     cap: u64,
 }
 
-/// Where a request stands against the requester's cap for the item.
-#[derive(Debug)]
-pub(crate) enum CapClass {
-    /// Fits the cap; charged once its parts are served.
-    Within(PendingCharge),
-    /// Would take the requester past the cap; `cost` is the bytes it asks for.
-    Over { cost: u64 },
-}
-
-/// A charge for a request that fits the cap. Built only by [`ServedBytes::class`].
-#[derive(Debug)]
-pub(crate) struct PendingCharge {
-    height: BlockHeight,
-    key: (DataId, AccountId),
-    kind: ChargeKind,
-}
-
-#[derive(Debug)]
-enum ChargeKind {
-    /// The requester's first request for the item; the part length is known only after the encode.
-    Open(PartsInRange),
-    /// Adds to the existing record.
-    Add { cost: u64 },
-}
-
 impl ServedBytes {
-    /// Classes a request for `id`, at `height`, by `account`.
-    pub(crate) fn class(
+    /// The bytes `account` asks for `id` at `height` if they would take it past its cap, else
+    /// `None`. A first request always fits.
+    pub(crate) fn over_cap(
         &self,
         height: BlockHeight,
         id: &DataId,
         account: &AccountId,
         requested: PartsInRange,
-    ) -> CapClass {
-        let key = (id.clone(), account.clone());
-        let Some(record) = self.by_height.get(&height).and_then(|records| records.get(&key)) else {
-            return CapClass::Within(PendingCharge {
-                height,
-                key,
-                kind: ChargeKind::Open(requested),
-            });
-        };
+    ) -> Option<u64> {
+        let record = self.by_height.get(&height)?.get(&(id.clone(), account.clone()))?;
         let cost = requested.parts() * record.part_length;
         match record.served.checked_add(cost) {
-            Some(total) if total <= record.cap => {
-                CapClass::Within(PendingCharge { height, key, kind: ChargeKind::Add { cost } })
-            }
-            _ => CapClass::Over { cost },
+            Some(total) if total <= record.cap => None,
+            _ => Some(cost),
         }
     }
 
-    /// Charges a served request whose parts are `part_length` bytes each, then drops every record
-    /// below `tail`.
-    pub(crate) fn charge(&mut self, pending: PendingCharge, part_length: u64, tail: BlockHeight) {
-        let PendingCharge { height, key, kind } = pending;
-        match kind {
-            ChargeKind::Open(requested) => {
-                let record = ServedRecord {
-                    served: requested.parts() * part_length,
-                    part_length,
-                    cap: SERVES_PER_PART * requested.producers() * part_length,
-                };
-                let previous = self.by_height.entry(height).or_default().insert(key, record);
-                debug_assert!(previous.is_none(), "a record is opened once");
-            }
-            ChargeKind::Add { cost } => {
-                let record = self
-                    .by_height
-                    .get_mut(&height)
-                    .and_then(|records| records.get_mut(&key))
-                    .expect("a charge is classed against an existing record");
-                record.served += cost;
-            }
-        }
-        self.by_height = self.by_height.split_off(&tail);
+    /// Charges a served request that is not over the cap, whose parts are `part_length` bytes
+    /// each, then drops every record below `lowest_kept`.
+    pub(crate) fn charge(
+        &mut self,
+        height: BlockHeight,
+        id: &DataId,
+        account: &AccountId,
+        requested: PartsInRange,
+        part_length: u64,
+        lowest_kept: BlockHeight,
+    ) {
+        let record = self
+            .by_height
+            .entry(height)
+            .or_default()
+            .entry((id.clone(), account.clone()))
+            .or_insert_with(|| ServedRecord {
+                served: 0,
+                part_length,
+                cap: SERVES_PER_PART * requested.producers() * part_length,
+            });
+        record.served += requested.parts() * record.part_length;
+        debug_assert!(record.served <= record.cap, "a charge is checked against the cap");
+        self.by_height = self.by_height.split_off(&lowest_kept);
     }
 
     /// Bytes charged to `account` for `id` at `height`.

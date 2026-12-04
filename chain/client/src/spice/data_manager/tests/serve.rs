@@ -1,4 +1,5 @@
 use super::*;
+use crate::spice::data_manager::policy::witness;
 use near_chain::test_utils::{
     get_chain_with_genesis_and_epoch_config_store, get_chain_with_num_shards,
     produce_spice_block_certifying_parent,
@@ -417,7 +418,30 @@ fn a_validators_first_two_full_answers_are_charged_and_later_ones_are_served_unc
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn a_request_that_would_cross_the_cap_is_over_it_whole() {
+fn a_record_is_dropped_once_its_block_is_certified() {
+    let (mut chain, blocks) = chain_with_blocks(1);
+    let old = &blocks[0];
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(validator());
+    let [(old_id, _), _] = stored_items(&chain, old);
+    serve(&mut server, &requester, &old_id, &all_ordinals());
+    assert!(server.served_bytes().served(old.header().height(), &old_id, &validator()).is_some());
+
+    let mut block = old.clone();
+    while witness::lowest_needed_height(&chain.chain_store).unwrap() <= old.header().height() {
+        assert!(block.header().height() < old.header().height() + 10, "never certified");
+        block = produce_spice_block_certifying_parent(&mut chain, &block);
+    }
+    let [(new_id, _), _] = stored_items(&chain, &block);
+    serve(&mut server, &requester, &new_id, &all_ordinals());
+
+    assert_eq!(server.served_bytes().served(old.header().height(), &old_id, &validator()), None);
+    assert!(server.served_bytes().served(block.header().height(), &new_id, &validator()).is_some());
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_request_that_would_cross_the_cap_is_served_and_charges_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let height = blocks[0].header().height();
     let mut server = test_server(&chain);
@@ -488,13 +512,9 @@ fn a_request_over_the_cap_is_counted_even_when_the_item_is_no_longer_stored() {
     store_update.delete(DBCol::witnesses(), &get_witnesses_key(blocks[0].hash(), ShardId::new(0)));
     store_update.commit();
 
-    let over_cap = crate::metrics::SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES
-        .with_label_values(&[<&'static str>::from(&id)]);
-    let counted_before = over_cap.get();
     let served =
         server.requested_parts(&producers()[0], &requester, &requested_item(&id, all_ordinals()));
     assert_matches!(served, Ok(ServeOutcome::NotStored));
     assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(full_cap));
-    // Other tests may add to the shared counter, never subtract.
-    assert!(over_cap.get() - counted_before >= TOTAL_PARTS as u64 * part_length);
+    assert_eq!(server.over_cap_requested_bytes(), TOTAL_PARTS as u64 * part_length);
 }
