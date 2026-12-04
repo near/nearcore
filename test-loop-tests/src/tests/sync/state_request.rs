@@ -2,6 +2,7 @@
 
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
+use crate::tests::sync::util::await_sync_hash;
 use crate::utils::account::create_account_id;
 use near_async::messaging::Handler;
 use near_async::time::Duration;
@@ -15,22 +16,6 @@ use near_primitives::state_sync::ShardStateSyncResponseHeader;
 use near_primitives::types::{BlockHeightDelta, ShardId};
 
 const EPOCH_LENGTH: BlockHeightDelta = 10;
-
-fn await_sync_hash(env: &mut TestLoopEnv) -> CryptoHash {
-    env.node_runner(0).run_until(
-        |node| {
-            let tip = node.head();
-            if tip.epoch_id == Default::default() {
-                return false;
-            }
-            node.client().chain.get_sync_hash(&tip.last_block_hash).unwrap().is_some()
-        },
-        Duration::seconds(20),
-    );
-    let client = env.node(0).client();
-    let tip = client.chain.head().unwrap();
-    client.chain.get_sync_hash(&tip.last_block_hash).unwrap().unwrap()
-}
 
 /// Waits until node 0 can build the state sync header and returns it. Under SPICE the header
 /// needs the sync block's chunk to be certified.
