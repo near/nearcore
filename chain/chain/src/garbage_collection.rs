@@ -91,6 +91,8 @@ impl ChainStore {
     // Overall:
     // 1. GC procedure is handled by `clear_old_blocks_data()` function.
     // 2. `clear_old_blocks_data()` runs GC process for all blocks from the Tail to GC Stop Height provided by Epoch Manager.
+    //    For spice, GC Stop Height counts back from the final execution head while it is behind the Head,
+    //    so that GC does not pass the blocks this node has not applied yet.
     // 3. `clear_old_blocks_data()` executes separately:
     //    a. Forks Clearing runs for each height from Tail up to GC Stop Height.
     //    b. Canonical Chain Clearing (CCC) from (Tail + 1) up to GC Stop Height.
@@ -177,7 +179,8 @@ impl ChainStore {
             return Ok(());
         }
         let tail = self.tail();
-        let gc_stop_height = runtime_adapter.get_gc_stop_height(&head.last_block_hash);
+        let gc_head = self.chain_store().gc_head()?;
+        let gc_stop_height = runtime_adapter.get_gc_stop_height(&gc_head.last_block_hash);
         if gc_stop_height > head.height {
             return Err(Error::GCError("gc_stop_height cannot be larger than head.height".into()));
         }
