@@ -307,20 +307,14 @@ class GasKeyTest(MirrorTestCase):
         self._block_count += 1
         if self._transfers_sent or self._block_count <= 10:
             return
-        # Gas key V1 tx nonces are uniquely identified by the (nonce, nonce_index)
-        # pair, so reusing the same nonce value across different nonce_index slots
-        # is valid. The * 1000000 + 1 ensures the nonce exceeds the current
-        # access key nonce so the transaction is accepted.
         for gas_key, num_nonces, recipient in [
             (self.gas_key_1, self.num_nonces_1, self.gk1_recipient),
             (self.gas_key_2, self.num_nonces_2, self.gk2_recipient),
         ]:
-            for nonce_index in range(num_nonces):
-                mirror_utils.send_gas_key_transfer(ctx.node, gas_key,
-                                                   recipient.account_id(),
-                                                   10**24,
-                                                   ctx.nonce * 1000000 + 1,
-                                                   nonce_index, ctx.bhash)
+            mirror_utils.send_gas_key_transfers(ctx.node, gas_key, gas_key.pk,
+                                                num_nonces,
+                                                recipient.account_id(), 10**24,
+                                                ctx.bhash)
         self._transfers_sent = True
 
     def check(self, node):
@@ -483,15 +477,14 @@ class MlDsa65Test(MirrorTestCase):
         # The gas key signs V1 txs instead, so the mirror maps its full pubkey
         # through NonceKind::GasKey(i) / view_gas_key_nonces rather than the
         # access key path. One tx per nonce index: a gas key V1 nonce is keyed
-        # by (nonce, nonce_index), and * 1000000 + 1 keeps it above the current
-        # access key nonce.
-        nonce_index = self._sent['gas']
-        if nonce_index < self.txs_per_key:
-            mirror_utils.send_gas_key_transfer(ctx.node, self.gas_key,
-                                               self.gas_recipient.account_id(),
-                                               10**24, ctx.nonce * 1000000 + 1,
-                                               nonce_index, ctx.bhash)
-            self._sent['gas'] = nonce_index + 1
+        # by (nonce, nonce_index).
+        if self._sent['gas'] < self.txs_per_key:
+            mirror_utils.send_gas_key_transfers(ctx.node, self.gas_key,
+                                                self.gas_key.full_pk,
+                                                self.txs_per_key,
+                                                self.gas_recipient.account_id(),
+                                                10**24, ctx.bhash)
+            self._sent['gas'] = self.txs_per_key
 
     def check(self, node):
         for label, mldsa_key in [('access', self.access_key),
@@ -544,6 +537,22 @@ class MlDsa65Test(MirrorTestCase):
 
         logger.info(f'{self.name}: target chain carries the mapped ML-DSA-65 '
                     'keys and the txs they signed')
+
+
+def wait_for_flat_head(node, target_height):
+    """Waits until the flat head of every shard is at `target_height` or above.
+
+    The node takes a state snapshot soon after it starts, and a pending
+    snapshot holds the flat head in place. On a slow machine the snapshot can
+    take longer than the pre-fork phase.
+    """
+    metrics = utils.MetricsTracker(node)
+    for _ in utils.poll_blocks(node, timeout=mirror_utils.TIMEOUT):
+        samples = metrics.get_metric_all_values('near_flat_storage_head_height')
+        flat_heads = [int(value) for _, value in samples]
+        logger.info(f'flat heads {flat_heads}, waiting for {target_height}')
+        if flat_heads and min(flat_heads) >= target_height:
+            return
 
 
 def build_images(config, test_cases):
@@ -604,6 +613,10 @@ def build_images(config, test_cases):
                              ctx.bhash)
         if height > 12:
             break
+
+    # fork-network forks at the flat head, so the flat head must include the
+    # pre-fork transactions before the node stops.
+    wait_for_flat_head(source_node, height)
 
     # Phase 3: stop source, copy its DB, run fork-network on the copy -> target image
     logger.info('Phase 3: creating target image via fork-network')

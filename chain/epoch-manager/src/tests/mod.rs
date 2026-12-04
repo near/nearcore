@@ -1,4 +1,7 @@
+mod aggregator_consistency;
+#[cfg(feature = "test_features")]
 mod early_kickout;
+#[cfg(feature = "test_features")]
 mod epoch_start_fork_determinism;
 mod pick_shard_to_split;
 mod random_epochs;
@@ -9,8 +12,7 @@ use crate::test_utils::{
     DEFAULT_TOTAL_SUPPLY, block_info, change_stake, default_reward_calculator, epoch_config,
     epoch_info, epoch_info_with_num_seats, hash_range, record_block,
     record_block_with_final_block_hash, record_block_with_version, record_blocks,
-    record_with_block_info, reward, setup_default_epoch_manager,
-    setup_default_epoch_manager_at_version, setup_epoch_manager, stake,
+    record_with_block_info, reward, setup_default_epoch_manager, setup_epoch_manager, stake,
 };
 use itertools::Itertools;
 use near_chain_configs::test_genesis::TestEpochConfigBuilder;
@@ -35,11 +37,6 @@ use near_store::test_utils::create_test_store;
 use num_rational::{Ratio, Rational32};
 use std::cmp::Ordering;
 use std::vec;
-
-/// Highest protocol version with EarlyKickout still off, for tests that must keep
-/// observing pre-activation behaviour after the feature stabilizes.
-const PV_BEFORE_EARLY_KICKOUT: ProtocolVersion =
-    ProtocolFeature::EarlyKickout.protocol_version() - 1;
 
 #[test]
 fn test_stake_validator() {
@@ -1222,27 +1219,21 @@ fn test_epoch_info_aggregator() {
     record_block(&mut em, Default::default(), h[0], 0, vec![]);
     record_block_with_final_block_hash(&mut em, h[0], h[1], h[0], 1, vec![]);
     record_block_with_final_block_hash(&mut em, h[1], h[3], h[0], 3, vec![]);
-    assert_eq!(h[0], em.epoch_info_aggregator.last_block_hash);
     let epoch_id = em.get_epoch_id(&h[3]).unwrap();
     let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
 
     let mut tracker = HashMap::new();
     update_tracker(&epoch_info, 1..4, &[1, 3], &mut tracker);
 
-    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[3]).unwrap();
-    assert_eq!(aggregator.block_tracker, tracker);
-    // get_epoch_info_aggregator_upto_last does not change
-    // epoch_info_aggregator
-    assert_eq!(h[0], em.epoch_info_aggregator.last_block_hash);
+    let aggregator = em.get_aggregated_epoch_stats(&h[3]).unwrap();
+    assert_eq!(*aggregator.block_tracker(), tracker);
 
     record_block_with_final_block_hash(&mut em, h[3], h[5], h[1], 5, vec![]);
-    assert_eq!(h[1], em.epoch_info_aggregator.last_block_hash);
 
     update_tracker(&epoch_info, 4..6, &[5], &mut tracker);
 
-    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[5]).unwrap();
-    assert_eq!(aggregator.block_tracker, tracker);
-    assert_eq!(h[1], em.epoch_info_aggregator.last_block_hash);
+    let aggregator = em.get_aggregated_epoch_stats(&h[5]).unwrap();
+    assert_eq!(*aggregator.block_tracker(), tracker);
 }
 
 /// `version_tracker` and `all_proposals` are last-value (not additive): the
@@ -1283,22 +1274,21 @@ fn test_epoch_info_aggregator_overwrites_latest_version_and_proposal() {
         high_version,
     );
 
-    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[3]).unwrap();
+    let aggregator = em.get_aggregated_epoch_stats(&h[3]).unwrap();
     assert_eq!(
-        aggregator.version_tracker.get(&0),
+        aggregator.version_tracker().get(&0),
         Some(&high_version),
         "version_tracker must hold the latest (highest-height) reported version"
     );
     assert_eq!(
-        aggregator.all_proposals.get(&account).map(|p| p.stake()),
+        aggregator.all_proposals().get(&account).map(|p| p.stake()),
         Some(large_stake),
         "all_proposals must hold the latest (highest-height) proposal"
     );
 }
 
-/// If the node stops and restarts, the aggregator should be able to recover
 #[test]
-fn test_epoch_info_aggregator_data_loss() {
+fn test_epoch_info_aggregator_after_restart() {
     let stake_amount = Balance::from_yoctonear(1_000_000);
     let validators =
         vec![("test1".parse().unwrap(), stake_amount), ("test2".parse().unwrap(), stake_amount)];
@@ -1336,8 +1326,13 @@ fn test_epoch_info_aggregator_data_loss() {
             stake_amount.checked_add(Balance::from_yoctonear(10)).unwrap(),
         )],
     );
-    assert_eq!(h[1], em.epoch_info_aggregator.last_block_hash);
-    em.epoch_info_aggregator = EpochInfoAggregator::default();
+    let mut em = EpochManager::new(
+        em.store.clone(),
+        em.config.clone(),
+        em.reward_calculator.clone(),
+        vec![],
+    )
+    .unwrap();
     record_block(
         &mut em,
         h[3],
@@ -1348,15 +1343,14 @@ fn test_epoch_info_aggregator_data_loss() {
             stake_amount.checked_sub(Balance::from_yoctonear(1)).unwrap(),
         )],
     );
-    assert_eq!(h[3], em.epoch_info_aggregator.last_block_hash);
     let epoch_id = em.get_epoch_id(&h[5]).unwrap();
     let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
     let mut tracker = HashMap::new();
     update_tracker(&epoch_info, 1..6, &[1, 3, 5], &mut tracker);
-    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[5]).unwrap();
-    assert_eq!(aggregator.block_tracker, tracker);
+    let aggregator = em.get_aggregated_epoch_stats(&h[5]).unwrap();
+    assert_eq!(*aggregator.block_tracker(), tracker);
     assert_eq!(
-        aggregator.all_proposals,
+        *aggregator.all_proposals(),
         vec![
             stake(
                 "test1".parse().unwrap(),
@@ -1412,9 +1406,9 @@ fn test_epoch_info_aggregator_reorg_past_final_block() {
     let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
     let mut tracker = HashMap::new();
     update_tracker(&epoch_info, 1..6, &[1, 2, 5], &mut tracker);
-    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[5]).unwrap();
-    assert_eq!(aggregator.block_tracker, tracker);
-    assert!(aggregator.all_proposals.is_empty());
+    let aggregator = em.get_aggregated_epoch_stats(&h[5]).unwrap();
+    assert_eq!(*aggregator.block_tracker(), tracker);
+    assert!(aggregator.all_proposals().is_empty());
 }
 
 #[test]
@@ -1466,9 +1460,9 @@ fn test_epoch_info_aggregator_reorg_beginning_of_epoch() {
     let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
     let mut tracker = HashMap::new();
     update_tracker(&epoch_info, 5..8, &[7], &mut tracker);
-    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[7]).unwrap();
-    assert_eq!(aggregator.block_tracker, tracker);
-    assert!(aggregator.all_proposals.is_empty());
+    let aggregator = em.get_aggregated_epoch_stats(&h[7]).unwrap();
+    assert_eq!(*aggregator.block_tracker(), tracker);
+    assert!(aggregator.all_proposals().is_empty());
 }
 
 fn count_missing_blocks(
@@ -1501,9 +1495,9 @@ fn get_num_validator_blocks(
     let validator_id = *epoch_info
         .get_validator_id(account_id)
         .ok_or_else(|| EpochError::NotAValidator(account_id.clone(), *epoch_id))?;
-    let aggregator = em_handle.read().get_epoch_info_aggregator_upto_last(last_known_block_hash)?;
+    let aggregator = em_handle.read().get_aggregated_epoch_stats(last_known_block_hash)?;
     Ok(aggregator
-        .block_tracker
+        .block_tracker()
         .get(&validator_id)
         .unwrap_or(&ValidatorStats { produced: 0, expected: 0 })
         .clone())
@@ -1847,6 +1841,88 @@ fn test_chunk_validator_kickout_using_endorsement_stats() {
 }
 
 #[test]
+// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn test_chunk_endorsement_stats_by_shard() {
+    let num_validators = 3;
+    let num_blocks = 5;
+    let epoch_length = 10;
+    let validators: Vec<(AccountId, Balance)> = (0..num_validators)
+        .map(|i| (format!("test{i}").parse().unwrap(), Balance::from_yoctonear(1_000_000)))
+        .collect();
+    let mut em =
+        setup_default_epoch_manager(validators, epoch_length, 2, num_validators as u64, 90, 60);
+    // Genesis plus `num_blocks` blocks, all in the first epoch.
+    assert!(num_blocks < epoch_length);
+    let h = hash_range(num_blocks as usize + 1);
+    record_block(&mut em, Default::default(), h[0], 0, vec![]);
+    let epoch_id = em.get_next_epoch_id(&h[0]).unwrap();
+    let shard_layout = em.get_shard_layout(&epoch_id).unwrap();
+
+    // Setup: "test2" misses its endorsements on shard 1 only.
+    for height in 1..h.len() {
+        let height = height as u64;
+        let mut endorsements = vec![];
+        for shard_id in shard_layout.shard_ids() {
+            let shard_endorsements = em
+                .get_chunk_validator_assignments(&epoch_id, shard_id, height)
+                .unwrap()
+                .ordered_chunk_validators()
+                .iter()
+                .map(|account| !(account.as_str() == "test2" && shard_id == ShardId::new(1)))
+                .collect();
+            endorsements.push(shard_endorsements);
+        }
+        let prev_hash = h[height as usize - 1];
+        let block_info = BlockInfo::new(
+            h[height as usize],
+            height,
+            height - 1,
+            prev_hash,
+            prev_hash,
+            vec![],
+            vec![true, true],
+            DEFAULT_TOTAL_SUPPLY,
+            PROTOCOL_VERSION,
+            height * NUM_NS_IN_SECOND,
+            ChunkEndorsementsBitmap::from_endorsements(endorsements),
+            None,
+        );
+        em.record_block_info(block_info, [0; 32]).unwrap().store_update.commit();
+    }
+
+    // Check: every validator validates both shards at every height, so each shard expects one
+    // endorsement per validator per block, and shard 1 misses one per block from "test2".
+    let aggregator = em.get_aggregated_epoch_stats(h.last().unwrap()).unwrap();
+    let expected = num_blocks * num_validators;
+    assert_eq!(
+        *aggregator.chunk_endorsement_by_shard(),
+        HashMap::from([
+            (ShardId::new(0), ValidatorStats { produced: expected, expected }),
+            (ShardId::new(1), ValidatorStats { produced: expected - num_blocks, expected }),
+        ])
+    );
+    // The `validators` RPC lists the same totals in shard id order.
+    let validator_info =
+        em.get_validator_info(ValidatorInfoIdentifier::BlockHash(*h.last().unwrap())).unwrap();
+    assert_eq!(
+        validator_info.chunk_endorsements_per_shard,
+        vec![
+            ShardChunkEndorsementsView {
+                shard_id: ShardId::new(0),
+                num_produced_endorsements: expected,
+                num_expected_endorsements: expected,
+            },
+            ShardChunkEndorsementsView {
+                shard_id: ShardId::new(1),
+                num_produced_endorsements: expected - num_blocks,
+                num_expected_endorsements: expected,
+            },
+        ]
+    );
+}
+
+#[test]
 fn test_compare_epoch_id() {
     let amount_staked = Balance::from_yoctonear(1_000_000);
     let validators =
@@ -1989,64 +2065,6 @@ fn test_validator_consistency() {
     for bp in actual_block_producers {
         assert!(epoch_info.account_is_validator(&bp))
     }
-}
-
-/// Recording an epoch and finalizing it walks each block exactly once.
-#[test]
-fn test_aggregator_visits_each_block_once() {
-    const EPOCH_LENGTH: usize = 10;
-    let stake_amount = Balance::from_yoctonear(1_000);
-    let validators =
-        vec![("test1".parse().unwrap(), stake_amount), ("test2".parse().unwrap(), stake_amount)];
-    // Pinned below EarlyKickout: its per-block seeder reads the aggregator once per block,
-    // so the exact walk count asserted below only holds while the feature is off. The
-    // walk-once invariant itself is protocol-independent, and the seed path has its own
-    // coverage in the early_kickout tests.
-    let mut epoch_manager = setup_default_epoch_manager_at_version(
-        validators,
-        EPOCH_LENGTH as u64,
-        1,
-        2,
-        90,
-        60,
-        PV_BEFORE_EARLY_KICKOUT,
-    );
-    let h = hash_range(EPOCH_LENGTH + 1);
-    record_block_with_version(
-        &mut epoch_manager,
-        CryptoHash::default(),
-        h[0],
-        0,
-        vec![],
-        PV_BEFORE_EARLY_KICKOUT,
-    );
-    for i in 1..=EPOCH_LENGTH {
-        record_block_with_version(
-            &mut epoch_manager,
-            h[i - 1],
-            h[i],
-            i as u64,
-            vec![],
-            PV_BEFORE_EARLY_KICKOUT,
-        );
-    }
-    let epoch_info = epoch_manager.get_epoch_info(&EpochId(h[EPOCH_LENGTH])).unwrap();
-    assert_eq!(
-        epoch_info.validators_iter().map(|v| v.account_and_stake()).collect::<Vec<_>>(),
-        vec![("test1".parse().unwrap(), stake_amount), ("test2".parse().unwrap(), stake_amount)],
-    );
-    assert_eq!(
-        epoch_info.stake_change(),
-        &change_stake(vec![
-            ("test1".parse().unwrap(), stake_amount),
-            ("test2".parse().unwrap(), stake_amount)
-        ]),
-    );
-    assert_eq!(
-        EPOCH_LENGTH + 1,
-        epoch_manager.epoch_info_aggregator_loop_counter.load(std::sync::atomic::Ordering::SeqCst),
-        "Expected every block to be visited exactly once"
-    );
 }
 
 #[test]
@@ -2424,46 +2442,6 @@ fn test_version_switch_kickout_old_version() {
     check_validators(&epoch_info, just_test1);
 }
 
-/// Epoch aggregator should not need to be recomputed under the following scenario
-///                      /-----------h+2
-/// h-2 ---- h-1 ------ h
-///                      \------h+1
-/// even though from the perspective of h+2 the last final block is h-2.
-#[test]
-fn test_final_block_consistency() {
-    let amount_staked = Balance::from_yoctonear(1_000_000);
-    let validators =
-        vec![("test1".parse().unwrap(), amount_staked), ("test2".parse().unwrap(), amount_staked)];
-    let num_validators = validators.len();
-    let mut epoch_manager = setup_default_epoch_manager(validators, 10, 1, 3, 90, 60);
-
-    let h = hash_range(10);
-    record_block(&mut epoch_manager, CryptoHash::default(), h[0], 0, vec![]);
-    for i in 1..5 {
-        record_block_with_final_block_hash(
-            &mut epoch_manager,
-            h[i - 1],
-            h[i],
-            if i == 1 { CryptoHash::default() } else { h[i - 2] },
-            i as u64,
-            vec![],
-        );
-    }
-
-    let epoch_aggregator_final_hash = epoch_manager.epoch_info_aggregator.last_block_hash;
-
-    epoch_manager
-        .record_block_info(
-            block_info(h[5], 5, 1, h[1], h[2], h[1], vec![], DEFAULT_TOTAL_SUPPLY, num_validators),
-            [0; 32],
-        )
-        .unwrap()
-        .store_update
-        .commit();
-    let new_epoch_aggregator_final_hash = epoch_manager.epoch_info_aggregator.last_block_hash;
-    assert_eq!(epoch_aggregator_final_hash, new_epoch_aggregator_final_hash);
-}
-
 #[test]
 fn test_epoch_validators_cache() {
     let amount_staked = Balance::from_yoctonear(1_000_000);
@@ -2566,48 +2544,38 @@ fn test_validator_kickout_determinism() {
         (2, ValidatorStats { produced: 100, expected: 100 }),
         (3, ValidatorStats { produced: 89, expected: 100 }),
     ]);
-    let chunk_stats0 = Vec::from([
-        (0, ChunkStats::new_with_production(100, 100)),
-        (
-            1,
-            ChunkStats {
-                production: ValidatorStats { produced: 80, expected: 100 },
-                // Note that test1 would not pass chunk endorsement
-                // threshold, but it is applied to nodes which are only
-                // chunk validators.
-                endorsement: ValidatorStats { produced: 0, expected: 100 },
-            },
-        ),
-        (2, ChunkStats::new_with_production(70, 100)),
-        (5, ChunkStats::new_with_endorsement(91, 100)),
+    let chunk_production0 = Vec::from([
+        (0, ValidatorStats { produced: 100, expected: 100 }),
+        (1, ValidatorStats { produced: 80, expected: 100 }),
+        (2, ValidatorStats { produced: 70, expected: 100 }),
     ]);
-    let chunk_stats1 = Vec::from([
-        (0, ChunkStats::new_with_production(70, 100)),
-        (
-            1,
-            ChunkStats {
-                production: ValidatorStats { produced: 81, expected: 100 },
-                endorsement: ValidatorStats { produced: 1, expected: 100 },
-            },
-        ),
-        (3, ChunkStats::new_with_production(100, 100)),
+    let chunk_production1 = Vec::from([
+        (0, ValidatorStats { produced: 70, expected: 100 }),
+        (1, ValidatorStats { produced: 81, expected: 100 }),
+        (3, ValidatorStats { produced: 100, expected: 100 }),
+    ]);
+    let chunk_endorsement_tracker = HashMap::from([
+        // Note that test1 would not pass chunk endorsement threshold, but it
+        // is applied to nodes which are only chunk validators.
+        (1, ValidatorStats { produced: 1, expected: 200 }),
         // test4 is only a chunk validator and should be kicked out.
-        (4, ChunkStats::new_with_endorsement(89, 100)),
+        (4, ValidatorStats { produced: 89, expected: 100 }),
+        (5, ValidatorStats { produced: 91, expected: 100 }),
     ]);
-    let chunk_stats_tracker1 = HashMap::from([
-        (ShardId::new(0), chunk_stats0.clone().into_iter().collect()),
-        (ShardId::new(1), chunk_stats1.clone().into_iter().collect()),
+    let chunk_production_tracker1 = HashMap::from([
+        (ShardId::new(0), chunk_production0.clone().into_iter().collect()),
+        (ShardId::new(1), chunk_production1.clone().into_iter().collect()),
     ]);
-    let chunk_stats0 = chunk_stats0.into_iter().rev();
-    let chunk_stats_tracker2 = HashMap::from([
-        (ShardId::new(0), chunk_stats0.collect()),
-        (ShardId::new(1), chunk_stats1.into_iter().collect()),
+    let chunk_production_tracker2 = HashMap::from([
+        (ShardId::new(0), chunk_production0.into_iter().rev().collect()),
+        (ShardId::new(1), chunk_production1.into_iter().collect()),
     ]);
     let (_validator_stats, kickouts1) = EpochManager::compute_validators_to_reward_and_kickout(
         &epoch_config,
         &epoch_info,
         &block_validator_tracker,
-        &chunk_stats_tracker1,
+        &chunk_production_tracker1,
+        &chunk_endorsement_tracker,
         &HashMap::new(),
         &HashMap::new(),
     );
@@ -2615,7 +2583,8 @@ fn test_validator_kickout_determinism() {
         &epoch_config,
         &epoch_info,
         &block_validator_tracker,
-        &chunk_stats_tracker2,
+        &chunk_production_tracker2,
+        &chunk_endorsement_tracker,
         &HashMap::new(),
         &HashMap::new(),
     );
@@ -2652,25 +2621,32 @@ fn test_chunk_validators_with_different_endorsement_ratio() {
         (0, ValidatorStats { produced: 100, expected: 100 }),
         (1, ValidatorStats { produced: 100, expected: 100 }),
     ]);
-    let chunk_stats0 = Vec::from([
-        (0, ChunkStats::new_with_production(100, 100)),
-        (1, ChunkStats::new_with_production(100, 100)),
-        (2, ChunkStats::new_with_endorsement(65, 100)),
+    let chunk_production_tracker = HashMap::from([
+        (
+            ShardId::new(0),
+            HashMap::from([
+                (0, ValidatorStats { produced: 100, expected: 100 }),
+                (1, ValidatorStats { produced: 100, expected: 100 }),
+            ]),
+        ),
+        (
+            ShardId::new(1),
+            HashMap::from([
+                (0, ValidatorStats { produced: 100, expected: 100 }),
+                (1, ValidatorStats { produced: 100, expected: 100 }),
+            ]),
+        ),
     ]);
-    let chunk_stats1 = Vec::from([
-        (0, ChunkStats::new_with_production(100, 100)),
-        (1, ChunkStats::new_with_production(100, 100)),
-        (3, ChunkStats::new_with_endorsement(60, 100)),
-    ]);
-    let chunk_stats_tracker = HashMap::from([
-        (ShardId::new(0), chunk_stats0.into_iter().collect()),
-        (ShardId::new(1), chunk_stats1.into_iter().collect()),
+    let chunk_endorsement_tracker = HashMap::from([
+        (2, ValidatorStats { produced: 65, expected: 100 }),
+        (3, ValidatorStats { produced: 60, expected: 100 }),
     ]);
     let (_validator_stats, kickouts) = EpochManager::compute_validators_to_reward_and_kickout(
         &epoch_config,
         &epoch_info,
         &block_validator_tracker,
-        &chunk_stats_tracker,
+        &chunk_production_tracker,
+        &chunk_endorsement_tracker,
         &HashMap::new(),
         &HashMap::new(),
     );
@@ -2713,25 +2689,32 @@ fn test_chunk_validators_with_same_endorsement_ratio_and_different_stake() {
         (0, ValidatorStats { produced: 100, expected: 100 }),
         (1, ValidatorStats { produced: 100, expected: 100 }),
     ]);
-    let chunk_stats0 = Vec::from([
-        (0, ChunkStats::new_with_production(100, 100)),
-        (1, ChunkStats::new_with_production(100, 100)),
-        (2, ChunkStats::new_with_endorsement(65, 100)),
+    let chunk_production_tracker = HashMap::from([
+        (
+            ShardId::new(0),
+            HashMap::from([
+                (0, ValidatorStats { produced: 100, expected: 100 }),
+                (1, ValidatorStats { produced: 100, expected: 100 }),
+            ]),
+        ),
+        (
+            ShardId::new(1),
+            HashMap::from([
+                (0, ValidatorStats { produced: 100, expected: 100 }),
+                (1, ValidatorStats { produced: 100, expected: 100 }),
+            ]),
+        ),
     ]);
-    let chunk_stats1 = Vec::from([
-        (0, ChunkStats::new_with_production(100, 100)),
-        (1, ChunkStats::new_with_production(100, 100)),
-        (3, ChunkStats::new_with_endorsement(65, 100)),
-    ]);
-    let chunk_stats_tracker = HashMap::from([
-        (ShardId::new(0), chunk_stats0.into_iter().collect()),
-        (ShardId::new(1), chunk_stats1.into_iter().collect()),
+    let chunk_endorsement_tracker = HashMap::from([
+        (2, ValidatorStats { produced: 65, expected: 100 }),
+        (3, ValidatorStats { produced: 65, expected: 100 }),
     ]);
     let (_validator_stats, kickouts) = EpochManager::compute_validators_to_reward_and_kickout(
         &epoch_config,
         &epoch_info,
         &block_validator_tracker,
-        &chunk_stats_tracker,
+        &chunk_production_tracker,
+        &chunk_endorsement_tracker,
         &HashMap::new(),
         &HashMap::new(),
     );
@@ -2774,25 +2757,32 @@ fn test_chunk_validators_with_same_endorsement_ratio_and_stake() {
         (0, ValidatorStats { produced: 100, expected: 100 }),
         (1, ValidatorStats { produced: 100, expected: 100 }),
     ]);
-    let chunk_stats0 = Vec::from([
-        (0, ChunkStats::new_with_production(100, 100)),
-        (1, ChunkStats::new_with_production(100, 100)),
-        (2, ChunkStats::new_with_endorsement(65, 100)),
+    let chunk_production_tracker = HashMap::from([
+        (
+            ShardId::new(0),
+            HashMap::from([
+                (0, ValidatorStats { produced: 100, expected: 100 }),
+                (1, ValidatorStats { produced: 100, expected: 100 }),
+            ]),
+        ),
+        (
+            ShardId::new(1),
+            HashMap::from([
+                (0, ValidatorStats { produced: 100, expected: 100 }),
+                (1, ValidatorStats { produced: 100, expected: 100 }),
+            ]),
+        ),
     ]);
-    let chunk_stats1 = Vec::from([
-        (0, ChunkStats::new_with_production(100, 100)),
-        (1, ChunkStats::new_with_production(100, 100)),
-        (3, ChunkStats::new_with_endorsement(65, 100)),
-    ]);
-    let chunk_stats_tracker = HashMap::from([
-        (ShardId::new(0), chunk_stats0.into_iter().collect()),
-        (ShardId::new(1), chunk_stats1.into_iter().collect()),
+    let chunk_endorsement_tracker = HashMap::from([
+        (2, ValidatorStats { produced: 65, expected: 100 }),
+        (3, ValidatorStats { produced: 65, expected: 100 }),
     ]);
     let (_validator_stats, kickouts) = EpochManager::compute_validators_to_reward_and_kickout(
         &epoch_config,
         &epoch_info,
         &block_validator_tracker,
-        &chunk_stats_tracker,
+        &chunk_production_tracker,
+        &chunk_endorsement_tracker,
         &HashMap::new(),
         &HashMap::new(),
     );
@@ -2834,47 +2824,38 @@ fn test_validator_kickout_sanity() {
         (2, ValidatorStats { produced: 100, expected: 100 }),
         (3, ValidatorStats { produced: 89, expected: 100 }),
     ]);
-    let chunk_stats_tracker = HashMap::from([
+    let chunk_production_tracker = HashMap::from([
         (
             ShardId::new(0),
             HashMap::from([
-                (0, ChunkStats::new_with_production(100, 100)),
-                (
-                    1,
-                    ChunkStats {
-                        production: ValidatorStats { produced: 80, expected: 100 },
-                        // Note that test1 would not pass chunk endorsement
-                        // threshold, but it is applied to nodes which are only
-                        // chunk validators.
-                        endorsement: ValidatorStats { produced: 0, expected: 100 },
-                    },
-                ),
-                (2, ChunkStats::new_with_production(70, 100)),
-                (5, ChunkStats::new_with_endorsement(91, 100)),
+                (0, ValidatorStats { produced: 100, expected: 100 }),
+                (1, ValidatorStats { produced: 80, expected: 100 }),
+                (2, ValidatorStats { produced: 70, expected: 100 }),
             ]),
         ),
         (
             ShardId::new(1),
             HashMap::from([
-                (0, ChunkStats::new_with_production(70, 100)),
-                (
-                    1,
-                    ChunkStats {
-                        production: ValidatorStats { produced: 81, expected: 100 },
-                        endorsement: ValidatorStats { produced: 1, expected: 100 },
-                    },
-                ),
-                (3, ChunkStats::new_with_production(100, 100)),
-                // test4 is only a chunk validator and should be kicked out.
-                (4, ChunkStats::new_with_endorsement(89, 100)),
+                (0, ValidatorStats { produced: 70, expected: 100 }),
+                (1, ValidatorStats { produced: 81, expected: 100 }),
+                (3, ValidatorStats { produced: 100, expected: 100 }),
             ]),
         ),
+    ]);
+    let chunk_endorsement_tracker = HashMap::from([
+        // Note that test1 would not pass chunk endorsement threshold, but it
+        // is applied to nodes which are only chunk validators.
+        (1, ValidatorStats { produced: 1, expected: 200 }),
+        // test4 is only a chunk validator and should be kicked out.
+        (4, ValidatorStats { produced: 89, expected: 100 }),
+        (5, ValidatorStats { produced: 91, expected: 100 }),
     ]);
     let (validator_stats, kickouts) = EpochManager::compute_validators_to_reward_and_kickout(
         &epoch_config,
         &epoch_info,
         &block_validator_tracker,
-        &chunk_stats_tracker,
+        &chunk_production_tracker,
+        &chunk_endorsement_tracker,
         &HashMap::new(),
         &HashMap::new(),
     );
@@ -2979,21 +2960,23 @@ fn test_chunk_endorsement_stats() {
             (
                 ShardId::new(0),
                 HashMap::from([
-                    (0, ChunkStats::new(100, 100, 100, 100)),
-                    (1, ChunkStats::new(90, 100, 100, 100)),
-                    (2, ChunkStats::new_with_endorsement(100, 100)),
-                    (3, ChunkStats::new_with_endorsement(95, 100)),
+                    (0, ValidatorStats { produced: 100, expected: 100 }),
+                    (1, ValidatorStats { produced: 90, expected: 100 }),
                 ]),
             ),
             (
                 ShardId::new(1),
                 HashMap::from([
-                    (0, ChunkStats::new(95, 100, 100, 100)),
-                    (1, ChunkStats::new(95, 100, 90, 100)),
-                    (2, ChunkStats::new_with_endorsement(95, 100)),
-                    (3, ChunkStats::new_with_endorsement(90, 100)),
+                    (0, ValidatorStats { produced: 95, expected: 100 }),
+                    (1, ValidatorStats { produced: 95, expected: 100 }),
                 ]),
             ),
+        ]),
+        &HashMap::from([
+            (0, ValidatorStats { produced: 200, expected: 200 }),
+            (1, ValidatorStats { produced: 190, expected: 200 }),
+            (2, ValidatorStats { produced: 195, expected: 200 }),
+            (3, ValidatorStats { produced: 185, expected: 200 }),
         ]),
         &HashMap::new(),
         &HashMap::new(),
@@ -3064,19 +3047,19 @@ fn test_max_kickout_stake_ratio() {
         // validator 3 doesn't need to produce any block or chunk
         (3, ValidatorStats { produced: 0, expected: 0 }),
     ]);
-    let chunk_stats_tracker = HashMap::from([
+    let chunk_production_tracker = HashMap::from([
         (
             ShardId::new(0),
             HashMap::from([
-                (0, ChunkStats::new_with_production(0, 100)),
-                (1, ChunkStats::new_with_production(0, 100)),
+                (0, ValidatorStats { produced: 0, expected: 100 }),
+                (1, ValidatorStats { produced: 0, expected: 100 }),
             ]),
         ),
         (
             ShardId::new(1),
             HashMap::from([
-                (2, ChunkStats::new_with_production(100, 100)),
-                (4, ChunkStats::new_with_production(50, 100)),
+                (2, ValidatorStats { produced: 100, expected: 100 }),
+                (4, ValidatorStats { produced: 50, expected: 100 }),
             ]),
         ),
     ]);
@@ -3086,7 +3069,8 @@ fn test_max_kickout_stake_ratio() {
         &epoch_config,
         &epoch_info,
         &block_stats,
-        &chunk_stats_tracker,
+        &chunk_production_tracker,
+        &HashMap::new(),
         &HashMap::new(),
         &prev_validator_kickout,
     );
@@ -3146,7 +3130,8 @@ fn test_max_kickout_stake_ratio() {
         &epoch_config,
         &epoch_info,
         &block_stats,
-        &chunk_stats_tracker,
+        &chunk_production_tracker,
+        &HashMap::new(),
         &HashMap::new(),
         &prev_validator_kickout,
     );
@@ -3190,27 +3175,26 @@ fn test_chunk_validator_kickout(expected_kickouts: HashMap<AccountId, ValidatorK
         (2, ValidatorStats { produced: 90, expected: 100 }),
         (3, ValidatorStats { produced: 0, expected: 0 }),
     ]);
-    let chunk_stats_tracker = HashMap::from([
+    let chunk_production_tracker = HashMap::from([
         (
             ShardId::new(0),
             HashMap::from([
-                (0, ChunkStats::new_with_production(90, 100)),
-                (1, ChunkStats::new_with_production(90, 100)),
-                (3, ChunkStats::new_with_endorsement(0, 0)),
-                (4, ChunkStats::new_with_endorsement(10, 100)),
-                (5, ChunkStats::new_with_endorsement(90, 100)),
+                (0, ValidatorStats { produced: 90, expected: 100 }),
+                (1, ValidatorStats { produced: 90, expected: 100 }),
             ]),
         ),
         (
             ShardId::new(1),
             HashMap::from([
-                (0, ChunkStats::new_with_production(90, 100)),
-                (2, ChunkStats::new_with_production(90, 100)),
-                (3, ChunkStats::new_with_endorsement(0, 0)),
-                (4, ChunkStats::new_with_endorsement(10, 100)),
-                (5, ChunkStats::new_with_endorsement(90, 100)),
+                (0, ValidatorStats { produced: 90, expected: 100 }),
+                (2, ValidatorStats { produced: 90, expected: 100 }),
             ]),
         ),
+    ]);
+    let chunk_endorsement_tracker = HashMap::from([
+        (3, ValidatorStats { produced: 0, expected: 0 }),
+        (4, ValidatorStats { produced: 20, expected: 200 }),
+        (5, ValidatorStats { produced: 180, expected: 200 }),
     ]);
 
     let prev_validator_kickout =
@@ -3221,7 +3205,8 @@ fn test_chunk_validator_kickout(expected_kickouts: HashMap<AccountId, ValidatorK
         &epoch_config,
         &epoch_info,
         &block_stats,
-        &chunk_stats_tracker,
+        &chunk_production_tracker,
+        &chunk_endorsement_tracker,
         &HashMap::new(),
         &prev_validator_kickout,
     );
@@ -3262,23 +3247,28 @@ fn test_block_and_chunk_producer_not_kicked_out_for_low_endorsements() {
         (1, ValidatorStats { produced: 90, expected: 100 }),
         (2, ValidatorStats { produced: 90, expected: 100 }),
     ]);
-    let chunk_stats_tracker = HashMap::from([
+    let chunk_production_tracker = HashMap::from([
         (
             ShardId::new(0),
             HashMap::from([
-                (0, ChunkStats::new(90, 100, 10, 100)),
-                (1, ChunkStats::new(90, 100, 10, 100)),
-                (2, ChunkStats::new(90, 100, 10, 100)),
+                (0, ValidatorStats { produced: 90, expected: 100 }),
+                (1, ValidatorStats { produced: 90, expected: 100 }),
+                (2, ValidatorStats { produced: 90, expected: 100 }),
             ]),
         ),
         (
             ShardId::new(1),
             HashMap::from([
-                (0, ChunkStats::new(90, 100, 10, 100)),
-                (1, ChunkStats::new(90, 100, 10, 100)),
-                (2, ChunkStats::new(90, 100, 10, 100)),
+                (0, ValidatorStats { produced: 90, expected: 100 }),
+                (1, ValidatorStats { produced: 90, expected: 100 }),
+                (2, ValidatorStats { produced: 90, expected: 100 }),
             ]),
         ),
+    ]);
+    let chunk_endorsement_tracker = HashMap::from([
+        (0, ValidatorStats { produced: 20, expected: 200 }),
+        (1, ValidatorStats { produced: 20, expected: 200 }),
+        (2, ValidatorStats { produced: 20, expected: 200 }),
     ]);
 
     // At most 40% of total stake can be kicked out
@@ -3287,7 +3277,8 @@ fn test_block_and_chunk_producer_not_kicked_out_for_low_endorsements() {
         &epoch_config,
         &epoch_info,
         &block_stats,
-        &chunk_stats_tracker,
+        &chunk_production_tracker,
+        &chunk_endorsement_tracker,
         &HashMap::new(),
         &HashMap::new(),
     );
@@ -3804,11 +3795,11 @@ fn test_is_next_block_in_next_epoch_spice_gate() {
     );
 }
 
-/// Records one block (`prev == default` for genesis) and seeds its anchor row.
+/// Records one block (`prev == default` for genesis) and writes its anchor row.
 ///
 /// Endorsements are built at the chunk height (`prev.height + 1`), which differs
 /// from the block height only when the block skips heights above its parent.
-fn record_seeded_block(
+fn record_block_with_rows(
     em: &mut EpochManager,
     hash: CryptoHash,
     height: BlockHeight,
@@ -3852,16 +3843,16 @@ fn record_seeded_block(
     .commit();
 }
 
-/// Records the consecutive chain `h` (`h[0]` genesis) and seeds each anchor row.
-fn record_seeded_anchored_chain(em: &mut EpochManager, h: &[CryptoHash]) {
+/// Records the consecutive chain `h` (`h[0]` genesis) and writes each anchor row.
+fn record_anchored_chain_with_rows(em: &mut EpochManager, h: &[CryptoHash]) {
     let mut prev = CryptoHash::default();
     for (height, hash) in h.iter().enumerate() {
-        record_seeded_block(em, *hash, height as u64, prev);
+        record_block_with_rows(em, *hash, height as u64, prev);
         prev = *hash;
     }
 }
 
-/// Aggregator attributes chunk production via the anchor's DB row, not the canonical sampler.
+/// Aggregator attributes chunk production via the anchor's DB row, not the plain sampler.
 #[test]
 fn test_aggregator_anchored_chunk_producers() {
     use near_primitives::utils::get_block_shard_id;
@@ -3882,17 +3873,17 @@ fn test_aggregator_anchored_chunk_producers() {
         Rational32::new(0, 1),
     );
     let h = hash_range(4);
-    record_seeded_anchored_chain(&mut em, &h);
+    record_anchored_chain_with_rows(&mut em, &h[..3]);
 
-    let epoch_id = em.get_epoch_id(&h[3]).unwrap();
+    let epoch_id = em.get_epoch_id(&h[1]).unwrap();
     let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
     let shard_layout = em.get_shard_layout(&epoch_id).unwrap();
     let shard_id = shard_layout.shard_ids().next().unwrap();
 
     // The chunk at height 3 anchors at h[1] (same epoch). Replace the row with
-    // the validator the canonical sampler would NOT pick.
-    let canonical_id = epoch_info.sample_chunk_producer(&shard_layout, shard_id, 3).unwrap();
-    let anchored_id = 1 - canonical_id;
+    // the validator the plain sampler would NOT pick.
+    let plain_id = epoch_info.sample_chunk_producer(&shard_layout, shard_id, 3).unwrap();
+    let anchored_id = 1 - plain_id;
     let anchored_stake = epoch_info.get_validator(anchored_id);
     {
         let key = get_block_shard_id(&h[1], shard_id);
@@ -3903,9 +3894,12 @@ fn test_aggregator_anchored_chunk_producers() {
         update.insert_ser(DBCol::ChunkProducers, &key, &anchored_stake);
         update.commit();
     }
+    // Record `h[3]` after replacing the row: recording computes its stats from `h[1]`'s
+    // `ChunkProducers` row.
+    record_block_with_rows(&mut em, h[3], 3, h[2]);
 
-    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[3]).unwrap();
-    let stats = &aggregator.shard_tracker[&shard_id];
+    let aggregator = em.get_aggregated_epoch_stats(&h[3]).unwrap();
+    let stats = &aggregator.chunk_production()[&shard_id];
 
     let mut expected: HashMap<ValidatorId, u64> = HashMap::new();
     for height in 1..=2 {
@@ -3915,7 +3909,7 @@ fn test_aggregator_anchored_chunk_producers() {
     *expected.entry(anchored_id).or_default() += 1;
     for validator_id in [0, 1] {
         let expected_count = expected.get(&validator_id).copied().unwrap_or(0);
-        let actual_count = stats.get(&validator_id).map(|s| s.expected()).unwrap_or(0);
+        let actual_count = stats.get(&validator_id).map(|s| s.expected).unwrap_or(0);
         assert_eq!(
             actual_count, expected_count,
             "chunk production attribution mismatch for validator {validator_id}"
@@ -3923,8 +3917,7 @@ fn test_aggregator_anchored_chunk_producers() {
     }
 }
 
-/// Missing anchor row at the epoch's first block (the epoch-sync case) must fall
-/// back to the sampler without tripping the missing-row `debug_assert`.
+/// Missing anchor rows at the epoch's first block must fall back to the sampler.
 #[test]
 fn test_aggregator_missing_epoch_first_block_row_falls_back() {
     use near_primitives::utils::get_block_shard_id;
@@ -3945,14 +3938,14 @@ fn test_aggregator_missing_epoch_first_block_row_falls_back() {
         Rational32::new(0, 1),
     );
     let h = hash_range(4);
-    record_seeded_anchored_chain(&mut em, &h);
+    record_anchored_chain_with_rows(&mut em, &h[..3]);
 
-    let epoch_id = em.get_epoch_id(&h[3]).unwrap();
+    let epoch_id = em.get_epoch_id(&h[1]).unwrap();
     let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
     let shard_layout = em.get_shard_layout(&epoch_id).unwrap();
 
     // `h[1]` is the epoch's first real block (genesis `h[0]` is pre-genesis);
-    // the height-3 chunk anchors at it. Drop its row to mimic epoch-sync.
+    // the height-3 chunk anchors at it. Delete its rows to force the fallback.
     assert_eq!(&h[1], em.get_block_info(&h[1]).unwrap().epoch_first_block());
     {
         let mut update = em.store.store_ref().store_update();
@@ -3961,13 +3954,16 @@ fn test_aggregator_missing_epoch_first_block_row_falls_back() {
         }
         update.commit();
     }
+    // Record `h[3]` after deleting the rows: recording computes its stats from `h[1]`'s
+    // `ChunkProducers` rows.
+    record_block_with_rows(&mut em, h[3], 3, h[2]);
 
     // Must not panic despite the missing first-block row.
-    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[3]).unwrap();
+    let aggregator = em.get_aggregated_epoch_stats(&h[3]).unwrap();
 
     // All heights resolve to the plain sampler (height 3 via the first-block miss).
     for shard_id in shard_layout.shard_ids() {
-        let stats = &aggregator.shard_tracker[&shard_id];
+        let stats = &aggregator.chunk_production()[&shard_id];
         let mut expected: HashMap<ValidatorId, u64> = HashMap::new();
         for height in 1..=3 {
             let id = epoch_info.sample_chunk_producer(&shard_layout, shard_id, height).unwrap();
@@ -3975,7 +3971,7 @@ fn test_aggregator_missing_epoch_first_block_row_falls_back() {
         }
         for validator_id in [0, 1] {
             let expected_count = expected.get(&validator_id).copied().unwrap_or(0);
-            let actual_count = stats.get(&validator_id).map(|s| s.expected()).unwrap_or(0);
+            let actual_count = stats.get(&validator_id).map(|s| s.expected).unwrap_or(0);
             assert_eq!(
                 actual_count, expected_count,
                 "chunk production attribution mismatch for validator {validator_id} on shard {shard_id}"
@@ -4008,12 +4004,11 @@ fn test_aggregator_skip_anchor_uses_anchor_height() {
     );
     let h = hash_range(5);
     // Deliberate skip: `h[3]` builds on `h[1]`, skipping height 2.
-    record_seeded_block(&mut em, h[0], 0, CryptoHash::default());
-    record_seeded_block(&mut em, h[1], 1, h[0]);
-    record_seeded_block(&mut em, h[3], 3, h[1]);
-    record_seeded_block(&mut em, h[4], 4, h[3]);
+    record_block_with_rows(&mut em, h[0], 0, CryptoHash::default());
+    record_block_with_rows(&mut em, h[1], 1, h[0]);
+    record_block_with_rows(&mut em, h[3], 3, h[1]);
 
-    let epoch_id = em.get_epoch_id(&h[4]).unwrap();
+    let epoch_id = em.get_epoch_id(&h[1]).unwrap();
     let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
     let shard_layout = em.get_shard_layout(&epoch_id).unwrap();
 
@@ -4028,6 +4023,9 @@ fn test_aggregator_skip_anchor_uses_anchor_height() {
         }
         update.commit();
     }
+    // Record `h[4]` after deleting the rows: recording computes its stats from `h[1]`'s
+    // `ChunkProducers` rows.
+    record_block_with_rows(&mut em, h[4], 4, h[3]);
 
     // The test only discriminates when `sample(3) != sample(4)`.
     let discriminating = shard_layout.shard_ids().any(|shard_id| {
@@ -4040,13 +4038,13 @@ fn test_aggregator_skip_anchor_uses_anchor_height() {
     );
 
     // Must not panic: anchor `h[1]` is `epoch_first_block`, so the assert holds.
-    let aggregator = em.get_epoch_info_aggregator_upto_last(&h[4]).unwrap();
+    let aggregator = em.get_aggregated_epoch_stats(&h[4]).unwrap();
 
     // Counted blocks resolve to: h[1] -> sample(1) (genesis-parent None arm),
-    // h[3] -> sample(2) (anchor h[0] seeded), h[4] -> sample(3) (anchor h[1]
+    // h[3] -> sample(2) (anchor h[0] written), h[4] -> sample(3) (anchor h[1]
     // absent -> fallback at anchor.height + 2).
     for shard_id in shard_layout.shard_ids() {
-        let stats = &aggregator.shard_tracker[&shard_id];
+        let stats = &aggregator.chunk_production()[&shard_id];
         let mut expected: HashMap<ValidatorId, u64> = HashMap::new();
         for height in [1, 2, 3] {
             let id = epoch_info.sample_chunk_producer(&shard_layout, shard_id, height).unwrap();
@@ -4054,7 +4052,7 @@ fn test_aggregator_skip_anchor_uses_anchor_height() {
         }
         for validator_id in [0, 1] {
             let expected_count = expected.get(&validator_id).copied().unwrap_or(0);
-            let actual_count = stats.get(&validator_id).map(|s| s.expected()).unwrap_or(0);
+            let actual_count = stats.get(&validator_id).map(|s| s.expected).unwrap_or(0);
             assert_eq!(
                 actual_count, expected_count,
                 "chunk production attribution mismatch for validator {validator_id} on shard {shard_id}"

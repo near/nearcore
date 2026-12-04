@@ -144,7 +144,7 @@ impl ChunkInclusionTracker {
         let banned =
             self.banned_chunk_producers.contains(&(*epoch_id, chunk_info.chunk_producer.clone()));
         if banned {
-            tracing::warn!(
+            tracing::debug!(
                 target: "client",
                 chunk_hash = ?chunk_info.chunk_header.chunk_hash(),
                 chunk_producer = ?chunk_info.chunk_producer,
@@ -174,7 +174,7 @@ impl ChunkInclusionTracker {
             let banned = self.is_banned(epoch_id, &chunk_info);
             let is_endorsed = chunk_info.endorsements.is_endorsed;
             if !is_endorsed {
-                tracing::debug!(
+                tracing::trace!(
                     target: "client",
                     chunk_hash = ?chunk_info.chunk_header.chunk_hash(),
                     chunk_producer = ?chunk_info.chunk_producer,

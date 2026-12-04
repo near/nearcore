@@ -4,9 +4,8 @@
 
 use crate::CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET;
 use crate::EARLY_KICKOUT_EPOCH_GRACE_BLOCKS;
-use crate::epoch_info_aggregator::EpochInfoAggregator;
+use crate::aggregated_epoch_stats::AggregatedEpochStats;
 use crate::reward_calculator::NUM_NS_IN_SECOND;
-#[cfg(feature = "test_features")]
 use crate::set_early_kickout_thresholds_for_testing;
 use crate::test_utils::DEFAULT_TOTAL_SUPPLY;
 use crate::test_utils::{
@@ -14,11 +13,11 @@ use crate::test_utils::{
     record_block_with_final_and_mask_at_version, record_block_with_version,
     setup_default_epoch_manager, setup_default_epoch_manager_at_version,
 };
+use crate::{Anchor, AnchorEpoch};
 use crate::{
     ChunkProducerBlacklist, EpochManager, EpochManagerAdapter, EpochManagerHandle,
     compute_chunk_producer_blacklist,
 };
-use crate::{SampleEpoch, SeedAnchor};
 use near_primitives::epoch_block_info::BlockInfo;
 use near_primitives::epoch_info::EpochInfo;
 use near_primitives::errors::EpochError;
@@ -29,7 +28,7 @@ use near_primitives::stateless_validation::chunk_endorsements_bitmap::ChunkEndor
 use near_primitives::types::EpochId;
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{
-    AccountId, Balance, ChunkStats, ProtocolVersion, ShardId, ValidatorId,
+    AccountId, Balance, ProtocolVersion, ShardId, ValidatorId, ValidatorStats,
 };
 use near_primitives::utils::get_block_shard_id;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
@@ -37,7 +36,6 @@ use near_store::DBCol;
 use near_store::adapter::StoreAdapter;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 const STAKE: Balance = Balance::from_yoctonear(1_000_000);
 
@@ -86,7 +84,7 @@ fn single_shard_epoch(num_producers: u64) -> (EpochInfo, ShardLayout, ShardId) {
 }
 
 /// Projects a `ChunkProducerBlacklist`'s per-shard `shard_stats` into a comparable
-/// map (`raw_candidate_count`, `kept`). `BlacklistShardStats` has no `PartialEq`, so
+/// map (`raw_blacklist_size`, `kept`). `BlacklistShardStats` has no `PartialEq`, so
 /// tests read it field by field rather than adding a derive to the production struct.
 fn shard_stats_projection(
     result: &ChunkProducerBlacklist,
@@ -94,36 +92,36 @@ fn shard_stats_projection(
     result
         .shard_stats
         .iter()
-        .map(|(shard_id, stats)| (*shard_id, (stats.raw_candidate_count, stats.kept)))
+        .map(|(shard_id, stats)| (*shard_id, (stats.raw_blacklist_size, stats.kept)))
         .collect()
 }
 
-/// Convenience: builds a `shard_tracker` with a single shard from `(validator_id,
+/// Convenience: builds a `chunk_production` map with a single shard from `(validator_id,
 /// produced, expected)` triples.
 fn tracker(
     shard_id: ShardId,
     stats: &[(ValidatorId, u64, u64)],
-) -> HashMap<ShardId, HashMap<ValidatorId, ChunkStats>> {
-    let inner: HashMap<ValidatorId, ChunkStats> = stats
+) -> HashMap<ShardId, HashMap<ValidatorId, ValidatorStats>> {
+    let inner: HashMap<ValidatorId, ValidatorStats> = stats
         .iter()
-        .map(|&(id, produced, expected)| (id, ChunkStats::new_with_production(produced, expected)))
+        .map(|&(id, produced, expected)| (id, ValidatorStats { produced, expected }))
         .collect();
     HashMap::from([(shard_id, inner)])
 }
 
 /// Runs the math, returns the applied blacklist map.
 fn blacklist(
-    st: &HashMap<ShardId, HashMap<ValidatorId, ChunkStats>>,
+    st: &HashMap<ShardId, HashMap<ValidatorId, ValidatorStats>>,
     epoch_info: &EpochInfo,
     layout: &ShardLayout,
 ) -> HashMap<ShardId, HashSet<ValidatorId>> {
     compute_chunk_producer_blacklist(st, epoch_info, layout).blacklist
 }
 
-/// On an all-bad shard the keep-one valve leaves exactly one survivor. Returns the
-/// id of that survivor (the least-bad producer that keeps its slot).
+/// On an all-bad shard the keep-one rule leaves exactly one survivor. Returns the
+/// id of that survivor (the best-ratio producer that keeps its slot).
 fn kept_survivor(
-    st: &HashMap<ShardId, HashMap<ValidatorId, ChunkStats>>,
+    st: &HashMap<ShardId, HashMap<ValidatorId, ValidatorStats>>,
     epoch_info: &EpochInfo,
     layout: &ShardLayout,
     shard_id: ShardId,
@@ -167,22 +165,25 @@ fn blacklist_under_min_misses() {
     assert!(bl.is_empty());
 }
 
-// 4. every producer would be blacklisted -> keep exactly one least-bad. Both here
+// 4. every producer would be blacklisted -> keep exactly one best-ratio. Both here
 //    have identical stats, so the tiebreak (lower validator_id) keeps id 0 and
-//    blacklists id 1. The valve stat records the firing.
+//    blacklists id 1. The keep-one stat records the firing.
 #[test]
-fn blacklist_safety_valve_all_producers() {
+fn blacklist_keep_one_all_producers() {
     let (epoch_info, layout, shard_id) = single_shard_epoch(2);
     let st = tracker(shard_id, &[(0, 0, 100), (1, 0, 100)]);
     let res = compute_chunk_producer_blacklist(&st, &epoch_info, &layout);
     assert_eq!(res.blacklist, HashMap::from([(shard_id, HashSet::from([1]))]));
     let stats = &res.shard_stats[&shard_id];
-    assert_eq!(stats.raw_candidate_count, 2);
-    assert!(stats.safety_valve_fired(), "valve must fire when every producer is a candidate");
+    assert_eq!(stats.raw_blacklist_size, 2);
+    assert!(
+        stats.kept_one(),
+        "keep-one rule must fire when every producer meets the blacklist criteria"
+    );
 }
 
 // 5. lone producer would be blacklisted -> keep-one leaves it eligible, so the shard
-//    has no blacklist entry, and the stats record that the valve fired.
+//    has no blacklist entry, and the stats record that the keep-one rule fired.
 #[test]
 fn blacklist_single_producer_shard() {
     let (epoch_info, layout, shard_id) = single_shard_epoch(1);
@@ -190,8 +191,11 @@ fn blacklist_single_producer_shard() {
     let res = compute_chunk_producer_blacklist(&st, &epoch_info, &layout);
     assert!(res.blacklist.is_empty(), "1-producer shard must never be blacklisted");
     let stats = &res.shard_stats[&shard_id];
-    assert_eq!(stats.raw_candidate_count, 1);
-    assert!(stats.safety_valve_fired(), "valve must fire when the only producer is a candidate");
+    assert_eq!(stats.raw_blacklist_size, 1);
+    assert!(
+        stats.kept_one(),
+        "keep-one rule must fire when the only producer meets the blacklist criteria"
+    );
 }
 
 // 6. missed exactly 100 at < 80% -> blacklisted. Sharp lower edge of the miss floor
@@ -205,24 +209,7 @@ fn blacklist_at_min_misses_boundary() {
     assert_eq!(bl, HashMap::from([(shard_id, HashSet::from([0]))]));
 }
 
-// 7. endorsement-only entries are ignored; producers judged on production only.
-#[test]
-fn blacklist_ignores_endorsement_only_entries() {
-    let (epoch_info, layout, shard_id) = single_shard_epoch(3);
-    let mut inner = HashMap::new();
-    // (a) endorser-only validator NOT in settlement (id 3): high endorsement, zero
-    // production. Must never be a candidate.
-    inner.insert(3, ChunkStats::new(0, 0, 1000, 1000));
-    // (b) settlement producer (id 0) with high endorsement but failing production.
-    inner.insert(0, ChunkStats::new(0, 200, 1000, 1000));
-    inner.insert(1, ChunkStats::new_with_production(100, 100));
-    inner.insert(2, ChunkStats::new_with_production(100, 100));
-    let st = HashMap::from([(shard_id, inner)]);
-    let bl = blacklist(&st, &epoch_info, &layout);
-    assert_eq!(bl, HashMap::from([(shard_id, HashSet::from([0]))]));
-}
-
-// 8. all producers above threshold -> empty map.
+// 7. all producers above threshold -> empty map.
 #[test]
 fn blacklist_empty_when_healthy() {
     let (epoch_info, layout, shard_id) = single_shard_epoch(3);
@@ -231,7 +218,7 @@ fn blacklist_empty_when_healthy() {
     assert!(bl.is_empty());
 }
 
-// 9. two shards, independent blacklists.
+// 8. two shards, independent blacklists.
 #[test]
 fn blacklist_multi_shard_independent() {
     let num_producers = 3u64;
@@ -253,32 +240,32 @@ fn blacklist_multi_shard_independent() {
     st.insert(
         shard_ids[0],
         HashMap::from([
-            (0u64, ChunkStats::new_with_production(0, 100)),
-            (1, ChunkStats::new_with_production(100, 100)),
-            (2, ChunkStats::new_with_production(100, 100)),
+            (0u64, ValidatorStats { produced: 0, expected: 100 }),
+            (1, ValidatorStats { produced: 100, expected: 100 }),
+            (2, ValidatorStats { produced: 100, expected: 100 }),
         ]),
     );
     st.insert(
         shard_ids[1],
         HashMap::from([
-            (0u64, ChunkStats::new_with_production(100, 100)),
-            (1, ChunkStats::new_with_production(100, 100)),
-            (2, ChunkStats::new_with_production(100, 100)),
+            (0u64, ValidatorStats { produced: 100, expected: 100 }),
+            (1, ValidatorStats { produced: 100, expected: 100 }),
+            (2, ValidatorStats { produced: 100, expected: 100 }),
         ]),
     );
     let bl = blacklist(&st, &epoch_info, &shard_layout);
     assert_eq!(bl, HashMap::from([(shard_ids[0], HashSet::from([0]))]));
 }
 
-// --- keep-one safety-valve behavior (all producers are candidates) ---
+// --- keep-one behavior (all producers meet the blacklist criteria) ---
 
 // (a) recovering holder keeps its slot while its ratio is the highest among the
-//     frozen candidates. All three producers are below threshold; id 1 has the
+//     producers that meet the blacklist criteria. All three producers are below threshold; id 1 has the
 //     highest ratio and must be the survivor.
 #[test]
 fn keep_one_keeps_highest_ratio_holder() {
     let (epoch_info, layout, shard_id) = single_shard_epoch(3);
-    // ratios: id 0 = 40%, id 1 = 79% (holder), id 2 = 50%. All candidates (missed >= 100).
+    // ratios: id 0 = 40%, id 1 = 79% (holder), id 2 = 50%. All meet the criteria (missed >= 100).
     let st = tracker(shard_id, &[(0, 400, 1000), (1, 790, 1000), (2, 500, 1000)]);
     assert_eq!(kept_survivor(&st, &epoch_info, &layout, shard_id, &[0, 1, 2]), 1);
     assert_eq!(
@@ -287,7 +274,7 @@ fn keep_one_keeps_highest_ratio_holder() {
     );
 }
 
-// (b) the slot rotates to a different frozen candidate once the current holder's
+// (b) the slot rotates to a different producer that meets the criteria once the current holder's
 //     ratio drops below it. Same producer set, only ratios move.
 #[test]
 fn keep_one_rotates_when_holder_ratio_drops() {
@@ -295,7 +282,7 @@ fn keep_one_rotates_when_holder_ratio_drops() {
     // id 0 is the holder with the highest ratio (79%).
     let holding = tracker(shard_id, &[(0, 790, 1000), (1, 500, 1000), (2, 400, 1000)]);
     assert_eq!(kept_survivor(&holding, &epoch_info, &layout, shard_id, &[0, 1, 2]), 0);
-    // id 0 collapses to 10%; id 1 (50%) is now the least-bad and takes the slot.
+    // id 0 collapses to 10%; id 1 (50%) is now the best-ratio and takes the slot.
     let dropped = tracker(shard_id, &[(0, 100, 1000), (1, 500, 1000), (2, 400, 1000)]);
     assert_eq!(kept_survivor(&dropped, &epoch_info, &layout, shard_id, &[0, 1, 2]), 1);
 }
@@ -317,7 +304,7 @@ fn keep_one_never_keeps_worst() {
 #[test]
 fn keep_one_leaves_sampler_nonempty() {
     let (epoch_info, layout, shard_id) = single_shard_epoch(3);
-    // all three below threshold; id 2 is least-bad and kept.
+    // all three below threshold; id 2 is best-ratio and kept.
     let st = tracker(shard_id, &[(0, 50, 1000), (1, 400, 1000), (2, 790, 1000)]);
     let exclude = blacklist(&st, &epoch_info, &layout)[&shard_id].clone();
     assert_eq!(exclude.len(), 2, "two of three producers must be excluded");
@@ -334,10 +321,10 @@ fn keep_one_leaves_sampler_nonempty() {
 
 // --- blacklist-math hardening (pure math) ---
 
-// The safety valve's least-bad tiebreak resolves at the FEWER-EXPECTED level, not only
+// The keep-one rule's best-ratio tiebreak resolves at the FEWER-EXPECTED level, not only
 // on ratio and lower-id. Two all-bad producers with equal ratio (800/2000 == 400/1000):
 // fewer-expected keeps id 1 (expected 1000 < 2000), while a lower-id-only tiebreak would
-// keep id 0. Pins comparator level 2, which `blacklist_safety_valve_all_producers` (equal
+// keep id 0. Pins comparator level 2, which `blacklist_keep_one_all_producers` (equal
 // on every level) cannot.
 #[test]
 fn keep_one_fewer_expected_tiebreak() {
@@ -350,12 +337,13 @@ fn keep_one_fewer_expected_tiebreak() {
     );
 }
 
-// Duplicate settlement entries do not inflate the safety-valve denominator: `producers` is
-// a set, so a `[0, 0, 1]` settlement has two distinct producers, and two all-bad candidates
-// trip the valve. Were the duplicate counted, the denominator would be 3, the valve would
-// not fire, and both would be blacklisted. `EpochInfo::new` neither rejects nor dedups the
-// duplicate — pinned below, so a future constructor normalization fails this test loudly
-// instead of silently draining it of the duplicate it exists to exercise.
+// Duplicate settlement entries do not inflate the keep-one denominator: `producers` is
+// a set, so a `[0, 0, 1]` settlement has two distinct producers, and two all-bad producers
+// trip the keep-one rule. Were the duplicate counted, the denominator would be 3, the
+// keep-one rule would not fire, and both would be blacklisted. `EpochInfo::new` neither
+// rejects nor dedups the duplicate — pinned below, so a future constructor normalization
+// fails this test loudly instead of silently draining it of the duplicate it exists to
+// exercise.
 #[test]
 fn blacklist_dedups_duplicate_settlement_entries() {
     let layout = ShardLayout::single_shard();
@@ -370,51 +358,20 @@ fn blacklist_dedups_duplicate_settlement_entries() {
     let st = tracker(shard_id, &[(0, 0, 100), (1, 0, 100)]);
     let res = compute_chunk_producer_blacklist(&st, &epoch_info, &layout);
     let stats = &res.shard_stats[&shard_id];
-    assert_eq!(stats.raw_candidate_count, 2, "duplicate id must not inflate the candidate count");
-    assert!(stats.safety_valve_fired(), "two distinct all-bad producers must trip the valve");
+    assert_eq!(stats.raw_blacklist_size, 2, "duplicate id must not inflate the raw blacklist size");
+    assert!(stats.kept_one(), "two distinct all-bad producers must trigger the keep-one rule");
     assert_eq!(res.blacklist[&shard_id].len(), 1, "keep-one must leave exactly one survivor");
 }
 
-// Endorsement-only entries stay out of BOTH the safety-valve denominator and the kept set.
-// Two all-bad producers trip the valve; an endorsement-only validator (id 2, not in the
-// settlement) is neither counted nor kept. Existing test 7 covers endorsement-only exclusion
-// from candidacy, but not this all-bad-shard interaction.
-#[test]
-fn blacklist_valve_ignores_endorsement_only_entry() {
-    // Three real epoch validators, but only 0 and 1 settled as producers: id 2 is a genuine
-    // validator that is endorsement-only on this shard, not an unknown tracker entry.
-    let layout = ShardLayout::single_shard();
-    let shard_id = layout.shard_ids().next().unwrap();
-    let epoch_info = epoch_info_for_layout(&layout, vec![vec![0, 1]], 3);
-    let mut inner = HashMap::new();
-    inner.insert(0, ChunkStats::new_with_production(0, 100));
-    inner.insert(1, ChunkStats::new_with_production(0, 100));
-    // Endorsement-only, not in the settlement: high endorsement, zero production.
-    inner.insert(2, ChunkStats::new(0, 0, 1000, 1000));
-    let st = HashMap::from([(shard_id, inner)]);
-    let res = compute_chunk_producer_blacklist(&st, &epoch_info, &layout);
-    let stats = &res.shard_stats[&shard_id];
-    assert_eq!(stats.raw_candidate_count, 2, "endorsement-only id must not be a candidate");
-    assert!(stats.safety_valve_fired());
-    // Deterministic: the two all-bad candidates tie on every level down to lower-id, which
-    // keeps 0 — strictly stronger than only asserting the endorsement-only id is not kept.
-    assert_eq!(stats.kept, Some(0), "equal all-bad candidates must resolve to the lower id");
-    assert_eq!(
-        res.blacklist[&shard_id],
-        HashSet::from([1]),
-        "exactly the non-kept all-bad producer is blacklisted; endorsement-only id stays out",
-    );
-}
-
-// u128 keeps both the ratio comparison and the safety-valve cross-multiply overflow-proof.
+// u128 keeps both the ratio comparison and the keep-one cross-multiply overflow-proof.
 // A u64 cross-multiply of these operands would panic under `overflow-checks`, which is on in
 // the `dev-release` profile CI builds. `produced == expected == u64::MAX` is avoided on
-// purpose: missed would be 0, so it would not be a candidate.
+// purpose: missed would be 0, so it would not be blacklisted.
 #[test]
 fn blacklist_u128_arithmetic_no_overflow() {
     let big = u64::MAX;
     // Ratio check: id 0 misses ~2^63 with produced*100 (~9.2e20) < expected*80 (~1.5e21), so
-    // it is a candidate; ids 1, 2 are healthy so the valve does not fire. This case is
+    // it meets the criteria; ids 1, 2 are healthy so the keep-one rule does not fire. This case is
     // protected by the `overflow-checks` panic alone: its wrapped-u64 comparison happens to
     // reach the same verdict.
     let (epoch_info, layout, shard_id) = single_shard_epoch(3);
@@ -435,8 +392,8 @@ fn blacklist_u128_arithmetic_no_overflow() {
         HashMap::from([(shard3, HashSet::from([0]))]),
     );
 
-    // Safety-valve comparator cross-multiply (pa*eb vs pb*ea) with operands near 2^127
-    // (still under 2^128). id 0's ratio ~1/2 beats id 1's ~1/4, so the valve keeps id 0.
+    // Keep-one comparator cross-multiply (pa*eb vs pb*ea) with operands near 2^127
+    // (still under 2^128). id 0's ratio ~1/2 beats id 1's ~1/4, so the keep-one rule keeps id 0.
     let (epoch_info2, layout2, shard2) = single_shard_epoch(2);
     let st2 = tracker(shard2, &[(0, big / 2, big), (1, big / 4, big)]);
     assert_eq!(kept_survivor(&st2, &epoch_info2, &layout2, shard2, &[0, 1]), 0);
@@ -469,7 +426,7 @@ fn record_block_with_mask_at_version(
     chunk_mask: Vec<bool>,
     protocol_version: ProtocolVersion,
 ) {
-    // ~2-block finality: last-final = grandparent (height - 2). The seeder bases the
+    // ~2-block finality: last-final = grandparent (height - 2). The row writer bases the
     // blacklist on this hash.
     let last_final = *em.get_block_info(&prev).unwrap().prev_hash();
     record_block_with_final_and_mask_at_version(
@@ -486,11 +443,11 @@ fn record_block_with_mask_at_version(
 
 /// Drives `count` blocks in epoch 0 at `PV_BEFORE_EARLY_KICKOUT` where the single shard's
 /// chunk is missed exactly on the heights where `target` is the scheduled producer. The
-/// result: `target` accumulates 0 produced / many expected (blacklist candidate) while the
+/// result: `target` accumulates 0 produced / many expected (meets the blacklist criteria) while the
 /// other producer stays at 100%. Returns the recorded block hashes (index = height).
 ///
 /// Only valid below the activation version: the plain height sampler keeps putting missed
-/// heights on `target`. Once EarlyKickout is on, the seeder excludes the target as soon as
+/// heights on `target`. Once EarlyKickout is on, the row writer excludes the target as soon as
 /// the grace lifts, so those tests use `drive_down_node`.
 fn drive_targeted_misses(
     handle: &EpochManagerHandle,
@@ -527,7 +484,7 @@ fn drive_targeted_misses(
     h
 }
 
-// 10. pre-activation protocol + miss-heavy stats -> accessor returns empty (gate proves
+// 9. pre-activation protocol + miss-heavy stats -> accessor returns empty (gate proves
 //     no production leak). Drives the same 1200 blocks as the enabled-path test below, so
 //     the stats would blacklist the target if the version gate were removed; a shorter run
 //     would stay inside the 1000-block grace and pass either way.
@@ -626,7 +583,7 @@ fn drive_down_node(handle: &EpochManagerHandle, count: u64, down: ValidatorId) -
 }
 
 // Anti-flap attribution (headline guard): once validator 0 is blacklisted, its slots
-// reassign to the replacement, which produces. The blacklist-aware seeder persists the
+// reassign to the replacement, which produces. The blacklist-aware row writer persists the
 // replacement into `DBCol::ChunkProducers`, and the aggregator reads that row back via
 // `anchored_chunk_producers_for_aggregator`, so the replacement (not validator 0) is
 // credited on the reassigned heights. Validator 0 never recovers and never flaps back in.
@@ -652,12 +609,12 @@ fn early_kickout_attribution_does_not_flap() {
     );
 
     // Snapshot validator 0's and the replacement's stats at the blacklist point.
-    let agg_before = handle.read().get_epoch_info_aggregator_upto_last(&prev).unwrap();
-    let stats = |agg: &EpochInfoAggregator, id: ValidatorId| {
-        agg.shard_tracker
+    let agg_before = handle.read().get_aggregated_epoch_stats(&prev).unwrap();
+    let stats = |agg: &AggregatedEpochStats, id: ValidatorId| {
+        agg.chunk_production()
             .get(&shard_id)
             .and_then(|m| m.get(&id))
-            .map(|s| (s.produced(), s.expected()))
+            .map(|s| (s.produced, s.expected))
     };
     let before_0 = stats(&agg_before, 0).expect("validator 0 should have stats");
     let before_1 = stats(&agg_before, 1).expect("replacement should have stats");
@@ -671,7 +628,7 @@ fn early_kickout_attribution_does_not_flap() {
         prev2 = cur;
     }
 
-    let agg_after = handle.read().get_epoch_info_aggregator_upto_last(&prev2).unwrap();
+    let agg_after = handle.read().get_aggregated_epoch_stats(&prev2).unwrap();
     let after_0 = stats(&agg_after, 0).expect("validator 0 should still have stats");
     let after_1 = stats(&agg_after, 1).expect("replacement should still have stats");
 
@@ -695,8 +652,8 @@ fn early_kickout_attribution_does_not_flap() {
     );
 }
 
-// 11. epoch-boundary reset: the accessor samples the anchor's own epoch (mirroring the
-//     seeder), so the boundary anchor (last block of epoch 0) still carries epoch 0's
+// 10. epoch-boundary reset: the accessor samples the anchor's own epoch (mirroring the
+//     row writer), so the boundary anchor (last block of epoch 0) still carries epoch 0's
 //     miss-heavy blacklist. The reset lands on the first epoch-1 anchor: its own epoch flips
 //     while its last-final block (the aggregator basis) still sits in epoch 0, so the
 //     aggregator/target epoch mismatch empties the blacklist; the start-of-epoch grace keeps
@@ -724,7 +681,7 @@ fn get_chunk_producer_blacklist_resets_on_epoch_boundary() {
         !bl_pre.is_empty(),
         "pre-boundary anchor past the grace must be non-empty, got {bl_pre:?}"
     );
-    // The boundary anchor samples its own epoch (epoch 0), matching the seeder: still
+    // The boundary anchor samples its own epoch (epoch 0), matching the row writer: still
     // blacklisted.
     let bl_boundary = handle.get_chunk_producer_blacklist(&h[boundary_idx]).unwrap();
     assert!(!bl_boundary.is_empty(), "boundary anchor keeps its own epoch's blacklist, got empty");
@@ -735,13 +692,13 @@ fn get_chunk_producer_blacklist_resets_on_epoch_boundary() {
 
 // The first two anchors of a new epoch are the only ones whose aggregator basis (last-final
 // block) sits in the previous epoch, and their rows ARE served on the consensus path (anchor
-// epoch == chunk epoch). Guard that those rows carry the NEW epoch's canonical producer with
+// epoch == chunk epoch). Guard that those rows carry the NEW epoch's plain-sampled producer with
 // an empty blacklist. This is what breaks if the aggregator/target epoch guard is dropped:
 // sampling at the final block would bake an old-epoch producer into a new-epoch row, and
 // keeping own-epoch sampling without the guard would match old-epoch stats (epoch-local
 // `ValidatorId`s) against the new epoch's settlement.
 #[test]
-fn first_new_epoch_anchors_seed_new_epoch_canonical_producer() {
+fn first_new_epoch_anchors_write_new_epoch_plain_producer() {
     // 3 validators (not the usual 2): enough schedule entropy that the old and new epoch
     // schedules diverge at a tested height, which the non-vacuity assertion below requires.
     let validators = vec![
@@ -782,24 +739,24 @@ fn first_new_epoch_anchors_seed_new_epoch_canonical_producer() {
         let stored = handle
             .get_chunk_producer_info_anchored(Some(&anchor), &epoch_id, height_created, shard_id)
             .unwrap();
-        let canonical = handle
+        let plain = handle
             .get_chunk_producer_info(&ChunkProductionKey { epoch_id, height_created, shard_id })
             .unwrap();
         assert_eq!(
-            stored, canonical,
-            "anchor at height {i}: seeded row must be the new epoch's canonical producer"
+            stored, plain,
+            "anchor at height {i}: written row must be the new epoch's plain-sampled producer"
         );
-        let old_pick = old_epoch_info.get_validator(
+        let old_sample = old_epoch_info.get_validator(
             old_epoch_info.sample_chunk_producer(&old_layout, shard_id, height_created).unwrap(),
         );
-        schedules_diverge |= old_pick != canonical;
+        schedules_diverge |= old_sample != plain;
     }
-    // Non-vacuous: the stored == canonical assertions can only catch old-epoch sampling if
+    // Non-vacuous: the stored == plain assertions can only catch old-epoch sampling if
     // the two epochs' schedules actually differ at a tested height. The fixture is fully
     // deterministic, so once this holds it holds forever.
     assert!(
         schedules_diverge,
-        "old and new epoch schedules coincide at both tested heights; the canonical-producer \
+        "old and new epoch schedules coincide at both tested heights; the plain-producer \
          assertions would not catch old-epoch sampling"
     );
 }
@@ -825,14 +782,14 @@ fn get_chunk_producer_blacklist_respects_epoch_grace() {
     let in_grace = (epoch_start + EARLY_KICKOUT_EPOCH_GRACE_BLOCKS + 1) as usize;
     let bl_grace = handle.get_chunk_producer_blacklist(&h[in_grace]).unwrap();
     assert!(bl_grace.is_empty(), "anchor inside the grace window must be empty, got {bl_grace:?}");
-    // Inside the grace the seeded row is the plain pick (exclusion suppressed for both paths).
+    // Inside the grace the written row is the plain sample (exclusion suppressed for both paths).
     let in_grace_ch = in_grace as u64 + CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET;
     let plain_in_grace = epoch_info
         .get_validator(epoch_info.sample_chunk_producer(&layout, shard_id, in_grace_ch).unwrap());
     let stored_in_grace = handle
         .get_chunk_producer_info_anchored(Some(&h[in_grace]), &epoch_id, in_grace_ch, shard_id)
         .unwrap();
-    assert_eq!(stored_in_grace, plain_in_grace, "in-grace seeded row must be the plain pick");
+    assert_eq!(stored_in_grace, plain_in_grace, "in-grace written row must be the plain sample");
 
     let past_grace = (epoch_start + EARLY_KICKOUT_EPOCH_GRACE_BLOCKS + 2) as usize;
     let bl_past = handle.get_chunk_producer_blacklist(&h[past_grace]).unwrap();
@@ -841,8 +798,8 @@ fn get_chunk_producer_blacklist_respects_epoch_grace() {
         HashMap::from([(shard_id, HashSet::from([0]))]),
         "anchor at the grace boundary must blacklist the down node"
     );
-    // Consensus-sensitive: at the first active anchor the seeded `DBCol::ChunkProducers` row
-    // must equal the accessor's blacklist-aware pick and never be the down node -- the seeder
+    // Consensus-sensitive: at the first active anchor the written `DBCol::ChunkProducers` row
+    // must equal the accessor's blacklist-aware pick and never be the down node -- the row writer
     // and the accessor apply the same grace + blacklist at the exact threshold.
     let empty = HashSet::new();
     let past_ch = past_grace as u64 + CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET;
@@ -861,20 +818,20 @@ fn get_chunk_producer_blacklist_respects_epoch_grace() {
         .unwrap();
     assert_eq!(
         stored_past, expected_past,
-        "first-active-anchor seeded row must match the blacklist-aware sampler"
+        "first-active-anchor written row must match the blacklist-aware sampler"
     );
     assert_ne!(
         epoch_info.get_validator_id(stored_past.account_id()).copied(),
         Some(0),
-        "first-active-anchor seeded row must exclude the down node"
+        "first-active-anchor written row must exclude the down node"
     );
 }
 
-// The seeded `DBCol::ChunkProducers` row equals the plain height sampler while the blacklist
+// The written `DBCol::ChunkProducers` row equals the plain height sampler while the blacklist
 // is empty, and the blacklist-aware sampler (never the down node) once it is non-empty. The
 // strict consensus reader returns that same row.
 #[test]
-fn seeded_rows_match_blacklist_aware_sampler() {
+fn written_rows_match_blacklist_aware_sampler() {
     let validators = vec![("test0".parse().unwrap(), STAKE), ("test1".parse().unwrap(), STAKE)];
     let handle = setup_default_epoch_manager(validators, 10_000, 1, 3, 90, 60).into_handle();
     // Drive past the 1000-block grace so the late-window anchors have an active blacklist.
@@ -902,7 +859,7 @@ fn seeded_rows_match_blacklist_aware_sampler() {
         .unwrap();
     assert_eq!(stored_early, plain, "empty-blacklist row must equal the plain height sample");
 
-    // Late window: blacklist is {0}. No seeded row may be the down node, even at heights
+    // Late window: blacklist is {0}. No written row may be the down node, even at heights
     // where the plain sampler would have picked it -> proves exclusion is applied.
     let late_bl = handle.get_chunk_producer_blacklist(&h[count as usize]).unwrap();
     assert_eq!(
@@ -920,7 +877,7 @@ fn seeded_rows_match_blacklist_aware_sampler() {
         assert_ne!(
             epoch_info.get_validator_id(stored.account_id()).copied(),
             Some(0),
-            "no seeded row in the blacklist window may be the down node (anchor height {i})"
+            "no written row in the blacklist window may be the down node (anchor height {i})"
         );
         if epoch_info.sample_chunk_producer(&layout, shard_id, ch) == Some(0) {
             plain_would_pick_down = true;
@@ -975,7 +932,7 @@ fn nonempty_blacklist_anchor_always_has_row() {
 }
 
 // Per-shard isolation: with 2 shards, driving shard 0's producer down blacklists it on
-// shard 0 only and leaves shard 1 healthy. Exercises the seeder's per-shard blacklist + loop
+// shard 0 only and leaves shard 1 healthy. Exercises the row writer's per-shard blacklist + loop
 // (every other early_kickout test is single-shard) and the reassignment metric.
 #[test]
 fn per_shard_blacklist_isolated() {
@@ -997,8 +954,8 @@ fn per_shard_blacklist_isolated() {
     let shards: Vec<_> = layout.shard_ids().collect();
     assert_eq!(shards.len(), 2, "test needs a 2-shard layout");
     let (shard0, shard1) = (shards[0], shards[1]);
-    // Down target = a producer on shard 0; the shard needs >= 2 producers so the safety
-    // valve permits blacklisting one.
+    // Down target = a producer on shard 0; the shard needs >= 2 producers so the
+    // keep-one rule permits blacklisting one.
     let s0_index = layout.get_shard_index(shard0).unwrap();
     let s0_producers = epoch_info.chunk_producers_settlement()[s0_index].clone();
     assert!(
@@ -1047,8 +1004,8 @@ fn per_shard_blacklist_isolated() {
     let after = EARLY_KICKOUT_CHUNK_PRODUCER_REASSIGNED.with_label_values(&[&shard0_label]).get();
     assert!(after > before, "reassignment metric must increment for shard 0 ({before} -> {after})");
 
-    // Seeded rows: in the blacklist window, shard 0's row never the down producer (proven at a
-    // height where the plain sampler would pick it), while shard 1's row equals the plain pick.
+    // Written rows: in the blacklist window, shard 0's row never the down producer (proven at a
+    // height where the plain sampler would pick it), while shard 1's row equals the plain sample.
     let mut plain_would_pick_down = false;
     for i in (count - 40)..=count {
         let anchor = h[i as usize];
@@ -1064,7 +1021,7 @@ fn per_shard_blacklist_isolated() {
             handle.get_chunk_producer_info_anchored(Some(&anchor), &epoch_id, ch, shard1).unwrap();
         let s1_plain = epoch_info
             .get_validator(epoch_info.sample_chunk_producer(&layout, shard1, ch).unwrap());
-        assert_eq!(s1_stored, s1_plain, "shard 1 row must equal the plain pick (no blacklist)");
+        assert_eq!(s1_stored, s1_plain, "shard 1 row must equal the plain sample (no blacklist)");
         if epoch_info.sample_chunk_producer(&layout, shard0, ch) == Some(down) {
             plain_would_pick_down = true;
         }
@@ -1110,38 +1067,7 @@ fn record_steady_chain(em: &mut EpochManager, h: &[CryptoHash]) {
     }
 }
 
-#[test]
-fn seed_walk_skipped_during_in_grace_stall() {
-    fn stall_walk(count: u64) -> usize {
-        let validators = vec![("test0".parse().unwrap(), STAKE), ("test1".parse().unwrap(), STAKE)];
-        let mut em = setup_default_epoch_manager(validators, 10_000, 1, 3, 90, 60);
-        let h: Vec<CryptoHash> = (0..=count).map(|i| hash(&i.to_le_bytes())).collect();
-        record_block(&mut em, CryptoHash::default(), h[0], 0, vec![]);
-        let before = em.epoch_info_aggregator_loop_counter.load(Ordering::SeqCst);
-        for height in 1..=count {
-            record_block_with_final(
-                &mut em,
-                h[(height - 1) as usize],
-                h[height as usize],
-                height,
-                h[0],
-                0,
-            );
-        }
-        em.epoch_info_aggregator_loop_counter.load(Ordering::SeqCst) - before
-    }
-
-    for count in [40u64, 120] {
-        let walked = stall_walk(count);
-        assert_eq!(
-            walked, 0,
-            "a {count}-block stall must not walk at all: the pinned genesis basis is inside the \
-             start-of-epoch grace"
-        );
-    }
-}
-
-fn assert_seeded_row_is_canonical(
+fn assert_written_row_is_plain_sample(
     em: &EpochManager,
     anchor: CryptoHash,
     anchor_height: u64,
@@ -1149,12 +1075,12 @@ fn assert_seeded_row_is_canonical(
     shard_layout: &ShardLayout,
 ) {
     let shard_id = shard_layout.shard_ids().next().unwrap();
-    let seeded = em
+    let written = em
         .store
         .store_ref()
         .get_ser::<ValidatorStake>(DBCol::ChunkProducers, &get_block_shard_id(&anchor, shard_id))
-        .expect("the seeder must write the anchor's ChunkProducers row");
-    let canonical = epoch_info
+        .expect("the row writer must write the anchor's ChunkProducers row");
+    let plain = epoch_info
         .sample_chunk_producer(
             shard_layout,
             shard_id,
@@ -1162,50 +1088,42 @@ fn assert_seeded_row_is_canonical(
         )
         .unwrap();
     assert_eq!(
-        seeded.account_id(),
-        epoch_info.get_validator(canonical).account_id(),
-        "an empty blacklist must seed the canonical sample",
+        written.account_id(),
+        epoch_info.get_validator(plain).account_id(),
+        "an empty blacklist must write the plain sample",
     );
 }
 
-// A basis behind the sync point would require a full epoch walk without the grace check.
+// The fork names an older last final block than the tip. If that block is in the
+// start-of-epoch window, the row writer writes the plain row for the fork.
 #[test]
-fn seed_walk_skips_fork_basis_behind_sync_point() {
+fn row_writer_writes_plain_row_for_fork_basis_in_start_of_epoch_window() {
     let validators = vec![("test0".parse().unwrap(), STAKE), ("test1".parse().unwrap(), STAKE)];
     let mut em = setup_default_epoch_manager(validators, 10_000, 1, 3, 90, 60);
     const TIP: u64 = 30;
     let h = height_hashes(TIP);
     record_steady_chain(&mut em, &h);
 
-    // The basis must precede the sync point: equality already skips the walk.
     let basis = TIP - 3;
     let fork = hash(b"fork sibling of the tip");
-    let before = em.epoch_info_aggregator_loop_counter.load(Ordering::SeqCst);
     record_block_with_final(&mut em, h[(TIP - 1) as usize], fork, TIP, h[basis as usize], basis);
-    let walked = em.epoch_info_aggregator_loop_counter.load(Ordering::SeqCst) - before;
-    assert_eq!(
-        walked, 0,
-        "the fork record must not walk: its basis does not advance `largest_final_height` (no \
-         incremental aggregator update) and the basis is inside the start-of-epoch grace, so \
-         the seeder returns before its walk. Pre-hoist this walked ~{basis} iterations"
-    );
 
     let epoch_id = em.get_epoch_id(&fork).unwrap();
     let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
     let shard_layout = em.get_shard_layout(&epoch_id).unwrap();
-    assert_seeded_row_is_canonical(&em, fork, TIP, &epoch_info, &shard_layout);
+    assert_written_row_is_plain_sample(&em, fork, TIP, &epoch_info, &shard_layout);
 }
 
-// A late block can move the sync point past the canonical basis. Blocks on that basis
-// must still record.
+// A late block can name a newer last final block than the canonical basis. Blocks on that
+// basis must still record.
 enum ForkOrder {
     CanonicalFirst,
     OrphanFirst,
 }
 
-/// The orphan advances the sync point past the canonical basis. Canonical records must
-/// succeed without an epoch walk.
-fn record_fork_behind_sync_point(order: ForkOrder) {
+/// The orphan names a newer last final block than the canonical basis. Canonical records
+/// must succeed.
+fn record_fork_basis_behind_newer_final(order: ForkOrder) {
     let validators = vec![("test0".parse().unwrap(), STAKE), ("test1".parse().unwrap(), STAKE)];
     let mut em = setup_default_epoch_manager(validators, 10_000, 1, 3, 90, 60);
     const TIP: u64 = EARLY_KICKOUT_EPOCH_GRACE_BLOCKS + 200;
@@ -1217,14 +1135,8 @@ fn record_fork_behind_sync_point(order: ForkOrder) {
     let orphan = hash(b"late orphan at the skipped height");
     let child = hash(b"child of the canonical block");
 
-    let record_behind_sync_point =
+    let record_basis_behind_newer_final =
         |em: &mut EpochManager, prev: CryptoHash, cur: CryptoHash, height: u64| {
-            assert_eq!(
-                em.epoch_info_aggregator.last_block_hash,
-                h[TIP as usize - 1],
-                "the orphan must have moved the sync point past the canonical basis"
-            );
-            let before = em.epoch_info_aggregator_loop_counter.load(Ordering::SeqCst);
             let block_info = block_info_with_final_and_mask(
                 em,
                 prev,
@@ -1237,8 +1149,6 @@ fn record_fork_behind_sync_point(order: ForkOrder) {
             );
             let update = em.record_block_info(block_info, [0; 32]).unwrap();
             assert!(update.epoch_end.is_none(), "the block must not end the epoch");
-            let walked = em.epoch_info_aggregator_loop_counter.load(Ordering::SeqCst) - before;
-            assert_eq!(walked, 0, "the basis was computed for the tip, so it must not be walked");
             update.store_update.commit();
         };
 
@@ -1249,20 +1159,20 @@ fn record_fork_behind_sync_point(order: ForkOrder) {
         }
         ForkOrder::OrphanFirst => {
             record_block_with_final(&mut em, tip, orphan, TIP + 1, h[TIP as usize - 1], TIP - 1);
-            record_behind_sync_point(&mut em, tip, canonical, TIP + 2);
+            record_basis_behind_newer_final(&mut em, tip, canonical, TIP + 2);
         }
     }
-    record_behind_sync_point(&mut em, canonical, child, TIP + 3);
+    record_basis_behind_newer_final(&mut em, canonical, child, TIP + 3);
 }
 
 #[test]
-fn fork_behind_sync_point_canonical_first() {
-    record_fork_behind_sync_point(ForkOrder::CanonicalFirst);
+fn fork_basis_behind_newer_final_canonical_first() {
+    record_fork_basis_behind_newer_final(ForkOrder::CanonicalFirst);
 }
 
 #[test]
-fn fork_behind_sync_point_orphan_first() {
-    record_fork_behind_sync_point(ForkOrder::OrphanFirst);
+fn fork_basis_behind_newer_final_orphan_first() {
+    record_fork_basis_behind_newer_final(ForkOrder::OrphanFirst);
 }
 
 // Inside `record_block_info`, the first block of an epoch is its own epoch first block.
@@ -1279,10 +1189,8 @@ fn epoch_boundary_fork_records_canonical_first_block() {
 
     let x = hash(b"late sibling opening epoch 1");
     record_block_with_final(&mut em, p, x, last + 1, h[last as usize - 1], last - 1);
-    assert_eq!(em.epoch_info_aggregator.last_block_hash, h[last as usize - 1]);
 
     let b = hash(b"canonical block opening epoch 1");
-    let before = em.epoch_info_aggregator_loop_counter.load(Ordering::SeqCst);
     let block_info = block_info_with_final_and_mask(
         &em,
         p,
@@ -1296,18 +1204,16 @@ fn epoch_boundary_fork_records_canonical_first_block() {
     let update = em
         .record_block_info(block_info, [0; 32])
         .expect("the canonical first block of the epoch must record");
-    let walked = em.epoch_info_aggregator_loop_counter.load(Ordering::SeqCst) - before;
     update.store_update.commit();
     let block_info = em.get_block_info(&b).unwrap();
     assert_eq!(*block_info.epoch_first_block(), b);
     assert_ne!(block_info.epoch_id(), em.get_block_info(&p).unwrap().epoch_id());
-    assert_eq!(walked, 0, "a basis in the previous epoch must not be walked");
 }
 
 // Same-height siblings require equivocation. Recording the second sibling finalizes
 // the epoch from its `BlockInfo` before commit.
 #[test]
-fn epoch_last_block_sibling_behind_sync_point_records() {
+fn epoch_last_block_sibling_basis_behind_newer_final_records() {
     let validators = vec![("test0".parse().unwrap(), STAKE), ("test1".parse().unwrap(), STAKE)];
     const EPOCH_LENGTH: u64 = EARLY_KICKOUT_EPOCH_GRACE_BLOCKS + 300;
     let mut em = setup_default_epoch_manager(validators, EPOCH_LENGTH, 1, 3, 90, 60);
@@ -1322,12 +1228,10 @@ fn epoch_last_block_sibling_behind_sync_point_records() {
     assert!(em.is_next_block_epoch_start(&x).unwrap(), "x must be the last block of epoch 0");
     let x_child = hash(b"first block of epoch 1");
     record_block_with_final(&mut em, x, x_child, last + 1, p, last - 1);
-    assert_eq!(em.epoch_info_aggregator.last_block_hash, p);
 
     let b = hash(b"sibling last block of epoch 0");
-    // A cold memo forces the full-epoch walk inside the record.
+    // A cold memo forces the blacklist computation inside the record.
     em.chunk_producer_blacklists.lock().clear();
-    let before = em.epoch_info_aggregator_loop_counter.load(Ordering::SeqCst);
     let block_info = block_info_with_final_and_mask(
         &em,
         p,
@@ -1340,15 +1244,7 @@ fn epoch_last_block_sibling_behind_sync_point_records() {
     );
     let update =
         em.record_block_info(block_info, [0; 32]).expect("the sibling last block must record");
-    let walked = em.epoch_info_aggregator_loop_counter.load(Ordering::SeqCst) - before;
     assert!(update.epoch_end.is_some(), "b must be the last block of epoch 0");
-    // Finalization runs on `b` after the walk.
-    // The blacklist is empty by rule for the first EARLY_KICKOUT_EPOCH_GRACE_BLOCKS blocks
-    // of an epoch, so only a later anchor walks.
-    assert!(
-        walked > EARLY_KICKOUT_EPOCH_GRACE_BLOCKS as usize,
-        "the seeding walk must cover the epoch, walked {walked}"
-    );
 }
 
 fn record_fork_on_down_node_chain(handle: &EpochManagerHandle, h: &[CryptoHash]) -> CryptoHash {
@@ -1361,15 +1257,12 @@ fn record_fork_on_down_node_chain(handle: &EpochManagerHandle, h: &[CryptoHash])
     let (basis, basis_height) = (h[tip as usize - 2], tip - 2);
     record_block_with_final(em, h[tip as usize], canonical, tip + 2, basis, basis_height);
     record_block_with_final(em, h[tip as usize], orphan, tip + 1, h[tip as usize - 1], tip - 1);
-    let before = em.epoch_info_aggregator_loop_counter.load(Ordering::SeqCst);
     record_block_with_final(em, canonical, child, tip + 3, basis, basis_height);
-    let walked = em.epoch_info_aggregator_loop_counter.load(Ordering::SeqCst) - before;
-    assert_eq!(walked, 0, "the child's basis was computed for the tip and must not be walked");
     child
 }
 
-// A restarted manager recomputes from a different aggregator checkpoint. Its blacklist
-// and producer assignments must match the cached results.
+// A restarted manager recomputes the blacklist with an empty memo. Its blacklist and
+// producer assignments must match the memoized results.
 #[test]
 fn memoized_blacklist_matches_restarted_manager() {
     let validators = vec![("test0".parse().unwrap(), STAKE), ("test1".parse().unwrap(), STAKE)];
@@ -1383,9 +1276,15 @@ fn memoized_blacklist_matches_restarted_manager() {
     let epoch_info = em.get_epoch_info(&epoch_id).unwrap();
     let shard_layout = em.get_shard_layout(&epoch_id).unwrap();
     let epoch =
-        SampleEpoch { epoch_id: &epoch_id, epoch_info: &epoch_info, shard_layout: &shard_layout };
-    let (basis, basis_height) = (h[TIP as usize - 2], TIP - 2);
-    let memoized = em.chunk_producer_blacklist_at_anchor(&basis, basis_height, &epoch).unwrap();
+        AnchorEpoch { epoch_id: &epoch_id, epoch_info: &epoch_info, shard_layout: &shard_layout };
+    let anchor = Anchor {
+        hash: child,
+        height: em.get_block_info(&child).unwrap().height(),
+        final_hash: h[TIP as usize - 2],
+        final_height: TIP - 2,
+        epoch_start_height: em.get_epoch_start_height(&child).unwrap(),
+    };
+    let memoized = em.chunk_producer_blacklist_at_anchor(&anchor, &epoch).unwrap();
     let shard_id = shard_layout.shard_ids().next().unwrap();
     assert_eq!(memoized.blacklist.get(&shard_id), Some(&HashSet::from([0])));
 
@@ -1396,22 +1295,17 @@ fn memoized_blacklist_matches_restarted_manager() {
         vec![],
     )
     .unwrap();
-    assert_ne!(
-        restarted.epoch_info_aggregator.last_block_hash, em.epoch_info_aggregator.last_block_hash,
-        "the restarted manager must recompute along a different walk"
-    );
     assert!(restarted.chunk_producer_blacklists.is_empty());
-    let recomputed =
-        restarted.chunk_producer_blacklist_at_anchor(&basis, basis_height, &epoch).unwrap();
+    let recomputed = restarted.chunk_producer_blacklist_at_anchor(&anchor, &epoch).unwrap();
     assert_eq!(recomputed.blacklist, memoized.blacklist);
 
     let empty = HashSet::new();
     for shard_id in shard_layout.shard_ids() {
-        let seeded = em
+        let written = em
             .store
             .store_ref()
             .get_ser::<ValidatorStake>(DBCol::ChunkProducers, &get_block_shard_id(&child, shard_id))
-            .expect("the child must have a seeded row");
+            .expect("the child must have a written row");
         let expected = epoch_info
             .sample_chunk_producer_excluding(
                 &shard_layout,
@@ -1420,13 +1314,12 @@ fn memoized_blacklist_matches_restarted_manager() {
                 recomputed.blacklist.get(&shard_id).unwrap_or(&empty),
             )
             .unwrap();
-        assert_eq!(seeded, epoch_info.get_validator(expected));
+        assert_eq!(written, epoch_info.get_validator(expected));
     }
 }
 
 // Forks can have final blocks at the same height with different hashes. The memo must not
 // reuse one fork's blacklist for the other.
-#[cfg(feature = "test_features")]
 #[test]
 fn memoized_blacklist_is_keyed_by_last_final_block() {
     let _guard = set_early_kickout_thresholds_for_testing(Some(10), Some(20));
@@ -1507,7 +1400,7 @@ fn memoized_blacklist_does_not_cross_epoch_boundary() {
     );
     let epoch_info = handle.get_epoch_info(&epoch_1).unwrap();
     let shard_layout = handle.get_shard_layout(&epoch_1).unwrap();
-    assert_seeded_row_is_canonical(&handle.read(), b, last + 2, &epoch_info, &shard_layout);
+    assert_written_row_is_plain_sample(&handle.read(), b, last + 2, &epoch_info, &shard_layout);
 }
 
 #[test]
@@ -1522,7 +1415,7 @@ fn epoch_sync_clears_memoized_blacklists() {
 
 /// Drives `count` blocks in epoch 0 where the single shard's chunk is ALWAYS missed,
 /// so every scheduled producer accumulates 0 produced / many expected -> all
-/// producers become blacklist candidates (all-bad shard). Returns block hashes.
+/// producers meet the blacklist criteria (all-bad shard). Returns block hashes.
 fn drive_all_chunks_missed(handle: &EpochManagerHandle, count: u64) -> Vec<CryptoHash> {
     let h: Vec<CryptoHash> = (0..=count).map(|i| hash(&i.to_le_bytes())).collect();
     record_block(&mut handle.write(), CryptoHash::default(), h[0], 0, vec![]);
@@ -1534,12 +1427,12 @@ fn drive_all_chunks_missed(handle: &EpochManagerHandle, count: u64) -> Vec<Crypt
     h
 }
 
-// 12. an all-bad shard fires the safety valve on the SEEDER (the
+// 11. an all-bad shard fires the keep-one rule on the ROW WRITER (the
 //     production write path that runs once per recorded block), so the
-//     `safety_valve_fired` counter increments as blocks are recorded. The accessor
+//     `near_early_kickout_safety_valve_fired_total` counter increments as blocks are recorded. The accessor
 //     then applies keep-one, keeping exactly one of the two producers eligible.
 #[test]
-fn seed_chunk_producers_fires_safety_valve_metric() {
+fn write_chunk_producer_rows_fires_keep_one_metric() {
     let validators = vec![("test0".parse().unwrap(), STAKE), ("test1".parse().unwrap(), STAKE)];
     let handle = setup_default_epoch_manager(validators, 10_000, 1, 3, 90, 60).into_handle();
     // Single shard; its label is stable across the whole drive (epoch length 10_000
@@ -1549,16 +1442,16 @@ fn seed_chunk_producers_fires_safety_valve_metric() {
     let label = shard_id.to_string();
     use crate::metrics::EARLY_KICKOUT_SAFETY_VALVE_FIRED;
     // Snapshot before driving: the counter is a process-global monotonic counter, and
-    // this is the only test whose seeder fires the valve for this shard (down-one-node
+    // this is the only test whose row writer fires the keep-one rule for this shard (down-one-node
     // tests never blacklist every producer), so a strict increase is the robust check.
     let before = EARLY_KICKOUT_SAFETY_VALVE_FIRED.with_label_values(&[label.as_str()]).get();
     // drive past the 1000-block start-of-epoch grace (epoch length 10_000 keeps it all in
-    // epoch 0) so the seeder applies the blacklist and fires the valve.
+    // epoch 0) so the row writer applies the blacklist and fires the keep-one rule.
     let h = drive_all_chunks_missed(&handle, 1200);
     let after = EARLY_KICKOUT_SAFETY_VALVE_FIRED.with_label_values(&[label.as_str()]).get();
     assert!(
         after > before,
-        "seeder must fire the safety-valve counter on an all-bad shard: {before} -> {after}"
+        "row writer must fire the keep-one counter on an all-bad shard: {before} -> {after}"
     );
     let prev = *h.last().unwrap();
     let bl = handle.get_chunk_producer_blacklist(&prev).unwrap();
@@ -1567,8 +1460,8 @@ fn seed_chunk_producers_fires_safety_valve_metric() {
 }
 
 /// The state epoch sync leaves behind: the prev epoch's first, second-last and last
-/// `BlockInfo` are installed, the third-last one deliberately is NOT, even though it is the
-/// aggregator position an anchor can be final on.
+/// `BlockInfo` are installed, the third-last one deliberately is NOT, even though an anchor
+/// can be final on it.
 struct EpochSyncFixture {
     em: EpochManager,
     prev_epoch_id: EpochId,
@@ -1581,38 +1474,41 @@ struct EpochSyncFixture {
     second_last: CryptoHash,
     /// The prev epoch's last block.
     last: CryptoHash,
-    /// The uninstalled aggregator position.
+    /// The prev epoch's third-last block, which has no `BlockInfo`.
     third_last: CryptoHash,
     third_last_height: u64,
     second_last_height: u64,
+    prev_epoch_start_height: u64,
+    epoch_start_height: u64,
 }
 
 impl EpochSyncFixture {
-    fn seed_anchor(&self, hash: CryptoHash) -> SeedAnchor {
-        self.seed_anchor_final_on(hash, self.third_last, self.third_last_height)
+    fn anchor_info(&self, hash: CryptoHash, epoch_start_height: u64) -> Anchor {
+        self.anchor_final_on(hash, self.third_last, self.third_last_height, epoch_start_height)
     }
 
-    fn seed_anchor_final_on(
+    fn anchor_final_on(
         &self,
         hash: CryptoHash,
         final_hash: CryptoHash,
         final_height: u64,
-    ) -> SeedAnchor {
-        SeedAnchor { hash, height: final_height + 4, final_hash, final_height }
+        epoch_start_height: u64,
+    ) -> Anchor {
+        Anchor { hash, height: final_height + 4, final_hash, final_height, epoch_start_height }
     }
 
-    fn seed(&self, anchor: &SeedAnchor, epoch_id: &EpochId) -> Result<(), EpochError> {
-        let mut seed_update = self.em.store.store_update();
-        self.em.seed_chunk_producers(
-            &mut seed_update,
+    fn write_rows(&self, anchor: &Anchor, epoch_id: &EpochId) -> Result<(), EpochError> {
+        let mut rows_update = self.em.store.store_update();
+        self.em.write_chunk_producer_rows(
+            &mut rows_update,
             anchor,
-            SampleEpoch {
+            AnchorEpoch {
                 epoch_id,
                 epoch_info: &self.epoch_info,
                 shard_layout: &self.shard_layout,
             },
         )?;
-        seed_update.commit();
+        rows_update.commit();
         Ok(())
     }
 }
@@ -1688,19 +1584,22 @@ fn epoch_sync_fixture_on(mut em: EpochManager) -> EpochSyncFixture {
         third_last,
         third_last_height,
         second_last_height,
+        prev_epoch_start_height: PREV_EPOCH_FIRST_HEIGHT,
+        epoch_start_height: PREV_EPOCH_LAST_HEIGHT + 1,
     }
 }
 
-// Epoch sync leaves the aggregator at a block without `BlockInfo`. Cross-epoch seeding
-// must return before looking up that block.
+// After epoch sync, a current-epoch anchor can be final on the prev epoch's third-last
+// block, which has no `BlockInfo`. Cross-epoch row writing must return before looking up that
+// block.
 #[test]
-fn seeder_tolerates_post_epoch_sync_aggregator_anchor() {
+fn row_writer_tolerates_post_epoch_sync_third_last_basis() {
     let fx = epoch_sync_fixture();
 
-    let anchor = fx.seed_anchor(hash(b"current epoch block"));
-    fx.seed(&anchor, &fx.epoch_id)
-        .expect("cross-epoch anchor after epoch sync must seed, not error");
-    assert_seeded_row_is_canonical(
+    let anchor = fx.anchor_info(hash(b"current epoch block"), fx.epoch_start_height);
+    fx.write_rows(&anchor, &fx.epoch_id)
+        .expect("cross-epoch anchor after epoch sync must write rows, not error");
+    assert_written_row_is_plain_sample(
         &fx.em,
         anchor.hash,
         anchor.height,
@@ -1709,19 +1608,22 @@ fn seeder_tolerates_post_epoch_sync_aggregator_anchor() {
     );
 }
 
-// The basis exists but its parent does not. Grace must bypass the missing ancestry.
+// The basis exists but its parent does not. The start-of-epoch window must bypass the
+// missing ancestry.
 #[test]
-fn seeder_recovers_from_hole_behind_in_grace_basis() {
+fn row_writer_recovers_from_hole_behind_basis_in_start_of_epoch_window() {
     let fx = epoch_sync_fixture();
 
-    let anchor = fx.seed_anchor_final_on(
+    let anchor = fx.anchor_final_on(
         hash(b"prev epoch sibling final on the second-last block"),
         fx.second_last,
         fx.second_last_height,
+        fx.prev_epoch_start_height,
     );
-    fx.seed(&anchor, &fx.prev_epoch_id)
-        .expect("an in-grace basis must seed without walking past the basis");
-    assert_seeded_row_is_canonical(
+    fx.write_rows(&anchor, &fx.prev_epoch_id).expect(
+        "a basis in the start-of-epoch window must write rows without reading past the basis",
+    );
+    assert_written_row_is_plain_sample(
         &fx.em,
         anchor.hash,
         anchor.height,
@@ -1730,19 +1632,20 @@ fn seeder_recovers_from_hole_behind_in_grace_basis() {
     );
 }
 
-// Cross-epoch seeding must also bypass missing ancestry when the basis is past the sync point.
+// If the basis is in the previous epoch, row writing must also bypass missing ancestry.
 #[test]
-fn seeder_recovers_from_hole_behind_cross_epoch_basis() {
+fn row_writer_recovers_from_hole_behind_cross_epoch_basis() {
     let fx = epoch_sync_fixture();
 
-    let anchor = fx.seed_anchor_final_on(
+    let anchor = fx.anchor_final_on(
         hash(b"current epoch block final on the prev second-last block"),
         fx.second_last,
         fx.second_last_height,
+        fx.epoch_start_height,
     );
-    fx.seed(&anchor, &fx.epoch_id)
-        .expect("a cross-epoch basis must seed without walking past the basis");
-    assert_seeded_row_is_canonical(
+    fx.write_rows(&anchor, &fx.epoch_id)
+        .expect("a cross-epoch basis must write rows without reading past the basis");
+    assert_written_row_is_plain_sample(
         &fx.em,
         anchor.hash,
         anchor.height,
@@ -1751,14 +1654,15 @@ fn seeder_recovers_from_hole_behind_cross_epoch_basis() {
     );
 }
 
-// A missing same-epoch basis must fail, rather than be treated as grace.
+// A missing same-epoch basis past the start-of-epoch window must fail.
 #[test]
-fn seeder_propagates_missing_block_info_on_same_epoch_basis() {
+fn row_writer_propagates_missing_block_info_on_same_epoch_basis() {
+    let _guard = set_early_kickout_thresholds_for_testing(None, Some(5));
     let fx = epoch_sync_fixture();
 
-    let anchor = fx.seed_anchor(hash(b"prev epoch extra block"));
+    let anchor = fx.anchor_info(hash(b"prev epoch extra block"), fx.prev_epoch_start_height);
     let err = fx
-        .seed(&anchor, &fx.prev_epoch_id)
+        .write_rows(&anchor, &fx.prev_epoch_id)
         .expect_err("a missing BlockInfo on a same-epoch basis must propagate");
     assert_eq!(
         err,
@@ -1771,8 +1675,8 @@ fn seeder_propagates_missing_block_info_on_same_epoch_basis() {
 // again on retry. The chain drops it whenever a later step of the same block processing
 // fails, not only when the record itself does.
 //
-// Covers the first real block: the default final hash makes the seeder return early, and
-// nothing advances the aggregator or finalizes an epoch, so the retry is a plain re-record.
+// Covers the first real block: the default final hash makes the row writer return early, and
+// the record finalizes no epoch, so the retry is a plain re-record.
 #[test]
 fn record_block_info_dropped_update_is_recorded_on_retry() {
     let validators = vec![("test0".parse().unwrap(), STAKE), ("test1".parse().unwrap(), STAKE)];
@@ -1789,7 +1693,8 @@ fn record_block_info_dropped_update_is_recorded_on_retry() {
             CryptoHash::default(),
             genesis,
             vec![],
-            vec![true],
+            // A missed chunk, so the empty endorsement bitmap is consistent.
+            vec![false],
             DEFAULT_TOTAL_SUPPLY,
             PROTOCOL_VERSION,
             NUM_NS_IN_SECOND,
@@ -1808,7 +1713,7 @@ fn record_block_info_dropped_update_is_recorded_on_retry() {
 }
 
 /// Builds the anchor `BlockInfo` the accessor tests install: same shape the fixture's
-/// proof blocks have, final on the uninstalled aggregator position.
+/// proof blocks have, final on the third-last block, which has no `BlockInfo`.
 fn accessor_anchor_info(
     fx: &EpochSyncFixture,
     anchor_hash: CryptoHash,
@@ -1831,15 +1736,15 @@ fn accessor_anchor_info(
     )
 }
 
-// Accessor-side companion to `seeder_tolerates_post_epoch_sync_aggregator_anchor`: the
+// Accessor-side companion to `row_writer_tolerates_post_epoch_sync_third_last_basis`: the
 // same epoch-sync miss state pinned through `get_chunk_producer_blacklist`, so the
-// read-side contract stays enforced even if the accessor and seeder ever stop sharing
+// read-side contract stays enforced even if the accessor and row writer ever stop sharing
 // `chunk_producer_blacklist_at_anchor`.
 #[test]
-fn accessor_tolerates_post_epoch_sync_aggregator_anchor() {
+fn accessor_tolerates_post_epoch_sync_third_last_basis() {
     let fx = epoch_sync_fixture();
 
-    // A current-epoch anchor final on the uninstalled position, installed directly like
+    // A current-epoch anchor final on the third-last block, installed directly like
     // the fixture's proof blocks (the accessor reads the anchor's own `BlockInfo`).
     let anchor_hash = hash(b"current epoch block");
     let mut info = accessor_anchor_info(&fx, anchor_hash, fx.last);
@@ -1859,9 +1764,10 @@ fn accessor_tolerates_post_epoch_sync_aggregator_anchor() {
     );
 }
 
-// Accessor-side companion to `seeder_propagates_missing_block_info_on_same_epoch_basis`.
+// Accessor-side companion to `row_writer_propagates_missing_block_info_on_same_epoch_basis`.
 #[test]
 fn accessor_propagates_missing_block_info_on_same_epoch_basis() {
+    let _guard = set_early_kickout_thresholds_for_testing(None, Some(5));
     let fx = epoch_sync_fixture();
 
     let anchor_hash = hash(b"prev epoch extra block");
@@ -1883,9 +1789,9 @@ fn accessor_propagates_missing_block_info_on_same_epoch_basis() {
     );
 }
 
-// 13. Resolving mixed parent/child shard ids against the layout the blacklist is computed
-//     for. One `shard_tracker` carrying ids from both layouts is fed to each layout: every
-//     valid shard keeps its own-settlement candidate, ids with no shard index there are
+// 12. Resolving mixed parent/child shard ids against the layout the blacklist is computed
+//     for. One `chunk_production` map carrying ids from both layouts is fed to each layout: every
+//     valid shard keeps its own-settlement blacklisted producer, ids with no shard index there are
 //     dropped. Distinct per-shard settlements make it discriminating — an identical `0..n`
 //     settlement everywhere would hide a valid shard resolved to a wrong-but-in-range index.
 //     Run over both V2 and V3, since production resharding derives V3 and `get_shard_index` +
@@ -1920,8 +1826,8 @@ fn blacklist_resharding_maps_to_current_layout_shard_ids() {
 
 /// One reshard mapping check for a `parent`/`child` layout pair (the caller pins the
 /// concrete shard ids first). Derives the retired parent, survivor and children by set
-/// difference, feeds one shared `shard_tracker` to both layouts, and asserts that each
-/// keeps its valid shards' candidates and drops the ids foreign to it.
+/// difference, feeds one shared `chunk_production` map to both layouts, and asserts that each
+/// keeps its valid shards' blacklisted producers and drops the ids foreign to it.
 fn reshard_case(parent: &ShardLayout, child: &ShardLayout) {
     let parent_ids: Vec<ShardId> = parent.shard_ids().collect();
     let child_ids: Vec<ShardId> = child.shard_ids().collect();
@@ -2004,16 +1910,16 @@ fn reshard_case(parent: &ShardLayout, child: &ShardLayout) {
     let child_ei = epoch_info_for_layout(child, settlements(child), num_producers);
 
     // One tracker carrying every shard id from both layouts. 0/100 clears both gates
-    // (100 missed, 0% ratio); the healthy id is 100/100. One candidate per shard, so the
+    // (100 missed, 0% ratio); the healthy id is 100/100. One blacklisted producer per shard, so the
     // keep-one valve never fires (`kept == None`).
-    let candidate_shard = |shard: ShardId| -> HashMap<ValidatorId, ChunkStats> {
+    let blacklisted_shard = |shard: ShardId| -> HashMap<ValidatorId, ValidatorStats> {
         HashMap::from([
-            (bad_producer(shard), ChunkStats::new_with_production(0, 100)),
-            (HEALTHY, ChunkStats::new_with_production(100, 100)),
+            (bad_producer(shard), ValidatorStats { produced: 0, expected: 100 }),
+            (HEALTHY, ValidatorStats { produced: 100, expected: 100 }),
         ])
     };
-    let st: HashMap<ShardId, HashMap<ValidatorId, ChunkStats>> =
-        all_shards.iter().map(|&shard| (shard, candidate_shard(shard))).collect();
+    let st: HashMap<ShardId, HashMap<ValidatorId, ValidatorStats>> =
+        all_shards.iter().map(|&shard| (shard, blacklisted_shard(shard))).collect();
 
     // Parent layout: shards 1 and 0 resolve, the two child ids are foreign and dropped.
     let parent_result = compute_chunk_producer_blacklist(&st, &parent_ei, parent);
@@ -2023,12 +1929,12 @@ fn reshard_case(parent: &ShardLayout, child: &ShardLayout) {
             (split_parent, HashSet::from([bad_producer(split_parent)])),
             (surviving, HashSet::from([bad_producer(surviving)])),
         ]),
-        "parent layout must blacklist each valid shard's own-settlement candidate",
+        "parent layout must blacklist each valid shard's own-settlement blacklisted producer",
     );
     assert_eq!(
         shard_stats_projection(&parent_result),
         HashMap::from([(split_parent, (1, None)), (surviving, (1, None))]),
-        "parent layout stats: one candidate per valid shard, valve not fired",
+        "parent layout stats: one blacklisted producer per valid shard, keep-one rule not fired",
     );
 
     // Child layout: children and the survivor resolve, the retired parent id is dropped.
@@ -2040,28 +1946,26 @@ fn reshard_case(parent: &ShardLayout, child: &ShardLayout) {
             (children[1], HashSet::from([bad_producer(children[1])])),
             (surviving, HashSet::from([bad_producer(surviving)])),
         ]),
-        "child layout must blacklist each valid shard's own-settlement candidate",
+        "child layout must blacklist each valid shard's own-settlement blacklisted producer",
     );
     assert_eq!(
         shard_stats_projection(&child_result),
         HashMap::from(
             [(children[0], (1, None)), (children[1], (1, None)), (surviving, (1, None)),]
         ),
-        "child layout stats: one candidate per valid shard, valve not fired",
+        "child layout stats: one blacklisted producer per valid shard, keep-one rule not fired",
     );
 }
 
 /// A block hash on `branch` at `height`. The branch byte is a domain separator, so
 /// sibling branches (and the shared prefix's branch 0) never collide, whatever heights
 /// they reuse across the fork.
-#[cfg(feature = "test_features")]
 fn fork_block_hash(branch: u8, height: u64) -> CryptoHash {
     hash(&[&[branch][..], &height.to_le_bytes()[..]].concat())
 }
 
 /// Shared context for the two fork tests: the epoch-0 single-shard chain they both build
 /// on, plus the genesis block they both fork from.
-#[cfg(feature = "test_features")]
 struct ForkFixture {
     handle: EpochManagerHandle,
     epoch_info: Arc<EpochInfo>,
@@ -2071,10 +1975,9 @@ struct ForkFixture {
     genesis: CryptoHash,
 }
 
-#[cfg(feature = "test_features")]
 impl ForkFixture {
     /// 3 validators so blacklisting two producers on one branch does not trip the keep-one
-    /// valve; the contamination a leak would cause then shows up in the blacklist itself.
+    /// rule; the contamination a leak would cause then shows up in the blacklist itself.
     /// The epoch is long enough that everything stays inside epoch 0 (no boundary reset).
     fn new() -> Self {
         let validators = vec![
@@ -2149,29 +2052,23 @@ impl ForkFixture {
         if done(&self.handle, prev) {
             return (prev, height);
         }
-        let (basis, watermark, cache) = {
-            let read = self.handle.read();
-            let info = read.get_block_info(&prev).unwrap();
-            (
-                *info.last_final_block_hash(),
-                read.largest_final_height,
-                read.epoch_info_aggregator.last_block_hash,
-            )
-        };
+        let basis = *self.handle.read().get_block_info(&prev).unwrap().last_final_block_hash();
         let shard_id = self.shard_id;
         let target_stats = self
             .handle
             .read()
-            .get_epoch_info_aggregator_upto_last(&basis)
+            .get_aggregated_epoch_stats(&basis)
             .ok()
-            .and_then(|agg| agg.shard_tracker.get(&shard_id).and_then(|m| m.get(&target).cloned()))
-            .map(|s| (s.produced(), s.expected()))
+            .and_then(|agg| {
+                agg.chunk_production().get(&shard_id).and_then(|m| m.get(&target).cloned())
+            })
+            .map(|s| (s.produced, s.expected))
             .unwrap_or((0, 0));
         let blacklist = self.handle.get_chunk_producer_blacklist(&prev).unwrap();
         panic!(
             "phase {phase:?}: cap {cap} exceeded on branch {branch} at height {height}; anchor \
-             {prev} basis {basis} cache {cache} watermark {watermark}; target {target} produced \
-             {} expected {} missed {}; blacklist {blacklist:?}",
+             {prev} basis {basis}; target {target} produced {} expected {} missed {}; blacklist \
+             {blacklist:?}",
             target_stats.0,
             target_stats.1,
             target_stats.1.saturating_sub(target_stats.0),
@@ -2180,26 +2077,22 @@ impl ForkFixture {
 }
 
 // Two sibling forks off a shared prefix starve different producers, and the
-// accessor (keyed on the anchor hash) resolves each fork to its own blacklist. Asserts the
-// aggregator exit directly via `aggregate_epoch_info_upto`'s `full_info` flag rather than
-// inferring it from blacklist equality. Also pins the strict `>` watermark gate at a
-// final-height tie and the persisted rows under the inherited {0, 1} blacklist.
+// accessor (keyed on the anchor hash) resolves each fork to its own blacklist. Also pins
+// the persisted rows under the inherited {0, 1} blacklist.
 //
 // Thresholds are lowered (10 misses past a 20-block grace) for speed; real thresholds stay
 // covered by the canonical tests.
-#[cfg(feature = "test_features")]
 #[test]
 fn get_chunk_producer_blacklist_isolates_abandoned_fork() {
     let _guard = set_early_kickout_thresholds_for_testing(Some(10), Some(20));
     let fx = ForkFixture::new();
     // The sibling blacklists 0 (inherited from the prefix) and 1 (branch-local), so 2 is the
-    // unique remaining eligible producer and the keep-one valve stays quiet.
+    // unique remaining eligible producer and the keep-one rule stays quiet.
     let (handle, epoch_info, layout, shard_id) =
         (&fx.handle, &fx.epoch_info, &fx.layout, fx.shard_id);
 
     // Phase 1: shared prefix on branch 0, starving producer 0, until the accessor is
-    // exactly {0}. The fork point is this prefix tip — at or above the cached last-final
-    // block, so both forks descend from the cached position (linear seed walks).
+    // exactly {0}.
     let only_0 = HashMap::from([(shard_id, HashSet::from([0]))]);
     let (fork_point, fork_point_height) =
         fx.drive_until(fx.genesis, 0, 0, 0, 256, "shared prefix -> {0}", |h, tip| {
@@ -2213,38 +2106,8 @@ fn get_chunk_producer_blacklist_isolates_abandoned_fork() {
     let sibling_first = fx.fork_step(fork_point, 2, first_height, 1);
     assert_ne!(canonical_first, sibling_first, "sibling branches must have distinct hashes");
 
-    // Phase 3: aggregating to the first sibling block (not the accessor's basis for that
-    // anchor, which is its last-final block) reaches the same-epoch cached-prefix sync point,
-    // so `full_info` is false and the caller merges the cached prefix. Pin that the merge
-    // actually ran: the merged producer-0 stats must equal cached-prefix + suffix exactly, and
-    // the cached prefix must carry a real contribution (`expected > 0`). Asserting only that
-    // the merged stats are nonzero would pass even without the merge, since the suffix can
-    // itself contain producer-0 stats.
-    let stats = |agg: &EpochInfoAggregator, id: ValidatorId| -> (u64, u64) {
-        agg.shard_tracker
-            .get(&shard_id)
-            .and_then(|m| m.get(&id))
-            .map_or((0, 0), |s| (s.produced(), s.expected()))
-    };
-    let prefix = handle.read().epoch_info_aggregator.clone();
-    let (suffix, full_info) = handle
-        .read()
-        .aggregate_epoch_info_upto(&sibling_first)
-        .unwrap()
-        .expect("first sibling block differs from the cache position");
-    assert!(!full_info, "first sibling block must hit the same-epoch cached-prefix exit");
-    let merged = handle.read().get_epoch_info_aggregator_upto_last(&sibling_first).unwrap();
-    let (prefix_0, suffix_0, merged_0) = (stats(&prefix, 0), stats(&suffix, 0), stats(&merged, 0));
-    assert!(prefix_0.1 > 0, "cached prefix must carry producer 0's common-prefix stats");
-    assert_eq!(
-        merged_0,
-        (prefix_0.0 + suffix_0.0, prefix_0.1 + suffix_0.1),
-        "merged stats must be cached-prefix + suffix (proves merge_prefix ran)",
-    );
-
-    // Phase 4: extend the canonical branch until its anchor's last-final block is
-    // canonical-only (past the shared prefix), then snapshot the finality watermark and the
-    // cache position (the canonical anchor's last-final block).
+    // Phase 3: extend the canonical branch until its anchor's last-final block is
+    // canonical-only (past the shared prefix), then snapshot its final height.
     let (canonical_tip, _) = fx.drive_until(
         canonical_first,
         first_height,
@@ -2254,71 +2117,22 @@ fn get_chunk_producer_blacklist_isolates_abandoned_fork() {
         "canonical last-final becomes canonical-only",
         |h, tip| h.read().get_block_info(&tip).unwrap().last_finalized_height() > fork_point_height,
     );
-    let (canonical_watermark, canonical_cache) = {
-        let read = handle.read();
-        let canonical_final = *read.get_block_info(&canonical_tip).unwrap().last_final_block_hash();
-        let cache = read.epoch_info_aggregator.last_block_hash;
-        assert_eq!(
-            cache, canonical_final,
-            "the cache must sit on the canonical anchor's last-final block",
-        );
-        (read.largest_final_height, cache)
-    };
+    let canonical_final_height =
+        handle.read().get_block_info(&canonical_tip).unwrap().last_finalized_height();
 
-    // Phase 5: drive the sibling to exact final-height equality with the canonical watermark.
-    // The cache-replacement gate on `largest_final_height` is a strict `>`: at a tie the
-    // sibling must not move the watermark or the cached aggregator (a `>=` would flap the
-    // cache by arrival order). Rows are still seeded for these blocks; only the cache state
-    // must stay put.
-    let (sibling_tie, tie_height) = fx.drive_until(
+    // Phase 4: extend the sibling, starving producer 1, until its final height overtakes the
+    // canonical branch and its blacklist is exactly {0, 1}.
+    let (sibling_tip, sibling_height) = fx.drive_until(
         sibling_first,
         first_height,
         2,
         1,
         256,
-        "sibling final height ties the canonical watermark",
-        |h, tip| {
-            h.read().get_block_info(&tip).unwrap().last_finalized_height() == canonical_watermark
-        },
-    );
-    let (tie_final_hash, watermark_at_tie, cache_at_tie) = {
-        let read = handle.read();
-        (
-            *read.get_block_info(&sibling_tie).unwrap().last_final_block_hash(),
-            read.largest_final_height,
-            read.epoch_info_aggregator.last_block_hash,
-        )
-    };
-    assert_ne!(
-        tie_final_hash, canonical_cache,
-        "the tie must be a genuinely different sibling final block",
-    );
-    assert_eq!(watermark_at_tie, canonical_watermark, "a tie must not move the watermark");
-    assert_eq!(cache_at_tie, canonical_cache, "a tie must not replace the cached aggregator");
-
-    // Phase 6: extend the sibling, starving producer 1, until it overtakes the canonical
-    // watermark, the aggregator cache has moved onto the sibling (its `last_block_hash` is the
-    // sibling's own last-final block), and its blacklist is exactly {0, 1}. The monotone
-    // `largest_final_height` gate is what keeps the sibling from mutating the cache until it
-    // genuinely overtakes; passing it replaces the cache with a fresh walk onto the sibling.
-    let (sibling_tip, sibling_height) = fx.drive_until(
-        sibling_tie,
-        tie_height,
-        2,
-        1,
-        256,
         "sibling overtakes and blacklist becomes {0,1}",
         |h, tip| {
-            let (final_hash, final_height, cache) = {
-                let read = h.read();
-                let info = read.get_block_info(&tip).unwrap();
-                (
-                    *info.last_final_block_hash(),
-                    info.last_finalized_height(),
-                    read.epoch_info_aggregator.last_block_hash,
-                )
-            };
-            if final_height <= canonical_watermark || cache != final_hash {
+            if h.read().get_block_info(&tip).unwrap().last_finalized_height()
+                <= canonical_final_height
+            {
                 return false;
             }
             h.get_chunk_producer_blacklist(&tip).unwrap().get(&shard_id)
@@ -2327,11 +2141,8 @@ fn get_chunk_producer_blacklist_isolates_abandoned_fork() {
     );
     assert_ne!(canonical_tip, sibling_tip, "forks must have distinct anchor hashes");
 
-    // Phase 7: the abandoned canonical anchor is unchanged. Its blacklist is still exactly
-    // {0}, and aggregating to its own last-final basis now returns `full_info == true`: the
-    // cache sits on the sibling, so the walk cannot reach the cached sync point and instead
-    // walks the canonical chain from the epoch start. That full walk must reproduce the
-    // memoized {0}.
+    // Phase 5: the abandoned canonical anchor is unchanged. Its blacklist is still exactly
+    // {0}, and the stored row of its last-final basis reproduces it.
     let canonical_bl = handle.get_chunk_producer_blacklist(&canonical_tip).unwrap();
     assert_eq!(
         canonical_bl,
@@ -2340,20 +2151,15 @@ fn get_chunk_producer_blacklist_isolates_abandoned_fork() {
     );
     let canonical_basis =
         *handle.read().get_block_info(&canonical_tip).unwrap().last_final_block_hash();
-    let (full_walk, canonical_full_info) = handle
-        .read()
-        .aggregate_epoch_info_upto(&canonical_basis)
-        .unwrap()
-        .expect("canonical basis differs from the sibling cache position");
-    assert!(
-        canonical_full_info,
-        "after the sibling takeover the canonical basis must walk from the epoch start",
+    let basis_row = handle.read().get_aggregated_epoch_stats(&canonical_basis).unwrap();
+    let row_bl = compute_chunk_producer_blacklist(
+        &basis_row.chunk_production(),
+        epoch_info.as_ref(),
+        layout,
     );
-    let full_bl =
-        compute_chunk_producer_blacklist(&full_walk.shard_tracker, epoch_info.as_ref(), layout);
-    assert_eq!(full_bl.blacklist, canonical_bl, "the full walk must match the memoized blacklist");
+    assert_eq!(row_bl.blacklist, canonical_bl, "the basis row must match the memoized blacklist");
 
-    // Phase 8: the sibling resolves to its own {0, 1}; the valve did not fire (3 producers,
+    // Phase 6: the sibling resolves to its own {0, 1}; the keep-one rule did not fire (3 producers,
     // one survivor left).
     let sibling_bl = handle.get_chunk_producer_blacklist(&sibling_tip).unwrap();
     assert_eq!(
@@ -2362,9 +2168,9 @@ fn get_chunk_producer_blacklist_isolates_abandoned_fork() {
         "sibling must resolve to its own blacklist, isolated from the canonical branch",
     );
 
-    // Phase 9: the persisted rows carry the full {0, 1} blacklist. `stored == 2` alone cannot
+    // Phase 7: the persisted rows carry the full {0, 1} blacklist. `stored == 2` alone cannot
     // prove that: the blacklist-aware sampler redistributes rather than retrying the plain
-    // pick, so a seeder that lost one entry could still store 2 at many heights. So assert
+    // pick, so a row writer that lost one entry could still store 2 at many heights. So assert
     // `stored == 2` at every scanned anchor, and keep scanning until heights were seen where
     // each broken variant would have stored something else — the plain sampler (no blacklist),
     // and the excluding sampler under {1} only (lost inherited 0) and {0} only (lost
@@ -2384,7 +2190,7 @@ fn get_chunk_producer_blacklist_isolates_abandoned_fork() {
             expected_bl,
             "sibling blacklist drifted from {{0, 1}} while scanning rows",
         );
-        let witness = fx.assert_seeded_row(tip, &full_blacklist);
+        let witness = fx.assert_written_row(tip, &full_blacklist);
         assert_eq!(witness.expected, 2, "excluding {{0, 1}} from {{0, 1, 2}} must leave 2");
         assert_eq!(witness.stored, 2, "stored row must be the sole non-blacklisted producer");
         let without_inherited = epoch_info
@@ -2416,19 +2222,14 @@ fn get_chunk_producer_blacklist_isolates_abandoned_fork() {
             tip = fx.fork_step(tip, 2, height, 1);
         }
     }
-    let (basis, basis_height, cache, watermark) = {
+    let (basis, basis_height) = {
         let read = handle.read();
         let info = read.get_block_info(&tip).unwrap();
-        (
-            *info.last_final_block_hash(),
-            info.last_finalized_height(),
-            read.epoch_info_aggregator.last_block_hash,
-            read.largest_final_height,
-        )
+        (*info.last_final_block_hash(), info.last_finalized_height())
     };
     panic!(
         "no discriminating rows within {SCAN_CAP} blocks: tip {tip} at height {height}, basis \
-         {basis} (height {basis_height}), cache {cache}, watermark {watermark}; witnesses \
+         {basis} (height {basis_height}); witnesses \
          no_blacklist={saw_no_blacklist} missing_inherited={saw_missing_inherited} \
          missing_branch_local={saw_missing_branch_local}",
     );
@@ -2436,29 +2237,27 @@ fn get_chunk_producer_blacklist_isolates_abandoned_fork() {
 
 /// The persisted `DBCol::ChunkProducers` row for one anchor, alongside the samples a caller
 /// needs to judge whether the anchor discriminates a broken blacklist.
-#[cfg(feature = "test_features")]
-struct SeededRowWitness {
+struct WrittenRowWitness {
     chunk_height: u64,
-    /// Plain height sample (what the seeder would store with no blacklist).
+    /// Plain height sample (what the row writer would store with no blacklist).
     plain: ValidatorId,
-    /// Blacklist-aware sample (what the seeder must store).
+    /// Blacklist-aware sample (what the row writer must store).
     expected: ValidatorId,
-    /// What the seeder actually stored.
+    /// What the row writer actually stored.
     stored: ValidatorId,
 }
 
-#[cfg(feature = "test_features")]
 impl ForkFixture {
     /// Reads the persisted `DBCol::ChunkProducers` row for `tip` and asserts it is the
     /// blacklist-aware sample and not blacklisted. The anchor height comes from `tip`'s own
     /// `BlockInfo`, so the row read and the expected sample cannot diverge. Note the two
     /// samplers draw from different distributions, so they can differ even at heights where
-    /// the plain pick is not blacklisted.
-    fn assert_seeded_row(
+    /// the plain sample is not blacklisted.
+    fn assert_written_row(
         &self,
         tip: CryptoHash,
         shard_blacklist: &HashSet<ValidatorId>,
-    ) -> SeededRowWitness {
+    ) -> WrittenRowWitness {
         let (epoch_info, layout, shard_id) =
             (self.epoch_info.as_ref(), &self.layout, self.shard_id);
         let anchor_height = self.handle.read().get_block_info(&tip).unwrap().height();
@@ -2472,20 +2271,20 @@ impl ForkFixture {
             .get_chunk_producer_info_anchored(Some(&tip), &self.epoch_id, chunk_height, shard_id)
             .unwrap();
         let stored = epoch_info.get_validator_id(stored_stake.account_id()).copied().unwrap();
-        assert_eq!(stored, expected, "seeded row must be the blacklist-aware sample");
+        assert_eq!(stored, expected, "written row must be the blacklist-aware sample");
         assert!(
             !shard_blacklist.contains(&stored),
-            "seeded row must not be a blacklisted producer"
+            "written row must not be a blacklisted producer"
         );
-        SeededRowWitness { chunk_height, plain, expected, stored }
+        WrittenRowWitness { chunk_height, plain, expected, stored }
     }
 
     /// Drives `branch` off the shared `fork_point`, starving `target`, until it blacklists
-    /// exactly `{target}`, then manufactures a non-vacuous anchor and asserts the seeded
+    /// exactly `{target}`, then manufactures a non-vacuous anchor and asserts the written
     /// `DBCol::ChunkProducers` row (the row consensus actually reads) reflects that branch's
     /// blacklist: it excludes `target` at a height where the plain sampler would have picked
     /// it.
-    fn assert_branch_seeds_own_blacklist(
+    fn assert_branch_writes_own_blacklist(
         &self,
         fork_point: CryptoHash,
         fork_point_height: u64,
@@ -2505,7 +2304,7 @@ impl ForkFixture {
 
         // Extend (target stays down, so the blacklist stays {target}) until the PLAIN sampler
         // at the anchor offset picks the blacklisted producer — only such an anchor proves the
-        // seeder rerouted away from a blacklisted canonical pick. With one blacklisted
+        // row writer rerouted away from a blacklisted plain sample. With one blacklisted
         // producer of three, the anchors the drive happened to leave need not contain one.
         const PLAIN_PICK_CAP: u64 = 128;
         for attempt in 0..PLAIN_PICK_CAP {
@@ -2516,11 +2315,11 @@ impl ForkFixture {
                 HashSet::from([target]),
                 "branch {branch} blacklist drifted from {{{target}}}",
             );
-            let witness = self.assert_seeded_row(tip, &shard_blacklist);
+            let witness = self.assert_written_row(tip, &shard_blacklist);
             if shard_blacklist.contains(&witness.plain) {
                 assert_ne!(
                     witness.stored, witness.plain,
-                    "branch {branch}: seeder must reassign away from the blacklisted plain pick",
+                    "branch {branch}: row writer must reassign away from the blacklisted plain sample",
                 );
                 return;
             }
@@ -2532,26 +2331,25 @@ impl ForkFixture {
             }
         }
         panic!(
-            "branch {branch}: no anchor whose plain pick is the blacklisted producer within \
+            "branch {branch}: no anchor whose plain sample is the blacklisted producer within \
              {PLAIN_PICK_CAP} blocks: tip {tip} at height {height}"
         );
     }
 }
 
-// Seeded-row companion to the fork isolation test: consensus reads the
+// Written-row companion to the fork isolation test: consensus reads the
 // stored `DBCol::ChunkProducers` row, not the live recompute, so pin that the stored row on
 // each fork reflects that fork's own blacklist. Two branches fork at genesis and starve
-// different producers; each ends with its own single-producer blacklist, and its seeded row
+// different producers; each ends with its own single-producer blacklist, and its written row
 // excludes that producer at a height where the plain sampler would have picked it.
-#[cfg(feature = "test_features")]
 #[test]
-fn fork_seeded_rows_reflect_each_branch_blacklist() {
+fn fork_written_rows_reflect_each_branch_blacklist() {
     let _guard = set_early_kickout_thresholds_for_testing(Some(10), Some(20));
     let fx = ForkFixture::new();
 
     // Two forks off genesis, each starving its own producer. Each branch's blacklist is
-    // self-contained: a non-ancestor branch aggregates afresh from the epoch boundary, so the
-    // assertions hold regardless of which branch the aggregator cache currently sits on.
-    fx.assert_branch_seeds_own_blacklist(fx.genesis, 0, 1, 0);
-    fx.assert_branch_seeds_own_blacklist(fx.genesis, 0, 2, 1);
+    // self-contained: a non-ancestor branch contributes no stats, so branch 2's blacklist is
+    // exactly {1} even though branch 1 was recorded first and starved producer 0.
+    fx.assert_branch_writes_own_blacklist(fx.genesis, 0, 1, 0);
+    fx.assert_branch_writes_own_blacklist(fx.genesis, 0, 2, 1);
 }

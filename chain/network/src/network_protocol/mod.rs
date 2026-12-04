@@ -48,7 +48,6 @@ use crate::network_protocol::proto_conv::trace_context::{
     extract_span_context, inject_trace_context,
 };
 use crate::network_protocol::trace_context::TraceContext;
-use crate::spice::data_distribution::SpiceDataRequest;
 pub use _proto::network as proto;
 use near_async::time;
 use near_crypto::PublicKey;
@@ -64,6 +63,7 @@ use near_primitives::optimistic_block::OptimisticBlock;
 use near_primitives::sharding::{
     ChunkHash, PartialEncodedChunk, PartialEncodedChunkPart, ReceiptProof, ShardChunkHeader,
 };
+use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::state_sync::{ShardStateSyncResponse, ShardStateSyncResponseV1};
 use near_primitives::transaction::{SignedTransaction, TransactionEnvelope};
 use near_primitives::types::AccountId;

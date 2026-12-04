@@ -58,7 +58,7 @@ pub trait ColdMigrationStore {
 /// 3. add new clause in `get_keys_from_store` for new key types used for this column (if there are any)
 /// The `get_keys_from_store` path derives the `ShardId` component from the copied block's own
 /// epoch layout. If a column may hold rows keyed by a different layout (e.g. `ChunkProducers`
-/// in DBs written before the own-epoch seeder, where reshard-boundary rows use the next
+/// in DBs written before the own-epoch row writer, where reshard-boundary rows use the next
 /// epoch's layout), that derivation misses those rows. Copy such a column by prefix-scanning
 /// the block hash instead (see `maybe_copy_chunk_producers` and
 /// `copy_state_changes_from_store`).
@@ -152,8 +152,8 @@ fn maybe_copy_chunk_producers(
     if col != DBCol::ChunkProducers {
         return None;
     }
-    // Keyed (anchor_hash, shard_id). The live seeder uses the anchor's own epoch layout
-    // (matching `shard_layout`), but DBs written before the own-epoch seeder hold
+    // Keyed (anchor_hash, shard_id). The live row writer uses the anchor's own epoch layout
+    // (matching `shard_layout`), but DBs written before the own-epoch row writer hold
     // reshard-boundary rows keyed by the NEXT epoch's layout. Prefix-scan by block hash so
     // rows are copied whatever layout wrote them; the layout-derived key path would miss
     // those legacy boundary rows.
@@ -424,7 +424,6 @@ pub fn update_cold_head(
     return Ok(());
 }
 
-/// Reads the cold-head from the Cold DB.
 pub fn get_cold_head(cold_db: &ColdDB) -> io::Result<Option<Tip>> {
     cold_db
         .get_raw_bytes(DBCol::BlockMisc, HEAD_KEY)

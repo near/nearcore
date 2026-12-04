@@ -12,7 +12,7 @@ use near_async::futures::{FutureSpawner, FutureSpawnerExt};
 use near_async::instrumentation::all_actor_instrumentations_view;
 use near_async::messaging::{AsyncSendError, AsyncSender, CanSend, CanSendAsync, Sender};
 use near_async::time::{Clock, Duration};
-use near_chain_configs::{ClientConfig, GenesisConfig, ProtocolConfigView};
+use near_chain_configs::{AdversarialMode, ClientConfig, GenesisConfig, ProtocolConfigView};
 use near_client::{
     DebugStatus, GetBlock, GetBlockProof, GetBlockProofResponse, GetChunk, GetChunkExtraExists,
     GetClientConfig, GetExecutionOutcome, GetExecutionOutcomeResponse,
@@ -295,18 +295,6 @@ fn to_state_changes_internal(err: RpcError) -> RpcStateChangesError {
     RpcStateChangesError::InternalError { error_message: err.to_string() }
 }
 
-/// Returns `true` if the request references no accounts or keys, i.e.
-/// `extract_target_shards` would return an empty set for any shard layout.
-fn state_changes_request_is_empty(request: &StateChangesRequestView) -> bool {
-    match request {
-        StateChangesRequestView::AccountChanges { account_ids }
-        | StateChangesRequestView::AllAccessKeyChanges { account_ids }
-        | StateChangesRequestView::ContractCodeChanges { account_ids }
-        | StateChangesRequestView::DataChanges { account_ids, .. } => account_ids.is_empty(),
-        StateChangesRequestView::SingleAccessKeyChanges { keys } => keys.is_empty(),
-    }
-}
-
 /// Extracts the set of target shards from a `StateChangesRequestView`.
 /// Returns the unique shards the request's accounts/keys belong to. Returns
 /// an empty set if the request has no accounts or keys.
@@ -466,8 +454,7 @@ pub struct ClientSenderForRpc(
     AsyncSender<SpanWrapped<GetClientConfig>, Result<ClientConfig, GetClientConfigError>>,
     AsyncSender<SpanWrapped<GetNetworkInfo>, Result<NetworkInfoResponse, String>>,
     AsyncSender<SpanWrapped<Status>, Result<StatusResponse, StatusError>>,
-    #[cfg(feature = "test_features")] Sender<near_client::NetworkAdversarialMessage>,
-    #[cfg(feature = "test_features")]
+    Sender<near_client::NetworkAdversarialMessage>,
     AsyncSender<near_client::NetworkAdversarialMessage, Option<u64>>,
     #[cfg(feature = "sandbox")]
     AsyncSender<
@@ -526,10 +513,9 @@ pub struct ViewClientSenderForRpc(
     AsyncSender<GetValidatorOrdered, Result<Vec<ValidatorStakeView>, GetValidatorInfoError>>,
     AsyncSender<ClientQuery, Result<QueryResponse, QueryError>>,
     AsyncSender<TxStatus, Result<TxStatusOutcome, TxStatusError>>,
-    #[cfg(feature = "test_features")] Sender<near_client::NetworkAdversarialMessage>,
+    Sender<near_client::NetworkAdversarialMessage>,
 );
 
-#[cfg(feature = "test_features")]
 #[derive(Clone, near_async::MultiSend, near_async::MultiSenderFrom)]
 pub struct GCSenderForRpc(AsyncSender<near_client::gc_actor::NetworkAdversarialMessage, ()>);
 
@@ -563,8 +549,8 @@ struct JsonRpcHandler {
     view_client_sender: ViewClientSenderForRpc,
     process_tx_sender: ProcessTxSenderForRpc,
     peer_manager_sender: PeerManagerSenderForRpc,
-    #[cfg(feature = "test_features")]
     gc_sender: GCSenderForRpc,
+    adversarial_mode: AdversarialMode,
     polling_config: RpcPollingConfig,
     genesis_config: GenesisConfig,
     enable_debug_rpc: bool,
@@ -911,28 +897,19 @@ impl JsonRpcHandler {
 
     /// Handles adversarial requests if they are enabled.
     ///
-    /// Adversarial requests are only enabled when `test_features` Cargo feature
-    /// is turned on.  If the request has not been recognized as an adversarial
-    /// request, returns `Err(request)` so that caller can continue handling the
-    /// request.  Otherwise returns `Ok(response)` where `response` is the
+    /// Returns `Err(request)` when `adversarial_mode` is not `Rpc` or the
+    /// method is not an `adv_*` method, so that caller can continue handling
+    /// the request.  Otherwise returns `Ok(response)` where `response` is the
     /// result of handling the request.
-    #[cfg(not(feature = "test_features"))]
-    #[allow(clippy::unused_async)]
-    #[allow(clippy::result_large_err)]
-    async fn process_adversarial_request_internal(
-        &self,
-        request: Request,
-    ) -> Result<Result<Value, RpcError>, Request> {
-        Err(request)
-    }
-
-    #[cfg(feature = "test_features")]
     // The `Err` variant hands the unrecognized request back to the caller.
     #[allow(clippy::result_large_err)]
     async fn process_adversarial_request_internal(
         &self,
         request: Request,
     ) -> Result<Result<Value, RpcError>, Request> {
+        if self.adversarial_mode != AdversarialMode::Rpc {
+            return Err(request);
+        }
         Ok(match request.method.as_ref() {
             "adv_disable_header_sync" => self.adv_disable_header_sync(request.params),
             "adv_disable_doomslug" => self.adv_disable_doomslug(request.params),
@@ -2405,18 +2382,6 @@ impl JsonRpcHandler {
             );
         }
 
-        // Short-circuit requests with no target accounts/keys *before* the
-        // local view client lookup. Under spice, a non-validator RPC node may
-        // see the block header before its chunks are applied, making
-        // `GetBlock(BlockId::Height(h))` transiently return `UNKNOWN_BLOCK`.
-        // With nothing to fan out there is no reason to resolve the block.
-        if state_changes_request_is_empty(&request.state_changes_request) {
-            return serialize_response(RpcStateChangesInBlockResponse {
-                block_hash: CryptoHash::default(),
-                changes: vec![],
-            });
-        }
-
         // Resolve block locally.
         let block: BlockView = self
             .view_client_send(GetBlock(request.block_reference))
@@ -2428,10 +2393,16 @@ impl JsonRpcHandler {
         let shard_layout = self.shard_layout_for_epoch(&epoch_id)?;
 
         // Determine which shards we need based on the account_ids in the request.
-        // A non-empty request always yields at least one target shard, so we
-        // do not need a second empty-set guard here.
+        // If there are no target accounts/keys, the underlying handler returns
+        // empty results anyway — skip the scatter-gather entirely.
         let target_shards: HashSet<ShardId> =
             extract_target_shards(&request.state_changes_request, &shard_layout);
+        if target_shards.is_empty() {
+            return serialize_response(RpcStateChangesInBlockResponse {
+                block_hash,
+                changes: vec![],
+            });
+        }
 
         let get_params_for_shard_group = |shards: &[ShardId]| {
             let sub_request = filter_request_to_shard_group(
@@ -2918,7 +2889,6 @@ impl JsonRpcHandler {
     }
 }
 
-#[cfg(feature = "test_features")]
 impl JsonRpcHandler {
     fn adv_disable_header_sync(&self, _params: Value) -> Result<Value, RpcError> {
         self.client_sender.send(near_client::NetworkAdversarialMessage::AdvDisableHeaderSync);
@@ -3297,7 +3267,8 @@ pub fn create_jsonrpc_app(
     process_tx_sender: ProcessTxSenderForRpc,
     peer_manager_sender: PeerManagerSenderForRpc,
     block_notification_watcher: tokio::sync::watch::Receiver<Option<BlockNotificationMessage>>,
-    #[cfg(feature = "test_features")] gc_sender: GCSenderForRpc,
+    gc_sender: GCSenderForRpc,
+    adversarial_mode: AdversarialMode,
     entity_debug_handler: Arc<dyn EntityDebugHandler>,
     pool: Arc<RwLock<ShardedRpcPool>>,
 ) -> Router {
@@ -3326,8 +3297,8 @@ pub fn create_jsonrpc_app(
         enable_indexer_rpc,
         debug_pages_src_path: debug_pages_src_path.map(Into::into),
         entity_debug_handler,
-        #[cfg(feature = "test_features")]
         gc_sender,
+        adversarial_mode,
         block_notification_watcher,
         pool,
     });
@@ -3381,7 +3352,8 @@ pub async fn start_http(
     process_tx_sender: ProcessTxSenderForRpc,
     peer_manager_sender: PeerManagerSenderForRpc,
     block_notification_watcher: tokio::sync::watch::Receiver<Option<BlockNotificationMessage>>,
-    #[cfg(feature = "test_features")] gc_sender: GCSenderForRpc,
+    gc_sender: GCSenderForRpc,
+    adversarial_mode: AdversarialMode,
     entity_debug_handler: Arc<dyn EntityDebugHandler>,
     pool: Arc<RwLock<ShardedRpcPool>>,
     future_spawner: &dyn FutureSpawner,
@@ -3401,8 +3373,8 @@ pub async fn start_http(
         process_tx_sender,
         peer_manager_sender,
         block_notification_watcher,
-        #[cfg(feature = "test_features")]
         gc_sender,
+        adversarial_mode,
         entity_debug_handler,
         pool,
     );

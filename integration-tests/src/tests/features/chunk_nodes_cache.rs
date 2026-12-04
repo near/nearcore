@@ -11,7 +11,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::test_utils::encode;
 use near_primitives::transaction::{Action, ExecutionMetadata, SignedTransaction};
 use near_primitives::types::{BlockHeightDelta, Gas};
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature, ProtocolVersion};
+use near_primitives::version::{PROTOCOL_VERSION, ProtocolVersion};
 use near_primitives::views::FinalExecutionStatus;
 use near_store::trie::TrieNodesCount;
 
@@ -67,9 +67,8 @@ fn process_transaction(
 ///                                                    --> (Leaf) -> (Value 2)
 ///
 /// 2nd run should count 12 regular db reads - for 6 nodes per each value, because protocol is not upgraded yet.
-/// 3nd run follows the upgraded protocol and it should count 8 db and 4 memory reads, which comes from 6 db reads
-/// for `Value 1` and only 2 db reads for `Value 2`, because first 4 nodes were already put into the accounting
-/// cache. 4nd run should give the same results, because caching must not affect different chunks.
+/// 3nd run follows the upgraded protocol and it should also count 12 db reads. The first 4 nodes for `Value 2` are
+/// in the accounting cache, but every node is charged as touched. 4nd run should give the same results.
 #[test]
 fn compare_node_counts() {
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
@@ -102,13 +101,12 @@ fn compare_node_counts() {
             let num_blocks = if i < 1 { num_blocks } else { 2 * epoch_length };
             let tx_hash = process_transaction(&mut env, &signer, num_blocks, PROTOCOL_VERSION);
 
-            let final_result = env.clients[0].chain.get_final_transaction_result(&tx_hash).unwrap();
+            let final_result = env.get_final_transaction_result(&tx_hash).unwrap();
             assert_matches!(final_result.status, FinalExecutionStatus::SuccessValue(_));
-            let transaction_outcome = env.clients[0].chain.get_execution_outcome(&tx_hash).unwrap();
+            let transaction_outcome = env.get_execution_outcome(&tx_hash).unwrap();
             let receipt_ids = transaction_outcome.outcome_with_id.outcome.receipt_ids;
             assert_eq!(receipt_ids.len(), 1);
-            let receipt_execution_outcome =
-                env.clients[0].chain.get_execution_outcome(&receipt_ids[0]).unwrap();
+            let receipt_execution_outcome = env.get_execution_outcome(&receipt_ids[0]).unwrap();
             let metadata = receipt_execution_outcome.outcome_with_id.outcome.metadata;
             let profile_data = match metadata {
                 ExecutionMetadata::V1 => panic!("ExecutionMetadata cannot be empty"),
@@ -131,15 +129,8 @@ fn compare_node_counts() {
         })
         .collect();
 
-    if ProtocolFeature::ChargeAllTrieNodesAsTouched.enabled(PROTOCOL_VERSION) {
-        assert_eq!(tx_node_counts[0], TrieNodesCount { db_reads: 4, mem_reads: 0 });
-        assert_eq!(tx_node_counts[1], TrieNodesCount { db_reads: 12, mem_reads: 0 });
-        assert_eq!(tx_node_counts[2], TrieNodesCount { db_reads: 12, mem_reads: 0 });
-        assert_eq!(tx_node_counts[3], TrieNodesCount { db_reads: 12, mem_reads: 0 });
-    } else {
-        assert_eq!(tx_node_counts[0], TrieNodesCount { db_reads: 2, mem_reads: 2 });
-        assert_eq!(tx_node_counts[1], TrieNodesCount { db_reads: 8, mem_reads: 4 });
-        assert_eq!(tx_node_counts[2], TrieNodesCount { db_reads: 8, mem_reads: 4 });
-        assert_eq!(tx_node_counts[3], TrieNodesCount { db_reads: 8, mem_reads: 4 });
-    }
+    assert_eq!(tx_node_counts[0], TrieNodesCount { db_reads: 4, mem_reads: 0 });
+    assert_eq!(tx_node_counts[1], TrieNodesCount { db_reads: 12, mem_reads: 0 });
+    assert_eq!(tx_node_counts[2], TrieNodesCount { db_reads: 12, mem_reads: 0 });
+    assert_eq!(tx_node_counts[3], TrieNodesCount { db_reads: 12, mem_reads: 0 });
 }

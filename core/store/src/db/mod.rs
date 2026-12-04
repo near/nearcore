@@ -44,6 +44,8 @@ pub const GENESIS_CONGESTION_INFO_KEY: &[u8] = b"GENESIS_CONGESTION_INFO_KEY";
 pub const COLD_HEAD_KEY: &[u8; 9] = b"COLD_HEAD";
 pub const STATE_SYNC_DUMP_KEY: &[u8; 15] = b"STATE_SYNC_DUMP";
 pub const STATE_SNAPSHOT_KEY: &[u8; 18] = b"STATE_SNAPSHOT_KEY";
+/// The shards included in the state snapshot named by `STATE_SNAPSHOT_KEY`.
+pub const STATE_SNAPSHOT_SHARDS_KEY: &[u8] = b"STATE_SNAPSHOT_SHARDS";
 pub const GC_STOP_HEIGHT_KEY: &[u8; 14] = b"GC_STOP_HEIGHT";
 pub const CLOUD_WRITER_BLOCK_HEAD_KEY: &[u8] = b"CLOUD_WRITER_BLOCK_HEAD";
 pub const CLOUD_WRITER_SHARD_HEAD_PREFIX: &[u8] = b"CLOUD_WRITER_SHARD_HEAD:";
@@ -301,24 +303,6 @@ pub trait Database: Sync + Send {
 
     fn deserialized_column_cache(&self) -> Arc<deserialized_column::Cache> {
         deserialized_column::Cache::disabled()
-    }
-
-    /// Ingests external SST files into the specified column.
-    ///
-    /// This is a RocksDB-specific bulk loading optimization that bypasses the
-    /// normal write path (memtable, WAL, compaction). The SST files must contain
-    /// sorted keys compatible with the column's comparator.
-    ///
-    /// If `move_files` is true, files are moved (renamed) into the DB directory
-    /// instead of copied. This is faster but requires the files to be on the
-    /// same filesystem.
-    fn ingest_external_sst_files(
-        &self,
-        _col: DBCol,
-        _paths: &[std::path::PathBuf],
-        _move_files: bool,
-    ) -> anyhow::Result<()> {
-        Err(anyhow::anyhow!("ingest_external_sst_files is not supported by this database"))
     }
 }
 

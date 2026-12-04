@@ -50,15 +50,39 @@ jobs:
       - name: Run Nayduck tests and wait for results
         id: nayduck_run
         run: |
-          NEW_TEST=$(python3 ./scripts/nayduck.py  --test-file nightly/ci.txt)
-          RUN_ID="$(echo $NEW_TEST | grep https | sed -E 's|.*\/run\/([0-9]+)|\1|' | sed 's/\x1B\[[0-9;]\{1,\}[A-Za-z]//g')"
+          # Nayduck fails some of the requests when a few of them arrive at the
+          # same time, which is what a merge queue does, so retry. The random
+          # part of the delay keeps the jobs of other merge groups from
+          # retrying in the same second.
+          for ATTEMPT in 1 2 3 4; do
+            # With stdin closed the script fails rather than waits for a new
+            # authorization code if Nayduck rejects the current one.
+            NEW_TEST=$(python3 ./scripts/nayduck.py --test-file nightly/ci.txt < /dev/null 2>&1) || true
+            echo "$NEW_TEST"
+            RUN_ID=$(grep -oE '#/run/[0-9]+' <<< "$NEW_TEST" | grep -oE '[0-9]+' | tail -n 1) || true
+            if [ -n "$RUN_ID" ] || [ "$ATTEMPT" = 4 ]; then break; fi
+            DELAY=$((ATTEMPT * 30 + RANDOM % 30))
+            echo "Nayduck did not return a run id. Retrying in $DELAY seconds."
+            sleep "$DELAY"
+          done
           echo "nayduck_run_id=$RUN_ID" >> $GITHUB_OUTPUT
+          if [ -z "$RUN_ID" ]; then
+            echo "::error::Failed to schedule the Nayduck run; see the output above."
+            exit 1
+          fi
 
           sleep 10
 
           # wait all the tests to finish
           while true; do
-            TEST_RESULTS=$(curl -s https://nayduck.nearone.org/api/run/$RUN_ID)
+            TEST_RESULTS=$(curl -s --max-time 30 https://nayduck.nearone.org/api/run/$RUN_ID) || true
+            # Nayduck may be briefly unavailable and the response is then not
+            # the JSON of the run. Try again; the job timeout bounds the wait.
+            if ! jq -e '.tests | length > 0' <<< "$TEST_RESULTS" > /dev/null 2>&1; then
+              echo "Could not get the status of the run. Sleeping 1 minute..."
+              sleep 60
+              continue
+            fi
             TESTS_FAILED=$(jq '.tests | .[] | select(.status == "FAILED") ' <<< "$TEST_RESULTS" )
             if [ -n "$TESTS_FAILED" ]; then break; fi
             TESTS_NOT_READY=$(jq '.tests | .[] | select(.status == "RUNNING" or .status == "PENDING") ' <<< "$TEST_RESULTS" )
@@ -97,21 +121,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - id: gcp-auth
-        name: Authenticate with Google Cloud
-        continue-on-error: true
-        uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2.1.13
-        with:
-          workload_identity_provider: "projects/60246494556/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
-          service_account: "sccache-sa@nearone-services.iam.gserviceaccount.com"
-      - if: steps.gcp-auth.outcome == 'success'
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
-      - if: steps.gcp-auth.outcome == 'success'
-        run: |
-          echo "SCCACHE_GCS_BUCKET=nearone-sccache" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_RW_MODE=READ_WRITE" >> $GITHUB_ENV
-          echo "SCCACHE_GCS_KEY_PREFIX=nearcore/ci" >> $GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+      - uses: ./.github/actions/setup-sccache
       - uses: WarpBuilds/setup-python@6cfa838faedb1152a7dc8626f00fdc041d8ebd82 # v5.1.4
         with:
           python-version: 3.11
@@ -123,7 +133,6 @@ jobs:
       - run: cargo llvm-cov show-env --no-rustc-wrapper | grep -v RUSTFLAGS | tr -d "'" >> "$GITHUB_ENV"
       - run: echo "RUSTC_WORKSPACE_WRAPPER=$PWD/scripts/coverage-wrapper-rustc" >> "$GITHUB_ENV"
       - run: echo "CARGO=1" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/install-clang
       - run: cargo build --locked --profile dev-release -p neard --bin neard
       - run: echo "CURRENT_NEARD=$PWD/target/dev-release/neard" >> "$GITHUB_ENV"
       - run: echo "NEAR_ROOT=$PWD" >> "$GITHUB_ENV"

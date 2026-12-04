@@ -29,6 +29,8 @@ pub enum Parameter {
     /// How much creating an account should cost in NEAR. Taken into account when burning gas for
     /// account creation.
     AccountCreationCharge,
+    /// Limits access to uncached contracts in executed receipts per chunk.
+    MaxColdContractBytesPerChunk,
 
     /// Stateless validation config
     /// Size limit for storage proof generated while executing receipts in a chunk.
@@ -285,6 +287,7 @@ pub enum Parameter {
     MaxTxGas,
     MinTxGas,
     RejectTxCongestionThreshold,
+    MinReceiptCongestionSize,
 
     // Bandwidth scheduler
     MaxShardBandwidth,
@@ -309,7 +312,7 @@ pub enum Parameter {
     /// classical schemes, so this charges its extra cost; the signer pays for
     /// that work as part of buying the transaction. Accepts the
     /// `{gas: ..., compute: ...}` form to set the compute cost independently
-    /// of the gas cost. 0 before `PostQuantumSignatures`.
+    /// of the gas cost.
     #[strum(serialize = "ml_dsa_65_verification_cost")]
     MlDsa65VerificationCost,
 

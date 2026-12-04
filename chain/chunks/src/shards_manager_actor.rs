@@ -23,7 +23,7 @@
 //! requesting it.
 //!
 //! ** Requesting for chunks
-//! `ShardManager` keeps a request pool that stores all requests for chunks that are not completed
+//! `ShardsManagerActor` keeps a request pool that stores all requests for chunks that are not completed
 //! yet. The requests are managed at the chunk level, instead of individual parts and receipts.
 //! A new request can be added by sending it a message RequestChunks or RequestChunksForOrphan
 //! (depending on whether the parent block is known). If it is not in the pool yet,
@@ -75,7 +75,7 @@
 //!    (see validate_chunk_proofs)
 //!
 //! We also guarantee that all entries stored inside ShardsManager::encoded_chunks have the chunk header
-//! at least "partially" validated by `validate_chunk_header` (see the comments there for what "partial"
+//! at least "partially" validated by `validate_chunk_header_preliminary` (see the comments there for what "partial"
 //! validation means).
 
 use crate::adapter::ShardsManagerRequestFromClient;
@@ -276,7 +276,6 @@ impl RequestPool {
     }
 }
 
-#[cfg(feature = "test_features")]
 #[derive(Debug)]
 pub enum AdvDistributeChunksMode {
     /// Only send chunk parts to the block producer for the chunk's height,
@@ -320,7 +319,6 @@ pub struct ShardsManagerActor {
     chain_header_head: Tip,
     chunk_request_retry_period: Duration,
 
-    #[cfg(feature = "test_features")]
     pub adv_distribute_chunks_mode: Option<AdvDistributeChunksMode>,
 }
 
@@ -358,7 +356,6 @@ impl HandlerWithContext<ShardsManagerRequestFromNetwork> for ShardsManagerActor 
     }
 }
 
-#[cfg(feature = "test_features")]
 impl Handler<AdvDistributeChunksMode> for ShardsManagerActor {
     fn handle(&mut self, msg: AdvDistributeChunksMode) {
         tracing::info!(target: "adversary", mode = ?msg, "setting adversary distribute chunks mode");
@@ -445,7 +442,6 @@ impl ShardsManagerActor {
             chain_head: initial_chain_head,
             chain_header_head: initial_chain_header_head,
             chunk_request_retry_period,
-            #[cfg(feature = "test_features")]
             adv_distribute_chunks_mode: None,
         }
     }
@@ -624,7 +620,7 @@ impl ShardsManagerActor {
                     },
                 ));
             } else {
-                tracing::warn!(target: "client", ?me, ?part_ords, ?chunk_hash, "requests parts for chunk from self");
+                tracing::error!(target: "client", ?me, ?part_ords, ?chunk_hash, "requests parts for chunk from self");
             }
         }
 
@@ -903,7 +899,7 @@ impl ShardsManagerActor {
 
     /// Resend chunk requests if haven't received it within expected time.
     pub fn resend_chunk_requests(&mut self) {
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "client",
             "resend_chunk_requests",
             header_head_height = self.chain_header_head.height,
@@ -952,7 +948,6 @@ impl ShardsManagerActor {
         route_back: CryptoHash,
         me: Option<&AccountId>,
     ) {
-        #[cfg(feature = "test_features")]
         if matches!(
             self.adv_distribute_chunks_mode,
             Some(AdvDistributeChunksMode::WithholdFromNonBlockProducer)
@@ -1736,7 +1731,7 @@ impl ShardsManagerActor {
                 .get_chunk_hash_by_height_and_shard(height_created, chunk.shard_id())
             {
                 if *hash != chunk_hash {
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "client",
                         ?chunk_hash,
                         height_created,
@@ -1760,7 +1755,7 @@ impl ShardsManagerActor {
                 // block (or the anchor) is not ready. In this case, we still return a valid
                 // result instead of an error so the chunk is retried later.
                 near_chain::Error::DBNotFoundErr(_) => {
-                    tracing::debug!(
+                    tracing::trace!(
                         target: "client",
                         ?chunk_hash,
                         height_created = %partial_encoded_chunk.get_inner().height_created(),
@@ -2351,7 +2346,6 @@ impl ShardsManagerActor {
                 );
 
             if Some(&to_whom) != me {
-                #[cfg(feature = "test_features")]
                 if matches!(
                     self.adv_distribute_chunks_mode,
                     Some(AdvDistributeChunksMode::WithholdFromNonBlockProducer)
@@ -3259,8 +3253,7 @@ mod test {
             Arc::new(fixture.make_partial_encoded_chunk(&fixture.all_part_ords)),
             None,
             &mut fixture.chain_store,
-        )
-        .unwrap();
+        );
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3293,7 +3286,7 @@ mod test {
         let mut update = fixture.chain_store.store_update();
         let shard_chunk = fixture.mock_encoded_chunk.decode_chunk().unwrap();
         update.save_chunk(shard_chunk);
-        update.commit().unwrap();
+        update.commit();
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3338,8 +3331,7 @@ mod test {
             Arc::new(fixture.make_partial_encoded_chunk(partial_ords)),
             None,
             &mut fixture.chain_store,
-        )
-        .unwrap();
+        );
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
                 chunk_hash: fixture.mock_chunk_header.chunk_hash().clone(),
@@ -3384,7 +3376,7 @@ mod test {
         let mut update = fixture.chain_store.store_update();
         let shard_chunk = fixture.mock_encoded_chunk.decode_chunk().unwrap();
         update.save_chunk(shard_chunk);
-        update.commit().unwrap();
+        update.commit();
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3431,8 +3423,7 @@ mod test {
             Arc::new(fixture.make_partial_encoded_chunk(partial_ords)),
             None,
             &mut fixture.chain_store,
-        )
-        .unwrap();
+        );
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
                 chunk_hash: fixture.mock_chunk_header.chunk_hash().clone(),
@@ -3517,7 +3508,7 @@ mod test {
         let mut update = fixture.chain_store.store_update();
         let shard_chunk = fixture.mock_encoded_chunk.decode_chunk().unwrap();
         update.save_chunk(shard_chunk);
-        update.commit().unwrap();
+        update.commit();
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {
@@ -3551,7 +3542,7 @@ mod test {
         let mut update = fixture.chain_store.store_update();
         let shard_chunk = fixture.mock_encoded_chunk.decode_chunk().unwrap();
         update.save_chunk(shard_chunk);
-        update.commit().unwrap();
+        update.commit();
 
         let (source, response) =
             shards_manager.prepare_partial_encoded_chunk_response(PartialEncodedChunkRequestMsg {

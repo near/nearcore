@@ -34,6 +34,9 @@ pub struct RuntimeConfigView {
     /// account creation.
     #[serde(default)]
     pub account_creation_charge: Balance,
+    /// Maximum cold contract code bytes admitted for compilation per chunk.
+    #[serde(default)]
+    pub max_cold_contract_bytes_per_chunk: u64,
 }
 
 /// Describes different fees for the runtime
@@ -224,6 +227,7 @@ impl From<crate::RuntimeConfig> for RuntimeConfigView {
             external_calls_config: ExternalCallsConfigView::from(config.external_calls_config),
             min_gas_purchase_price: config.min_gas_purchase_price,
             account_creation_charge: config.account_creation_charge,
+            max_cold_contract_bytes_per_chunk: config.max_cold_contract_bytes_per_chunk,
         }
     }
 }
@@ -874,6 +878,12 @@ pub struct CongestionControlConfigView {
     /// How much congestion a shard can tolerate before it stops all shards from
     /// accepting new transactions with the receiver set to the congested shard.
     pub reject_tx_congestion_threshold: f64,
+
+    /// The smallest size a receipt counts for bandwidth and congestion.
+    ///
+    /// See [`CongestionControlConfig`] for more details.
+    #[serde(default)]
+    pub min_receipt_congestion_size: u64,
 }
 
 impl From<CongestionControlConfig> for CongestionControlConfigView {
@@ -889,6 +899,7 @@ impl From<CongestionControlConfig> for CongestionControlConfigView {
             max_tx_gas: other.max_tx_gas,
             min_tx_gas: other.min_tx_gas,
             reject_tx_congestion_threshold: other.reject_tx_congestion_threshold,
+            min_receipt_congestion_size: other.min_receipt_congestion_size,
         }
     }
 }
@@ -906,6 +917,7 @@ impl From<CongestionControlConfigView> for CongestionControlConfig {
             max_tx_gas: other.max_tx_gas,
             min_tx_gas: other.min_tx_gas,
             reject_tx_congestion_threshold: other.reject_tx_congestion_threshold,
+            min_receipt_congestion_size: other.min_receipt_congestion_size,
         }
     }
 }
