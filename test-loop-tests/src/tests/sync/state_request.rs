@@ -114,6 +114,7 @@ fn test_state_request_errors_on_node_without_tracked_shards() {
     // Catch the node without shards up to the validator, so it has the sync block and, under
     // SPICE, the block certifying its chunk. Then tracking no shards is the only reason to fail.
     let idx = env.account_data_idx(&no_shards_node);
+    assert_eq!(env.node(idx).client().config.tracked_shards_config, TrackedShardsConfig::NoShards);
     let validator_head = env.node(0).head().height;
     env.node_runner(idx).run_until_head_height(validator_head);
 
