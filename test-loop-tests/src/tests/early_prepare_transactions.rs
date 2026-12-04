@@ -10,12 +10,7 @@ use near_async::time::Duration;
 use near_chain::Error;
 use near_chain::types::Tip;
 use near_chain_configs::test_genesis::ValidatorsSpec;
-use near_client::ProcessTxRequest;
-use near_client::metrics::{
-    PREPARE_TRANSACTIONS_JOB_ERROR_TOTAL, PREPARE_TRANSACTIONS_JOB_RESULT_NOT_FOUND_TOTAL,
-    PREPARE_TRANSACTIONS_JOB_RESULT_USED_TOTAL, PREPARE_TRANSACTIONS_JOB_STARTED_TOTAL,
-};
-use near_o11y::metrics::IntCounterVec;
+use near_client::{PrepareTransactionsJobCounts, ProcessTxRequest};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::block::ChunkType;
 use near_primitives::hash::CryptoHash;
@@ -24,7 +19,7 @@ use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{AccountId, Balance, BlockHeight, BlockHeightDelta};
 use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 /// N block/chunk producer nodes. 1 shard.
 fn setup(num_nodes: usize, epoch_length: BlockHeightDelta) -> TestLoopEnv {
@@ -179,44 +174,34 @@ fn assert_all_included(chain_txs: &ChainTxs, nonce_counter: u64) {
     }
 }
 
-struct MetricTracker {
-    initial_value: u64,
-    metric: &'static LazyLock<IntCounterVec>,
+/// Sum of the prepare-transactions job counts of all nodes. Only the next height's chunk
+/// producer starts and uses a job, so the sum counts one job per height.
+fn prepare_job_counts(
+    test_loop_data: &TestLoopData,
+    node_datas: &[NodeExecutionData],
+) -> PrepareTransactionsJobCounts {
+    let mut total = PrepareTransactionsJobCounts::default();
+    for node_data in node_datas {
+        let client = &test_loop_data.get(&node_data.client_sender.actor_handle()).client;
+        let counts = client.chunk_producer.prepare_transactions_job_counts;
+        total.started += counts.started;
+        total.result_used += counts.result_used;
+        total.result_not_found += counts.result_not_found;
+        total.error += counts.error;
+    }
+    total
 }
 
-impl MetricTracker {
-    pub fn new(metric: &'static LazyLock<IntCounterVec>) -> Self {
-        Self { initial_value: Self::raw_metric_val(metric), metric }
-    }
-
-    pub fn get(&self) -> u64 {
-        let cur_val = Self::raw_metric_val(self.metric);
-        cur_val - self.initial_value
-    }
-
-    fn raw_metric_val(metric: &'static LazyLock<IntCounterVec>) -> u64 {
-        let shard_str = ShardLayout::single_shard().shard_ids().next().unwrap().to_string();
-        metric.get_metric_with_label_values(&[&shard_str]).unwrap().get()
-    }
-}
-
-struct MetricTrackers {
-    pub job_started_total: MetricTracker,
-    pub job_result_used_total: MetricTracker,
-    pub job_result_not_found_total: MetricTracker,
-    pub job_error_total: MetricTracker,
-}
-
-impl MetricTrackers {
-    pub fn new() -> Self {
-        MetricTrackers {
-            job_started_total: MetricTracker::new(&PREPARE_TRANSACTIONS_JOB_STARTED_TOTAL),
-            job_result_used_total: MetricTracker::new(&PREPARE_TRANSACTIONS_JOB_RESULT_USED_TOTAL),
-            job_result_not_found_total: MetricTracker::new(
-                &PREPARE_TRANSACTIONS_JOB_RESULT_NOT_FOUND_TOTAL,
-            ),
-            job_error_total: MetricTracker::new(&PREPARE_TRANSACTIONS_JOB_ERROR_TOTAL),
-        }
+/// The jobs counted in `after` but not in `before`.
+fn counts_since(
+    before: PrepareTransactionsJobCounts,
+    after: PrepareTransactionsJobCounts,
+) -> PrepareTransactionsJobCounts {
+    PrepareTransactionsJobCounts {
+        started: after.started - before.started,
+        result_used: after.result_used - before.result_used,
+        result_not_found: after.result_not_found - before.result_not_found,
+        error: after.error - before.error,
     }
 }
 
@@ -229,7 +214,7 @@ fn test_early_prepare_tx_basic() {
 
     let mut env = setup(2, LONG_EPOCH_LENGTH);
     let start_height = get_tip(&env.test_loop.data, &env.node_datas).height;
-    let metrics = MetricTrackers::new();
+    let counts_before = prepare_job_counts(&env.test_loop.data, &env.node_datas);
 
     // Run the chain for a few heights, submit some transactions at each height
     let mut nonce_counter = 1;
@@ -260,11 +245,13 @@ fn test_early_prepare_tx_basic() {
     assert_eq!(chain_txs.num_missing_chunks, 0);
     assert_eq!(chain_txs.num_missing_blocks, 0);
 
-    // Metrics have the right values - all jobs were successfully started and used
-    assert_eq!(metrics.job_started_total.get(), 10);
-    assert_eq!(metrics.job_result_used_total.get(), 10);
-    assert_eq!(metrics.job_result_not_found_total.get(), 0);
-    assert_eq!(metrics.job_error_total.get(), 0);
+    // Job counts have the right values - all jobs were successfully started and used
+    let counts =
+        counts_since(counts_before, prepare_job_counts(&env.test_loop.data, &env.node_datas));
+    assert_eq!(counts.started, 10);
+    assert_eq!(counts.result_used, 10);
+    assert_eq!(counts.result_not_found, 0);
+    assert_eq!(counts.error, 0);
 }
 
 /// Test that early transaction preparation works as expected when there is a missing chunk
@@ -285,7 +272,7 @@ fn test_early_prepare_tx_missing_chunk() {
     let mut env = env.drop(DropCondition::ChunksProducedByHeight(
         std::iter::once((shard_id, drop_map)).collect(),
     ));
-    let metrics = MetricTrackers::new();
+    let counts_before = prepare_job_counts(&env.test_loop.data, &env.node_datas);
 
     // Run the chain for a few heights, submit some transactions at each height
     let mut nonce_counter = 1;
@@ -322,13 +309,15 @@ fn test_early_prepare_tx_missing_chunk() {
     assert_eq!(chain_txs.num_missing_chunks, 1);
     assert_eq!(chain_txs.num_missing_blocks, 0);
 
-    // Metrics have the right values
-    assert_eq!(metrics.job_started_total.get(), 10);
+    // Job counts have the right values
+    let counts =
+        counts_since(counts_before, prepare_job_counts(&env.test_loop.data, &env.node_datas));
+    assert_eq!(counts.started, 10);
 
     // One job was not used because of the missing chunk
-    assert_eq!(metrics.job_result_used_total.get(), 9);
-    assert_eq!(metrics.job_result_not_found_total.get(), 1);
-    assert_eq!(metrics.job_error_total.get(), 0);
+    assert_eq!(counts.result_used, 9);
+    assert_eq!(counts.result_not_found, 1);
+    assert_eq!(counts.error, 0);
 }
 
 /// Test that early transaction preparation works as expected when there is a missing block
@@ -353,7 +342,7 @@ fn test_early_prepare_tx_missing_block() {
     // Drop a block 3 heights after the start height
     let mut env =
         env.drop(DropCondition::BlocksByHeight(std::iter::once(start_height + 3).collect()));
-    let metrics = MetricTrackers::new();
+    let counts_before = prepare_job_counts(&env.test_loop.data, &env.node_datas);
 
     // Run the chain for a few heights, submit some transactions at each height
     let mut nonce_counter = 1;
@@ -392,17 +381,19 @@ fn test_early_prepare_tx_missing_block() {
     assert_eq!(chain_txs.num_missing_chunks, 0);
     assert_eq!(chain_txs.num_missing_blocks, 1);
 
-    // Metrics have the right values
-    assert_eq!(metrics.job_started_total.get(), 11);
+    // Job counts have the right values
+    let counts =
+        counts_since(counts_before, prepare_job_counts(&env.test_loop.data, &env.node_datas));
+    assert_eq!(counts.started, 11);
 
     // One job was not used because of the missing block
 
     // If (used, not_found) changes to (9, 1), it's ok to change the asserts.
     // Ideally it would be (10, 0), but it depends on the timing and sometimes
     // testloop delays can cause a job to not start in time.
-    assert_eq!(metrics.job_result_used_total.get(), 10);
-    assert_eq!(metrics.job_result_not_found_total.get(), 0);
-    assert_eq!(metrics.job_error_total.get(), 0);
+    assert_eq!(counts.result_used, 10);
+    assert_eq!(counts.result_not_found, 0);
+    assert_eq!(counts.error, 0);
 }
 
 /// Test that early transaction preparation works as expected when there is an epoch switch
@@ -416,7 +407,7 @@ fn test_early_prepare_tx_epoch_switch() {
     let mut env = setup(2, short_epoch_length);
     let start_tip = get_tip(&env.test_loop.data, &env.node_datas);
     let start_height = start_tip.height;
-    let metrics = MetricTrackers::new();
+    let counts_before = prepare_job_counts(&env.test_loop.data, &env.node_datas);
 
     // Run the chain for a few heights, submit some transactions at each height
     let mut nonce_counter = 1;
@@ -453,10 +444,12 @@ fn test_early_prepare_tx_epoch_switch() {
     assert_eq!(chain_txs.num_missing_chunks, 0);
     assert_eq!(chain_txs.num_missing_blocks, 0);
 
-    // Metrics have the right values
+    // Job counts have the right values
     // 1 job was not used because of the epoch switch
-    assert_eq!(metrics.job_started_total.get(), 7);
-    assert_eq!(metrics.job_result_used_total.get(), 6);
-    assert_eq!(metrics.job_result_not_found_total.get(), 1);
-    assert_eq!(metrics.job_error_total.get(), 0);
+    let counts =
+        counts_since(counts_before, prepare_job_counts(&env.test_loop.data, &env.node_datas));
+    assert_eq!(counts.started, 7);
+    assert_eq!(counts.result_used, 6);
+    assert_eq!(counts.result_not_found, 1);
+    assert_eq!(counts.error, 0);
 }

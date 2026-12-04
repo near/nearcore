@@ -40,6 +40,7 @@ mod early_kickout_e2e;
 #[cfg(feature = "test_features")]
 mod early_kickout_probe;
 mod early_kickout_withheld_block;
+#[cfg(feature = "test_features")]
 mod early_prepare_transactions;
 mod ecc_reserved_method;
 mod ecc_submission;
