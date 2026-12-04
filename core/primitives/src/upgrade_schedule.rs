@@ -88,7 +88,7 @@ impl ProtocolUpgradeVotingSchedule {
     /// Creates a schedule from an override string, in the same format as the
     /// NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE env var: `now`, `sequential`, or a
     /// comma-separated list of `datetime=version` entries.
-    pub fn from_override(
+    fn from_override(
         min_supported_protocol_version: ProtocolVersion,
         client_protocol_version: ProtocolVersion,
         override_str: &str,
