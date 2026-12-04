@@ -45,6 +45,7 @@ use near_primitives::transaction::{Action, ExecutionOutcomeWithIdAndProof, Signe
 use near_primitives::types::{
     AccountId, Balance, BlockHeight, EpochId, Gas, NumSeats, ShardId, StateRoot,
 };
+use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
 use near_primitives::utils::MaybeValidated;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
@@ -84,6 +85,7 @@ pub struct TestEnv {
     pub(crate) save_tx_outcomes: bool,
     pub(crate) save_receipt_to_tx: bool,
     pub(crate) protocol_version_check: ProtocolVersionCheckConfig,
+    pub(crate) protocol_upgrade_schedule: ProtocolUpgradeVotingSchedule,
 }
 
 pub struct StateWitnessPropagationOutput {
@@ -691,6 +693,7 @@ impl TestEnv {
             self.save_tx_outcomes,
             self.save_receipt_to_tx,
             self.protocol_version_check,
+            self.protocol_upgrade_schedule.clone(),
             None,
             None,
             self.clients[idx].partial_witness_adapter.clone(),

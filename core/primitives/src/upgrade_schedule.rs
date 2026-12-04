@@ -66,29 +66,52 @@ impl ProtocolUpgradeVotingSchedule {
     ///
     /// It will first check if the NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE is set
     /// in the environment and if so this override will be used as schedule.
-    /// This should only be used in tests, in particular in tests that in some
-    /// way test neard upgrades.
+    /// This should only be used in tests that run neard as a separate process,
+    /// in particular in tests that in some way test neard upgrades.
     ///
     /// Otherwise it will use the provided schedule.
     pub fn new_from_env_or_schedule(
         min_supported_protocol_version: ProtocolVersion,
         client_protocol_version: ProtocolVersion,
-        mut schedule: ProtocolUpgradeVotingScheduleRaw,
+        schedule: ProtocolUpgradeVotingScheduleRaw,
     ) -> Result<Self, ProtocolUpgradeVotingScheduleError> {
-        let env_override = env::var(NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE).ok();
-        if let Some(env_override) = env_override {
-            schedule = Self::parse_override(
-                &env_override,
+        match env::var(NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE) {
+            Ok(override_str) => Self::from_override(
                 min_supported_protocol_version,
                 client_protocol_version,
-            )?;
-            tracing::warn!(
-                target: "protocol_upgrade",
-                ?schedule,
-                "setting protocol upgrade override, this is fine in tests but should be avoided otherwise"
-            );
+                &override_str,
+            ),
+            Err(_) => Self::new(client_protocol_version, schedule),
         }
+    }
 
+    /// Creates a schedule from an override string, in the same format as the
+    /// NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE env var: `now`, `sequential`, or a
+    /// comma-separated list of `datetime=version` entries.
+    pub fn from_override(
+        min_supported_protocol_version: ProtocolVersion,
+        client_protocol_version: ProtocolVersion,
+        override_str: &str,
+    ) -> Result<Self, ProtocolUpgradeVotingScheduleError> {
+        let schedule = Self::parse_override(
+            override_str,
+            min_supported_protocol_version,
+            client_protocol_version,
+        )?;
+        tracing::warn!(
+            target: "protocol_upgrade",
+            ?schedule,
+            "setting protocol upgrade override, this is fine in tests but should be avoided otherwise"
+        );
+        Self::new(client_protocol_version, schedule)
+    }
+
+    /// Creates a schedule after checking that it is sorted and ends with
+    /// `client_protocol_version`.
+    pub fn new(
+        client_protocol_version: ProtocolVersion,
+        schedule: ProtocolUpgradeVotingScheduleRaw,
+    ) -> Result<Self, ProtocolUpgradeVotingScheduleError> {
         // Sanity and invariant checks.
 
         // The final upgrade must be the client protocol version.
@@ -247,30 +270,22 @@ mod tests {
 
     /// Make a simple schedule with a single protocol version upgrade.
     fn make_simple_voting_schedule(
-        min_supported_protocol_version: ProtocolVersion,
         client_protocol_version: u32,
         datetime_str: &str,
     ) -> ProtocolUpgradeVotingSchedule {
-        make_voting_schedule(
-            min_supported_protocol_version,
-            client_protocol_version,
-            vec![(datetime_str, client_protocol_version)],
-        )
+        make_voting_schedule(client_protocol_version, vec![(datetime_str, client_protocol_version)])
     }
 
     fn make_voting_schedule(
-        min_supported_protocol_version: ProtocolVersion,
         client_protocol_version: ProtocolVersion,
         schedule: Vec<(&str, u32)>,
     ) -> ProtocolUpgradeVotingSchedule {
-        make_voting_schedule_impl(schedule, min_supported_protocol_version, client_protocol_version)
-            .unwrap()
+        make_voting_schedule_impl(schedule, client_protocol_version).unwrap()
     }
 
     /// Make a schedule with a given list of protocol version upgrades.
     fn make_voting_schedule_impl(
         schedule: Vec<(&str, u32)>,
-        min_supported_protocol_version: ProtocolVersion,
         client_protocol_version: ProtocolVersion,
     ) -> Result<ProtocolUpgradeVotingSchedule, ProtocolUpgradeVotingScheduleError> {
         let parse = |(datetime_str, version)| {
@@ -279,12 +294,7 @@ mod tests {
             (datetime, version)
         };
         let schedule = schedule.into_iter().map(parse).collect::<Vec<_>>();
-        let schedule = ProtocolUpgradeVotingSchedule::new_from_env_or_schedule(
-            min_supported_protocol_version,
-            client_protocol_version,
-            schedule,
-        );
-        schedule
+        ProtocolUpgradeVotingSchedule::new(client_protocol_version, schedule)
     }
 
     // The tests call `protocol_version_to_vote_for()` with the following parameters:
@@ -318,12 +328,7 @@ mod tests {
         let now = chrono::Utc::now();
 
         let client_protocol_version = 100;
-        let min_supported_protocol_version = 89;
-        let schedule = make_simple_voting_schedule(
-            min_supported_protocol_version,
-            client_protocol_version,
-            "3000-01-01 00:00:00",
-        );
+        let schedule = make_simple_voting_schedule(client_protocol_version, "3000-01-01 00:00:00");
 
         // The client supports a newer version than the version of the next epoch.
         // Upgrade voting will start in the far future, therefore don't announce the newest supported version.
@@ -353,12 +358,7 @@ mod tests {
         let now = chrono::Utc::now();
 
         let client_protocol_version = 100;
-        let min_supported_protocol_version = 89;
-        let schedule = make_simple_voting_schedule(
-            min_supported_protocol_version,
-            client_protocol_version,
-            "1900-01-01 00:00:00",
-        );
+        let schedule = make_simple_voting_schedule(client_protocol_version, "1900-01-01 00:00:00");
 
         // Regardless of the protocol version of the next epoch, return the version supported by the client.
         assert_eq!(
@@ -379,14 +379,12 @@ mod tests {
     fn test_double_upgrade_schedule() {
         let current_protocol_version = 100;
         let client_protocol_version = 102;
-        let min_supported_protocol_version = 89;
         let schedule = vec![
             ("2000-01-10 00:00:00", current_protocol_version + 1),
             ("2000-01-15 00:00:00", current_protocol_version + 2),
         ];
 
-        let schedule =
-            make_voting_schedule(min_supported_protocol_version, client_protocol_version, schedule);
+        let schedule = make_voting_schedule(client_protocol_version, schedule);
 
         // Test that the current version is returned before the first upgrade.
         let now = ProtocolUpgradeVotingSchedule::parse_datetime("2000-01-05 00:00:00").unwrap();
@@ -424,15 +422,13 @@ mod tests {
     fn test_upgrades_are_voted_one_at_a_time() {
         let current_protocol_version = 100;
         let client_protocol_version = 103;
-        let min_supported_protocol_version = 89;
         let schedule = vec![
             ("2000-01-10 00:00:00", current_protocol_version + 1),
             ("2000-01-10 01:00:00", current_protocol_version + 2),
             ("2000-01-10 02:00:00", current_protocol_version + 3),
         ];
 
-        let schedule =
-            make_voting_schedule(min_supported_protocol_version, client_protocol_version, schedule);
+        let schedule = make_voting_schedule(client_protocol_version, schedule);
 
         // Test that the current version is returned before the first upgrade.
         let now = ProtocolUpgradeVotingSchedule::parse_datetime("2000-01-05 00:00:00").unwrap();
@@ -467,42 +463,25 @@ mod tests {
     #[test]
     fn test_errors() {
         let client_protocol_version = 110;
-        let min_supported_protocol_version = 89;
 
         // invalid last upgrade
         let schedule = vec![("2000-01-10 00:00:00", 108), ("2000-01-15 00:00:00", 109)];
-        let schedule = make_voting_schedule_impl(
-            schedule,
-            min_supported_protocol_version,
-            client_protocol_version,
-        );
+        let schedule = make_voting_schedule_impl(schedule, client_protocol_version);
         assert!(schedule.is_err());
 
         // invalid protocol version order - decreasing versions
         let schedule = vec![("2000-01-10 00:00:00", 111), ("2000-01-15 00:00:00", 110)];
-        let schedule = make_voting_schedule_impl(
-            schedule,
-            min_supported_protocol_version,
-            client_protocol_version,
-        );
+        let schedule = make_voting_schedule_impl(schedule, client_protocol_version);
         assert!(schedule.is_err());
 
         // invalid protocol version order - skip version
         let schedule = vec![("2000-01-10 00:00:00", 108), ("2000-01-15 00:00:00", 110)];
-        let schedule = make_voting_schedule_impl(
-            schedule,
-            min_supported_protocol_version,
-            client_protocol_version,
-        );
+        let schedule = make_voting_schedule_impl(schedule, client_protocol_version);
         assert!(schedule.is_err());
 
         // invalid datetime order
         let schedule = vec![("2000-01-15 00:00:00", 109), ("2000-01-10 00:00:00", 110)];
-        let schedule = make_voting_schedule_impl(
-            schedule,
-            min_supported_protocol_version,
-            client_protocol_version,
-        );
+        let schedule = make_voting_schedule_impl(schedule, client_protocol_version);
         assert!(schedule.is_err());
     }
 
@@ -611,35 +590,23 @@ mod tests {
     }
 
     #[test]
-    fn test_env_override() {
+    fn test_from_override() {
         let client_protocol_version = 100;
         let min_supported_protocol_version = 97;
-        unsafe {
-            // SAFE: our tests run with nextest with a process-per-test scheme, so in a
-            // single-threaded manner.
-            std::env::set_var(NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE, PROTOCOL_UPGRADE_OVERRIDE_NOW);
-        }
-        let schedule = make_simple_voting_schedule(
+        let schedule = ProtocolUpgradeVotingSchedule::from_override(
             min_supported_protocol_version,
             client_protocol_version,
-            "2999-02-03 23:59:59",
-        );
-
+            PROTOCOL_UPGRADE_OVERRIDE_NOW,
+        )
+        .unwrap();
         assert_eq!(schedule, ProtocolUpgradeVotingSchedule::new_immediate(client_protocol_version));
 
-        unsafe {
-            // SAFE: our tests run with nextest with a process-per-test scheme, so in a
-            // single-threaded manner.
-            std::env::set_var(
-                NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE,
-                PROTOCOL_UPGRADE_OVERRIDE_SEQUENTIAL,
-            );
-        }
-        let schedule = make_simple_voting_schedule(
+        let schedule = ProtocolUpgradeVotingSchedule::from_override(
             min_supported_protocol_version,
             client_protocol_version,
-            "2999-02-03 23:59:59",
-        );
+            PROTOCOL_UPGRADE_OVERRIDE_SEQUENTIAL,
+        )
+        .unwrap();
         assert_eq!(schedule.schedule().len(), 3);
         assert_eq!(schedule.schedule()[0].1, min_supported_protocol_version + 1);
         let mut date = schedule.schedule()[0].0;
@@ -651,28 +618,16 @@ mod tests {
         assert!(schedule.schedule()[2].0 < Utc::now());
 
         let datetime_override = "2000-01-01 23:59:59";
-        unsafe {
-            // SAFE: our tests run with nextest with a process-per-test scheme, so in a
-            // single-threaded manner.
-            std::env::set_var(
-                NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE,
-                format!("{}={}", datetime_override, client_protocol_version),
-            );
-        }
-        let schedule = make_simple_voting_schedule(
+        let schedule = ProtocolUpgradeVotingSchedule::from_override(
             min_supported_protocol_version,
             client_protocol_version,
-            "2999-02-03 23:59:59",
-        );
-
+            &format!("{}={}", datetime_override, client_protocol_version),
+        )
+        .unwrap();
         assert_eq!(
             schedule.schedule()[0].0,
             ProtocolUpgradeVotingSchedule::parse_datetime(datetime_override).unwrap()
         );
         assert_eq!(schedule.schedule()[0].1, client_protocol_version);
-
-        unsafe {
-            std::env::remove_var(NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE);
-        }
     }
 }
