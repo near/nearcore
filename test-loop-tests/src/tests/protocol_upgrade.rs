@@ -274,8 +274,6 @@ fn test_two_scheduled_upgrades_are_adopted_one_per_epoch() {
         assert_eq!(
             header.latest_protocol_version(),
             (next_epoch_protocol_version + 1).min(PROTOCOL_VERSION),
-            "vote at height {}",
-            header.height()
         );
         header = client.chain.get_block_header(header.prev_hash()).unwrap();
     }
