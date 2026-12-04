@@ -348,9 +348,6 @@ fn spawn_spice_actors(
 pub struct NearNode {
     pub client: TokioRuntimeHandle<ClientActor>,
     pub view_client: MultithreadRuntimeHandle<ViewClientActor>,
-    // TODO(darioush): Remove once we migrate `slow_test_state_sync_headers` and
-    // `slow_test_state_sync_headers_no_tracked_shards` to testloop.
-    pub state_request_client: MultithreadRuntimeHandle<StateRequestActor>,
     pub rpc_handler: MultithreadRuntimeHandle<RpcHandlerActor>,
     #[cfg(feature = "tx_generator")]
     pub tx_generator: TokioRuntimeHandle<GeneratorActor>,
@@ -813,7 +810,7 @@ pub async fn start_with_config_and_synchronization_impl(
             rpc_handler.clone(),
             chunk_endorsement_handler,
         ),
-        state_request_addr.clone().into_multi_sender(),
+        state_request_addr.into_multi_sender(),
         network_adapter.as_multi_sender(),
         shards_manager_adapter.as_sender(),
         partial_witness_actor.into_multi_sender(),
@@ -901,7 +898,6 @@ pub async fn start_with_config_and_synchronization_impl(
     Ok(NearNode {
         client: client_actor,
         view_client: view_client_addr,
-        state_request_client: state_request_addr,
         rpc_handler,
         #[cfg(feature = "tx_generator")]
         tx_generator,
