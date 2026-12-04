@@ -37,6 +37,7 @@ use near_primitives::network::PeerId;
 use near_primitives::types::{AccountId, Nonce};
 use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
 use near_primitives::validator_signer::ValidatorSigner;
+use near_store::InMemoryStateSnapshotHandle;
 use near_store::StoreConfig;
 use near_store::archive::cloud_storage::CloudStorage;
 use near_store::archive::cloud_storage::bucket_config::BucketConfig;
@@ -118,6 +119,8 @@ pub struct NodeExecutionData {
     pub identifier: String,
     pub account_id: AccountId,
     pub peer_id: PeerId,
+    /// Passed on to the node's restart, which reopens the snapshot from it.
+    pub state_snapshot_handle: InMemoryStateSnapshotHandle,
     pub client_sender: TestLoopSender<ClientActor>,
     pub view_client_sender: TestLoopSender<ViewClientActor>,
     pub state_request_sender: TestLoopSender<StateRequestActor>,
