@@ -222,7 +222,7 @@ fn test_rpc_protocol_config_runtime_config() {
 fn test_rpc_validators_by_block_id() {
     init_test_logger();
 
-    let mut env = TestLoopBuilder::new().enable_rpc().build();
+    let mut env = TestLoopBuilder::new().epoch_length(5).enable_rpc().build();
 
     // A block id names an epoch only if it is the epoch's last block. The head is now the first
     // block of a new epoch, so its parent is the last block of the previous epoch.
