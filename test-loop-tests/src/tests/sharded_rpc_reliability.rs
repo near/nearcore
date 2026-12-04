@@ -1,5 +1,7 @@
 use crate::setup::rpc::RpcFault;
-use crate::utils::sharded_rpc::{ThreeNodeHarness, TwoShardHarness, assert_rpc_error};
+use crate::utils::sharded_rpc::{
+    ThreeNodeHarness, TwoShardHarness, assert_rpc_error, rpc_error_info,
+};
 use near_async::time::Duration;
 use near_jsonrpc::client::ChunkId;
 use near_jsonrpc_primitives::errors::RpcErrorKind;
@@ -41,6 +43,9 @@ fn test_rpc_coordinator_sequential_retry() {
             )
             .unwrap_err();
         assert_rpc_error(&err, "UNKNOWN_ACCOUNT");
+        // The deprecated `data` field still carries the message.
+        let data = err.data.as_ref().expect("expected error data").to_string();
+        assert!(data.contains("account nonexistent.near does not exist while viewing"), "{data}");
     }
 }
 
@@ -183,6 +188,7 @@ fn test_rpc_chunk_bogus_hash_parallel_fallback() {
             )
             .unwrap_err();
         assert_rpc_error(&err, "UNKNOWN_CHUNK");
+        assert_eq!(rpc_error_info(&err)["chunk_hash"], bogus_chunk_hash.to_string());
     }
 }
 
