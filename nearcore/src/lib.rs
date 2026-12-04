@@ -810,7 +810,7 @@ pub async fn start_with_config_and_synchronization_impl(
             rpc_handler.clone(),
             chunk_endorsement_handler,
         ),
-        state_request_addr.clone().into_multi_sender(),
+        state_request_addr.into_multi_sender(),
         network_adapter.as_multi_sender(),
         shards_manager_adapter.as_sender(),
         partial_witness_actor.into_multi_sender(),

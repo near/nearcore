@@ -294,6 +294,7 @@ fn test_rpc_broadcast_tx_commit_not_enough_balance() {
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
         .add_user_account(&user, balance)
+        // Equal min and max keep the gas price fixed, so `tx_cost` at this price is the exact cost.
         .gas_prices(gas_price, gas_price)
         .build();
 
