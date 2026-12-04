@@ -1,7 +1,9 @@
 use super::pending_events_sender::RawPendingEventsSender;
 use super::sender::TestLoopSender;
 use crate::messaging::{Actor, LateBoundSender};
+use parking_lot::Mutex;
 use std::any::{Any, type_name};
+use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -42,6 +44,8 @@ pub struct TestLoopData {
     raw_pending_events_sender: RawPendingEventsSender,
     // Atomic bool to check if the test loop is shutting down. Used mainly for registering actors.
     shutting_down: Arc<AtomicBool>,
+    // Identifiers whose events the test loop ignores, like those of killed nodes.
+    denylist: Arc<Mutex<HashSet<String>>>,
 }
 
 impl TestLoopData {
@@ -49,7 +53,24 @@ impl TestLoopData {
         raw_pending_events_sender: RawPendingEventsSender,
         shutting_down: Arc<AtomicBool>,
     ) -> Self {
-        Self { data: Vec::new(), raw_pending_events_sender, shutting_down }
+        Self {
+            data: Vec::new(),
+            raw_pending_events_sender,
+            shutting_down,
+            denylist: Arc::default(),
+        }
+    }
+
+    /// Returns true if the test loop ignores the events of `identifier`, e.g. because its node was
+    /// killed or shut down.
+    pub fn is_denylisted(&self, identifier: &str) -> bool {
+        self.denylist.lock().contains(identifier)
+    }
+
+    /// Shared handle to the denylist. The events of an identifier added to it are ignored from the
+    /// next event on.
+    pub fn denylist(&self) -> Arc<Mutex<HashSet<String>>> {
+        self.denylist.clone()
     }
 
     /// Function to register data of any type in the TestLoopData.

@@ -1,3 +1,4 @@
+use crate::setup::block_observer::BlockObservers;
 use crate::setup::state::NodeExecutionData;
 use crate::utils::transactions::TransactionRunner;
 use futures::future::BoxFuture;
@@ -58,6 +59,12 @@ pub struct TestLoopNode<'a> {
 
 #[cfg_attr(not(feature = "test_features"), allow(dead_code))]
 impl<'a> TestLoopNode<'a> {
+    /// Whether the test loop still runs this node's events, i.e. it was not killed and did not
+    /// shut down.
+    pub fn is_live(&self) -> bool {
+        !self.data.is_denylisted(&self.node_data.identifier)
+    }
+
     pub fn client(&self) -> &'a Client {
         let handle = self.node_data.client_sender.actor_handle();
         &self.data.get(&handle).client
@@ -255,6 +262,15 @@ impl<'a> TestLoopNode<'a> {
             panic!("unexpected query response type")
         };
         Ok(account_view.amount)
+    }
+
+    /// Runs `query` against the state at `height`, which the node may no longer have.
+    pub fn runtime_query_at_height(
+        &self,
+        height: BlockHeight,
+        query: QueryRequest,
+    ) -> Result<QueryResponse, QueryError> {
+        self.runtime_query_with_reference(BlockReference::BlockId(BlockId::Height(height)), query)
     }
 
     pub fn view_account_query(&self, account_id: &AccountId) -> Result<AccountView, QueryError> {
@@ -573,6 +589,8 @@ impl<'a> TestLoopNodeMut<'a> {
 pub struct NodeRunner<'a> {
     pub(crate) test_loop: &'a mut TestLoopV2,
     pub(crate) node_data: &'a NodeExecutionData,
+    pub(crate) node_datas: &'a [NodeExecutionData],
+    pub(crate) block_observers: &'a mut BlockObservers,
 }
 
 #[cfg_attr(not(feature = "test_features"), allow(dead_code))]
@@ -583,8 +601,11 @@ impl<'a> NodeRunner<'a> {
         maximum_duration: Duration,
     ) {
         let node_data = self.node_data;
+        let node_datas = self.node_datas;
+        let block_observers = &mut *self.block_observers;
         self.test_loop.run_until(
             |test_loop_data| {
+                block_observers.call_on_new_blocks(test_loop_data, node_datas);
                 let node = TestLoopNode { data: test_loop_data, node_data };
                 condition(&node)
             },
@@ -797,7 +818,7 @@ impl<'a> NodeRunner<'a> {
             let res = future.await;
             *result_clone.lock() = Some(res);
         });
-        self.test_loop.run_until(|_data| result.lock().is_some(), maximum_duration);
+        self.run_until(|_node| result.lock().is_some(), maximum_duration);
         result.lock().take().unwrap()
     }
 
