@@ -87,7 +87,7 @@ use rand::Rng;
 use std::fmt;
 use std::sync::Arc;
 use tokio::sync::broadcast;
-use tracing::{debug_span, trace_span};
+use tracing::trace_span;
 
 /// Reason for a graceful shutdown initiated by the node itself.
 #[derive(Debug, Clone)]
