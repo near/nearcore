@@ -578,7 +578,7 @@ impl PartialWitnessActor {
                             ));
                         }
                     } else {
-                        tracing::trace!(
+                        tracing::debug!(
                             target: "client",
                             chunk_production_key = ?partial_witness.chunk_production_key(),
                             part_ord = partial_witness.part_ord(),

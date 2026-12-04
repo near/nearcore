@@ -115,7 +115,7 @@ fn request_missing_chunk<C>(
                 });
             }
             Err(err) => {
-                tracing::debug!(target: "client", ?err, "failed to find chunk via chunk distribution network");
+                tracing::warn!(target: "client", ?err, "failed to find chunk via chunk distribution network");
                 adapter.send(ShardsManagerRequestFromClient::RequestChunks {
                     chunks_to_request: vec![header],
                     prev_hash,
@@ -160,7 +160,7 @@ fn request_orphan_chunk<C>(
                 );
             }
             Err(err) => {
-                tracing::debug!(target: "client", ?err, "failed to find chunk via chunk distribution network");
+                tracing::warn!(target: "client", ?err, "failed to find chunk via chunk distribution network");
                 thread_local_shards_manager_adapter.send(
                     ShardsManagerRequestFromClient::RequestChunksForOrphan {
                         chunks_to_request: vec![header],

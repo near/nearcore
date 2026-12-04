@@ -726,7 +726,7 @@ impl ViewClientActor {
                 // The transaction is not in this node's store at all.
                 Err(near_chain::Error::DBNotFoundErr(_)) => Ok(TxStatusOutcome::NotObserved),
                 Err(err) => {
-                    tracing::debug!(target: "client", ?err, "error trying to get transaction result");
+                    tracing::error!(target: "client", ?err, "error trying to get transaction result");
                     Err(err.into())
                 }
             }

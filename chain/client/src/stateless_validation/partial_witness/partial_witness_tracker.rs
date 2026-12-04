@@ -624,7 +624,7 @@ impl PartialEncodedStateWitnessTracker {
             TrackerUpdate::Contracts { chunk, codes } => {
                 let keys = shard_tracker.find_pending_contracts(&chunk, &codes);
                 if keys.is_empty() {
-                    tracing::trace!(
+                    tracing::debug!(
                         target: "client",
                         ?chunk,
                         "received contract codes nothing is waiting for"
@@ -768,7 +768,7 @@ impl PartialEncodedStateWitnessTracker {
                 Err(err) => {
                     // We ideally never expect the decoding to fail. In case it does, we received a bad part
                     // from the chunk producer.
-                    tracing::error!(
+                    tracing::debug!(
                         target: "client",
                         ?err,
                         shard_id = %key.chunk.shard_id,

@@ -295,7 +295,7 @@ impl ChunkProducer {
             }
         }
 
-        tracing::trace!(target: "client", "start producing the chunk");
+        tracing::debug!(target: "client", "start producing the chunk");
 
         let shard_uid = shard_id_to_uid(self.epoch_manager.as_ref(), shard_id, epoch_id)?;
         let protocol_version = self.epoch_manager.get_epoch_protocol_version(epoch_id)?;
@@ -407,7 +407,7 @@ impl ChunkProducer {
         let encoded_chunk = chunk.to_encoded_shard_chunk();
         span.record("chunk_hash", tracing::field::debug(encoded_chunk.chunk_hash()));
         span.record("transactions_num", tracing::field::display(num_filtered_transactions));
-        tracing::trace!(
+        tracing::debug!(
             target: "client",
             num_filtered_transactions,
             num_outgoing_receipts = outgoing_receipts.len(),

@@ -1403,7 +1403,7 @@ impl Client {
         let is_on_head = block.header().prev_hash()
             == &self.chain.head().map_or_else(|_| CryptoHash::default(), |tip| tip.last_block_hash);
         if !is_on_head && self.chain.is_height_processed(block_height) {
-            tracing::trace!(target: "client", ?hash, block_height, "dropping a block because we've seen this height before and we didn't request it");
+            tracing::debug!(target: "client", ?hash, block_height, "dropping a block because we've seen this height before and we didn't request it");
             return Ok(false);
         }
 
@@ -1571,7 +1571,7 @@ impl Client {
                 chunk_header.shard_id(),
             )?
             .take_account_id();
-        tracing::debug!(
+        tracing::error!(
             target: "client",
             ?chunk_producer,
             ?epoch_id,
@@ -1983,7 +1983,7 @@ impl Client {
                 match self.remove_transactions_for_block(block) {
                     Ok(_) => (),
                     Err(err) => {
-                        tracing::trace!(
+                        tracing::error!(
                             target: "client",
                             ?block,
                             ?err,
@@ -2037,7 +2037,7 @@ impl Client {
                         match self.remove_transactions_for_block(&block) {
                             Ok(hashes) => new_branch_txs.extend(hashes),
                             Err(err) => {
-                                tracing::trace!(
+                                tracing::error!(
                                     target: "client",
                                     ?block,
                                     ?err,
@@ -2056,7 +2056,7 @@ impl Client {
                         match self.reintroduce_transactions_for_block(&block, &new_branch_txs) {
                             Ok(()) => (),
                             Err(err) => {
-                                tracing::trace!(
+                                tracing::error!(
                                     target: "client",
                                     ?block,
                                     ?err,
@@ -2198,7 +2198,7 @@ impl Client {
                 // TODO(#14005): Use a TokioRuntimeHandle to spawn this future.
                 tokio::spawn(async move {
                     if let Err(err) = thread_local_client.publish_chunk(&partial_chunk_arc).await {
-                        tracing::debug!(target: "client", ?err, "failed to distribute chunk via chunk distribution network");
+                        tracing::warn!(target: "client", ?err, "failed to distribute chunk via chunk distribution network");
                     }
                 });
             }

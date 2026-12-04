@@ -1493,7 +1493,7 @@ impl ClientActor {
                 if let Err(e) =
                     self.client.send_block_approval(&self.client.doomslug.get_tip().0, approval)
                 {
-                    tracing::debug!(target: "client", ?e, "error while sending an approval");
+                    tracing::error!(target: "client", ?e, "error while sending an approval");
                 }
             }
         }

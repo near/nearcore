@@ -67,7 +67,7 @@ impl OrphanStateWitnessPool {
         if let Some((_, ejected_entry)) = self.witness_cache.push(cache_key, cache_entry) {
             // Another witness has been ejected from the cache due to capacity limit
             let header = &ejected_entry.witness.chunk_header();
-            tracing::trace!(
+            tracing::debug!(
                 target: "client",
                 ejected_witness_height = header.height_created(),
                 ejected_witness_shard = ?header.shard_id(),
