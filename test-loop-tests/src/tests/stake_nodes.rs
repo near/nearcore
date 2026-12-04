@@ -496,7 +496,7 @@ fn test_spice_uncertified_restake_prevents_stake_return() {
     assert_eq!(account.locked, initial_stake, "stake should NOT have been returned");
 }
 
-/// Checks that during the first epoch, total_supply matches total_supply in genesis.
+/// Checks that before any fees are burnt, total_supply matches total_supply in genesis.
 /// Checks that during the second epoch, total_supply matches the expected inflation rate minus
 /// the fees burnt in the first epoch, and the protocol treasury receives the protocol reward.
 #[test]
@@ -527,7 +527,7 @@ fn test_inflation() {
 
     let mut env = TestLoopBuilder::new().genesis(genesis).clients(accounts).build();
 
-    // Check total_supply unchanged in epoch 1
+    // Check total_supply unchanged before any fees are burnt
     {
         let node = env.node(0);
         let client = node.client();
@@ -536,7 +536,7 @@ fn test_inflation() {
         assert_eq!(
             block.header().total_supply(),
             initial_total_supply,
-            "total supply should be unchanged in epoch 1"
+            "total supply should be unchanged before any fees are burnt"
         );
     }
 
@@ -544,7 +544,7 @@ fn test_inflation() {
     let runtime_config =
         env.node(0).client().runtime_adapter.get_runtime_config(PROTOCOL_VERSION).clone();
     let transfer_cost = FeeHelper::new(runtime_config, gas_price).transfer_cost();
-    let treasury_balance = env.node(0).view_account_query(&treasury).unwrap().amount;
+    let initial_treasury_balance = env.node(0).query_balance(&treasury);
     let tx = env.node(0).tx_send_money(&sender, &receiver, Balance::from_yoctonear(1));
     env.node_runner(0).run_tx(tx, Duration::seconds(5));
 
@@ -566,7 +566,11 @@ fn test_inflation() {
 
         // The fees are burnt by the end of epoch 1, and the reward is computed on what remains.
         let supply_after_burn = initial_total_supply.checked_sub(transfer_cost).unwrap();
-        assert_eq!(epoch_end_block.header().total_supply(), supply_after_burn);
+        assert_eq!(
+            epoch_end_block.header().total_supply(),
+            supply_after_burn,
+            "fees should be burnt by the end of epoch 1"
+        );
         let base_reward = (U256::from(supply_after_burn.as_yoctonear())
             * U256::from(epoch_end_timestamp - genesis_timestamp)
             * U256::from(*max_inflation_rate.numer() as u64)
@@ -601,8 +605,9 @@ fn test_inflation() {
     let head_height = env.node(0).head().height;
     env.node_runner(0).run_until_executed_height(head_height);
     assert_eq!(
-        env.node(0).view_account_query(&treasury).unwrap().amount,
-        treasury_balance.checked_add(Balance::from_yoctonear(protocol_reward)).unwrap(),
+        env.node(0).query_balance(&treasury),
+        initial_treasury_balance.checked_add(Balance::from_yoctonear(protocol_reward)).unwrap(),
+        "protocol treasury should receive exactly the protocol reward"
     );
 }
 
