@@ -1,5 +1,6 @@
 use crate::utils::sharded_rpc::{TwoShardHarness, assert_rpc_error};
 use near_async::time::Duration;
+use near_client_primitives::types::QueryError;
 use near_crypto::{KeyType, PublicKeyHandle, SecretKey};
 use near_jsonrpc::client::ChunkId;
 use near_jsonrpc_primitives::errors::{RpcError, RpcErrorKind};
@@ -769,6 +770,71 @@ fn test_rpc_query_view_global_contract_code_by_account_id_forwarding() {
     run_query_view_global_contract(&h.zoe_node, &h.alice).unwrap();
     // Local.
     run_query_view_global_contract(&h.alice_node, &h.alice).unwrap();
+}
+
+/// Global contract code is replicated to every shard, so a node should serve a code-hash query
+/// from any shard it tracks. Queries each node's view client directly, bypassing RPC routing,
+/// so a node that does not track the epoch's first shard must answer on its own.
+#[test]
+fn test_view_global_contract_code_on_node_not_tracking_first_shard() {
+    init_test_logger();
+    let mut h = TwoShardHarness::new();
+
+    let code = near_test_contracts::trivial_contract().to_vec();
+    let code_hash = CryptoHash::hash_bytes(&code);
+    let deploy = h.env.node_for_account(&h.alice_node).tx_deploy_global_contract(
+        &h.alice,
+        code.clone(),
+        GlobalContractDeployMode::CodeHash,
+    );
+    h.env.runner_for_account(&h.alice_node).run_tx(deploy, Duration::seconds(5));
+    // `run_tx` doesn't wait for the code's distribution.
+    h.env.runner_for_account(&h.alice_node).run_for_number_of_blocks(1);
+
+    // Check the setup: each RPC node tracks exactly one shard, so one of them does not track
+    // the epoch's first shard.
+    let mut nodes_tracking_first_shard = 0;
+    for node in [&h.alice_node, &h.zoe_node] {
+        let client = h.env.node_for_account(node).client();
+        let epoch_id = h.env.node_for_account(node).head().epoch_id;
+        let shard_ids = client.epoch_manager.shard_ids(&epoch_id).unwrap();
+        let tracked: Vec<bool> = shard_ids
+            .iter()
+            .map(|&shard_id| {
+                client.shard_tracker.rpc_tracks_shard_at_epoch(shard_id, &epoch_id).unwrap()
+            })
+            .collect();
+        assert_eq!(tracked.iter().filter(|&&t| t).count(), 1, "{node} should track one shard");
+        if tracked[0] {
+            nodes_tracking_first_shard += 1;
+        }
+    }
+    assert_eq!(nodes_tracking_first_shard, 1, "exactly one RPC node should track the first shard");
+
+    for node in [&h.alice_node, &h.zoe_node] {
+        let response = h
+            .env
+            .node_for_account(node)
+            .runtime_query(QueryRequest::ViewGlobalContractCode { code_hash })
+            .unwrap_or_else(|err| panic!("query on {node} failed: {err:?}"));
+        let near_primitives::views::QueryResponseKind::ViewCode(view) = response.kind else {
+            panic!("query on {node}: unexpected response {:?}", response.kind);
+        };
+        assert_eq!(view.hash, code_hash, "query on {node}");
+        assert_eq!(view.code, code, "query on {node}");
+
+        // An unknown hash reports missing code, not an unavailable shard.
+        let missing_hash = CryptoHash::hash_bytes(b"missing");
+        let err = h
+            .env
+            .node_for_account(node)
+            .runtime_query(QueryRequest::ViewGlobalContractCode { code_hash: missing_hash })
+            .unwrap_err();
+        assert!(
+            matches!(err, QueryError::NoGlobalContractCode { .. }),
+            "query on {node}: expected missing global contract code, got {err:?}"
+        );
+    }
 }
 
 /// Cross-shard CallFunction that triggers a VM error should return the backward-compatible
