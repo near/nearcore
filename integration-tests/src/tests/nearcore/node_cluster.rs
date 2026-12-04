@@ -20,7 +20,6 @@ async fn start_nodes(
     num_lightclient: NumSeats,
     epoch_length: BlockHeightDelta,
     genesis_height: BlockHeight,
-    save_tx_outcomes: Option<bool>,
 ) -> (
     Genesis,
     Vec<String>,
@@ -59,7 +58,6 @@ async fn start_nodes(
         if i >= num_validator_seats && i < num_tracking_nodes {
             near_config.client_config.tracked_shards_config = TrackedShardsConfig::AllShards;
         }
-        near_config.client_config.save_tx_outcomes = save_tx_outcomes.unwrap_or(false);
         near_configs.push(near_config);
     }
 
@@ -85,7 +83,6 @@ pub struct NodeCluster {
     num_lightclient: Option<NumSeats>,
     epoch_length: Option<BlockHeightDelta>,
     genesis_height: Option<BlockHeight>,
-    save_tx_outcomes: Option<bool>,
 }
 
 impl NodeCluster {
@@ -152,7 +149,6 @@ impl NodeCluster {
             num_lightclient,
             epoch_length,
             genesis_height,
-            self.save_tx_outcomes,
         )
         .await;
         f(genesis, rpc_addrs, clients).await;
