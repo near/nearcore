@@ -21,7 +21,7 @@ pub enum ProtocolUpgradeVotingScheduleError {
     InvalidOverrideFormat(String, String),
 }
 
-type ProtocolUpgradeVotingScheduleRaw = Vec<(chrono::DateTime<Utc>, ProtocolVersion)>;
+pub(crate) type ProtocolUpgradeVotingScheduleRaw = Vec<(chrono::DateTime<Utc>, ProtocolVersion)>;
 
 /// Defines a schedule for validators to vote for the protocol version upgrades.
 /// Multiple protocol version upgrades can be scheduled. The default schedule is

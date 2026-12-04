@@ -27,7 +27,7 @@ use near_primitives::epoch_manager::{AllEpochConfigTestOverrides, EpochConfig, E
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, ShardIndex};
 use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
-use near_primitives::version::PROTOCOL_VERSION;
+use near_primitives::version::get_protocol_upgrade_schedule_without_env_override;
 use near_store::genesis::initialize_genesis_state;
 use near_store::test_utils::create_test_store;
 use near_store::{NodeStorage, ShardUId, Store, StoreConfig, TrieConfig};
@@ -71,6 +71,8 @@ impl TestEnvBuilder {
         let clients = Self::make_accounts(1);
         let validators = clients.clone();
         let seeds: HashMap<AccountId, RngSeed> = HashMap::with_capacity(1);
+        let protocol_upgrade_schedule =
+            get_protocol_upgrade_schedule_without_env_override(&genesis_config.chain_id);
         Self {
             clock: None,
             genesis_config,
@@ -93,9 +95,7 @@ impl TestEnvBuilder {
             track_all_shards: false,
             protocol_version_check: Default::default(),
             transaction_pool_size_limit: None,
-            protocol_upgrade_schedule: ProtocolUpgradeVotingSchedule::new_immediate(
-                PROTOCOL_VERSION,
-            ),
+            protocol_upgrade_schedule,
         }
     }
 
