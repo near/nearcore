@@ -249,6 +249,7 @@ fn test_two_scheduled_upgrades_are_adopted_one_per_epoch() {
     init_test_logger();
     let start_protocol = PROTOCOL_VERSION - 2;
     let mut env = TestLoopBuilder::new()
+        .epoch_length(5)
         .protocol_version(start_protocol)
         // Both upgrades are due at once, so nodes must still vote for them one at a time.
         .protocol_upgrade_schedule(two_upgrades_voting_schedule(PROTOCOL_VERSION))
