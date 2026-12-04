@@ -1,4 +1,4 @@
-use crate::utils::sharded_rpc::{TwoShardHarness, assert_rpc_error, rpc_error_info};
+use crate::utils::sharded_rpc::{TwoShardHarness, assert_rpc_error};
 use near_async::time::Duration;
 use near_crypto::{KeyType, PublicKeyHandle, SecretKey};
 use near_jsonrpc::client::ChunkId;
@@ -876,11 +876,9 @@ fn test_rpc_receipt_forwarding() {
 
     let err = run_receipt_query(&mut h, &alice_node, bogus_receipt_id).unwrap_err();
     assert_rpc_error(&err, "UNKNOWN_RECEIPT");
-    assert_eq!(rpc_error_info(&err)["receipt_id"], bogus_receipt_id.to_string());
 
     let err = run_receipt_query(&mut h, &zoe_node, bogus_receipt_id).unwrap_err();
     assert_rpc_error(&err, "UNKNOWN_RECEIPT");
-    assert_eq!(rpc_error_info(&err)["receipt_id"], bogus_receipt_id.to_string());
 }
 
 /// EXPERIMENTAL_view_code queries should be forwarded to the right shard.

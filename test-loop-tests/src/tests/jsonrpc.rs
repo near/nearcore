@@ -1,7 +1,10 @@
 use crate::setup::builder::TestLoopBuilder;
+use crate::utils::sharded_rpc::{assert_rpc_error, rpc_error_info};
 use near_async::time::Duration;
 use near_jsonrpc_primitives::message::Message;
+use near_jsonrpc_primitives::types::receipts::{ReceiptReference, RpcReceiptRequest};
 use near_o11y::testonly::init_test_logger;
+use near_primitives::hash::CryptoHash;
 use near_primitives::serialize::to_base64;
 use near_primitives::types::{AccountId, Balance, BlockId};
 use serde_json::json;
@@ -97,4 +100,28 @@ fn test_rpc_adv_switch_to_height() {
         chain_store.get_block_hash_by_height(switch_height).unwrap()
     );
     assert!(chain_store.get_block(&replaced_block).is_ok());
+}
+
+/// `EXPERIMENTAL_receipt` with an id no node has returns `UNKNOWN_RECEIPT` naming that id.
+#[test]
+fn test_rpc_receipt_unknown_receipt_error() {
+    init_test_logger();
+
+    let mut env = TestLoopBuilder::new().enable_rpc().build();
+
+    let bogus_receipt_id = CryptoHash::hash_bytes(b"bogus receipt id");
+    let err = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| {
+                client.EXPERIMENTAL_receipt(RpcReceiptRequest {
+                    receipt_reference: ReceiptReference { receipt_id: bogus_receipt_id },
+                })
+            },
+            Duration::seconds(5),
+        )
+        .unwrap_err();
+
+    assert_rpc_error(&err, "UNKNOWN_RECEIPT");
+    assert_eq!(rpc_error_info(&err)["receipt_id"], bogus_receipt_id.to_string());
 }
