@@ -3297,7 +3297,6 @@ dependencies = [
  "nearcore",
  "num-rational 0.3.2",
  "parking_lot 0.12.1",
- "primitive-types 0.10.1",
  "rand 0.8.5",
  "reed-solomon-erasure",
  "regex",

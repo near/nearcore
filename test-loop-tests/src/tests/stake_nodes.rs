@@ -1,6 +1,6 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::utils::account::{
-    create_validator_ids, create_validators_spec, validators_spec_clients,
+    create_account_id, create_validator_ids, create_validators_spec, validators_spec_clients,
 };
 use crate::utils::transactions::get_shared_block_hash;
 use crate::utils::validators::get_epoch_all_validators_sorted;
@@ -18,6 +18,7 @@ use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{
     AccountId, AccountInfo, Balance, BlockId, BlockReference, EpochReference, ShardId,
 };
+use near_primitives::version::PROTOCOL_VERSION;
 use near_primitives::views::{
     QueryRequest, QueryResponseKind, StateChangeCauseView, StateChangeValueView,
     StateChangesRequestView,
@@ -26,6 +27,7 @@ use primitive_types::U256;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::HashMap;
+use testlib::fees_utils::FeeHelper;
 /// Runs one validator network, sends staking transaction for the second node and
 /// waits until it becomes a validator.
 #[test]
@@ -495,7 +497,8 @@ fn test_spice_uncertified_restake_prevents_stake_return() {
 }
 
 /// Checks that during the first epoch, total_supply matches total_supply in genesis.
-/// Checks that during the second epoch, total_supply matches the expected inflation rate.
+/// Checks that during the second epoch, total_supply matches the expected inflation rate minus
+/// the fees burnt in the first epoch, and the protocol treasury receives the protocol reward.
 #[test]
 fn test_inflation() {
     init_test_logger();
@@ -503,6 +506,9 @@ fn test_inflation() {
     let epoch_length: u64 = 10;
     let validators_spec = create_validators_spec(1, 0);
     let accounts = validators_spec_clients(&validators_spec);
+    let sender = accounts[0].clone();
+    let receiver = create_account_id("receiver");
+    let gas_price = Balance::from_yoctonear(100_000_000);
 
     let max_inflation_rate = Rational32::new(1, 10);
     let protocol_reward_rate = Rational32::new(1, 10);
@@ -511,11 +517,13 @@ fn test_inflation() {
         .epoch_length(epoch_length)
         .validators_spec(validators_spec)
         .add_user_accounts_simple(&accounts, TESTING_INIT_BALANCE)
+        .add_user_account_simple(receiver.clone(), TESTING_INIT_BALANCE)
         .max_inflation_rate(max_inflation_rate)
         .protocol_reward_rate(protocol_reward_rate)
-        .gas_prices(Balance::from_yoctonear(100_000_000), Balance::from_yoctonear(100_000_000))
+        .gas_prices(gas_price, gas_price)
         .build();
     let initial_total_supply = genesis.config.total_supply;
+    let treasury = genesis.config.protocol_treasury_account.clone();
 
     let mut env = TestLoopBuilder::new().genesis(genesis).clients(accounts).build();
 
@@ -532,11 +540,19 @@ fn test_inflation() {
         );
     }
 
+    // Burn fees in epoch 1 with a transfer.
+    let runtime_config =
+        env.node(0).client().runtime_adapter.get_runtime_config(PROTOCOL_VERSION).clone();
+    let transfer_cost = FeeHelper::new(runtime_config, gas_price).transfer_cost();
+    let treasury_balance = env.node(0).view_account_query(&treasury).unwrap().amount;
+    let tx = env.node(0).tx_send_money(&sender, &receiver, Balance::from_yoctonear(1));
+    env.node_runner(0).run_tx(tx, Duration::seconds(5));
+
     // Advance to epoch 2
     env.node_runner(0).run_until_new_epoch();
 
     // Check total_supply matches expected inflation in epoch 2
-    {
+    let protocol_reward = {
         let node = env.node(0);
         let client = node.client();
         let head = client.chain.head().unwrap();
@@ -548,7 +564,10 @@ fn test_inflation() {
         let genesis_timestamp = genesis_block.header().raw_timestamp();
         let epoch_end_timestamp = epoch_end_block.header().raw_timestamp();
 
-        let base_reward = (U256::from(initial_total_supply.as_yoctonear())
+        // The fees are burnt by the end of epoch 1, and the reward is computed on what remains.
+        let supply_after_burn = initial_total_supply.checked_sub(transfer_cost).unwrap();
+        assert_eq!(epoch_end_block.header().total_supply(), supply_after_burn);
+        let base_reward = (U256::from(supply_after_burn.as_yoctonear())
             * U256::from(epoch_end_timestamp - genesis_timestamp)
             * U256::from(*max_inflation_rate.numer() as u64)
             / (U256::from(10u64.pow(9) * 365 * 24 * 60 * 60)
@@ -572,10 +591,19 @@ fn test_inflation() {
 
         assert_eq!(
             block.header().total_supply(),
-            initial_total_supply.checked_add(Balance::from_yoctonear(inflation)).unwrap(),
+            supply_after_burn.checked_add(Balance::from_yoctonear(inflation)).unwrap(),
             "total supply should match expected inflation in epoch 2"
         );
-    }
+        protocol_reward
+    };
+
+    // The reward is paid when the first block of epoch 2 is executed.
+    let head_height = env.node(0).head().height;
+    env.node_runner(0).run_until_executed_height(head_height);
+    assert_eq!(
+        env.node(0).view_account_query(&treasury).unwrap().amount,
+        treasury_balance.checked_add(Balance::from_yoctonear(protocol_reward)).unwrap(),
+    );
 }
 
 /// Verifies that `validator_reward_paid_prev_epoch` returned by the
