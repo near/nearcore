@@ -53,7 +53,7 @@ impl ChainHeights {
         self.lowest_needed.is_some_and(|lowest_needed| {
             let lowest = match id {
                 DataId::ReceiptProof(_) => lowest_needed.receipt_proofs,
-                DataId::Witness(_) => lowest_needed.witnesses,
+                DataId::Witness(_) | DataId::ContractCode(_) => lowest_needed.witnesses,
             };
             height < lowest
         })

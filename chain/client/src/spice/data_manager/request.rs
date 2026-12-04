@@ -1,9 +1,12 @@
-use super::{DataId, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES};
+use super::{
+    DataId, MAX_REQUESTED_CODES, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS,
+    MAX_REQUESTED_WITNESSES,
+};
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::SpiceDataIdentifier;
-use near_primitives::types::AccountId;
+use near_primitives::types::{AccountId, ShardId, SpiceChunkId};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -19,12 +22,16 @@ pub enum RequesterFault {
     TooManyEntries,
     #[error("too many witness entries")]
     TooManyWitnesses,
+    #[error("too many contract code entries")]
+    TooManyCodes,
     #[error("entry without ordinals")]
     EntryWithoutOrdinals,
     #[error("too many ordinals")]
     TooManyOrdinals,
     #[error("ordinal outside the producer set")]
     OrdinalOutsideProducerSet,
+    #[error("contract code entry asks for an ordinal set other than {{0}}")]
+    BlobOrdinalNotZero,
     #[error("shard id outside the shard layout")]
     UnknownShard,
     #[error("asked a node that does not produce the data")]
@@ -40,8 +47,9 @@ impl RequesterFault {
 }
 
 /// A data request within what every server accepts: it has items, at most
-/// [`MAX_REQUESTED_DATA_IDS`] and at most [`MAX_REQUESTED_WITNESSES`] of them witnesses, each
-/// asks for at least one ordinal, and at most [`MAX_REQUESTED_PARTS`] in total.
+/// [`MAX_REQUESTED_DATA_IDS`], at most [`MAX_REQUESTED_WITNESSES`] of them witnesses and at most
+/// [`MAX_REQUESTED_CODES`] contract code, each asks for at least one ordinal, and at most
+/// [`MAX_REQUESTED_PARTS`] in total.
 #[derive(Debug)]
 pub(crate) struct CheckedDataRequest {
     requester: Requester,
@@ -68,6 +76,7 @@ impl Requester {
 /// One item of a [`CheckedDataRequest`].
 #[derive(Debug)]
 pub(crate) struct RequestedItem {
+    wire_id: SpiceDataIdentifier,
     id: DataId,
     /// Never empty.
     ordinals: BTreeSet<u64>,
@@ -90,7 +99,11 @@ impl CheckedDataRequest {
     ) -> Self {
         let items = wants
             .into_iter()
-            .map(|(id, ordinals)| RequestedItem { id: DataId::from(&id), ordinals })
+            .map(|(wire_id, ordinals)| RequestedItem {
+                id: DataId::from(&wire_id),
+                wire_id,
+                ordinals,
+            })
             .collect();
         Self { requester, items }
     }
@@ -115,6 +128,11 @@ fn check_limits(
     if witnesses > MAX_REQUESTED_WITNESSES {
         return Err(RequesterFault::TooManyWitnesses);
     }
+    let codes =
+        wants.keys().filter(|id| matches!(id, SpiceDataIdentifier::ContractCode { .. })).count();
+    if codes > MAX_REQUESTED_CODES {
+        return Err(RequesterFault::TooManyCodes);
+    }
     if wants.values().any(BTreeSet::is_empty) {
         return Err(RequesterFault::EntryWithoutOrdinals);
     }
@@ -129,24 +147,62 @@ impl RequestedItem {
         &self.id
     }
 
+    /// The id the request named, which the answer carries.
+    pub(crate) fn wire_id(&self) -> &SpiceDataIdentifier {
+        &self.wire_id
+    }
+
     pub(crate) fn ordinals(&self) -> &BTreeSet<u64> {
         &self.ordinals
     }
 
-    /// The requested ordinals, checked against an item with `producers` parts.
+    /// The chunk whose producers serve the item: the witness's chunk, the receipt proof's source
+    /// chunk, or the chunk a contract code request claims.
+    pub(crate) fn producing_chunk(&self) -> SpiceChunkId {
+        let (block_hash, shard_id) = match &self.wire_id {
+            SpiceDataIdentifier::ReceiptProof { block_hash, from_shard_id, .. } => {
+                (*block_hash, *from_shard_id)
+            }
+            SpiceDataIdentifier::Witness { block_hash, shard_id }
+            | SpiceDataIdentifier::ContractCode { block_hash, shard_id, .. } => {
+                (*block_hash, *shard_id)
+            }
+        };
+        SpiceChunkId { block_hash, shard_id }
+    }
+
+    /// The shards the request names.
+    pub(crate) fn shard_ids(&self) -> Vec<ShardId> {
+        match &self.wire_id {
+            SpiceDataIdentifier::ReceiptProof { from_shard_id, to_shard_id, .. } => {
+                vec![*from_shard_id, *to_shard_id]
+            }
+            SpiceDataIdentifier::Witness { shard_id, .. }
+            | SpiceDataIdentifier::ContractCode { shard_id, .. } => vec![*shard_id],
+        }
+    }
+
+    /// The requested ordinals, checked against an item with `producers` parts. Contract code is
+    /// one whole blob, ordinal 0.
     pub(crate) fn parts_in_range(&self, producers: u64) -> Result<PartsInRange, RequesterFault> {
+        if matches!(self.id, DataId::ContractCode(_)) {
+            if self.ordinals != BTreeSet::from([0]) {
+                return Err(RequesterFault::BlobOrdinalNotZero);
+            }
+            return Ok(PartsInRange { parts: 1, codeword_parts: 1 });
+        }
         if self.ordinals.last().is_some_and(|highest| *highest >= producers) {
             return Err(RequesterFault::OrdinalOutsideProducerSet);
         }
-        Ok(PartsInRange { parts: self.ordinals.len() as u64, producers })
+        Ok(PartsInRange { parts: self.ordinals.len() as u64, codeword_parts: producers })
     }
 }
 
-/// The number of distinct ordinals a request asks for, each inside the producer set.
+/// The number of distinct parts a request asks for, each inside the item's codeword.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PartsInRange {
     parts: u64,
-    producers: u64,
+    codeword_parts: u64,
 }
 
 impl PartsInRange {
@@ -154,8 +210,9 @@ impl PartsInRange {
         self.parts
     }
 
-    pub(crate) fn producers(&self) -> u64 {
-        self.producers
+    /// The parts the item is encoded into: one per producer, or 1 for a blob.
+    pub(crate) fn codeword_parts(&self) -> u64 {
+        self.codeword_parts
     }
 }
 

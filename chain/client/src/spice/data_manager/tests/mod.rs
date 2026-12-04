@@ -18,7 +18,7 @@ use near_primitives::reed_solomon::{ReedSolomonEncoder, reed_solomon_part_length
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::{ReceiptProof, ShardProof};
 use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataIdentifier, SpicePartialData,
+    SpiceDataBody, SpiceDataCommitment, SpiceDataIdentifier, SpicePartialData,
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::state::PartialState;
@@ -42,6 +42,7 @@ mod request;
 mod sender;
 mod serve;
 mod serve_cap;
+mod serve_code;
 
 /// Data parts of the encoder every test here uses: `max((5 * DATA_PARTS_RATIO) as usize, 1)`.
 const DATA_PARTS: usize = 3;
@@ -131,7 +132,9 @@ fn encode_garbage(encoded_length: usize) -> (SpiceDataCommitment, Vec<VerifiedCo
 
 /// Commitments of `item` still collecting parts.
 fn tracked_commitments(item: &FetchItem) -> HashSet<&SpiceDataCommitment> {
-    item.commitments()
+    item.coded()
+        .unwrap()
+        .commitments()
         .into_iter()
         .flatten()
         .filter(|(_, state)| matches!(state, CommitmentState::Tracking(_)))
@@ -161,7 +164,7 @@ fn insert_data_parts(
     assert_eq!(senders.len(), DATA_PARTS);
     let mut last = None;
     for (index, (part, sender)) in parts.into_iter().zip(senders).enumerate() {
-        let result = item.insert_part(encoder, &item_id(), sender, part);
+        let result = item.coded_mut().unwrap().insert_part(encoder, &item_id(), sender, part);
         if index + 1 < DATA_PARTS {
             assert_matches!(result, PartInsertResult::Accepted);
         }
@@ -299,7 +302,8 @@ fn signed_by(
     commitment: &SpiceDataCommitment,
     parts: Vec<SpiceDataPart>,
 ) -> SpicePartialData {
-    SpicePartialData::new(SpiceDataIdentifier::from(id), commitment.clone(), parts, signer)
+    let body = SpiceDataBody::Coded { commitment: commitment.clone(), parts };
+    SpicePartialData::new(id.coded_wire_id().unwrap(), body, signer)
 }
 
 /// A signer for `account` with a key other than its test signer's.
@@ -411,7 +415,7 @@ fn test_server(chain: &Chain) -> SpiceDataServer {
 
 /// The item of a request for `ordinals` of `id`.
 fn requested_item(id: &DataId, ordinals: BTreeSet<u64>) -> RequestedItem {
-    let wants = [(SpiceDataIdentifier::from(id), ordinals)].into();
+    let wants = [(id.coded_wire_id().unwrap(), ordinals)].into();
     let (_requester, mut items) =
         CheckedDataRequest::new(wants, Requester::Unverified(account("requester.near")))
             .expect("the request is within the limits")

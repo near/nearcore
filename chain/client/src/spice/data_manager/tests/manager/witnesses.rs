@@ -183,7 +183,7 @@ fn a_done_witness_holds_none_of_the_parts_it_collected() {
     manager.track_block(&fork_certifier);
 
     assert!(manager.manager.items.is_marked_done(&id));
-    assert!(manager.item(&id).commitments().is_none());
+    assert!(manager.item(&id).coded().unwrap().commitments().is_none());
 }
 
 /// A fork above the final head can still list a chunk the final head's descendants certify, so

@@ -1,6 +1,7 @@
 use super::item::FetchItem;
 use super::{DataId, remove_indexed};
-use near_primitives::types::{BlockHeight, ShardId};
+use near_primitives::types::AccountId;
+use near_primitives::types::{BlockHeight, EpochId, ShardId, SpiceChunkId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::RangeBounds;
@@ -49,6 +50,22 @@ impl ItemMap {
         }
     }
 
+    /// Moves the item `id` to `height`, keeping it pullable if it was.
+    fn move_to(&mut self, id: &DataId, height: BlockHeight) {
+        let Some(item) = self.items.get_mut(id) else {
+            return;
+        };
+        let old_height = item.height;
+        item.height = height;
+        remove_indexed(&mut self.by_height, old_height, id);
+        self.by_height.entry(height).or_default().insert(id.clone());
+        if self.pullable.get(&old_height).is_some_and(|ids| ids.contains(id)) {
+            remove_indexed(&mut self.pullable, old_height, id);
+            self.pullable.entry(height).or_default().insert(id.clone());
+        }
+        debug_assert!(!item.is_done(), "only an item still fetched moves");
+    }
+
     fn is_marked_done(&self, id: &DataId) -> bool {
         let Some(item) = self.items.get(id) else {
             return false;
@@ -86,15 +103,24 @@ impl ItemMap {
     }
 }
 
-/// Every tracked item. An id is in one map, decided when it is first tracked by whether it is
-/// pushed to this node, and never moves.
+/// The consumer that declares and releases a pull-only item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum PullOnlyLane {
+    /// Receipt proofs into the shard, released by the chunk executor.
+    ReceiptsInto(ShardId),
+    /// Contract code, released by the chunk validator.
+    ContractCode,
+}
+
+/// Every tracked item. An id is in one map, decided when it is first tracked: pushed items by
+/// whether they are pushed to this node, pull-only items by their lane. It never moves.
 #[derive(Default)]
 pub(super) struct Items {
     /// Items pushed to this node. They expire below their kind's lowest needed height.
     push: ItemMap,
-    /// Items only pulled, by destination shard. The chunk executor declares and releases them.
+    /// Items only pulled, by lane. Their consumer declares and releases them.
     // TODO(spice-data-distribution): consider a fallback for a shard whose release never arrives.
-    pull_only: HashMap<ShardId, ItemMap>,
+    pull_only: HashMap<PullOnlyLane, ItemMap>,
 }
 
 impl Items {
@@ -102,14 +128,14 @@ impl Items {
         if self.push.items.contains_key(id) {
             return Some(&self.push);
         }
-        self.pull_only.get(&to_shard(id)?).filter(|map| map.items.contains_key(id))
+        self.pull_only.get(&lane(id)?).filter(|map| map.items.contains_key(id))
     }
 
     fn map_of_mut(&mut self, id: &DataId) -> Option<&mut ItemMap> {
         if self.push.items.contains_key(id) {
             return Some(&mut self.push);
         }
-        self.pull_only.get_mut(&to_shard(id)?).filter(|map| map.items.contains_key(id))
+        self.pull_only.get_mut(&lane(id)?).filter(|map| map.items.contains_key(id))
     }
 
     pub(super) fn get(&self, id: &DataId) -> Option<&FetchItem> {
@@ -130,24 +156,57 @@ impl Items {
         self.push.insert(id, item);
     }
 
-    /// Tracks the untracked receipt proof `id`, which is only pulled.
+    /// Tracks the untracked receipt proof or contract code `id`, which is only pulled.
     pub(super) fn insert_pull_only(&mut self, id: DataId, item: FetchItem) {
         debug_assert!(!self.contains(&id), "an item is tracked once");
-        let to_shard = to_shard(&id).expect("only receipt proofs are pulled only");
-        self.pull_only.entry(to_shard).or_default().insert(id, item);
+        let lane = lane(&id).expect("only receipt proofs and contract code are pulled only");
+        self.pull_only.entry(lane).or_default().insert(id, item);
     }
 
     pub(super) fn remove(&mut self, id: &DataId) -> Option<FetchItem> {
         if let Some(item) = self.push.remove(id) {
             return Some(item);
         }
-        let to_shard = to_shard(id)?;
-        let map = self.pull_only.get_mut(&to_shard)?;
+        let lane = lane(id)?;
+        let map = self.pull_only.get_mut(&lane)?;
         let item = map.remove(id);
         if map.items.is_empty() {
-            self.pull_only.remove(&to_shard);
+            self.pull_only.remove(&lane);
         }
         item
+    }
+
+    /// Re-aims the contract code item `id` at `anchor`, whose block is at `height` in
+    /// `epoch_id`, above its current one: moves its height and pullable entries to `height` and
+    /// resets its epochs. A holder that also produces the anchor's shard, given as
+    /// `anchor_producers`, gets the anchor as its chunk; no holder's chunk is above the anchor.
+    /// Does nothing for an untracked id.
+    pub(super) fn reanchor(
+        &mut self,
+        id: &DataId,
+        anchor: SpiceChunkId,
+        height: BlockHeight,
+        epoch_id: EpochId,
+        next_epoch_id: EpochId,
+        anchor_producers: &[AccountId],
+    ) {
+        let Some(map) = self.pull_only.get_mut(&PullOnlyLane::ContractCode) else {
+            return;
+        };
+        let Some(item) = map.items.get_mut(id) else {
+            return;
+        };
+        debug_assert!(item.height < height, "the anchor moves only up");
+        item.epoch_id = epoch_id;
+        item.next_epoch_id = next_epoch_id;
+        let blob = item.blob_mut().expect("contract code is a blob");
+        for (holder, chunk) in &mut blob.holders {
+            if anchor_producers.contains(holder) {
+                *chunk = anchor.clone();
+            }
+        }
+        blob.anchor = anchor;
+        map.move_to(id, height);
     }
 
     /// Makes the tracked item `id` open to pulling; does nothing for an untracked one.
@@ -193,13 +252,27 @@ impl Items {
         self.push.lowest_pullable(heights)
     }
 
-    /// The pullable pull-only items at the `heights` lowest heights holding any, for each
+    /// The pullable receipt proofs at the `heights` lowest heights holding any, for each
     /// destination shard.
-    pub(super) fn lowest_pullable_pull_only(
+    pub(super) fn lowest_pullable_receipt_proofs(
         &self,
         heights: NonZeroUsize,
     ) -> impl Iterator<Item = &DataId> {
-        self.pull_only.values().flat_map(move |map| map.lowest_pullable(heights))
+        self.pull_only
+            .iter()
+            .filter(|(lane, _)| matches!(lane, PullOnlyLane::ReceiptsInto(_)))
+            .flat_map(move |(_, map)| map.lowest_pullable(heights))
+    }
+
+    /// The pullable contract code items at the `heights` lowest heights holding any.
+    pub(super) fn lowest_pullable_code(
+        &self,
+        heights: NonZeroUsize,
+    ) -> impl Iterator<Item = &DataId> {
+        self.pull_only
+            .get(&PullOnlyLane::ContractCode)
+            .into_iter()
+            .flat_map(move |map| map.lowest_pullable(heights))
     }
 
     /// The pushed items at `heights`.
@@ -231,14 +304,14 @@ impl Items {
         )
     }
 
-    /// The pulled-only items into `to_shard` at `heights`.
+    /// The pull-only items of `lane` at `heights`.
     pub(super) fn pull_only_ids_in(
         &self,
-        to_shard: ShardId,
+        lane: PullOnlyLane,
         heights: impl RangeBounds<BlockHeight>,
     ) -> Vec<DataId> {
         self.pull_only
-            .get(&to_shard)
+            .get(&lane)
             .map_or_else(Vec::new, |map| map.ids_in(heights).cloned().collect())
     }
 
@@ -253,10 +326,11 @@ impl Items {
     }
 }
 
-/// The destination shard of a receipt proof; `None` for other kinds.
-fn to_shard(id: &DataId) -> Option<ShardId> {
+/// The pull-only lane of `id`; `None` for a witness, which is always pushed.
+fn lane(id: &DataId) -> Option<PullOnlyLane> {
     match id {
-        DataId::ReceiptProof(id) => Some(id.to_shard),
+        DataId::ReceiptProof(id) => Some(PullOnlyLane::ReceiptsInto(id.to_shard)),
+        DataId::ContractCode(_) => Some(PullOnlyLane::ContractCode),
         DataId::Witness(_) => None,
     }
 }

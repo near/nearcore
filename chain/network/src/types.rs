@@ -31,8 +31,7 @@ use near_primitives::state_sync::{PartOrHeader, StateRequestAckBody};
 use near_primitives::stateless_validation::chunk_endorsement::ChunkEndorsement;
 use near_primitives::stateless_validation::contract_distribution::{
     ChunkContractAccesses, ContractCodeRequest, ContractCodeResponse,
-    PartialEncodedContractDeploys, SpiceChunkContractAccesses, SpiceContractCodeRequest,
-    SpiceContractCodeResponse,
+    PartialEncodedContractDeploys, SpiceChunkContractAccesses,
 };
 use near_primitives::stateless_validation::partial_witness::VersionedPartialEncodedStateWitness;
 use near_primitives::stateless_validation::state_witness::ChunkStateWitnessAck;
@@ -319,10 +318,6 @@ pub enum NetworkRequests {
     SpiceDataRequest { request: SpiceDataRequest, producer: AccountId },
     /// SPICE: Message from chunk producer to chunk validators with code-hashes of accessed contracts.
     SpiceChunkContractAccesses(Vec<AccountId>, SpiceChunkContractAccesses),
-    /// SPICE: Message from chunk validator to chunk producer requesting missing contract code.
-    SpiceContractCodeRequest(AccountId, SpiceContractCodeRequest),
-    /// SPICE: Message from chunk producer to chunk validator with requested contract code.
-    SpiceContractCodeResponse(AccountId, SpiceContractCodeResponse),
 }
 
 /// Combines peer address info, chain.

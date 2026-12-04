@@ -1,12 +1,13 @@
 use super::*;
-use near_primitives::spice::partial_data::{SpiceDataIdentifier, SpicePartialData};
+use near_primitives::spice::partial_data::{
+    SpiceDataBody, SpicePartialData, VerifyPartialDataError,
+};
 
 fn signed_by(signer: &str) -> SpicePartialData {
     let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
     SpicePartialData::new(
-        SpiceDataIdentifier::from(&item_id()),
-        commitment,
-        parts,
+        item_id().coded_wire_id().unwrap(),
+        SpiceDataBody::Coded { commitment, parts },
         &create_test_signer(signer),
     )
 }
@@ -22,12 +23,15 @@ fn a_sender_carries_the_key_that_verified_its_signature() {
 
     assert_eq!(sender.account_id(), &account("producer0.near"));
     assert_eq!(sender.key(), &signing_key);
-    assert_eq!(verified.sender, account("producer0.near"));
+    assert_eq!(verified.sender(), &account("producer0.near"));
 }
 
 #[test]
 fn a_signature_no_key_verifies_is_not_authenticated() {
     let keys = [create_test_signer("other.near").public_key()];
 
-    assert!(AuthenticatedSender::verify(signed_by("producer0.near"), &keys).is_none());
+    assert_matches!(
+        AuthenticatedSender::verify(signed_by("producer0.near"), &keys),
+        Err(VerifyPartialDataError::InvalidSignature)
+    );
 }

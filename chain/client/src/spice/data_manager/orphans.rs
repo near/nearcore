@@ -13,7 +13,8 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::MerklePathItem;
 use near_primitives::reed_solomon::{reed_solomon_num_data_parts, reed_solomon_part_length};
 use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataPart, SpicePartialData, SpiceVerifiedPartialData,
+    SpiceDataCommitment, SpiceDataPart, SpicePartialData, SpiceVerifiedCodedData,
+    SpiceVerifiedPartialData,
 };
 use near_primitives::types::{AccountId, BlockHeight, EpochId};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -122,7 +123,7 @@ impl OrphanPool {
         budget: u64,
         node_final_height: BlockHeight,
     ) -> ParkOutcome {
-        let block_hash = *id.block_hash();
+        let block_hash = *id.block_hash().expect("only coded data is parked");
         let key = (parked.sender.account_id().clone(), parked.commitment.clone());
         let mut seen = self
             .blocks
@@ -161,7 +162,7 @@ impl OrphanPool {
 
     /// Removes the messages parked for `id` and refunds their senders.
     pub(super) fn take(&mut self, id: &DataId) -> Vec<ParkedParts> {
-        let block_hash = id.block_hash();
+        let block_hash = id.block_hash().expect("only coded data is parked");
         let Some(block) = self.blocks.get_mut(block_hash) else {
             return Vec::new();
         };
@@ -263,7 +264,7 @@ impl SpiceDataManager {
         id: DataId,
         data: SpicePartialData,
     ) -> Result<PartsOutcome, SenderFault> {
-        if self.processed_blocks.contains_key(id.block_hash()) {
+        if self.processed_blocks.contains_key(id.block_hash().expect("only coded data is parked")) {
             match self.may_still_be_tracked(&id) {
                 Ok(true) => {}
                 Ok(false) => return Ok(PartsOutcome::NotWanted),
@@ -273,7 +274,9 @@ impl SpiceDataManager {
                 }
             }
         }
-        let header = self.chain_store.get_block_header_if_exists(id.block_hash());
+        let header = self
+            .chain_store
+            .get_block_header_if_exists(id.block_hash().expect("only coded data is parked"));
         if header.as_ref().is_some_and(|header| self.heights.expired(&id, header.height())) {
             return Ok(PartsOutcome::NotWanted);
         }
@@ -294,7 +297,7 @@ impl SpiceDataManager {
             Ok(rights) => rights,
             // The block's epoch data may not be stored yet, as during epoch sync, or at all.
             Err(err) => {
-                tracing::debug!(target: "spice_data_distribution", ?err, block_hash = %id.block_hash(), "epoch data of a block is unreadable; dropping its parts");
+                tracing::debug!(target: "spice_data_distribution", ?err, block_hash = %id.block_hash().expect("only coded data is parked"), "epoch data of a block is unreadable; dropping its parts");
                 return Ok(PartsOutcome::NotWanted);
             }
         };
@@ -305,8 +308,12 @@ impl SpiceDataManager {
                 None => Ok(PartsOutcome::NotWanted),
             };
         };
-        let (sender, SpiceVerifiedPartialData { commitment, parts, .. }) =
-            AuthenticatedSender::verify(data, &keys).ok_or(SenderFault::InvalidSignature)?;
+        let (sender, verified) = AuthenticatedSender::verify(data, &keys)?;
+        let SpiceVerifiedPartialData::Coded(SpiceVerifiedCodedData { commitment, parts, .. }) =
+            verified
+        else {
+            unreachable!("a coded id verifies only with a coded body");
+        };
         // A block off the canonical chain at or below the final head is never processed.
         if header
             .as_ref()
@@ -337,7 +344,7 @@ impl SpiceDataManager {
         sender: &AccountId,
         block_epochs: &[(EpochId, EpochId)],
     ) -> Result<Option<ParkingRights>, Error> {
-        let source_shard = id.producing_chunk().shard_id;
+        let source_shard = id.producing_chunk().expect("only coded data is parked").shard_id;
         let mut keys = Vec::new();
         let mut budget = 0;
         for (epoch_id, next_epoch_id) in block_epochs {
@@ -356,7 +363,8 @@ impl SpiceDataManager {
                 continue;
             }
             let epoch_info = self.epoch_manager.get_epoch_info(epoch_id)?;
-            let producers = producers_in_epoch(&epoch_info, &shard_layout, id)?;
+            let chunk = id.producing_chunk().expect("only coded data is parked");
+            let producers = producers_in_epoch(&epoch_info, &shard_layout, chunk)?;
             if !producers.contains(sender) {
                 continue;
             }

@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
 mod batching;
+mod code;
 mod delivery;
 mod encoded_length;
 mod lifecycle;
@@ -71,7 +72,7 @@ type WantsByProducer = BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>>;
 
 fn by_producer(requests: Vec<PullRequest>) -> WantsByProducer {
     let mut by_producer = WantsByProducer::new();
-    for PullRequest { producer, wants } in requests {
+    for PullRequest { producer, wants, .. } in requests {
         assert!(by_producer.insert(producer, wants).is_none(), "two requests to one producer");
     }
     by_producer
@@ -346,7 +347,7 @@ impl TestManager {
     }
 
     fn bound_commitment(&self, id: &DataId, producer: &AccountId) -> Option<&SpiceDataCommitment> {
-        let item = self.item(id);
+        let item = self.item(id).coded().expect("a coded item");
         let index = item
             .producer_index(producer)
             .unwrap_or_else(|| panic!("{producer} is not a producer of {id:?}"));
@@ -354,7 +355,8 @@ impl TestManager {
     }
 
     fn tracker(&self, id: &DataId, commitment: &SpiceDataCommitment) -> &CodedTracker {
-        match self.item(id).commitments().and_then(|commitments| commitments.get(commitment)) {
+        let item = self.item(id).coded().expect("a coded item");
+        match item.commitments().and_then(|commitments| commitments.get(commitment)) {
             Some(CommitmentState::Tracking(tracker)) => tracker,
             other => panic!("commitment is not tracked: {other:?}"),
         }

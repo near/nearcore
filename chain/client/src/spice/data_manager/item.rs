@@ -7,9 +7,10 @@ use near_primitives::reed_solomon::{
     ReedSolomonEncoderSerialize, ReedSolomonPartsTracker, reed_solomon_part_length,
 };
 use near_primitives::sharding::ReceiptProof;
-use near_primitives::spice::partial_data::SpiceDataCommitment;
+use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataIdentifier};
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
-use near_primitives::types::{AccountId, BlockHeight, EpochId};
+use near_primitives::stateless_validation::contract_distribution::{CodeBytes, CodeHash};
+use near_primitives::types::{AccountId, BlockHeight, EpochId, SpiceChunkId};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -33,12 +34,24 @@ pub(super) struct ItemProducer {
 
 /// An item produced by others and fetched by us.
 pub(crate) struct FetchItem {
-    /// Height of the item's block.
+    /// Height of the item's block; for contract code, of its anchor's block.
     pub(crate) height: BlockHeight,
-    /// Epoch of the item's block.
+    /// Epoch of that block.
     pub(super) epoch_id: EpochId,
-    /// Epoch after the block's. Producers may sign with their keys in either.
+    /// Epoch after that block's. Producers may sign with their keys in either.
     pub(super) next_epoch_id: EpochId,
+    pub(super) assembly: Assembly,
+}
+
+/// How an item's data is collected.
+pub(super) enum Assembly {
+    /// From erasure-coded parts, one ordinal per producer.
+    Coded(CodedAssembly),
+    /// As a whole blob from any one holder.
+    Blob(BlobAssembly),
+}
+
+pub(super) struct CodedAssembly {
     /// The item's producers, in the parts' encoding order.
     pub(super) producers: Vec<ItemProducer>,
     state: FetchState,
@@ -47,16 +60,29 @@ pub(crate) struct FetchItem {
 enum FetchState {
     /// Each commitment seen, with its state.
     Fetching(HashMap<SpiceDataCommitment, CommitmentState>),
-    /// The consumer has the item; parts are no longer taken.
-    Done,
+    /// The consumer has the item; parts are no longer taken. Holds the commitment that decoded,
+    /// if this node decoded one.
+    Done(Option<SpiceDataCommitment>),
 }
 
 #[derive(Debug)]
 pub(super) enum CommitmentState {
     /// Collecting parts toward a decode.
     Tracking(CodedTracker),
-    /// Decoded, to data or to garbage. Nothing more can arrive under it.
-    Settled,
+    /// Decoded to the item's data. Nothing more can arrive under it.
+    Decoded,
+    /// Decoded to garbage. Nothing more can arrive under it.
+    Garbage,
+}
+
+/// Contract code, fetched whole from a holder.
+pub(super) struct BlobAssembly {
+    /// The chunk the item belongs to: the highest chunk known to need the code.
+    pub(super) anchor: SpiceChunkId,
+    /// The producers known to have the code, each with the chunk it executed that accessed it.
+    pub(super) holders: HashMap<AccountId, SpiceChunkId>,
+    /// Senders of bytes that do not hash to the item's code hash. Never asked again.
+    bad_senders: HashSet<AccountId>,
 }
 
 impl FetchItem {
@@ -70,29 +96,148 @@ impl FetchItem {
             .into_iter()
             .map(|account_id| ItemProducer { account_id, commitment: None })
             .collect();
-        Self {
-            height,
-            epoch_id,
-            next_epoch_id,
+        let assembly = Assembly::Coded(CodedAssembly {
             producers,
             state: FetchState::Fetching(HashMap::new()),
+        });
+        Self { height, epoch_id, next_epoch_id, assembly }
+    }
+
+    /// A contract code item anchored at `anchor`, whose block is at `height` in `epoch_id`.
+    pub(super) fn new_blob(
+        height: BlockHeight,
+        epoch_id: EpochId,
+        next_epoch_id: EpochId,
+        anchor: SpiceChunkId,
+    ) -> Self {
+        let assembly = Assembly::Blob(BlobAssembly {
+            anchor,
+            holders: HashMap::new(),
+            bad_senders: HashSet::new(),
+        });
+        Self { height, epoch_id, next_epoch_id, assembly }
+    }
+
+    /// The chunk the item belongs to: `id`'s producing chunk, or a blob's anchor.
+    pub(super) fn chunk<'a>(&'a self, id: &'a DataId) -> &'a SpiceChunkId {
+        match &self.assembly {
+            Assembly::Coded(_) => id.producing_chunk().expect("a coded item has a producing chunk"),
+            Assembly::Blob(blob) => &blob.anchor,
         }
     }
 
-    /// Drops the commitments; later parts are answered with `AlreadySettled`.
+    pub(super) fn coded(&self) -> Option<&CodedAssembly> {
+        match &self.assembly {
+            Assembly::Coded(coded) => Some(coded),
+            Assembly::Blob(_) => None,
+        }
+    }
+
+    pub(super) fn coded_mut(&mut self) -> Option<&mut CodedAssembly> {
+        match &mut self.assembly {
+            Assembly::Coded(coded) => Some(coded),
+            Assembly::Blob(_) => None,
+        }
+    }
+
+    pub(super) fn blob(&self) -> Option<&BlobAssembly> {
+        match &self.assembly {
+            Assembly::Blob(blob) => Some(blob),
+            Assembly::Coded(_) => None,
+        }
+    }
+
+    pub(super) fn blob_mut(&mut self) -> Option<&mut BlobAssembly> {
+        match &mut self.assembly {
+            Assembly::Blob(blob) => Some(blob),
+            Assembly::Coded(_) => None,
+        }
+    }
+
+    /// Drops the commitments, keeping the one that decoded; later parts are answered with
+    /// `AlreadySettled`. A blob is never done: it is removed on delivery.
     pub(super) fn mark_done(&mut self) {
-        self.state = FetchState::Done;
+        if let Assembly::Coded(coded) = &mut self.assembly {
+            coded.mark_done();
+        }
     }
 
     pub(super) fn is_done(&self) -> bool {
-        matches!(self.state, FetchState::Done)
+        self.coded().is_some_and(CodedAssembly::is_done)
+    }
+
+    /// Each source pool with the ordinals to ask it for: for a coded item, the producers bound to
+    /// each commitment still collecting parts, with its missing ordinals; for a blob, the holders
+    /// not known to send bad bytes, with `{0}`, while any is known.
+    pub(super) fn pools(&self) -> Vec<(Vec<&AccountId>, Vec<u64>)> {
+        match &self.assembly {
+            Assembly::Coded(coded) => coded
+                .live_pools()
+                .map(|(pool, tracker)| (pool, tracker.missing_ordinals()))
+                .collect(),
+            Assembly::Blob(blob) => {
+                let pool: Vec<&AccountId> = blob.sources().collect();
+                if pool.is_empty() { Vec::new() } else { vec![(pool, vec![0])] }
+            }
+        }
+    }
+
+    /// Producers not bound to any commitment, each with its own ordinal. None for a blob, whose
+    /// sources own no part of their own.
+    pub(super) fn unbound_producers(&self) -> Vec<(u64, &AccountId)> {
+        self.coded().map(|coded| coded.unbound_producers().collect()).unwrap_or_default()
+    }
+
+    /// The id a request for `id` to `target` carries: for a blob, the chunk `target` is known to
+    /// have executed.
+    pub(super) fn wire_id(&self, id: &DataId, target: &AccountId) -> SpiceDataIdentifier {
+        match (&self.assembly, id) {
+            (Assembly::Blob(blob), DataId::ContractCode(code_hash)) => {
+                let chunk = blob.holders.get(target).expect("a blob is pulled from its holders");
+                SpiceDataIdentifier::ContractCode {
+                    block_hash: chunk.block_hash,
+                    shard_id: chunk.shard_id,
+                    code_hash: code_hash.clone(),
+                }
+            }
+            _ => id.coded_wire_id().expect("a coded item has a coded id"),
+        }
+    }
+}
+
+impl CodedAssembly {
+    fn mark_done(&mut self) {
+        let decoded = match &self.state {
+            FetchState::Fetching(commitments) => commitments
+                .iter()
+                .find(|(_, state)| matches!(state, CommitmentState::Decoded))
+                .map(|(commitment, _)| commitment.clone()),
+            FetchState::Done(decoded) => decoded.clone(),
+        };
+        self.state = FetchState::Done(decoded);
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(self.state, FetchState::Done(_))
+    }
+
+    /// The producers bound to the commitment this node decoded; none until one decodes.
+    pub(super) fn decoded_contributors(&self) -> HashSet<&AccountId> {
+        let decoded = match &self.state {
+            FetchState::Fetching(commitments) => commitments
+                .iter()
+                .find(|(_, state)| matches!(state, CommitmentState::Decoded))
+                .map(|(commitment, _)| commitment),
+            FetchState::Done(decoded) => decoded.as_ref(),
+        };
+        decoded.map(|commitment| self.contributors(commitment)).unwrap_or_default()
     }
 
     /// Each commitment seen, with its state; `None` once the item is done.
     pub(super) fn commitments(&self) -> Option<&HashMap<SpiceDataCommitment, CommitmentState>> {
         match &self.state {
             FetchState::Fetching(commitments) => Some(commitments),
-            FetchState::Done => None,
+            FetchState::Done(_) => None,
         }
     }
 
@@ -102,7 +247,7 @@ impl FetchItem {
             CommitmentState::Tracking(tracker) => {
                 Some((self.contributors(commitment).into_iter().collect(), tracker))
             }
-            CommitmentState::Settled => None,
+            CommitmentState::Decoded | CommitmentState::Garbage => None,
         })
     }
 
@@ -150,7 +295,10 @@ impl FetchItem {
         }
         *bound = Some(commitment.clone());
 
-        if matches!(commitments.get(&commitment), Some(CommitmentState::Settled)) {
+        if matches!(
+            commitments.get(&commitment),
+            Some(CommitmentState::Decoded | CommitmentState::Garbage)
+        ) {
             return PartInsertResult::AlreadySettled;
         }
         let encoded_length =
@@ -170,8 +318,11 @@ impl FetchItem {
             tracker.insert_part(id, &commitment, ordinal, part)
         };
         match &result {
-            PartInsertResult::Decoded(_) | PartInsertResult::Garbage(_) => {
-                commitments.insert(commitment.clone(), CommitmentState::Settled);
+            PartInsertResult::Decoded(_) => {
+                commitments.insert(commitment.clone(), CommitmentState::Decoded);
+            }
+            PartInsertResult::Garbage(_) => {
+                commitments.insert(commitment.clone(), CommitmentState::Garbage);
             }
             PartInsertResult::Accepted
             | PartInsertResult::Duplicate
@@ -185,6 +336,48 @@ impl FetchItem {
         result
     }
 }
+
+impl BlobAssembly {
+    /// The holders not known to send bad bytes.
+    fn sources(&self) -> impl Iterator<Item = &AccountId> {
+        self.holders.keys().filter(|holder| !self.bad_senders.contains(*holder))
+    }
+
+    /// Adds `holders`, each known to have executed `chunk`. An existing holder keeps its chunk.
+    pub(super) fn add_holders<'a>(
+        &mut self,
+        holders: impl IntoIterator<Item = &'a AccountId>,
+        chunk: &SpiceChunkId,
+    ) {
+        for holder in holders {
+            self.holders.entry(holder.clone()).or_insert_with(|| chunk.clone());
+        }
+    }
+
+    /// Delivers `bytes` as the code of `code_hash` if they hash to it. Otherwise records `sender`
+    /// as a sender of bad bytes and leaves the item otherwise untouched.
+    pub(super) fn insert_blob(
+        &mut self,
+        code_hash: &CodeHash,
+        sender: &AccountId,
+        bytes: Box<[u8]>,
+    ) -> Result<Decoded, BadCodeBytes> {
+        if hash(&bytes) != code_hash.0 {
+            self.bad_senders.insert(sender.clone());
+            return Err(BadCodeBytes);
+        }
+        Ok(Decoded::ContractCode(code_hash.clone(), CodeBytes(bytes.into())))
+    }
+
+    #[cfg(test)]
+    pub(super) fn bad_senders(&self) -> &HashSet<AccountId> {
+        &self.bad_senders
+    }
+}
+
+/// The bytes do not hash to the code hash they were sent for.
+#[derive(Debug)]
+pub(super) struct BadCodeBytes;
 
 /// A coded part whose merkle proof was verified against its commitment's root;
 /// [`Self::verify`] is the only way to construct one.
