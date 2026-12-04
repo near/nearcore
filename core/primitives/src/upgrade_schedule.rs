@@ -66,8 +66,8 @@ impl ProtocolUpgradeVotingSchedule {
     ///
     /// It will first check if the NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE is set
     /// in the environment and if so this override will be used as schedule.
-    /// This should only be used in tests that run neard as a separate process,
-    /// in particular in tests that in some way test neard upgrades.
+    /// Only tests that run neard as a separate process should set that env var,
+    /// in particular tests that in some way test neard upgrades.
     ///
     /// Otherwise it will use the provided schedule.
     pub fn new_from_env_or_schedule(
