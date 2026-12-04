@@ -212,12 +212,17 @@ pub fn throttle_header_sync(
     });
 }
 
-/// Runs node 0 past the genesis epoch, so lookups by the sync block's epoch use a real epoch id,
-/// then until the head's epoch has a sync hash, and returns it.
+/// Runs node 0 until its head's epoch has a sync hash, and returns it. Waits past the genesis
+/// epoch, so lookups by the sync block's epoch use a real epoch id.
 pub fn await_sync_hash(env: &mut TestLoopEnv) -> CryptoHash {
-    env.node_runner(0).run_until_new_epoch();
     env.node_runner(0).run_until(
-        |node| node.client().chain.get_sync_hash(&node.head().last_block_hash).unwrap().is_some(),
+        |node| {
+            let tip = node.head();
+            if tip.epoch_id == Default::default() {
+                return false;
+            }
+            node.client().chain.get_sync_hash(&tip.last_block_hash).unwrap().is_some()
+        },
         Duration::seconds(20),
     );
     let node = env.node(0);
