@@ -192,6 +192,18 @@ enum ProcessPartialEncodedChunkResult {
     DecodeFailed,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ProcessChunkForwardResult {
+    /// The forward is not within the horizon of the chain head and was dropped.
+    OutsideHorizon,
+    /// The chunk header is not known yet. The forward was cached.
+    CachedWithoutHeader,
+    /// The prev block is not known yet. The forward was cached.
+    CachedWithoutPrevBlock,
+    /// The forward parts were processed with the known chunk header.
+    Processed,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ChunkRequestInfo {
     height: BlockHeight,
@@ -1395,12 +1407,12 @@ impl ShardsManagerActor {
         &mut self,
         forward: PartialEncodedChunkForwardMsg,
         me: Option<&AccountId>,
-    ) -> Result<(), Error> {
+    ) -> Result<ProcessChunkForwardResult, Error> {
         let chunk_requested =
             self.requested_partial_encoded_chunks.contains_key(&forward.chunk_hash);
         if !chunk_requested && !self.encoded_chunks.height_within_horizon(forward.height_created) {
             metrics::PARTIAL_ENCODED_CHUNK_OUTSIDE_HORIZON.inc();
-            return Ok(());
+            return Ok(ProcessChunkForwardResult::OutsideHorizon);
         }
 
         let num_total_parts = self.epoch_manager.num_total_parts();
@@ -1416,7 +1428,8 @@ impl ShardsManagerActor {
                 // to be used after we get the header.
                 self.insert_forwarded_chunk(forward);
                 metrics::PARTIAL_ENCODED_CHUNK_FORWARD_CACHED_WITHOUT_HEADER.inc();
-                return Ok(()); // a normal and expected case, not error
+                // A normal and expected case, not an error.
+                return Ok(ProcessChunkForwardResult::CachedWithoutHeader);
             }
             Err(Error::ChainError(chain_error)) => {
                 match chain_error {
@@ -1425,7 +1438,8 @@ impl ShardsManagerActor {
                         // cache the forward for later validation.
                         self.insert_forwarded_chunk(forward);
                         metrics::PARTIAL_ENCODED_CHUNK_FORWARD_CACHED_WITHOUT_PREV_BLOCK.inc();
-                        return Ok(()); // a normal and expected case, not error
+                        // A normal and expected case, not an error.
+                        return Ok(ProcessChunkForwardResult::CachedWithoutPrevBlock);
                     }
                     // Some other error occurred, we don't know how to handle it
                     _ => Err(Error::ChainError(chain_error)),
@@ -1440,7 +1454,7 @@ impl ShardsManagerActor {
             prev_outgoing_receipts: Vec::new(),
         });
         self.process_partial_encoded_chunk(MaybeValidated::from_validated(partial_chunk), me)?;
-        Ok(())
+        Ok(ProcessChunkForwardResult::Processed)
     }
 
     /// Preliminary chunk header validation. Checks shard_id and protocol_version
@@ -3916,14 +3930,11 @@ mod test {
         );
         let chunk_hash = forward.chunk_hash.clone();
 
-        let metric_before =
-            metrics::PARTIAL_ENCODED_CHUNK_FORWARD_CACHED_WITHOUT_PREV_BLOCK.get() as u64;
-
         // The forward should be accepted (Ok) and cached, not rejected.
-        assert!(
+        assert_matches!(
             shards_manager
-                .process_partial_encoded_chunk_forward(forward, Some(&fixture.mock_shard_tracker))
-                .is_ok(),
+                .process_partial_encoded_chunk_forward(forward, Some(&fixture.mock_shard_tracker)),
+            Ok(ProcessChunkForwardResult::CachedWithoutPrevBlock),
             "forward should be cached, not rejected"
         );
 
@@ -3931,11 +3942,6 @@ mod test {
         assert!(
             shards_manager.chunk_forwards_cache.peek(&chunk_hash).is_some(),
             "forward should be in chunk_forwards_cache"
-        );
-        assert!(
-            metrics::PARTIAL_ENCODED_CHUNK_FORWARD_CACHED_WITHOUT_PREV_BLOCK.get() as u64
-                > metric_before,
-            "PARTIAL_ENCODED_CHUNK_FORWARD_CACHED_WITHOUT_PREV_BLOCK metric should increment"
         );
     }
 
