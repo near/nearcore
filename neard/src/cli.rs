@@ -21,6 +21,7 @@ use near_o11y::{
 use near_ping::PingCommand;
 use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::compute_root_from_path;
+use near_primitives::shard_layout::ShardLayout;
 use near_primitives::types::{Gas, NumSeats, NumShards, ProtocolVersion, ShardId};
 use near_replay_archive_tool::ReplayArchiveCommand;
 use near_replay_tool::ReplayCommand;
@@ -94,7 +95,7 @@ impl NeardCmd {
 
         match neard_cmd.subcmd {
             NeardSubCommand::Init(cmd) => cmd.run(&home_dir)?,
-            NeardSubCommand::Localnet(cmd) => cmd.run(&home_dir),
+            NeardSubCommand::Localnet(cmd) => cmd.run(&home_dir)?,
             NeardSubCommand::Run(cmd) => cmd.run(
                 &home_dir,
                 genesis_validation,
@@ -766,23 +767,43 @@ pub(super) struct LocalnetCmd {
 }
 
 impl LocalnetCmd {
-    fn parse_tracked_shards(tracked_shards: &str) -> TrackedShardsConfig {
-        if tracked_shards.to_lowercase() == "all" {
-            return TrackedShardsConfig::AllShards;
+    /// Parses the `--tracked-shards` value: `all`, `none`, or a comma separated list of shard
+    /// ids from the localnet's shard layout.
+    fn parse_tracked_shards(
+        tracked_shards: &str,
+        shard_layout: &ShardLayout,
+    ) -> anyhow::Result<TrackedShardsConfig> {
+        if tracked_shards.eq_ignore_ascii_case("all") {
+            return Ok(TrackedShardsConfig::AllShards);
         }
-        if tracked_shards.to_lowercase() == "none" {
-            return TrackedShardsConfig::NoShards;
+        if tracked_shards.eq_ignore_ascii_case("none") {
+            return Ok(TrackedShardsConfig::NoShards);
         }
-        let _tracked_shards = tracked_shards.split(',').map(|shard_id| {
-            let shard_id = shard_id.parse::<ShardId>().expect("Shard id must be an integer");
-            ShardUId::new(0, shard_id)
-        });
-        // TODO(cloud_archival): When `TrackedShardsConfig::Shards` is added, use it here together with `tracked_shards`.
-        TrackedShardsConfig::AllShards
+        let mut shard_uids = Vec::new();
+        for shard_id in tracked_shards.split(',') {
+            let shard_id = shard_id.trim();
+            let shard_id: ShardId = shard_id.parse().with_context(|| {
+                format!("invalid shard id {shard_id:?} in --tracked-shards {tracked_shards:?}")
+            })?;
+            if !shard_layout.shard_ids().any(|id| id == shard_id) {
+                let mut valid_shard_ids: Vec<ShardId> = shard_layout.shard_ids().collect();
+                valid_shard_ids.sort();
+                anyhow::bail!(
+                    "shard id {shard_id} in --tracked-shards is not in the localnet shard layout, valid shard ids: {valid_shard_ids:?}"
+                );
+            }
+            let shard_uid = ShardUId::from_shard_id_and_layout(shard_id, shard_layout);
+            if !shard_uids.contains(&shard_uid) {
+                shard_uids.push(shard_uid);
+            }
+        }
+        Ok(TrackedShardsConfig::Shards(shard_uids))
     }
 
-    pub(super) fn run(self, home_dir: &Path) {
-        let tracked_shards_config = Self::parse_tracked_shards(&self.tracked_shards);
+    pub(super) fn run(self, home_dir: &Path) -> anyhow::Result<()> {
+        let shard_layout = nearcore::config::localnet_shard_layout(self.shards);
+        let tracked_shards_config =
+            Self::parse_tracked_shards(&self.tracked_shards, &shard_layout)?;
         nearcore::config::init_localnet_configs(
             home_dir,
             self.shards,
@@ -793,6 +814,7 @@ impl LocalnetCmd {
             &self.prefix,
             tracked_shards_config,
         );
+        Ok(())
     }
 }
 
@@ -1048,7 +1070,10 @@ fn check_kernel_params() {
 
 #[cfg(test)]
 mod tests {
-    use super::{CryptoHash, NeardCmd, NeardSubCommand, VerifyProofError, VerifyProofSubCommand};
+    use super::{
+        CryptoHash, LocalnetCmd, NeardCmd, NeardSubCommand, ShardId, ShardUId, TrackedShardsConfig,
+        VerifyProofError, VerifyProofSubCommand,
+    };
     use clap::Parser;
     use std::str::FromStr;
 
@@ -1103,5 +1128,30 @@ mod tests {
             .unwrap_err(),
             VerifyProofError::InvalidOutcomeRootProof
         );
+    }
+
+    #[test]
+    fn localnet_parse_tracked_shards() {
+        let shard_layout = nearcore::config::localnet_shard_layout(2);
+        let parse = |value: &str| LocalnetCmd::parse_tracked_shards(value, &shard_layout);
+        let shard_uid =
+            |id: u64| ShardUId::from_shard_id_and_layout(ShardId::new(id), &shard_layout);
+
+        assert_eq!(
+            parse("0,1").unwrap(),
+            TrackedShardsConfig::Shards(vec![shard_uid(0), shard_uid(1)])
+        );
+        assert_eq!(parse(" 1 ").unwrap(), TrackedShardsConfig::Shards(vec![shard_uid(1)]));
+        assert_eq!(parse("1,1").unwrap(), TrackedShardsConfig::Shards(vec![shard_uid(1)]));
+        assert_eq!(parse("all").unwrap(), TrackedShardsConfig::AllShards);
+        assert_eq!(parse("ALL").unwrap(), TrackedShardsConfig::AllShards);
+        assert_eq!(parse("none").unwrap(), TrackedShardsConfig::NoShards);
+
+        let err = parse("a,b").unwrap_err().to_string();
+        assert!(err.contains("invalid shard id \"a\""), "{err}");
+        assert!(parse("0,").is_err());
+        assert!(parse("").is_err());
+        let err = parse("2").unwrap_err().to_string();
+        assert!(err.contains("not in the localnet shard layout"), "{err}");
     }
 }
