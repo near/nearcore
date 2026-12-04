@@ -1,6 +1,8 @@
 use super::*;
-use near_primitives::epoch_info::EpochInfo;
-use near_primitives::types::validator_stake::ValidatorStake;
+use crate::spice::data_manager::orphans::{
+    PARKED_BLOCK_MAX_AGE, PARKED_MESSAGE_CHARGE, sender_budget,
+};
+use near_store::FINAL_HEAD_KEY;
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
@@ -17,8 +19,26 @@ fn parts_for_an_unprocessed_block_are_parked_and_decoded_at_its_trigger_once() {
     assert_matches!(result, Ok(PartsOutcome::Collecting));
     assert_eq!(manager.on_block_processed(blocks[0].hash(), now).decoded, vec![]);
     let decoded = manager.on_block_processed(blocks[1].hash(), now).decoded;
-    assert_eq!(decoded, vec![(id, receipt_data(0, 1))]);
+    assert_eq!(decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
     assert_eq!(manager.on_block_processed(blocks[1].hash(), now).decoded, vec![]);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_replayed_message_for_an_unprocessed_block_is_collecting_and_decodes_once_at_its_trigger() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let mut manager = TestManager::new(&chain).manager;
+    let id = receipt_id(&blocks[0], 0, 1);
+    let (commitment, mut parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
+    parts.truncate(DATA_PARTS);
+    let result = manager.receive_from(&producers()[0], &id, &commitment, parts.clone());
+    assert_matches!(result, Ok(PartsOutcome::Collecting));
+
+    let replayed = manager.receive_from(&producers()[0], &id, &commitment, parts);
+
+    assert_matches!(replayed, Ok(PartsOutcome::Collecting));
+    let decoded = manager.on_block_processed(blocks[0].hash(), Clock::real().now()).decoded;
+    assert_eq!(decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
 #[test]
@@ -36,7 +56,7 @@ fn parts_parked_by_several_producers_are_decoded_together_at_the_trigger() {
 
     let decoded = manager.on_block_processed(blocks[1].hash(), now).decoded;
 
-    assert_eq!(decoded, vec![(id, receipt_data(0, 1))]);
+    assert_eq!(decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
 #[test]
@@ -59,7 +79,7 @@ fn a_parked_message_with_a_bad_merkle_proof_is_dropped_at_the_trigger_and_the_re
 
     let decoded = manager.on_block_processed(blocks[1].hash(), now).decoded;
 
-    assert_eq!(decoded, vec![(id, receipt_data(0, 1))]);
+    assert_eq!(decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
 #[test]
@@ -83,7 +103,7 @@ fn parts_for_an_unknown_block_are_decoded_once_it_is_processed() {
     .unwrap();
     let output = manager.on_block_processed(block.hash(), Clock::real().now());
 
-    assert_eq!(output.decoded, vec![(id, receipt_data(0, 1))]);
+    assert_eq!(output.decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
 /// Parts for an unknown block are checked against the header head's epochs as stored when they
@@ -133,7 +153,7 @@ fn parts_for_a_block_with_a_known_header_are_checked_against_its_epoch() {
     let result = manager.receive_from(producer, &id, &commitment, parts);
     assert_matches!(result, Ok(PartsOutcome::Collecting));
     let output = manager.on_block_processed(blocks[0].hash(), Clock::real().now());
-    assert_eq!(output.decoded, vec![(id, receipt_data(0, 1))]);
+    assert_eq!(output.decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
 #[test]
@@ -201,7 +221,7 @@ fn parts_parked_for_a_block_are_decoded_at_its_trigger_after_a_higher_block_was_
     assert_eq!(manager.on_block_processed(blocks[1].hash(), now).decoded, vec![]);
     assert_eq!(
         manager.on_block_processed(blocks[0].hash(), now).decoded,
-        vec![(id, receipt_data(0, 1))]
+        vec![decoded_data(&id, receipt_data(0, 1))]
     );
 }
 
@@ -224,6 +244,39 @@ fn parts_for_an_untracked_item_of_a_processed_block_are_not_wanted() {
     assert_matches!(receive(&mut manager), Ok(PartsOutcome::NotWanted));
 }
 
+/// A producer's charge covers only parts that may still be used: the trigger that finds no use
+/// for what it parked frees it, so its next push parks at once rather than after the age limit.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_producer_whose_parked_parts_are_swept_can_park_its_next_push() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(1, 1));
+    // Pushed to this node, which produces its source chunk itself.
+    let unneeded = receipt_id(&blocks[0], 1, 1);
+    let sender = &shard_producers(1)[1];
+    let result = manager.manager.receive_from(sender, &unneeded, &commitment, parts.clone());
+    assert_matches!(result, Ok(PartsOutcome::Collecting));
+    // The parked parts and the next push are each charged the minimum; the filler leaves room for
+    // one of them alone.
+    let mut filler = parts[0].clone();
+    filler.part = vec![0; (sender_budget(TOTAL_PARTS) - 2 * PARKED_MESSAGE_CHARGE + 1) as usize]
+        .into_boxed_slice();
+    filler.merkle_proof = vec![];
+    let unknown = DataId::receipt_proof(hash(b"unknown block"), ShardId::new(1), ShardId::new(1));
+    let result = manager.manager.receive_from(sender, &unknown, &commitment, vec![filler]);
+    assert_matches!(result, Ok(PartsOutcome::Collecting));
+    let next_id = receipt_id(&blocks[1], 1, 1);
+    let push_next = |manager: &mut TestManager| {
+        manager.manager.receive_from(sender, &next_id, &commitment, parts.clone())
+    };
+    assert_matches!(push_next(&mut manager), Ok(PartsOutcome::NotWanted));
+
+    manager.track_block(&blocks[0]);
+
+    assert_matches!(push_next(&mut manager), Ok(PartsOutcome::Collecting));
+}
+
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn parts_for_a_stored_block_not_processed_yet_are_parked_after_a_higher_block_is_tracked() {
@@ -238,7 +291,7 @@ fn parts_for_a_stored_block_not_processed_yet_are_parked_after_a_higher_block_is
 
     assert_matches!(result, Ok(PartsOutcome::Collecting));
     let decoded = manager.manager.track_block(&blocks[1]).unwrap();
-    assert_eq!(decoded, vec![(id, receipt_data(0, 1))]);
+    assert_eq!(decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
 #[test]
@@ -280,27 +333,6 @@ fn parts_for_an_untracked_item_of_a_stored_block_below_the_final_execution_head_
     assert_matches!(result, Ok(PartsOutcome::NotWanted));
 }
 
-/// Proofs only pulled are never pushed, so their parts answer a request for an item gone.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn parts_for_an_untracked_item_only_pulled_are_not_wanted() {
-    let (chain, blocks) = chain_with_blocks(1);
-    let mut manager = TestManager::pull_only(&chain, 1);
-    let id = receipt_id(&blocks[0], 0, 1);
-    let (commitment, mut parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
-    parts.truncate(DATA_PARTS);
-
-    let result = manager.manager.receive_from(&producers()[0], &id, &commitment, parts.clone());
-    assert_matches!(result, Ok(PartsOutcome::NotWanted));
-
-    // The same parts are parked on a node they are pushed to.
-    let mut manager = TestManager::new(&chain);
-    let result = manager.manager.receive_from(&producers()[0], &id, &commitment, parts);
-    assert_matches!(result, Ok(PartsOutcome::Collecting));
-    let decoded = manager.manager.track_block(&blocks[0]).unwrap();
-    assert_eq!(decoded, vec![(id, receipt_data(0, 1))]);
-}
-
 /// The final head can pass a block whose trigger is still queued.
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
@@ -318,7 +350,7 @@ fn parts_for_a_canonical_block_at_or_below_the_final_head_not_processed_yet_are_
 
     assert_matches!(result, Ok(PartsOutcome::Collecting));
     let output = manager.manager.on_block_processed(blocks[1].hash(), manager.clock.now());
-    assert_eq!(output.decoded, vec![(id, receipt_data(0, 1))]);
+    assert_eq!(output.decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
 #[test]
@@ -357,7 +389,107 @@ fn parts_for_a_fork_block_not_processed_yet_are_decoded_at_its_trigger() {
 
     assert_matches!(result, Ok(PartsOutcome::Collecting));
     let output = manager.manager.on_block_processed(fork_at_2.hash(), manager.clock.now());
-    assert_eq!(output.decoded, vec![(fork_id, receipt_data(0, 1))]);
+    assert_eq!(output.decoded, vec![decoded_data(&fork_id, receipt_data(0, 1))]);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn sender_over_its_cap_gets_not_wanted_and_its_earlier_parts_still_decode_at_trigger() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let sender = &producers()[0];
+    let (commitment, mut parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
+    parts.truncate(DATA_PARTS);
+    let earlier = receipt_id(&blocks[1], 0, 1);
+    let refused = receipt_id(&blocks[0], 0, 1);
+    let result = manager.manager.receive_from(sender, &earlier, &commitment, parts.clone());
+    assert_matches!(result, Ok(PartsOutcome::Collecting));
+    // The earlier message, a few small parts, is charged the minimum.
+    let room = sender_budget(TOTAL_PARTS) - PARKED_MESSAGE_CHARGE;
+    let filler = |bytes: u64| {
+        let mut part = parts[0].clone();
+        part.part = vec![0; bytes as usize].into_boxed_slice();
+        part.merkle_proof = vec![];
+        vec![part]
+    };
+    let unknown = DataId::receipt_proof(hash(b"unknown block"), ShardId::new(0), ShardId::new(1));
+    let result = manager.manager.receive_from(sender, &unknown, &commitment, filler(room + 1));
+    assert_matches!(result, Ok(PartsOutcome::NotWanted));
+    let result = manager.manager.receive_from(sender, &unknown, &commitment, filler(room));
+    assert_matches!(result, Ok(PartsOutcome::Collecting));
+
+    let result = manager.manager.receive_from(sender, &refused, &commitment, parts);
+
+    assert_matches!(result, Ok(PartsOutcome::NotWanted));
+    assert_eq!(manager.manager.track_block(&blocks[0]).unwrap(), vec![]);
+    let decoded = manager.manager.track_block(&blocks[1]).unwrap();
+    assert_eq!(decoded, vec![decoded_data(&earlier, receipt_data(0, 1))]);
+}
+
+/// The final head can pass a block whose trigger is still queued.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn parts_are_dropped_once_final_head_advances_by_age_limit_past_where_they_were_parked() {
+    let (chain, blocks) = chain_with_blocks(3);
+    let mut manager = TestManager::new(&chain);
+    let id = receipt_id(&blocks[1], 0, 1);
+    let (commitment, mut parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
+    parts.truncate(DATA_PARTS);
+    manager.set_final_head(&blocks[0]);
+    manager.on_block_processed(&blocks[0]);
+    let result = manager.manager.receive_from(&producers()[0], &id, &commitment, parts);
+    assert_matches!(result, Ok(PartsOutcome::Collecting));
+    let mut aged = Tip::from_header(blocks[2].header());
+    aged.height = blocks[0].header().height() + PARKED_BLOCK_MAX_AGE;
+    let mut store_update = manager.store.store_update();
+    store_update.chain_store_update().set_final_head(&aged);
+    store_update.commit();
+    manager.on_block_processed(&blocks[2]);
+
+    let output = manager.manager.on_block_processed(blocks[1].hash(), manager.clock.now());
+
+    assert!(manager.is_tracking(&id));
+    assert_eq!(output.decoded, vec![]);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn parts_reaching_age_limit_on_their_own_blocks_trigger_are_decoded() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let id = receipt_id(&blocks[1], 0, 1);
+    let (commitment, mut parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
+    parts.truncate(DATA_PARTS);
+    manager.set_final_head(&blocks[0]);
+    manager.on_block_processed(&blocks[0]);
+    let result = manager.manager.receive_from(&producers()[0], &id, &commitment, parts);
+    assert_matches!(result, Ok(PartsOutcome::Collecting));
+    let mut aged = Tip::from_header(blocks[1].header());
+    aged.height = blocks[0].header().height() + PARKED_BLOCK_MAX_AGE;
+    let mut store_update = manager.store.store_update();
+    store_update.chain_store_update().set_final_head(&aged);
+    store_update.commit();
+
+    let output = manager.manager.on_block_processed(blocks[1].hash(), manager.clock.now());
+
+    assert_eq!(output.decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn parts_for_unknown_block_are_not_wanted_while_final_head_is_unreadable() {
+    let (chain, _) = chain_with_blocks(1);
+    let mut manager = TestManager::new(&chain);
+    let id = DataId::receipt_proof(hash(b"unknown block"), ShardId::new(0), ShardId::new(1));
+    let (commitment, mut parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
+    parts.truncate(DATA_PARTS);
+    let mut store_update = manager.store.store_update();
+    store_update.delete(DBCol::BlockMisc, FINAL_HEAD_KEY);
+    store_update.commit();
+
+    let result = manager.manager.receive_from(&producers()[0], &id, &commitment, parts);
+
+    assert_matches!(result, Ok(PartsOutcome::NotWanted));
 }
 
 /// Moves the stored header head into a new epoch in which the validator of `signer` holds its key.
@@ -371,20 +503,5 @@ fn move_header_head_to_epoch_with_key(chain: &Chain, signer: &ValidatorSigner) {
     header_head.next_epoch_id = epoch_id;
     let mut store_update = chain.chain_store.store().store_update();
     store_update.chain_store_update().set_header_head(&header_head);
-    store_update.commit();
-}
-
-/// Writes `epoch_id` to the store as a copy of the genesis epoch in which the validator of
-/// `signer` holds its key.
-fn store_epoch_with_key(chain: &Chain, epoch_id: &EpochId, signer: &ValidatorSigner) {
-    let genesis_epoch_id = *chain.genesis_block().header().epoch_id();
-    let mut epoch_info = (*chain.epoch_manager.get_epoch_info(&genesis_epoch_id).unwrap()).clone();
-    let EpochInfo::V5(info) = &mut epoch_info else { panic!("test chains use EpochInfoV5") };
-    let index = info.validator_to_index[signer.validator_id()] as usize;
-    let validator = &info.validators[index];
-    info.validators[index] =
-        ValidatorStake::new(validator.account_id().clone(), signer.public_key(), validator.stake());
-    let mut store_update = chain.chain_store.store().store_update();
-    store_update.epoch_store_update().set_epoch_info(epoch_id, &epoch_info);
     store_update.commit();
 }

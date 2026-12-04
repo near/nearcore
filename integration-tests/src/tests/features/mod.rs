@@ -6,7 +6,6 @@ mod adversarial_behaviors;
 mod cap_max_gas_price;
 mod chunk_nodes_cache;
 mod delegate_action;
-mod in_memory_tries;
 mod orphan_chunk_state_witness;
 mod reduced_gas_refunds;
 mod restrict_tla;

@@ -315,7 +315,7 @@ impl GenesisBuilder {
         let head = Tip::from_header(genesis.header());
         store_update.save_head(&head).unwrap();
         store_update.save_final_head(&head);
-        store_update.commit().unwrap();
+        store_update.commit();
 
         Ok(())
     }

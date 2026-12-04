@@ -701,12 +701,14 @@ impl ViewClientActor {
                 .map_err(|err| TxStatusError::InternalError(err.to_string()))?;
         // Check if we are tracking this shard.
         if self.shard_tracker.cares_about_shard(&head.prev_block_hash, target_shard_id) {
-            match self.chain.get_partial_transaction_result_option(&tx_hash) {
+            match self.chain.chain_store().get_partial_transaction_result_option(&tx_hash) {
                 Ok(Some(tx_result)) => {
                     let status = self.get_tx_execution_status(&tx_result)?;
                     let res = if fetch_receipt {
-                        let final_result =
-                            self.chain.get_transaction_result_with_receipt(tx_result)?;
+                        let final_result = self
+                            .chain
+                            .chain_store()
+                            .get_transaction_result_with_receipt(tx_result)?;
                         FinalExecutionOutcomeViewEnum::FinalExecutionOutcomeWithReceipt(
                             final_result,
                         )
@@ -724,7 +726,7 @@ impl ViewClientActor {
                 // The transaction is not in this node's store at all.
                 Err(near_chain::Error::DBNotFoundErr(_)) => Ok(TxStatusOutcome::NotObserved),
                 Err(err) => {
-                    tracing::warn!(target: "client", ?err, "error trying to get transaction result");
+                    tracing::error!(target: "client", ?err, "error trying to get transaction result");
                     Err(err.into())
                 }
             }
@@ -765,7 +767,7 @@ impl ViewClientActor {
 
 impl Handler<Query, Result<QueryResponse, QueryError>> for ViewClientActor {
     fn handle(&mut self, msg: Query) -> Result<QueryResponse, QueryError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["Query"]).start_timer();
         self.handle_query(msg)
     }
@@ -774,7 +776,7 @@ impl Handler<Query, Result<QueryResponse, QueryError>> for ViewClientActor {
 /// Handles retrieving block from the chain.
 impl Handler<GetBlock, Result<BlockView, GetBlockError>> for ViewClientActor {
     fn handle(&mut self, msg: GetBlock) -> Result<BlockView, GetBlockError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["GetBlock"]).start_timer();
         let block = self.get_block_by_reference(&msg.0)?.ok_or(GetBlockError::NotSyncedYet)?;
@@ -793,7 +795,7 @@ impl Handler<GetBlockWithMerkleTree, Result<(BlockView, Arc<PartialMerkleTree>),
         &mut self,
         msg: GetBlockWithMerkleTree,
     ) -> Result<(BlockView, Arc<PartialMerkleTree>), GetBlockError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetBlockWithMerkleTree"])
             .start_timer();
@@ -830,7 +832,7 @@ fn get_chunk_from_block(
 
 impl Handler<GetShardChunk, Result<ShardChunk, GetChunkError>> for ViewClientActor {
     fn handle(&mut self, msg: GetShardChunk) -> Result<ShardChunk, GetChunkError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["GetShardChunk"]).start_timer();
 
@@ -853,7 +855,7 @@ impl Handler<GetShardChunk, Result<ShardChunk, GetChunkError>> for ViewClientAct
 
 impl Handler<GetChunk, Result<ChunkView, GetChunkError>> for ViewClientActor {
     fn handle(&mut self, msg: GetChunk) -> Result<ChunkView, GetChunkError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["GetChunk"]).start_timer();
 
@@ -894,7 +896,7 @@ impl Handler<GetChunk, Result<ChunkView, GetChunkError>> for ViewClientActor {
 
 impl Handler<TxStatus, Result<TxStatusOutcome, TxStatusError>> for ViewClientActor {
     fn handle(&mut self, msg: TxStatus) -> Result<TxStatusOutcome, TxStatusError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["TxStatus"]).start_timer();
         let TxStatus { tx_hash, signer_account_id, fetch_receipt, external_call_sent_at } = msg;
@@ -918,7 +920,7 @@ impl Handler<GetValidatorInfo, Result<EpochValidatorInfo, GetValidatorInfoError>
         &mut self,
         msg: GetValidatorInfo,
     ) -> Result<EpochValidatorInfo, GetValidatorInfoError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetValidatorInfo"])
             .start_timer();
@@ -966,7 +968,7 @@ impl Handler<GetValidatorOrdered, Result<Vec<ValidatorStakeView>, GetValidatorIn
         &mut self,
         msg: GetValidatorOrdered,
     ) -> Result<Vec<ValidatorStakeView>, GetValidatorInfoError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetValidatorOrdered"])
             .start_timer();
@@ -983,7 +985,7 @@ impl Handler<GetStateChangesInBlock, Result<StateChangesKindsView, GetStateChang
         &mut self,
         msg: GetStateChangesInBlock,
     ) -> Result<StateChangesKindsView, GetStateChangesError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetStateChangesInBlock"])
             .start_timer();
@@ -1001,7 +1003,7 @@ impl Handler<GetStateChangesInBlock, Result<StateChangesKindsView, GetStateChang
 /// this node, i.e. whether its `ChunkExtra` is present in the store.
 impl Handler<GetChunkExtraExists, Result<bool, GetStateChangesError>> for ViewClientActor {
     fn handle(&mut self, msg: GetChunkExtraExists) -> Result<bool, GetStateChangesError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetChunkExtraExists"])
             .start_timer();
@@ -1016,7 +1018,7 @@ impl Handler<GetChunkExtraExists, Result<bool, GetStateChangesError>> for ViewCl
 /// Returns a list of changes in a store for a given block filtering by the state changes request.
 impl Handler<GetStateChanges, Result<StateChangesView, GetStateChangesError>> for ViewClientActor {
     fn handle(&mut self, msg: GetStateChanges) -> Result<StateChangesView, GetStateChangesError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["GetStateChanges"]).start_timer();
         Ok(self
@@ -1037,7 +1039,7 @@ impl Handler<GetStateChangesWithCauseInBlock, Result<StateChangesView, GetStateC
         &mut self,
         msg: GetStateChangesWithCauseInBlock,
     ) -> Result<StateChangesView, GetStateChangesError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetStateChangesWithCauseInBlock"])
             .start_timer();
@@ -1063,7 +1065,7 @@ impl
         &mut self,
         msg: GetStateChangesWithCauseInBlockForTrackedShards,
     ) -> Result<HashMap<ShardId, StateChangesView>, GetStateChangesError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetStateChangesWithCauseInBlockForTrackedShards"])
             .start_timer();
@@ -1112,7 +1114,7 @@ impl
         &mut self,
         msg: GetNextLightClientBlock,
     ) -> Result<Option<Arc<LightClientBlockView>>, GetNextLightClientBlockError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetNextLightClientBlock"])
             .start_timer();
@@ -1153,7 +1155,7 @@ impl Handler<GetExecutionOutcome, Result<GetExecutionOutcomeResponse, GetExecuti
         &mut self,
         msg: GetExecutionOutcome,
     ) -> Result<GetExecutionOutcomeResponse, GetExecutionOutcomeError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetExecutionOutcome"])
             .start_timer();
@@ -1165,7 +1167,7 @@ impl Handler<GetExecutionOutcome, Result<GetExecutionOutcomeResponse, GetExecuti
                 (receipt_id, receiver_id)
             }
         };
-        match self.chain.get_execution_outcome(&id) {
+        match self.chain.chain_store().get_execution_outcome(&id) {
             Ok(outcome) => {
                 let mut outcome_proof = outcome;
                 let epoch_id =
@@ -1249,7 +1251,7 @@ impl
         &mut self,
         msg: GetExecutionOutcomesForBlock,
     ) -> Result<HashMap<ShardId, Vec<ExecutionOutcomeWithIdView>>, String> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetExecutionOutcomesForBlock"])
             .start_timer();
@@ -1266,7 +1268,7 @@ impl
 
 impl Handler<GetReceipt, Result<Option<ReceiptView>, GetReceiptError>> for ViewClientActor {
     fn handle(&mut self, msg: GetReceipt) -> Result<Option<ReceiptView>, GetReceiptError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["GetReceipt"]).start_timer();
         Ok(self
@@ -1287,7 +1289,7 @@ impl
         &mut self,
         msg: GetProcessedReceiptIds,
     ) -> Result<Vec<ProcessedReceiptMetadata>, GetProcessedReceiptIdsError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetProcessedReceiptIds"])
             .start_timer();
@@ -1308,7 +1310,7 @@ impl Handler<GetReceiptToTx, Result<GetReceiptToTxResponse, GetReceiptToTxError>
         &mut self,
         msg: GetReceiptToTx,
     ) -> Result<GetReceiptToTxResponse, GetReceiptToTxError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["GetReceiptToTx"]).start_timer();
 
@@ -1640,7 +1642,7 @@ fn record_receipt_to_tx_outcome(result: &Result<GetReceiptToTxResponse, GetRecei
 
 impl Handler<GetBlockProof, Result<GetBlockProofResponse, GetBlockProofError>> for ViewClientActor {
     fn handle(&mut self, msg: GetBlockProof) -> Result<GetBlockProofResponse, GetBlockProofError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["GetBlockProof"]).start_timer();
         let block_header = self.chain.get_block_header(&msg.block_hash)?;
@@ -1755,7 +1757,7 @@ impl
         &mut self,
         msg: GetLightClientChunkExecutionProof,
     ) -> Result<ChunkExecutionProofView, GetLightClientProofError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetLightClientChunkExecutionProof"])
             .start_timer();
@@ -1773,7 +1775,7 @@ impl
         &mut self,
         msg: GetLightClientExecutionOutcomeProof,
     ) -> Result<GetLightClientExecutionOutcomeProofResponse, GetLightClientProofError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetLightClientExecutionOutcomeProof"])
             .start_timer();
@@ -1785,7 +1787,7 @@ impl
                 (receipt_id, receiver_id)
             }
         };
-        let outcome = match self.chain.get_execution_outcome(&id) {
+        let outcome = match self.chain.chain_store().get_execution_outcome(&id) {
             Ok(outcome) => outcome,
             Err(near_chain::Error::DBNotFoundErr(_)) => {
                 let (shard_id, tracked) =
@@ -1830,7 +1832,7 @@ impl
         &mut self,
         msg: GetLightClientStateProof,
     ) -> Result<GetLightClientStateProofResponse, GetLightClientProofError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetLightClientStateProof"])
             .start_timer();
@@ -1897,7 +1899,7 @@ impl Handler<GetProtocolConfig, Result<ProtocolConfigView, GetProtocolConfigErro
         &mut self,
         msg: GetProtocolConfig,
     ) -> Result<ProtocolConfigView, GetProtocolConfigError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["GetProtocolConfig"])
             .start_timer();
@@ -1924,7 +1926,7 @@ impl Handler<NetworkAdversarialMessage> for ViewClientActor {
 
 impl Handler<NetworkAdversarialMessage, Option<u64>> for ViewClientActor {
     fn handle(&mut self, msg: NetworkAdversarialMessage) -> Option<u64> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["NetworkAdversarialMessage"])
             .start_timer();
@@ -1943,7 +1945,7 @@ impl Handler<NetworkAdversarialMessage, Option<u64>> for ViewClientActor {
                 chain_store_update
                     .adv_save_latest_known(height)
                     .expect("adv method should not fail");
-                chain_store_update.commit().expect("adv method should not fail");
+                chain_store_update.commit();
             }
             _ => panic!("invalid adversary message"),
         }
@@ -1953,7 +1955,7 @@ impl Handler<NetworkAdversarialMessage, Option<u64>> for ViewClientActor {
 
 impl Handler<TxStatusRequest, Option<Box<FinalExecutionOutcomeView>>> for ViewClientActor {
     fn handle(&mut self, msg: TxStatusRequest) -> Option<Box<FinalExecutionOutcomeView>> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["TxStatusRequest"]).start_timer();
         let TxStatusRequest { tx_hash, signer_account_id } = msg;
@@ -1971,7 +1973,7 @@ impl Handler<TxStatusRequest, Option<Box<FinalExecutionOutcomeView>>> for ViewCl
 impl Handler<TxStatusResponse> for ViewClientActor {
     fn handle(&mut self, msg: TxStatusResponse) {
         let TxStatusResponse(tx_result) = msg;
-        tracing::debug!(
+        tracing::trace!(
             target: "client",
             tx_hash = %tx_result.transaction.id(), status = ?tx_result.status,
             tx_outcome_status = ?tx_result.transaction_outcome.outcome.status,
@@ -1991,7 +1993,7 @@ impl Handler<TxStatusResponse> for ViewClientActor {
 
 impl Handler<BlockRequest, Option<Arc<Block>>> for ViewClientActor {
     fn handle(&mut self, msg: BlockRequest) -> Option<Arc<Block>> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["BlockRequest"]).start_timer();
         let BlockRequest(hash) = msg;
@@ -2001,7 +2003,7 @@ impl Handler<BlockRequest, Option<Arc<Block>>> for ViewClientActor {
 
 impl Handler<BlockHeadersRequest, Option<Vec<Arc<BlockHeader>>>> for ViewClientActor {
     fn handle(&mut self, msg: BlockHeadersRequest) -> Option<Vec<Arc<BlockHeader>>> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer = metrics::VIEW_CLIENT_MESSAGE_TIME
             .with_label_values(&["BlockHeadersRequest"])
             .start_timer();
@@ -2019,7 +2021,7 @@ impl Handler<BlockHeadersRequest, Option<Vec<Arc<BlockHeader>>>> for ViewClientA
 
 impl Handler<GetGasPrice, Result<GasPriceView, GetGasPriceError>> for ViewClientActor {
     fn handle(&mut self, msg: GetGasPrice) -> Result<GasPriceView, GetGasPriceError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         let _timer =
             metrics::VIEW_CLIENT_MESSAGE_TIME.with_label_values(&["GetGasPrice"]).start_timer();
         let header = self.maybe_block_id_to_block_header(msg.block_id);
@@ -2034,7 +2036,7 @@ impl Handler<GetMaintenanceWindows, Result<MaintenanceWindowsView, GetMaintenanc
         &mut self,
         msg: GetMaintenanceWindows,
     ) -> Result<MaintenanceWindowsView, GetMaintenanceWindowsError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
         Ok(self.get_maintenance_windows(msg.account_id)?)
     }
 }
@@ -2047,7 +2049,7 @@ impl Handler<GetSplitStorageInfo, Result<SplitStorageInfoView, GetSplitStorageIn
         &mut self,
         msg: GetSplitStorageInfo,
     ) -> Result<SplitStorageInfoView, GetSplitStorageInfoError> {
-        tracing::debug!(target: "client", ?msg);
+        tracing::trace!(target: "client", ?msg);
 
         let store = self.chain.chain_store().store();
         let head = store.get_ser::<Tip>(DBCol::BlockMisc, HEAD_KEY);

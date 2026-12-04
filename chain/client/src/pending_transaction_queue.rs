@@ -227,7 +227,7 @@ impl PendingTransactionQueue {
             let cost = match tx_cost(config, tx, gas_price) {
                 Ok(cost) => cost,
                 Err(e) => {
-                    tracing::warn!(
+                    tracing::error!(
                         target: "client",
                         ?e,
                         "tx_cost failed for block transaction in pending transaction queue"

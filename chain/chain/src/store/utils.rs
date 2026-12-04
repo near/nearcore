@@ -187,6 +187,12 @@ fn validity_period_validate_is_ancestor(
 /// `receipts_filter`.
 /// This is needed because for every empty chunk for the blocks in between,
 /// receipts from other shards from these blocks still must be propagated.
+#[tracing::instrument(
+    level = "trace",
+    target = "chain",
+    skip_all,
+    fields(?target_shard_id, ?block_hash, last_chunk_height_included = last_chunk_height_included),
+)]
 pub fn get_incoming_receipts_for_shard(
     chain_store: &ChainStoreAdapter,
     epoch_manager: &dyn EpochManagerAdapter,
@@ -196,9 +202,6 @@ pub fn get_incoming_receipts_for_shard(
     last_chunk_height_included: BlockHeight,
     receipts_filter: ReceiptFilter,
 ) -> Result<Vec<ReceiptProofResponse>, Error> {
-    let _span =
-            tracing::debug_span!(target: "chain", "get_incoming_receipts_for_shard", ?target_shard_id, ?block_hash, last_chunk_height_included).entered();
-
     let mut ret = vec![];
 
     let mut current_shard_id = target_shard_id;
@@ -221,7 +224,7 @@ pub fn get_incoming_receipts_for_shard(
 
         if prev_shard_layout != current_shard_layout {
             let parent_shard_id = current_shard_layout.get_parent_shard_id(current_shard_id)?;
-            tracing::info!(
+            tracing::debug!(
                 target: "chain",
                 version = current_shard_layout.version(),
                 prev_version = prev_shard_layout.version(),
@@ -237,14 +240,14 @@ pub fn get_incoming_receipts_for_shard(
             chain_store.get_incoming_receipts(&current_block_hash, current_shard_id);
         let receipts_proofs = match maybe_receipts_proofs {
             Ok(receipts_proofs) => {
-                tracing::debug!(
+                tracing::trace!(
                     target: "chain",
                     "found receipts from block with missing chunks",
                 );
                 receipts_proofs
             }
             Err(err) => {
-                tracing::debug!(
+                tracing::trace!(
                     target: "chain",
                     ?err,
                     "could not find receipts from block with missing chunks"
@@ -282,10 +285,8 @@ fn find_common_header(
 ) -> Option<Arc<BlockHeader>> {
     for hash in hashes {
         if let Ok(header) = chain_store.get_block_header(hash) {
-            if let Ok(header_at_height) = chain_store.get_block_header_by_height(header.height()) {
-                if header.hash() == header_at_height.hash() {
-                    return Some(header);
-                }
+            if chain_store.is_on_current_chain(&header).unwrap_or(false) {
+                return Some(header);
             }
         }
     }

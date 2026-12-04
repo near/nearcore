@@ -25,11 +25,11 @@ use near_primitives::types::{AccountId, Balance, BlockHeight, NumBlocks, NumShar
 use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
 use near_primitives::version::{ProtocolVersion, get_protocol_upgrade_schedule};
 use near_primitives_core::num_rational::Rational32;
+use near_store::StoreConfig;
 use near_store::archive::cloud_storage::bucket_config::BucketConfig;
 use near_store::archive::cloud_storage::config::test_cloud_archival_config;
 use near_store::genesis::initialize_genesis_state;
 use near_store::test_utils::{TestNodeStorage, create_test_node_storage};
-use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -324,6 +324,16 @@ impl TestLoopBuilder {
         self
     }
 
+    pub fn add_non_validator_clients<'a>(
+        mut self,
+        accounts: impl IntoIterator<Item = &'a AccountId>,
+    ) -> Self {
+        for account_id in accounts {
+            self = self.add_non_validator_client(account_id);
+        }
+        self
+    }
+
     /// Set the accounts whose clients should be configured as cold DB split store archival nodes in the test loop.
     /// These accounts must already be in the `clients` list.
     pub(crate) fn cold_storage_archival_clients(self, accounts: Vec<AccountId>) -> Self {
@@ -423,6 +433,8 @@ impl TestLoopBuilder {
         self
     }
 
+    /// Sets whether nodes load memtries for their tracked shards. Nodes added
+    /// later with `TestLoopEnv::node_state_builder` start from this setting too.
     pub fn load_memtries_for_tracked_shards(mut self, load_memtries: bool) -> Self {
         self.load_memtries_for_tracked_shards = load_memtries;
         self
@@ -583,7 +595,6 @@ impl TestLoopBuilder {
             warmup_pending,
             bucket_config: self.bucket_config.clone(),
             task_delay_fn: self.task_delay_fn.clone(),
-            spice_endorsement_delay: Arc::new(Mutex::new(Default::default())),
             spice_partial_data_faults: Default::default(),
         };
         (self.test_loop, shared_state)
@@ -628,6 +639,7 @@ impl TestLoopBuilder {
             .cold_storage(enable_cold_storage)
             .cloud_storage(enable_cloud_storage)
             .bucket_config(self.bucket_config.clone())
+            .load_memtries_for_tracked_shards(self.load_memtries_for_tracked_shards)
             .config_modifier(config_modifier)
             .build()
     }
@@ -641,6 +653,7 @@ pub struct NodeStateBuilder<'a> {
     enable_cold_storage: bool,
     enable_cloud_storage: bool,
     bucket_config: BucketConfig,
+    store_config: StoreConfig,
     config_modifier: Option<Box<dyn Fn(&mut ClientConfig) + 'a>>,
 }
 
@@ -653,6 +666,10 @@ impl<'a> NodeStateBuilder<'a> {
             enable_cold_storage: false,
             enable_cloud_storage: false,
             bucket_config: BucketConfig::canonical(),
+            store_config: StoreConfig {
+                load_memtries_for_tracked_shards: true,
+                ..Default::default()
+            },
             config_modifier: None,
         }
     }
@@ -677,6 +694,11 @@ impl<'a> NodeStateBuilder<'a> {
         self
     }
 
+    pub fn load_memtries_for_tracked_shards(mut self, load_memtries: bool) -> Self {
+        self.store_config.load_memtries_for_tracked_shards = load_memtries;
+        self
+    }
+
     pub fn config_modifier(mut self, modifier: impl Fn(&mut ClientConfig) + 'a) -> Self {
         self.config_modifier = Some(Box::new(modifier));
         self
@@ -686,7 +708,13 @@ impl<'a> NodeStateBuilder<'a> {
         let client_config = self.create_client_config();
         let storage = self.setup_storage(client_config.chain_id.clone());
         let account_id = self.account_id.unwrap();
-        NodeSetupState { account_id, client_config, storage, validator_signer: None }
+        NodeSetupState {
+            account_id,
+            client_config,
+            storage,
+            validator_signer: None,
+            store_config: self.store_config,
+        }
     }
 
     fn create_client_config(&self) -> ClientConfig {

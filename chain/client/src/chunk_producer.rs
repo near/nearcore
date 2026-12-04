@@ -184,7 +184,7 @@ impl ChunkProducer {
             .get_chunk_producer_info_from_prev_block(prev_block.hash(), shard_id)?
             .take_account_id();
         if signer.validator_id() != &chunk_proposer {
-            tracing::debug!(
+            tracing::trace!(
                 target: "client",
                 ?chunk_proposer,
                 "not a chunk producer for this height"
@@ -452,7 +452,7 @@ impl ChunkProducer {
     /// Prepares an ordered list of valid transactions from the pool up the limits.
     #[instrument(
         target = "client",
-        level = "debug",
+        level = "trace",
         "producer_prepare_transactions",
         skip_all,
         fields(
@@ -586,7 +586,7 @@ impl ChunkProducer {
         );
 
         if reintroduced_count < prepared_transactions.transactions.len() {
-            tracing::debug!(
+            tracing::trace!(
                 target: "client",
                 reintroduced_count,
                 num_tx = prepared_transactions.transactions.len(),
@@ -708,7 +708,7 @@ impl ChunkProducer {
             };
 
         let next_height = prev_block_context.height + 1;
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "client",
             "start_prepare_transactions_job",
             height = next_height,
@@ -739,7 +739,7 @@ impl ChunkProducer {
 
         // Run the preparation job on a separate thread
         self.prepare_transactions_spawner.spawn("prepare_transactions", move || {
-            let _span = tracing::debug_span!(
+            let _span = tracing::trace_span!(
                 target: "client", "run_prepare_transactions_job",
                 height = next_height,
                 shard_id = %shard_uid.shard_id(),
@@ -784,7 +784,7 @@ impl ChunkProducer {
 
         let next_height = prev_block.header().height() + 1;
         let Some(result) = self.prepare_transactions_jobs.pop_job_result(prepare_job_key) else {
-            tracing::debug!(
+            tracing::trace!(
                 target: "client",
                 %next_height,
                 %shard_id,
@@ -798,7 +798,7 @@ impl ChunkProducer {
         };
         match result {
             Err(err) => {
-                tracing::warn!(
+                tracing::error!(
                     target: "client",
                     %next_height,
                     %shard_id,
@@ -812,7 +812,7 @@ impl ChunkProducer {
                 Ok(None)
             }
             Ok(txs) => {
-                tracing::debug!(
+                tracing::trace!(
                     target: "client",
                     %next_height,
                     %shard_id,

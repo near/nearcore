@@ -17,7 +17,7 @@ pub struct ThreadNode {
     pub config: NearConfig,
     pub state: ThreadNodeState,
     pub signer: Arc<Signer>,
-    pub dir: tempfile::TempDir,
+    pub dir: Arc<tempfile::TempDir>,
     account_id: AccountId,
 }
 
@@ -97,7 +97,7 @@ impl ThreadNode {
             config,
             state: ThreadNodeState::Stopped,
             signer,
-            dir: tempfile::Builder::new().prefix("thread_node").tempdir().unwrap(),
+            dir: Arc::new(tempfile::Builder::new().prefix("thread_node").tempdir().unwrap()),
             account_id,
         }
     }

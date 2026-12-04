@@ -6,7 +6,7 @@ use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_primitives::block_header::BlockHeader;
 use near_primitives::hash::CryptoHash;
-use near_primitives::types::{AccountId, ShardId, SpiceChunkId};
+use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use near_store::Store;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::HashMap;
@@ -63,9 +63,38 @@ pub(crate) fn needed_items(
     Ok(ids)
 }
 
+/// Whether the proofs `id` names are pushed to `me`; never to a node without an account.
+pub(crate) fn is_pushed_to(
+    epoch_manager: &dyn EpochManagerAdapter,
+    me: Option<&AccountId>,
+    id: &ReceiptProofId,
+) -> Result<bool, Error> {
+    let Some(me) = me else {
+        return Ok(false);
+    };
+    Ok(super::recipients(epoch_manager, &id.source.block_hash, id.to_shard)?.contains(me))
+}
+
+/// The lowest height whose receipt proofs pushed to this node may still be needed: the final
+/// execution head's, whose proofs the next block applies. The genesis height before the first head
+/// is recorded.
+pub(crate) fn lowest_needed_height(chain_store: &ChainStoreAdapter) -> Result<BlockHeight, Error> {
+    match chain_store.spice_final_execution_head() {
+        Ok(head) => Ok(head.height),
+        Err(Error::DBNotFoundErr(_)) => Ok(chain_store.get_genesis_height()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Whether the proof from `source` into `to_shard` is persisted.
 pub(crate) fn is_done(store: &Store, source: &SpiceChunkId, to_shard: ShardId) -> bool {
     receipt_proof_exists(store, &source.block_hash, to_shard, source.shard_id)
+}
+
+/// Whether this node may start tracking an untracked proof of a processed block: never. A pushed
+/// proof is tracked at its block's trigger, a pull-only one before it is pulled.
+pub(crate) fn may_still_be_tracked() -> bool {
+    false
 }
 
 /// The proofs into every shard from every chunk `block` certifies, whether or not they are pushed

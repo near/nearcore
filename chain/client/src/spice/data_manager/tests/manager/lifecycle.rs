@@ -24,10 +24,10 @@ fn the_needed_items_are_the_proofs_from_shards_not_applied_that_are_pushed_to_th
 fn track_block_tracks_exactly_the_needed_items_once() {
     let (chain, blocks) = chain_with_blocks(5);
     let block = &blocks[4];
-    let mut manager = TestManager::new(&chain).manager;
+    let mut manager = TestManager::new(&chain);
 
-    manager.track_block(&block).unwrap();
-    manager.track_block(&block).unwrap();
+    manager.track_block(&block);
+    manager.track_block(&block);
 
     assert!(manager.is_tracking(&receipt_id(block, 0, 1)));
     // Proofs from the shard we apply are produced locally; proofs into the shard we
@@ -36,7 +36,9 @@ fn track_block_tracks_exactly_the_needed_items_once() {
     assert!(!manager.is_tracking(&receipt_id(block, 1, 1)));
     assert!(!manager.is_tracking(&receipt_id(block, 0, 0)));
     // The second call did not duplicate the height index entry.
-    assert_eq!(manager.items.ids_in(..).count(), 1);
+    let proofs =
+        manager.manager.items.ids_in(..).filter(|(_, id)| matches!(id, DataId::ReceiptProof(_)));
+    assert_eq!(proofs.count(), 1);
 }
 
 #[test]
@@ -45,12 +47,12 @@ fn track_block_skips_items_already_on_disk() {
     let (chain, blocks) = chain_with_blocks(1);
     let block = &blocks[0];
     save_proof(&chain, block, &receipt_data(0, 1));
-    let mut manager = TestManager::new(&chain).manager;
+    let mut manager = TestManager::new(&chain);
 
-    manager.track_block(&block).unwrap();
+    manager.track_block(&block);
 
     assert!(!manager.is_tracking(&receipt_id(block, 0, 1)));
-    assert_eq!(manager.items.ids_in(..).next(), None);
+    assert!(!manager.manager.items.ids_in(..).any(|(_, id)| matches!(id, DataId::ReceiptProof(_))));
 }
 
 #[test]
@@ -118,7 +120,7 @@ fn a_processed_block_expires_the_items_below_the_final_execution_head() {
     manager.on_block_processed(&blocks[2]);
 
     assert!(!manager.is_tracking(&receipt_id(&blocks[1], 0, 1)));
-    assert_eq!(manager.tracked_heights(), vec![blocks[2].header().height()]);
+    assert_eq!(manager.tracked_proof_heights(), vec![blocks[2].header().height()]);
 }
 
 #[test]
@@ -147,7 +149,7 @@ fn a_fork_item_expires_by_height_with_the_final_execution_head() {
     for id in &fork_ids {
         assert!(!manager.is_tracking(id), "fork item stayed: {id:?}");
     }
-    assert_eq!(manager.tracked_heights(), vec![canonical_at_5.header().height()]);
+    assert_eq!(manager.tracked_proof_heights(), vec![canonical_at_5.header().height()]);
 }
 
 /// The fork at height 3 is certified by its own child, so it takes the only window slot
@@ -294,7 +296,7 @@ fn expiry_drops_the_expired_items_from_every_index() {
 
     manager.assert_forgotten(&expired);
     assert!(manager.is_pullable(&live));
-    assert!(manager.manager.delivered_items.contains(&live));
+    assert!(manager.manager.delivered_items.contains_key(&live));
 }
 
 #[test]
@@ -484,16 +486,11 @@ fn a_rejected_fake_delivery_leaves_the_honest_commitment_pulled_until_it_decodes
     );
 
     // The honest tracker asks its one backer for the gaps; the liar, bound to a
-    // settled commitment, is not asked.
+    // settled commitment, is not asked, and the unbound producers wait out the delivery.
     let requests = manager.on_block_processed(&blocks[1]);
     assert_eq!(
         wants_for(requests, &id),
-        BTreeMap::from([
-            (honest.clone(), ordinals(&[0, 2, 3, 4])),
-            (producers[2].clone(), ordinals(&[2])),
-            (producers[3].clone(), ordinals(&[3])),
-            (producers[4].clone(), ordinals(&[4])),
-        ])
+        BTreeMap::from([(honest.clone(), ordinals(&[0, 2, 3, 4]))])
     );
     let result = manager.manager.receive_from(
         honest,
@@ -501,13 +498,38 @@ fn a_rejected_fake_delivery_leaves_the_honest_commitment_pulled_until_it_decodes
         &honest_commitment,
         parts_with_ordinals(&honest_parts, &[0, 2, 3, 4]),
     );
-    assert_matches!(result, Ok(PartsOutcome::Decoded(data)) if data == honest_data);
+    assert_matches!(
+        result,
+        Ok(PartsOutcome::Decoded(data)) if data == decoded_data(&id, honest_data.clone())
+    );
     assert!(manager.is_tracking(&id));
 
     // Saved: the next block stops pulling it.
     save_proof(&chain, &blocks[0], &honest_data);
     assert_eq!(manager.on_block_processed(&blocks[1]), vec![]);
     assert!(!manager.is_pullable(&id));
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_rejected_fake_delivery_leaves_the_unbound_producers_asked_after_the_request_timeout() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let id = manager.track_needed_proof(&blocks[0]);
+    manager.certify_up_to(1);
+    let liar = &producers()[0];
+    // The consumer rejects the fake, so nothing is saved.
+    manager.deliver(liar, &id, &other_receipt_data(0, 1));
+
+    let request_timeout = PullConfig::default().request_timeout;
+    assert_eq!(wants_for(manager.on_block_processed(&blocks[1]), &id), BTreeMap::new());
+    manager.clock.advance(request_timeout - Duration::milliseconds(1));
+    assert_eq!(wants_for(manager.on_block_processed(&blocks[1]), &id), BTreeMap::new());
+
+    manager.clock.advance(Duration::milliseconds(1));
+    let mut unbound = own_ordinal_pulls();
+    unbound.remove(liar);
+    assert_eq!(wants_for(manager.on_block_processed(&blocks[1]), &id), unbound);
 }
 
 #[test]
