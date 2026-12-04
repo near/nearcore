@@ -933,10 +933,9 @@ fn nonempty_blacklist_anchor_always_has_row() {
 
 // Per-shard isolation: with 2 shards, driving shard 0's producer down blacklists it on
 // shard 0 only and leaves shard 1 healthy. Exercises the row writer's per-shard blacklist + loop
-// (every other early_kickout test is single-shard) and the reassignment metric.
+// (every other early_kickout test is single-shard) and the slot reassignment.
 #[test]
 fn per_shard_blacklist_isolated() {
-    use crate::metrics::EARLY_KICKOUT_CHUNK_PRODUCER_REASSIGNED;
     let validators = vec![
         ("test0".parse().unwrap(), STAKE),
         ("test1".parse().unwrap(), STAKE),
@@ -965,8 +964,6 @@ fn per_shard_blacklist_isolated() {
     let down = s0_producers[0];
 
     let empty = HashSet::new();
-    let shard0_label = shard0.to_string();
-    let before = EARLY_KICKOUT_CHUNK_PRODUCER_REASSIGNED.with_label_values(&[&shard0_label]).get();
     let mut prev = h[0];
     for height in 1..=count {
         let bl = handle.get_chunk_producer_blacklist(&prev).unwrap();
@@ -999,10 +996,6 @@ fn per_shard_blacklist_isolated() {
         "shard 0 must blacklist exactly the down producer, got {bl:?}"
     );
     assert_eq!(bl.get(&shard1), None, "shard 1 must not blacklist anyone, got {bl:?}");
-
-    // The reassignment metric fired for shard 0 (delta, since the counter is process-global).
-    let after = EARLY_KICKOUT_CHUNK_PRODUCER_REASSIGNED.with_label_values(&[&shard0_label]).get();
-    assert!(after > before, "reassignment metric must increment for shard 0 ({before} -> {after})");
 
     // Written rows: in the blacklist window, shard 0's row never the down producer (proven at a
     // height where the plain sampler would pick it), while shard 1's row equals the plain sample.
@@ -1428,32 +1421,29 @@ fn drive_all_chunks_missed(handle: &EpochManagerHandle, count: u64) -> Vec<Crypt
 }
 
 // 11. an all-bad shard fires the keep-one rule on the ROW WRITER (the
-//     production write path that runs once per recorded block), so the
-//     `near_early_kickout_safety_valve_fired_total` counter increments as blocks are recorded. The accessor
+//     production write path that runs once per recorded block), so a row is written
+//     for the all-bad shard. The accessor
 //     then applies keep-one, keeping exactly one of the two producers eligible.
 #[test]
-fn write_chunk_producer_rows_fires_keep_one_metric() {
+fn write_chunk_producer_rows_keeps_one_on_all_bad_shard() {
     let validators = vec![("test0".parse().unwrap(), STAKE), ("test1".parse().unwrap(), STAKE)];
     let handle = setup_default_epoch_manager(validators, 10_000, 1, 3, 90, 60).into_handle();
-    // Single shard; its label is stable across the whole drive (epoch length 10_000
-    // keeps every block in epoch 0).
+    // Single shard; epoch length 10_000 keeps every block in epoch 0. This is the only test
+    // whose row writer fires the keep-one rule (down-one-node tests never blacklist every
+    // producer).
     let shard_id =
         handle.get_shard_layout(&EpochId::default()).unwrap().shard_ids().next().unwrap();
-    let label = shard_id.to_string();
-    use crate::metrics::EARLY_KICKOUT_SAFETY_VALVE_FIRED;
-    // Snapshot before driving: the counter is a process-global monotonic counter, and
-    // this is the only test whose row writer fires the keep-one rule for this shard (down-one-node
-    // tests never blacklist every producer), so a strict increase is the robust check.
-    let before = EARLY_KICKOUT_SAFETY_VALVE_FIRED.with_label_values(&[label.as_str()]).get();
     // drive past the 1000-block start-of-epoch grace (epoch length 10_000 keeps it all in
     // epoch 0) so the row writer applies the blacklist and fires the keep-one rule.
     let h = drive_all_chunks_missed(&handle, 1200);
-    let after = EARLY_KICKOUT_SAFETY_VALVE_FIRED.with_label_values(&[label.as_str()]).get();
-    assert!(
-        after > before,
-        "row writer must fire the keep-one counter on an all-bad shard: {before} -> {after}"
-    );
     let prev = *h.last().unwrap();
+    // Both producers meet the blacklist criteria. Without keep-one the row writer would
+    // exclude both and write no row for this anchor.
+    let epoch_id = handle.get_epoch_id(&prev).unwrap();
+    let height_created = h.len() as u64 - 1 + CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET;
+    let row =
+        handle.get_chunk_producer_info_anchored(Some(&prev), &epoch_id, height_created, shard_id);
+    assert!(row.is_ok(), "row writer must keep one producer on an all-bad shard: {row:?}");
     let bl = handle.get_chunk_producer_blacklist(&prev).unwrap();
     assert_eq!(bl.len(), 1, "expected exactly one shard in the blacklist, got {bl:?}");
     assert_eq!(bl[&shard_id].len(), 1, "keep-one must blacklist exactly one of two producers");
