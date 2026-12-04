@@ -621,6 +621,7 @@ fn test_validator_reward_in_get_validator_info() {
     let validators_spec = create_validators_spec(2, 0);
     let accounts = validators_spec_clients(&validators_spec);
     let genesis = TestLoopBuilder::new_genesis_builder()
+        .epoch_length(5)
         .validators_spec(validators_spec)
         .protocol_reward_rate(Rational32::new(1, 10))
         .build();
