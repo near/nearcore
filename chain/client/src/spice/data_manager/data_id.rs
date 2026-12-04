@@ -5,10 +5,12 @@ use near_primitives::spice::partial_data::SpiceDataIdentifier;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::types::{ShardId, SpiceChunkId};
 use std::iter;
+use strum::IntoStaticStr;
 
 /// Identity of one piece of distributed data the engine serves or tracks.
 /// Methods depend only on the id and the data it names, never on the chain.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum DataId {
     /// Produced by `source`'s producers, needed by next-block producers of `to_shard`.
     ReceiptProof(ReceiptProofId),

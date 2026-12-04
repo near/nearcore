@@ -1,4 +1,5 @@
 use super::*;
+use crate::spice::data_manager::policy::witness;
 use near_chain::test_utils::{
     get_chain_with_genesis_and_epoch_config_store, get_chain_with_num_shards,
     produce_spice_block_certifying_parent,
@@ -8,7 +9,54 @@ use near_chain_configs::test_genesis::{
 };
 use near_chain_configs::{GCConfig, MIN_GC_NUM_EPOCHS_TO_KEEP};
 use near_primitives::shard_layout::ShardLayout;
+use near_primitives::utils::get_witnesses_key;
+use near_store::DBCol;
 use num_rational::Rational32;
+
+fn unverified() -> Requester {
+    Requester::Unverified(account("requester.near"))
+}
+
+fn validator() -> AccountId {
+    account("validator.near")
+}
+
+/// A stored receipt proof and a stored witness at `block`, with the bytes of one of their parts.
+fn stored_items(chain: &Chain, block: &Block) -> [(DataId, u64); 2] {
+    let proof = receipt_data(0, 1);
+    save_proof(chain, block, &proof);
+    let witness = witness_data(block, 0);
+    save_witness(chain, block, &witness);
+    let part_length = |data: &SpiceData| {
+        reed_solomon_part_length(borsh::object_length(data).unwrap(), DATA_PARTS) as u64
+    };
+    [(receipt_id(block, 0, 1), part_length(&proof)), (witness_id(block, 0), part_length(&witness))]
+}
+
+/// Serves `requested` of `id` to `requester` from the first producer; the number of parts served.
+fn serve(
+    server: &mut SpiceDataServer,
+    requester: &Requester,
+    id: &DataId,
+    requested: &BTreeSet<u64>,
+) -> usize {
+    served_parts(server.requested_parts(
+        &producers()[0],
+        requester,
+        &requested_item(id, requested.clone()),
+    ))
+}
+
+fn all_ordinals() -> BTreeSet<u64> {
+    (0..TOTAL_PARTS as u64).collect()
+}
+
+fn served_parts(outcome: Result<ServeOutcome, ServeError>) -> usize {
+    match outcome {
+        Ok(ServeOutcome::Parts { parts, .. }) => parts.len(),
+        other => panic!("expected parts, got {other:?}"),
+    }
+}
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
@@ -23,7 +71,9 @@ fn a_producer_serves_the_requested_parts_of_its_stored_proof_under_the_pushed_co
     let pushed = server.build_push(me, &id, &data).unwrap();
     // One data part and one parity part.
     let requested = [1, DATA_PARTS as u64];
-    let served = server.requested_parts(me, &requested_item(&id, ordinals(&requested))).unwrap();
+    let served = server
+        .requested_parts(me, &unverified(), &requested_item(&id, ordinals(&requested)))
+        .unwrap();
 
     let (commitment, parts) = encode_to_wire(&encoder(), &data);
     assert_eq!(pushed.commitment, commitment);
@@ -49,7 +99,7 @@ fn data_over_its_kinds_cap_is_neither_pushed_nor_served() {
     let me = &producers()[0];
 
     let pushed = server.build_push(me, &id, &data);
-    let served = server.requested_parts(me, &requested_item(&id, ordinals(&[0])));
+    let served = server.requested_parts(me, &unverified(), &requested_item(&id, ordinals(&[0])));
 
     assert_matches!(pushed.err(), Some(PushError::DataTooLarge(_)));
     assert_matches!(served, Err(ServeError::DataTooLarge(_)));
@@ -103,8 +153,9 @@ fn a_proof_below_the_final_execution_head_is_still_served() {
     set_final_execution_head(&chain.chain_store.store(), &blocks[1]);
     let mut server = test_server(&chain);
 
-    let served =
-        server.requested_parts(&producers()[0], &requested_item(&id, ordinals(&[0]))).unwrap();
+    let served = server
+        .requested_parts(&producers()[0], &unverified(), &requested_item(&id, ordinals(&[0])))
+        .unwrap();
 
     assert_matches!(served, ServeOutcome::Parts { .. });
 }
@@ -117,8 +168,11 @@ fn a_request_to_a_node_that_is_not_a_producer_is_refused() {
     save_proof(&chain, &blocks[0], &receipt_data(0, 1));
     let mut server = test_server(&chain);
 
-    let served =
-        server.requested_parts(&account("outsider.near"), &requested_item(&id, ordinals(&[0])));
+    let served = server.requested_parts(
+        &account("outsider.near"),
+        &unverified(),
+        &requested_item(&id, ordinals(&[0])),
+    );
 
     assert_matches!(served, Err(ServeError::Requester(RequesterFault::NotAProducer)));
 }
@@ -130,8 +184,9 @@ fn a_proof_not_in_the_store_serves_nothing() {
     let id = receipt_id(&blocks[0], 0, 1);
     let mut server = test_server(&chain);
 
-    let served =
-        server.requested_parts(&producers()[0], &requested_item(&id, ordinals(&[0]))).unwrap();
+    let served = server
+        .requested_parts(&producers()[0], &unverified(), &requested_item(&id, ordinals(&[0])))
+        .unwrap();
 
     assert_matches!(served, ServeOutcome::NotStored);
 }
@@ -144,8 +199,11 @@ fn an_ordinal_outside_the_producer_set_is_refused() {
     save_proof(&chain, &blocks[0], &receipt_data(0, 1));
     let mut server = test_server(&chain);
 
-    let served = server
-        .requested_parts(&producers()[0], &requested_item(&id, ordinals(&[0, TOTAL_PARTS as u64])));
+    let served = server.requested_parts(
+        &producers()[0],
+        &unverified(),
+        &requested_item(&id, ordinals(&[0, TOTAL_PARTS as u64])),
+    );
 
     assert_matches!(served, Err(ServeError::Requester(RequesterFault::OrdinalOutsideProducerSet)));
 }
@@ -159,10 +217,12 @@ fn a_shard_outside_the_layout_is_refused() {
 
     let unknown_from = server.requested_parts(
         &producers()[0],
+        &unverified(),
         &requested_item(&receipt_id(&blocks[0], bad_shard_id, 1), ordinals(&[0])),
     );
     let unknown_to = server.requested_parts(
         &producers()[0],
+        &unverified(),
         &requested_item(&receipt_id(&blocks[0], 0, bad_shard_id), ordinals(&[0])),
     );
 
@@ -178,6 +238,7 @@ fn a_witness_shard_outside_the_layout_is_refused() {
 
     let served = server.requested_parts(
         &producers()[0],
+        &unverified(),
         &requested_item(&witness_id(&blocks[0], 7), ordinals(&[0])),
     );
 
@@ -196,7 +257,9 @@ fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_
 
     let pushed = server.build_push(me, &id, &data).unwrap();
     let requested = [1, DATA_PARTS as u64];
-    let served = server.requested_parts(me, &requested_item(&id, ordinals(&requested))).unwrap();
+    let served = server
+        .requested_parts(me, &unverified(), &requested_item(&id, ordinals(&requested)))
+        .unwrap();
 
     let (commitment, parts) = encode_to_wire(&encoder(), &data);
     assert_eq!(pushed.commitment, commitment);
@@ -241,6 +304,7 @@ fn a_witness_not_in_the_store_serves_nothing() {
     let served = server
         .requested_parts(
             &producers()[0],
+            &unverified(),
             &requested_item(&witness_id(&blocks[0], 0), ordinals(&[0])),
         )
         .unwrap();
@@ -305,7 +369,8 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
     while block.header().epoch_id() == &next_epoch_id {
         chain.clear_data(&gc_config).unwrap();
         assert_eq!(chain.chain_store.tail(), prev_epoch_start - 1, "gc lags the head");
-        let served = server.requested_parts(&producer, &requested_item(&id, ordinals(&[0])));
+        let served =
+            server.requested_parts(&producer, &unverified(), &requested_item(&id, ordinals(&[0])));
         assert_matches!(
             served,
             Ok(ServeOutcome::Parts { .. }),
@@ -326,6 +391,130 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
         block = produce_spice_block_certifying_parent(&mut chain, &block);
         chain.clear_data(&gc_config).unwrap();
     }
-    let served = server.requested_parts(&producer, &requested_item(&id, ordinals(&[0])));
+    let served =
+        server.requested_parts(&producer, &unverified(), &requested_item(&id, ordinals(&[0])));
     assert_matches!(served, Ok(ServeOutcome::NotStored) | Err(ServeError::Chain(_)));
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_validators_first_two_full_answers_are_charged_and_later_ones_are_served_uncharged() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let height = blocks[0].header().height();
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(validator());
+    for (id, part_length) in stored_items(&chain, &blocks[0]) {
+        let full_answer = TOTAL_PARTS as u64 * part_length;
+
+        assert_eq!(serve(&mut server, &requester, &id, &all_ordinals()), TOTAL_PARTS);
+        assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(full_answer));
+        assert_eq!(serve(&mut server, &requester, &id, &all_ordinals()), TOTAL_PARTS);
+        assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(2 * full_answer));
+        assert_eq!(serve(&mut server, &requester, &id, &all_ordinals()), TOTAL_PARTS);
+        assert_eq!(serve(&mut server, &requester, &id, &all_ordinals()), TOTAL_PARTS);
+        assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(2 * full_answer));
+    }
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_record_is_dropped_once_its_block_is_certified() {
+    let (mut chain, blocks) = chain_with_blocks(1);
+    let old = &blocks[0];
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(validator());
+    let [(old_id, _), _] = stored_items(&chain, old);
+    serve(&mut server, &requester, &old_id, &all_ordinals());
+    assert!(server.served_bytes().served(old.header().height(), &old_id, &validator()).is_some());
+
+    let mut block = old.clone();
+    while witness::lowest_needed_height(&chain.chain_store).unwrap() <= old.header().height() {
+        assert!(block.header().height() < old.header().height() + 10, "never certified");
+        block = produce_spice_block_certifying_parent(&mut chain, &block);
+    }
+    let [(new_id, _), _] = stored_items(&chain, &block);
+    serve(&mut server, &requester, &new_id, &all_ordinals());
+
+    assert_eq!(server.served_bytes().served(old.header().height(), &old_id, &validator()), None);
+    assert!(server.served_bytes().served(block.header().height(), &new_id, &validator()).is_some());
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_request_that_would_cross_the_cap_is_served_and_charges_nothing() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let height = blocks[0].header().height();
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(validator());
+    for (id, part_length) in stored_items(&chain, &blocks[0]) {
+        // Nine of the cap's ten parts.
+        serve(&mut server, &requester, &id, &ordinals(&[0, 1, 2, 3, 4]));
+        serve(&mut server, &requester, &id, &ordinals(&[0, 1, 2, 3]));
+
+        assert_eq!(serve(&mut server, &requester, &id, &ordinals(&[0, 1])), 2);
+        assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(9 * part_length));
+        assert_eq!(serve(&mut server, &requester, &id, &ordinals(&[0])), 1);
+        assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(10 * part_length));
+    }
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_faulty_request_over_a_full_cap_is_still_a_fault() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(validator());
+    for (id, _) in stored_items(&chain, &blocks[0]) {
+        for _ in 0..3 {
+            serve(&mut server, &requester, &id, &all_ordinals());
+        }
+
+        let served = server.requested_parts(
+            &producers()[0],
+            &requester,
+            &requested_item(&id, ordinals(&[TOTAL_PARTS as u64])),
+        );
+
+        assert_matches!(
+            served,
+            Err(ServeError::Requester(RequesterFault::OrdinalOutsideProducerSet))
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn unverified_requests_are_served_and_leave_no_record() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let mut server = test_server(&chain);
+    for (id, _) in stored_items(&chain, &blocks[0]) {
+        for _ in 0..3 {
+            assert_eq!(serve(&mut server, &unverified(), &id, &all_ordinals()), TOTAL_PARTS);
+        }
+    }
+
+    assert_eq!(server.served_bytes().len(), 0);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_request_over_the_cap_is_counted_even_when_the_item_is_no_longer_stored() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let height = blocks[0].header().height();
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(validator());
+    let [_, (id, part_length)] = stored_items(&chain, &blocks[0]);
+    let full_cap = 2 * TOTAL_PARTS as u64 * part_length;
+    for _ in 0..2 {
+        serve(&mut server, &requester, &id, &all_ordinals());
+    }
+    let mut store_update = chain.chain_store.store().store_update();
+    store_update.delete(DBCol::witnesses(), &get_witnesses_key(blocks[0].hash(), ShardId::new(0)));
+    store_update.commit();
+
+    let served =
+        server.requested_parts(&producers()[0], &requester, &requested_item(&id, all_ordinals()));
+    assert_matches!(served, Ok(ServeOutcome::NotStored));
+    assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(full_cap));
+    assert_eq!(server.over_cap_requested_bytes(), TOTAL_PARTS as u64 * part_length);
 }

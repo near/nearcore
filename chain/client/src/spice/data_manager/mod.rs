@@ -11,6 +11,7 @@ mod pull;
 mod request;
 mod sender;
 mod serve;
+mod serve_cap;
 
 pub(crate) use data_id::Decoded;
 pub use data_id::{DataId, ReceiptProofId};
@@ -46,7 +47,7 @@ use policy::{receipt_proof, witness};
 pub(crate) use pull::{Config as PullConfig, PullRequest};
 use pull::{Deliveries, Pulls};
 pub use request::RequesterFault;
-pub(crate) use request::{CheckRequestError, DataRequestChecker, RequestedItem};
+pub(crate) use request::{CheckRequestError, DataRequestChecker, RequestedItem, Requester};
 use sender::AuthenticatedSender;
 pub(crate) use serve::{Push, PushError, ServeError, ServeOutcome, SpiceDataServer};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -58,7 +59,6 @@ pub const DATA_PARTS_RATIO: f64 = 0.6;
 
 /// Max total number of parts a single batched request (and response) may carry. At least the
 /// chunk producers of any shard, so no item has more parts.
-// TODO(spice): Bound the outbound bytes per (data_id, requester) too.
 pub(crate) const MAX_REQUESTED_PARTS: usize = 128;
 
 /// Max items in a part's Merkle proof: the height of a tree over `MAX_REQUESTED_PARTS` parts.

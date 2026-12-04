@@ -132,6 +132,31 @@ impl RequestedItem {
     pub(crate) fn ordinals(&self) -> &BTreeSet<u64> {
         &self.ordinals
     }
+
+    /// The requested ordinals, checked against an item with `producers` parts.
+    pub(crate) fn parts_in_range(&self, producers: u64) -> Result<PartsInRange, RequesterFault> {
+        if self.ordinals.last().is_some_and(|highest| *highest >= producers) {
+            return Err(RequesterFault::OrdinalOutsideProducerSet);
+        }
+        Ok(PartsInRange { parts: self.ordinals.len() as u64, producers })
+    }
+}
+
+/// The number of distinct ordinals a request asks for, each inside the producer set.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PartsInRange {
+    parts: u64,
+    producers: u64,
+}
+
+impl PartsInRange {
+    pub(crate) fn parts(&self) -> u64 {
+        self.parts
+    }
+
+    pub(crate) fn producers(&self) -> u64 {
+        self.producers
+    }
 }
 
 /// Why an inbound data request was not accepted: a requester fault, or a read on this node failed.
