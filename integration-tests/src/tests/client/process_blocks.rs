@@ -54,7 +54,8 @@ use near_primitives::transaction::{
 };
 use near_primitives::trie_key::TrieKey;
 use near_primitives::types::{AccountId, Balance, BlockHeight, EpochId, Gas, NumBlocks};
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
+use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
+use near_primitives::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{FinalExecutionStatus, QueryRequest, QueryResponseKind};
 use near_primitives_core::num_rational::Ratio;
 use near_store::NodeStorage;
@@ -2512,7 +2513,12 @@ fn test_epoch_multi_protocol_version_change() {
         format!("{}={},{}={}", v1_upgrade_time, v1, v2_upgrade_time, v2);
 
     tracing::debug!(target: "test", ?protocol_version_override, "setting the protocol_version_override");
-    unsafe { std::env::set_var("NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE", protocol_version_override) };
+    let protocol_upgrade_schedule = ProtocolUpgradeVotingSchedule::from_override(
+        MIN_SUPPORTED_PROTOCOL_VERSION,
+        PROTOCOL_VERSION,
+        &protocol_version_override,
+    )
+    .unwrap();
 
     let epoch_length = 5;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 2);
@@ -2522,6 +2528,7 @@ fn test_epoch_multi_protocol_version_change() {
     let mut env = TestEnv::builder(&genesis.config)
         .clients_count(2)
         .validator_seats(2)
+        .protocol_upgrade_schedule(protocol_upgrade_schedule)
         .nightshade_runtimes(&genesis)
         .build();
 
@@ -2587,7 +2594,12 @@ fn slow_test_epoch_multi_protocol_version_change_epoch_overlap() {
         format!("{}={},{}={}", v1_upgrade_time, v1, v2_upgrade_time, v2);
 
     tracing::debug!(target: "test", ?protocol_version_override, "setting the protocol_version_override");
-    unsafe { std::env::set_var("NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE", protocol_version_override) };
+    let protocol_upgrade_schedule = ProtocolUpgradeVotingSchedule::from_override(
+        MIN_SUPPORTED_PROTOCOL_VERSION,
+        PROTOCOL_VERSION,
+        &protocol_version_override,
+    )
+    .unwrap();
 
     let epoch_length = 5;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 2);
@@ -2597,6 +2609,7 @@ fn slow_test_epoch_multi_protocol_version_change_epoch_overlap() {
     let mut env = TestEnv::builder(&genesis.config)
         .clients_count(2)
         .validator_seats(2)
+        .protocol_upgrade_schedule(protocol_upgrade_schedule)
         .nightshade_runtimes(&genesis)
         .build();
 
