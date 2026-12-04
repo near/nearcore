@@ -5,70 +5,17 @@
 use super::WasmtimeVM;
 use super::load::{SectionLens, loaded_module_weight};
 use crate::prepare::prepare_contract;
+use crate::test_allocator::live_bytes;
 use near_parameters::RuntimeConfigStore;
 use near_parameters::vm::VMKind;
 use near_primitives_core::version::PROTOCOL_VERSION;
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::sync::Arc;
 use wasm_encoder::{
     CodeSection, ConstExpr, DataSection, ElementSection, Elements, EntityType, ExportKind,
     ExportSection, Function, FunctionSection, GlobalSection, GlobalType, ImportSection,
     Instruction, Module as WasmModule, RefType, TableSection, TableType, TypeSection, ValType,
 };
-
-/// Counts the bytes each thread holds allocated, rounded up to the power of two an allocator
-/// size class can reach. Only the loading thread's allocations are counted, so the test relies on
-/// Wasmtime deserializing and linking a module on the calling thread.
-struct CountingAllocator;
-
-thread_local! {
-    static LIVE_BYTES: Cell<i64> = const { Cell::new(0) };
-}
-
-fn footprint(size: usize) -> i64 {
-    size.next_power_of_two().max(16) as i64
-}
-
-fn record(delta: i64) {
-    let _ = LIVE_BYTES.try_with(|live| live.set(live.get() + delta));
-}
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            record(footprint(layout.size()));
-        }
-        ptr
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc_zeroed(layout) };
-        if !ptr.is_null() {
-            record(footprint(layout.size()));
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
-        record(-footprint(layout.size()));
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() {
-            record(footprint(new_size) - footprint(layout.size()));
-        }
-        new_ptr
-    }
-}
-
-/// The allocator of the whole `near-vm-runner` lib test binary, not only of this module.
-#[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[derive(Debug, Clone, Copy)]
 enum Shape {
@@ -247,9 +194,9 @@ fn loaded_module_weight_covers_the_retained_heap() {
     let shapes = Shape::ALL.map(|shape| (format!("{shape:?}"), shape.module()));
     for (name, wasm) in contracts.into_iter().chain(shapes) {
         let serialized = compile(&wasm);
-        let before = LIVE_BYTES.with(Cell::get);
+        let before = live_bytes();
         let loaded = vm.load_module(&serialized).unwrap();
-        let retained = LIVE_BYTES.with(Cell::get) - before;
+        let retained = live_bytes() - before;
         loaded.unwrap();
         let heap_weight = loaded_module_weight(&serialized) as i64 - serialized.len() as i64;
         assert!(

@@ -4,6 +4,8 @@
 
 ### Protocol Changes
 
+* Upgraded the contract runtime to Wasmtime 48.0.5.
+
 ### Non-protocol Changes
 
 * All state request server threads share one throttle window, which admits `state_requests_per_throttle_period` times `state_request_server_threads` requests (120 per 30 seconds by default).

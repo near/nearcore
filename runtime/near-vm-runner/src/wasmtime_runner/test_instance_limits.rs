@@ -15,6 +15,7 @@
 //! mainnet. But it wouldn't be a security vulnerability.
 
 use super::WasmtimeVM;
+use super::wasmtime;
 use crate::prepare::prepare_contract;
 use near_parameters::RuntimeConfigStore;
 use near_parameters::vm::{Config, LimitConfig, VMKind};

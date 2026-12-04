@@ -1,7 +1,8 @@
-use super::Ctx;
-use super::logic;
+use super::implementation::{Ctx, Export};
+use super::wasmtime;
 use crate::logic::errors::VMLogicError;
 use crate::logic::gas_counter::GasCounter;
+use crate::logic::host as logic;
 use crate::logic::mocks::mock_external::MockedExternal;
 use crate::logic::vmstate::Registers;
 use crate::logic::{Config, ExecutionResultState, HostCtx, MemSlice, VMContext, VMOutcome};
@@ -69,7 +70,7 @@ impl WasmtimeTestLogic<'_> {
         store.limiter(|ctx| &mut ctx.limits);
 
         let memory = Memory::new(&mut store, wasmtime::MemoryType::new(1, Some(1))).unwrap();
-        store.data_mut().memory = super::Export::Resolved(memory);
+        store.data_mut().memory = Export::Resolved(memory);
 
         WasmtimeTestLogic { store, memory, mem_write_offset: 0, _lifetime: PhantomData }
     }

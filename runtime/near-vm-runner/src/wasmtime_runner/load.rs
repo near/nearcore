@@ -1,10 +1,10 @@
+use super::wasmtime::{Linker, Module, ResourcesRequired};
 use super::{IntoVMError, PreparedModule, WasmtimeVM, link};
 use crate::logic::errors::{FunctionCallError, VMRunnerError};
 use crate::{MEMORY_EXPORT, REMAINING_GAS_EXPORT, START_EXPORT};
 use object::Endianness;
 use object::elf::FileHeader64;
 use object::read::elf::{FileHeader, SectionHeader, SectionTable};
-use wasmtime::{Linker, Module, ResourcesRequired};
 
 /// The artifact section holding the module metadata that Wasmtime decodes onto the heap
 /// when it loads the module.
