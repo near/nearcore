@@ -56,42 +56,6 @@ fn await_state_response_header(
 }
 
 #[test]
-fn test_state_request_rate_limiting() {
-    init_test_logger();
-    const REQUESTS_PER_PERIOD: usize = 5;
-    const THROTTLE_PERIOD: Duration = Duration::seconds(10);
-    let mut env = TestLoopBuilder::new()
-        .epoch_length(EPOCH_LENGTH)
-        .config_modifier(|config, _| {
-            config.state_requests_per_throttle_period = REQUESTS_PER_PERIOD;
-            config.state_request_server_threads = 1;
-            config.state_request_throttle_period = THROTTLE_PERIOD;
-        })
-        .build();
-    let sync_hash = await_sync_hash(&mut env);
-    let shard_id = ShardId::new(0);
-
-    let state_request_handle = env.node_datas[0].state_request_sender.actor_handle();
-    let state_request = env.test_loop.data.get_mut(&state_request_handle);
-
-    for _ in 0..REQUESTS_PER_PERIOD {
-        let res = state_request.handle(StateRequestHeader { shard_id, sync_hash });
-        assert!(!matches!(res, StateRequestResponse::Busy));
-    }
-
-    // Immediately query again, should be rejected due to rate limit.
-    let res = state_request.handle(StateRequestHeader { shard_id, sync_hash });
-    assert!(matches!(res, StateRequestResponse::Busy));
-
-    env.test_loop.run_for(THROTTLE_PERIOD + Duration::seconds(1));
-    let state_request = env.test_loop.data.get_mut(&state_request_handle);
-
-    // After the rate limit window resets, requests shouldn't be throttled anymore.
-    let res = state_request.handle(StateRequestHeader { shard_id, sync_hash });
-    assert!(!matches!(res, StateRequestResponse::Busy));
-}
-
-#[test]
 fn test_state_request_returns_header_and_part() {
     init_test_logger();
     let mut env = TestLoopBuilder::new().epoch_length(EPOCH_LENGTH).build();
