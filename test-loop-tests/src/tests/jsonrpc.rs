@@ -103,6 +103,7 @@ fn test_rpc_adv_switch_to_height() {
 }
 
 /// `EXPERIMENTAL_receipt` with an id no node has returns `UNKNOWN_RECEIPT` naming that id.
+// TODO(spice-test): remove once test_rpc_receipt_forwarding runs under SPICE, see #17045.
 #[test]
 fn test_rpc_receipt_unknown_receipt_error() {
     init_test_logger();
