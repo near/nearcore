@@ -1403,6 +1403,11 @@ impl LocalnetNodeParams {
     }
 }
 
+/// Returns the shard layout used by the genesis of a localnet with `num_shards` shards.
+pub fn localnet_shard_layout(num_shards: NumShards) -> ShardLayout {
+    ShardLayout::multi_shard(num_shards, 0)
+}
+
 /// Creates configurations for a number of localnet nodes.
 ///
 /// # Arguments
@@ -1438,7 +1443,7 @@ pub fn create_localnet_configs_from_seeds(
     let network_addresses =
         seeds.iter().map(|_| *tcp::ListenerAddr::reserve_for_test()).collect::<Vec<_>>();
 
-    let shard_layout = ShardLayout::multi_shard(num_shards, 0);
+    let shard_layout = localnet_shard_layout(num_shards);
     let accounts_to_add_to_genesis: Vec<AccountId> =
         seeds.iter().map(|s| s.parse().unwrap()).collect();
 
