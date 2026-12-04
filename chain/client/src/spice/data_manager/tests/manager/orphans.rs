@@ -203,7 +203,7 @@ fn an_empty_message_is_not_parked() {
 
     let result = manager.receive_from(&producers()[0], &id, &commitment, vec![]);
 
-    assert_matches!(result, Err(SenderFault::EmptyMessage));
+    assert_matches!(result, Ok(PartsOutcome::NotWanted));
 }
 
 #[test]

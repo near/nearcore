@@ -9,6 +9,7 @@ use near_chain_configs::test_genesis::{
 };
 use near_chain_configs::{GCConfig, MIN_GC_NUM_EPOCHS_TO_KEEP};
 use near_primitives::shard_layout::ShardLayout;
+use near_primitives::spice::partial_data::SpiceDataBody;
 use near_primitives::utils::get_witnesses_key;
 use near_store::DBCol;
 use num_rational::Rational32;
@@ -53,7 +54,7 @@ fn all_ordinals() -> BTreeSet<u64> {
 
 fn served_parts(outcome: Result<ServeOutcome, ServeError>) -> usize {
     match outcome {
-        Ok(ServeOutcome::Parts { parts, .. }) => parts.len(),
+        Ok(ServeOutcome::Served(SpiceDataBody::Coded { parts, .. })) => parts.len(),
         other => panic!("expected parts, got {other:?}"),
     }
 }
@@ -68,7 +69,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_proof_under_the_pushed_co
     let mut server = test_server(&chain);
     let me = &producers()[0];
 
-    let pushed = server.build_push(me, &id, &data).unwrap();
+    let pushed = server.build_push(me, coded(&id), &data).unwrap();
     // One data part and one parity part.
     let requested = [1, DATA_PARTS as u64];
     let served = server
@@ -79,7 +80,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_proof_under_the_pushed_co
     assert_eq!(pushed.commitment, commitment);
     assert_matches!(
         served,
-        ServeOutcome::Parts { commitment: served_commitment, parts: served_parts }
+        ServeOutcome::Served(SpiceDataBody::Coded { commitment: served_commitment, parts: served_parts })
             if served_commitment == commitment
                 && served_parts == parts_with_ordinals(&parts, &requested)
     );
@@ -98,7 +99,7 @@ fn data_over_its_kinds_cap_is_neither_pushed_nor_served() {
     let mut server = test_server(&chain);
     let me = &producers()[0];
 
-    let pushed = server.build_push(me, &id, &data);
+    let pushed = server.build_push(me, coded(&id), &data);
     let served = server.requested_parts(me, &unverified(), &requested_item(&id, ordinals(&[0])));
 
     assert_matches!(pushed.err(), Some(PushError::DataTooLarge(_)));
@@ -113,7 +114,7 @@ fn a_push_carries_only_the_pushing_producers_own_part() {
     let data = receipt_data(0, 1);
     let mut server = test_server(&chain);
 
-    let pushed = server.build_push(&producers()[2], &id, &data).unwrap();
+    let pushed = server.build_push(&producers()[2], coded(&id), &data).unwrap();
 
     let (_, parts) = encode_to_wire(&encoder(), &data);
     assert_eq!(pushed.part, parts[2]);
@@ -137,9 +138,9 @@ fn a_push_never_goes_to_a_producer() {
     let mut server = test_server(&chain);
     let policies =
         ServePolicies::new(chain.chain_store.store().chain_store(), chain.epoch_manager.clone());
-    assert!(policies.recipients(&id).unwrap().contains(&me));
+    assert!(policies.recipients(coded(&id)).unwrap().contains(&me));
 
-    let pushed = server.build_push(&me, &id, &receipt_data(0, 1)).unwrap();
+    let pushed = server.build_push(&me, coded(&id), &receipt_data(0, 1)).unwrap();
 
     assert!(!pushed.recipients.contains(&me));
 }
@@ -157,7 +158,7 @@ fn a_proof_below_the_final_execution_head_is_still_served() {
         .requested_parts(&producers()[0], &unverified(), &requested_item(&id, ordinals(&[0])))
         .unwrap();
 
-    assert_matches!(served, ServeOutcome::Parts { .. });
+    assert_matches!(served, ServeOutcome::Served(SpiceDataBody::Coded { .. }));
 }
 
 #[test]
@@ -255,7 +256,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_
     let mut server = test_server(&chain);
     let me = &producers()[0];
 
-    let pushed = server.build_push(me, &id, &data).unwrap();
+    let pushed = server.build_push(me, coded(&id), &data).unwrap();
     let requested = [1, DATA_PARTS as u64];
     let served = server
         .requested_parts(me, &unverified(), &requested_item(&id, ordinals(&requested)))
@@ -266,7 +267,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_
     assert_eq!(pushed.part, parts[0]);
     assert_matches!(
         served,
-        ServeOutcome::Parts { commitment: served_commitment, parts: served_parts }
+        ServeOutcome::Served(SpiceDataBody::Coded { commitment: served_commitment, parts: served_parts })
             if served_commitment == commitment
                 && served_parts == parts_with_ordinals(&parts, &requested)
     );
@@ -290,7 +291,8 @@ fn a_witness_push_goes_to_the_chunks_validators_that_do_not_produce_it() {
     assert!(!expected.is_empty(), "the push needs a recipient that is not a producer");
     assert!(validators.len() > expected.len(), "a producer must validate the chunk too");
 
-    let pushed = server.build_push(&producers()[0], &id, &witness_data(&blocks[0], 0)).unwrap();
+    let pushed =
+        server.build_push(&producers()[0], coded(&id), &witness_data(&blocks[0], 0)).unwrap();
 
     assert_eq!(pushed.recipients, expected);
 }
@@ -373,7 +375,7 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
             server.requested_parts(&producer, &unverified(), &requested_item(&id, ordinals(&[0])));
         assert_matches!(
             served,
-            Ok(ServeOutcome::Parts { .. }),
+            Ok(ServeOutcome::Served(SpiceDataBody::Coded { .. })),
             "not served with head at {}",
             block.header().height()
         );

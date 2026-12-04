@@ -1,14 +1,14 @@
 use super::encode::{EncodedData, EncodedLengthTooLarge, encode};
-use super::policy::witness;
+use super::policy::{contract_code, witness};
 use super::request::{RequestedItem, Requester, RequesterFault};
 use super::serve_cap::ServedBytes;
-use super::{DATA_PARTS_RATIO, DataId, ServePolicies, SpiceData, producers_in_epoch};
+use super::{CodedId, DATA_PARTS_RATIO, RequestedId, ServePolicies, SpiceData, producers_in_epoch};
 use crate::metrics;
 use itertools::Itertools as _;
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::reed_solomon::ReedSolomonEncoderCache;
-use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
+use near_primitives::spice::partial_data::{SpiceDataBody, SpiceDataCommitment, SpiceDataPart};
 use near_primitives::types::AccountId;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::HashSet;
@@ -27,10 +27,13 @@ pub(crate) struct Push {
 #[must_use]
 #[derive(Debug)]
 pub(crate) enum ServeOutcome {
-    /// The commitment and the requested parts.
-    Parts { commitment: SpiceDataCommitment, parts: Vec<SpiceDataPart> },
+    /// The requested parts, or the whole blob.
+    Served(SpiceDataBody),
     /// This node has not stored the item's data.
     NotStored,
+    /// This node does not serve the item to the requester: contract code to an unverified
+    /// requester, or past the requester's serve cap.
+    Refused,
 }
 
 /// Why serving one requested item failed: a requester fault, a read on this node failed, or the
@@ -90,7 +93,7 @@ impl SpiceDataServer {
     pub(crate) fn build_push(
         &mut self,
         me: &AccountId,
-        id: &DataId,
+        id: &CodedId,
         data: &SpiceData,
     ) -> Result<Push, PushError> {
         let header = self.chain_store.get_block_header(id.block_hash())?;
@@ -98,7 +101,7 @@ impl SpiceDataServer {
             self.epoch_manager.get_epoch_info(header.epoch_id()).map_err(Error::from)?;
         let shard_layout =
             self.epoch_manager.get_shard_layout(header.epoch_id()).map_err(Error::from)?;
-        let producers = producers_in_epoch(&epoch_info, &shard_layout, id)?;
+        let producers = producers_in_epoch(&epoch_info, &shard_layout, id.producing_chunk())?;
         let recipients = self
             .policies
             .recipients(id)?
@@ -114,9 +117,11 @@ impl SpiceDataServer {
         Ok(Push { recipients, commitment, part: parts.swap_remove(own_ordinal) })
     }
 
-    /// The requested parts of `item`, re-encoded from the stored data. A verified requester is
-    /// charged for the parts it gets, until a request would take it past its cap for the item;
-    /// that request is counted and served as an unverified one.
+    /// The requested parts of `item`, re-encoded from the stored data, or the requested blob. A
+    /// verified requester is charged for what it gets, until a request would take it past its
+    /// cap for the item; that request is counted, and served as an unverified one, which for
+    /// contract code means refused. The checks run cheapest first, and nothing is charged before
+    /// the data is read.
     // TODO(spice-data-distribution): Bound the outbound bytes per (data_id, requester) for
     // requests past the serve cap and from unverified requesters.
     pub(crate) fn requested_parts(
@@ -125,16 +130,22 @@ impl SpiceDataServer {
         requester: &Requester,
         item: &RequestedItem,
     ) -> Result<ServeOutcome, ServeError> {
-        let (id, ordinals) = (item.id(), item.ordinals());
-        let header = self.chain_store.get_block_header(id.block_hash())?;
+        let (requested_id, ordinals) = (item.id(), item.ordinals());
+        let id = &requested_id.data_id();
+        let producing_chunk = requested_id.producing_chunk();
+        let header = self.chain_store.get_block_header(&producing_chunk.block_hash)?;
         let shard_layout =
             self.epoch_manager.get_shard_layout(header.epoch_id()).map_err(Error::from)?;
-        if !id.shard_ids().all(|shard_id| shard_layout.shard_ids().contains(&shard_id)) {
+        if !requested_id
+            .shard_ids()
+            .iter()
+            .all(|shard_id| shard_layout.shard_ids().contains(shard_id))
+        {
             return Err(RequesterFault::UnknownShard.into());
         }
         let epoch_info =
             self.epoch_manager.get_epoch_info(header.epoch_id()).map_err(Error::from)?;
-        let producers = producers_in_epoch(&epoch_info, &shard_layout, id)?;
+        let producers = producers_in_epoch(&epoch_info, &shard_layout, producing_chunk)?;
         if !producers.contains(me) {
             return Err(RequesterFault::NotAProducer.into());
         }
@@ -149,18 +160,53 @@ impl SpiceDataServer {
         if let Some(cost) = over_cap {
             tracing::debug!(target: "spice_data_distribution", ?id, ?requester, cost, "request over the serve cap");
             metrics::SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES
-                .with_label_values(&[<&'static str>::from(id)])
+                .with_label_values(&[id.kind()])
                 .inc_by(cost);
             #[cfg(test)]
             {
                 self.over_cap_requested_bytes += cost;
             }
         }
-        let Some(data) = self.policies.stored_data(id) else {
+        let coded_id = match requested_id {
+            RequestedId::Coded(coded_id) => coded_id,
+            RequestedId::ContractCode { code_hash, .. } => {
+                // Code has no unverified service.
+                // TODO(spice-data-distribution): serve unverified requesters once a background budget
+                // bounds what they get.
+                let Requester::Verified(account) = requester else {
+                    return Ok(ServeOutcome::Refused);
+                };
+                if over_cap.is_some() {
+                    return Ok(ServeOutcome::Refused);
+                }
+                let Some(bytes) = self.policies.stored_code(producing_chunk, code_hash)? else {
+                    return Ok(ServeOutcome::NotStored);
+                };
+                let length = bytes.len() as u64;
+                if length > contract_code::MAX_LENGTH {
+                    return Err(EncodedLengthTooLarge {
+                        encoded_length: length,
+                        max_encoded_length: contract_code::MAX_LENGTH,
+                    }
+                    .into());
+                }
+                let lowest_uncertified = witness::lowest_needed_height(&self.chain_store)?;
+                self.served_bytes.charge(
+                    height,
+                    id,
+                    account,
+                    requested,
+                    length,
+                    lowest_uncertified,
+                );
+                return Ok(ServeOutcome::Served(SpiceDataBody::Blob { bytes: bytes.into() }));
+            }
+        };
+        let Some(data) = self.policies.stored_data(coded_id) else {
             return Ok(ServeOutcome::NotStored);
         };
         let EncodedData { commitment, parts } =
-            encode(&self.encoders.entry(producers.len()), id, &data)?;
+            encode(&self.encoders.entry(producers.len()), coded_id, &data)?;
         let part_length = parts.first().expect("the producer set is not empty").part.len() as u64;
         let parts: Vec<_> =
             parts.into_iter().filter(|part| ordinals.contains(&part.part_ord)).collect();
@@ -175,7 +221,7 @@ impl SpiceDataServer {
                 lowest_uncertified,
             );
         }
-        Ok(ServeOutcome::Parts { commitment, parts })
+        Ok(ServeOutcome::Served(SpiceDataBody::Coded { commitment, parts }))
     }
 
     #[cfg(test)]

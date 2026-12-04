@@ -323,8 +323,8 @@ fn slow_test_spice_all_stake_fallback_certifies_chunk_accessing_contract_code() 
         .user_account(contract_user.clone(), Balance::from_near(100))
         .build();
 
-    // The no-op compiled contract cache forces validators to fetch contract code via a
-    // SpiceContractCodeRequest; otherwise the fallback code-request gate is never exercised.
+    // The no-op compiled contract cache forces validators to fetch contract code; otherwise the
+    // fallback validators' code fetch is never exercised.
     let mut env = TestLoopBuilder::new()
         .genesis(genesis)
         .epoch_config_store(epoch_config_store)

@@ -128,7 +128,7 @@ fn a_message_with_a_failing_part_is_rejected_whole_whatever_the_position() {
         );
         // Enough good parts to decode were in the message; none landed and the sender
         // is not bound.
-        assert!(manager.item(&id).commitments().unwrap().is_empty());
+        assert!(manager.coded_item(&id).commitments().unwrap().is_empty());
         assert!(manager.bound_commitment(&id, &producer).is_none());
     }
 }
@@ -150,7 +150,7 @@ fn a_message_with_more_parts_than_total_is_rejected_before_any_proof_check() {
     let result = manager.manager.receive_from(&producer, &id, &commitment, message);
 
     assert_matches!(result, Err(SenderFault::TooManyParts));
-    assert!(manager.item(&id).commitments().unwrap().is_empty());
+    assert!(manager.coded_item(&id).commitments().unwrap().is_empty());
     assert!(manager.bound_commitment(&id, &producer).is_none());
 }
 
@@ -171,13 +171,13 @@ fn a_repeated_ordinal_rejects_the_message_whole() {
     // Enough distinct parts to decode were in the message; none landed and the sender is
     // not bound.
     assert_matches!(result, Err(SenderFault::DuplicateOrdinal));
-    assert!(manager.item(&id).commitments().unwrap().is_empty());
+    assert!(manager.coded_item(&id).commitments().unwrap().is_empty());
     assert!(manager.bound_commitment(&id, &producer).is_none());
 }
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn a_message_from_a_sender_that_is_not_a_producer_is_rejected_before_any_proof_check() {
+fn a_message_from_a_sender_that_is_not_a_producer_is_not_wanted_before_any_proof_check() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
     let mut manager = TestManager::new(&chain);
@@ -188,15 +188,15 @@ fn a_message_from_a_sender_that_is_not_a_producer_is_rejected_before_any_proof_c
 
     let result = manager.manager.receive_from(&account("stranger.near"), &id, &commitment, message);
 
-    assert_matches!(result, Err(SenderFault::NotAProducer));
-    assert!(manager.item(&id).commitments().unwrap().is_empty());
+    assert_matches!(result, Ok(PartsOutcome::NotWanted));
+    assert!(manager.coded_item(&id).commitments().unwrap().is_empty());
     // The item is untouched: a producer's parts still decode it.
     manager.deliver(&producers()[0], &id, &receipt_data(0, 1));
 }
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn an_empty_message_is_a_sender_fault_whether_or_not_the_id_is_tracked() {
+fn an_empty_message_is_not_wanted_whether_or_not_the_id_is_tracked() {
     let (chain, blocks) = chain_with_blocks(1);
     let untracked = receipt_id(&blocks[0], 1, 0);
     let (commitment, _) = encode_to_wire(&encoder(), &receipt_data(0, 1));
@@ -208,15 +208,15 @@ fn an_empty_message_is_a_sender_fault_whether_or_not_the_id_is_tracked() {
 
     for id in [&tracked, &untracked] {
         let result = manager.manager.receive_from(&producer, id, &commitment, vec![]);
-        assert_matches!(result, Err(SenderFault::EmptyMessage));
+        assert_matches!(result, Ok(PartsOutcome::NotWanted));
     }
-    assert!(manager.item(&tracked).commitments().unwrap().is_empty());
+    assert!(manager.coded_item(&tracked).commitments().unwrap().is_empty());
     assert!(manager.bound_commitment(&tracked, &producer).is_none());
 }
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn a_message_over_the_per_message_cap_is_too_many_parts() {
+fn a_message_over_the_per_message_cap_is_not_wanted() {
     let (chain, blocks) = chain_with_blocks(1);
     let untracked = receipt_id(&blocks[0], 1, 0);
     let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
@@ -229,8 +229,8 @@ fn a_message_over_the_per_message_cap_is_too_many_parts() {
 
     for id in [&tracked, &untracked] {
         let result = manager.manager.receive_from(&producer, id, &commitment, message.clone());
-        assert_matches!(result, Err(SenderFault::TooManyParts));
+        assert_matches!(result, Ok(PartsOutcome::NotWanted));
     }
-    assert!(manager.item(&tracked).commitments().unwrap().is_empty());
+    assert!(manager.coded_item(&tracked).commitments().unwrap().is_empty());
     assert!(manager.bound_commitment(&tracked, &producer).is_none());
 }

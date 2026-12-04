@@ -29,8 +29,7 @@ use crate::routing::route_back_cache::{ExpectedResponse, RouteBackCache};
 use crate::shards_manager::ShardsManagerRequestFromNetwork;
 use crate::snapshot_hosts::{SnapshotHostInfoError, SnapshotHostsCache};
 use crate::spice::data_distribution::{
-    SpiceChunkContractAccessesMessage, SpiceContractCodeRequestMessage,
-    SpiceContractCodeResponseMessage, SpiceDataDistributorSenderForNetwork,
+    SpiceChunkContractAccessesMessage, SpiceDataDistributorSenderForNetwork,
     SpiceDataRequestMessage, SpiceIncomingPartialData,
 };
 use crate::state_witness::{
@@ -1008,16 +1007,6 @@ impl NetworkState {
                 T1MessageBody::SpiceChunkContractAccesses(accesses) => {
                     self.spice_data_distributor_adapter
                         .send(SpiceChunkContractAccessesMessage(accesses, recv_permit));
-                    None
-                }
-                T1MessageBody::SpiceContractCodeRequest(request) => {
-                    self.spice_data_distributor_adapter
-                        .send(SpiceContractCodeRequestMessage(request, recv_permit));
-                    None
-                }
-                T1MessageBody::SpiceContractCodeResponse(response) => {
-                    self.spice_data_distributor_adapter
-                        .send(SpiceContractCodeResponseMessage(response, recv_permit));
                     None
                 }
             },

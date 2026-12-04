@@ -12,7 +12,7 @@ fn wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceDataIdentifier, BTreeSet
         .map(|shard| {
             let id =
                 DataId::receipt_proof(CryptoHash::default(), ShardId::new(shard), ShardId::new(0));
-            (SpiceDataIdentifier::from(&id), self::ordinals(ordinals))
+            (coded_wire_id(&id), self::ordinals(ordinals))
         })
         .collect()
 }
@@ -93,11 +93,11 @@ fn a_request_over_the_limits_is_refused_for_its_limits_before_its_signature_is_c
 fn witness_wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceDataIdentifier, BTreeSet<u64>> {
     (0..count)
         .map(|shard| {
-            let id = DataId::Witness(SpiceChunkId {
+            let id = DataId::Coded(CodedId::Witness(SpiceChunkId {
                 block_hash: CryptoHash::default(),
                 shard_id: ShardId::new(shard),
-            });
-            (SpiceDataIdentifier::from(&id), self::ordinals(ordinals))
+            }));
+            (coded_wire_id(&id), self::ordinals(ordinals))
         })
         .collect()
 }
@@ -136,11 +136,7 @@ fn proof_request(
     signer: &ValidatorSigner,
 ) -> SpiceDataRequest {
     let id = receipt_id(&blocks[0], 0, 1);
-    SpiceDataRequest::new(
-        [(SpiceDataIdentifier::from(&id), ordinals(&[0]))].into(),
-        producer,
-        signer,
-    )
+    SpiceDataRequest::new([(coded_wire_id(&id), ordinals(&[0]))].into(), producer, signer)
 }
 
 #[test]
@@ -254,4 +250,41 @@ fn a_request_from_a_non_validator_is_accepted_unverified() {
 
     let (checked_requester, _items) = checked.unwrap().into_parts();
     assert_eq!(checked_requester, Requester::Unverified(outsider));
+}
+
+/// `count` distinct contract code entries, each asking for ordinal 0.
+fn code_wants(count: u8) -> BTreeMap<SpiceDataIdentifier, BTreeSet<u64>> {
+    (0..count)
+        .map(|index| {
+            let id = SpiceDataIdentifier::ContractCode {
+                block_hash: CryptoHash::default(),
+                shard_id: ShardId::new(0),
+                code_hash: CryptoHash::hash_bytes(&[index]).into(),
+            };
+            (id, ordinals(&[0]))
+        })
+        .collect()
+}
+
+#[test]
+fn a_request_with_more_code_entries_than_the_limit_is_refused() {
+    let request = check(code_wants(MAX_REQUESTED_CODES as u8 + 1));
+
+    assert_matches!(request, Err(CheckRequestError::Requester(RequesterFault::TooManyCodes)));
+}
+
+#[test]
+fn a_request_with_the_most_code_entries_and_witnesses_is_accepted() {
+    let mut wants = code_wants(MAX_REQUESTED_CODES as u8);
+    for shard in 0..MAX_REQUESTED_WITNESSES as u64 {
+        let id = SpiceDataIdentifier::Witness {
+            block_hash: CryptoHash::default(),
+            shard_id: ShardId::new(shard),
+        };
+        wants.insert(id, ordinals(&[0]));
+    }
+
+    let (_requester, items) = check(wants).unwrap().into_parts();
+
+    assert_eq!(items.len(), MAX_REQUESTED_CODES + MAX_REQUESTED_WITNESSES);
 }

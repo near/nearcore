@@ -1,6 +1,7 @@
 use axum::Router;
 use near_async::ActorSystem;
 use near_async::messaging::{IntoMultiSender, IntoSender, LateBoundSender, noop};
+use near_async::thread_pool::background_contract_compilation_coordinator_pool;
 use near_chain::spice::chunk_application::ChunkPersistenceConfig;
 use near_chain::spice::core::SpiceCoreReader;
 use near_chain::spice::core_writer_actor::SpiceCoreWriterActor;
@@ -262,7 +263,9 @@ pub fn create_test_setup_with_accounts_and_validity(
             noop().into_multi_sender(),
             signer.clone(),
             spice_core_writer_adapter.as_sender(),
+            spice_data_distributor_adapter.as_sender(),
             ApplyChunksSpawner::default(),
+            background_contract_compilation_coordinator_pool().clone(),
         );
         let spice_chunk_validator_addr =
             actor_system.spawn_tokio_actor(spice_chunk_validator_actor);

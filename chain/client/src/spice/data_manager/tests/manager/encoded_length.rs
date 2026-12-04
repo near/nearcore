@@ -15,15 +15,17 @@ fn claiming(encoded_length: u64) -> (SpiceDataCommitment, Vec<SpiceDataPart>) {
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn an_encoded_length_over_its_kinds_cap_is_a_sender_fault_for_a_tracked_item_and_an_orphan() {
+fn an_encoded_length_over_its_kinds_cap_is_not_wanted_for_a_tracked_item_and_an_orphan() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
     let tracked = manager.track_needed_proof(&blocks[0]);
     assert!(manager.is_tracking(&tracked));
     let unknown_block = hash(b"unknown block");
     let orphan_proof = DataId::receipt_proof(unknown_block, ShardId::new(0), ShardId::new(1));
-    let orphan_witness =
-        DataId::Witness(SpiceChunkId { block_hash: unknown_block, shard_id: ShardId::new(0) });
+    let orphan_witness = DataId::Coded(CodedId::Witness(SpiceChunkId {
+        block_hash: unknown_block,
+        shard_id: ShardId::new(0),
+    }));
     let cases = [
         (&tracked, receipt_proof::MAX_ENCODED_LENGTH),
         (&orphan_proof, receipt_proof::MAX_ENCODED_LENGTH),
@@ -33,7 +35,7 @@ fn an_encoded_length_over_its_kinds_cap_is_a_sender_fault_for_a_tracked_item_and
         for encoded_length in [cap + 1, u64::MAX] {
             let (commitment, parts) = claiming(encoded_length);
             let result = manager.manager.receive_from(&producers()[0], id, &commitment, parts);
-            assert_matches!(result, Err(SenderFault::EncodedLengthTooLarge), "{id:?}");
+            assert_matches!(result, Ok(PartsOutcome::NotWanted), "{id:?}");
         }
     }
 }
@@ -50,7 +52,10 @@ fn an_encoded_length_at_its_kinds_cap_is_accepted() {
             receipt_proof::MAX_ENCODED_LENGTH,
         ),
         (
-            DataId::Witness(SpiceChunkId { block_hash: unknown_block, shard_id: ShardId::new(0) }),
+            DataId::Coded(CodedId::Witness(SpiceChunkId {
+                block_hash: unknown_block,
+                shard_id: ShardId::new(0),
+            })),
             witness::MAX_ENCODED_LENGTH,
         ),
     ];
@@ -89,7 +94,7 @@ fn with_proof_items(proof_items: usize) -> (SpiceDataCommitment, Vec<SpiceDataPa
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn a_merkle_proof_taller_than_any_items_tree_is_a_sender_fault_for_a_tracked_item_and_an_orphan() {
+fn a_merkle_proof_taller_than_any_items_tree_is_not_wanted_for_a_tracked_item_and_an_orphan() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
     let tracked = manager.track_needed_proof(&blocks[0]);
@@ -100,7 +105,7 @@ fn a_merkle_proof_taller_than_any_items_tree_is_a_sender_fault_for_a_tracked_ite
 
         let result = manager.manager.receive_from(&producers()[0], id, &commitment, parts);
 
-        assert_matches!(result, Err(SenderFault::MerkleProofTooLong), "{id:?}");
+        assert_matches!(result, Ok(PartsOutcome::NotWanted), "{id:?}");
     }
 }
 

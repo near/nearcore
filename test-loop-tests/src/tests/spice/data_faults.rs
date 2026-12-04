@@ -17,11 +17,13 @@ use crate::setup::spice_partial_data_faults::{
     SpiceDataKind, SpicePartialDataFaults, SpicePartialDataObserved,
 };
 use crate::setup::state::NodeExecutionData;
+use crate::utils::account::create_account_id;
 use near_async::time::Duration;
 use near_client::spice::data_manager::DATA_PARTS_RATIO;
 use near_o11y::testonly::init_test_logger;
+use near_primitives::gas::Gas;
 use near_primitives::reed_solomon::reed_solomon_num_data_parts;
-use near_primitives::types::{AccountId, BlockHeight, ShardId};
+use near_primitives::types::{AccountId, Balance, BlockHeight, ShardId, SpiceChunkId};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -518,4 +520,133 @@ fn test_spice_partial_data_faults_restart_pulls_witnesses_below_the_final_execut
         "the restarted validator never pulled the witnesses it missed"
     );
     assert_endorsed(&observed, &[restarted]);
+}
+
+/// As `setup`, with a compiled contract cache that keeps nothing, so every recipient fetches the
+/// code a chunk accesses.
+fn setup_with_cold_code_cache() -> Setup {
+    init_test_logger();
+    let mut env = TestLoopBuilder::new()
+        .validators(NUM_PRODUCERS, NUM_VALIDATORS)
+        .add_user_account(&contract_owner(), Balance::from_near(100))
+        .disable_compiled_contract_cache()
+        .build();
+    let account_ids = |nodes: &[NodeExecutionData]| {
+        nodes.iter().map(|n| n.account_id.clone()).collect::<Vec<_>>()
+    };
+    let producers = account_ids(&env.node_datas[..NUM_PRODUCERS]);
+    let recipients = account_ids(&env.node_datas[NUM_PRODUCERS..]);
+    let (faults, observed) = env.install_spice_partial_data_faults();
+    Setup { env, producers, recipients, faults, observed }
+}
+
+fn contract_owner() -> AccountId {
+    create_account_id("contract-owner")
+}
+
+/// Deploys the test contract, arms `arm` once the deploy is included, and calls the contract
+/// through the first producer's node. Returns the chunks of the heights that include the call and
+/// the next, one of which executes it.
+fn call_contract_under(
+    env: &mut TestLoopEnv,
+    producers: &[AccountId],
+    arm: impl FnOnce(),
+) -> Vec<SpiceChunkId> {
+    let node = &producers[0];
+    let owner = &contract_owner();
+    let deploy = env.node_for_account(node).tx_deploy_test_contract(owner);
+    let deploy_hash = env.node_for_account(node).submit_tx(deploy);
+    env.runner_for_account(node).run_until_included(&[deploy_hash]);
+    arm();
+    let call = env.node_for_account(node).tx_call(
+        owner,
+        owner,
+        "log_something",
+        vec![],
+        Balance::ZERO,
+        Gas::from_teragas(300),
+    );
+    let call_hash = env.node_for_account(node).submit_tx(call);
+    let call_height = env.runner_for_account(node).run_until_included(&[call_hash]);
+    env.runner_for_account(node).run_for_number_of_blocks(1);
+    let node = env.node_for_account(node);
+    let chain_store = node.client().chain.chain_store();
+    (call_height..=call_height + 1)
+        .map(|height| SpiceChunkId {
+            block_hash: chain_store.get_block_hash_by_height(height).unwrap(),
+            shard_id: ShardId::new(0),
+        })
+        .collect()
+}
+
+fn assert_endorsed_chunks(
+    observed: &SpicePartialDataObserved,
+    recipients: &[AccountId],
+    chunks: &[SpiceChunkId],
+) {
+    for recipient in recipients {
+        let endorsed = observed.endorsements.get(recipient).cloned().unwrap_or_default();
+        for chunk in chunks {
+            assert!(endorsed.contains(chunk), "{recipient} never endorsed {chunk:?}");
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_contract_code_arrives_when_all_but_one_holder_drop_it() {
+    let Setup { mut env, producers, recipients, faults, observed } = setup_with_cold_code_cache();
+    let chunks = call_contract_under(&mut env, &producers, || {
+        let mut faults = faults.lock();
+        faults.only_kind = Some(SpiceDataKind::ContractCode);
+        faults.drop_from.extend(producers[1..].iter().cloned());
+    });
+
+    run_past_certified_frontier(&mut env, &recipients[0], PULL_HEIGHTS);
+
+    let observed = observed.lock();
+    assert!(observed.dropped > 0, "no code response was dropped");
+    assert_endorsed_chunks(&observed, &recipients, &chunks);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_contract_code_arrives_from_the_witness_producers_without_accesses_messages() {
+    let Setup { mut env, producers, recipients, faults, observed } = setup_with_cold_code_cache();
+    let chunks = call_contract_under(&mut env, &producers, || {
+        faults.lock().drop_contract_accesses_from.extend(producers.iter().cloned());
+    });
+
+    run_past_certified_frontier(&mut env, &recipients[0], PULL_HEIGHTS);
+
+    let observed = observed.lock();
+    assert!(observed.dropped_contract_accesses > 0, "no accesses message was dropped");
+    assert_endorsed_chunks(&observed, &recipients, &chunks);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_contract_code_dropped_by_every_holder_starves_the_recipients() {
+    const STARVED_BLOCKS: usize = 8;
+
+    let Setup { mut env, producers, recipients, faults, observed } = setup_with_cold_code_cache();
+    let chunks = call_contract_under(&mut env, &producers, || {
+        let mut faults = faults.lock();
+        faults.only_kind = Some(SpiceDataKind::ContractCode);
+        faults.drop_from.extend(producers.iter().cloned());
+    });
+
+    env.runner_for_account(&recipients[0]).run_for_number_of_blocks(STARVED_BLOCKS);
+
+    let node = env.node_for_account(&recipients[0]);
+    assert!(node.last_certified_block_header().height() < node.head().height);
+    let observed = observed.lock();
+    assert!(observed.dropped > 0, "no code response was dropped");
+    for recipient in &recipients {
+        let endorsed = observed.endorsements.get(recipient).cloned().unwrap_or_default();
+        assert!(
+            chunks.iter().any(|chunk| !endorsed.contains(chunk)),
+            "{recipient} endorsed every chunk without code"
+        );
+    }
 }

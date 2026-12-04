@@ -57,7 +57,7 @@ impl ServedBytes {
             .or_insert_with(|| ServedRecord {
                 served: 0,
                 part_length,
-                cap: SERVES_PER_PART * requested.producers() * part_length,
+                cap: SERVES_PER_PART * requested.codeword_parts() * part_length,
             });
         record.served += requested.parts() * record.part_length;
         debug_assert!(record.served <= record.cap, "a charge is checked against the cap");

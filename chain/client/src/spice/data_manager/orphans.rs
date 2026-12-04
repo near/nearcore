@@ -1,6 +1,6 @@
 use super::sender::AuthenticatedSender;
 use super::{
-    DATA_PARTS_RATIO, DataId, Decoded, MAX_MERKLE_PROOF_ITEMS, PartsOutcome, SenderFault,
+    CodedId, DATA_PARTS_RATIO, DataId, Decoded, MAX_MERKLE_PROOF_ITEMS, PartsOutcome, SenderFault,
     SpiceDataManager, producers_in_epoch, witness,
 };
 use bytesize::ByteSize;
@@ -13,7 +13,8 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::MerklePathItem;
 use near_primitives::reed_solomon::{reed_solomon_num_data_parts, reed_solomon_part_length};
 use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataPart, SpicePartialData, SpiceVerifiedPartialData,
+    SpiceDataCommitment, SpiceDataPart, SpicePartialData, SpiceVerifiedCodedData,
+    SpiceVerifiedPartialData,
 };
 use near_primitives::types::{AccountId, BlockHeight, EpochId};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -100,7 +101,7 @@ pub(super) struct OrphanPool {
 
 struct ParkedBlock {
     parked_at: BlockHeight,
-    items: HashMap<DataId, ParkedItem>,
+    items: HashMap<CodedId, ParkedItem>,
 }
 
 #[derive(Default)]
@@ -117,7 +118,7 @@ impl OrphanPool {
     /// `budget`.
     pub(super) fn park(
         &mut self,
-        id: DataId,
+        id: CodedId,
         mut parked: ParkedParts,
         budget: u64,
         node_final_height: BlockHeight,
@@ -153,14 +154,14 @@ impl OrphanPool {
     }
 
     /// The items of `block_hash` with parked messages.
-    pub(super) fn parked_ids(&self, block_hash: &CryptoHash) -> Vec<DataId> {
+    pub(super) fn parked_ids(&self, block_hash: &CryptoHash) -> Vec<CodedId> {
         self.blocks
             .get(block_hash)
             .map_or_else(Vec::new, |block| block.items.keys().cloned().collect())
     }
 
     /// Removes the messages parked for `id` and refunds their senders.
-    pub(super) fn take(&mut self, id: &DataId) -> Vec<ParkedParts> {
+    pub(super) fn take(&mut self, id: &CodedId) -> Vec<ParkedParts> {
         let block_hash = id.block_hash();
         let Some(block) = self.blocks.get_mut(block_hash) else {
             return Vec::new();
@@ -220,7 +221,7 @@ impl SpiceDataManager {
         self.processed_blocks.insert(*block.hash(), block.height());
         let mut decoded = Vec::new();
         for id in self.orphans.parked_ids(block.hash()) {
-            if self.items.contains(&id) {
+            if self.items.contains(&DataId::Coded(id.clone())) {
                 decoded.extend(self.hand_over_parked(&id));
             } else if !self.may_still_be_tracked(&id)? {
                 self.orphans.take(&id);
@@ -234,10 +235,11 @@ impl SpiceDataManager {
 
     /// Feeds the parts parked for the tracked item `id` to it. Returns the data decoded, one entry
     /// per decoded commitment.
-    pub(super) fn hand_over_parked(&mut self, id: &DataId) -> Vec<Decoded> {
+    pub(super) fn hand_over_parked(&mut self, id: &CodedId) -> Vec<Decoded> {
         let mut decoded = Vec::new();
         for ParkedParts { sender, commitment, parts, .. } in self.orphans.take(id) {
-            let item = self.items.get(id).expect("parked parts are handed only to a tracked item");
+            let item =
+                self.items.coded(id).expect("parked parts are handed only to a tracked item");
             let producer_index = self.producer_signed_by(item, &sender);
             let result =
                 producer_index.and_then(|index| self.add_parts(id, index, &commitment, parts));
@@ -260,7 +262,7 @@ impl SpiceDataManager {
     /// while this node may still track the item.
     pub(super) fn handle_untracked_item(
         &mut self,
-        id: DataId,
+        id: CodedId,
         data: SpicePartialData,
     ) -> Result<PartsOutcome, SenderFault> {
         if self.processed_blocks.contains_key(id.block_hash()) {
@@ -274,7 +276,10 @@ impl SpiceDataManager {
             }
         }
         let header = self.chain_store.get_block_header_if_exists(id.block_hash());
-        if header.as_ref().is_some_and(|header| self.heights.expired(&id, header.height())) {
+        if header
+            .as_ref()
+            .is_some_and(|header| self.heights.expired(&DataId::Coded(id.clone()), header.height()))
+        {
             return Ok(PartsOutcome::NotWanted);
         }
         let block_epochs = match &header {
@@ -299,14 +304,14 @@ impl SpiceDataManager {
             }
         };
         let Some(ParkingRights { keys, budget }) = rights else {
-            // Without the header the block's epoch is a guess, so a miss is no proof of a fault.
-            return match header {
-                Some(_) => Err(SenderFault::NotAProducer),
-                None => Ok(PartsOutcome::NotWanted),
-            };
+            return Ok(PartsOutcome::NotWanted);
         };
-        let (sender, SpiceVerifiedPartialData { commitment, parts, .. }) =
-            AuthenticatedSender::verify(data, &keys).ok_or(SenderFault::InvalidSignature)?;
+        let (sender, verified) = AuthenticatedSender::verify(data, &keys)?;
+        let SpiceVerifiedPartialData::Coded(SpiceVerifiedCodedData { commitment, parts, .. }) =
+            verified
+        else {
+            unreachable!("a coded id verifies only with a coded body");
+        };
         // A block off the canonical chain at or below the final head is never processed.
         if header
             .as_ref()
@@ -333,7 +338,7 @@ impl SpiceDataManager {
     /// layout lacks the item's shard adds nothing.
     fn parking_rights(
         &self,
-        id: &DataId,
+        id: &CodedId,
         sender: &AccountId,
         block_epochs: &[(EpochId, EpochId)],
     ) -> Result<Option<ParkingRights>, Error> {
@@ -356,7 +361,7 @@ impl SpiceDataManager {
                 continue;
             }
             let epoch_info = self.epoch_manager.get_epoch_info(epoch_id)?;
-            let producers = producers_in_epoch(&epoch_info, &shard_layout, id)?;
+            let producers = producers_in_epoch(&epoch_info, &shard_layout, id.producing_chunk())?;
             if !producers.contains(sender) {
                 continue;
             }

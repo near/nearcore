@@ -1,4 +1,7 @@
-use super::{DataId, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES};
+use super::RequestedId;
+use super::{
+    MAX_REQUESTED_CODES, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES,
+};
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::spice::data_request::SpiceDataRequest;
@@ -19,12 +22,16 @@ pub enum RequesterFault {
     TooManyEntries,
     #[error("too many witness entries")]
     TooManyWitnesses,
+    #[error("too many contract code entries")]
+    TooManyCodes,
     #[error("entry without ordinals")]
     EntryWithoutOrdinals,
     #[error("too many ordinals")]
     TooManyOrdinals,
     #[error("ordinal outside the producer set")]
     OrdinalOutsideProducerSet,
+    #[error("contract code entry asks for an ordinal set other than {{0}}")]
+    BlobOrdinalNotZero,
     #[error("shard id outside the shard layout")]
     UnknownShard,
     #[error("asked a node that does not produce the data")]
@@ -40,8 +47,9 @@ impl RequesterFault {
 }
 
 /// A data request within what every server accepts: it has items, at most
-/// [`MAX_REQUESTED_DATA_IDS`] and at most [`MAX_REQUESTED_WITNESSES`] of them witnesses, each
-/// asks for at least one ordinal, and at most [`MAX_REQUESTED_PARTS`] in total.
+/// [`MAX_REQUESTED_DATA_IDS`], at most [`MAX_REQUESTED_WITNESSES`] of them witnesses and at most
+/// [`MAX_REQUESTED_CODES`] contract code, each asks for at least one ordinal, and at most
+/// [`MAX_REQUESTED_PARTS`] in total.
 #[derive(Debug)]
 pub(crate) struct CheckedDataRequest {
     requester: Requester,
@@ -68,7 +76,7 @@ impl Requester {
 /// One item of a [`CheckedDataRequest`].
 #[derive(Debug)]
 pub(crate) struct RequestedItem {
-    id: DataId,
+    id: RequestedId,
     /// Never empty.
     ordinals: BTreeSet<u64>,
 }
@@ -90,7 +98,7 @@ impl CheckedDataRequest {
     ) -> Self {
         let items = wants
             .into_iter()
-            .map(|(id, ordinals)| RequestedItem { id: DataId::from(&id), ordinals })
+            .map(|(wire_id, ordinals)| RequestedItem { id: RequestedId::from(&wire_id), ordinals })
             .collect();
         Self { requester, items }
     }
@@ -115,6 +123,11 @@ fn check_limits(
     if witnesses > MAX_REQUESTED_WITNESSES {
         return Err(RequesterFault::TooManyWitnesses);
     }
+    let codes =
+        wants.keys().filter(|id| matches!(id, SpiceDataIdentifier::ContractCode { .. })).count();
+    if codes > MAX_REQUESTED_CODES {
+        return Err(RequesterFault::TooManyCodes);
+    }
     if wants.values().any(BTreeSet::is_empty) {
         return Err(RequesterFault::EntryWithoutOrdinals);
     }
@@ -125,7 +138,7 @@ fn check_limits(
 }
 
 impl RequestedItem {
-    pub(crate) fn id(&self) -> &DataId {
+    pub(crate) fn id(&self) -> &RequestedId {
         &self.id
     }
 
@@ -133,20 +146,27 @@ impl RequestedItem {
         &self.ordinals
     }
 
-    /// The requested ordinals, checked against an item with `producers` parts.
+    /// The requested ordinals, checked against an item with `producers` parts. Contract code is
+    /// one whole blob, ordinal 0.
     pub(crate) fn parts_in_range(&self, producers: u64) -> Result<PartsInRange, RequesterFault> {
+        if matches!(self.id, RequestedId::ContractCode { .. }) {
+            if self.ordinals != BTreeSet::from([0]) {
+                return Err(RequesterFault::BlobOrdinalNotZero);
+            }
+            return Ok(PartsInRange { parts: 1, codeword_parts: 1 });
+        }
         if self.ordinals.last().is_some_and(|highest| *highest >= producers) {
             return Err(RequesterFault::OrdinalOutsideProducerSet);
         }
-        Ok(PartsInRange { parts: self.ordinals.len() as u64, producers })
+        Ok(PartsInRange { parts: self.ordinals.len() as u64, codeword_parts: producers })
     }
 }
 
-/// The number of distinct ordinals a request asks for, each inside the producer set.
+/// The number of distinct parts a request asks for, each inside the item's codeword.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PartsInRange {
     parts: u64,
-    producers: u64,
+    codeword_parts: u64,
 }
 
 impl PartsInRange {
@@ -154,8 +174,9 @@ impl PartsInRange {
         self.parts
     }
 
-    pub(crate) fn producers(&self) -> u64 {
-        self.producers
+    /// The parts the item is encoded into: one per producer, or 1 for a blob.
+    pub(crate) fn codeword_parts(&self) -> u64 {
+        self.codeword_parts
     }
 }
 

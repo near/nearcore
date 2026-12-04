@@ -1,4 +1,4 @@
-use super::{DataId, Decoded};
+use super::{CodedId, DataId, Decoded, RequestedId};
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_primitives::hash::hash;
 use near_primitives::merkle::{MerklePath, verify_path_with_index};
@@ -9,7 +9,8 @@ use near_primitives::reed_solomon::{
 use near_primitives::sharding::ReceiptProof;
 use near_primitives::spice::partial_data::SpiceDataCommitment;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
-use near_primitives::types::{AccountId, BlockHeight, EpochId};
+use near_primitives::stateless_validation::contract_distribution::{CodeBytes, CodeHash};
+use near_primitives::types::{AccountId, BlockHeight, EpochId, SpiceChunkId};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -31,13 +32,21 @@ pub(super) struct ItemProducer {
     pub(super) commitment: Option<SpiceDataCommitment>,
 }
 
-/// An item produced by others and fetched by us.
-pub(crate) struct FetchItem {
+/// An item produced by others and fetched by us. Its id is part of it, and the item maps key
+/// items by that id, so an id and its item are always of the same kind.
+pub(crate) enum FetchItem {
+    Coded(CodedItem),
+    Code(CodeItem),
+}
+
+/// A witness or a receipt proof, collected from erasure-coded parts, one ordinal per producer.
+pub(crate) struct CodedItem {
+    pub(super) id: CodedId,
     /// Height of the item's block.
-    pub(crate) height: BlockHeight,
+    pub(super) height: BlockHeight,
     /// Epoch of the item's block.
     pub(super) epoch_id: EpochId,
-    /// Epoch after the block's. Producers may sign with their keys in either.
+    /// Epoch after that block's. Producers may sign with their keys in either.
     pub(super) next_epoch_id: EpochId,
     /// The item's producers, in the parts' encoding order.
     pub(super) producers: Vec<ItemProducer>,
@@ -51,16 +60,130 @@ enum FetchState {
     Done,
 }
 
+impl FetchState {
+    /// The commitments that decoded; none once done.
+    fn decoded_commitments(&self) -> impl Iterator<Item = &SpiceDataCommitment> {
+        let commitments = match self {
+            FetchState::Fetching(commitments) => Some(commitments),
+            FetchState::Done => None,
+        };
+        commitments.into_iter().flatten().filter_map(|(commitment, state)| {
+            matches!(state, CommitmentState::Decoded).then_some(commitment)
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum CommitmentState {
     /// Collecting parts toward a decode.
     Tracking(CodedTracker),
-    /// Decoded, to data or to garbage. Nothing more can arrive under it.
-    Settled,
+    /// Decoded to the item's data. Nothing more can arrive under it.
+    Decoded,
+    /// Decoded to garbage. Nothing more can arrive under it.
+    Garbage,
+}
+
+/// A chunk a holder is known to have executed, with its block's height.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExecutedChunk {
+    pub(super) height: BlockHeight,
+    pub(super) chunk: SpiceChunkId,
+}
+
+/// Contract code, fetched whole from a holder.
+pub(crate) struct CodeItem {
+    pub(super) code_hash: CodeHash,
+    /// Height of the anchor's block. Only moves up.
+    pub(super) height: BlockHeight,
+    /// The chunk the item belongs to: the highest chunk known to need the code.
+    pub(super) anchor: SpiceChunkId,
+    /// Producers shown to have the code by signed contract accesses or a decoded witness, each
+    /// with the highest such chunk.
+    pub(super) holders: HashMap<AccountId, ExecutedChunk>,
+    /// Senders of bytes that do not hash to the item's code hash; not asked again by this item.
+    bad_senders: HashSet<AccountId>,
 }
 
 impl FetchItem {
+    pub(super) fn id(&self) -> DataId {
+        match self {
+            FetchItem::Coded(item) => DataId::Coded(item.id.clone()),
+            FetchItem::Code(item) => DataId::ContractCode(item.code_hash.clone()),
+        }
+    }
+
+    /// Height of the item's block; for contract code, of its anchor's block.
+    pub(super) fn height(&self) -> BlockHeight {
+        match self {
+            FetchItem::Coded(item) => item.height,
+            FetchItem::Code(item) => item.height,
+        }
+    }
+
+    /// The chunk the item belongs to: a coded item's producing chunk, or a code item's anchor.
+    pub(super) fn chunk(&self) -> &SpiceChunkId {
+        match self {
+            FetchItem::Coded(item) => item.id.producing_chunk(),
+            FetchItem::Code(item) => &item.anchor,
+        }
+    }
+
+    /// Drops the commitments; later parts are answered with `AlreadySettled`. A code item is never
+    /// done: it is removed on delivery.
+    pub(super) fn mark_done(&mut self) {
+        if let FetchItem::Coded(item) = self {
+            item.mark_done();
+        }
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        matches!(self, FetchItem::Coded(item) if item.is_done())
+    }
+
+    /// Each source pool with the ordinals to ask it for: for a coded item, the producers bound to
+    /// each commitment still collecting parts, with its missing ordinals; for a code item, the
+    /// holders not known to send bad bytes, with `{0}`, while any is known.
+    pub(super) fn pools(&self) -> Vec<(Vec<&AccountId>, Vec<u64>)> {
+        match self {
+            FetchItem::Coded(item) => item
+                .live_pools()
+                .map(|(pool, tracker)| (pool, tracker.missing_ordinals()))
+                .collect(),
+            FetchItem::Code(item) => {
+                let pool: Vec<&AccountId> = item.sources().collect();
+                if pool.is_empty() { Vec::new() } else { vec![(pool, vec![0])] }
+            }
+        }
+    }
+
+    /// Producers not bound to any commitment, each with its own ordinal. None for a code item,
+    /// whose sources own no part of their own.
+    pub(super) fn unbound_producers(&self) -> Vec<(u64, &AccountId)> {
+        match self {
+            FetchItem::Coded(item) => item.unbound_producers().collect(),
+            FetchItem::Code(_) => Vec::new(),
+        }
+    }
+
+    /// What a request for the item to `target` asks for: for a code item, the code at the chunk
+    /// `target` is known to have executed.
+    pub(super) fn requested_id(&self, target: &AccountId) -> RequestedId {
+        match self {
+            FetchItem::Coded(item) => RequestedId::Coded(item.id.clone()),
+            FetchItem::Code(item) => {
+                let executed = item.holders.get(target).expect("code is pulled from its holders");
+                RequestedId::ContractCode {
+                    code_hash: item.code_hash.clone(),
+                    chunk: executed.chunk.clone(),
+                }
+            }
+        }
+    }
+}
+
+impl CodedItem {
     pub(crate) fn new(
+        id: CodedId,
         height: BlockHeight,
         epoch_id: EpochId,
         next_epoch_id: EpochId,
@@ -71,6 +194,7 @@ impl FetchItem {
             .map(|account_id| ItemProducer { account_id, commitment: None })
             .collect();
         Self {
+            id,
             height,
             epoch_id,
             next_epoch_id,
@@ -79,13 +203,20 @@ impl FetchItem {
         }
     }
 
-    /// Drops the commitments; later parts are answered with `AlreadySettled`.
     pub(super) fn mark_done(&mut self) {
         self.state = FetchState::Done;
     }
 
-    pub(super) fn is_done(&self) -> bool {
+    fn is_done(&self) -> bool {
         matches!(self.state, FetchState::Done)
+    }
+
+    /// The producers bound to any commitment that decoded.
+    pub(super) fn decoded_contributors(&self) -> HashSet<&AccountId> {
+        self.state
+            .decoded_commitments()
+            .flat_map(|commitment| self.contributors(commitment))
+            .collect()
     }
 
     /// Each commitment seen, with its state; `None` once the item is done.
@@ -102,7 +233,7 @@ impl FetchItem {
             CommitmentState::Tracking(tracker) => {
                 Some((self.contributors(commitment).into_iter().collect(), tracker))
             }
-            CommitmentState::Settled => None,
+            CommitmentState::Decoded | CommitmentState::Garbage => None,
         })
     }
 
@@ -136,11 +267,11 @@ impl FetchItem {
     pub(crate) fn insert_part(
         &mut self,
         encoder: &Arc<ReedSolomonEncoder>,
-        id: &DataId,
         producer_index: usize,
         verified: VerifiedCodedPart,
     ) -> PartInsertResult {
         let VerifiedCodedPart { commitment, total_parts, ordinal, part } = verified;
+        let id = &self.id;
         let FetchState::Fetching(commitments) = &mut self.state else {
             return PartInsertResult::AlreadySettled;
         };
@@ -150,7 +281,10 @@ impl FetchItem {
         }
         *bound = Some(commitment.clone());
 
-        if matches!(commitments.get(&commitment), Some(CommitmentState::Settled)) {
+        if matches!(
+            commitments.get(&commitment),
+            Some(CommitmentState::Decoded | CommitmentState::Garbage)
+        ) {
             return PartInsertResult::AlreadySettled;
         }
         let encoded_length =
@@ -170,8 +304,11 @@ impl FetchItem {
             tracker.insert_part(id, &commitment, ordinal, part)
         };
         match &result {
-            PartInsertResult::Decoded(_) | PartInsertResult::Garbage(_) => {
-                commitments.insert(commitment.clone(), CommitmentState::Settled);
+            PartInsertResult::Decoded(_) => {
+                commitments.insert(commitment.clone(), CommitmentState::Decoded);
+            }
+            PartInsertResult::Garbage(_) => {
+                commitments.insert(commitment.clone(), CommitmentState::Garbage);
             }
             PartInsertResult::Accepted
             | PartInsertResult::Duplicate
@@ -185,6 +322,72 @@ impl FetchItem {
         result
     }
 }
+
+impl CodeItem {
+    /// A code item anchored at `anchor`, whose block is at `height`.
+    pub(super) fn new(code_hash: CodeHash, height: BlockHeight, anchor: SpiceChunkId) -> Self {
+        Self { code_hash, height, anchor, holders: HashMap::new(), bad_senders: HashSet::new() }
+    }
+
+    /// Moves the anchor up to `needing`, at a height above the current one.
+    pub(super) fn move_anchor_up(&mut self, needing: &ExecutedChunk) {
+        debug_assert!(self.height < needing.height, "the anchor only moves up");
+        self.height = needing.height;
+        self.anchor = needing.chunk.clone();
+    }
+
+    /// The holders not known to send bad bytes.
+    fn sources(&self) -> impl Iterator<Item = &AccountId> {
+        self.holders.keys().filter(|holder| !self.bad_senders.contains(*holder))
+    }
+
+    /// Adds `holders`, each known to have executed `executed`. An existing holder moves to
+    /// `executed` only when it is higher, so a holder's chunk never moves down.
+    pub(super) fn add_holders<'a>(
+        &mut self,
+        holders: impl IntoIterator<Item = &'a AccountId>,
+        executed: &ExecutedChunk,
+    ) {
+        for holder in holders {
+            match self.holders.get_mut(holder) {
+                Some(known) if known.height < executed.height => *known = executed.clone(),
+                Some(_) => {}
+                None => {
+                    self.holders.insert(holder.clone(), executed.clone());
+                }
+            }
+        }
+    }
+
+    /// Forgets the holders whose known chunk is below `height`: producers drop a chunk's contract
+    /// accesses once it is certified, so they no longer serve the code for it.
+    pub(super) fn forget_holders_below(&mut self, height: BlockHeight) {
+        self.holders.retain(|_, executed| executed.height >= height);
+    }
+
+    /// Delivers `bytes` as the item's code if they hash to its code hash. Otherwise records
+    /// `sender` as a sender of bad bytes and leaves the item otherwise untouched.
+    pub(super) fn insert_blob(
+        &mut self,
+        sender: &AccountId,
+        bytes: Box<[u8]>,
+    ) -> Result<Decoded, BadCodeBytes> {
+        if hash(&bytes) != self.code_hash.0 {
+            self.bad_senders.insert(sender.clone());
+            return Err(BadCodeBytes);
+        }
+        Ok(Decoded::ContractCode(self.code_hash.clone(), CodeBytes(bytes.into())))
+    }
+
+    #[cfg(test)]
+    pub(super) fn bad_senders(&self) -> &HashSet<AccountId> {
+        &self.bad_senders
+    }
+}
+
+/// The bytes do not hash to the code hash they were sent for.
+#[derive(Debug)]
+pub(super) struct BadCodeBytes;
 
 /// A coded part whose merkle proof was verified against its commitment's root;
 /// [`Self::verify`] is the only way to construct one.
@@ -252,7 +455,7 @@ impl CodedTracker {
     /// and `id`.
     fn insert_part(
         &mut self,
-        id: &DataId,
+        id: &CodedId,
         commitment: &SpiceDataCommitment,
         ordinal: usize,
         part: Box<[u8]>,

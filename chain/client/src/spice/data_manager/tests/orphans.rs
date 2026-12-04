@@ -11,8 +11,8 @@ use near_primitives::reed_solomon::reed_solomon_num_data_parts;
 const BUDGET: u64 = ByteSize::mib(16).0;
 
 /// The item parked for the block `block_hash(block)`.
-fn item_at(block: u64) -> DataId {
-    DataId::receipt_proof(block_hash(block), ShardId::new(0), ShardId::new(1))
+fn item_at(block: u64) -> CodedId {
+    CodedId::ReceiptProof(ReceiptProofId::new(block_hash(block), ShardId::new(0), ShardId::new(1)))
 }
 
 /// A message for `item_at(block)` from `sender` with one part of `part_bytes` bytes and no proof.
@@ -46,7 +46,7 @@ fn parked_parts(
 /// A message for `id` from `sender` with a part of `part_bytes` bytes and a proof of
 /// `proof_items` items for each of `ordinals`, under one commitment.
 fn parked_parts_for(
-    id: &DataId,
+    id: &CodedId,
     sender: &AccountId,
     ordinals: &[u64],
     part_bytes: u64,
@@ -67,8 +67,9 @@ fn parked_parts_for(
         root: CryptoHash::default(),
         encoded_length: 0,
     };
-    let data = signed_by(&signer, id, &commitment, parts);
+    let data = signed_by(&signer, &id.clone().into(), &commitment, parts);
     let (sender, verified) = AuthenticatedSender::verify(data, &[signer.public_key()]).unwrap();
+    let verified = verified.into_coded().unwrap();
     ParkedParts::new(sender, verified.commitment, verified.parts)
 }
 
@@ -167,7 +168,8 @@ fn a_sender_can_park_a_full_cap_again_once_its_block_ages_out() {
 fn taking_one_item_of_a_block_keeps_the_others_parked_and_charged_until_they_age_out() {
     let mut pool = OrphanPool::default();
     let sender = producer(0);
-    let other = DataId::receipt_proof(block_hash(0), ShardId::new(0), ShardId::new(2));
+    let other =
+        CodedId::ReceiptProof(ReceiptProofId::new(block_hash(0), ShardId::new(0), ShardId::new(2)));
     assert_eq!(pool.park(item_at(0), parked(0, &sender, 1), BUDGET, 0), ParkOutcome::Parked);
     let other_parts = parked_parts_for(&other, &sender, &[0], 1, 0);
     assert_eq!(pool.park(other.clone(), other_parts, BUDGET, 0), ParkOutcome::Parked);
