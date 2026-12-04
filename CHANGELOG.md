@@ -14,6 +14,7 @@
 * The epoch statistics behind validator kickout and early chunk producer reassignment are now stored per block in the new hot-only `DBCol::AggregatedEpochStats` column, so reading them no longer walks back to the epoch start. A migration that raises `DB_VERSION` from 54 to 55 writes the rows for the final head's epoch and the blocks above the final head. A node cannot roll back to a release at version 54. ([#16655](https://github.com/near/nearcore/pull/16655))
 * **Important note for operators:** do not run `neard undo-block` with the previous release right before upgrading to this release. The migration does not write rows for the header-only blocks that `undo-block` leaves behind, and the node then cannot record their children. ([#16655](https://github.com/near/nearcore/pull/16655))
 * `MIN_SUPPORTED_DB_VERSION` is raised from 45 to 51, the database version of 2.14, and the migrations from older versions are removed. A node with a database at version 45 to 50, such as one from 2.13, must first run 2.14 or 2.15 once to migrate it. Older databases already needed an older release first.
+* A node reserves some of its inbound Tier 3 connection capacity for validators. `network.inbound_tier3_connections_reserved_for_validators` defaults to a quarter of `network.max_inbound_tier3_connections`.
 
 ## [2.15.0]
 
