@@ -119,11 +119,6 @@ impl NodeCluster {
         self
     }
 
-    pub fn set_save_tx_outcomes(mut self, save: bool) -> Self {
-        self.save_tx_outcomes = Some(save);
-        self
-    }
-
     pub async fn run_and_then_shutdown<F, R>(self, f: F)
     where
         R: future::Future<Output = ()> + 'static,
