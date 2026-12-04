@@ -4,8 +4,7 @@
 
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
-use crate::setup::env::TestLoopEnv;
-use near_async::time::Duration;
+use crate::tests::sync::util::await_sync_hash;
 use near_chain::Chain;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
@@ -15,17 +14,6 @@ use near_primitives::state_sync::{RootProof, ShardStateSyncResponseHeader};
 use near_primitives::types::ShardId;
 use std::collections::HashMap;
 use std::sync::Arc;
-
-fn await_sync_hash(env: &mut TestLoopEnv) -> CryptoHash {
-    // Past the genesis epoch, so the layout lookup the check performs uses a real epoch id.
-    env.node_runner(0).run_until_new_epoch();
-    env.node_runner(0).run_until(
-        |node| node.client().chain.get_sync_hash(&node.head().last_block_hash).unwrap().is_some(),
-        Duration::seconds(20),
-    );
-    let node = env.node(0);
-    node.client().chain.get_sync_hash(&node.head().last_block_hash).unwrap().unwrap()
-}
 
 /// Only the labels move. The receipts and the paths stay as they were, and the set of labels is
 /// unchanged, so the uniqueness check and every merkle check still pass.
