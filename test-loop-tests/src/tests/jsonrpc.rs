@@ -1,12 +1,23 @@
 use crate::setup::builder::TestLoopBuilder;
+use crate::utils::account::{create_account_id, create_validator_id};
 use crate::utils::sharded_rpc::{assert_rpc_error, rpc_error_info};
 use near_async::time::Duration;
+use near_jsonrpc_primitives::errors::ServerError;
 use near_jsonrpc_primitives::message::Message;
+use near_jsonrpc_primitives::types::config::RpcProtocolConfigRequest;
 use near_jsonrpc_primitives::types::receipts::{ReceiptReference, RpcReceiptRequest};
+use near_jsonrpc_primitives::types::transactions::{RpcTransactionStatusRequest, TransactionInfo};
 use near_o11y::testonly::init_test_logger;
+use near_parameters::{RuntimeConfigStore, RuntimeConfigView};
+use near_primitives::errors::{InvalidTxError, TxExecutionError};
+use near_primitives::fees::tx_cost;
 use near_primitives::hash::CryptoHash;
 use near_primitives::serialize::to_base64;
-use near_primitives::types::{AccountId, Balance, BlockId};
+use near_primitives::types::{
+    AccountId, Balance, BlockId, BlockReference, EpochReference, Finality,
+};
+use near_primitives::version::PROTOCOL_VERSION;
+use near_primitives::views::TxExecutionStatus;
 use serde_json::json;
 
 /// Get a block by height using jsonrpc
@@ -125,4 +136,210 @@ fn test_rpc_receipt_unknown_receipt_error() {
 
     assert_rpc_error(&err, "UNKNOWN_RECEIPT");
     assert_eq!(rpc_error_info(&err)["receipt_id"], bogus_receipt_id.to_string());
+}
+
+#[test]
+fn test_rpc_block_unknown_block_error() {
+    init_test_logger();
+
+    let mut env = TestLoopBuilder::new().enable_rpc().build();
+
+    let unknown_height = env.rpc_node().head().height + 100;
+    let err = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| client.block_by_id(BlockId::Height(unknown_height)),
+            Duration::seconds(5),
+        )
+        .unwrap_err();
+    assert_rpc_error(&err, "UNKNOWN_BLOCK");
+}
+
+#[test]
+fn test_rpc_protocol_config_unknown_block_error() {
+    init_test_logger();
+
+    let mut env = TestLoopBuilder::new().enable_rpc().build();
+
+    let unknown_height = env.rpc_node().head().height + 100;
+    let err = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| {
+                client.EXPERIMENTAL_protocol_config(RpcProtocolConfigRequest {
+                    block_reference: BlockReference::BlockId(BlockId::Height(unknown_height)),
+                })
+            },
+            Duration::seconds(5),
+        )
+        .unwrap_err();
+    assert_rpc_error(&err, "UNKNOWN_BLOCK");
+}
+
+#[test]
+fn test_rpc_gas_price_unknown_block_error() {
+    init_test_logger();
+
+    let mut env = TestLoopBuilder::new().enable_rpc().build();
+
+    let unknown_height = env.rpc_node().head().height + 100;
+    let err = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| client.gas_price(Some(BlockId::Height(unknown_height))),
+            Duration::seconds(5),
+        )
+        .unwrap_err();
+    assert_rpc_error(&err, "UNKNOWN_BLOCK");
+}
+
+#[test]
+fn test_rpc_protocol_config_runtime_config() {
+    init_test_logger();
+
+    let mut env = TestLoopBuilder::new().enable_rpc().build();
+
+    let config = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| {
+                client.EXPERIMENTAL_protocol_config(RpcProtocolConfigRequest {
+                    block_reference: BlockReference::Finality(Finality::None),
+                })
+            },
+            Duration::seconds(5),
+        )
+        .unwrap();
+    let latest_runtime_config =
+        RuntimeConfigStore::new().get_config(PROTOCOL_VERSION).as_ref().clone();
+    assert_eq!(
+        json!(config.config_view.runtime_config),
+        json!(RuntimeConfigView::from(latest_runtime_config))
+    );
+}
+
+#[test]
+fn test_rpc_validators_by_block_id() {
+    init_test_logger();
+
+    let mut env = TestLoopBuilder::new().enable_rpc().build();
+
+    // A block id names an epoch only if it is the epoch's last block. The head is now the first
+    // block of a new epoch, so its parent is the last block of the previous epoch.
+    env.rpc_runner().run_until_new_epoch();
+    let head = env.rpc_node().head();
+    let last_block = env.rpc_node().client().chain.get_block_header(&head.prev_block_hash).unwrap();
+    let mid_block_hash = *last_block.prev_hash();
+
+    let err = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| {
+                client.validators(Some(EpochReference::BlockId(BlockId::Hash(mid_block_hash))))
+            },
+            Duration::seconds(5),
+        )
+        .unwrap_err();
+    assert_rpc_error(&err, "VALIDATOR_INFO_UNAVAILABLE");
+
+    let last_block_hash = *last_block.hash();
+    let validators = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| {
+                client.validators(Some(EpochReference::BlockId(BlockId::Hash(last_block_hash))))
+            },
+            Duration::seconds(5),
+        )
+        .unwrap();
+    let validator_ids: Vec<_> =
+        validators.current_validators.into_iter().map(|v| v.account_id).collect();
+    assert_eq!(validator_ids, vec![create_validator_id(0)]);
+
+    let validators = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(|client| client.validators(None), Duration::seconds(5))
+        .unwrap();
+    let validator_ids: Vec<_> =
+        validators.current_validators.into_iter().map(|v| v.account_id).collect();
+    assert_eq!(validator_ids, vec![create_validator_id(0)]);
+}
+
+#[test]
+fn test_rpc_validators_by_current_epoch_id() {
+    init_test_logger();
+
+    let mut env = TestLoopBuilder::new().enable_rpc().build();
+
+    let epoch_id = env.rpc_node().head().epoch_id;
+    let validators = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| client.validators(Some(EpochReference::EpochId(epoch_id))),
+            Duration::seconds(5),
+        )
+        .unwrap();
+    let validator_ids: Vec<_> =
+        validators.current_validators.into_iter().map(|v| v.account_id).collect();
+    assert_eq!(validator_ids, vec![create_validator_id(0)]);
+}
+
+#[test]
+fn test_rpc_broadcast_tx_commit_not_enough_balance() {
+    init_test_logger();
+
+    let user = create_account_id("user");
+    let balance = Balance::from_near(10);
+    let gas_price = Balance::from_yoctonear(100_000_000);
+    let mut env = TestLoopBuilder::new()
+        .enable_rpc()
+        .add_user_account(&user, balance)
+        .gas_prices(gas_price, gas_price)
+        .build();
+
+    let amount = Balance::from_near(100);
+    let tx = env.rpc_node().tx_send_money(&user, &user, amount);
+    let node = env.rpc_node();
+    let config = node.client().runtime_adapter.get_runtime_config(PROTOCOL_VERSION);
+    let expected_cost = tx_cost(config, &tx.transaction, gas_price).unwrap().total_cost;
+    let tx_base64 = to_base64(&borsh::to_vec(&tx).unwrap());
+    let err = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| client.broadcast_tx_commit(tx_base64),
+            Duration::seconds(10),
+        )
+        .unwrap_err();
+    let error: ServerError = serde_json::from_value(*err.data.unwrap()).unwrap();
+    assert_eq!(
+        error,
+        ServerError::TxExecutionError(TxExecutionError::InvalidTxError(
+            InvalidTxError::NotEnoughBalance { signer_id: user, balance, cost: expected_cost }
+        ))
+    );
+}
+
+#[test]
+fn test_rpc_tx_status_unknown_transaction() {
+    init_test_logger();
+
+    let mut env = TestLoopBuilder::new().enable_rpc().build();
+
+    let tx_hash = CryptoHash::hash_bytes(b"unknown transaction");
+    let err = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| {
+                client.tx_status(RpcTransactionStatusRequest {
+                    transaction_info: TransactionInfo::TransactionId {
+                        tx_hash,
+                        sender_account_id: create_validator_id(0),
+                    },
+                    wait_until: TxExecutionStatus::None,
+                })
+            },
+            Duration::seconds(5),
+        )
+        .unwrap_err();
+    assert_eq!(*err.data.unwrap(), json!(format!("Transaction {tx_hash} doesn't exist")));
 }
