@@ -9,8 +9,8 @@ pub type TrieValue = std::sync::Arc<[u8]>;
 #[derive(BorshSerialize, BorshDeserialize, Clone, Eq, PartialEq, ProtocolSchema)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
-/// TODO (#8984): consider supporting format containing trie values only for
-/// state part boundaries and storing state items for state part range.
+/// See `crate::state_part::StatePartKeyValues` for a format that holds trie values only for
+/// the state part boundaries and the state items of the part range (#8984).
 pub enum PartialState {
     /// State represented by the set of unique trie values (`RawTrieNodeWithSize`s and state values).
     TrieValues(Vec<TrieValue>) = 0,

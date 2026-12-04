@@ -47,11 +47,21 @@ impl Drop for ReusableVecU8 {
     }
 }
 
+/// The freelist reserves space for at most this many freed byte arrays in advance.
+const MAX_RESERVED_FREE: usize = 4096;
+
 impl VecU8Freelist {
     /// Create a new freelist with an expected number of non-reused allocations.
     /// The expected number is used to detect incorrect usage of the freelist.
+    /// It is not reserved in advance beyond `MAX_RESERVED_FREE`: the trie
+    /// constructor that checks a state part expects two allocations per nibble
+    /// of the longest key, and a malicious peer chooses that key.
     pub fn new(expected_allocs: usize) -> Self {
-        Self { free: Vec::with_capacity(expected_allocs), num_allocs: 0, expected_allocs }
+        Self {
+            free: Vec::with_capacity(expected_allocs.min(MAX_RESERVED_FREE)),
+            num_allocs: 0,
+            expected_allocs,
+        }
     }
 
     /// Returns a byte array, by either reusing one or allocating a new one
@@ -86,5 +96,18 @@ impl Drop for VecU8Freelist {
         for mut vec in self.free.drain(..) {
             vec.internal_free();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VecU8Freelist;
+
+    /// A freelist that expects more allocations than fit in memory does not reserve them.
+    #[test]
+    fn expected_allocations_are_not_reserved() {
+        let mut freelist = VecU8Freelist::new(usize::MAX / 2);
+        let vec = freelist.alloc();
+        freelist.free(vec);
     }
 }

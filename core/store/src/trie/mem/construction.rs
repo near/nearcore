@@ -7,6 +7,55 @@ use crate::trie::mem::node::InputMemTrieNode;
 use near_primitives::state::FlatStateValue;
 use smallvec::SmallVec;
 
+/// A trie node that `TrieConstructor` completed. Its children are already completed nodes.
+pub enum ConstructedNode<'a, Id> {
+    /// `extension` is the encoded nibbles of the rest of the key.
+    Leaf {
+        extension: &'a [u8],
+        value: &'a FlatStateValue,
+    },
+    /// `extension` is the encoded nibbles to the child.
+    Extension {
+        extension: &'a [u8],
+        child: Id,
+    },
+    Branch {
+        children: [Option<Id>; NUM_CHILDREN],
+        value: Option<&'a FlatStateValue>,
+    },
+}
+
+/// Creates the nodes of a trie that `TrieConstructor` builds. `TrieConstructor` completes each
+/// node after all its children, in key order of the nodes' last keys.
+pub trait TrieConstructionSink {
+    type NodeId: Copy;
+
+    fn make_node(&mut self, node: ConstructedNode<'_, Self::NodeId>) -> Self::NodeId;
+}
+
+/// Builds an in-memory trie in the arena.
+impl<A: ArenaMut> TrieConstructionSink for A {
+    type NodeId = MemTrieNodeId;
+
+    fn make_node(&mut self, node: ConstructedNode<'_, MemTrieNodeId>) -> MemTrieNodeId {
+        let input_node = match node {
+            ConstructedNode::Leaf { extension, value } => {
+                InputMemTrieNode::Leaf { value, extension }
+            }
+            ConstructedNode::Extension { extension, child } => {
+                InputMemTrieNode::Extension { extension, child }
+            }
+            ConstructedNode::Branch { children, value: None } => {
+                InputMemTrieNode::Branch { children }
+            }
+            ConstructedNode::Branch { children, value: Some(value) } => {
+                InputMemTrieNode::BranchWithValue { children, value }
+            }
+        };
+        MemTrieNodeId::new(self, input_node)
+    }
+}
+
 /// Algorithm to construct a trie from a given stream of sorted leaf values.
 ///
 /// This is a bottom-up algorithm that avoids constructing trie nodes until
@@ -64,16 +113,16 @@ use smallvec::SmallVec;
 //
 // As the bottom two segments are no longer part of the right-most path, they
 // are converted to concrete TrieMemNodeId's.
-pub struct TrieConstructor<'a, A: ArenaMut> {
-    arena: &'a mut A,
-    segments: Vec<TrieConstructionSegment>,
+pub struct TrieConstructor<'a, S: TrieConstructionSink> {
+    sink: &'a mut S,
+    segments: Vec<TrieConstructionSegment<S::NodeId>>,
     trail_freelist: VecU8Freelist,
 }
 
 /// A segment of the rightmost path of the trie under construction, as
 /// described above. Ultimately, a segment is turned into a node when it's
 /// no longer part of the rightmost path.
-struct TrieConstructionSegment {
+struct TrieConstructionSegment<Id> {
     /// Always determined at the beginning. If true, this is a branch node,
     /// possibly with value; if not, this is either leaf or extension node.
     is_branch: bool,
@@ -86,12 +135,12 @@ struct TrieConstructionSegment {
     value: Option<FlatStateValue>,
     // Only used if is_branch is true. The children that are already
     // constructed. The last child currently being constructed is not in here.
-    children: SmallVec<[(u8, MemTrieNodeId); 4]>,
+    children: SmallVec<[(u8, Id); 4]>,
     // Only used for extension nodes; the child that is already constructed.
-    child: Option<MemTrieNodeId>,
+    child: Option<Id>,
 }
 
-impl TrieConstructionSegment {
+impl<Id: Copy> TrieConstructionSegment<Id> {
     /// Prepares a segment that represents a branch node, possibly with value.
     fn new_branch(initial_trail: ReusableVecU8, value: Option<FlatStateValue>) -> Self {
         Self {
@@ -128,29 +177,25 @@ impl TrieConstructionSegment {
         self.value.is_some() && !self.is_branch
     }
 
-    fn to_node(&self, arena: &mut impl ArenaMut) -> MemTrieNodeId {
-        let input_node = if self.is_branch {
+    fn to_node<S: TrieConstructionSink<NodeId = Id>>(&self, sink: &mut S) -> Id {
+        let node = if self.is_branch {
             assert!(!self.children.is_empty());
             assert!(self.child.is_none());
             let mut children = [None; NUM_CHILDREN];
             for (i, child) in &self.children {
                 children[*i as usize] = Some(*child);
             }
-            if let Some(value) = &self.value {
-                InputMemTrieNode::BranchWithValue { children, value }
-            } else {
-                InputMemTrieNode::Branch { children }
-            }
+            ConstructedNode::Branch { children, value: self.value.as_ref() }
         } else if let Some(value) = &self.value {
             assert!(self.child.is_none());
             assert!(self.children.is_empty());
-            InputMemTrieNode::Leaf { value, extension: &self.trail }
+            ConstructedNode::Leaf { extension: &self.trail, value }
         } else {
             assert!(self.child.is_some());
             assert!(self.children.is_empty());
-            InputMemTrieNode::Extension { extension: &self.trail, child: self.child.unwrap() }
+            ConstructedNode::Extension { extension: &self.trail, child: self.child.unwrap() }
         };
-        MemTrieNodeId::new(arena, input_node)
+        sink.make_node(node)
     }
 }
 
@@ -187,28 +232,35 @@ impl NibblesHelper for NibbleSlice<'_> {
     }
 }
 
-impl<'a, A: ArenaMut> TrieConstructor<'a, A> {
-    pub fn new(arena: &'a mut A) -> Self {
+impl<'a, S: TrieConstructionSink> TrieConstructor<'a, S> {
+    pub fn new(sink: &'a mut S) -> Self {
         // We should only have as many allocations as the number of segments
         // alive, which is at most the length of keys. We give a generous
         // margin on top of that. If this is exceeded in production, an error
         // is printed; if exceeded in debug, it panics.
         const EXPECTED_FREELIST_MAX_ALLOCATIONS: usize = 4096;
-        Self {
-            arena,
-            segments: vec![],
-            trail_freelist: VecU8Freelist::new(EXPECTED_FREELIST_MAX_ALLOCATIONS),
-        }
+        Self::with_expected_allocations(sink, EXPECTED_FREELIST_MAX_ALLOCATIONS)
     }
 
-    fn recycle_segment(&mut self, segment: TrieConstructionSegment) {
+    /// Like `new`, for keys of up to `max_key_len` bytes. Segments are at most one per nibble of
+    /// the last key, plus a few more while a segment splits.
+    pub fn with_max_key_len(sink: &'a mut S, max_key_len: usize) -> Self {
+        let expected_allocations = max_key_len.saturating_mul(2).saturating_add(16).max(4096);
+        Self::with_expected_allocations(sink, expected_allocations)
+    }
+
+    fn with_expected_allocations(sink: &'a mut S, expected_allocations: usize) -> Self {
+        Self { sink, segments: vec![], trail_freelist: VecU8Freelist::new(expected_allocations) }
+    }
+
+    fn recycle_segment(&mut self, segment: TrieConstructionSegment<S::NodeId>) {
         self.trail_freelist.free(segment.trail);
     }
 
     /// Encodes the bottom-most segment into a node, and pops it off the stack.
     fn pop_segment(&mut self) {
         let segment = self.segments.pop().unwrap();
-        let node = segment.to_node(self.arena);
+        let node = segment.to_node(self.sink);
         self.recycle_segment(segment);
         let parent = self.segments.last_mut().unwrap();
         if parent.is_branch {
@@ -388,7 +440,7 @@ impl<'a, A: ArenaMut> TrieConstructor<'a, A> {
     /// responsible for incrementing its refcount.
     ///
     /// None is returned iff add_leaf was never called.
-    pub fn finalize(mut self) -> Option<MemTrieNodeId> {
+    pub fn finalize(mut self) -> Option<S::NodeId> {
         while self.segments.len() > 1 {
             self.pop_segment();
         }
@@ -396,14 +448,14 @@ impl<'a, A: ArenaMut> TrieConstructor<'a, A> {
             None
         } else {
             let segment = self.segments.pop().unwrap();
-            let ret = segment.to_node(self.arena);
+            let ret = segment.to_node(self.sink);
             self.recycle_segment(segment);
             Some(ret)
         }
     }
 }
 
-impl<'a, A: ArenaMut> Drop for TrieConstructor<'a, A> {
+impl<'a, S: TrieConstructionSink> Drop for TrieConstructor<'a, S> {
     fn drop(&mut self) {
         for segment in std::mem::take(&mut self.segments) {
             self.recycle_segment(segment);

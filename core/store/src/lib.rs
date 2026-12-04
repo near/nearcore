@@ -20,7 +20,7 @@ pub use crate::trie::update::{
 pub use crate::trie::{
     ApplyStatePartResult, KeyForStateChanges, KeyLookupMode, NibbleSlice, PartialStorage,
     PrefetchApi, PrefetchError, RawTrieNode, RawTrieNodeWithSize, STATE_SNAPSHOT_COLUMNS,
-    ShardTries, StateSnapshot, StateSnapshotConfig, Trie, TrieAccess, TrieCache,
+    ShardTries, StatePartError, StateSnapshot, StateSnapshotConfig, Trie, TrieAccess, TrieCache,
     TrieCachingStorage, TrieChanges, TrieConfig, TrieDBStorage, TrieStorage, WrappedTrieChanges,
     estimator,
 };

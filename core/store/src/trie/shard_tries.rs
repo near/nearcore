@@ -402,6 +402,29 @@ impl ShardTries {
         )
     }
 
+    /// Writes the trie nodes and values of a state part, like `apply_all`, but does not put them
+    /// in the shard cache. State sync writes the whole trie of a shard, so the cache would only
+    /// keep the nodes of the last parts, and copying every node into it takes about as long as
+    /// writing it to the store update.
+    pub fn apply_state_part_insertions(
+        &self,
+        trie_changes: &TrieChanges,
+        shard_uid: ShardUId,
+        store_update: &mut TrieStoreUpdateAdapter,
+    ) {
+        debug_assert!(trie_changes.deletions.is_empty());
+        for TrieRefcountAddition { trie_node_or_value_hash, trie_node_or_value, rc } in
+            &trie_changes.insertions
+        {
+            store_update.increment_refcount_by(
+                shard_uid,
+                trie_node_or_value_hash,
+                trie_node_or_value,
+                *rc,
+            );
+        }
+    }
+
     /// NOTE: This method does not update memtries, thus if memtries could be enabled, also call `apply_memtrie_changes`.
     /// TODO: Consider calling apply_memtrie_changes in this function or adding a new function to call both.
     pub fn apply_all(

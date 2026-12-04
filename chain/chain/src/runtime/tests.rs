@@ -951,12 +951,14 @@ fn test_state_sync() {
         new_env.runtime.validate_state_root_node(&root_node_wrong, &env.state_roots[0]),
         StateRootNodeValidationResult::Invalid
     ));
+    let epoch_id = &new_env.head.epoch_id;
     assert!(matches!(
         new_env.runtime.validate_state_part(
             ShardId::new(0),
             &Trie::EMPTY_ROOT,
             StatePartId::new(0, 1),
-            &state_part
+            &state_part,
+            epoch_id,
         ),
         StatePartValidationResult::Invalid
     ));
@@ -965,8 +967,8 @@ fn test_state_sync() {
         &env.state_roots[0],
         StatePartId::new(0, 1),
         &state_part,
+        epoch_id,
     );
-    let epoch_id = &new_env.head.epoch_id;
     new_env
         .runtime
         .apply_state_part(

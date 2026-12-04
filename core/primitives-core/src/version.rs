@@ -149,6 +149,11 @@ pub enum ProtocolFeature {
     /// trie nodes are recorded only when the state update is finalized, after the storage
     /// proof limits are checked. The read records the same nodes now, so the limits count them.
     ReadQueueKeysBeforePush,
+    /// State parts hold key-value pairs and the trie nodes on the part boundaries, not all trie
+    /// nodes (`StatePart::V2`). The receiver rebuilds the other trie nodes from the pairs. This
+    /// makes state parts about 3x smaller. Nodes create such parts for a sync hash whose epoch
+    /// has this protocol version, so every node that can request them can also read them.
+    KeyValueStateParts,
 }
 
 impl ProtocolFeature {
@@ -193,6 +198,7 @@ impl ProtocolFeature {
             ProtocolFeature::FixMlDsaCostCharging => 157,
             ProtocolFeature::ReceiptPromiseInputSizeLimit => 157,
             ProtocolFeature::ContractCompilationStatus => 158,
+            ProtocolFeature::KeyValueStateParts => 160,
             // Spice is setup to include nightly, but not be part of it for now so that features
             // that are released before spice can be tested properly.
             ProtocolFeature::Spice => 180,
@@ -240,7 +246,7 @@ pub fn assert_supported_protocol_version(current_protocol_version: ProtocolVersi
 const STABLE_PROTOCOL_VERSION: ProtocolVersion = 89;
 
 // On nightly, pick big enough version to support all features.
-const NIGHTLY_PROTOCOL_VERSION: ProtocolVersion = 159;
+const NIGHTLY_PROTOCOL_VERSION: ProtocolVersion = 160;
 
 // TODO(spice): Once spice is mature and close to release make it part of nightly - at the point in
 // time cargo feature for spice should be removed as well.

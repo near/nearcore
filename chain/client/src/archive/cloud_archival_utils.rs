@@ -16,9 +16,10 @@ use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::archive::cloud_storage::{
     BlockData, CloudRetrievalError, CloudStorage, EpochData, NewChunkData, ShardBatch, ShardData,
 };
-use near_store::{DBCol, KeyForStateChanges, ShardTries, ShardUId, Store, StoreUpdate};
+use near_store::{
+    DBCol, KeyForStateChanges, ShardTries, ShardUId, StatePartError, Store, StoreUpdate,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io;
 
 /// Errors from reader-side custom logic on top of cloud retrieval.
 #[derive(thiserror::Error, Debug)]
@@ -40,7 +41,7 @@ pub enum CloudArchivalReaderError {
     #[error("no state root for shard {shard_uid} under block {block_hash}")]
     NoStateAnchor { shard_uid: ShardUId, block_hash: CryptoHash },
     #[error("shard {shard_uid} state part {part_id:?}: {error}")]
-    StatePartDeserialization { shard_uid: ShardUId, part_id: StatePartId, error: io::Error },
+    InvalidStatePart { shard_uid: ShardUId, part_id: StatePartId, error: StatePartError },
     #[error(
         "state root at block {block_hash} shard {shard_id}: applied {applied}, recorded {recorded}"
     )]

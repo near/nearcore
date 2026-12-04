@@ -1031,28 +1031,45 @@ impl NightshadeRuntime {
         let trie_with_state =
             self.tries.get_trie_with_block_hash_for_shard(shard_uid, *state_root, &prev_hash, true);
 
-        let trie_nodes = self.tries.get_trie_nodes_for_part_from_snapshot(
-            shard_uid,
-            state_root,
-            &prev_hash,
-            part_id,
-            trie_with_state,
-        );
-        let partial_state = match trie_nodes {
-            Ok(partial_state) => partial_state,
+        // Nodes that sync to this epoch run a protocol version that reads key-value parts.
+        let protocol_version = self.epoch_manager.get_epoch_protocol_version(&epoch_id)?;
+        let state_part = if ProtocolFeature::KeyValueStateParts.enabled(protocol_version) {
+            self.tries
+                .get_state_part_key_values_from_snapshot(
+                    shard_uid,
+                    state_root,
+                    &prev_hash,
+                    part_id,
+                    trie_with_state,
+                )
+                .map(|key_values| {
+                    StatePart::from_key_values(&key_values, self.state_parts_compression_lvl)
+                })
+        } else {
+            self.tries
+                .get_trie_nodes_for_part_from_snapshot(
+                    shard_uid,
+                    state_root,
+                    &prev_hash,
+                    part_id,
+                    trie_with_state,
+                )
+                .map(|partial_state| {
+                    StatePart::from_partial_state(partial_state, self.state_parts_compression_lvl)
+                })
+        };
+        match state_part {
+            Ok(state_part) => Ok(state_part),
             // Expected while a snapshot is being created; the caller retries.
             Err(err @ SnapshotError::LockWouldBlock) => {
                 tracing::debug!(target: "runtime", %shard_id, part_id.index, part_id.total, %prev_hash, %state_root, "state snapshot is locked, will retry");
-                return Err(StorageError::from(err).into());
+                Err(StorageError::from(err).into())
             }
             Err(err) => {
                 tracing::error!(target: "runtime", ?err, part_id.index, part_id.total, %prev_hash, %state_root, %shard_id, "can't get trie nodes for state part");
-                return Err(StorageError::from(err).into());
+                Err(StorageError::from(err).into())
             }
-        };
-        let state_part =
-            StatePart::from_partial_state(partial_state, self.state_parts_compression_lvl);
-        Ok(state_part)
+        }
     }
 
     fn validate_state_part_impl(
@@ -1060,20 +1077,29 @@ impl NightshadeRuntime {
         state_root: &StateRoot,
         part_id: StatePartId,
         part: &StatePart,
+        epoch_id: &EpochId,
     ) -> StatePartValidationResult {
-        let partial_state = match part.to_partial_state() {
-            Ok(partial_state) => partial_state,
-            Err(err) => {
-                // Deserialization error means we've got the data from malicious peer
-                tracing::error!(target: "state-parts", ?err, "state part deserialization error");
+        if matches!(part, StatePart::V2(_)) {
+            // Nodes create key-value parts only for an epoch with `KeyValueStateParts`. Before
+            // that, reading them is code that no honest peer needs.
+            let protocol_version = match self.epoch_manager.get_epoch_protocol_version(epoch_id) {
+                Ok(protocol_version) => protocol_version,
+                Err(err) => {
+                    tracing::error!(target: "state-parts", ?err, ?epoch_id, "cannot get the protocol version of a state part");
+                    return StatePartValidationResult::Invalid;
+                }
+            };
+            if !ProtocolFeature::KeyValueStateParts.enabled(protocol_version) {
+                tracing::error!(target: "state-parts", ?epoch_id, protocol_version, "key-value state part for a protocol version without key-value state parts");
                 return StatePartValidationResult::Invalid;
             }
-        };
-        match Trie::validate_state_part(state_root, part_id, partial_state) {
-            Ok(_) => StatePartValidationResult::Valid,
-            // Storage error should not happen
+        }
+        match Trie::validate_state_part_of_any_version(state_root, part_id, part) {
+            Ok(()) => StatePartValidationResult::Valid,
+            // A part that cannot be read or does not prove its contents came from a malicious
+            // or broken peer.
             Err(err) => {
-                tracing::error!(target: "state-parts", ?err, "state part storage error");
+                tracing::error!(target: "state-parts", ?err, "invalid state part");
                 StatePartValidationResult::Invalid
             }
         }
@@ -2078,9 +2104,10 @@ impl RuntimeAdapter for NightshadeRuntime {
         state_root: &StateRoot,
         part_id: StatePartId,
         part: &StatePart,
+        epoch_id: &EpochId,
     ) -> StatePartValidationResult {
         let instant = Instant::now();
-        let res = self.validate_state_part_impl(state_root, part_id, part);
+        let res = self.validate_state_part_impl(state_root, part_id, part, epoch_id);
         let elapsed = instant.elapsed();
         let is_ok = match res {
             StatePartValidationResult::Valid => "ok",
@@ -2104,15 +2131,13 @@ impl RuntimeAdapter for NightshadeRuntime {
             .with_label_values(&[&shard_id.to_string()])
             .start_timer();
 
-        let part = part
-            .to_partial_state()
-            .expect("Part was already validated earlier, so could never fail here");
         let ApplyStatePartResult { trie_changes, flat_state_delta, contract_codes } =
-            Trie::apply_state_part(state_root, part_id, part);
+            Trie::apply_state_part_of_any_version(state_root, part_id, part)
+                .expect("part was already validated earlier, so could never fail here");
         let tries = self.get_tries();
         let shard_uid = self.get_shard_uid_from_epoch_id(shard_id, epoch_id)?;
         let mut store_update = tries.store_update();
-        tries.apply_all(&trie_changes, shard_uid, &mut store_update);
+        tries.apply_state_part_insertions(&trie_changes, shard_uid, &mut store_update);
         tracing::trace!(target: "chain", %shard_id, values_count = %flat_state_delta.len(), "inserting values to flat storage");
         // TODO: `apply_to_flat_state` inserts values with random writes, which can be time consuming.
         //       Optimize taking into account that flat state values always correspond to a consecutive range of keys.

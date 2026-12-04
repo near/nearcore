@@ -47,12 +47,14 @@ pub(crate) async fn install_state_snapshot(
         let part_id = StatePartId::new(part_index, num_parts);
         let state_part =
             cloud_storage.retrieve_state_part(epoch_height, epoch_id, shard_id, part_id).await?;
-        let partial_state = state_part.to_partial_state().map_err(|error| {
-            CloudArchivalReaderError::StatePartDeserialization { shard_uid, part_id, error }
-        })?;
-        let apply_result = Trie::apply_state_part(&state_root, part_id, partial_state);
+        // Checks the part, so a bad part is an error, not a panic, and does not rebuild the
+        // trie nodes of a key-value part first.
+        let apply_result =
+            Trie::apply_state_part_of_any_version(&state_root, part_id, &state_part).map_err(
+                |error| CloudArchivalReaderError::InvalidStatePart { shard_uid, part_id, error },
+            )?;
         let mut store_update = tries.store_update();
-        tries.apply_all(&apply_result.trie_changes, shard_uid, &mut store_update);
+        tries.apply_state_part_insertions(&apply_result.trie_changes, shard_uid, &mut store_update);
         store_update.commit();
     }
     tracing::info!(target: "cloud_archival", %shard_uid, num_parts, "installed a state snapshot");

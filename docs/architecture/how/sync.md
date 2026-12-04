@@ -256,10 +256,35 @@ State sync also downloads the sync hash block, its previous block, and extra
 blocks for incoming receipts. The node validates each block before it saves it.
 If the block hash or signature is invalid, the node bans the peer that sent it.
 
-State parts are limited in size and entry count. The chunk headers in the state
-header must be at the requested shard's index in their block. Receipt proofs in
-the state header must have a `from_shard_id` whose shard index matches their
-merkle path index.
+A state part holds the part of the trie between two boundary keys. The
+boundaries split the trie by the memory usage that the trie nodes record, so
+the receiver can compute them from the state root and the nodes on the paths
+to the boundaries. A part comes in one of these formats:
+
+* `StatePart::V1`: all trie nodes and values of the part, zstd-compressed.
+* `StatePart::V2` (protocol feature `KeyValueStateParts`): the key-value pairs
+  of the part, each distinct value once, and the trie nodes on the paths to the
+  two boundaries with their left siblings, zstd-compressed. The receiver finds
+  the part boundaries from the boundary nodes. Then it walks the boundary nodes
+  from the state root. It builds each subtree that lies fully inside the part
+  from its run of sorted keys, bottom-up in one pass
+  (`core/store/src/trie/state_parts/key_values.rs`), and compares the subtree
+  hash with the child hash in the parent. A boundary node's value inside the
+  part must be the next key. As for a `V1` part, the receiver rejects a part
+  with boundary nodes or values it does not need. Applying the part writes the
+  same trie nodes, values and flat state as the `V1` part. Each trie node and
+  each distinct value is hashed once, and there is no lookup of nodes by hash
+  outside the boundary nodes, so checking and applying a `V2` part costs less
+  than a `V1` part. Half of the bytes of a `V1` part are child hashes, which do
+  not compress, so a `V2` part is about 3x smaller.
+  A node creates `V2` parts for a sync hash whose epoch has the protocol
+  version of this feature, so every node that can request them can read them.
+  A node accepts `V2` parts only for such a sync hash, and `V1` parts for any.
+
+State parts are limited in size and entry count, and the keys of a `V2` part
+also in their decoded size. The chunk headers in the state header must be at the
+requested shard's index in their block. Receipt proofs in the state header must
+have a `from_shard_id` whose shard index matches their merkle path index.
 
 If the network moves past the sync hash's epoch, peers no longer serve its state
 parts. When the verified highest height is above

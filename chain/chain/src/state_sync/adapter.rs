@@ -753,8 +753,15 @@ impl ChainStateSyncAdapter {
     ) -> Result<(), Error> {
         let shard_state_header = self.get_state_header(shard_id, sync_hash)?;
         let state_root = shard_state_header.synced_state_root();
+        let epoch_id = *self.chain_store.get_block_header(&sync_hash)?.epoch_id();
         if matches!(
-            self.runtime_adapter.validate_state_part(shard_id, &state_root, part_id, part),
+            self.runtime_adapter.validate_state_part(
+                shard_id,
+                &state_root,
+                part_id,
+                part,
+                &epoch_id
+            ),
             StatePartValidationResult::Invalid
         ) {
             byzantine_assert!(false);
