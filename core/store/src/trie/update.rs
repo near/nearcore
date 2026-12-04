@@ -38,7 +38,7 @@ pub struct TrieUpdate {
 
 static_assertions::assert_impl_all!(TrieUpdate: Send, Sync);
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 /// Code admitted during this chunk, including deferred or failed receipts.
 ///
 /// Admission itself happens per receipt, pre-flight. This shared chunk-level
@@ -46,12 +46,25 @@ static_assertions::assert_impl_all!(TrieUpdate: Send, Sync);
 /// persisting the compilation status per hash, after all receipts of the chunk
 /// were processed. Unlike deployments, compilation status updates are not
 /// rolled back on failing receipts.
+///
+/// External calls have a budget of their own, so that calls that their
+/// contracts refuse, which pay nothing, cannot use up the receipts' budget.
+/// Admitted code is shared: code admitted for one is free for the other.
 struct ContractCompilationTracker {
     compilations: BTreeSet<CryptoHash>,
-    total_bytes: u64,
+    /// Bytes admitted for receipts.
+    receipt_bytes: u64,
+    /// Bytes admitted for external calls.
+    external_call_bytes: u64,
+    /// Whether a receipt was deferred for the receipts' budget. External calls
+    /// that do not fit theirs leave it unset, as receipts still have their own.
     limit_reached: bool,
     allow_one_overrun: bool,
 }
+
+/// The compilations admitted in a chunk at some point, to go back to with
+/// [`TrieUpdate::restore_contract_compilations`].
+pub struct ContractCompilationCheckpoint(ContractCompilationTracker);
 
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
@@ -193,6 +206,18 @@ impl TrieUpdate {
         self.contract_compilation_tracker.try_admit(code_hash, code_len, limit)
     }
 
+    /// Like [`Self::try_admit_contract_compilation`], but against the budget
+    /// of the chunk's external calls, which has no overrun and does not stop
+    /// the chunk's receipts when it runs out.
+    pub fn try_admit_external_call_compilation(
+        &mut self,
+        code_hash: CryptoHash,
+        code_len: u64,
+        limit: u64,
+    ) -> ContractCompilationAdmission {
+        self.contract_compilation_tracker.try_admit_external_call(code_hash, code_len, limit)
+    }
+
     pub fn is_contract_compilation_admitted(&self, code_hash: &CryptoHash) -> bool {
         self.contract_compilation_tracker.compilations.contains(code_hash)
     }
@@ -206,8 +231,22 @@ impl TrieUpdate {
         self.contract_compilation_tracker.limit_reached
     }
 
+    /// The hashes admitted in the chunk and their total bytes, for receipts
+    /// and external calls together.
     pub fn take_contract_compilations(&mut self) -> (BTreeSet<CryptoHash>, u64) {
         self.contract_compilation_tracker.take()
+    }
+
+    /// The compilations admitted so far. Unlike state changes, admissions survive `rollback`, so
+    /// a caller that must forget some of them, like a chunk producer that leaves a call it ran
+    /// out of the chunk, restores them with [`Self::restore_contract_compilations`].
+    pub fn contract_compilation_checkpoint(&self) -> ContractCompilationCheckpoint {
+        ContractCompilationCheckpoint(self.contract_compilation_tracker.clone())
+    }
+
+    /// Forgets the compilations admitted since `checkpoint` was taken.
+    pub fn restore_contract_compilations(&mut self, checkpoint: ContractCompilationCheckpoint) {
+        self.contract_compilation_tracker = checkpoint.0;
     }
 
     pub fn get_ref(
@@ -419,20 +458,38 @@ impl ContractCompilationTracker {
         if self.compilations.contains(&code_hash) {
             return ContractCompilationAdmission::Admitted;
         }
-        if code_len > limit.saturating_sub(self.total_bytes) {
+        if code_len > limit.saturating_sub(self.receipt_bytes) {
             self.limit_reached = true;
             if !std::mem::take(&mut self.allow_one_overrun) {
                 return ContractCompilationAdmission::Deferred;
             }
         }
-        self.total_bytes = self.total_bytes.saturating_add(code_len);
+        self.receipt_bytes = self.receipt_bytes.saturating_add(code_len);
+        self.compilations.insert(code_hash);
+        ContractCompilationAdmission::Admitted
+    }
+
+    fn try_admit_external_call(
+        &mut self,
+        code_hash: CryptoHash,
+        code_len: u64,
+        limit: u64,
+    ) -> ContractCompilationAdmission {
+        if self.compilations.contains(&code_hash) {
+            return ContractCompilationAdmission::Admitted;
+        }
+        if code_len > limit.saturating_sub(self.external_call_bytes) {
+            return ContractCompilationAdmission::Deferred;
+        }
+        self.external_call_bytes = self.external_call_bytes.saturating_add(code_len);
         self.compilations.insert(code_hash);
         ContractCompilationAdmission::Admitted
     }
 
     fn take(&mut self) -> (BTreeSet<CryptoHash>, u64) {
         let tracker = std::mem::take(self);
-        (tracker.compilations, tracker.total_bytes)
+        let total_bytes = tracker.receipt_bytes.saturating_add(tracker.external_call_bytes);
+        (tracker.compilations, total_bytes)
     }
 }
 
@@ -468,6 +525,67 @@ mod tests {
         assert_eq!(compilations, BTreeSet::from([first, second]));
         assert_eq!(total_bytes, 10);
         assert!(!tracker.limit_reached);
+    }
+
+    #[test]
+    fn contract_compilation_tracker_external_calls_have_their_own_budget() {
+        let mut tracker = ContractCompilationTracker::default();
+        let first = hash(b"first");
+        let second = hash(b"second");
+        let third = hash(b"third");
+
+        // External calls fill their budget, with no overrun, and leave the receipts' untouched.
+        tracker.allow_one_overrun = true;
+        let admitted = tracker.try_admit_external_call(first, 6, 10);
+        assert_eq!(admitted, ContractCompilationAdmission::Admitted);
+        let deferred = tracker.try_admit_external_call(second, 6, 10);
+        assert_eq!(deferred, ContractCompilationAdmission::Deferred);
+        assert!(!tracker.limit_reached);
+        assert!(tracker.allow_one_overrun);
+        assert_eq!(tracker.try_admit(second, 10, 10), ContractCompilationAdmission::Admitted);
+        assert!(!tracker.limit_reached);
+
+        // Admitted code is free for both.
+        let shared = tracker.try_admit_external_call(second, 6, 10);
+        assert_eq!(shared, ContractCompilationAdmission::Admitted);
+        assert_eq!(tracker.try_admit(first, 6, 10), ContractCompilationAdmission::Admitted);
+        let deferred = tracker.try_admit_external_call(third, 5, 10);
+        assert_eq!(deferred, ContractCompilationAdmission::Deferred);
+
+        let (compilations, total_bytes) = tracker.take();
+        assert_eq!(compilations, BTreeSet::from([first, second]));
+        assert_eq!(total_bytes, 16);
+    }
+
+    #[test]
+    fn contract_compilation_checkpoint_forgets_later_admissions() {
+        let tries = TestTriesBuilder::new().build();
+        let mut trie_update = tries.new_trie_update(ShardUId::single_shard(), Trie::EMPTY_ROOT);
+        let first = hash(b"first");
+        let second = hash(b"second");
+        let admit = |trie_update: &mut TrieUpdate, code_hash| {
+            trie_update.try_admit_contract_compilation(code_hash, 6, 10)
+        };
+
+        assert_eq!(admit(&mut trie_update, first), ContractCompilationAdmission::Admitted);
+        let checkpoint = trie_update.contract_compilation_checkpoint();
+        assert_eq!(admit(&mut trie_update, second), ContractCompilationAdmission::Deferred);
+        assert!(trie_update.contract_compilation_limit_reached());
+        trie_update.restore_contract_compilations(checkpoint);
+        assert!(!trie_update.contract_compilation_limit_reached());
+
+        // A rollback keeps an admission, a restore forgets it.
+        let checkpoint = trie_update.contract_compilation_checkpoint();
+        assert_eq!(
+            trie_update.try_admit_contract_compilation(second, 4, 10),
+            ContractCompilationAdmission::Admitted
+        );
+        trie_update.rollback();
+        assert!(trie_update.is_contract_compilation_admitted(&second));
+        trie_update.restore_contract_compilations(checkpoint);
+        assert!(trie_update.is_contract_compilation_admitted(&first));
+        assert!(!trie_update.is_contract_compilation_admitted(&second));
+        assert_eq!(trie_update.take_contract_compilations(), (BTreeSet::from([first]), 6));
     }
 
     #[test]

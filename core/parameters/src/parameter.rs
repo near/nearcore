@@ -59,6 +59,9 @@ pub enum Parameter {
     ExternalCallsChunkTransactionsSizeShare,
     /// Max number of external contract calls in a chunk.
     MaxExternalCallsPerChunk,
+    /// Max bytes of not yet compiled code that a chunk's external calls may admit for
+    /// compilation.
+    MaxExternalColdContractBytesPerChunk,
 
     // Account creation config
     MinAllowedTopLevelAccountLength,

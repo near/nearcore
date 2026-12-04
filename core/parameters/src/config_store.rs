@@ -476,19 +476,42 @@ mod tests {
         );
     }
 
+    /// External calls take the size of their contract's code from the loading fee's charge, which
+    /// only `fix_contract_loading_cost` makes, and apply panics without it.
+    #[test]
+    fn test_external_calls_have_contract_loading_cost_fix() {
+        let store = RuntimeConfigStore::new();
+        for version in MIN_SUPPORTED_PROTOCOL_VERSION..=PROTOCOL_VERSION {
+            if ProtocolFeature::ExternalContractCalls.enabled(version) {
+                let config = store.get_config(version);
+                assert!(
+                    config.wasm_config.fix_contract_loading_cost,
+                    "external calls without fix_contract_loading_cost at protocol version {version}"
+                );
+            }
+        }
+    }
+
+    /// The largest contract fits both the receipts' and the external calls' compilation budget.
+    /// External calls get no overrun, so without this a contract that is not compiled yet, as
+    /// every contract is after a VM config change, and that only external calls run, could never
+    /// run.
     #[test]
     fn test_largest_contract_fits_compilation_budget() {
         let store = RuntimeConfigStore::new();
         for version in MIN_SUPPORTED_PROTOCOL_VERSION..=PROTOCOL_VERSION {
             let config = store.get_config(version);
-            assert!(
-                config.max_cold_contract_bytes_per_chunk
-                    >= config.wasm_config.limit_config.max_contract_size,
-                "{} >= {} failed for version {}",
-                config.max_cold_contract_bytes_per_chunk,
-                config.wasm_config.limit_config.max_contract_size,
-                version
-            );
+            let max_contract_size = config.wasm_config.limit_config.max_contract_size;
+            let budgets = [
+                ("receipts", config.max_cold_contract_bytes_per_chunk),
+                ("external calls", config.external_calls_config.max_cold_contract_bytes_per_chunk),
+            ];
+            for (name, budget) in budgets {
+                assert!(
+                    budget >= max_contract_size,
+                    "{name}: {budget} >= {max_contract_size} failed for version {version}"
+                );
+            }
         }
     }
 }
