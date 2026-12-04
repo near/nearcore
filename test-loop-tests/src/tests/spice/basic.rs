@@ -920,16 +920,11 @@ fn test_spice_total_supply_decreases_with_gas_burn() {
     let transfer_cost = FeeHelper::new(runtime_config, gas_price).transfer_cost();
 
     let tx = env.validator().tx_send_money(&sender, &receiver, Balance::from_near(1));
-    let outcome = env.validator_runner().execute_tx(tx, Duration::seconds(10)).unwrap();
-    let last_receipt_height = outcome
-        .receipts_outcome
-        .iter()
-        .map(|receipt| env.validator().block(receipt.block_hash).header().height())
-        .max()
-        .unwrap();
+    env.validator_runner().run_tx(tx, Duration::seconds(10));
 
     // A block subtracts the burn of the blocks it newly certifies.
-    env.validator_runner().run_until_certified(last_receipt_height);
+    let head_height = env.validator().head().height;
+    env.validator_runner().run_until_certified(head_height);
     assert_eq!(
         env.validator().head_block().header().total_supply(),
         initial_total_supply.checked_sub(transfer_cost).unwrap(),
