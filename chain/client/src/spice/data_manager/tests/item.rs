@@ -44,26 +44,44 @@ fn part_of_the_wrong_width_settles_its_commitment_and_binds_its_sender() {
     let (alice, bob, carol) = (0, 1, 2);
     let mut item = item_with_producers(3);
 
-    let in_range = item.insert_part(&encoder, &item_id(), alice, in_range_parts.remove(0));
-    let out_of_range =
-        item.insert_part(&encoder, &item_id(), bob, out_of_range_parts.remove(TOTAL_PARTS));
+    let in_range = item.coded_mut().unwrap().insert_part(
+        &encoder,
+        &item_id(),
+        alice,
+        in_range_parts.remove(0),
+    );
+    let out_of_range = item.coded_mut().unwrap().insert_part(
+        &encoder,
+        &item_id(),
+        bob,
+        out_of_range_parts.remove(TOTAL_PARTS),
+    );
 
     assert_matches!(in_range, PartInsertResult::Garbage(AssembledDataError::WrongTotalParts));
     assert_matches!(out_of_range, PartInsertResult::Garbage(AssembledDataError::WrongTotalParts));
-    assert_matches!(item.commitments().unwrap()[&in_range_commitment], CommitmentState::Settled);
     assert_matches!(
-        item.commitments().unwrap()[&out_of_range_commitment],
-        CommitmentState::Settled
+        item.coded().unwrap().commitments().unwrap()[&in_range_commitment],
+        CommitmentState::Decoded | CommitmentState::Garbage
+    );
+    assert_matches!(
+        item.coded().unwrap().commitments().unwrap()[&out_of_range_commitment],
+        CommitmentState::Decoded | CommitmentState::Garbage
     );
     assert!(tracked_commitments(&item).is_empty());
     // The claim bound its sender, so it may not back another commitment.
-    let result = item.insert_part(&encoder, &item_id(), alice, second_parts.remove(0));
+    let result =
+        item.coded_mut().unwrap().insert_part(&encoder, &item_id(), alice, second_parts.remove(0));
     assert_matches!(result, PartInsertResult::ConflictingCommitment);
     // A later claim on a settled commitment is not needed, and binds too.
-    let late = item.insert_part(&encoder, &item_id(), carol, in_range_parts.remove(0));
+    let late = item.coded_mut().unwrap().insert_part(
+        &encoder,
+        &item_id(),
+        carol,
+        in_range_parts.remove(0),
+    );
     assert_matches!(late, PartInsertResult::AlreadySettled);
     assert_eq!(
-        item.contributors(&in_range_commitment),
+        item.coded().unwrap().contributors(&in_range_commitment),
         HashSet::from([&producer(alice), &producer(carol)])
     );
 }
@@ -87,24 +105,37 @@ fn part_of_the_wrong_length_settles_its_commitment_and_binds_its_sender() {
         // The parts carry valid proofs; only the length disagrees with encoded_length.
         let (bad, mut bad_verified) =
             commit_parts(bad_parts, encoded_length as u64, CryptoHash::default());
-        let result = item.insert_part(&encoder, &item_id(), sender, bad_verified.remove(0));
+        let result = item.coded_mut().unwrap().insert_part(
+            &encoder,
+            &item_id(),
+            sender,
+            bad_verified.remove(0),
+        );
         assert_matches!(result, PartInsertResult::Garbage(AssembledDataError::WrongPartLength));
-        assert_matches!(item.commitments().unwrap()[&bad], CommitmentState::Settled);
-        assert_eq!(item.contributors(&bad), HashSet::from([&producer(sender)]));
+        assert_matches!(
+            item.coded().unwrap().commitments().unwrap()[&bad],
+            CommitmentState::Decoded | CommitmentState::Garbage
+        );
+        assert_eq!(item.coded().unwrap().contributors(&bad), HashSet::from([&producer(sender)]));
     }
 
     // A hostile encoded_length must reject the part, not overflow computing the length.
     let (huge, mut huge_verified) = commit_parts(raw_parts, u64::MAX, CryptoHash::default());
-    let result = item.insert_part(&encoder, &item_id(), carol, huge_verified.remove(0));
+    let result =
+        item.coded_mut().unwrap().insert_part(&encoder, &item_id(), carol, huge_verified.remove(0));
     assert_matches!(result, PartInsertResult::Garbage(AssembledDataError::WrongPartLength));
-    assert_matches!(item.commitments().unwrap()[&huge], CommitmentState::Settled);
+    assert_matches!(
+        item.coded().unwrap().commitments().unwrap()[&huge],
+        CommitmentState::Decoded | CommitmentState::Garbage
+    );
 
     assert!(tracked_commitments(&item).is_empty());
     // Each claim bound its sender; an uninvolved sender may still open a commitment.
-    let result = item.insert_part(&encoder, &item_id(), alice, second_parts.remove(0));
+    let result =
+        item.coded_mut().unwrap().insert_part(&encoder, &item_id(), alice, second_parts.remove(0));
     assert_matches!(result, PartInsertResult::ConflictingCommitment);
     assert_matches!(
-        item.insert_part(&encoder, &item_id(), fresh, second_parts.remove(0)),
+        item.coded_mut().unwrap().insert_part(&encoder, &item_id(), fresh, second_parts.remove(0)),
         PartInsertResult::Accepted
     );
     assert_eq!(tracked_commitments(&item), HashSet::from([&second]));
@@ -119,10 +150,11 @@ fn sender_cannot_back_competing_commitments() {
     let mut item = item_with_producers(1);
 
     assert_matches!(
-        item.insert_part(&encoder, &item_id(), sender, first_parts.remove(0)),
+        item.coded_mut().unwrap().insert_part(&encoder, &item_id(), sender, first_parts.remove(0)),
         PartInsertResult::Accepted
     );
-    let result = item.insert_part(&encoder, &item_id(), sender, second_parts.remove(1));
+    let result =
+        item.coded_mut().unwrap().insert_part(&encoder, &item_id(), sender, second_parts.remove(1));
 
     assert_matches!(result, PartInsertResult::ConflictingCommitment);
     assert_eq!(tracked_commitments(&item), HashSet::from([&first]));
@@ -140,18 +172,27 @@ fn duplicate_part_binds_its_sender_to_the_commitment() {
     let mut item = item_with_producers(2);
 
     assert_matches!(
-        item.insert_part(&encoder, &item_id(), alice, first_parts.remove(0)),
+        item.coded_mut().unwrap().insert_part(&encoder, &item_id(), alice, first_parts.remove(0)),
         PartInsertResult::Accepted
     );
     // A duplicate is a verified claim on the commitment, so it binds like any part.
     assert_matches!(
-        item.insert_part(&encoder, &item_id(), bob, first_parts_again.remove(0)),
+        item.coded_mut().unwrap().insert_part(
+            &encoder,
+            &item_id(),
+            bob,
+            first_parts_again.remove(0)
+        ),
         PartInsertResult::Duplicate
     );
-    let result = item.insert_part(&encoder, &item_id(), bob, second_parts.remove(1));
+    let result =
+        item.coded_mut().unwrap().insert_part(&encoder, &item_id(), bob, second_parts.remove(1));
 
     assert_matches!(result, PartInsertResult::ConflictingCommitment);
-    assert_eq!(item.contributors(&first), HashSet::from([&producer(alice), &producer(bob)]));
+    assert_eq!(
+        item.coded().unwrap().contributors(&first),
+        HashSet::from([&producer(alice), &producer(bob)])
+    );
 }
 
 #[test]
@@ -167,16 +208,24 @@ fn decode_settles_the_commitment_and_refuses_later_parts_under_it() {
     let data = decode(&mut item, &encoder, parts, backers.clone());
 
     assert_matches!(data, Decoded::ReceiptProof(..));
-    assert_matches!(item.commitments().unwrap()[&commitment], CommitmentState::Settled);
+    assert_matches!(
+        item.coded().unwrap().commitments().unwrap()[&commitment],
+        CommitmentState::Decoded | CommitmentState::Garbage
+    );
     assert!(tracked_commitments(&item).is_empty());
-    assert_eq!(item.contributors(&commitment).len(), DATA_PARTS);
+    assert_eq!(item.coded().unwrap().contributors(&commitment).len(), DATA_PARTS);
     // A re-sent part under the settled commitment is not needed, from anyone.
     for (part, sender) in late_parts.into_iter().zip([backers.start, fresh]) {
-        let result = item.insert_part(&encoder, &item_id(), sender, part);
+        let result = item.coded_mut().unwrap().insert_part(&encoder, &item_id(), sender, part);
         assert_matches!(result, PartInsertResult::AlreadySettled);
     }
     // Its contributors stay bound to it.
-    let result = item.insert_part(&encoder, &item_id(), backers.start, other_parts.remove(0));
+    let result = item.coded_mut().unwrap().insert_part(
+        &encoder,
+        &item_id(),
+        backers.start,
+        other_parts.remove(0),
+    );
     assert_matches!(result, PartInsertResult::ConflictingCommitment);
     assert!(tracked_commitments(&item).is_empty());
 }
@@ -193,11 +242,11 @@ fn a_done_item_refuses_every_part_and_binds_no_producer() {
     item.mark_done();
 
     for part in fresh_parts.drain(..DATA_PARTS) {
-        let result = item.insert_part(&encoder, &item_id(), unbound, part);
+        let result = item.coded_mut().unwrap().insert_part(&encoder, &item_id(), unbound, part);
         assert_matches!(result, PartInsertResult::AlreadySettled);
     }
     assert_eq!(
-        item.unbound_producers().map(|(ordinal, _)| ordinal).collect::<Vec<_>>(),
+        item.unbound_producers().into_iter().map(|(ordinal, _)| ordinal).collect::<Vec<_>>(),
         [unbound as u64]
     );
 }
@@ -219,8 +268,14 @@ fn second_commitment_decodes_after_the_first_settled() {
 
     assert_eq!(first_decoded, decoded_data(&item_id(), first_data));
     assert_eq!(second_decoded, decoded_data(&item_id(), second_data));
-    assert_matches!(item.commitments().unwrap()[&first], CommitmentState::Settled);
-    assert_matches!(item.commitments().unwrap()[&second], CommitmentState::Settled);
+    assert_matches!(
+        item.coded().unwrap().commitments().unwrap()[&first],
+        CommitmentState::Decoded | CommitmentState::Garbage
+    );
+    assert_matches!(
+        item.coded().unwrap().commitments().unwrap()[&second],
+        CommitmentState::Decoded | CommitmentState::Garbage
+    );
 }
 
 #[test]
@@ -238,8 +293,11 @@ fn decoded_data_not_matching_the_committed_hash_is_garbage() {
         panic!("lying commitment did not report garbage: {result:?}");
     };
     assert_matches!(error, AssembledDataError::HashMismatch);
-    assert_eq!(item.contributors(&lying).len(), DATA_PARTS);
-    assert_matches!(item.commitments().unwrap()[&lying], CommitmentState::Settled);
+    assert_eq!(item.coded().unwrap().contributors(&lying).len(), DATA_PARTS);
+    assert_matches!(
+        item.coded().unwrap().commitments().unwrap()[&lying],
+        CommitmentState::Decoded | CommitmentState::Garbage
+    );
 }
 
 #[test]
@@ -255,8 +313,11 @@ fn decoded_data_not_matching_its_id_is_garbage() {
         panic!("mismatched commitment did not report garbage: {result:?}");
     };
     assert_matches!(error, AssembledDataError::InvalidToShardId);
-    assert_eq!(item.contributors(&other).len(), DATA_PARTS);
-    assert_matches!(item.commitments().unwrap()[&other], CommitmentState::Settled);
+    assert_eq!(item.coded().unwrap().contributors(&other).len(), DATA_PARTS);
+    assert_matches!(
+        item.coded().unwrap().commitments().unwrap()[&other],
+        CommitmentState::Decoded | CommitmentState::Garbage
+    );
 }
 
 #[test]
@@ -272,7 +333,10 @@ fn decoded_data_from_another_source_shard_is_garbage() {
         panic!("mismatched commitment did not report garbage: {result:?}");
     };
     assert_matches!(error, AssembledDataError::InvalidFromShardId);
-    assert_matches!(item.commitments().unwrap()[&other], CommitmentState::Settled);
+    assert_matches!(
+        item.coded().unwrap().commitments().unwrap()[&other],
+        CommitmentState::Decoded | CommitmentState::Garbage
+    );
 }
 
 #[test]
@@ -285,7 +349,12 @@ fn garbage_decode_settles_the_commitment_and_leaves_the_others_tracked() {
     let fresh = DATA_PARTS + 1;
     let mut item = item_with_producers(DATA_PARTS + 2);
     assert_matches!(
-        item.insert_part(&encoder, &item_id(), honest_producer, honest_parts.remove(0)),
+        item.coded_mut().unwrap().insert_part(
+            &encoder,
+            &item_id(),
+            honest_producer,
+            honest_parts.remove(0)
+        ),
         PartInsertResult::Accepted
     );
     let late_garbage_parts = garbage_parts.split_off(DATA_PARTS);
@@ -296,12 +365,15 @@ fn garbage_decode_settles_the_commitment_and_leaves_the_others_tracked() {
         panic!("garbage commitment did not report garbage: {result:?}");
     };
     assert_matches!(error, AssembledDataError::Undecodable);
-    assert_eq!(item.contributors(&garbage).len(), DATA_PARTS);
-    assert_matches!(item.commitments().unwrap()[&garbage], CommitmentState::Settled);
+    assert_eq!(item.coded().unwrap().contributors(&garbage).len(), DATA_PARTS);
+    assert_matches!(
+        item.coded().unwrap().commitments().unwrap()[&garbage],
+        CommitmentState::Decoded | CommitmentState::Garbage
+    );
     assert_eq!(tracked_commitments(&item), HashSet::from([&honest]));
     // A re-sent garbage part under the settled commitment is not needed.
     for (part, sender) in late_garbage_parts.into_iter().zip([liars.start, fresh]) {
-        let result = item.insert_part(&encoder, &item_id(), sender, part);
+        let result = item.coded_mut().unwrap().insert_part(&encoder, &item_id(), sender, part);
         assert_matches!(result, PartInsertResult::AlreadySettled);
     }
     assert_eq!(tracked_commitments(&item), HashSet::from([&honest]));
@@ -321,12 +393,21 @@ fn garbage_backer_stays_bound_to_the_settled_commitment() {
     );
 
     // Settling must not free its providers to open a fresh commitment.
-    let result =
-        item.insert_part(&encoder, &item_id(), liars.start, second_garbage_parts.remove(0));
+    let result = item.coded_mut().unwrap().insert_part(
+        &encoder,
+        &item_id(),
+        liars.start,
+        second_garbage_parts.remove(0),
+    );
 
     assert_matches!(result, PartInsertResult::ConflictingCommitment);
     // An uninvolved sender still may.
-    let result = item.insert_part(&encoder, &item_id(), fresh, second_garbage_parts.remove(0));
+    let result = item.coded_mut().unwrap().insert_part(
+        &encoder,
+        &item_id(),
+        fresh,
+        second_garbage_parts.remove(0),
+    );
     assert_matches!(result, PartInsertResult::Accepted);
 }
 

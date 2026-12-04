@@ -97,6 +97,7 @@ impl TestonlySyncChunkExecutorActor {
             }),
             witness: noop().into_sender(),
             receipt_proof_needs: noop().into_sender(),
+            contract_code_needs: noop().into_sender(),
         };
         Self {
             actor: ChunkExecutorActor::new(

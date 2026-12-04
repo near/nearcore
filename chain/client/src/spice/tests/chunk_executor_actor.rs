@@ -247,6 +247,7 @@ impl TestActor {
                         .unwrap();
                 }
             }),
+            contract_code_needs: noop().into_sender(),
         };
         let core_writer_actor = Arc::new(RwLock::new(SpiceCoreWriterActor::new(
             runtime.store().chain_store(),

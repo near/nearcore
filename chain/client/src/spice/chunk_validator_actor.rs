@@ -1,7 +1,8 @@
+use crate::spice::data_distributor_actor::{CodeNeedChange, SpiceContractCodeNeeds};
 use crate::stateless_validation::contracts_cache_contains_contract;
 use lru::LruCache;
 use near_async::futures::{AsyncComputationSpawner, AsyncComputationSpawnerExt as _};
-use near_async::messaging::{CanSend as _, Handler, IntoSender as _, Sender};
+use near_async::messaging::{Handler, IntoSender as _, Sender};
 use near_chain::spice::activation::{
     SpiceMessageGate, SpiceMessageKind, is_spice_or_last_pre_spice_block,
 };
@@ -16,19 +17,16 @@ use near_chain_configs::MutableValidatorSigner;
 use near_epoch_manager::EpochManagerAdapter;
 use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
-use near_network::spice::data_distribution::{
-    SpiceChunkContractAccessesMessage, SpiceContractCodeResponseMessage,
-};
+use near_network::spice::data_distribution::SpiceChunkContractAccessesMessage;
 use near_network::types::{NetworkRequests, PeerManagerAdapter, PeerManagerMessageRequest};
 use near_o11y::span_wrapped_msg::SpanWrapped;
 use near_primitives::errors::EpochError;
-use near_primitives::hash::{CryptoHash, hash};
+use near_primitives::hash::CryptoHash;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::{
     CodeBytes, CodeHash, MAX_CONTRACTS_PER_REQUEST,
     MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE, SpiceChunkContractAccesses,
-    SpiceContractCodeRequest, SpiceContractCodeResponse,
 };
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{AccountId, EpochId, ShardId};
@@ -37,6 +35,7 @@ use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::version::PROTOCOL_VERSION;
 use near_store::Store;
 use near_store::adapter::StoreAdapter as _;
+use near_vm_runner::ContractCode;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::iter::repeat_n;
@@ -48,10 +47,9 @@ mod boundary;
 
 // Each pending chunk stores its uncompressed witness candidates plus uncompressed contracts.
 // A chunk holds at most one candidate per producer of its shard, each bounded by
-// MAX_UNCOMPRESSED_STATE_WITNESS_SIZE (64 MiB). The contracts of each code request are bounded by
-// MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE (256 MiB), and a chunk sends at most one request
-// per candidate plus one for its contract accesses. With honest producers, one candidate and one
-// request per chunk, MAX_PENDING_CHUNKS * 320 MiB ≈ 7.5 GiB.
+// MAX_UNCOMPRESSED_STATE_WITNESS_SIZE (64 MiB). The contracts each candidate and the contract
+// accesses list take are bounded by MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE (256 MiB).
+// With honest producers, one candidate per chunk, MAX_PENDING_CHUNKS * 320 MiB ≈ 7.5 GiB.
 // On the other hand if the validator follows 8 shards this means 3 pending chunks per shard on
 // average, so we do not want to drop below that.
 // TODO(spice): add test covering the relationship between constants.
@@ -72,6 +70,7 @@ pub struct SpiceChunkValidatorActor {
     validator_signer: MutableValidatorSigner,
     core_reader: SpiceCoreReader,
     core_writer_sender: Sender<SpiceChunkEndorsementMessage>,
+    contract_code_needs_sender: Sender<SpiceContractCodeNeeds>,
 
     /// Witnesses we cannot process yet because the referenced block, or the execution
     /// results it depends on, are not in the store.
@@ -82,96 +81,143 @@ pub struct SpiceChunkValidatorActor {
         LruCache<CryptoHash, HashMap<(ShardId, AccountId), SpiceChunkContractAccesses>>,
     validation_spawner: Arc<dyn AsyncComputationSpawner>,
 
-    /// Per-chunk witness candidates and contract code, until our endorsement exists.
+    /// Per-chunk witness candidates and contract code, until our endorsement exists. A chunk
+    /// dropped from it no longer needs code.
     partial_chunk_data: LruCache<SpiceChunkId, PartialChunkData>,
 
     spice_gate: SpiceMessageGate,
 }
 
-/// A chunk's witness candidates and the contract code requested for them.
+/// A chunk's witness candidates and the contract code they need.
 pub(super) struct PartialChunkData {
-    /// Whether a contract accesses message arrived; only the first one starts a code request.
-    accesses_received: bool,
-    /// Code requests sent to producers; each hash is in at most one of them.
-    // TODO(spice-data-distribution): code is requested once and never again, so a request
-    // that is never answered stalls every candidate needing that code until the chunk is evicted.
-    requests: Vec<CodeRequest>,
-    /// Requested code received so far.
-    /// TODO(spice),TODO(pipelining): This is not strictly needed - we could send the contracts for compilation/caching as they arrive without waiting for all of them + witness to be present.
+    /// Every verified sender of contract accesses for the chunk; each executed it.
+    holders: HashSet<AccountId>,
+    /// The code the first accesses message listed and this node misses; `None` until one
+    /// arrives.
+    accessed: Option<CodeWanter>,
+    /// Code received so far.
     code: HashMap<CodeHash, CodeBytes>,
     /// Candidates whose block is ready, waiting for contract code.
     candidates: Vec<WitnessCandidate>,
 }
 
-/// Contract code asked for in one request, and the bytes of it stored so far.
-struct CodeRequest {
-    contracts: HashSet<CodeHash>,
-    /// At most `MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE`.
+/// Code one source of a chunk's needs lists and misses, with the bytes stored for it, at most
+/// `MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE`.
+#[derive(Default)]
+struct CodeWanter {
+    missing: HashSet<CodeHash>,
     bytes_stored: u64,
+}
+
+/// What a wanter did with offered code.
+enum Offer {
+    NotListed,
+    Taken,
+    /// The code would take it past its cap.
+    OverCap,
+}
+
+impl CodeWanter {
+    fn new(missing: HashSet<CodeHash>) -> Self {
+        Self { missing, bytes_stored: 0 }
+    }
+
+    fn offer(&mut self, hash: &CodeHash, length: u64) -> Offer {
+        if !self.missing.contains(hash) {
+            return Offer::NotListed;
+        }
+        let Some(total) = self
+            .bytes_stored
+            .checked_add(length)
+            .filter(|total| *total <= MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE)
+        else {
+            return Offer::OverCap;
+        };
+        self.bytes_stored = total;
+        self.missing.remove(hash);
+        Offer::Taken
+    }
 }
 
 /// A witness waiting for the contract code its own accesses list names.
 struct WitnessCandidate {
     witness: SpiceChunkStateWitness,
     /// Listed code neither cached nor received yet.
-    missing: HashSet<CodeHash>,
+    wanter: CodeWanter,
 }
 
 impl PartialChunkData {
     pub(super) fn new() -> Self {
         Self {
-            accesses_received: false,
-            requests: Vec::new(),
+            holders: HashSet::new(),
+            accessed: None,
             code: HashMap::new(),
             candidates: Vec::new(),
         }
     }
 
-    /// Returns the hashes in `contracts` not requested yet, and marks them as requested by one
-    /// new request.
-    pub(super) fn take_unrequested(&mut self, contracts: HashSet<CodeHash>) -> HashSet<CodeHash> {
-        let unrequested: HashSet<CodeHash> = contracts
-            .into_iter()
-            .filter(|hash| !self.requests.iter().any(|request| request.contracts.contains(hash)))
-            .collect();
-        if !unrequested.is_empty() {
-            self.requests.push(CodeRequest { contracts: unrequested.clone(), bytes_stored: 0 });
-        }
-        unrequested
+    /// Pending data whose first accesses list misses `missing`.
+    #[cfg(test)]
+    pub(super) fn accessing(missing: HashSet<CodeHash>) -> Self {
+        Self { accessed: Some(CodeWanter::new(missing)), ..Self::new() }
     }
 
-    /// Stores `bytes` if `hash` was requested, is not stored yet, and fits what is left of its
-    /// request's cap. Returns whether it was stored.
+    /// The code the chunk still misses.
+    pub(super) fn missing(&self) -> HashSet<CodeHash> {
+        self.accessed
+            .iter()
+            .chain(self.candidates.iter().map(|candidate| &candidate.wanter))
+            .flat_map(|wanter| wanter.missing.iter().cloned())
+            .collect()
+    }
+
+    /// Stores `bytes` if some wanter misses `hash` and has room left under its cap. A wanter
+    /// listing `hash` without room is dropped: its code is no longer needed. Returns whether
+    /// the code was stored.
     pub(super) fn store_code(&mut self, hash: &CodeHash, bytes: &CodeBytes) -> bool {
         if self.code.contains_key(hash) {
             return false;
         }
-        let Some(request) =
-            self.requests.iter_mut().find(|request| request.contracts.contains(hash))
-        else {
-            return false;
-        };
-        let Some(total) = request
-            .bytes_stored
-            .checked_add(bytes.0.len() as u64)
-            .filter(|total| *total <= MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE)
-        else {
-            tracing::debug!(
-                target: "spice_chunk_validator",
-                ?hash,
-                "contract code exceeds what is left of its request's cap; not storing it"
-            );
-            return false;
-        };
-        request.bytes_stored = total;
-        self.code.insert(hash.clone(), bytes.clone());
-        true
+        let length = bytes.0.len() as u64;
+        let mut stored = false;
+        if let Some(accessed) = &mut self.accessed {
+            match accessed.offer(hash, length) {
+                Offer::Taken => stored = true,
+                Offer::OverCap => {
+                    tracing::debug!(target: "spice_chunk_validator", ?hash, "contract code exceeds what is left of the accesses list's cap; dropping the list");
+                    accessed.missing.clear();
+                }
+                Offer::NotListed => {}
+            }
+        }
+        self.candidates.retain_mut(|candidate| match candidate.wanter.offer(hash, length) {
+            Offer::Taken => {
+                stored = true;
+                true
+            }
+            Offer::OverCap => {
+                tracing::debug!(target: "spice_chunk_validator", ?hash, "contract code exceeds what is left of a candidate's cap; dropping the candidate");
+                false
+            }
+            Offer::NotListed => true,
+        });
+        if stored {
+            self.code.insert(hash.clone(), bytes.clone());
+        }
+        stored
     }
 }
 
 #[derive(Debug, PartialEq)]
 pub struct SpiceChunkStateWitnessMessage {
     pub witness: SpiceChunkStateWitness,
+}
+
+/// Contract code the data distributor fetched and checked against its hash.
+#[derive(Debug, PartialEq)]
+pub struct SpiceContractCodeDelivered {
+    pub code_hash: CodeHash,
+    pub code: CodeBytes,
 }
 
 impl near_async::messaging::Actor for SpiceChunkValidatorActor {}
@@ -185,6 +231,7 @@ impl SpiceChunkValidatorActor {
         network_adapter: PeerManagerAdapter,
         validator_signer: MutableValidatorSigner,
         core_writer_sender: Sender<SpiceChunkEndorsementMessage>,
+        contract_code_needs_sender: Sender<SpiceContractCodeNeeds>,
         validation_spawner: ApplyChunksSpawner,
     ) -> Self {
         let core_reader =
@@ -205,6 +252,7 @@ impl SpiceChunkValidatorActor {
             validator_signer,
             core_reader,
             core_writer_sender,
+            contract_code_needs_sender,
             validation_spawner: validation_spawner.into_spawner(validation_thread_limit),
             partial_chunk_data: LruCache::new(NonZeroUsize::new(MAX_PENDING_CHUNKS).unwrap()),
             spice_gate: SpiceMessageGate::default(),
@@ -228,6 +276,7 @@ impl SpiceChunkValidatorActor {
 // chunk validator actor we don't need to handle possibility of missing blocks in this actor.
 impl Handler<ProcessedBlock> for SpiceChunkValidatorActor {
     fn handle(&mut self, ProcessedBlock { block_hash }: ProcessedBlock) {
+        self.resend_code_needs();
         // Pre-spice chunks are validated as part of block processing; no witness
         // can be waiting on a pre-spice block — except a last pre-spice block, whose
         // boundary witness can arrive before the block itself.
@@ -294,21 +343,11 @@ impl Handler<SpiceChunkContractAccessesMessage> for SpiceChunkValidatorActor {
     }
 }
 
-impl Handler<SpiceContractCodeResponseMessage> for SpiceChunkValidatorActor {
-    fn handle(
-        &mut self,
-        SpiceContractCodeResponseMessage(response, _recv_permit): SpiceContractCodeResponseMessage,
-    ) {
-        if !self.spice_gate.should_process(
-            &self.chain_store,
-            self.epoch_manager.as_ref(),
-            SpiceMessageKind::ContractCodeResponse,
-            &response.chunk_id().block_hash,
-        ) {
-            return;
-        }
-        if let Err(err) = self.handle_spice_contract_code_response(response) {
-            tracing::error!(target: "spice_chunk_validator", ?err, "error handling contract code response");
+impl Handler<SpiceContractCodeDelivered> for SpiceChunkValidatorActor {
+    fn handle(&mut self, msg: SpiceContractCodeDelivered) {
+        let SpiceContractCodeDelivered { code_hash, code } = msg;
+        if let Err(err) = self.handle_contract_code_delivered(code_hash, code) {
+            tracing::error!(target: "spice_chunk_validator", ?err, "error handling delivered contract code");
         }
     }
 }
@@ -574,8 +613,9 @@ impl SpiceChunkValidatorActor {
         Ok(())
     }
 
-    /// Handles a contract accesses message from a chunk producer. The first one for a chunk
-    /// requests the listed code not cached yet from its sender, before any witness arrives.
+    /// Handles a contract accesses message from a chunk producer, before any witness arrives.
+    /// Its sender becomes a holder of the chunk's code; the first one for a chunk also lists the
+    /// code the chunk misses.
     fn handle_spice_contract_accesses(
         &mut self,
         accesses: SpiceChunkContractAccesses,
@@ -613,10 +653,6 @@ impl SpiceChunkValidatorActor {
         else {
             return Err(Error::Other("invalid spice contract accesses signature".to_owned()));
         };
-
-        if self.partial_chunk_data.peek(&chunk_id).is_some_and(|entry| entry.accesses_received) {
-            return Ok(());
-        }
         let signer = self
             .validator_signer
             .get()
@@ -624,17 +660,21 @@ impl SpiceChunkValidatorActor {
         if self.forget_if_endorsed(&chunk_id, signer.validator_id()) {
             return Ok(());
         }
-        let uncached = self.uncached_contracts(&epoch_id, accesses.contracts())?;
-        let entry =
-            self.partial_chunk_data.get_or_insert_mut(chunk_id.clone(), PartialChunkData::new);
-        entry.accesses_received = true;
-        let to_request = entry.take_unrequested(uncached);
-        if to_request.is_empty() {
-            return Ok(());
+        let first =
+            self.partial_chunk_data.peek(&chunk_id).is_none_or(|entry| entry.accessed.is_none());
+        let uncached = if first {
+            self.uncached_contracts(&epoch_id, accesses.contracts())?
+        } else {
+            HashSet::new()
+        };
+        let entry = self.partial_chunk_data_entry(&chunk_id);
+        entry.holders.insert(sender);
+        if first {
+            let missing =
+                uncached.into_iter().filter(|hash| !entry.code.contains_key(hash)).collect();
+            entry.accessed = Some(CodeWanter::new(missing));
         }
-        // The sender executed the chunk, so it has the code.
-        // TODO(spice),TODO(spice-contract-distribution): retry with another sender if request fails or times out.
-        self.request_code(&chunk_id, sender, to_request, &signer);
+        self.send_code_needs(&chunk_id);
         Ok(())
     }
 
@@ -700,32 +740,30 @@ impl SpiceChunkValidatorActor {
         }))
     }
 
-    /// Handles a contract code response from a chunk producer. Code is kept for every pending
-    /// chunk that requested it, not just the one in the response.
-    fn handle_spice_contract_code_response(
+    /// Handles contract code the data distributor fetched. Stores it for every pending chunk
+    /// that misses it and compiles it into the compiled contract cache.
+    fn handle_contract_code_delivered(
         &mut self,
-        response: SpiceContractCodeResponse,
+        code_hash: CodeHash,
+        code: CodeBytes,
     ) -> Result<(), Error> {
-        let received: HashMap<CodeHash, CodeBytes> = response
-            .decompress_contracts()?
-            .into_iter()
-            .map(|contract| (CodeHash(hash(&contract.0)), contract))
-            .collect();
         let mut maybe_ready: Vec<SpiceChunkId> = Vec::new();
         for (chunk_id, entry) in &mut self.partial_chunk_data {
-            let mut added = false;
-            for (hash, bytes) in &received {
-                added |= entry.store_code(hash, bytes);
+            if entry.store_code(&code_hash, &code) {
+                maybe_ready.push(chunk_id.clone());
             }
-            if !added {
-                continue;
-            }
-            let PartialChunkData { code, candidates, .. } = entry;
-            for candidate in candidates {
-                candidate.missing.retain(|hash| !code.contains_key(hash));
-            }
-            maybe_ready.push(chunk_id.clone());
         }
+        let Some(chunk_id) = maybe_ready.first() else {
+            return Ok(());
+        };
+        let epoch_id = self.epoch_manager.get_epoch_id(&chunk_id.block_hash)?;
+        let runtime_adapter = self.runtime_adapter.clone();
+        let contract = ContractCode::new(code.0.to_vec(), Some(code_hash.0));
+        self.validation_spawner.spawn("spice_precompile_contract", move || {
+            if let Err(err) = runtime_adapter.precompile_contracts(&epoch_id, vec![contract]) {
+                tracing::debug!(target: "spice_chunk_validator", ?err, ?code_hash, "failed to precompile contract code");
+            }
+        });
         let signer = self
             .validator_signer
             .get()
@@ -737,8 +775,7 @@ impl SpiceChunkValidatorActor {
     }
 
     /// Adds a witness whose block is ready as a candidate of its chunk, unless our endorsement
-    /// exists. Requests the listed code nobody was asked for yet, then submits the chunk's ready
-    /// candidates.
+    /// exists. Sends the chunk's needs, then submits its ready candidates.
     fn add_candidate(
         &mut self,
         msg: SpiceChunkStateWitnessMessage,
@@ -761,29 +798,51 @@ impl SpiceChunkValidatorActor {
         }
         let epoch_id = self.epoch_manager.get_epoch_id(&chunk_id.block_hash)?;
         let uncached = self.uncached_contracts(&epoch_id, witness.contract_accesses())?;
-        // TODO(spice-data-distribution): this always asks the first producer; spread requesters
-        // over the producers and retry with another one if it does not answer. A producer
-        // answers one code request per chunk and requester, so code asked here from a producer
-        // already asked for this chunk never arrives, and the candidate waits until evicted.
-        let producers =
-            self.epoch_manager.get_epoch_chunk_producers_for_shard(&epoch_id, chunk_id.shard_id)?;
-        let producer = producers
-            .first()
-            .cloned()
-            .ok_or_else(|| Error::Other("chunk has no producers".to_owned()))?;
-        let entry =
-            self.partial_chunk_data.get_or_insert_mut(chunk_id.clone(), PartialChunkData::new);
+        let entry = self.partial_chunk_data_entry(&chunk_id);
         let missing: HashSet<CodeHash> =
             uncached.into_iter().filter(|hash| !entry.code.contains_key(hash)).collect();
-        let to_request = entry.take_unrequested(missing.clone());
-        entry.candidates.push(WitnessCandidate { witness, missing });
-        // The data manager delivers one commitment per producer.
-        debug_assert!(entry.candidates.len() <= producers.len());
-        if !to_request.is_empty() {
-            self.request_code(&chunk_id, producer, to_request, &signer);
-        }
+        entry.candidates.push(WitnessCandidate { witness, wanter: CodeWanter::new(missing) });
+        self.send_code_needs(&chunk_id);
         self.validate_ready_candidates(&chunk_id, signer);
         Ok(())
+    }
+
+    /// The pending data of `chunk_id`, inserted if absent. A chunk the insert evicts is no
+    /// longer needed.
+    fn partial_chunk_data_entry(&mut self, chunk_id: &SpiceChunkId) -> &mut PartialChunkData {
+        if !self.partial_chunk_data.contains(chunk_id) {
+            let evicted = self.partial_chunk_data.push(chunk_id.clone(), PartialChunkData::new());
+            if let Some((evicted, _)) = evicted {
+                self.send_code_no_longer_needed(evicted);
+            }
+        }
+        self.partial_chunk_data.get_mut(chunk_id).expect("inserted above")
+    }
+
+    /// Sends the code `chunk_id` misses, if any, with its holders.
+    fn send_code_needs(&self, chunk_id: &SpiceChunkId) {
+        let Some(entry) = self.partial_chunk_data.peek(chunk_id) else {
+            return;
+        };
+        let hashes = entry.missing();
+        if hashes.is_empty() {
+            return;
+        }
+        let change = CodeNeedChange::Needed { hashes, holders: entry.holders.clone() };
+        self.contract_code_needs_sender
+            .send(SpiceContractCodeNeeds { chunk: chunk_id.clone(), change });
+    }
+
+    fn send_code_no_longer_needed(&self, chunk_id: SpiceChunkId) {
+        let change = CodeNeedChange::NoLongerNeeded;
+        self.contract_code_needs_sender.send(SpiceContractCodeNeeds { chunk: chunk_id, change });
+    }
+
+    /// Re-sends what each pending chunk misses.
+    fn resend_code_needs(&self) {
+        for (chunk_id, _) in &self.partial_chunk_data {
+            self.send_code_needs(chunk_id);
+        }
     }
 
     /// Submits for validation each candidate of the chunk whose code is all here. Once our
@@ -795,8 +854,9 @@ impl SpiceChunkValidatorActor {
         let Some(entry) = self.partial_chunk_data.get_mut(chunk_id) else {
             return;
         };
-        let (ready, waiting): (Vec<_>, Vec<_>) =
-            mem::take(&mut entry.candidates).into_iter().partition(|c| c.missing.is_empty());
+        let (ready, waiting): (Vec<_>, Vec<_>) = mem::take(&mut entry.candidates)
+            .into_iter()
+            .partition(|candidate| candidate.wanter.missing.is_empty());
         entry.candidates = waiting;
         let ready: Vec<(SpiceChunkStateWitness, Vec<CodeBytes>)> = ready
             .into_iter()
@@ -839,7 +899,9 @@ impl SpiceChunkValidatorActor {
         if !self.core_reader.endorsement_exists(&chunk_id.block_hash, chunk_id.shard_id, me) {
             return false;
         }
-        self.partial_chunk_data.pop(chunk_id);
+        if self.partial_chunk_data.pop(chunk_id).is_some() {
+            self.send_code_no_longer_needed(chunk_id.clone());
+        }
         if let Entry::Occupied(mut waiting) = self.waiting_for_block.entry(chunk_id.block_hash) {
             waiting.get_mut().retain(|msg| msg.witness.chunk_id() != chunk_id);
             if waiting.get().is_empty() {
@@ -863,19 +925,6 @@ impl SpiceChunkValidatorActor {
             .filter(|hash| !contracts_cache_contains_contract(cache, hash, runtime_config))
             .cloned()
             .collect())
-    }
-
-    fn request_code(
-        &self,
-        chunk_id: &SpiceChunkId,
-        producer: AccountId,
-        contracts: HashSet<CodeHash>,
-        signer: &ValidatorSigner,
-    ) {
-        let request = SpiceContractCodeRequest::new(chunk_id.clone(), contracts, signer);
-        self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
-            NetworkRequests::SpiceContractCodeRequest(producer, request),
-        ));
     }
 }
 

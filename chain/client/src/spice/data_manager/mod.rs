@@ -19,8 +19,8 @@ pub(crate) use encode::{EncodedData, EncodedLengthTooLarge, encode};
 use heights::{ChainHeights, ExpiredHeights, LowestNeededHeights};
 use item::VerifiedCodedPart;
 pub(crate) use item::{AssembledDataError, SpiceData};
-use item::{FetchItem, PartInsertResult};
-use items::Items;
+use item::{Assembly, BadCodeBytes, FetchItem, PartInsertResult};
+use items::{Items, PullOnlyLane};
 use near_async::time::Instant;
 use near_chain::{Block, Error};
 use near_chain_configs::MutableValidatorSigner;
@@ -34,8 +34,10 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::reed_solomon::ReedSolomonEncoderCache;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataPart, SpicePartialData, SpiceVerifiedPartialData,
+    SpiceDataBody, SpiceDataCommitment, SpiceDataIdentifier, SpiceDataPart, SpicePartialData,
+    SpiceVerifiedPartialData, VerifyPartialDataError,
 };
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use near_primitives::utils::get_execution_results_key;
 use near_store::DBCol;
@@ -43,7 +45,7 @@ use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use orphans::OrphanPool;
 pub(crate) use policy::ServePolicies;
-use policy::{receipt_proof, witness};
+use policy::{contract_code, receipt_proof, witness};
 pub(crate) use pull::{Config as PullConfig, PullRequest};
 use pull::{Deliveries, Pulls};
 pub use request::RequesterFault;
@@ -73,6 +75,10 @@ pub(crate) const MAX_REQUESTED_DATA_IDS: usize = 32;
 /// witness of up to 64 MiB.
 pub(crate) const MAX_REQUESTED_WITNESSES: usize = 2;
 
+/// Max number of contract code entries a single batched request may carry. Serving one reads
+/// and sends up to 4 MiB.
+pub(crate) const MAX_REQUESTED_CODES: usize = 4;
+
 #[cfg(test)]
 mod tests;
 
@@ -99,6 +105,19 @@ pub(crate) enum SenderFault {
     EncodedLengthTooLarge,
     #[error("part merkle proof is longer than any item's tree is tall")]
     MerkleProofTooLong,
+    #[error("message body does not have the shape its id's kind carries")]
+    KindMismatch,
+    #[error("contract code bytes do not hash to the code hash")]
+    BadCodeBytes,
+}
+
+impl From<VerifyPartialDataError> for SenderFault {
+    fn from(err: VerifyPartialDataError) -> Self {
+        match err {
+            VerifyPartialDataError::InvalidSignature => SenderFault::InvalidSignature,
+            VerifyPartialDataError::KindMismatch => SenderFault::KindMismatch,
+        }
+    }
 }
 
 /// Outcome of accepting parts for an item.
@@ -116,21 +135,23 @@ pub(crate) enum PartsOutcome {
     NotWanted,
 }
 
-/// The producers of `id` in the epoch of `epoch_info` and `shard_layout`, in the parts' encoding
-/// order. Fetching and serving both take part ordinals from this list.
+/// The producers of `chunk` in the epoch of `epoch_info` and `shard_layout`, in the parts'
+/// encoding order. Fetching and serving both take part ordinals from this list.
 fn producers_in_epoch(
     epoch_info: &EpochInfo,
     shard_layout: &ShardLayout,
-    id: &DataId,
+    chunk: &SpiceChunkId,
 ) -> Result<Vec<AccountId>, Error> {
-    Ok(epoch_chunk_producers_for_shard(epoch_info, shard_layout, id.producing_chunk().shard_id)?)
+    Ok(epoch_chunk_producers_for_shard(epoch_info, shard_layout, chunk.shard_id)?)
 }
 
-/// The largest encoded length a commitment for `id` may claim.
+/// The largest encoded length a commitment for `id` may claim; for contract code, the largest
+/// blob.
 fn max_encoded_length(id: &DataId) -> u64 {
     match id {
         DataId::ReceiptProof(_) => receipt_proof::MAX_ENCODED_LENGTH,
         DataId::Witness(_) => witness::MAX_ENCODED_LENGTH,
+        DataId::ContractCode(_) => contract_code::MAX_LENGTH,
     }
 }
 
@@ -152,6 +173,16 @@ pub enum NeedChange {
     /// No proof from a block below this height is needed.
     NoLongerNeededBelow(BlockHeight),
     /// No proof is needed: the shard is no longer applied.
+    NoLongerNeeded,
+}
+
+/// A change in which contract code the chunk validator needs for one chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeNeedChange {
+    /// The chunk misses this code. `holders` sent contract accesses for the chunk, which proves
+    /// they executed it.
+    Needed { hashes: HashSet<CodeHash>, holders: HashSet<AccountId> },
+    /// The chunk was dropped: endorsed or evicted.
     NoLongerNeeded,
 }
 
@@ -225,6 +256,7 @@ impl SpiceDataManager {
                 receipt_proof::is_pushed_to(self.epoch_manager.as_ref(), me.as_ref(), id)
             }
             DataId::Witness(_) => Ok(witness::is_pushed_to(me.as_ref())),
+            DataId::ContractCode(_) => Ok(false),
         }
     }
 
@@ -234,6 +266,7 @@ impl SpiceDataManager {
         match id {
             DataId::ReceiptProof(id) => receipt_proof::is_done(&store, &id.source, id.to_shard),
             DataId::Witness(chunk_id) => witness::is_done(&store, self.me().as_ref(), chunk_id),
+            DataId::ContractCode(_) => false,
         }
     }
 
@@ -248,6 +281,7 @@ impl SpiceDataManager {
                 self.me().as_ref(),
                 chunk_id,
             ),
+            DataId::ContractCode(_) => Ok(false),
         }
     }
 
@@ -258,13 +292,15 @@ impl SpiceDataManager {
             .expect("a producer of a tracked item should be a validator in its block's epoch")
     }
 
-    /// Index of the producer of `item` that `sender` is, if it signed with one of its keys.
+    /// Index of the producer of the coded `item` that `sender` is, if it signed with one of its
+    /// keys.
     fn producer_signed_by(
         &self,
         item: &FetchItem,
         sender: &AuthenticatedSender,
     ) -> Result<usize, SenderFault> {
-        let index = item.producer_index(sender.account_id()).ok_or(SenderFault::NotAProducer)?;
+        let coded = item.coded().expect("parked parts are of coded items");
+        let index = coded.producer_index(sender.account_id()).ok_or(SenderFault::NotAProducer)?;
         if !self.signing_keys(item, sender.account_id()).contains(sender.key()) {
             return Err(SenderFault::InvalidSignature);
         }
@@ -331,11 +367,12 @@ impl SpiceDataManager {
             && self.canonical_block_hash(block.height())? != Some(*block.hash()))
     }
 
-    /// A new item for `id` from `block`.
+    /// A new item for the coded `id` from `block`.
     fn new_item(&self, block: &BlockHeader, id: &DataId) -> Result<FetchItem, Error> {
         let epoch_info = self.epoch_manager.get_epoch_info(block.epoch_id())?;
         let shard_layout = self.epoch_manager.get_shard_layout(block.epoch_id())?;
-        let producers = producers_in_epoch(&epoch_info, &shard_layout, id)?;
+        let producing_chunk = id.producing_chunk().expect("a new item from a block is coded");
+        let producers = producers_in_epoch(&epoch_info, &shard_layout, producing_chunk)?;
         Ok(FetchItem::new(block.height(), *block.epoch_id(), *block.next_epoch_id(), producers))
     }
 
@@ -357,18 +394,117 @@ impl SpiceDataManager {
                 }
             }
             NeedChange::NoLongerNeededBelow(height) => {
-                for id in self.items.pull_only_ids_in(to_shard, ..height) {
+                let lane = PullOnlyLane::ReceiptsInto(to_shard);
+                for id in self.items.pull_only_ids_in(lane, ..height) {
                     self.remove_item(&id);
                 }
             }
             NeedChange::NoLongerNeeded => {
-                for id in self.items.pull_only_ids_in(to_shard, ..) {
+                for id in self.items.pull_only_ids_in(PullOnlyLane::ReceiptsInto(to_shard), ..) {
                     self.remove_item(&id);
                 }
             }
         }
         self.handle_done_items();
         self.pulls.receipt_proofs_to_issue(now, &self.items, &mut self.delivered_items)
+    }
+
+    /// Applies a change in the contract code the chunk validator needs for `chunk`. Returns the
+    /// contract code pull requests to send now.
+    pub(crate) fn on_contract_code_needs(
+        &mut self,
+        chunk: SpiceChunkId,
+        change: CodeNeedChange,
+        now: Instant,
+    ) -> Vec<PullRequest> {
+        match change {
+            CodeNeedChange::Needed { hashes, holders } => {
+                if let Err(err) = self.track_needed_code(&chunk, hashes, &holders) {
+                    tracing::error!(target: "spice_data_distribution", ?err, ?chunk, "failed to track the contract code a chunk misses");
+                }
+            }
+            CodeNeedChange::NoLongerNeeded => self.release_code(&chunk),
+        }
+        self.pulls.code_to_issue(now, &self.items, &mut self.delivered_items)
+    }
+
+    /// Tracks each of `hashes`, which `chunk` misses, as a pullable item, or re-aims its item at
+    /// `chunk` if `chunk` is higher than its anchor, and adds `holders` and the producers bound
+    /// to the decoded witness of `chunk` as its holders. Nothing for a chunk on a fork at or below
+    /// the final head or below the witness kind's lowest needed height.
+    fn track_needed_code(
+        &mut self,
+        chunk: &SpiceChunkId,
+        hashes: HashSet<CodeHash>,
+        holders: &HashSet<AccountId>,
+    ) -> Result<(), Error> {
+        let header = self.chain_store.get_block_header(&chunk.block_hash)?;
+        if self.is_fork_at_or_below_final_head(&header)?
+            || self.heights.expired(&DataId::Witness(chunk.clone()), header.height())
+        {
+            return Ok(());
+        }
+        let witness_producers = self.decoded_witness_producers(chunk);
+        let anchor_producers = self
+            .epoch_manager
+            .get_epoch_chunk_producers_for_shard(header.epoch_id(), chunk.shard_id)?;
+        let (height, epoch_id, next_epoch_id) =
+            (header.height(), *header.epoch_id(), *header.next_epoch_id());
+        for code_hash in hashes {
+            let id = DataId::ContractCode(code_hash);
+            match self.items.get(&id) {
+                None => {
+                    let item = FetchItem::new_blob(height, epoch_id, next_epoch_id, chunk.clone());
+                    self.items.insert_pull_only(id.clone(), item);
+                    self.items.mark_pullable(&id);
+                }
+                Some(item) if item.height < height => self.items.reanchor(
+                    &id,
+                    chunk.clone(),
+                    height,
+                    epoch_id,
+                    next_epoch_id,
+                    &anchor_producers,
+                ),
+                Some(_) => {}
+            }
+            let blob = self
+                .items
+                .get_mut(&id)
+                .and_then(FetchItem::blob_mut)
+                .expect("the code item was tracked above");
+            blob.add_holders(holders.iter().chain(&witness_producers), chunk);
+        }
+        Ok(())
+    }
+
+    /// The producers bound to the commitment this node decoded the witness of `chunk` under.
+    fn decoded_witness_producers(&self, chunk: &SpiceChunkId) -> Vec<AccountId> {
+        let witness = self.items.get(&DataId::Witness(chunk.clone()));
+        let Some(coded) = witness.and_then(FetchItem::coded) else {
+            return Vec::new();
+        };
+        coded.decoded_contributors().into_iter().cloned().collect()
+    }
+
+    /// Stops fetching the contract code anchored at `chunk`.
+    fn release_code(&mut self, chunk: &SpiceChunkId) {
+        let Some(header) = self.chain_store.get_block_header_if_exists(&chunk.block_hash) else {
+            return;
+        };
+        let height = header.height();
+        let anchored: Vec<DataId> = self
+            .items
+            .pull_only_ids_in(PullOnlyLane::ContractCode, height..=height)
+            .into_iter()
+            .filter(|id| {
+                let blob = self.items.get(id).and_then(FetchItem::blob);
+                blob.is_some_and(|blob| &blob.anchor == chunk)
+            })
+            .collect();
+        for id in anchored {
+            self.remove_item(&id);
+        }
     }
 
     /// Tracks `id`, which the chunk executor misses, unless it is tracked or done, and makes it
@@ -378,7 +514,8 @@ impl SpiceDataManager {
         if self.items.contains(id) || self.is_done(id) {
             return Ok(());
         }
-        let block = self.chain_store.get_block_header(id.block_hash())?;
+        let block_hash = id.block_hash().expect("the chunk executor misses receipt proofs");
+        let block = self.chain_store.get_block_header(block_hash)?;
         if self.is_fork_at_or_below_final_head(&block)? {
             return Ok(());
         }
@@ -386,7 +523,7 @@ impl SpiceDataManager {
         if pushed && self.heights.expired(id, block.height()) {
             return Ok(());
         }
-        let source = id.producing_chunk();
+        let source = id.producing_chunk().expect("the chunk executor misses receipt proofs");
         debug_assert!(
             !block.is_spice()
                 || self.chain_store.store().exists(
@@ -415,7 +552,8 @@ impl SpiceDataManager {
             let witnesses = witness::made_pullable_by(&self.chain_store, epoch_manager, me, block)?;
             for id in &witnesses {
                 if !self.items.contains(id) && self.may_still_be_tracked(id)? {
-                    let header = self.chain_store.get_block_header(id.block_hash())?;
+                    let block_hash = id.block_hash().expect("a witness has a block");
+                    let header = self.chain_store.get_block_header(block_hash)?;
                     self.track_pushed(&header, vec![id.clone()])?;
                     if self.items.contains(id) {
                         opened.push(id.clone());
@@ -522,27 +660,93 @@ impl SpiceDataManager {
         &mut self,
         data: SpicePartialData,
     ) -> Result<PartsOutcome, SenderFault> {
-        if data.num_parts() == 0 {
-            return Err(SenderFault::EmptyMessage);
-        }
-        if data.num_parts() > MAX_REQUESTED_PARTS {
-            return Err(SenderFault::TooManyParts);
-        }
-        if data.parts().iter().any(|part| part.merkle_proof.len() > MAX_MERKLE_PROOF_ITEMS) {
-            return Err(SenderFault::MerkleProofTooLong);
-        }
         let id = DataId::from(data.id());
-        if data.commitment().encoded_length > max_encoded_length(&id) {
-            return Err(SenderFault::EncodedLengthTooLarge);
+        match data.body() {
+            SpiceDataBody::Coded { commitment, parts } => {
+                if parts.is_empty() {
+                    return Err(SenderFault::EmptyMessage);
+                }
+                if parts.len() > MAX_REQUESTED_PARTS {
+                    return Err(SenderFault::TooManyParts);
+                }
+                if parts.iter().any(|part| part.merkle_proof.len() > MAX_MERKLE_PROOF_ITEMS) {
+                    return Err(SenderFault::MerkleProofTooLong);
+                }
+                if commitment.encoded_length > max_encoded_length(&id) {
+                    return Err(SenderFault::EncodedLengthTooLarge);
+                }
+            }
+            SpiceDataBody::Blob { bytes } => {
+                if bytes.len() as u64 > max_encoded_length(&id) {
+                    return Err(SenderFault::EncodedLengthTooLarge);
+                }
+            }
         }
         let Some(item) = self.items.get(&id) else {
+            if matches!(id, DataId::ContractCode(_)) {
+                return Ok(PartsOutcome::NotWanted);
+            }
             return self.handle_untracked_item(id, data);
         };
-        let producer_index = item.producer_index(data.sender()).ok_or(SenderFault::NotAProducer)?;
-        let keys = self.signing_keys(item, data.sender());
-        let (_, SpiceVerifiedPartialData { commitment, parts, .. }) =
-            AuthenticatedSender::verify(data, &keys).ok_or(SenderFault::InvalidSignature)?;
-        self.add_parts(&id, producer_index, &commitment, parts)
+        match &item.assembly {
+            Assembly::Coded(coded) => {
+                let producer_index =
+                    coded.producer_index(data.sender()).ok_or(SenderFault::NotAProducer)?;
+                let keys = self.signing_keys(item, data.sender());
+                let (_, verified) = AuthenticatedSender::verify(data, &keys)?;
+                let SpiceVerifiedPartialData::Coded(verified) = verified else {
+                    unreachable!("a coded id verifies only with a coded body");
+                };
+                self.add_parts(&id, producer_index, &verified.commitment, verified.parts)
+            }
+            Assembly::Blob(_) => self.receive_blob(&id, data),
+        }
+    }
+
+    /// Handles a blob for the tracked contract code item `id`. Its sender must produce the chunk
+    /// the message names, any chunk at or above the witness kind's lowest needed height, so an
+    /// answer to a pull sent before a re-aim is still taken.
+    fn receive_blob(
+        &mut self,
+        id: &DataId,
+        data: SpicePartialData,
+    ) -> Result<PartsOutcome, SenderFault> {
+        let SpiceDataIdentifier::ContractCode { block_hash, shard_id, .. } = data.id() else {
+            unreachable!("a contract code item is keyed by a contract code id");
+        };
+        let chunk = SpiceChunkId { block_hash: *block_hash, shard_id: *shard_id };
+        let Some(header) = self.chain_store.get_block_header_if_exists(&chunk.block_hash) else {
+            return Ok(PartsOutcome::NotWanted);
+        };
+        if self.heights.expired(&DataId::Witness(chunk.clone()), header.height()) {
+            return Ok(PartsOutcome::NotWanted);
+        }
+        let sender = data.sender().clone();
+        let producers = self
+            .epoch_manager
+            .get_epoch_chunk_producers_for_shard(header.epoch_id(), chunk.shard_id)
+            .map_err(|_| SenderFault::NotAProducer)?;
+        if !producers.contains(&sender) {
+            return Err(SenderFault::NotAProducer);
+        }
+        let keys = self
+            .epoch_manager
+            .get_validator_signing_keys(header.epoch_id(), header.next_epoch_id(), &sender)
+            .map_err(|_| SenderFault::InvalidSignature)?;
+        let (_, verified) = AuthenticatedSender::verify(data, &keys)?;
+        let SpiceVerifiedPartialData::Blob(blob) = verified else {
+            unreachable!("a contract code id verifies only with a blob body");
+        };
+        self.pulls.record_answer(id, &sender);
+        let item = self.items.get_mut(id).and_then(FetchItem::blob_mut);
+        let item = item.expect("receive_blob is called for a tracked blob");
+        match item.insert_blob(&blob.code_hash, &sender, blob.bytes) {
+            Ok(decoded) => {
+                self.remove_item(id);
+                Ok(PartsOutcome::Decoded(decoded))
+            }
+            Err(BadCodeBytes) => Err(SenderFault::BadCodeBytes),
+        }
     }
 
     /// Adds the parts the producer at `producer_index` signed to the tracked item `id`.
@@ -553,12 +757,13 @@ impl SpiceDataManager {
         commitment: &SpiceDataCommitment,
         parts: Vec<SpiceDataPart>,
     ) -> Result<PartsOutcome, SenderFault> {
-        let item = self.items.get_mut(id).expect("parts are added only to a tracked item");
+        let item = self.items.get_mut(id).and_then(FetchItem::coded_mut);
+        let item = item.expect("parts are added only to a tracked coded item");
         let total_parts = item.producers.len();
         if parts.len() > total_parts {
             return Err(SenderFault::TooManyParts);
         }
-        if item.is_done() {
+        if item.commitments().is_none() {
             return Ok(PartsOutcome::AlreadySettled);
         }
         let mut ordinals = HashSet::with_capacity(parts.len());
@@ -604,11 +809,14 @@ impl SpiceDataManager {
         let expired_receipt_proofs = receipt_proofs.into_iter().flat_map(|heights| {
             self.items.push_ids_in(heights).filter(|id| matches!(id, DataId::ReceiptProof(_)))
         });
-        let expired_witnesses = witnesses.into_iter().flat_map(|heights| {
+        let expired_witnesses = witnesses.clone().into_iter().flat_map(|heights| {
             self.items.push_ids_in(heights).filter(|id| matches!(id, DataId::Witness(_)))
         });
-        let expired: Vec<DataId> =
+        let mut expired: Vec<DataId> =
             expired_receipt_proofs.chain(expired_witnesses).cloned().collect();
+        if let Some(heights) = witnesses {
+            expired.extend(self.items.pull_only_ids_in(PullOnlyLane::ContractCode, heights));
+        }
         for id in expired {
             self.remove_item(&id);
         }
@@ -643,7 +851,10 @@ impl SpiceDataManager {
             removed.extend(
                 self.items
                     .ids_in(height..=height)
-                    .filter(|(_, id)| Some(*id.block_hash()) != canonical)
+                    .filter(|(_, id)| {
+                        let item = self.items.get(id).expect("an indexed id is tracked");
+                        Some(item.chunk(id).block_hash) != canonical
+                    })
                     .map(|(_, id)| id.clone()),
             );
         }

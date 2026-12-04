@@ -69,6 +69,7 @@ fn parked_parts_for(
     };
     let data = signed_by(&signer, id, &commitment, parts);
     let (sender, verified) = AuthenticatedSender::verify(data, &[signer.public_key()]).unwrap();
+    let verified = verified.into_coded().unwrap();
     ParkedParts::new(sender, verified.commitment, verified.parts)
 }
 

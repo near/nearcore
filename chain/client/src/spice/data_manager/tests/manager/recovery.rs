@@ -74,7 +74,7 @@ fn answer_requests(
     honest: &ProducerParts,
 ) -> bool {
     let mut honest_decoded = false;
-    for PullRequest { producer, wants } in requests {
+    for PullRequest { producer, wants, .. } in requests {
         let ordinals = &wants[id];
         let (commitment, parts) = liars.serve(&producer, ordinals).unwrap_or_else(|| {
             assert_eq!(producer, honest.producer);
@@ -139,8 +139,8 @@ fn a_single_honest_producer_whose_push_arrived_completes_at_the_next_block() {
 
     for fake in &liars.fakes {
         assert_matches!(
-            manager.item(&id).commitments().unwrap()[&fake.commitment],
-            CommitmentState::Settled
+            manager.item(&id).coded().unwrap().commitments().unwrap()[&fake.commitment],
+            CommitmentState::Decoded | CommitmentState::Garbage
         );
     }
 }

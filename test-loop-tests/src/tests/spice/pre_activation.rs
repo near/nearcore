@@ -14,8 +14,7 @@ use near_client::spice::chunk_validator_actor::SpiceChunkStateWitnessMessage;
 use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
 use near_network::spice::data_distribution::{
-    SpiceChunkContractAccessesMessage, SpiceContractCodeRequestMessage,
-    SpiceContractCodeResponseMessage, SpiceDataRequestMessage, SpiceIncomingPartialData,
+    SpiceChunkContractAccessesMessage, SpiceDataRequestMessage, SpiceIncomingPartialData,
 };
 use near_network::types::NetworkRequests;
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt as _;
@@ -24,13 +23,11 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataIdentifier, testonly_create_spice_partial_data,
+    SpiceDataBody, SpiceDataCommitment, SpiceDataIdentifier, testonly_create_spice_partial_data,
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::state::PartialState;
-use near_primitives::stateless_validation::contract_distribution::{
-    SpiceChunkContractAccesses, SpiceContractCodeRequest, SpiceContractCodeResponse,
-};
+use near_primitives::stateless_validation::contract_distribution::SpiceChunkContractAccesses;
 use near_primitives::test_utils::{create_test_signer, pre_spice_protocol_version};
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{Balance, ChunkExecutionResult, SpiceChunkId};
@@ -102,9 +99,7 @@ fn is_spice_request(request: &NetworkRequests) -> bool {
         NetworkRequests::SpicePartialData { .. }
         | NetworkRequests::SpiceChunkEndorsement { .. }
         | NetworkRequests::SpiceDataRequest { .. }
-        | NetworkRequests::SpiceChunkContractAccesses { .. }
-        | NetworkRequests::SpiceContractCodeRequest { .. }
-        | NetworkRequests::SpiceContractCodeResponse { .. } => true,
+        | NetworkRequests::SpiceChunkContractAccesses { .. } => true,
         NetworkRequests::Block { .. }
         | NetworkRequests::OptimisticBlock { .. }
         | NetworkRequests::Approval { .. }
@@ -275,12 +270,14 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
     node_data.spice_data_distributor_sender.send(SpiceIncomingPartialData {
         data: testonly_create_spice_partial_data(
             data_id.clone(),
-            SpiceDataCommitment {
-                hash: CryptoHash::default(),
-                root: CryptoHash::default(),
-                encoded_length: 0,
+            SpiceDataBody::Coded {
+                commitment: SpiceDataCommitment {
+                    hash: CryptoHash::default(),
+                    root: CryptoHash::default(),
+                    encoded_length: 0,
+                },
+                parts: vec![],
             },
-            vec![],
             Default::default(),
             requester,
         ),
@@ -294,20 +291,12 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
         ),
         recv_permit: RecvMessagePermit::none(),
     });
-    node_data.spice_data_distributor_sender.send(SpiceContractCodeRequestMessage(
-        SpiceContractCodeRequest::new(chunk_id.clone(), HashSet::new(), &signer),
-        RecvMessagePermit::none(),
-    ));
 
-    // The distributor forwards these two to the validator, which is where they are
-    // gated, so each is counted once at the end of a two-hop route the test does not
-    // have to replay by hand.
+    // The distributor forwards this one to the validator, which is where it is gated, so
+    // it is counted once at the end of a two-hop route the test does not have to replay by
+    // hand.
     node_data.spice_data_distributor_sender.send(SpiceChunkContractAccessesMessage(
         SpiceChunkContractAccesses::new(chunk_id.clone(), HashSet::new(), &signer),
-        RecvMessagePermit::none(),
-    ));
-    node_data.spice_data_distributor_sender.send(SpiceContractCodeResponseMessage(
-        SpiceContractCodeResponse::encode(chunk_id.clone(), &vec![]).unwrap(),
         RecvMessagePermit::none(),
     ));
 
@@ -346,13 +335,13 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
         let (dropped, expected) = match kind {
             // Injected twice, once naming a known pre-spice block and once an unknown one.
             SpiceMessageKind::ChunkEndorsement => (core_writer.spice_dropped_count(kind), 2),
-            SpiceMessageKind::PartialData
-            | SpiceMessageKind::DataRequest
-            | SpiceMessageKind::ContractCodeRequest => (distributor.spice_dropped_count(kind), 1),
+            SpiceMessageKind::PartialData | SpiceMessageKind::DataRequest => {
+                (distributor.spice_dropped_count(kind), 1)
+            }
             // Gated at the validator, at the far end of the distributor's forwarding hop.
-            SpiceMessageKind::ContractAccesses
-            | SpiceMessageKind::ContractCodeResponse
-            | SpiceMessageKind::StateWitness => (validator.spice_dropped_count(kind), 1),
+            SpiceMessageKind::ContractAccesses | SpiceMessageKind::StateWitness => {
+                (validator.spice_dropped_count(kind), 1)
+            }
         };
         assert_eq!(dropped, expected, "unexpected drop count for {} messages", kind.as_str());
     }

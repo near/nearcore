@@ -3,8 +3,8 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
 use near_primitives::spice::partial_data::SpiceDataIdentifier;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
+use near_primitives::stateless_validation::contract_distribution::{CodeBytes, CodeHash};
 use near_primitives::types::{ShardId, SpiceChunkId};
-use std::iter;
 use strum::IntoStaticStr;
 
 /// Identity of one piece of distributed data the engine serves or tracks.
@@ -17,6 +17,9 @@ pub enum DataId {
     /// The state witness of a chunk. Produced by the chunk's producers, needed by its
     /// validators.
     Witness(SpiceChunkId),
+    /// Contract code. Served by the producers of a chunk that accessed it, needed by the
+    /// validators of such chunks.
+    ContractCode(CodeHash),
 }
 
 /// Identity of the receipts one chunk's execution sends to one shard.
@@ -33,6 +36,7 @@ pub struct ReceiptProofId {
 pub(crate) enum Decoded {
     ReceiptProof(ReceiptProofId, ReceiptProof),
     Witness(Box<SpiceChunkStateWitness>),
+    ContractCode(CodeHash, CodeBytes),
 }
 
 impl ReceiptProofId {
@@ -50,26 +54,38 @@ impl DataId {
         Self::ReceiptProof(ReceiptProofId::new(block_hash, from_shard_id, to_shard_id))
     }
 
-    /// The chunk whose producers produce the data.
-    pub(crate) fn producing_chunk(&self) -> &SpiceChunkId {
+    /// The chunk whose producers produce the data; `None` for contract code, which no chunk
+    /// produces.
+    pub(crate) fn producing_chunk(&self) -> Option<&SpiceChunkId> {
         match self {
-            DataId::ReceiptProof(id) => &id.source,
-            DataId::Witness(chunk_id) => chunk_id,
+            DataId::ReceiptProof(id) => Some(&id.source),
+            DataId::Witness(chunk_id) => Some(chunk_id),
+            DataId::ContractCode(_) => None,
         }
     }
 
-    /// Hash of the block the data belongs to.
-    pub(crate) fn block_hash(&self) -> &CryptoHash {
-        &self.producing_chunk().block_hash
+    /// Hash of the block the data belongs to; `None` for contract code.
+    pub(crate) fn block_hash(&self) -> Option<&CryptoHash> {
+        self.producing_chunk().map(|chunk| &chunk.block_hash)
     }
 
-    /// The shards the id names.
-    pub(crate) fn shard_ids(&self) -> impl Iterator<Item = ShardId> {
-        let to_shard = match self {
-            DataId::ReceiptProof(id) => Some(id.to_shard),
-            DataId::Witness(_) => None,
-        };
-        iter::once(self.producing_chunk().shard_id).chain(to_shard)
+    /// The id on the wire of coded data; `None` for contract code, whose wire id also names the
+    /// chunk it is asked about.
+    pub(crate) fn coded_wire_id(&self) -> Option<SpiceDataIdentifier> {
+        match self {
+            DataId::ReceiptProof(ReceiptProofId { source, to_shard }) => {
+                Some(SpiceDataIdentifier::ReceiptProof {
+                    block_hash: source.block_hash,
+                    from_shard_id: source.shard_id,
+                    to_shard_id: *to_shard,
+                })
+            }
+            DataId::Witness(chunk_id) => Some(SpiceDataIdentifier::Witness {
+                block_hash: chunk_id.block_hash,
+                shard_id: chunk_id.shard_id,
+            }),
+            DataId::ContractCode(_) => None,
+        }
     }
 
     /// Pairs decoded `data` with this id, if it is the data the id names.
@@ -91,9 +107,8 @@ impl DataId {
                 Ok(Decoded::Witness(witness))
             }
             (DataId::ReceiptProof(_), SpiceData::StateWitness(_))
-            | (DataId::Witness(_), SpiceData::ReceiptProof(_)) => {
-                Err(AssembledDataError::IdAndDataMismatch)
-            }
+            | (DataId::Witness(_), SpiceData::ReceiptProof(_))
+            | (DataId::ContractCode(_), _) => Err(AssembledDataError::IdAndDataMismatch),
         }
     }
 }
@@ -107,24 +122,9 @@ impl From<&SpiceDataIdentifier> for DataId {
             SpiceDataIdentifier::Witness { block_hash, shard_id } => {
                 Self::Witness(SpiceChunkId { block_hash: *block_hash, shard_id: *shard_id })
             }
-        }
-    }
-}
-
-impl From<&DataId> for SpiceDataIdentifier {
-    fn from(id: &DataId) -> Self {
-        match id {
-            DataId::ReceiptProof(ReceiptProofId { source, to_shard }) => {
-                SpiceDataIdentifier::ReceiptProof {
-                    block_hash: source.block_hash,
-                    from_shard_id: source.shard_id,
-                    to_shard_id: *to_shard,
-                }
+            SpiceDataIdentifier::ContractCode { code_hash, .. } => {
+                Self::ContractCode(code_hash.clone())
             }
-            DataId::Witness(chunk_id) => SpiceDataIdentifier::Witness {
-                block_hash: chunk_id.block_hash,
-                shard_id: chunk_id.shard_id,
-            },
         }
     }
 }
