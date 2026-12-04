@@ -16,7 +16,6 @@ anyhow.workspace = true
 base64.workspace = true
 bytesize.workspace = true
 borsh.workspace = true
-chrono.workspace = true
 futures.workspace = true
 hex.workspace = true
 itertools.workspace = true
