@@ -106,7 +106,6 @@ fn test_rpc_coordinator_header_bypass() {
 /// A coordinator chunk request sent to a node that doesn't track the shard
 /// must fail locally (UNKNOWN_CHUNK) instead of being forwarded again.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_chunk_coordinator_header_bypass() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
@@ -168,7 +167,6 @@ fn test_rpc_chunk_coordinator_header_bypass() {
 /// ParallelTakeFirst fallback. All nodes return UnknownChunk; the strategy
 /// must surface UNKNOWN_CHUNK rather than an unrelated error or a timeout.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_chunk_bogus_hash_parallel_fallback() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
@@ -192,6 +190,7 @@ fn test_rpc_chunk_bogus_hash_parallel_fallback() {
 /// the node that doesn't have it returns UnknownReceipt. The strategy must
 /// return the successful result from the other node, not propagate the failure.
 #[test]
+// TODO(spice-test): SPICE does not save receipts to DBCol::Receipts, see #17045.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_parallel_take_first_partial_failure() {
     init_test_logger();
