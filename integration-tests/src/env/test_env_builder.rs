@@ -26,8 +26,6 @@ use near_primitives::epoch_info::RngSeed;
 use near_primitives::epoch_manager::{AllEpochConfigTestOverrides, EpochConfig, EpochConfigStore};
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, ShardIndex};
-use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
-use near_primitives::version::get_protocol_upgrade_schedule_without_env_override;
 use near_store::genesis::initialize_genesis_state;
 use near_store::test_utils::create_test_store;
 use near_store::{NodeStorage, ShardUId, Store, StoreConfig, TrieConfig};
@@ -61,7 +59,6 @@ pub struct TestEnvBuilder {
     track_all_shards: bool,
     protocol_version_check: ProtocolVersionCheckConfig,
     transaction_pool_size_limit: Option<u64>,
-    protocol_upgrade_schedule: ProtocolUpgradeVotingSchedule,
 }
 
 /// Builder for the [`TestEnv`] structure.
@@ -71,8 +68,6 @@ impl TestEnvBuilder {
         let clients = Self::make_accounts(1);
         let validators = clients.clone();
         let seeds: HashMap<AccountId, RngSeed> = HashMap::with_capacity(1);
-        let protocol_upgrade_schedule =
-            get_protocol_upgrade_schedule_without_env_override(&genesis_config.chain_id);
         Self {
             clock: None,
             genesis_config,
@@ -95,7 +90,6 @@ impl TestEnvBuilder {
             track_all_shards: false,
             protocol_version_check: Default::default(),
             transaction_pool_size_limit: None,
-            protocol_upgrade_schedule,
         }
     }
 
@@ -459,14 +453,6 @@ impl TestEnvBuilder {
         self
     }
 
-    pub fn protocol_upgrade_schedule(
-        mut self,
-        protocol_upgrade_schedule: ProtocolUpgradeVotingSchedule,
-    ) -> Self {
-        self.protocol_upgrade_schedule = protocol_upgrade_schedule;
-        self
-    }
-
     pub fn protocol_version_check(
         mut self,
         protocol_version_check: ProtocolVersionCheckConfig,
@@ -604,7 +590,6 @@ impl TestEnvBuilder {
                         self.save_tx_outcomes,
                         self.save_receipt_to_tx,
                         self.protocol_version_check,
-                        self.protocol_upgrade_schedule.clone(),
                         self.transaction_pool_size_limit,
                         Some(snapshot_callbacks),
                         partial_witness_adapter.into_multi_sender(),
@@ -673,7 +658,6 @@ impl TestEnvBuilder {
             save_tx_outcomes: self.save_tx_outcomes,
             save_receipt_to_tx: self.save_receipt_to_tx,
             protocol_version_check: self.protocol_version_check,
-            protocol_upgrade_schedule: self.protocol_upgrade_schedule,
         }
     }
 
