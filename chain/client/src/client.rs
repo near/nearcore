@@ -1149,7 +1149,9 @@ impl Client {
 
         let spice_info = if ProtocolFeature::Spice.enabled(protocol_version) {
             let core_statements = SpiceCoreStatements::new(
-                self.chain.spice_core_reader.core_statements_for_next_block(&prev_header)?,
+                self.chain
+                    .spice_core_reader
+                    .core_statements_for_next_block(&prev_header, height)?,
             );
             let newly_certified_block_execution_results = self
                 .chain
