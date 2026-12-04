@@ -397,7 +397,11 @@ pub fn start_with_config_and_synchronization(
 pub struct MissingAdversaryConsentError(pub AdversarialMode);
 
 /// Refuses to start a node with adversarial behavior unless `ADVERSARY_CONSENT=1` is set.
-fn check_adversary_consent(adversarial_mode: AdversarialMode) -> anyhow::Result<()> {
+/// `adversary_consent` is the value of that env var.
+fn check_adversary_consent(
+    adversarial_mode: AdversarialMode,
+    adversary_consent: Option<&str>,
+) -> anyhow::Result<()> {
     if adversarial_mode == AdversarialMode::None {
         return Ok(());
     }
@@ -406,7 +410,7 @@ fn check_adversary_consent(adversarial_mode: AdversarialMode) -> anyhow::Result<
         ?adversarial_mode,
         "this node has adversarial behavior enabled, do not use in production"
     );
-    if env::var("ADVERSARY_CONSENT").unwrap_or_default() != "1" {
+    if adversary_consent != Some("1") {
         return Err(MissingAdversaryConsentError(adversarial_mode).into());
     }
     Ok(())
@@ -421,7 +425,10 @@ pub async fn start_with_config_and_synchronization_impl(
     shutdown_signal: Option<broadcast::Sender<ShutdownReason>>,
     config_updater: Option<ConfigUpdater>,
 ) -> anyhow::Result<NearNode> {
-    check_adversary_consent(config.config.adversarial_mode)?;
+    check_adversary_consent(
+        config.config.adversarial_mode,
+        env::var("ADVERSARY_CONSENT").ok().as_deref(),
+    )?;
     if config.config.enable_compiler_daemon {
         // Keep using the running executable's inode after a rename-over binary
         // upgrade. Resolving this symlink up front would leave a stale deleted
@@ -912,18 +919,14 @@ pub async fn start_with_config_and_synchronization_impl(
 mod tests {
     use super::{MissingAdversaryConsentError, check_adversary_consent};
     use near_chain_configs::AdversarialMode;
-    use std::env;
 
     #[test]
     fn test_check_adversary_consent() {
-        assert!(check_adversary_consent(AdversarialMode::None).is_ok());
-        let has_consent = env::var("ADVERSARY_CONSENT").as_deref() == Ok("1");
-        match check_adversary_consent(AdversarialMode::Rpc) {
-            Ok(()) => assert!(has_consent),
-            Err(err) => {
-                assert!(!has_consent);
-                assert!(err.is::<MissingAdversaryConsentError>());
-            }
-        }
+        assert!(check_adversary_consent(AdversarialMode::None, None).is_ok());
+        assert!(check_adversary_consent(AdversarialMode::Rpc, Some("1")).is_ok());
+        let err = check_adversary_consent(AdversarialMode::Rpc, None).unwrap_err();
+        assert!(err.is::<MissingAdversaryConsentError>());
+        let err = check_adversary_consent(AdversarialMode::Rpc, Some("0")).unwrap_err();
+        assert!(err.is::<MissingAdversaryConsentError>());
     }
 }
