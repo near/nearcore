@@ -152,6 +152,46 @@ fn test_spice_chunk_certifying_block_index_is_collected_with_its_block() {
 #[cfg(feature = "test_features")]
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_outcome_ids_of_missing_chunks_are_collected() {
+    init_test_logger();
+
+    let epoch_length = 5;
+    let mut env = TestLoopBuilder::new()
+        .validators(2, 0)
+        .epoch_length(epoch_length)
+        .gc_num_epochs_to_keep(1)
+        .build();
+
+    // Setup: node 0 stops producing chunks, so its blocks have no new chunk. Execution still
+    // applies the shard for these blocks and writes OutcomeIds for them.
+    env.node_runner(0).send_adversarial_message(NetworkAdversarialMessage::AdvProduceChunks(
+        AdvProduceChunksMode::StopProduce,
+    ));
+    env.node_runner(1).run_until(|node| node.tail() >= 2 * epoch_length, Duration::seconds(30));
+
+    // Check: every OutcomeIds row belongs to a block that GC has not collected.
+    let node = env.node(1);
+    let chain_store = &node.client().chain.chain_store;
+    let tail = node.tail();
+    let mut outcome_blocks = HashSet::new();
+    for (key, _) in node.store().iter(DBCol::OutcomeIds) {
+        let (block_hash, shard_id) = get_block_shard_id_rev(&key).unwrap();
+        chain_store.get_block(&block_hash).unwrap_or_else(|_| {
+            panic!("OutcomeIds ({block_hash}, {shard_id}) outlived its block, tail {tail}")
+        });
+        outcome_blocks.insert(block_hash);
+    }
+    // Check: the rows are exactly those of the executed blocks GC keeps, one shard each.
+    let execution_head = chain_store.spice_execution_head().unwrap();
+    let executed_blocks: HashSet<CryptoHash> = (tail..=execution_head.height)
+        .filter_map(|height| chain_store.get_block_hash_by_height(height).ok())
+        .collect();
+    assert_eq!(outcome_blocks, executed_blocks);
+}
+
+#[cfg(feature = "test_features")]
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_invalid_chunks_are_collected() {
     init_test_logger();
 
