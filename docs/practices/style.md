@@ -700,3 +700,16 @@ For hot code paths, re-use results of `with_label_values()` as much as possible.
 **Rationale:** We've encountered issues caused by the runtime costs of
 incrementing metrics before. Avoid runtime costs of incrementing metrics too
 often.
+
+### Testing
+
+Do not read metric values in tests. The need to assert on a metric often shows
+a design that is hard to test. Consider returning a more expressive value, such
+as an enum that says what the function did, or assert on stored data. If nothing
+else shows the event, add a per-instance counter gated by
+`#[cfg(feature = "test_features")]` and update it next to the metric.
+
+**Rationale:** Metrics are process-global. A test that reads one also sees
+increments from other tests in the same process, so its result depends on which
+tests ran before and alongside it. CI runs each test in its own process with
+nextest, but `cargo test` runs tests as threads of one process.
