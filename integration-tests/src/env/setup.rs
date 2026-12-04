@@ -47,8 +47,9 @@ use near_primitives::epoch_info::RngSeed;
 use near_primitives::network::PeerId;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, Balance, BlockHeightDelta, Gas, NumSeats};
+use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
 use near_primitives::validator_signer::EmptyValidatorSigner;
-use near_primitives::version::{PROTOCOL_VERSION, get_protocol_upgrade_schedule};
+use near_primitives::version::PROTOCOL_VERSION;
 use near_store::adapter::StoreAdapter;
 use near_store::genesis::initialize_genesis_state;
 use near_store::test_utils::create_test_store;
@@ -461,6 +462,7 @@ pub fn setup_client_with_runtime(
     save_tx_outcomes: bool,
     save_receipt_to_tx: bool,
     protocol_version_check: ProtocolVersionCheckConfig,
+    protocol_upgrade_schedule: ProtocolUpgradeVotingSchedule,
     transaction_pool_size_limit: Option<u64>,
     snapshot_callbacks: Option<SnapshotCallbacks>,
     partial_witness_adapter: PartialWitnessSenderForClient,
@@ -479,7 +481,6 @@ pub fn setup_client_with_runtime(
     config.save_receipt_to_tx = save_receipt_to_tx;
     config.protocol_version_check = protocol_version_check;
     config.epoch_length = chain_genesis.epoch_length;
-    let protocol_upgrade_schedule = get_protocol_upgrade_schedule(&chain_genesis.chain_id);
     let multi_spawner = AsyncComputationMultiSpawner::default()
         .custom_apply_chunks(Arc::new(RayonAsyncComputationSpawner)); // Use rayon instead of the default thread pool
     // TestEnv bypasses chunk validation actors and handles chunk validation
