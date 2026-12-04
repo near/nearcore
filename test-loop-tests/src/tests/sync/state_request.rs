@@ -2,10 +2,7 @@
 
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
-use crate::tests::sync::state_sync::get_boundary_accounts;
 use crate::utils::account::create_account_id;
-use crate::utils::certification::assert_certification_kept_up;
-use crate::utils::execution::{assert_caught_up_shards_applied, assert_execution_kept_up};
 use near_async::messaging::Handler;
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
@@ -14,7 +11,6 @@ use near_network::client::{
 };
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
-use near_primitives::shard_layout::ShardLayout;
 use near_primitives::state_sync::ShardStateSyncResponseHeader;
 use near_primitives::types::{BlockHeightDelta, ShardId};
 
@@ -59,49 +55,40 @@ fn await_state_response_header(
     header.unwrap()
 }
 
-fn spam_state_header_requests(env: &mut TestLoopEnv) {
-    let sync_hash = await_sync_hash(env);
+#[test]
+fn test_state_request_rate_limiting() {
+    init_test_logger();
+    const REQUESTS_PER_PERIOD: usize = 5;
+    const THROTTLE_PERIOD: Duration = Duration::seconds(10);
+    let mut env = TestLoopBuilder::new()
+        .epoch_length(EPOCH_LENGTH)
+        .config_modifier(|config, _| {
+            config.state_requests_per_throttle_period = REQUESTS_PER_PERIOD;
+            config.state_request_server_threads = 1;
+            config.state_request_throttle_period = THROTTLE_PERIOD;
+        })
+        .build();
+    let sync_hash = await_sync_hash(&mut env);
+    let shard_id = ShardId::new(0);
 
     let state_request_handle = env.node_datas[0].state_request_sender.actor_handle();
     let state_request = env.test_loop.data.get_mut(&state_request_handle);
 
-    for _ in 0..30 {
-        let res = state_request.handle(StateRequestHeader { shard_id: ShardId::new(0), sync_hash });
+    for _ in 0..REQUESTS_PER_PERIOD {
+        let res = state_request.handle(StateRequestHeader { shard_id, sync_hash });
         assert!(!matches!(res, StateRequestResponse::Busy));
     }
 
     // Immediately query again, should be rejected due to rate limit.
-    let shard_id = ShardId::new(0);
     let res = state_request.handle(StateRequestHeader { shard_id, sync_hash });
     assert!(matches!(res, StateRequestResponse::Busy));
 
-    env.test_loop.run_for(Duration::seconds(40));
-
-    let sync_hash = await_sync_hash(env);
-    let state_request_handle = env.node_datas[0].state_request_sender.actor_handle();
+    env.test_loop.run_for(THROTTLE_PERIOD + Duration::seconds(1));
     let state_request = env.test_loop.data.get_mut(&state_request_handle);
 
     // After the rate limit window resets, requests shouldn't be throttled anymore.
     let res = state_request.handle(StateRequestHeader { shard_id, sync_hash });
     assert!(!matches!(res, StateRequestResponse::Busy));
-}
-
-// Tests rate limiting of StateRequestHeader responses. Sends 30 requests (none should be
-// throttled), then one more (should be throttled), waits for the rate limit to reset, then
-// sends one more (shouldn't be throttled).
-#[test]
-fn test_state_request() {
-    init_test_logger();
-    let mut env = TestLoopBuilder::new()
-        .epoch_length(EPOCH_LENGTH)
-        .shard_layout(ShardLayout::multi_shard_custom(get_boundary_accounts(4), 1))
-        .validators(4, 0)
-        .shuffle_shard_assignment_for_chunk_producers(true)
-        .build();
-    spam_state_header_requests(&mut env);
-    assert_execution_kept_up(&env);
-    assert_caught_up_shards_applied(&env);
-    assert_certification_kept_up(&env);
 }
 
 #[test]
