@@ -1020,6 +1020,7 @@ pub struct TestBlockBuilder {
     next_bp_hash: CryptoHash,
     approvals: Vec<Option<Box<near_crypto::Signature>>>,
     max_gas_price: Balance,
+    minted_amount: Balance,
     block_merkle_root: CryptoHash,
     chunks: Vec<ShardChunkHeader>,
     chunk_endorsements: Vec<ChunkEndorsementSignatures>,
@@ -1060,6 +1061,7 @@ impl TestBlockBuilder {
             next_bp_hash: *prev_header.next_bp_hash(),
             approvals: vec![],
             max_gas_price: Balance::ZERO,
+            minted_amount: Balance::ZERO,
             block_merkle_root: tree.root(),
             chunks: prev_chunks,
             chunk_endorsements: vec![vec![]; chunks_len],
@@ -1145,6 +1147,11 @@ impl TestBlockBuilder {
     /// Compute it with `EpochManagerAdapter::compute_epoch_sync_data_hash(prev_hash)`.
     pub fn epoch_sync_data_hash(mut self, epoch_sync_data_hash: Option<CryptoHash>) -> Self {
         self.epoch_sync_data_hash = epoch_sync_data_hash;
+        self
+    }
+
+    pub fn minted_amount(mut self, minted_amount: Balance) -> Self {
+        self.minted_amount = minted_amount;
         self
     }
 
@@ -1243,7 +1250,7 @@ impl TestBlockBuilder {
             num_rational::Ratio::new(0, 1),
             Balance::ZERO,
             self.max_gas_price,
-            Some(Balance::ZERO),
+            Some(self.minted_amount),
             self.signer.as_ref(),
             self.next_bp_hash,
             self.block_merkle_root,
