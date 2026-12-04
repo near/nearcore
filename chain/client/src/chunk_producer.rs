@@ -81,6 +81,25 @@ pub struct ChunkProducerAdversarialControls {
     pub produce_max_gas_chunk_header: bool,
 }
 
+/// Outcomes of one producer's prepare-transactions jobs. Exists for tests.
+#[cfg(feature = "test_features")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrepareTransactionsJobCounts {
+    pub started: u64,
+    pub result_used: u64,
+    pub result_not_found: u64,
+    pub error: u64,
+}
+
+/// What happened to a prepare-transactions job.
+#[derive(Clone, Copy)]
+enum PrepareTransactionsJobEvent {
+    Started,
+    ResultUsed,
+    ResultNotFound,
+    Error,
+}
+
 pub struct ProduceChunkResult {
     pub chunk: ShardChunkWithEncoding,
     pub encoded_chunk_parts_paths: Vec<MerklePath>,
@@ -113,6 +132,8 @@ pub struct ChunkProducer {
 
     prepare_transactions_jobs: PrepareTransactionsManager,
     prepare_transactions_spawner: Arc<dyn AsyncComputationSpawner>,
+    #[cfg(feature = "test_features")]
+    pub prepare_transactions_job_counts: PrepareTransactionsJobCounts,
 }
 
 impl ChunkProducer {
@@ -157,6 +178,8 @@ impl ChunkProducer {
             ),
             prepare_transactions_jobs: PrepareTransactionsManager::new(),
             prepare_transactions_spawner,
+            #[cfg(feature = "test_features")]
+            prepare_transactions_job_counts: PrepareTransactionsJobCounts::default(),
         }
     }
 
@@ -747,9 +770,42 @@ impl ChunkProducer {
             .entered();
             prepare_job.run_job();
         });
-        metrics::PREPARE_TRANSACTIONS_JOB_STARTED_TOTAL
-            .with_label_values(&[&shard_uid.shard_id().to_string()])
-            .inc();
+        self.count_prepare_transactions_job(
+            shard_uid.shard_id(),
+            PrepareTransactionsJobEvent::Started,
+        );
+    }
+
+    /// Updates the job metric and, under `test_features`, the matching job count.
+    fn count_prepare_transactions_job(
+        &mut self,
+        shard_id: ShardId,
+        event: PrepareTransactionsJobEvent,
+    ) {
+        let metric = match event {
+            PrepareTransactionsJobEvent::Started => {
+                &metrics::PREPARE_TRANSACTIONS_JOB_STARTED_TOTAL
+            }
+            PrepareTransactionsJobEvent::ResultUsed => {
+                &metrics::PREPARE_TRANSACTIONS_JOB_RESULT_USED_TOTAL
+            }
+            PrepareTransactionsJobEvent::ResultNotFound => {
+                &metrics::PREPARE_TRANSACTIONS_JOB_RESULT_NOT_FOUND_TOTAL
+            }
+            PrepareTransactionsJobEvent::Error => &metrics::PREPARE_TRANSACTIONS_JOB_ERROR_TOTAL,
+        };
+        metric.with_label_values(&[&shard_id.to_string()]).inc();
+        #[cfg(feature = "test_features")]
+        {
+            let counts = &mut self.prepare_transactions_job_counts;
+            let count = match event {
+                PrepareTransactionsJobEvent::Started => &mut counts.started,
+                PrepareTransactionsJobEvent::ResultUsed => &mut counts.result_used,
+                PrepareTransactionsJobEvent::ResultNotFound => &mut counts.result_not_found,
+                PrepareTransactionsJobEvent::Error => &mut counts.error,
+            };
+            *count += 1;
+        }
     }
 
     /// Get transactions that were prepared using the background prepare transactions job.
@@ -791,9 +847,10 @@ impl ChunkProducer {
                 ?prev_chunk_shard_update_key,
                 "cached prepared transactions not found"
             );
-            metrics::PREPARE_TRANSACTIONS_JOB_RESULT_NOT_FOUND_TOTAL
-                .with_label_values(&[&shard_id.to_string()])
-                .inc();
+            self.count_prepare_transactions_job(
+                shard_id,
+                PrepareTransactionsJobEvent::ResultNotFound,
+            );
             return Ok(None);
         };
         match result {
@@ -806,9 +863,7 @@ impl ChunkProducer {
                     ?err,
                     "error preparing transactions",
                 );
-                metrics::PREPARE_TRANSACTIONS_JOB_ERROR_TOTAL
-                    .with_label_values(&[&shard_id.to_string()])
-                    .inc();
+                self.count_prepare_transactions_job(shard_id, PrepareTransactionsJobEvent::Error);
                 Ok(None)
             }
             Ok(txs) => {
@@ -820,9 +875,10 @@ impl ChunkProducer {
                     num_txs = txs.transactions.len(),
                     "found cached prepared transactions"
                 );
-                metrics::PREPARE_TRANSACTIONS_JOB_RESULT_USED_TOTAL
-                    .with_label_values(&[&shard_id.to_string()])
-                    .inc();
+                self.count_prepare_transactions_job(
+                    shard_id,
+                    PrepareTransactionsJobEvent::ResultUsed,
+                );
                 Ok(Some(txs))
             }
         }
