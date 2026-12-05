@@ -188,6 +188,21 @@ class BaseNode(object):
         self.store_tests = 0
         self.is_check_store = True
 
+    def rpc_session(self, timeout, max_retries=5) -> Session:
+        """Return this node's session for these timeouts, kept per thread.
+
+        The session keeps its connection alive. Opening a new connection per
+        request leaves a socket in TIME_WAIT each time, and a test that polls
+        fast runs out of local ports.
+        """
+        if not hasattr(self, '_rpc_sessions'):
+            self._rpc_sessions = threading.local()
+        sessions = self._rpc_sessions.__dict__
+        key = (timeout, max_retries)
+        if key not in sessions:
+            sessions[key] = session(timeout, max_retries)
+        return sessions[key]
+
     def change_config(self, overrides: typing.Dict[str, typing.Any]) -> None:
         """Change client config.json of a node by applying given overrides.
 
@@ -259,9 +274,9 @@ class BaseNode(object):
             'id': 'dontcare',
             'jsonrpc': '2.0'
         }
-        with session(timeout, max_retries) as s:
-            r = s.post("http://%s:%s" % self.rpc_addr(), json=j)
-            r.raise_for_status()
+        url = "http://%s:%s" % self.rpc_addr()
+        r = self.rpc_session(timeout, max_retries).post(url, json=j)
+        r.raise_for_status()
         return json.loads(r.content)
 
     def send_tx(self, signed_tx):
@@ -284,10 +299,10 @@ class BaseNode(object):
                    check_storage: bool = True,
                    timeout: float = 4,
                    verbose: bool = False):
-        with session(timeout) as s:
-            r = s.get("http://%s:%s/status" % self.rpc_addr())
-            r.raise_for_status()
-            status = json.loads(r.content)
+        url = "http://%s:%s/status" % self.rpc_addr()
+        r = self.rpc_session(timeout).get(url)
+        r.raise_for_status()
+        status = json.loads(r.content)
         if verbose:
             logger.info(f'Status: {status}')
         if check_storage and status['sync_info']['syncing'] == False:
