@@ -4,12 +4,12 @@ use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::config::PEERS_RESPONSE_MAX_PEERS;
 use crate::network_protocol::{
     Edge, EdgeState, Encoding, MAX_TRACKED_SHARDS_PER_PEER, OwnedAccount, PartialEdgeInfo,
-    PeerChainInfoV2, PeerIdOrHash, PeerInfo, PeerMessageFrames, PeerMessageHeader, PeersRequest,
-    PeersResponse, RoutingTableUpdate, SnapshotHostInfoVerificationError, SyncAccountsData,
-    SyncSnapshotHosts, T2MessageBody, TieredMessageBody, from_unix_nanos, to_unix_nanos,
+    PeerChainInfoV2, PeerIdOrHash, PeerInfo, PeersRequest, PeersResponse, RoutingTableUpdate,
+    SnapshotHostInfoVerificationError, SyncAccountsData, SyncSnapshotHosts, T2MessageBody,
+    TieredMessageBody, from_unix_nanos, to_unix_nanos,
 };
 use crate::peer::stream;
-use crate::peer::stream::IncomingFrame;
+use crate::peer::stream::{IncomingMessage, OutgoingMessage};
 use crate::peer::tracker::Tracker;
 use crate::peer_manager::connection;
 use crate::peer_manager::network_state::{
@@ -36,6 +36,7 @@ use near_async::messaging::{self, IntoAsyncSender, IntoSender};
 use near_async::tokio::TokioRuntimeHandle;
 use near_async::{ActorSystem, time};
 use near_crypto::Signature;
+use near_o11y::OpenTelemetrySpanExt;
 use near_o11y::log_assert;
 use near_o11y::log_assert_fail;
 use near_o11y::span_wrapped_msg::SpanWrapped;
@@ -164,8 +165,8 @@ pub(crate) struct PeerActor {
     /// Peer type.
     peer_type: PeerType,
 
-    /// Framed wrapper to send messages through the TCP connection.
-    framed: stream::FramedStream,
+    /// Wrapper to send messages through the TCP connection.
+    stream: stream::PeerStream,
     /// Encoding of the messages exchanged with the peer.
     /// `None` until the first message from the peer is successfully decoded.
     encoding: Option<Encoding>,
@@ -344,12 +345,15 @@ impl PeerActor {
         let peer_addr = stream.peer_addr;
         let stream_type = stream.type_.clone();
         let stats = Arc::new(connection::Stats::default());
-        let framed = stream::FramedStream::spawn(
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let stream = stream::PeerStream::spawn(
+            clock.clone(),
             handle.clone().into_sender(),
             handle.clone().into_async_sender(),
             &*handle.future_spawner(),
             stream,
             stats.clone(),
+            tracker.clone(),
             network_state.incoming_message_semaphore.clone(),
             network_state.config.transition.connection_encodings(),
             network_state.config.max_write_buffer_capacity_bytes,
@@ -366,9 +370,9 @@ impl PeerActor {
                 tcp::StreamType::Outbound { .. } => PeerType::Outbound,
             },
             peer_status: PeerStatus::Connecting(send, connecting_status),
-            framed,
+            stream,
             encoding: None,
-            tracker: Default::default(),
+            tracker,
             stats,
             routed_message_cache: LruCache::new(
                 NonZeroUsize::new(ROUTED_MESSAGE_CACHE_SIZE).unwrap(),
@@ -435,7 +439,7 @@ impl PeerActor {
 
         // Messages are sent in the negotiated encoding, which is the encoding of the first
         // message received from the peer. The peer accepts only that encoding, see
-        // `FramedStream::run_recv_loop`. Before it is known, the only message which is sent is
+        // `PeerStream::run_recv_loop`. Before it is known, the only message which is sent is
         // the first handshake, see `send_handshake`.
         let Some(encoding) = self.encoding else {
             tracing::debug!(
@@ -446,26 +450,39 @@ impl PeerActor {
             );
             return;
         };
-        self.send_frames(msg, msg.serialize_with_encoding(encoding), reserved_permit);
+        self.send_with_encoding(msg, encoding, reserved_permit);
     }
 
-    fn send_frames(
+    fn send_with_encoding(
         &self,
         msg: &PeerMessage,
-        frames: PeerMessageFrames,
+        encoding: Encoding,
         reserved_permit: Option<OutgoingPermit>,
     ) {
-        if frames.body.len() > msg.max_size() {
+        let (header, body) = match msg.serialize_with_encoding(encoding) {
+            Ok(serialized) => serialized,
+            Err(err) => {
+                metrics::MessageDropped::SerializationFailed.inc_msg_type(msg.msg_variant());
+                tracing::error!(
+                    target: "network",
+                    msg_type = msg.msg_variant(),
+                    %err,
+                    "dropping outgoing message: can't serialize it",
+                );
+                return;
+            }
+        };
+        if body.len() > msg.max_size() {
             metrics::MessageDropped::TooLargeForType.inc_msg_type(msg.msg_variant());
             log_assert_fail!(
                 "dropping outgoing {} message of {} bytes exceeding the size limit of {} bytes for its type",
                 msg.msg_variant(),
-                frames.body.len(),
+                body.len(),
                 msg.max_size(),
             );
             return;
         }
-        let bytes_len = frames.len();
+        let bytes_len = header.as_ref().map_or(0, Vec::len) + body.len();
         // Reserve capacity in the global outgoing-queue limiter. Pre-acquired reservations are
         // shrunk to the actual serialized size; everything else acquires now and drops the message
         // if there is no headroom.
@@ -492,7 +509,7 @@ impl PeerActor {
         };
         self.tracker.lock().increment_sent(&self.clock, bytes_len as u64);
         tracing::trace!(target: "network", msg_len = bytes_len);
-        self.framed.send(stream::Frame::with_permit(frames, permit));
+        self.stream.send(OutgoingMessage { header, body, _permit: permit });
         if let PeerStatus::Ready(conn) = &self.peer_status {
             conn.last_time_sent_message.store(self.clock.now());
         }
@@ -543,12 +560,12 @@ impl PeerActor {
             Some(_) => self.send_message(&msg),
             // The first handshake is sent in all the encodings which this node accepts, in the
             // order of preference. The peer handles the first one that it accepts (see
-            // `FramedStream::run_recv_loop`), and both sides use its encoding from then on.
+            // `PeerStream::run_recv_loop`), and both sides use its encoding from then on.
             // This is the only message sent in more than one encoding, and the only message sent
             // before the encoding is negotiated.
             None => {
                 for &encoding in self.network_state.config.transition.connection_encodings() {
-                    self.send_frames(&msg, msg.serialize_with_encoding(encoding), None);
+                    self.send_with_encoding(&msg, encoding, None);
                 }
             }
         }
@@ -1701,90 +1718,36 @@ impl messaging::Handler<stream::Error> for PeerActor {
     }
 }
 
-/// Checks that the parsed header of a received borsh-encoded message matches its decoded body.
-fn check_header_matches_body(
-    encoding: Encoding,
-    header: Option<&PeerMessageHeader>,
-    msg: &PeerMessage,
-) -> Result<(), stream::NetworkProtocolViolation> {
-    if encoding != Encoding::Borsh {
-        return Ok(());
-    }
-    let header =
-        header.ok_or_else(|| stream::NetworkProtocolViolation::MissingHeader(msg.kind()))?;
-    if header.kind() != msg.kind() {
-        return Err(stream::NetworkProtocolViolation::KindMismatch {
-            header: header.kind(),
-            body: msg.kind(),
-        });
-    }
-    Ok(())
-}
-
-impl messaging::Handler<IncomingFrame> for PeerActor {
-    fn handle(&mut self, IncomingFrame { message: msg, recv_permit }: IncomingFrame) {
+impl messaging::Handler<IncomingMessage> for PeerActor {
+    fn handle(&mut self, msg: IncomingMessage) {
         self.delay_if_registering(move |this| {
-            let _span = tracing::debug_span!(
+            let IncomingMessage {
+                encoding,
+                body: mut peer_msg,
+                span_context,
+                recv_permit,
+            } = msg;
+            let span = tracing::debug_span!(
                 target: "network",
                 "handle",
                 handler = "bytes",
                 actor = "PeerActor",
-                msg_len = msg.len(),
                 peer = %this.peer_info)
             .entered();
+            if let Some(span_context) = span_context {
+                span.add_link(span_context);
+            }
 
             if this.closing_reason.is_some() {
                 tracing::warn!(target: "network", peer_type = ?this.peer_type, "received message from closing connection, ignoring");
                 return;
             }
 
-            // Message type agnostic stats.
-            {
-                metrics::PEER_DATA_RECEIVED_BYTES.inc_by(msg.len() as u64);
-                tracing::trace!(target: "network", msg_len=msg.len());
-                this.tracker.lock().increment_received(&this.clock, msg.len() as u64);
-            }
-
-            let (header, mut peer_msg) = match PeerMessage::deserialize_frames(&msg) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    tracing::debug!(
-                        target: "network",
-                        header = %near_fmt::AbbrBytes(msg.header.as_ref().map(|h| h.as_slice())),
-                        body = %near_fmt::AbbrBytes(&msg.body),
-                        peer_info = %this.peer_info,
-                        %err,
-                        "can't parse PeerMessage frames");
-                    return;
-                }
-            };
-            if let Err(err) = check_header_matches_body(msg.encoding, header.as_ref(), &peer_msg) {
-                tracing::debug!(target: "network", peer_info = %this.peer_info, %err, "header kind doesn't match body kind");
-                this.stop(ClosingReason::StreamError);
-                return;
-            }
             if this.encoding.is_none() {
                 // The stream accepts messages only in the encoding of the first one, see
-                // `FramedStream::run_recv_loop`.
-                this.encoding = Some(msg.encoding);
-                tracing::debug!(target: "network", encoding = ?msg.encoding, peer_info = %this.peer_info, "negotiated encoding");
-            }
-
-            // Enforce a per-message-type size limit.
-            // The body of a borsh-encoded message is checked before it is read, see `stream`.
-            let max_size = peer_msg.max_size();
-            if msg.body.len() > max_size {
-                let msg_variant = peer_msg.msg_variant();
-                metrics::MessageDropped::TooLargeForType.inc_msg_type(msg_variant);
-                tracing::debug!(
-                    target: "network",
-                    peer_info = %this.peer_info,
-                    %msg_variant,
-                    msg_len = msg.body.len(),
-                    max_size,
-                    "received a message exceeding the size limit for its type, dropping it",
-                );
-                return;
+                // `PeerStream::run_recv_loop`.
+                this.encoding = Some(encoding);
+                tracing::debug!(target: "network", ?encoding, peer_info = %this.peer_info, "negotiated encoding");
             }
 
             tracing::trace!(target: "network", %peer_msg, "received message");
@@ -1792,10 +1755,6 @@ impl messaging::Handler<IncomingFrame> for PeerActor {
             let now = this.clock.now();
             {
                 let labels = [peer_msg.msg_variant()];
-                metrics::PEER_MESSAGE_RECEIVED_BY_TYPE_TOTAL.with_label_values(&labels).inc();
-                metrics::PEER_MESSAGE_RECEIVED_BY_TYPE_BYTES
-                    .with_label_values(&labels)
-                    .inc_by(msg.len() as u64);
                 if !this.received_messages_rate_limits.is_allowed(&peer_msg, now) {
                     metrics::PEER_MESSAGE_RATE_LIMITED_BY_TYPE_TOTAL.with_label_values(&labels).inc();
                     tracing::debug!(target: "network", peer_info = %this.peer_info, msg_variant = %peer_msg.msg_variant(), "peer is being rate limited for message");
@@ -1897,46 +1856,4 @@ enum PeerStatus {
     Connecting(HandshakeSignalSender, ConnectingStatus),
     /// Ready to go.
     Ready(Arc<connection::Connection>),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The parsed header must match the decoded body.
-    #[test]
-    fn check_borsh_frames_matches_header_and_body() {
-        let msg =
-            PeerMessage::PeersRequest(PeersRequest { max_peers: None, max_direct_peers: None });
-        let frames = msg.serialize_with_encoding(Encoding::Borsh);
-        let (header, decoded) = PeerMessage::deserialize_frames(&frames).unwrap();
-        assert_eq!(decoded, msg);
-        assert!(check_header_matches_body(Encoding::Borsh, header.as_ref(), &decoded).is_ok());
-
-        let other = PeerMessage::Disconnect(Disconnect { remove_from_connection_store: false });
-        assert!(check_header_matches_body(Encoding::Borsh, header.as_ref(), &other).is_err());
-
-        // Make a bad message with PeersRequest header and Disconnect body.
-        // A header and body of different kinds parse fine, but the check rejects them.
-        let mut mismatched_frames = msg.serialize_with_encoding(Encoding::Borsh);
-        mismatched_frames.header = other.serialize_with_encoding(Encoding::Borsh).header;
-        let (header, decoded) = PeerMessage::deserialize_frames(&mismatched_frames).unwrap();
-        assert_eq!(decoded, msg);
-        assert!(matches!(
-            check_header_matches_body(Encoding::Borsh, header.as_ref(), &decoded),
-            Err(stream::NetworkProtocolViolation::KindMismatch { .. })
-        ));
-
-        let mut frames_without_header = frames;
-        frames_without_header.header = None;
-        let (header, decoded) = PeerMessage::deserialize_frames(&frames_without_header).unwrap();
-        assert!(header.is_none());
-        assert!(check_header_matches_body(Encoding::Borsh, header.as_ref(), &decoded).is_err());
-
-        // Protobuf messages have no header and are not checked.
-        let proto = msg.serialize_with_encoding(Encoding::Proto);
-        let (header, decoded) = PeerMessage::deserialize_frames(&proto).unwrap();
-        assert!(header.is_none());
-        assert!(check_header_matches_body(Encoding::Proto, header.as_ref(), &decoded).is_ok());
-    }
 }

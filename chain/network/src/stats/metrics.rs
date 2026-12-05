@@ -498,6 +498,7 @@ pub(crate) enum MessageDropped {
     EccsPerBlockExceeded,
     Duplicate,
     OutgoingQueueLimitExceeded,
+    SerializationFailed,
 }
 
 impl MessageDropped {
