@@ -125,14 +125,14 @@ impl PeerMessageFrames {
 }
 
 /// Header of a borsh-encoded message, sent as a separate frame before the body.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, ProtocolSchema)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub(crate) enum PeerMessageHeader {
     V1(PeerMessageHeaderV1) = 0,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, ProtocolSchema)]
 pub(crate) struct PeerMessageHeaderV1 {
     kind: PeerMessageKind,
     trace_context: Option<TraceContext>,
@@ -156,7 +156,7 @@ impl PeerMessageHeader {
     }
 }
 
-#[derive(PartialEq, Eq, Clone, Debug, Hash, BorshSerialize, BorshDeserialize)]
+#[derive(PartialEq, Eq, Clone, Debug, Hash, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct PeerAddr {
     pub addr: std::net::SocketAddr,
     pub peer_id: PeerId,
@@ -207,7 +207,7 @@ impl std::str::FromStr for PeerAddr {
 /// identity is known (and the maximal size of allowed AccountData is bounded)
 /// the global state that is distributed in the form of AccountData is bounded
 /// as well.
-#[derive(Clone, PartialEq, Eq, Debug, Hash, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Hash, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct AccountData {
     /// ID of the node that handles the account key (aka validator key).
     pub peer_id: PeerId,
@@ -221,7 +221,7 @@ pub struct AccountData {
 /// Wrapper of the AccountData which adds metadata to it.
 /// It allows to decide which AccountData is newer (authoritative)
 /// and discard the older versions.
-#[derive(PartialEq, Eq, Debug, Hash, Clone, BorshSerialize, BorshDeserialize)]
+#[derive(PartialEq, Eq, Debug, Hash, Clone, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct VersionedAccountData {
     /// The wrapped account data.
     pub data: AccountData,
@@ -351,7 +351,7 @@ const ACCOUNT_DATA_SIGNATURE_DIFFERENTIATOR: &str = "AccountData";
 const OWNED_ACCOUNT_SIGNATURE_DIFFERENTIATOR: &str = "OwnedAccount";
 
 /// Signature of a struct, made with an account key.
-#[derive(Clone, PartialEq, Eq, Debug, Hash, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Hash, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 enum AccountKeySignature {
@@ -384,7 +384,7 @@ impl AccountKeySignature {
 // TODO(gprusak): this is effectively immutable, and we always pass it around
 // in an Arc, so the Arc can be moved inside (except that constructing malformed
 // SignedAccountData for tests may get a little tricky).
-#[derive(PartialEq, Eq, Debug, Hash, Clone, BorshSerialize, BorshDeserialize)]
+#[derive(PartialEq, Eq, Debug, Hash, Clone, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct SignedAccountData {
     account_data: VersionedAccountData,
     signature: AccountKeySignature,
@@ -434,7 +434,7 @@ impl SignedAccountData {
 
 /// Proof that a given peer owns the account key.
 /// Included in every handshake sent by a validator node.
-#[derive(Clone, PartialEq, Eq, Debug, Hash, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Hash, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct OwnedAccount {
     pub(crate) account_key: PublicKey,
     pub(crate) peer_id: PeerId,
@@ -466,7 +466,7 @@ impl OwnedAccount {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Hash, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Hash, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct SignedOwnedAccount {
     owned_account: OwnedAccount,
     signature: AccountKeySignature,
@@ -505,7 +505,9 @@ impl SignedOwnedAccount {
     }
 }
 
-#[derive(PartialEq, Eq, Clone, Debug, Default, BorshSerialize, BorshDeserialize)]
+#[derive(
+    PartialEq, Eq, Clone, Debug, Default, BorshSerialize, BorshDeserialize, ProtocolSchema,
+)]
 pub struct RoutingTableUpdate {
     pub edges: Vec<Edge>,
 }
@@ -517,7 +519,7 @@ impl RoutingTableUpdate {
 }
 
 /// Structure representing handshake between peers.
-#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize)]
+#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct Handshake {
     /// Current protocol version.
     pub(crate) protocol_version: u32,
@@ -537,7 +539,16 @@ pub struct Handshake {
     pub(crate) owned_account: Option<SignedOwnedAccount>,
 }
 
-#[derive(PartialEq, Eq, Clone, Debug, strum::IntoStaticStr, BorshSerialize, BorshDeserialize)]
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    strum::IntoStaticStr,
+    BorshSerialize,
+    BorshDeserialize,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum HandshakeFailureReason {
@@ -547,7 +558,7 @@ pub enum HandshakeFailureReason {
 }
 
 /// See SyncAccountsData in network_protocol/network.proto.
-#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize)]
+#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct SyncAccountsData {
     pub accounts_data: Vec<Arc<SignedAccountData>>,
     pub requesting_full_sync: bool,
@@ -555,7 +566,7 @@ pub struct SyncAccountsData {
 }
 
 /// Message sent to request a PeersResponse
-#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize)]
+#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct PeersRequest {
     /// Limits the number of peers to send back
     pub max_peers: Option<u32>,
@@ -564,7 +575,7 @@ pub struct PeersRequest {
 }
 
 /// Message sent as a response to PeersRequest
-#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize)]
+#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct PeersResponse {
     /// Peers drawn from the PeerStore of the responding node,
     /// which includes peers learned transitively from other peers
@@ -574,7 +585,7 @@ pub struct PeersResponse {
 }
 
 /// Message sent when gracefully disconnecting from the other peer.
-#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize)]
+#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct Disconnect {
     /// Advises the other peer to remove the connection from storage
     /// Used when it is not expected that a reconnect attempt would succeed
@@ -591,6 +602,7 @@ pub struct Disconnect {
     strum::EnumVariantNames,
     BorshSerialize,
     BorshDeserialize,
+    ProtocolSchema,
 )]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
