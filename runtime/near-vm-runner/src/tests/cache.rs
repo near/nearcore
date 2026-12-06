@@ -355,3 +355,132 @@ fn test_no_duplicate_compilation() {
         "lock entry for this contract should be cleaned up"
     );
 }
+
+/// Changing runtime-only VM parameters (host function availability, `ext_costs`, runtime limits)
+/// must not invalidate on-disk compiled contracts or change `config_cache_key_signature`.
+#[cfg(feature = "wasmtime_vm")]
+#[test]
+fn test_runtime_only_config_changes_reuse_compiled_cache() {
+    let base_config = Arc::new(test_vm_config(Some(VMKind::Wasmtime)));
+    let mut updated = (*base_config).clone();
+    updated.make_free();
+    updated.regular_op_cost = base_config.regular_op_cost;
+    updated.linear_op_base_cost = base_config.linear_op_base_cost;
+    updated.linear_op_unit_cost = base_config.linear_op_unit_cost;
+    updated.fix_contract_loading_cost = !base_config.fix_contract_loading_cost;
+    updated.fix_contract_loading_error = !base_config.fix_contract_loading_error;
+    updated.sha3_host_fns = !base_config.sha3_host_fns;
+    updated.universal_accounts = !base_config.universal_accounts;
+    updated.limit_config.max_total_log_length += 1;
+    let updated_config = Arc::new(updated);
+
+    assert_eq!(
+        crate::cache::config_cache_key_signature(Arc::clone(&base_config)),
+        crate::cache::config_cache_key_signature(Arc::clone(&updated_config)),
+    );
+
+    let cache = MockContractRuntimeCache::default();
+    let wasm = wat::parse_str(r#"(module (func (export "main")))"#).unwrap();
+    let code = ContractCode::new(wasm, None);
+    let prepaid_gas = 10u64.pow(12);
+
+    let outcome1 = make_cached_contract_call_vm(
+        base_config,
+        &cache,
+        &code,
+        Some(&code),
+        "main",
+        prepaid_gas,
+        VMKind::Wasmtime,
+    )
+    .unwrap();
+    assert!(outcome1.aborted.is_none());
+    assert_eq!(cache.put_count(), 1);
+
+    // Passing `code = None` proves the second call hits the compiled cache under `updated_config`.
+    let outcome2 = make_cached_contract_call_vm(
+        updated_config,
+        &cache,
+        &code,
+        None,
+        "main",
+        prepaid_gas,
+        VMKind::Wasmtime,
+    )
+    .unwrap();
+    assert!(outcome2.aborted.is_none());
+    assert_eq!(cache.put_count(), 1);
+}
+
+/// Enabling a host function must allow reusing the on-disk compiled ELF without serving a stale
+/// `LinkError` / unlinked `InstancePre` from the in-memory `AnyCache`.
+#[cfg(feature = "wasmtime_vm")]
+#[test]
+fn test_memory_cache_separates_linked_imports() {
+    use crate::cache::FilesystemContractRuntimeCache;
+    use crate::logic::errors::FunctionCallError;
+
+    let mut disabled = test_vm_config(Some(VMKind::Wasmtime));
+    disabled.sha3_host_fns = false;
+    let disabled = Arc::new(disabled);
+
+    let mut enabled = (*disabled).clone();
+    enabled.sha3_host_fns = true;
+    let enabled = Arc::new(enabled);
+
+    let tempdir = tempfile::TempDir::new().unwrap();
+    let cache = FilesystemContractRuntimeCache::with_memory_cache(
+        tempdir.path(),
+        None::<&str>,
+        "contract.cache",
+        10,
+        None,
+        16 * 1024 * 1024,
+        std::sync::Arc::new(|task| task()),
+    )
+    .unwrap();
+
+    let wasm = wat::parse_str(
+        r#"(module
+            (import "env" "sha3_256" (func $sha3_256 (param i64 i64 i64)))
+            (memory 1)
+            (func (export "main")
+                (call $sha3_256 (i64.const 0) (i64.const 0) (i64.const 0)))
+        )"#,
+    )
+    .unwrap();
+    let code = ContractCode::new(wasm, None);
+    let prepaid_gas = 10u64.pow(12);
+
+    // Populate both disk cache and memory cache under `sha3_host_fns = false` (must fail linking).
+    let outcome1 = make_cached_contract_call_vm(
+        Arc::clone(&disabled),
+        &cache,
+        &code,
+        Some(&code),
+        "main",
+        prepaid_gas,
+        VMKind::Wasmtime,
+    )
+    .unwrap();
+    assert_matches!(outcome1.aborted, Some(FunctionCallError::LinkError { .. }));
+
+    // With `sha3_host_fns = true`, on-disk ELF is reused (`code = None`), while memory cache
+    // misses and re-links cleanly so the call succeeds.
+    assert!(crate::contract_cached(Arc::clone(&enabled), &cache, *code.hash()).unwrap());
+    let outcome2 = make_cached_contract_call_vm(
+        enabled,
+        &cache,
+        &code,
+        None,
+        "main",
+        prepaid_gas,
+        VMKind::Wasmtime,
+    )
+    .unwrap();
+    assert!(
+        outcome2.aborted.is_none(),
+        "expected LinkError not to poison memory cache: {:?}",
+        outcome2.aborted
+    );
+}

@@ -46,11 +46,25 @@ pub(crate) fn get_contract_cache_key(
 ) -> CryptoHash {
     let key = ContractCacheKey::Version5 {
         code_hash,
-        vm_config_non_crypto_hash: config.non_crypto_hash(),
+        vm_config_non_crypto_hash: config.compilation_hash(),
         vm_kind: config.vm_kind,
         vm_hash,
     };
     CryptoHash::hash_borsh(key)
+}
+
+/// Key for the in-memory `PreparedModule` cache (`ContractRuntimeCache::memory_cache`).
+///
+/// Unlike persistent on-disk entries (which store unlinked compiled machine code), the in-memory
+/// cache holds linked `InstancePre` handles (and deserialization errors gated by
+/// `fix_contract_loading_error`), so it must also distinguish host-function import gates.
+#[cfg(feature = "wasmtime_vm")]
+pub(crate) fn get_memory_cache_key(disk_key: CryptoHash, config: &Config) -> CryptoHash {
+    CryptoHash::hash_borsh(&(
+        disk_key,
+        crate::imports::linked_imports_hash(config),
+        config.fix_contract_loading_error,
+    ))
 }
 
 /// Cache-key signature for `config`, independent of any specific contract.

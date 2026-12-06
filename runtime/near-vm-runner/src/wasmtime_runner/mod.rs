@@ -1,4 +1,4 @@
-use crate::cache::get_contract_cache_key;
+use crate::cache::{get_contract_cache_key, get_memory_cache_key};
 use crate::compile_priority::CompilePriority;
 use crate::errors::ContractPrecompilatonResult;
 use crate::logic::errors::{
@@ -766,9 +766,10 @@ impl WasmtimeVM {
         let mut is_cache_hit = true;
         let mut is_memory_hit = true;
         let key = get_contract_cache_key(contract.hash(), &self.config, self.vm_hash());
+        let memory_key = get_memory_cache_key(key, &self.config);
         cache.touch(&key);
         let (wasm_bytes, pre_result) = cache.memory_cache().try_lookup(
-            key,
+            memory_key,
             || {
                 is_memory_hit = false;
                 let cache_record = cache.get(&key).map_err(CacheError::ReadError)?;
