@@ -495,6 +495,7 @@ struct PreparedModule {
     remaining_gas: Option<ModuleExport>,
     start: Option<ModuleExport>,
     num_tables: u32,
+    concurrency: ConcurrencySemaphore,
 }
 
 impl WasmtimeVM {
@@ -935,7 +936,14 @@ impl crate::runner::VM for WasmtimeVM {
             self.with_compiled_and_loaded(cache, code, gas_counter, method, |gas_counter, pre| {
                 let config = Arc::clone(&self.config);
                 match pre {
-                    Ok(PreparedModule { pre, memory, remaining_gas, start, num_tables }) => {
+                    Ok(PreparedModule {
+                        pre,
+                        memory,
+                        remaining_gas,
+                        start,
+                        num_tables,
+                        concurrency,
+                    }) => {
                         let method = format!("{EXPORT_PREFIX}{method}");
                         let Some(ExternType::Func(func_type)) = pre.module().get_export(&method)
                         else {
@@ -960,7 +968,7 @@ impl crate::runner::VM for WasmtimeVM {
                             start,
                             num_tables,
                             method: method.into(),
-                            concurrency: self.concurrency.clone(),
+                            concurrency,
                         });
                         Ok(PreparedContract { config, gas_counter, result })
                     }
@@ -1352,5 +1360,82 @@ mod tests {
             "f64 NaN payload not canonicalized: 0x{:016x}",
             out.to_bits(),
         );
+    }
+
+    #[test]
+    fn memory_cache_hit_preserves_owning_engine_concurrency() {
+        use crate::ContractCode;
+        use crate::cache::FilesystemContractRuntimeCache;
+        use crate::logic::mocks::mock_external::MockedExternal;
+        use crate::tests::test_vm_config;
+
+        let config1 = test_vm_config(Some(VMKind::Wasmtime));
+        let mut config2 = config1.clone();
+        config2.limit_config.max_total_log_length += 1;
+
+        let vm1 = WasmtimeVM::new_for_target(Arc::new(config1), None).unwrap();
+        let vm2 = WasmtimeVM::new_for_target(Arc::new(config2), None).unwrap();
+        assert!(
+            !Arc::ptr_eq(&vm1.concurrency.0, &vm2.concurrency.0),
+            "configs with distinct runtime limits should construct separate engines"
+        );
+
+        let tempdir = tempfile::TempDir::new().unwrap();
+        let cache = FilesystemContractRuntimeCache::with_memory_cache(
+            tempdir.path(),
+            None::<&str>,
+            "contract.cache",
+            10,
+            None,
+            16 * 1024 * 1024,
+            Arc::new(|task| task()),
+        )
+        .unwrap();
+
+        let wasm = wat::parse_str(r#"(module (func (export "main")))"#).unwrap();
+        let code = ContractCode::new(wasm, None);
+        let code_hash = *code.hash();
+        let code_len = code.code().len() as u64;
+        let ext1 = MockedExternal::with_code_and_hash(code_hash, code);
+        let mut ext2 = MockedExternal::new();
+        ext2.code_hash = code_hash;
+        let context = crate::tests::create_context(vec![]);
+
+        let gas1 = context
+            .make_gas_counter(&vm1.config)
+            .prepare_for_contract(&vm1.config, "main", code_len)
+            .unwrap();
+        vm1.with_compiled_and_loaded(&cache, &ext1, gas1, "main", |gas_counter, res| {
+            let pre = res.unwrap();
+            assert!(Arc::ptr_eq(&pre.concurrency.0, &vm1.concurrency.0));
+            Ok(PreparedContract {
+                config: Arc::clone(&vm1.config),
+                gas_counter,
+                result: PreparationResult::OutcomeAbort(FunctionCallError::LinkError {
+                    msg: String::new(),
+                }),
+            })
+        })
+        .unwrap();
+
+        let gas2 = context
+            .make_gas_counter(&vm2.config)
+            .prepare_for_contract(&vm2.config, "main", code_len)
+            .unwrap();
+        vm2.with_compiled_and_loaded(&cache, &ext2, gas2, "main", |gas_counter, res| {
+            let pre = res.unwrap();
+            assert!(
+                Arc::ptr_eq(&pre.concurrency.0, &vm1.concurrency.0),
+                "memory-cache hit must acquire permits from the InstancePre owning engine's semaphore"
+            );
+            Ok(PreparedContract {
+                config: Arc::clone(&vm2.config),
+                gas_counter,
+                result: PreparationResult::OutcomeAbort(FunctionCallError::LinkError {
+                    msg: String::new(),
+                }),
+            })
+        })
+        .unwrap();
     }
 }

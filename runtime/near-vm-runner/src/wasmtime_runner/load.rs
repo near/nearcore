@@ -103,7 +103,14 @@ impl WasmtimeVM {
             Err(err) => Ok(Err(err.into_vm_error()?)),
             Ok(pre) => {
                 let ResourcesRequired { num_tables, .. } = module.resources_required();
-                Ok(Ok(PreparedModule { pre, memory, remaining_gas, start, num_tables }))
+                Ok(Ok(PreparedModule {
+                    pre,
+                    memory,
+                    remaining_gas,
+                    start,
+                    num_tables,
+                    concurrency: self.concurrency.clone(),
+                }))
             }
         }
     }

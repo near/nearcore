@@ -52,7 +52,7 @@ pub(crate) fn with_vm_variants(runner: impl Fn(VMKind) -> ()) {
     run(VMKind::Wasmtime);
 }
 
-fn create_context(input: Vec<u8>) -> VMContext {
+pub(crate) fn create_context(input: Vec<u8>) -> VMContext {
     VMContext {
         current_account_id: CURRENT_ACCOUNT_ID.parse().unwrap(),
         signer_account_id: SIGNER_ACCOUNT_ID.parse().unwrap(),

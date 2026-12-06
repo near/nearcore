@@ -576,4 +576,33 @@ mod tests {
 
         assert_ne!(without_globals, with_globals);
     }
+
+    #[test]
+    fn compilation_hash_matches_pinned_golden_value() {
+        let mut config = Config::clone(&RuntimeConfig::test().wasm_config);
+        config.vm_kind = super::VMKind::Wasmtime;
+        config.regular_op_cost = 822_756;
+        config.linear_op_base_cost = 648;
+        config.linear_op_unit_cost = 64;
+        config.limit_config.max_stack_height = 16_384;
+        config.limit_config.initial_memory_pages = 1024;
+        config.limit_config.max_memory_pages = 2048;
+        config.limit_config.max_functions_number_per_contract = Some(10_000);
+        config.limit_config.max_locals_per_contract = Some(1_000_000);
+        config.limit_config.min_contract_size_per_local = None;
+        config.limit_config.max_params_per_contract = None;
+        config.limit_config.max_params_per_function = Some(256);
+        config.limit_config.max_operand_stack_bytes_per_function = None;
+        config.limit_config.max_tables_per_contract = Some(1);
+        config.limit_config.max_elements_per_contract_table = Some(10_000);
+        config.limit_config.max_function_body_size = Some(4_194_304);
+        config.limit_config.max_instrumented_code_size = Some(6_291_456);
+        config.limit_config.max_blocks_per_function = None;
+        config.limit_config.max_blocks_per_contract = None;
+        config.limit_config.max_types_per_contract = Some(16_384);
+        config.limit_config.max_globals_per_contract = None;
+
+        // Pinned digest guards against accidental tag, field-order, or encoding drift.
+        assert_eq!(config.compilation_hash(), 1_396_867_495_547_672_563);
+    }
 }
