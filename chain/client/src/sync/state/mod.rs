@@ -13,21 +13,26 @@ use futures::future::BoxFuture;
 use near_async::futures::{FutureSpawner, FutureSpawnerExt};
 use near_async::messaging::{AsyncSender, IntoAsyncSender};
 use near_async::time::{Clock, Duration, Utc};
-use near_chain::chain::ApplyChunksDoneSender;
+use near_chain::chain::{ApplyChunksDoneSender, VerifyBlockHashAndSignatureResult};
 use near_chain::types::RuntimeAdapter;
-use near_chain::{BlockHeader, BlockProcessingArtifact, Chain};
+use near_chain::{
+    Block, BlockHeader, BlockProcessingArtifact, Chain, Provenance, byzantine_assert,
+};
 use near_chain_configs::{StateSyncConfig, SyncConcurrency};
 use near_chunks::logic::get_shards_cares_about_this_or_next_epoch;
 use near_client_primitives::types::{ShardSyncStatus, StateSyncStatus};
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_network::client::StateRequestUpdate;
-use near_network::types::{PeerManagerMessageRequest, PeerManagerMessageResponse};
+use near_network::types::{
+    NetworkRequests, PeerManagerMessageRequest, PeerManagerMessageResponse, ReasonForBan,
+};
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
 use near_primitives::state_part::{StatePart, StatePartIndex};
 use near_primitives::state_sync::ShardStateSyncResponseHeader;
 use near_primitives::types::{BlockHeight, ShardId};
+use near_primitives::utils::MaybeValidated;
 use near_store::Store;
 use network::{StateSyncDownloadSourcePeer, StateSyncDownloadSourcePeerSharedState};
 use parking_lot::Mutex;
@@ -89,6 +94,7 @@ pub struct StateSync {
     /// We keep a reference to this so that peer messages received about state sync can be
     /// given to the StateSyncDownloadSourcePeer.
     peer_source_state: Arc<Mutex<StateSyncDownloadSourcePeerSharedState>>,
+    network_adapter: AsyncSender<PeerManagerMessageRequest, PeerManagerMessageResponse>,
 
     /// The main downloading logic.
     downloader: Arc<StateSyncDownloader>,
@@ -132,7 +138,7 @@ impl StateSync {
         let peer_source = Arc::new(StateSyncDownloadSourcePeer {
             clock: clock.clone(),
             store: store.clone(),
-            request_sender: network_adapter,
+            request_sender: network_adapter.clone(),
             request_timeout: p2p_timeout,
             state: peer_source_state.clone(),
         }) as Arc<dyn StateSyncDownloadSource>;
@@ -162,6 +168,7 @@ impl StateSync {
             block_request_timeout,
             last_sync_block_request: HashMap::new(),
             peer_source_state,
+            network_adapter,
             downloader,
             downloading_task_tracker,
             computation_task_tracker,
@@ -178,6 +185,89 @@ impl StateSync {
     fn abandon(&mut self) {
         self.shard_syncs.clear();
         self.last_sync_block_request.clear();
+    }
+
+    /// Processes a block received while the node is in state sync: checks whether it is one of
+    /// the needed blocks (the sync block, its prev block, or an extra block before prev),
+    /// validates it, and stores it.
+    pub fn receive_block(
+        &mut self,
+        chain: &mut Chain,
+        sync_hash: &CryptoHash,
+        block: Arc<Block>,
+        peer_id: &PeerId,
+    ) {
+        let Ok(header) = chain.get_block_header(sync_hash) else {
+            return;
+        };
+
+        let block: MaybeValidated<Arc<Block>> = block.into();
+        let block_hash = *block.hash();
+        let prev_hash = *header.prev_hash();
+
+        let is_sync_block = block_hash == *sync_hash;
+        let is_prev_block = block_hash == prev_hash;
+        if !is_sync_block && !is_prev_block {
+            let extra_block_hashes = chain.get_extra_sync_block_hashes(&prev_hash);
+            tracing::trace!(target: "sync", ?extra_block_hashes, "receive_block: extra block hashes for state sync");
+            if !extra_block_hashes.contains(&block_hash) {
+                return;
+            }
+        }
+
+        if !self.validate_block(chain, &block, peer_id) {
+            return;
+        }
+
+        tracing::debug!(target: "sync", ?block_hash, is_sync_block, "state sync - save block");
+        if is_sync_block {
+            chain.save_orphan(block, Provenance::NONE, false);
+        } else {
+            chain.save_block(block, !is_prev_block);
+        }
+    }
+
+    /// Verifies a block received during state sync and bans the sender if its hash or signature is
+    /// invalid. Returns `true` if the block should be saved.
+    fn validate_block(
+        &self,
+        chain: &Chain,
+        block: &MaybeValidated<Arc<Block>>,
+        peer_id: &PeerId,
+    ) -> bool {
+        let block_hash = *block.hash();
+        match chain.verify_block_hash_and_signature(block) {
+            Ok(VerifyBlockHashAndSignatureResult::Correct) => {}
+            Ok(VerifyBlockHashAndSignatureResult::Incorrect) => {
+                byzantine_assert!(false);
+                tracing::debug!(target: "client", ?block_hash, "block body hash or signature does not match the header during state sync");
+                drop(self.network_adapter.send_async(PeerManagerMessageRequest::NetworkRequests(
+                    NetworkRequests::BanPeer {
+                        peer_id: peer_id.clone(),
+                        ban_reason: ReasonForBan::BadBlockHeader,
+                    },
+                )));
+                return false;
+            }
+            Ok(VerifyBlockHashAndSignatureResult::CannotVerifyBecauseBlockIsOrphan) => {
+                tracing::trace!(target: "client", ?block_hash, "cannot verify block during state sync, the parent block is missing");
+                return false;
+            }
+            Err(err) => {
+                tracing::error!(target: "client", ?err, ?block_hash, "failed to verify block during state sync");
+                return false;
+            }
+        }
+        if let Err(err) = chain.validate_block(block) {
+            if err.is_bad_data() {
+                byzantine_assert!(false);
+                tracing::debug!(target: "client", ?err, ?block_hash, "received an invalid block during state sync");
+            } else {
+                tracing::trace!(target: "client", ?err, ?block_hash, "could not validate block during state sync, will re-request");
+            }
+            return false;
+        }
+        true
     }
 
     /// Apply a state sync message received from a peer.
@@ -484,4 +574,160 @@ pub(self) trait StateSyncDownloadSource: Send + Sync + 'static {
         handle: Arc<TaskHandle>,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<StatePart, near_chain::Error>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StateSync;
+    use futures::future::BoxFuture;
+    use near_async::futures::FutureSpawner;
+    use near_async::messaging::{IntoAsyncSender as _, IntoMultiSender as _, noop};
+    use near_async::time::{Duration, FakeClock};
+    use near_chain::ChainStoreAccess as _;
+    use near_chain::test_utils::setup;
+    use near_chain_configs::StateSyncConfig;
+    use near_crypto::{KeyType, SecretKey};
+    use near_epoch_manager::EpochManagerAdapter as _;
+    use near_network::test_utils::MockPeerManagerAdapter;
+    use near_network::types::{NetworkRequests, PeerManagerMessageRequest, ReasonForBan};
+    use near_primitives::block::Block;
+    use near_primitives::merkle::PartialMerkleTree;
+    use near_primitives::network::PeerId;
+    use near_primitives::test_utils::TestBlockBuilder;
+    use std::sync::Arc;
+
+    struct NoopFutureSpawner;
+
+    impl FutureSpawner for NoopFutureSpawner {
+        fn spawn_boxed(&self, _name: &'static str, _f: BoxFuture<'static, ()>) {}
+    }
+
+    fn build_header_synced_blocks(
+        count: usize,
+    ) -> (
+        near_chain::Chain,
+        Arc<dyn near_epoch_manager::EpochManagerAdapter>,
+        Arc<dyn near_chain::types::RuntimeAdapter>,
+        Vec<Arc<Block>>,
+    ) {
+        let clock = FakeClock::default();
+        let (mut chain, epoch_manager, runtime, signer) = setup(clock.clock());
+        let genesis = chain.get_block(&chain.genesis().hash().clone()).unwrap();
+        let mut block_merkle_tree = PartialMerkleTree::clone(
+            &chain.chain_store().get_block_merkle_tree(genesis.hash()).unwrap(),
+        );
+        let mut blocks = vec![genesis];
+        for _ in 0..count {
+            let prev = blocks.last().unwrap();
+            let mut builder =
+                TestBlockBuilder::from_prev_block(clock.clock(), prev, signer.clone())
+                    .block_merkle_tree(&mut block_merkle_tree);
+            if prev.header().is_genesis() {
+                builder = builder.epoch_sync_data_hash(
+                    epoch_manager.compute_epoch_sync_data_hash(prev.hash()).unwrap(),
+                );
+            }
+            let block = builder.build();
+            chain.sync_block_headers(vec![block.header().clone().into()]).unwrap();
+            blocks.push(block);
+        }
+        (chain, epoch_manager, runtime, blocks)
+    }
+
+    fn make_state_sync(
+        chain: &near_chain::Chain,
+        epoch_manager: Arc<dyn near_epoch_manager::EpochManagerAdapter>,
+        runtime: Arc<dyn near_chain::types::RuntimeAdapter>,
+        network_adapter: &Arc<MockPeerManagerAdapter>,
+    ) -> StateSync {
+        StateSync::new(
+            FakeClock::default().clock(),
+            chain.chain_store().store(),
+            epoch_manager,
+            runtime,
+            network_adapter.as_async_sender(),
+            Duration::seconds(10),
+            Duration::seconds(2),
+            Duration::seconds(1),
+            &StateSyncConfig::default(),
+            noop().into_multi_sender(),
+            Arc::new(NoopFutureSpawner),
+            false,
+        )
+    }
+
+    #[test]
+    fn receive_block_routes_sync_prev_extra_and_unrelated_blocks() {
+        let (mut chain, epoch_manager, runtime, blocks) = build_header_synced_blocks(4);
+        let network_adapter = Arc::new(MockPeerManagerAdapter::default());
+        let mut state_sync = make_state_sync(&chain, epoch_manager, runtime, &network_adapter);
+        let peer_id = PeerId::new(SecretKey::from_seed(KeyType::ED25519, "peer").public_key());
+
+        let extra_block = &blocks[2];
+        let prev_block = &blocks[3];
+        let sync_block = &blocks[4];
+        let unrelated_block = &blocks[1];
+        let sync_hash = *sync_block.hash();
+
+        // Extra blocks require `prev_block` in store so `get_extra_sync_block_hashes` can find them.
+        state_sync.receive_block(&mut chain, &sync_hash, Arc::clone(prev_block), &peer_id);
+        assert!(chain.block_exists(prev_block.hash()));
+        assert!(!chain.is_orphan(prev_block.hash()));
+        assert!(chain.chain_store().get_block_refcount(prev_block.hash()).is_err());
+
+        // An extra block shares the storage path and bumps refcount atomically.
+        state_sync.receive_block(&mut chain, &sync_hash, Arc::clone(extra_block), &peer_id);
+        assert!(chain.block_exists(extra_block.hash()));
+        assert_eq!(chain.chain_store().get_block_refcount(extra_block.hash()).unwrap(), 1);
+
+        // Repeated extra block delivery must not bump refcount again.
+        state_sync.receive_block(&mut chain, &sync_hash, Arc::clone(extra_block), &peer_id);
+        assert_eq!(chain.chain_store().get_block_refcount(extra_block.hash()).unwrap(), 1);
+
+        // The sync block itself waits in the orphan pool.
+        state_sync.receive_block(&mut chain, &sync_hash, Arc::clone(sync_block), &peer_id);
+        assert!(chain.is_orphan(&sync_hash));
+        assert!(!chain.block_exists(&sync_hash));
+
+        // Unrelated block (below min_height_included or unknown): adjust prev_block's parent out
+        // of scope by verifying `blocks[1]` is below `extra` only if excluded; here `blocks[1]`
+        // is in `extra` since genesis chunks start at height 0, so test an unknown block hash.
+        let clock = FakeClock::default();
+        let unrequested = TestBlockBuilder::from_prev_block(
+            clock.clock(),
+            unrelated_block,
+            near_primitives::test_utils::create_test_signer("other").into(),
+        )
+        .height(99)
+        .build();
+        state_sync.receive_block(&mut chain, &sync_hash, Arc::clone(&unrequested), &peer_id);
+        assert!(!chain.block_exists(unrequested.hash()));
+        assert!(!chain.is_orphan(unrequested.hash()));
+        assert!(network_adapter.requests.read().is_empty());
+    }
+
+    #[test]
+    fn receive_block_bans_peer_on_invalid_signature() {
+        let (mut chain, epoch_manager, runtime, blocks) = build_header_synced_blocks(2);
+        let network_adapter = Arc::new(MockPeerManagerAdapter::default());
+        let mut state_sync = make_state_sync(&chain, epoch_manager, runtime, &network_adapter);
+        let peer_id = PeerId::new(SecretKey::from_seed(KeyType::ED25519, "bad_peer").public_key());
+
+        let sync_hash = *blocks[2].hash();
+        let mut forged = (*blocks[2]).clone();
+        forged.mut_header().set_signature(Default::default());
+        assert_eq!(forged.hash(), &sync_hash);
+
+        state_sync.receive_block(&mut chain, &sync_hash, Arc::new(forged), &peer_id);
+        assert!(!chain.is_orphan(&sync_hash));
+
+        let requests = network_adapter.requests.write().drain(..).collect::<Vec<_>>();
+        assert!(matches!(
+            requests.as_slice(),
+            [PeerManagerMessageRequest::NetworkRequests(NetworkRequests::BanPeer {
+                peer_id: banned,
+                ban_reason: ReasonForBan::BadBlockHeader,
+            })] if banned == &peer_id
+        ));
+    }
 }
