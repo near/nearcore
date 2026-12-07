@@ -11,6 +11,7 @@ use near_primitives::block::Block;
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
+use near_primitives::types::StateRoot;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::version::{ProtocolFeature, ProtocolVersion};
 use near_store::adapter::StoreAdapter;
@@ -255,14 +256,10 @@ impl ReshardingManager {
                 &trie_changes.insertions_only(),
             );
 
-            // TODO(resharding): set all fields of `ChunkExtra`. Consider stronger
-            // typing. Clarify where it should happen when `State` and
-            // `FlatState` update is implemented.
-            let mut child_chunk_extra = ChunkExtra::clone(&parent_chunk_extra);
-            *child_chunk_extra.state_root_mut() = trie_changes.new_root;
-            *child_chunk_extra.congestion_info_mut() = child_congestion_info;
-            Self::retain_child_validator_proposals(
-                &mut child_chunk_extra,
+            let child_chunk_extra = Self::child_chunk_extra(
+                &parent_chunk_extra,
+                trie_changes.new_root,
+                child_congestion_info,
                 &child_shard_layout,
                 new_shard_uid,
                 child_protocol_version,
@@ -303,21 +300,29 @@ impl ReshardingManager {
         Ok(split_shard_trie_changes)
     }
 
-    /// Keeps in a child's chunk extra, copied from the parent's, only the validator
-    /// proposals for accounts in the child. Does nothing before
-    /// `SplitValidatorProposalsByChild`.
-    pub fn retain_child_validator_proposals(
-        child_chunk_extra: &mut ChunkExtra,
+    /// Builds a child's chunk extra at a split from the parent's. Chunk producers and
+    /// stateless validation both use it, so they agree on the child's first chunk header.
+    /// From `SplitValidatorProposalsByChild`, the child keeps only the parent's validator
+    /// proposals for its own accounts.
+    // TODO(resharding): set all fields of `ChunkExtra`. Consider stronger typing. Clarify
+    // where it should happen when `State` and `FlatState` update is implemented.
+    pub fn child_chunk_extra(
+        parent_chunk_extra: &ChunkExtra,
+        child_state_root: StateRoot,
+        child_congestion_info: CongestionInfo,
         child_shard_layout: &ShardLayout,
         child_shard_uid: &ShardUId,
         child_protocol_version: ProtocolVersion,
-    ) {
-        if !ProtocolFeature::SplitValidatorProposalsByChild.enabled(child_protocol_version) {
-            return;
+    ) -> ChunkExtra {
+        let mut child_chunk_extra = parent_chunk_extra.clone();
+        *child_chunk_extra.state_root_mut() = child_state_root;
+        *child_chunk_extra.congestion_info_mut() = child_congestion_info;
+        if ProtocolFeature::SplitValidatorProposalsByChild.enabled(child_protocol_version) {
+            child_chunk_extra.retain_validator_proposals(|account_id| {
+                child_shard_layout.account_id_to_shard_id(account_id) == child_shard_uid.shard_id()
+            });
         }
-        child_chunk_extra.retain_validator_proposals(|account_id| {
-            child_shard_layout.account_id_to_shard_id(account_id) == child_shard_uid.shard_id()
-        });
+        child_chunk_extra
     }
 
     pub fn get_child_congestion_info(
@@ -464,9 +469,10 @@ mod tests {
     ) -> Vec<AccountId> {
         let child_shard_uid: ShardUId =
             child_shard_layout.account_id_to_shard_uid(&child_account.parse().unwrap());
-        let mut child_chunk_extra = parent_chunk_extra.clone();
-        ReshardingManager::retain_child_validator_proposals(
-            &mut child_chunk_extra,
+        let child_chunk_extra = ReshardingManager::child_chunk_extra(
+            parent_chunk_extra,
+            CryptoHash::default(),
+            CongestionInfo::default(),
             child_shard_layout,
             &child_shard_uid,
             protocol_version,
