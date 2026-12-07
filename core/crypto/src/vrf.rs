@@ -129,7 +129,8 @@ mod tests {
     use serde_json::{from_str, to_string};
 
     fn random_secret_key() -> SecretKey {
-        SecretKey::from_scalar(Scalar::random(&mut OsRng))
+        let mut rng = crate::util::CryptoRngCompat(OsRng);
+        SecretKey::from_scalar(Scalar::random(&mut rng))
     }
 
     #[test]

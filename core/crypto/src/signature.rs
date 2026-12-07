@@ -753,7 +753,8 @@ impl SecretKey {
 
         match key_type {
             KeyType::ED25519 => {
-                let keypair = ed25519_dalek::SigningKey::generate(&mut OsRng);
+                let mut rng = crate::util::CryptoRngCompat(OsRng);
+                let keypair = ed25519_dalek::SigningKey::generate(&mut rng);
                 SecretKey::ED25519(ED25519SecretKey(keypair.to_keypair_bytes()))
             }
             KeyType::SECP256K1 => SecretKey::SECP256K1(secp256k1::SecretKey::new(&mut OsRng)),
