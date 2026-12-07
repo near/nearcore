@@ -4,12 +4,12 @@
 
 use crate::chunk_distribution_network::{ChunkDistributionClient, ChunkDistributionNetwork};
 use crate::chunk_inclusion_tracker::ChunkInclusionTracker;
-#[cfg(feature = "test_features")]
 use crate::chunk_producer::AdvProduceChunksMode;
 use crate::chunk_producer::ChunkProducer;
 use crate::client_actor::ClientSenderForClient;
 use crate::debug::BlockProductionTracker;
 use crate::pending_transaction_queue::ShardedPendingTransactionQueue;
+use crate::spice::chunk_executor_actor::CatchupFinished;
 use crate::spice::timer::SpiceTimer;
 use crate::stateless_validation::chunk_endorsement::ChunkEndorsementTracker;
 use crate::stateless_validation::chunk_validation_actor::ChunkValidationSender;
@@ -95,7 +95,6 @@ pub const EPOCH_START_INFO_BLOCKS: u64 = 500;
 
 /// Defines whether in case of adversarial block production invalid blocks can
 /// be produced.
-#[cfg(feature = "test_features")]
 #[derive(PartialEq, Eq)]
 pub enum AdvProduceBlocksMode {
     All,
@@ -116,7 +115,6 @@ pub struct CatchupState {
 pub struct Client {
     /// Adversarial controls - should be enabled only to test disruptive
     /// behavior on chain.
-    #[cfg(feature = "test_features")]
     pub adv_produce_blocks: Option<AdvProduceBlocksMode>,
 
     /// Fast Forward accrued delta height used to calculate fast forwarded timestamps for each block.
@@ -472,7 +470,6 @@ impl Client {
         }
 
         let client = Self {
-            #[cfg(feature = "test_features")]
             adv_produce_blocks: None,
             #[cfg(feature = "sandbox")]
             accrued_fastforward_delta: 0,
@@ -609,7 +606,7 @@ impl Client {
                         ) {
                             Ok(validated_tx) => Some(validated_tx),
                             Err((err, tx)) => {
-                                tracing::debug!(
+                                tracing::trace!(
                                     target: "client",
                                     ?tx,
                                     ?err,
@@ -628,7 +625,7 @@ impl Client {
                 };
 
                 if reintroduced_count < txs_to_reintroduce {
-                    tracing::debug!(target: "client",
+                    tracing::trace!(target: "client",
                             reintroduced_count,
                             txs_to_reintroduce,
                             "reintroduced transactions");
@@ -754,24 +751,18 @@ impl Client {
         account_id: &AccountId,
         next_block_proposer: &AccountId,
     ) -> Result<bool, Error> {
-        #[cfg(feature = "test_features")]
-        {
-            if self.adv_produce_blocks == Some(AdvProduceBlocksMode::All) {
-                return Ok(true);
-            }
+        if self.adv_produce_blocks == Some(AdvProduceBlocksMode::All) {
+            return Ok(true);
         }
 
         // If we are not block proposer, skip block production.
         if account_id != next_block_proposer {
-            tracing::info!(target: "client", height, "skipping block production, not block producer for next block");
+            tracing::trace!(target: "client", height, "skipping block production, not block producer for next block");
             return Ok(false);
         }
 
-        #[cfg(feature = "test_features")]
-        {
-            if self.adv_produce_blocks == Some(AdvProduceBlocksMode::OnlyValid) {
-                return Ok(true);
-            }
+        if self.adv_produce_blocks == Some(AdvProduceBlocksMode::OnlyValid) {
+            return Ok(true);
         }
 
         // If height is known already, don't produce new block for this height.
@@ -812,7 +803,7 @@ impl Client {
             validator_signer.validator_id(),
             &next_block_proposer,
         )? {
-            tracing::debug!(target: "client", me=?validator_signer.validator_id(), ?next_block_proposer, "should reschedule block");
+            tracing::trace!(target: "client", me=?validator_signer.validator_id(), ?next_block_proposer, "should reschedule block");
             return Err(Error::BlockProducer("Should reschedule".to_string()));
         }
 
@@ -821,14 +812,11 @@ impl Client {
 
         let validator_pk = validator_stake.take_public_key();
         if validator_pk != validator_signer.public_key() {
-            tracing::debug!(target: "client",
+            tracing::warn!(target: "client",
                 local_validator_key = ?validator_signer.public_key(),
                 ?validator_pk,
                 "local validator key does not match expected validator key, skipping optimistic block production");
             let err = Error::BlockProducer("Local validator key mismatch".to_string());
-            #[cfg(not(feature = "test_features"))]
-            return Err(err);
-            #[cfg(feature = "test_features")]
             match self.adv_produce_blocks {
                 None | Some(AdvProduceBlocksMode::OnlyValid) => return Err(err),
                 Some(AdvProduceBlocksMode::All) => {}
@@ -846,7 +834,7 @@ impl Client {
     pub fn save_optimistic_block(&mut self, optimistic_block: &OptimisticBlock) {
         if let Some(old_block) = self.last_optimistic_block_produced.as_ref() {
             if old_block.inner.block_height == optimistic_block.inner.block_height {
-                tracing::warn!(target: "client",
+                tracing::debug!(target: "client",
                     height=old_block.inner.block_height,
                     old_previous_hash=?old_block.inner.prev_block_hash,
                     new_previous_hash=?optimistic_block.inner.prev_block_hash,
@@ -883,7 +871,7 @@ impl Client {
             })?;
 
         if let Err(err) = self.pre_block_production_check(&prev_header, height, &validator_signer) {
-            tracing::debug!(target: "client", height, ?err, "skipping optimistic block production");
+            tracing::trace!(target: "client", height, ?err, "skipping optimistic block production");
             return Ok(None);
         }
 
@@ -996,7 +984,7 @@ impl Client {
                 if ob.inner.prev_block_hash == prev_hash {
                     return true;
                 }
-                tracing::warn!(target: "client",
+                tracing::debug!(target: "client",
                     height=height,
                     prev_hash=?prev_hash,
                     optimistic_block_prev_hash=?ob.inner.prev_block_hash,
@@ -1013,7 +1001,7 @@ impl Client {
         let prev_next_bp_hash = *prev.next_bp_hash();
 
         if let Err(err) = self.pre_block_production_check(&prev, height, &validator_signer) {
-            tracing::debug!(target: "client", height, ?err, "skipping block production");
+            tracing::trace!(target: "client", height, ?err, "skipping block production");
             return Ok(None);
         }
 
@@ -1254,7 +1242,7 @@ impl Client {
     /// Processes received block. Ban peer if the block header is invalid or the block is ill-formed.
     // This function is just a wrapper for process_block_impl that makes error propagation easier.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "client",
         skip_all,
         fields(
@@ -1273,7 +1261,7 @@ impl Client {
         // done within process_block_impl, this is just for logging.
         if let Err(err) = res {
             if err.is_bad_data() {
-                tracing::warn!(target: "client", ?err, "received bad block");
+                tracing::debug!(target: "client", ?err, "received bad block");
             } else if err.is_error() {
                 if let near_chain::Error::DBNotFoundErr(msg) = &err {
                     debug_assert!(!msg.starts_with("BLOCK HEIGHT"), "{:?}", err);
@@ -1286,7 +1274,7 @@ impl Client {
                     tracing::error!(target: "client", ?err, "error on receiving a block, not syncing");
                 }
             } else {
-                tracing::debug!(target: "client", ?err, "process block: refused by chain");
+                tracing::trace!(target: "client", ?err, "process block: refused by chain");
             }
             self.chain.blocks_delay_tracker.mark_block_errored(&hash, err.to_string());
         }
@@ -1298,7 +1286,7 @@ impl Client {
     /// Then it process the block header. If the header if valid, broadcast the block to its peers
     /// Then it starts the block processing process to process the full block.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "client",
         skip_all,
         fields(%was_requested, %peer_id)
@@ -1338,9 +1326,9 @@ impl Client {
         match &res {
             Ok(()) => {}
             Err(near_chain::Error::Orphan) => {
-                tracing::debug!(target: "chain", ?prev_hash, "orphan error");
-                if !self.chain.is_orphan(&prev_hash) {
-                    tracing::debug!(target: "chain", "not orphan");
+                let is_orphan = self.chain.is_orphan(&prev_hash);
+                tracing::trace!(target: "chain", ?prev_hash, is_orphan, "orphan error");
+                if !is_orphan {
                     self.request_block(prev_hash, peer_id)
                 }
             }
@@ -1353,15 +1341,14 @@ impl Client {
 
     /// Check optimistic block and start processing if is valid.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "client",
         skip_all,
         fields(height = block.height(), tag_optimistic = true)
     )]
     pub fn receive_optimistic_block(&mut self, block: OptimisticBlock, peer_id: &PeerId) {
-        tracing::debug!(target: "client", ?block, ?peer_id, "received optimistic block");
+        tracing::trace!(target: "client", ?block, ?peer_id, "received optimistic block");
 
-        // Pre-validate the optimistic block.
         if let Err(e) = self.chain.pre_check_optimistic_block(&block) {
             near_chain::metrics::NUM_INVALID_OPTIMISTIC_BLOCKS.inc();
             tracing::debug!(target: "client", ?e, "optimistic block is invalid");
@@ -1390,12 +1377,12 @@ impl Client {
         let block_height = block.header().height();
         let is_syncing = self.sync_handler.sync_status.is_syncing();
         if block_height >= head.height + BLOCK_HORIZON && is_syncing && !was_requested {
-            tracing::debug!(target: "client", head_height = head.height, "dropping a block that is too far ahead");
+            tracing::trace!(target: "client", head_height = head.height, "dropping a block that is too far ahead");
             return Ok(false);
         }
         let tail = self.chain.tail();
         if block_height < tail {
-            tracing::debug!(target: "client", tail_height = tail, "dropping a block that is too far behind");
+            tracing::trace!(target: "client", tail_height = tail, "dropping a block that is too far behind");
             return Ok(false);
         }
 
@@ -1407,7 +1394,7 @@ impl Client {
         // If we already processed this hash, drop the block.
         let hash = *block.hash();
         if self.chain.is_hash_processed(&hash) {
-            tracing::debug!(target: "client", ?hash, block_height, "dropping a block because we've seen this hash before");
+            tracing::trace!(target: "client", ?hash, block_height, "dropping a block because we've seen this hash before");
             return Ok(false);
         }
 
@@ -1472,7 +1459,7 @@ impl Client {
     /// the full processing is finished because applying chunks is done asynchronously
     /// in the rayon thread pool.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "client",
         skip_all,
         fields(
@@ -1503,7 +1490,7 @@ impl Client {
 
     /// Check if there are any blocks that has finished applying chunks, run post processing on these
     /// blocks.
-    #[instrument(level = "debug", target = "client", skip_all, fields(%should_produce_chunk))]
+    #[instrument(level = "trace", target = "client", skip_all, fields(%should_produce_chunk))]
     pub fn postprocess_ready_blocks(
         &mut self,
         should_produce_chunk: bool,
@@ -1606,7 +1593,7 @@ impl Client {
 
     /// Called asynchronously when the ShardsManager finishes processing a chunk.
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "client",
         skip_all,
         fields(
@@ -1681,9 +1668,7 @@ impl Client {
             partial_chunk
         };
 
-        // TODO(#10569) We would like a proper error handling here instead of `expect`.
-        persist_chunk(Arc::new(filtered_partial_chunk), shard_chunk, self.chain.mut_chain_store())
-            .expect("Could not persist chunk");
+        persist_chunk(Arc::new(filtered_partial_chunk), shard_chunk, self.chain.mut_chain_store());
         // We're marking chunk as accepted.
         self.chain.blocks_with_missing_chunks.accept_chunk(&chunk_header.chunk_hash());
         self.chain.optimistic_block_chunks.add_chunk(&shard_layout, chunk_header);
@@ -1700,7 +1685,7 @@ impl Client {
         chunk_header: &ShardChunkHeader,
     ) {
         let chunk_hash = encoded_chunk.chunk_hash();
-        tracing::warn!(
+        tracing::debug!(
             target: "client",
             ?chunk_hash,
             height = chunk_header.height_created(),
@@ -1709,9 +1694,7 @@ impl Client {
         );
         let mut update = self.chain.mut_chain_store().store_update();
         update.save_invalid_chunk(encoded_chunk);
-        if let Err(err) = update.commit() {
-            tracing::error!(target: "client", ?err, "error saving invalid chunk");
-        }
+        update.commit();
     }
 
     pub fn sync_block_headers(
@@ -1805,7 +1788,7 @@ impl Client {
         if Some(&next_block_producer) == my_account_id {
             self.collect_block_approval(&approval, ApprovalType::SelfApproval);
         } else {
-            tracing::debug!(target: "client",
+            tracing::trace!(target: "client",
                 approval_inner = ?approval.inner,
                 account_id = ?approval.account_id,
                 next_bp = ?next_block_producer,
@@ -1861,7 +1844,7 @@ impl Client {
     /// Only produce chunk if `skip_produce_chunk` is false.
     /// `skip_produce_chunk` is set to true to simulate when there are missing chunks in a block
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "client",
         skip_all,
         fields(
@@ -1890,8 +1873,7 @@ impl Client {
 
         let _ = self.check_and_update_doomslug_tip();
 
-        // If we produced the block, then it should have already been broadcasted.
-        // If received the block from another node then broadcast "header first" to minimize network traffic.
+        // If the block came from another node, collect the approvals that arrived before it.
         if provenance == Provenance::NONE {
             let endorsements = self
                 .pending_approvals
@@ -1944,7 +1926,7 @@ impl Client {
                         }
                     }
                     (old_shard_layout, new_shard_layout) => {
-                        tracing::warn!(target: "client", ?old_shard_layout, ?new_shard_layout, "failed to check if shard layout is changing");
+                        tracing::error!(target: "client", ?old_shard_layout, ?new_shard_layout, "failed to check if shard layout is changing");
                     }
                 }
             }
@@ -1960,7 +1942,7 @@ impl Client {
             if can_produce_with_provenance && can_produce_with_sync_status && !skip_produce_chunk {
                 self.produce_chunks(&block, &signer);
             } else {
-                tracing::debug!(target: "client", can_produce_with_provenance, can_produce_with_sync_status, skip_produce_chunk, "not producing a chunk");
+                tracing::trace!(target: "client", can_produce_with_provenance, can_produce_with_sync_status, skip_produce_chunk, "not producing a chunk");
             }
         }
 
@@ -2001,7 +1983,7 @@ impl Client {
                 match self.remove_transactions_for_block(block) {
                     Ok(_) => (),
                     Err(err) => {
-                        tracing::debug!(
+                        tracing::error!(
                             target: "client",
                             ?block,
                             ?err,
@@ -2055,7 +2037,7 @@ impl Client {
                         match self.remove_transactions_for_block(&block) {
                             Ok(hashes) => new_branch_txs.extend(hashes),
                             Err(err) => {
-                                tracing::debug!(
+                                tracing::error!(
                                     target: "client",
                                     ?block,
                                     ?err,
@@ -2074,7 +2056,7 @@ impl Client {
                         match self.reintroduce_transactions_for_block(&block, &new_branch_txs) {
                             Ok(()) => (),
                             Err(err) => {
-                                tracing::debug!(
+                                tracing::error!(
                                     target: "client",
                                     ?block,
                                     ?err,
@@ -2107,7 +2089,7 @@ impl Client {
     }
 
     // Produce new chunks
-    #[instrument(target = "client", level = "debug", skip_all, fields(
+    #[instrument(target = "client", level = "trace", skip_all, fields(
         height = block.header().height() + 1, // next_height, the height of produced chunk
         prev_block_hash = %block.hash(),
         tag_block_production = true,
@@ -2131,11 +2113,6 @@ impl Client {
                 let transaction_validity_check =
                     self.chain.transaction_validity_check(block.header().clone().into());
 
-                #[cfg(not(feature = "test_features"))]
-                let chain_validate: &dyn Fn(&SignedTransaction) -> bool =
-                    &transaction_validity_check;
-
-                #[cfg(feature = "test_features")]
                 let chain_validate: &dyn Fn(&SignedTransaction) -> bool = {
                     match self.chunk_producer.adversarial.produce_mode {
                         Some(AdvProduceChunksMode::ProduceWithoutTxValidityCheck)
@@ -2189,7 +2166,7 @@ impl Client {
         }
     }
 
-    #[instrument(target = "client", level = "debug", skip_all, fields(
+    #[instrument(target = "client", level = "trace", skip_all, fields(
         height = chunk.to_shard_chunk().height_created(),
         shard_id = %chunk.to_shard_chunk().shard_id(),
         chunk_hash = ?chunk.to_shard_chunk().chunk_hash(),
@@ -2221,7 +2198,7 @@ impl Client {
                 // TODO(#14005): Use a TokioRuntimeHandle to spawn this future.
                 tokio::spawn(async move {
                     if let Err(err) = thread_local_client.publish_chunk(&partial_chunk_arc).await {
-                        tracing::error!(target: "client", ?err, "failed to distribute chunk via chunk distribution network");
+                        tracing::warn!(target: "client", ?err, "failed to distribute chunk via chunk distribution network");
                     }
                 });
             }
@@ -2238,7 +2215,7 @@ impl Client {
             Arc::clone(&partial_chunk_arc),
             Some(shard_chunk),
             self.chain.mut_chain_store(),
-        )?;
+        );
 
         self.chunk_inclusion_tracker
             .mark_chunk_header_ready_for_inclusion(chunk_header, validator_id);
@@ -2247,7 +2224,7 @@ impl Client {
     }
 
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "client",
         skip_all,
         fields(?blocks_missing_chunks, ?orphans_missing_chunks)
@@ -2303,7 +2280,7 @@ impl Client {
     }
 
     /// Check if any block with missing chunks is ready to be processed
-    #[instrument(level = "debug", target = "client", skip_all)]
+    #[instrument(level = "trace", target = "client", skip_all)]
     pub fn process_blocks_with_missing_chunks(&mut self) {
         let mut blocks_processing_artifacts = BlockProcessingArtifact::default();
         self.chain.check_blocks_with_missing_chunks(
@@ -2408,7 +2385,7 @@ impl Client {
     ///                      only check whether we are the next block producer and store in Doomslug)
     pub fn collect_block_approval(&mut self, approval: &Approval, approval_type: ApprovalType) {
         let Approval { inner, account_id, target_height, signature } = approval;
-        tracing::debug!(target: "client",
+        tracing::trace!(target: "client",
             approval_inner=?inner,
             account_id=?account_id,
             target_height=target_height,
@@ -2534,9 +2511,7 @@ impl Client {
             // note that iterate_state_sync_infos() collects everything into a Vec, so we're not
             // actually writing to the DB while actively iterating this column
             update.add_state_sync_info(StateSyncInfo::V1(state_sync_info.clone()));
-            // TODO: would be nice to be able to propagate context up the call stack so we can just log
-            // once at the top with all the info. Otherwise this error will look very cryptic
-            update.commit()?;
+            update.commit();
         }
         Ok(state_sync_info.sync_hash)
     }
@@ -2554,11 +2529,13 @@ impl Client {
         }
     }
 
-    /// Walks through all the ongoing state syncs for future epochs and processes them
-    #[instrument(level = "debug", target = "client", skip_all)]
+    /// Walks through all the ongoing state syncs for future epochs and processes them. Sends
+    /// `CatchupFinished` for each catchup that finishes.
+    #[instrument(level = "trace", target = "client", skip_all)]
     pub fn run_catchup(
         &mut self,
         block_catch_up_task_scheduler: &Sender<BlockCatchUpRequest>,
+        catchup_finished_sender: &Sender<CatchupFinished>,
     ) -> Result<(), Error> {
         for (epoch_first_block, mut state_sync_info) in
             self.chain.chain_store().iterate_state_sync_infos()?
@@ -2627,6 +2604,7 @@ impl Client {
                         self.process_block_processing_artifact(block_processing_artifacts);
 
                         self.catchup_state_syncs.remove(&sync_hash);
+                        catchup_finished_sender.send(CatchupFinished);
                     }
                 }
             }
@@ -2639,7 +2617,7 @@ impl Client {
 /* implements functions used to communicate with network */
 impl Client {
     #[instrument(
-        level = "debug",
+        level = "trace",
         target = "client",
         skip_all,
         fields(%hash, %peer_id)
@@ -2650,7 +2628,7 @@ impl Client {
                 NetworkRequests::BlockRequest { hash, peer_id },
             ));
         } else {
-            tracing::debug!(target: "client", ?hash, "send_block_request_to_peer: block already known");
+            tracing::trace!(target: "client", ?hash, "send_block_request_to_peer: block already known");
         }
     }
 
@@ -2743,7 +2721,7 @@ impl Client {
             return self.get_tier1_accounts(head);
         }
         self.get_tier1_accounts(&header_head).or_else(|err| {
-            tracing::debug!(target: "client", ?err, "tier1 accounts of header head are not known yet");
+            tracing::trace!(target: "client", ?err, "tier1 accounts of header head are not known yet");
             self.get_tier1_accounts(head)
         })
     }

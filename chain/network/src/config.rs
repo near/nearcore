@@ -1,6 +1,6 @@
 use crate::blacklist;
 use crate::concurrency::rate;
-use crate::config_json::Tier1Config;
+use crate::config_json::{DecodeMemoryLimitsConfig, Tier1Config};
 use crate::network_protocol::Encoding;
 use crate::network_protocol::PeerAddr;
 use crate::network_protocol::PeerInfo;
@@ -38,6 +38,11 @@ pub const DEFAULT_ROUTING_GRAPH_MAX_EDGES: usize = 1_000_000;
 pub const DEFAULT_OUTGOING_QUEUE_LIMITER_CAPACITY_BYTES: usize = 3 * GIB as usize;
 /// Default maximum capacity of the write buffer of a single connection.
 pub const DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES: usize = 700 * MIB as usize;
+
+// 8x the encoded size limit of small, medium and large kinds.
+pub const DEFAULT_DECODE_MEMORY_LIMIT_LOW_BYTES: usize = 4 * MIB as usize;
+pub const DEFAULT_DECODE_MEMORY_LIMIT_MEDIUM_BYTES: usize = 256 * MIB as usize;
+pub const DEFAULT_DECODE_MEMORY_LIMIT_HIGH_BYTES: usize = GIB as usize;
 
 /// Maximum number of PeerAddrs in the ValidatorConfig::endpoints field.
 pub const MAX_PEER_ADDRS: usize = 10;
@@ -238,6 +243,55 @@ impl Default for NetworkTransitionConfig {
     }
 }
 
+/// Per-decode limits on what bounded borsh charges: the decoded value's size and its allocations.
+/// `low`, `medium` and `high` apply to small, medium, and large or huge message kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeMemoryLimits {
+    pub low_bytes: usize,
+    pub medium_bytes: usize,
+    pub high_bytes: usize,
+}
+
+impl Default for DecodeMemoryLimits {
+    fn default() -> Self {
+        Self {
+            low_bytes: DEFAULT_DECODE_MEMORY_LIMIT_LOW_BYTES,
+            medium_bytes: DEFAULT_DECODE_MEMORY_LIMIT_MEDIUM_BYTES,
+            high_bytes: DEFAULT_DECODE_MEMORY_LIMIT_HIGH_BYTES,
+        }
+    }
+}
+
+impl DecodeMemoryLimits {
+    fn from_config(config: Option<DecodeMemoryLimitsConfig>) -> Self {
+        let DecodeMemoryLimitsConfig { low_bytes, medium_bytes, high_bytes } =
+            config.unwrap_or_default();
+        let default = Self::default();
+        Self {
+            low_bytes: low_bytes.unwrap_or(default.low_bytes),
+            medium_bytes: medium_bytes.unwrap_or(default.medium_bytes),
+            high_bytes: high_bytes.unwrap_or(default.high_bytes),
+        }
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.low_bytes > 0, "low_bytes({}) must be > 0", self.low_bytes);
+        anyhow::ensure!(
+            self.low_bytes <= self.medium_bytes,
+            "low_bytes({}) must be <= medium_bytes({})",
+            self.low_bytes,
+            self.medium_bytes
+        );
+        anyhow::ensure!(
+            self.medium_bytes <= self.high_bytes,
+            "medium_bytes({}) must be <= high_bytes({})",
+            self.medium_bytes,
+            self.high_bytes
+        );
+        Ok(())
+    }
+}
+
 /// Validated configuration for the peer-to-peer manager.
 #[derive(Clone)]
 pub struct NetworkConfig {
@@ -273,6 +327,9 @@ pub struct NetworkConfig {
     pub ideal_connections_hi: u32,
     /// Maximum number of inbound Tier3 connections.
     pub max_inbound_tier3_connections: u32,
+    /// Number of the inbound Tier3 connections from peers requesting state which are reserved for
+    /// validators.
+    pub inbound_tier3_connections_reserved_for_validators: u32,
     /// Socket options for peer connections.
     pub socket_options: SocketOptions,
     /// Peers which last message is was within this period of time are considered active recent peers.
@@ -335,6 +392,7 @@ pub struct NetworkConfig {
     pub outgoing_queue_limiter_capacity_bytes: usize,
     /// Maximum capacity of the write buffer of a single connection.
     pub max_write_buffer_capacity_bytes: usize,
+    pub decode_memory_limits: DecodeMemoryLimits,
     /// Controls the transition from protobuf to borsh serialization.
     pub transition: NetworkTransitionConfig,
 
@@ -525,6 +583,9 @@ impl NetworkConfig {
             ideal_connections_lo: cfg.ideal_connections_lo,
             ideal_connections_hi: cfg.ideal_connections_hi,
             max_inbound_tier3_connections: cfg.max_inbound_tier3_connections,
+            inbound_tier3_connections_reserved_for_validators: cfg
+                .inbound_tier3_connections_reserved_for_validators
+                .unwrap_or(cfg.max_inbound_tier3_connections / 4),
             socket_options: SocketOptions {
                 recv_buffer_size: cfg.so_recv_buffer_size,
                 send_buffer_size: cfg.so_send_buffer_size,
@@ -560,6 +621,7 @@ impl NetworkConfig {
             max_write_buffer_capacity_bytes: cfg
                 .max_write_buffer_capacity_bytes
                 .unwrap_or(DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES),
+            decode_memory_limits: DecodeMemoryLimits::from_config(cfg.decode_memory_limits),
             transition: NetworkTransitionConfig::default(),
             #[cfg(test)]
             event_sink: near_async::messaging::IntoSender::into_sender(
@@ -567,6 +629,7 @@ impl NetworkConfig {
             ),
         };
         this.override_config(cfg.experimental.network_config_overrides);
+        this.decode_memory_limits.validate().context("decode_memory_limits")?;
         Ok(this)
     }
 
@@ -617,6 +680,7 @@ impl NetworkConfig {
             ideal_connections_lo: 30,
             ideal_connections_hi: 35,
             max_inbound_tier3_connections: 64,
+            inbound_tier3_connections_reserved_for_validators: 16,
             socket_options: SocketOptions { recv_buffer_size: None, send_buffer_size: None },
             peer_recent_time_window: time::Duration::seconds(600),
             safe_set_size: 20,
@@ -649,6 +713,7 @@ impl NetworkConfig {
             routing_graph_max_edges: DEFAULT_ROUTING_GRAPH_MAX_EDGES,
             outgoing_queue_limiter_capacity_bytes: DEFAULT_OUTGOING_QUEUE_LIMITER_CAPACITY_BYTES,
             max_write_buffer_capacity_bytes: DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES,
+            decode_memory_limits: DecodeMemoryLimits::default(),
             transition: NetworkTransitionConfig::default(),
             #[cfg(test)]
             event_sink: near_async::messaging::IntoSender::into_sender(
@@ -698,6 +763,15 @@ impl NetworkConfig {
             );
         }
 
+        anyhow::ensure!(
+            self.inbound_tier3_connections_reserved_for_validators
+                <= self.max_inbound_tier3_connections,
+            "inbound_tier3_connections_reserved_for_validators({}) can be at most \
+             max_inbound_tier3_connections({})",
+            self.inbound_tier3_connections_reserved_for_validators,
+            self.max_inbound_tier3_connections
+        );
+
         self.accounts_data_broadcast_rate_limit
             .validate()
             .context("accounts_Data_broadcast_rate_limit")?;
@@ -723,6 +797,7 @@ impl NetworkConfig {
             self.routing_graph_max_edges_per_source <= self.routing_graph_max_edges,
             "routing_graph_max_edges_per_source must be <= routing_graph_max_edges"
         );
+        self.decode_memory_limits.validate().context("decode_memory_limits")?;
 
         // A struct signed with borsh can't be expressed in protobuf. A handshake sent in protobuf
         // would lack the OwnedAccount, and the peer wouldn't know that this node is a validator.
@@ -771,8 +846,9 @@ impl std::ops::Deref for VerifiedConfig {
 mod test {
     use super::UPDATE_INTERVAL_LAST_TIME_RECEIVED_MESSAGE;
     use crate::config;
-    use crate::config::{ConnectionEncoding, SignedStructFormat};
-    use crate::config_json::NetworkConfigOverrides;
+    use crate::config::{ConnectionEncoding, DecodeMemoryLimits, SignedStructFormat};
+    use crate::config_json;
+    use crate::config_json::{DecodeMemoryLimitsConfig, NetworkConfigOverrides};
     use crate::network_protocol;
     use crate::network_protocol::testonly as data;
     use crate::network_protocol::{AccountData, Encoding, VersionedAccountData, to_unix_nanos};
@@ -781,8 +857,11 @@ mod test {
     };
     use crate::tcp;
     use crate::testonly::make_rng;
+    use bytesize::MIB;
     use near_async::time;
-    use serde_json::from_str;
+    use near_chain_configs::MutableConfigValue;
+    use near_crypto::{KeyType, SecretKey};
+    use serde_json::{from_str, from_value, json, to_value};
 
     #[test]
     fn test_network_config() {
@@ -1000,6 +1079,63 @@ mod test {
     }
 
     #[test]
+    fn tier3_connections_reserved_for_validators() {
+        let mut nc = config::NetworkConfig::from_seed("123", tcp::ListenerAddr::reserve_for_test());
+        nc.max_inbound_tier3_connections = 8;
+
+        // Any number up to the limit can be reserved.
+        for reserved in [0, 5, 8] {
+            nc.inbound_tier3_connections_reserved_for_validators = reserved;
+            assert!(nc.clone().verify().is_ok());
+        }
+        nc.inbound_tier3_connections_reserved_for_validators = 9;
+        assert!(nc.verify().is_err());
+    }
+
+    #[test]
+    fn tier3_connections_reserved_for_validators_json() {
+        let mut rng = make_rng(921853258);
+        let mut make_network_config = |cfg: config_json::Config| {
+            config::NetworkConfig::new(
+                cfg,
+                data::make_secret_key(&mut rng),
+                MutableConfigValue::new(None, "validator_signer"),
+                false,
+            )
+            .unwrap()
+        };
+
+        // An unset value is omitted from the config file.
+        let json = to_value(config_json::Config::default()).unwrap();
+        assert!(json.get("inbound_tier3_connections_reserved_for_validators").is_none());
+        let cfg: config_json::Config = from_value(json).unwrap();
+        assert_eq!(cfg.inbound_tier3_connections_reserved_for_validators, None);
+
+        // If unset, a quarter of the limit is reserved, rounded down.
+        for (max, reserved) in [(64, 16), (8, 2), (3, 0)] {
+            let cfg = config_json::Config {
+                max_inbound_tier3_connections: max,
+                ..config_json::Config::default()
+            };
+            let nc = make_network_config(cfg);
+            assert_eq!(nc.inbound_tier3_connections_reserved_for_validators, reserved);
+        }
+
+        // A configured value survives a round trip, and gets to the network config as is.
+        for reserved in [0, 5] {
+            let mut json = to_value(config_json::Config::default()).unwrap();
+            json["inbound_tier3_connections_reserved_for_validators"] = reserved.into();
+            let cfg: config_json::Config = from_value(json).unwrap();
+            assert_eq!(cfg.inbound_tier3_connections_reserved_for_validators, Some(reserved));
+            let json = to_value(&cfg).unwrap();
+            assert_eq!(json["inbound_tier3_connections_reserved_for_validators"], reserved);
+
+            let nc = make_network_config(cfg);
+            assert_eq!(nc.inbound_tier3_connections_reserved_for_validators, reserved);
+        }
+    }
+
+    #[test]
     fn received_messages_rate_limits_error() {
         let mut nc = config::NetworkConfig::from_seed("123", tcp::ListenerAddr::reserve_for_test());
         nc.received_messages_rate_limits
@@ -1012,5 +1148,89 @@ mod test {
             .rate_limits
             .insert(BlockHeaders, SingleMessageConfig::new(1, 4.0, None));
         assert!(nc.verify().is_ok());
+    }
+
+    fn new_network_config(
+        limits: DecodeMemoryLimitsConfig,
+    ) -> anyhow::Result<config::NetworkConfig> {
+        let cfg = config_json::Config { decode_memory_limits: Some(limits), ..Default::default() };
+        config::NetworkConfig::new(
+            cfg,
+            SecretKey::from_seed(KeyType::ED25519, "123"),
+            MutableConfigValue::new(None, "validator_signer"),
+            false,
+        )
+    }
+
+    fn decode_memory_limits(low: usize, medium: usize, high: usize) -> DecodeMemoryLimits {
+        DecodeMemoryLimits { low_bytes: low, medium_bytes: medium, high_bytes: high }
+    }
+
+    #[test]
+    fn decode_memory_limits_defaults() {
+        let default = DecodeMemoryLimits::default();
+        let nc = config::NetworkConfig::from_seed("123", tcp::ListenerAddr::reserve_for_test());
+        assert_eq!(nc.decode_memory_limits, default);
+        nc.verify().unwrap();
+        assert_eq!(DecodeMemoryLimits::from_config(None), default);
+        let nc = new_network_config(DecodeMemoryLimitsConfig::default()).unwrap();
+        assert_eq!(nc.decode_memory_limits, default);
+    }
+
+    #[test]
+    fn decode_memory_limits_partial_config() {
+        let medium = 512 * MIB as usize;
+        let limits = DecodeMemoryLimitsConfig { medium_bytes: Some(medium), ..Default::default() };
+        let nc = new_network_config(limits).unwrap();
+        assert_eq!(
+            nc.decode_memory_limits,
+            DecodeMemoryLimits { medium_bytes: medium, ..DecodeMemoryLimits::default() }
+        );
+    }
+
+    #[test]
+    fn decode_memory_limits_validate() {
+        for limits in [decode_memory_limits(1, 1, 1), decode_memory_limits(1, 2, usize::MAX)] {
+            limits.validate().unwrap();
+        }
+        let rejected = [
+            (decode_memory_limits(0, 1, 1), "low_bytes(0) must be > 0"),
+            (decode_memory_limits(3, 2, 1), "low_bytes(3) must be <= medium_bytes(2)"),
+            (decode_memory_limits(1, 3, 2), "medium_bytes(3) must be <= high_bytes(2)"),
+        ];
+        for (limits, expected) in rejected {
+            assert_eq!(limits.validate().unwrap_err().to_string(), expected);
+        }
+    }
+
+    /// `new` is the path of config loading and `neard validate-config`.
+    #[test]
+    fn decode_memory_limits_new_rejects_invalid() {
+        let limits = DecodeMemoryLimitsConfig { low_bytes: Some(0), ..Default::default() };
+        let err = new_network_config(limits).err().expect("invalid limits must be rejected");
+        assert_eq!(format!("{err:#}"), "decode_memory_limits: low_bytes(0) must be > 0");
+    }
+
+    #[test]
+    fn decode_memory_limits_verify_rejects_invalid() {
+        let mut nc = config::NetworkConfig::from_seed("123", tcp::ListenerAddr::reserve_for_test());
+        nc.decode_memory_limits.low_bytes = 0;
+        let err = nc.verify().err().expect("invalid limits must be rejected");
+        assert_eq!(format!("{err:#}"), "decode_memory_limits: low_bytes(0) must be > 0");
+    }
+
+    #[test]
+    fn decode_memory_limits_json() {
+        // Unset limits are not written, so nodes follow the defaults in code.
+        let mut json = to_value(config_json::Config::default()).unwrap();
+        assert!(json.get("decode_memory_limits").is_none(), "{json}");
+        json["decode_memory_limits"] =
+            json!({ "low_bytes": 1, "medium_bytes": 2, "high_bytes": 3 });
+        let cfg: config_json::Config = from_value(json).unwrap();
+        assert_eq!(
+            DecodeMemoryLimits::from_config(cfg.decode_memory_limits),
+            decode_memory_limits(1, 2, 3)
+        );
+        assert_eq!(to_value(DecodeMemoryLimitsConfig::default()).unwrap(), json!({}));
     }
 }

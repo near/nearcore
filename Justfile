@@ -162,12 +162,27 @@ check-protocol-schema:
     env {{protocol_schema_env}} cargo run -p protocol-schema-check --profile dev-artifacts
 
 publishable := "cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.publish == null or (.publish | length > 0)) | .name'"
+# `check-publishable-separately` with PUBLISHABLE_PART=1 checks only these
+# packages and with PUBLISHABLE_PART=2 all the other ones. The packages that
+# share most dependencies are kept together, so that the two parts take about
+# the same time.
+publishable_part_1 := "near-async-derive near-cache near-crypto near-external-storage near-o11y near-primitives near-schema-checker-core near-stdx near-time near-vm-runner"
 check-publishable-separately *OPTIONS:
     #!/usr/bin/env bash
     REPORT=""
     FINAL_RESULT=0
     for pkg in $({{ publishable }}); do
         pkg_name=$(echo $pkg | tr -d '\n' | tr -d '\r') # remove trailing newline from package name
+        in_part_1=false
+        if [[ " {{ publishable_part_1 }} " == *" $pkg_name "* ]]; then
+            in_part_1=true
+        fi
+        if [ "${PUBLISHABLE_PART:-}" == "1" ] && [ $in_part_1 == false ]; then
+            continue
+        fi
+        if [ "${PUBLISHABLE_PART:-}" == "2" ] && [ $in_part_1 == true ]; then
+            continue
+        fi
         echo "Checking $pkg_name..."
         # Skip the `cargo check -p near-vm-runner --all-features` check on windows, it's broken:
         # See https://near.zulipchat.com/#narrow/channel/295302-general/topic/Crates.20windows.20support/near/509548123

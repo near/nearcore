@@ -37,9 +37,9 @@ pub(crate) struct AnchorWalk {
     pub first_kickout_height: Option<BlockHeight>,
     /// Empty exclude set, so the row must equal the plain schedule.
     pub plain_rows: u64,
-    /// Plain pick was itself blacklisted, so the row must differ from the plain schedule.
+    /// Plain sample was itself blacklisted, so the row must differ from the plain schedule.
     pub reassigned_rows: u64,
-    /// Blacklisted shard whose plain pick survived. The excluding sampler renormalizes over
+    /// Blacklisted shard whose plain sample survived. The excluding sampler renormalizes over
     /// the survivors, so the row may still differ from the plain schedule — only the
     /// excluding sample pins it.
     pub excluding_only_rows: u64,
@@ -88,7 +88,7 @@ pub(crate) enum WalkError {
 /// `DBCol::ChunkProducers` state each height's chunk resolution needs.
 ///
 /// Headers rather than the height index: header-only heights below the tail have no index
-/// entry, and that region is exactly where epoch-sync seeding has to be checked. The walk
+/// entry, and that region is exactly where epoch-sync row writing has to be checked. The walk
 /// succeeds only after fully processing height `low` — any lookup failure or floor straddle
 /// before that is a [`WalkError`], so a truncated walk cannot read as a pass.
 ///
@@ -153,7 +153,7 @@ pub(crate) fn walk_anchor_rows(
             }
         };
         // The resolver derives the chunk's `height_created` from the parent `BlockInfo`, so
-        // where it falls through to the canonical sampler the sample height is the parent's
+        // where it falls through to the plain sampler the sample height is the parent's
         // height + 1 — equal to `height` only while skipped heights are rejected.
         let fallthrough_sample_height = prev_header.height() + 1;
 
@@ -166,7 +166,7 @@ pub(crate) fn walk_anchor_rows(
                             "pre-activation resolution failed at height {height} shard {shard_id}: {err:?}"
                         )
                     });
-                assert_matches_canonical_sample(
+                assert_matches_plain_sample(
                     &epoch_info,
                     &shard_layout,
                     shard_id,
@@ -180,7 +180,7 @@ pub(crate) fn walk_anchor_rows(
             walk.first_kickout_height = Some(height);
             if anchor_header.epoch_id() == &chunk_epoch_id {
                 let anchor_height = anchor_header.height();
-                // The seeder samples at the anchor offset, not at the chunk's
+                // The row writer samples at the anchor offset, not at the chunk's
                 // `height_created`; those differ wherever a height was skipped.
                 let sample_height = anchor_height + CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET;
                 let blacklist = match epoch_manager.get_chunk_producer_blacklist(&anchor_hash) {
@@ -220,7 +220,7 @@ pub(crate) fn walk_anchor_rows(
                         )
                         .unwrap_or_else(|| {
                             panic!(
-                                "canonical schedule has no producer for shard {shard_id} at \
+                                "blacklist-aware sample has no producer for shard {shard_id} at \
                                  height {sample_height} excluding {exclude:?}"
                             )
                         });
@@ -228,7 +228,7 @@ pub(crate) fn walk_anchor_rows(
                     assert_eq!(
                         row, expected,
                         "row for anchor {anchor_hash} (height {anchor_height}) shard {shard_id} \
-                         disagrees with the canonical schedule at height {sample_height} \
+                         disagrees with the blacklist-aware sample at height {sample_height} \
                          (exclude {exclude:?})"
                     );
                     if blacklist.is_some() {
@@ -243,14 +243,14 @@ pub(crate) fn walk_anchor_rows(
                             });
                         assert_eq!(
                             resolved, expected,
-                            "resolver disagrees with the canonical schedule at height {height} \
+                            "resolver disagrees with the blacklist-aware sample at height {height} \
                              shard {shard_id}"
                         );
                     } else {
                         // Classify the accessor's `MissingBlock` instead of loosely counting
                         // it. It hides two shapes: the anchor's own `BlockInfo` is missing
                         // (proof-omitted header — the resolver fails on the same read), or
-                        // only the blacklist basis is missing (the aggregator walk from the
+                        // only the blacklist basis is missing (the aggregator row of the
                         // anchor's last-final block — the resolver still consumes the row).
                         let resolver_result = epoch_manager
                             .get_chunk_producer_info_from_prev_block(&prev_hash, shard_id);
@@ -265,7 +265,7 @@ pub(crate) fn walk_anchor_rows(
                                 });
                                 assert_eq!(
                                     resolved, expected,
-                                    "resolver disagrees with the canonical schedule at height \
+                                    "resolver disagrees with the blacklist-aware sample at height \
                                      {height} shard {shard_id}"
                                 );
                             }
@@ -290,14 +290,14 @@ pub(crate) fn walk_anchor_rows(
                     if exclude.is_empty() {
                         walk.plain_rows += 1;
                     } else if plain_id.is_some_and(|plain_id| exclude.contains(&plain_id)) {
-                        // Mirrors the seeder's own reassignment test. Testing `plain != row`
+                        // Mirrors the row writer's own reassignment test. Testing `plain != row`
                         // instead would be wrong: the excluding sampler renormalizes, so it can
-                        // move a slot whose plain pick was fine.
+                        // move a slot whose plain sample was fine.
                         assert_ne!(
                             Some(row.account_id()),
                             plain_id.map(account_of).as_ref(),
                             "row for anchor {anchor_hash} (height {anchor_height}) shard \
-                             {shard_id} still names the blacklisted plain pick"
+                             {shard_id} still names the blacklisted plain sample"
                         );
                         walk.reassigned_rows += 1;
                     } else {
@@ -316,7 +316,7 @@ pub(crate) fn walk_anchor_rows(
                                 "cross-epoch anchored read failed at height {height} shard {shard_id}: {err:?}"
                             )
                         });
-                    assert_matches_canonical_sample(
+                    assert_matches_plain_sample(
                         &epoch_info,
                         &shard_layout,
                         shard_id,
@@ -341,9 +341,9 @@ pub(crate) fn walk_anchor_rows(
     }
 }
 
-/// Pins a resolution that fell through to the canonical sampler to the full
+/// Pins a resolution that fell through to the plain sampler to the full
 /// `ValidatorStake` the schedule names, not just its account id.
-fn assert_matches_canonical_sample(
+fn assert_matches_plain_sample(
     epoch_info: &EpochInfo,
     shard_layout: &ShardLayout,
     shard_id: ShardId,
@@ -355,14 +355,14 @@ fn assert_matches_canonical_sample(
         .sample_chunk_producer(shard_layout, shard_id, sample_height)
         .unwrap_or_else(|| {
             panic!(
-                "canonical schedule has no producer for shard {shard_id} at height \
+                "plain schedule has no producer for shard {shard_id} at height \
                  {sample_height}"
             )
         });
     assert_eq!(
         *resolved,
         epoch_info.get_validator(expected_id),
-        "{label}: resolved producer for shard {shard_id} disagrees with the canonical \
+        "{label}: resolved producer for shard {shard_id} disagrees with the plain \
          schedule at height {sample_height}"
     );
 }

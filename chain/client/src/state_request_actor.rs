@@ -72,6 +72,7 @@ impl StateRequestThrottle {
             }
         };
         if !admit {
+            drop(admitted);
             tracing::debug!(target: "sync", ?requester, "throttling state sync request");
             metrics::STATE_SYNC_REQUESTS_THROTTLED_TOTAL
                 .with_label_values(&[<&str>::from(requester)])

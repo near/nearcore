@@ -26,7 +26,7 @@ pub struct FlatStorage(pub(crate) Arc<RwLock<FlatStorageInner>>);
 // FlatStorage need to support concurrent access and be consistent if node crashes or restarts,
 // so we make sure to keep the following invariants in our implementation.
 // - `flat_head` is stored on disk. The value of flat_head in memory and on disk should always
-//   be consistent with the flat state stored in `DbCol::FlatState` on disk. This means, updates to
+//   be consistent with the flat state stored in `DBCol::FlatState` on disk. This means, updates to
 //   these values much be atomic from the outside.
 // - All changes and metadata in `deltas` are stored on disk. And if a block is accepted by chain
 //   then its changes must be stored on disk as well, if the block is a child of `flat_head`.
@@ -404,7 +404,6 @@ impl FlatStorage {
                 FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head: block }),
             );
 
-            guard.metrics.set_flat_head_height(block.height);
             guard.flat_head = block;
 
             // Remove old deltas from disk and memory.
@@ -418,6 +417,7 @@ impl FlatStorage {
                 .for_each(|(hash, _)| store_update.remove_delta(shard_uid, hash));
 
             store_update.commit();
+            guard.metrics.set_flat_head_height(block_height);
             tracing::debug!(target: "store", %shard_id, %block_hash, %block_height, "moved flat storage head");
         }
         guard.update_delta_metrics();

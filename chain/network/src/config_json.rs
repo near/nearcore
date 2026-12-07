@@ -114,6 +114,11 @@ pub struct Config {
     /// Maximum number of inbound Tier3 connections.
     #[serde(default = "default_max_inbound_tier3_connections")]
     pub max_inbound_tier3_connections: u32,
+    /// Number of the inbound Tier3 connections from peers requesting state which are reserved for
+    /// validators. Other peers can take only the rest. If unset, a quarter of
+    /// `max_inbound_tier3_connections` is reserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_tier3_connections_reserved_for_validators: Option<u32>,
     #[serde(default = "default_so_recv_buffer_size")]
     pub so_recv_buffer_size: Option<u32>,
     #[serde(default = "default_so_send_buffer_size")]
@@ -219,6 +224,9 @@ pub struct Config {
     /// connection. If unset, defaults to `DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_write_buffer_capacity_bytes: Option<usize>,
+    /// See `config::DecodeMemoryLimits`. Unset limits use the defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_memory_limits: Option<DecodeMemoryLimitsConfig>,
 
     /// Configuration for Tier1 network.
     /// Tier1 network is a special network between validator nodes that provides faster
@@ -230,6 +238,16 @@ pub struct Config {
     // Field names in here can change/disappear at any moment without warning.
     #[serde(default)]
     pub experimental: ExperimentalConfig,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodeMemoryLimitsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medium_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_bytes: Option<usize>,
 }
 
 fn default_tier1_enable_inbound() -> bool {
@@ -372,6 +390,7 @@ impl Default for Config {
             ideal_connections_lo: default_ideal_connections_lo(),
             ideal_connections_hi: default_ideal_connections_hi(),
             max_inbound_tier3_connections: default_max_inbound_tier3_connections(),
+            inbound_tier3_connections_reserved_for_validators: None,
             so_recv_buffer_size: default_so_recv_buffer_size(),
             so_send_buffer_size: default_so_send_buffer_size(),
             peer_recent_time_window: default_peer_recent_time_window(),
@@ -391,6 +410,7 @@ impl Default for Config {
             trusted_stun_servers: default_trusted_stun_servers(),
             outgoing_queue_limiter_capacity_bytes: None,
             max_write_buffer_capacity_bytes: None,
+            decode_memory_limits: None,
             tier1: Tier1Config::default(),
             experimental: ExperimentalConfig::default(),
         }

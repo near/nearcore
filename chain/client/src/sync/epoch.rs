@@ -249,13 +249,20 @@ impl EpochSync {
         *first_block_info_in_epoch.epoch_id_mut() = *last_header.epoch_id();
 
         store_update.epoch_store_update().set_block_info(&first_block_info_in_epoch);
-        // The epoch-sync first block bypasses `record_block_info`, so seed its
+        // The epoch-sync first block bypasses `record_block_info`, so write its
         // ChunkProducers rows here in the same update. The consensus reader
         // hard-errors on a missing same-epoch anchor, and this block is the
         // grandparent anchor for chunks at epoch-start + 2.
-        epoch_manager.seed_chunk_producers_after_epoch_sync(
+        epoch_manager.write_chunk_producer_rows_after_epoch_sync(
             &mut store_update.epoch_store_update(),
             &first_block_info_in_epoch,
+            current_epoch_info,
+        )?;
+        // Same for its aggregator row: its children read it when they are recorded.
+        epoch_manager.set_aggregated_epoch_stats_after_epoch_sync(
+            &mut store_update.epoch_store_update(),
+            &first_block_info_in_epoch,
+            &proof.last_epoch.last_block_in_epoch,
             current_epoch_info,
         )?;
         // `record_block_info`, which epoch sync bypasses, is otherwise the only

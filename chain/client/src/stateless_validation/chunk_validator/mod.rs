@@ -51,7 +51,7 @@ pub(crate) fn send_chunk_endorsement_to_block_producers(
     assert!(!block_producers.is_empty());
 
     let chunk_hash = chunk_header.chunk_hash();
-    tracing::debug!(
+    tracing::trace!(
         target: "client",
         chunk_hash=?chunk_hash,
         shard_id=%chunk_header.shard_id(),

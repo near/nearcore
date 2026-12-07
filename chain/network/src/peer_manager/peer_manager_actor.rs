@@ -30,8 +30,8 @@ use crate::types::{
     ConnectedPeerInfo, FullPeerInfo, KnownProducer, NetworkInfo, NetworkRequests, NetworkResponses,
     PeerChainInfo, PeerInfo, PeerManagerMessageRequest, PeerManagerMessageResponse,
     PeerManagerSenderForNetwork, PeerType, SetChainInfo, SnapshotHostEvent, SnapshotHostInfo,
-    StateHeaderRequestBody, StatePartRequestBody, StateRequestSenderForNetwork, StateSyncEvent,
-    Tier3Request, Tier3RequestBody,
+    StateHeaderRequestBody, StatePartRequestBody, StateRequestSenderForNetwork, Tier3Request,
+    Tier3RequestBody,
 };
 use ::time::ext::InstantExt as _;
 use anyhow::Context as _;
@@ -67,6 +67,12 @@ use tracing::Instrument as _;
 const EXPONENTIAL_BACKOFF_RATIO: f64 = 1.1;
 /// The initial waiting time between consecutive attempts to establish connection
 const MONITOR_PEERS_INITIAL_DURATION: time::Duration = time::Duration::milliseconds(10);
+/// How long to wait before we try again to advertise a snapshot, when the public address of
+/// this node is not known.
+const SNAPSHOT_CREATED_RETRY_PERIOD: time::Duration = time::Duration::seconds(5);
+/// How many times to try. The limit stops the retries for old snapshots from adding up on a
+/// node that never learns its address.
+const SNAPSHOT_CREATED_RETRY_ATTEMPTS: u32 = 120;
 /// How often should we check whether local edges match the connection pool.
 const FIX_LOCAL_EDGES_INTERVAL: time::Duration = time::Duration::seconds(60);
 /// How much time we give fix_local_edges() to resolve the discrepancies, before forcing disconnect.
@@ -622,7 +628,7 @@ impl PeerManagerActor {
     /// - `default_interval` - we will set `interval` to this value once, after first successful connection
     /// - `max_interval` - maximum value of interval
     /// NOTE: in the current implementation `interval` increases by 1% every time, and it will
-    ///       reach value of `max_internal` eventually.
+    ///       reach value of `max_interval` eventually.
     fn monitor_peers_trigger(
         &mut self,
         mut interval: time::Duration,
@@ -949,6 +955,26 @@ impl PeerManagerActor {
         }
     }
 
+    /// Waits until the public address of this node is known, then handles `event` again.
+    fn advertise_snapshot_when_addr_known(&self, event: SnapshotHostEvent, attempts_left: u32) {
+        if attempts_left == 0 {
+            tracing::warn!(target: "network", ?event, "own public address is still not known, the snapshot is not advertised");
+            return;
+        }
+        self.handle.clone().run_later(
+            "retry_snapshot_created",
+            SNAPSHOT_CREATED_RETRY_PERIOD,
+            move |act, _| {
+                if act.state.my_public_addr.read().is_some() {
+                    let request = NetworkRequests::SnapshotHostEvent(event);
+                    act.handle_msg_network_requests(request, None);
+                } else {
+                    act.advertise_snapshot_when_addr_known(event, attempts_left - 1);
+                }
+            },
+        );
+    }
+
     fn handle_msg_network_requests(
         &self,
         msg: NetworkRequests,
@@ -1094,9 +1120,10 @@ impl PeerManagerActor {
                 // Don't advertise the snapshot if we don't know our public address yet, so that
                 // every advertisement carries one.
                 let Some(addr) = *self.state.my_public_addr.read() else {
-                    tracing::warn!(
-                        target: "network",
-                        "skipping snapshot host info broadcast: own public address is not known"
+                    // At startup the address comes later, from a TIER2 vote.
+                    self.advertise_snapshot_when_addr_known(
+                        SnapshotHostEvent::SnapshotCreated { sync_hash, epoch_height, shards },
+                        SNAPSHOT_CREATED_RETRY_ATTEMPTS,
                     );
                     return NetworkResponses::NoResponse;
                 };
@@ -1585,19 +1612,6 @@ impl messaging::Handler<PeerManagerMessageRequest> for PeerManagerActor {
         messaging::Handler::<PeerManagerMessageRequest, PeerManagerMessageResponse>::handle(
             self, msg,
         );
-    }
-}
-
-impl messaging::Handler<StateSyncEvent> for PeerManagerActor {
-    fn handle(&mut self, msg: StateSyncEvent) {
-        let _timer = metrics::PEER_MANAGER_MESSAGES_TIME
-            .with_label_values::<&str>(&[(&msg).into()])
-            .start_timer();
-        match msg {
-            StateSyncEvent::StatePartReceived(shard_id, part_idx) => {
-                self.state.snapshot_hosts.part_received(shard_id, part_idx);
-            }
-        }
     }
 }
 

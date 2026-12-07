@@ -303,7 +303,11 @@ rlimit = "0.7"
 rlp = "0.5.2"
 # When upgrading: core/store/src/db/rocksdb.rs matches the "Direct I/O is not
 # supported" message from RocksDB's DB::Open to give operators a config hint.
-rocksdb = { version = "0.24.0", default-features = false }
+# `bindgen-runtime` makes the bindgen in librocksdb-sys's build script load
+# libclang at runtime instead of linking it. Linking needs a libclang.so without
+# a version suffix, which only the libclang-dev package provides, while loading
+# also finds the libclang.so.1 that comes with clang.
+rocksdb = { version = "0.24.0", default-features = false, features = ["bindgen-runtime"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "chrono", "fallible_uint", "functions"] }
 rust-s3 = { version = "0.36", features = ["blocking"] }
 rustix = "1"

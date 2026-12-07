@@ -41,7 +41,6 @@ use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::{ShardUId, TrieUpdate};
 use near_vm_runner::logic::ProtocolVersion;
 use parking_lot::Mutex;
-#[cfg(feature = "test_features")]
 use rand::{Rng, SeedableRng};
 use reed_solomon_erasure::galois_8::ReedSolomon;
 use std::collections::HashSet;
@@ -51,7 +50,6 @@ use std::sync::mpsc::Receiver;
 use time::ext::InstantExt as _;
 use tracing::instrument;
 
-#[cfg(feature = "test_features")]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum AdvProduceChunksMode {
     // Produce chunks as usual.
@@ -75,13 +73,31 @@ pub enum AdvProduceChunksMode {
     },
 }
 
-#[cfg(feature = "test_features")]
 pub struct ChunkProducerAdversarialControls {
     pub produce_mode: Option<AdvProduceChunksMode>,
     pub produce_invalid_chunks: bool,
     pub produce_invalid_tx_in_chunks: bool,
     /// Forge `prev_gas_used` and `gas_limit` to `Gas::MAX`.
     pub produce_max_gas_chunk_header: bool,
+}
+
+/// Outcomes of one producer's prepare-transactions jobs. Exists for tests.
+#[cfg(feature = "test_features")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrepareTransactionsJobCounts {
+    pub started: u64,
+    pub result_used: u64,
+    pub result_not_found: u64,
+    pub error: u64,
+}
+
+/// What happened to a prepare-transactions job.
+#[derive(Clone, Copy)]
+enum PrepareTransactionsJobEvent {
+    Started,
+    ResultUsed,
+    ResultNotFound,
+    Error,
 }
 
 pub struct ProduceChunkResult {
@@ -94,7 +110,6 @@ pub struct ProduceChunkResult {
 pub struct ChunkProducer {
     /// Adversarial controls - should be enabled only to test disruptive
     /// behavior on chain.
-    #[cfg(feature = "test_features")]
     pub adversarial: ChunkProducerAdversarialControls,
 
     clock: Clock,
@@ -117,6 +132,8 @@ pub struct ChunkProducer {
 
     prepare_transactions_jobs: PrepareTransactionsManager,
     prepare_transactions_spawner: Arc<dyn AsyncComputationSpawner>,
+    #[cfg(feature = "test_features")]
+    pub prepare_transactions_job_counts: PrepareTransactionsJobCounts,
 }
 
 impl ChunkProducer {
@@ -137,7 +154,6 @@ impl ChunkProducer {
         let parity_parts = epoch_manager.num_total_parts() - data_parts;
 
         Self {
-            #[cfg(feature = "test_features")]
             adversarial: ChunkProducerAdversarialControls {
                 produce_mode: None,
                 produce_invalid_chunks: false,
@@ -162,6 +178,8 @@ impl ChunkProducer {
             ),
             prepare_transactions_jobs: PrepareTransactionsManager::new(),
             prepare_transactions_spawner,
+            #[cfg(feature = "test_features")]
+            prepare_transactions_job_counts: PrepareTransactionsJobCounts::default(),
         }
     }
 
@@ -189,7 +207,7 @@ impl ChunkProducer {
             .get_chunk_producer_info_from_prev_block(prev_block.hash(), shard_id)?
             .take_account_id();
         if signer.validator_id() != &chunk_proposer {
-            tracing::debug!(
+            tracing::trace!(
                 target: "client",
                 ?chunk_proposer,
                 "not a chunk producer for this height"
@@ -197,7 +215,6 @@ impl ChunkProducer {
             return Ok(None);
         }
 
-        #[cfg(feature = "test_features")]
         if self.should_skip_chunk_production(next_height, shard_id) {
             tracing::debug!(target: "client", "skip chunk production");
             return Ok(None);
@@ -215,7 +232,6 @@ impl ChunkProducer {
         )
     }
 
-    #[cfg(feature = "test_features")]
     fn maybe_insert_invalid_transaction(
         mut txs: PreparedTransactions,
         prev_block_hash: CryptoHash,
@@ -318,24 +334,9 @@ impl ChunkProducer {
 
         let cached_transactions =
             self.get_cached_prepared_transactions(prev_block, shard_uid, chunk_extra.gas_limit())?;
-        let prepared_transactions = {
-            #[cfg(feature = "test_features")]
-            match self.adversarial.produce_mode {
-                Some(AdvProduceChunksMode::ProduceWithoutTx) => PreparedTransactions::new(),
-                _ => match cached_transactions {
-                    Some(txs) => txs,
-                    None => self.prepare_transactions(
-                        shard_uid,
-                        prev_block,
-                        chunk_extra.as_ref(),
-                        chain_validate,
-                        validate_tx_ttl,
-                        protocol_version,
-                    )?,
-                },
-            }
-            #[cfg(not(feature = "test_features"))]
-            match cached_transactions {
+        let prepared_transactions = match self.adversarial.produce_mode {
+            Some(AdvProduceChunksMode::ProduceWithoutTx) => PreparedTransactions::new(),
+            _ => match cached_transactions {
                 Some(txs) => txs,
                 None => self.prepare_transactions(
                     shard_uid,
@@ -345,10 +346,9 @@ impl ChunkProducer {
                     validate_tx_ttl,
                     protocol_version,
                 )?,
-            }
+            },
         };
 
-        #[cfg(feature = "test_features")]
         let prepared_transactions = Self::maybe_insert_invalid_transaction(
             prepared_transactions,
             prev_block_hash,
@@ -356,7 +356,6 @@ impl ChunkProducer {
         );
         let num_filtered_transactions = prepared_transactions.transactions.len();
         let (tx_root, _) = merklize(&prepared_transactions.transactions);
-        #[cfg(feature = "test_features")]
         let tx_root = if matches!(
             self.adversarial.produce_mode,
             Some(AdvProduceChunksMode::ProduceWithCorruptedTxRoot)
@@ -376,7 +375,6 @@ impl ChunkProducer {
         let outgoing_receipts_root = self.calculate_receipts_root(epoch_id, &outgoing_receipts)?;
         let gas_used = chunk_extra.gas_used();
         let gas_limit = chunk_extra.gas_limit();
-        #[cfg(feature = "test_features")]
         let (gas_used, gas_limit) = if self.adversarial.produce_max_gas_chunk_header {
             // gas_limit too: empty chunks have prev_gas_used == 0, which won't overflow.
             (Gas::MAX, Gas::MAX)
@@ -477,7 +475,7 @@ impl ChunkProducer {
     /// Prepares an ordered list of valid transactions from the pool up the limits.
     #[instrument(
         target = "client",
-        level = "debug",
+        level = "trace",
         "producer_prepare_transactions",
         skip_all,
         fields(
@@ -500,13 +498,10 @@ impl ChunkProducer {
         // (prepared_transactions, skipped_transactions_to_reintroduce)
         let (prepared_transactions, skipped_transactions) =
             if let Some(mut iter) = pool_guard.get_pool_iterator(shard_uid) {
-                #[cfg(feature = "test_features")]
                 let skip_verification = matches!(
                     self.adversarial.produce_mode,
                     Some(AdvProduceChunksMode::ProduceWithoutTxVerification)
                 );
-                #[cfg(not(feature = "test_features"))]
-                let skip_verification = false;
 
                 if skip_verification {
                     let mut res = vec![];
@@ -614,7 +609,7 @@ impl ChunkProducer {
         );
 
         if reintroduced_count < prepared_transactions.transactions.len() {
-            tracing::debug!(
+            tracing::trace!(
                 target: "client",
                 reintroduced_count,
                 num_tx = prepared_transactions.transactions.len(),
@@ -624,7 +619,6 @@ impl ChunkProducer {
         Ok(prepared_transactions)
     }
 
-    #[cfg(feature = "test_features")]
     fn should_skip_chunk_production(
         &self,
         next_block_height: BlockHeight,
@@ -657,7 +651,6 @@ impl ChunkProducer {
         }
     }
 
-    #[cfg(feature = "test_features")]
     fn should_skip_chunk_production_window(
         &self,
         next_block_height: BlockHeight,
@@ -723,7 +716,6 @@ impl ChunkProducer {
             return;
         }
 
-        #[cfg(feature = "test_features")]
         if matches!(
             self.adversarial.produce_mode,
             Some(AdvProduceChunksMode::ProduceWithoutTx)
@@ -732,16 +724,14 @@ impl ChunkProducer {
             return;
         }
 
-        #[cfg(feature = "test_features")]
-        let tx_validity_period_check: Box<
-            dyn Fn(&SignedTransaction) -> bool + Send + 'static,
-        > = match self.adversarial.produce_mode {
-            Some(AdvProduceChunksMode::ProduceWithoutTxValidityCheck) => Box::new(|_| true),
-            _ => Box::new(tx_validity_period_check),
-        };
+        let tx_validity_period_check: Box<dyn Fn(&SignedTransaction) -> bool + Send + 'static> =
+            match self.adversarial.produce_mode {
+                Some(AdvProduceChunksMode::ProduceWithoutTxValidityCheck) => Box::new(|_| true),
+                _ => Box::new(tx_validity_period_check),
+            };
 
         let next_height = prev_block_context.height + 1;
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "client",
             "start_prepare_transactions_job",
             height = next_height,
@@ -763,7 +753,7 @@ impl ChunkProducer {
             shard_uid,
             prev_block_context,
             tx_pool: self.sharded_tx_pool.clone(),
-            tx_validity_period_check: Box::new(tx_validity_period_check),
+            tx_validity_period_check,
             validate_tx_ttl: Box::new(validate_tx_ttl),
             prev_chunk_tx_hashes,
             time_limits: self.time_limits(),
@@ -772,7 +762,7 @@ impl ChunkProducer {
 
         // Run the preparation job on a separate thread
         self.prepare_transactions_spawner.spawn("prepare_transactions", move || {
-            let _span = tracing::debug_span!(
+            let _span = tracing::trace_span!(
                 target: "client", "run_prepare_transactions_job",
                 height = next_height,
                 shard_id = %shard_uid.shard_id(),
@@ -780,9 +770,42 @@ impl ChunkProducer {
             .entered();
             prepare_job.run_job();
         });
-        metrics::PREPARE_TRANSACTIONS_JOB_STARTED_TOTAL
-            .with_label_values(&[&shard_uid.shard_id().to_string()])
-            .inc();
+        self.count_prepare_transactions_job(
+            shard_uid.shard_id(),
+            PrepareTransactionsJobEvent::Started,
+        );
+    }
+
+    /// Updates the job metric and, under `test_features`, the matching job count.
+    fn count_prepare_transactions_job(
+        &mut self,
+        shard_id: ShardId,
+        event: PrepareTransactionsJobEvent,
+    ) {
+        let metric = match event {
+            PrepareTransactionsJobEvent::Started => {
+                &metrics::PREPARE_TRANSACTIONS_JOB_STARTED_TOTAL
+            }
+            PrepareTransactionsJobEvent::ResultUsed => {
+                &metrics::PREPARE_TRANSACTIONS_JOB_RESULT_USED_TOTAL
+            }
+            PrepareTransactionsJobEvent::ResultNotFound => {
+                &metrics::PREPARE_TRANSACTIONS_JOB_RESULT_NOT_FOUND_TOTAL
+            }
+            PrepareTransactionsJobEvent::Error => &metrics::PREPARE_TRANSACTIONS_JOB_ERROR_TOTAL,
+        };
+        metric.with_label_values(&[&shard_id.to_string()]).inc();
+        #[cfg(feature = "test_features")]
+        {
+            let counts = &mut self.prepare_transactions_job_counts;
+            let count = match event {
+                PrepareTransactionsJobEvent::Started => &mut counts.started,
+                PrepareTransactionsJobEvent::ResultUsed => &mut counts.result_used,
+                PrepareTransactionsJobEvent::ResultNotFound => &mut counts.result_not_found,
+                PrepareTransactionsJobEvent::Error => &mut counts.error,
+            };
+            *count += 1;
+        }
     }
 
     /// Get transactions that were prepared using the background prepare transactions job.
@@ -817,21 +840,22 @@ impl ChunkProducer {
 
         let next_height = prev_block.header().height() + 1;
         let Some(result) = self.prepare_transactions_jobs.pop_job_result(prepare_job_key) else {
-            tracing::debug!(
+            tracing::trace!(
                 target: "client",
                 %next_height,
                 %shard_id,
                 ?prev_chunk_shard_update_key,
                 "cached prepared transactions not found"
             );
-            metrics::PREPARE_TRANSACTIONS_JOB_RESULT_NOT_FOUND_TOTAL
-                .with_label_values(&[&shard_id.to_string()])
-                .inc();
+            self.count_prepare_transactions_job(
+                shard_id,
+                PrepareTransactionsJobEvent::ResultNotFound,
+            );
             return Ok(None);
         };
         match result {
             Err(err) => {
-                tracing::warn!(
+                tracing::error!(
                     target: "client",
                     %next_height,
                     %shard_id,
@@ -839,13 +863,11 @@ impl ChunkProducer {
                     ?err,
                     "error preparing transactions",
                 );
-                metrics::PREPARE_TRANSACTIONS_JOB_ERROR_TOTAL
-                    .with_label_values(&[&shard_id.to_string()])
-                    .inc();
+                self.count_prepare_transactions_job(shard_id, PrepareTransactionsJobEvent::Error);
                 Ok(None)
             }
             Ok(txs) => {
-                tracing::debug!(
+                tracing::trace!(
                     target: "client",
                     %next_height,
                     %shard_id,
@@ -853,9 +875,10 @@ impl ChunkProducer {
                     num_txs = txs.transactions.len(),
                     "found cached prepared transactions"
                 );
-                metrics::PREPARE_TRANSACTIONS_JOB_RESULT_USED_TOTAL
-                    .with_label_values(&[&shard_id.to_string()])
-                    .inc();
+                self.count_prepare_transactions_job(
+                    shard_id,
+                    PrepareTransactionsJobEvent::ResultUsed,
+                );
                 Ok(Some(txs))
             }
         }

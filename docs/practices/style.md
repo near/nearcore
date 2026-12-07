@@ -49,6 +49,51 @@ stream or during code review.
 This section documents all micro-rules which are not otherwise enforced by
 `rustfmt`.
 
+### Avoid fully qualified paths
+
+Don't use fully qualified paths like `std::collections::HashMap::new()`. Add a
+`use` declaration and reference the type directly. This applies to all Rust
+code — production, tests, and examples.
+
+```rust
+// GOOD
+use std::collections::HashMap;
+
+let map = HashMap::new();
+
+// BAD
+let map = std::collections::HashMap::new();
+```
+
+An exception are macro invocations that are conventionally called with a short
+crate prefix to make their origin obvious and avoid name collisions — most
+notably `tracing::` (see [Tracing](#tracing)) and `anyhow::anyhow!`. Keep the
+prefix on these.
+
+**Rationale:** Readability and consistency. Imports aggregate dependencies at
+the top of the file, making it easy to see what the module uses at a glance.
+
+### Borrow `Arc` with `as_ref`
+
+To borrow from an `Arc<T>` or `Arc<dyn Trait>`, use `arc.as_ref()` rather than
+`&*arc`.
+
+```rust
+// GOOD
+fn use_account(account: &AccountId) { ... }
+use_account(arc_account.as_ref());
+
+// BAD
+fn use_account(account: &AccountId) { ... }
+use_account(&*arc_account);
+```
+
+**Rationale:** Both compile to the same thing, but `as_ref()` makes the intent
+explicit and reads more cleanly. This is a deliberate exception to
+[Avoid `AsRef::as_ref`](#avoid-asrefas_ref) — `Arc` (and `Rc`/`Box`) implement
+`AsRef<T>` only for their inner value `T`, so the ambiguity that motivates
+that rule does not arise here.
+
 ### Avoid `AsRef::as_ref`
 
 When you have some concrete type, prefer `.as_str`, `.as_bytes`, `.as_path` over
@@ -69,7 +114,9 @@ fn log_validator(account_id: AccountId) {
 }
 ```
 
-Note that `Option::as_ref`, `Result::as_ref` are great, do use them!
+Note that `Option::as_ref`, `Result::as_ref` are great, do use them! The same
+applies to `Arc::as_ref` (and `Rc`/`Box`) when borrowing the inner value — see
+[Borrow `Arc` with `as_ref`](#borrow-arc-with-as_ref).
 
 **Rationale:** Readability and churn-resistance. There might be more than one
 `AsRef<U>` implementation for a given type (with different `U`s). If a new
@@ -300,6 +347,29 @@ with the due suspicion. Having to make a choice, and explicitly spell out, how a
 ought to be handled will result in an easier to review and understand code and a more resilient
 project overall.
 
+### Message capitalization
+
+Don't capitalize string literal messages in `tracing` events, error messages,
+`Option::expect`, `panic!`, and similar. Omit trailing punctuation as well.
+
+```rust
+// GOOD
+tracing::info!("received block");
+return Err(anyhow::anyhow!("failed to open file"));
+let value = opt.expect("value must be set");
+panic!("unreachable branch");
+
+// BAD
+tracing::info!("Received block.");
+return Err(anyhow::anyhow!("Failed to open file"));
+let value = opt.expect("Value must be set!");
+panic!("Unreachable branch!");
+```
+
+**Rationale:** Consistency. Messages are often chained into larger contexts
+(log lines, error chains), where surrounding text already supplies a capital
+letter and punctuation.
+
 ## Standard Naming
 
 - Use `-` rather than `_` in crate names and in corresponding folder names.
@@ -391,11 +461,11 @@ when logs are enabled.
 ```rust
 // GOOD - explicit qualifier
 tracing::error!(target: "client", ?err, "failed to process");
-tracing::warn!(target: "sync", height, "state sync started");
+tracing::info!(target: "sync", height, "state sync started");
 
 // BAD - unqualified macros
 error!(target: "client", ?err, "failed to process");
-warn!(target: "sync", height, "state sync started");
+info!(target: "sync", height, "state sync started");
 ```
 
 **Rationale:** Explicit qualification improves code clarity by making it immediately obvious that tracing infrastructure is being used. It also prevents naming conflicts with other logging libraries or macros, and makes the code easier to search and refactor.
@@ -567,10 +637,35 @@ industry standard format, and can be interpreted by an extensive ecosystem of
 
 ### Event and span levels
 
-The `INFO` level is enabled by default, use it for information useful for node
-operators. The `DEBUG` level is enabled on the canary nodes, use it for
-information useful in debugging testnet failures. The `TRACE` level is not
-generally enabled, use it for arbitrary debug output.
+`INFO` is the default level for validator nodes. `DEBUG` is appropriate for
+development and test nodes.
+
+- `TRACE` — tracing method execution and arbitrary fine-grained debug output.
+  Not expected to be enabled globally; typically turned on for a specific target
+  when debugging a particular issue or collecting performance traces.
+- `DEBUG` — information useful to protocol developers but not to validators.
+  Reserved for significant events that reflect the node taking action at the
+  network level, such as producing a block or a chunk, or validating a state
+  witness. Anything related to the node's routine participation in the network
+  (steady-state operation, keeping up with chain head, housekeeping, etc.) does
+  not belong here and should be logged at `TRACE` instead. Examples of
+  legitimate `DEBUG` events: receiving an invalid or irrelevant state witness,
+  rejecting a block as invalid.
+- `INFO` — significant state changes that indicate the node is operating
+  normally and are useful to validators. Examples: node started state sync, node
+  fell out of sync.
+- `WARN` — only for conditions that are actionable by the validator. Indicates
+  the node is, or is about to be, in a suboptimal state unless something is
+  done. Examples:
+  - use of deprecated config keys;
+  - OS network configuration (e.g. buffer sizes) is suboptimal and may cause
+    slow communication with other nodes;
+  - GC is not keeping up with block production (the distance between the header
+    head and the GC head grows over time) — the message should suggest how to
+    address it (which config values to adjust).
+- `ERROR` — something unexpected happened, but not severe enough to crash the
+  node with a panic. Errors are expected to be reported upstream so the root
+  cause can be investigated.
 
 ## Metrics
 
@@ -605,3 +700,16 @@ For hot code paths, re-use results of `with_label_values()` as much as possible.
 **Rationale:** We've encountered issues caused by the runtime costs of
 incrementing metrics before. Avoid runtime costs of incrementing metrics too
 often.
+
+### Testing
+
+Do not read metric values in tests. The need to assert on a metric often shows
+a design that is hard to test. Consider returning a more expressive value, such
+as an enum that says what the function did, or assert on stored data. If nothing
+else shows the event, add a per-instance counter gated by
+`#[cfg(feature = "test_features")]` and update it next to the metric.
+
+**Rationale:** Metrics are process-global. A test that reads one also sees
+increments from other tests in the same process, so its result depends on which
+tests ran before and alongside it. CI runs each test in its own process with
+nextest, but `cargo test` runs tests as threads of one process.

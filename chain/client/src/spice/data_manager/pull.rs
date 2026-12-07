@@ -1,10 +1,13 @@
 use super::item::FetchItem;
-use super::{DataId, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, remove_indexed};
+use super::items::Items;
+use super::{DataId, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES};
 use near_async::time::{Duration, Instant};
-use near_primitives::types::{AccountId, BlockHeight};
+use near_primitives::types::AccountId;
 use rand::seq::SliceRandom;
 use rand::thread_rng;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::mem::take;
 use std::num::NonZeroUsize;
 use time::ext::InstantExt as _;
@@ -21,10 +24,15 @@ pub(crate) struct PullRequest {
 pub(crate) struct Config {
     /// How long a request stays outstanding before it is repeated.
     pub(crate) request_timeout: Duration,
-    /// Heights pulled at one trigger: the lowest heights holding pullable items.
-    pub(crate) pulled_heights: NonZeroUsize,
+    /// Heights of pushed items pulled at one trigger: the lowest ones holding pullable items.
+    pub(crate) pulled_heights_of_pushed_items: NonZeroUsize,
+    /// Heights of pull-only items pulled at one trigger for each destination shard: the lowest
+    /// ones holding pullable items into it.
+    pub(crate) pulled_heights_of_pull_only_items: NonZeroUsize,
     /// Items one request may carry.
     pub(crate) max_ids_per_request: NonZeroUsize,
+    /// Witness items one request may carry.
+    pub(crate) max_witnesses_per_request: NonZeroUsize,
     /// Ordinals one request may carry, summed over its items.
     pub(crate) max_parts_per_request: NonZeroUsize,
 }
@@ -33,8 +41,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             request_timeout: Duration::milliseconds(600),
-            pulled_heights: const { NonZeroUsize::new(4).unwrap() },
+            pulled_heights_of_pushed_items: const { NonZeroUsize::new(4).unwrap() },
+            pulled_heights_of_pull_only_items: const { NonZeroUsize::new(2).unwrap() },
             max_ids_per_request: const { NonZeroUsize::new(MAX_REQUESTED_DATA_IDS).unwrap() },
+            max_witnesses_per_request: const { NonZeroUsize::new(MAX_REQUESTED_WITNESSES).unwrap() },
             max_parts_per_request: const { NonZeroUsize::new(MAX_REQUESTED_PARTS).unwrap() },
         }
     }
@@ -46,11 +56,14 @@ impl Default for Config {
 /// Packs all that into requests.
 pub(super) struct Pulls {
     config: Config,
-    /// Ids of tracked items that may be pulled, by height.
-    pullable: BTreeMap<BlockHeight, HashSet<DataId>>,
     /// The last request made to each producer for each item.
     requests: HashMap<DataId, HashMap<AccountId, Request>>,
 }
+
+/// Items handed to the consumer, with the first trigger after the handover; `None` until that
+/// trigger. Their unbound producers are not asked while a request made at that trigger would be
+/// outstanding.
+pub(super) type Deliveries = HashMap<DataId, Option<Instant>>;
 
 /// A request made to one producer for one item.
 struct Request {
@@ -62,12 +75,7 @@ struct Request {
 
 impl Pulls {
     pub(super) fn new(config: Config) -> Self {
-        Self { config, pullable: BTreeMap::new(), requests: HashMap::new() }
-    }
-
-    /// Makes `id`, tracked at `height`, open to pulling.
-    pub(super) fn mark_pullable(&mut self, id: DataId, height: BlockHeight) {
-        self.pullable.entry(height).or_default().insert(id);
+        Self { config, requests: HashMap::new() }
     }
 
     /// Records a verified answer from `producer` for `id`.
@@ -78,67 +86,98 @@ impl Pulls {
         }
     }
 
-    /// Removes `id`, tracked at `height`, from the pullable items and forgets its requests.
-    pub(super) fn forget(&mut self, id: &DataId, height: BlockHeight) {
-        remove_indexed(&mut self.pullable, height, id);
+    /// Forgets the requests recorded for `id`.
+    pub(super) fn forget_requests(&mut self, id: &DataId) {
         self.requests.remove(id);
     }
 
-    /// Removes every item below `height` from the pullable items and forgets their requests.
-    pub(super) fn forget_below(&mut self, height: BlockHeight) {
-        let mut below = take(&mut self.pullable);
-        self.pullable = below.split_off(&height);
-        for id in below.into_values().flatten() {
-            self.requests.remove(&id);
-        }
-    }
-
-    /// The requests to issue at `now`, grouped by producer.
-    /// Traverses the pullable items of the `pulled_heights` lowest heights, looked up in `items`.
-    /// Records every request it returns as created at `now`.
+    /// The requests to issue at `now`, grouped by producer, those for pushed items first.
+    /// Traverses the pullable pushed items of the `pulled_heights_of_pushed_items` lowest heights and the pullable
+    /// pull-only items of the `pulled_heights_of_pull_only_items` lowest heights into each destination shard,
+    /// looked up in `items`. Records every request it returns as created at `now`, and `now` as the
+    /// first trigger after each of `deliveries` that has none.
     pub(super) fn to_issue(
         &mut self,
         now: Instant,
-        items: &HashMap<DataId, FetchItem>,
+        items: &Items,
+        deliveries: &mut Deliveries,
+    ) -> Vec<PullRequest> {
+        self.issue(now, items, deliveries, |_| true)
+    }
+
+    /// The requests `to_issue` returns, restricted to receipt proofs.
+    pub(super) fn receipt_proofs_to_issue(
+        &mut self,
+        now: Instant,
+        items: &Items,
+        deliveries: &mut Deliveries,
+    ) -> Vec<PullRequest> {
+        self.issue(now, items, deliveries, |id| matches!(id, DataId::ReceiptProof(_)))
+    }
+
+    fn issue(
+        &mut self,
+        now: Instant,
+        items: &Items,
+        deliveries: &mut Deliveries,
+        included: fn(&DataId) -> bool,
     ) -> Vec<PullRequest> {
         let trigger = Trigger::new(now, self.config.request_timeout);
-        let mut wants_by_producer: BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>> =
-            BTreeMap::new();
-        for id in self.pullable.values().take(self.config.pulled_heights.get()).flatten() {
-            let item = items.get(id).expect("pullable id names a tracked item");
-            let requests = ItemRequests { id, requests: &mut self.requests, trigger: &trigger };
-            for (producer, ordinals) in requests.ordinals_to_request(item) {
-                wants_by_producer.entry(producer).or_default().insert(id.clone(), ordinals);
-            }
+        for delivered_at in deliveries.values_mut() {
+            delivered_at.get_or_insert(trigger.at);
         }
-        wants_by_producer
+        let push_ids = items
+            .lowest_pullable_pushed(self.config.pulled_heights_of_pushed_items)
+            .filter(|id| included(id));
+        let push_wants =
+            wants_by_producer(push_ids, items, &mut self.requests, deliveries, &trigger);
+        let pull_only_ids = items
+            .lowest_pullable_pull_only(self.config.pulled_heights_of_pull_only_items)
+            .filter(|id| included(id));
+        let pull_only_wants =
+            wants_by_producer(pull_only_ids, items, &mut self.requests, deliveries, &trigger);
+        // TODO(spice-data-distribution): send pull-only requests in a serve-side lane of their own,
+        // so they cannot crowd out the requests for pushed items under the server's rate limit.
+        push_wants
             .into_iter()
+            .chain(pull_only_wants)
             .flat_map(|(producer, wants)| self.pack_requests(producer, wants))
             .collect()
     }
 
     /// Splits a producer's wants into requests within the request limits; one item's ordinals
     /// may span requests.
+    // TODO(spice-data-distribution): a request the server's rate limit drops takes the receipt
+    // proofs packed with a witness with it, until the timeout retries them.
     fn pack_requests(
         &self,
         producer: AccountId,
         wants: BTreeMap<DataId, BTreeSet<u64>>,
     ) -> Vec<PullRequest> {
         let max_ids_per_request = self.config.max_ids_per_request.get();
+        let max_witnesses_per_request = self.config.max_witnesses_per_request.get();
         let max_parts_per_request = self.config.max_parts_per_request.get();
         let mut requests = Vec::new();
         let mut current: BTreeMap<DataId, BTreeSet<u64>> = BTreeMap::new();
         let mut current_parts = 0;
+        let mut current_witnesses = 0;
         for (id, ordinals) in wants {
+            let is_witness = matches!(id, DataId::Witness(_));
             for ordinal in ordinals {
+                let new_id = !current.contains_key(&id);
                 let full = current_parts == max_parts_per_request
-                    || (current.len() == max_ids_per_request && !current.contains_key(&id));
+                    || (new_id && current.len() == max_ids_per_request)
+                    || (new_id && is_witness && current_witnesses == max_witnesses_per_request);
                 if full {
                     requests.push(PullRequest {
                         producer: producer.clone(),
                         wants: take(&mut current),
                     });
                     current_parts = 0;
+                    current_witnesses = 0;
+                }
+                if is_witness && !current.contains_key(&id) {
+                    current_witnesses += 1;
                 }
                 current.entry(id.clone()).or_default().insert(ordinal);
                 current_parts += 1;
@@ -148,11 +187,6 @@ impl Pulls {
             requests.push(PullRequest { producer, wants: current });
         }
         requests
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_pullable(&self, id: &DataId) -> bool {
-        self.pullable.values().any(|ids| ids.contains(id))
     }
 
     /// The producers with an outstanding request for `id` at `now`.
@@ -174,6 +208,31 @@ impl Pulls {
     pub(super) fn holds_state_for(&self, id: &DataId) -> bool {
         self.requests.contains_key(id)
     }
+}
+
+/// The ordinals to request for `ids`, looked up in `items`, grouped by producer.
+fn wants_by_producer<'a>(
+    ids: impl Iterator<Item = &'a DataId>,
+    items: &Items,
+    requests: &mut HashMap<DataId, HashMap<AccountId, Request>>,
+    deliveries: &Deliveries,
+    trigger: &Trigger,
+) -> BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>> {
+    let mut wants_by_producer: BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>> =
+        BTreeMap::new();
+    for id in ids {
+        let item = items.get(id).expect("pullable id names a tracked item");
+        let recently_delivered = deliveries
+            .get(id)
+            .copied()
+            .flatten()
+            .is_some_and(|delivered_at| delivered_at > trigger.stale_cutoff);
+        let item_requests = ItemRequests { id, requests, trigger, recently_delivered };
+        for (producer, ordinals) in item_requests.ordinals_to_request(item) {
+            wants_by_producer.entry(producer).or_default().insert(id.clone(), ordinals);
+        }
+    }
+    wants_by_producer
 }
 
 impl Request {
@@ -206,12 +265,15 @@ struct ItemRequests<'a> {
     /// The last request made to each producer, by item.
     requests: &'a mut HashMap<DataId, HashMap<AccountId, Request>>,
     trigger: &'a Trigger,
+    /// The item was handed to the consumer within `request_timeout` before this trigger.
+    recently_delivered: bool,
 }
 
 impl ItemRequests<'_> {
     /// Ordinals of `item` to request, grouped by source.
     /// Each live commitment's pool gets one request at a time, made to its least recently
-    /// requested member; each unbound producer is requested only its own ordinal.
+    /// requested member; each unbound producer is requested only its own ordinal, and not while
+    /// the item was recently delivered.
     fn ordinals_to_request(mut self, item: &FetchItem) -> BTreeMap<AccountId, BTreeSet<u64>> {
         let mut wants: BTreeMap<AccountId, BTreeSet<u64>> = BTreeMap::new();
         for (pool, tracker) in item.live_pools() {
@@ -221,6 +283,9 @@ impl ItemRequests<'_> {
             // TODO(spice-data-distribution): request only as many missing ordinals as decoding
             // still needs.
             wants.entry(source).or_default().extend(tracker.missing_ordinals());
+        }
+        if self.recently_delivered {
+            return wants;
         }
         for (ordinal, producer) in item.unbound_producers() {
             if self.try_request(producer) {

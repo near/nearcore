@@ -227,7 +227,7 @@ impl PendingTransactionQueue {
             let cost = match tx_cost(config, tx, gas_price) {
                 Ok(cost) => cost,
                 Err(e) => {
-                    tracing::warn!(
+                    tracing::error!(
                         target: "client",
                         ?e,
                         "tx_cost failed for block transaction in pending transaction queue"
@@ -565,7 +565,6 @@ mod tests {
         matches!(session.check_pending(tx), PendingTxCheckResult::Admit(_))
     }
 
-    /// Wrap a sharded pending transaction queue in Arc<Mutex<...>>.
     fn make_sharded_ptq() -> Arc<Mutex<ShardedPendingTransactionQueue>> {
         Arc::new(Mutex::new(ShardedPendingTransactionQueue::new()))
     }

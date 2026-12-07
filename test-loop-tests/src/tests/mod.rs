@@ -37,11 +37,15 @@ mod earliest_available;
 mod early_kickout_boundary;
 #[cfg(feature = "test_features")]
 mod early_kickout_e2e;
+#[cfg(feature = "test_features")]
 mod early_kickout_probe;
 mod early_kickout_withheld_block;
+#[cfg(feature = "test_features")]
 mod early_prepare_transactions;
 mod ecc_reserved_method;
 mod ecc_submission;
+#[cfg(feature = "test_features")]
+mod epoch_info_aggregator_migration;
 mod eth_implicit_missing_global_contract;
 mod eth_implicit_wallet_upgrade;
 mod fix_chunk_producer_stake_threshold;
@@ -94,6 +98,7 @@ mod single_shard_tracking;
 mod spice;
 mod split_storage;
 mod stake_nodes;
+mod staking_locked_balance;
 mod stale_pooled_txs;
 mod sync;
 mod transaction_cost_invariants;

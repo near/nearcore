@@ -1,4 +1,5 @@
 use super::item::{CodedTracker, CommitmentState, FetchItem, PartInsertResult};
+use super::request::{CheckedDataRequest, Requester};
 use super::*;
 use crate::spice::chunk_executor_actor::{save_receipt_proof, save_witness_and_contract_accesses};
 use assert_matches::assert_matches;
@@ -10,6 +11,7 @@ use near_chain_configs::{MutableConfigValue, TrackedShardsConfig};
 use near_crypto::KeyType;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_primitives::block::Tip;
+use near_primitives::epoch_info::{EpochInfo, EpochInfoV5};
 use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::merkle::{Direction, MerklePathItem, merklize};
 use near_primitives::reed_solomon::{ReedSolomonEncoder, reed_solomon_part_length};
@@ -23,6 +25,7 @@ use near_primitives::state::PartialState;
 use near_primitives::test_utils::{TestBlockBuilder, create_test_signer};
 use near_primitives::types::EpochId;
 use near_primitives::types::SpiceChunkId;
+use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{AccountId, ShardId};
 use near_primitives::validator_signer::{InMemoryValidatorSigner, ValidatorSigner};
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
@@ -34,8 +37,11 @@ use std::sync::Arc;
 
 mod item;
 mod manager;
+mod orphans;
+mod request;
 mod sender;
 mod serve;
+mod serve_cap;
 
 /// Data parts of the encoder every test here uses: `max((5 * DATA_PARTS_RATIO) as usize, 1)`.
 const DATA_PARTS: usize = 3;
@@ -81,6 +87,11 @@ fn receipt_data_with_proof(
     ))
 }
 
+/// `data` as decoded for `id` under its own commitment.
+fn decoded_data(id: &DataId, data: SpiceData) -> Decoded {
+    id.verify_data(data).expect("the data is the data the id names")
+}
+
 /// Merklizes `parts` into a commitment and verifies each part against it.
 fn commit_parts(
     parts: Vec<Box<[u8]>>,
@@ -120,8 +131,9 @@ fn encode_garbage(encoded_length: usize) -> (SpiceDataCommitment, Vec<VerifiedCo
 
 /// Commitments of `item` still collecting parts.
 fn tracked_commitments(item: &FetchItem) -> HashSet<&SpiceDataCommitment> {
-    item.commitments
-        .iter()
+    item.commitments()
+        .into_iter()
+        .flatten()
         .filter(|(_, state)| matches!(state, CommitmentState::Tracking(_)))
         .map(|(commitment, _)| commitment)
         .collect()
@@ -164,7 +176,7 @@ fn decode(
     encoder: &Arc<ReedSolomonEncoder>,
     parts: Vec<VerifiedCodedPart>,
     senders: Range<usize>,
-) -> SpiceData {
+) -> Decoded {
     match insert_data_parts(item, encoder, parts, senders) {
         PartInsertResult::Decoded(data) => data,
         other => panic!("commitment did not decode: {other:?}"),
@@ -180,6 +192,30 @@ fn chain_with_blocks(num_blocks: usize) -> (Chain, Vec<Arc<Block>>) {
 /// A chain with `num_shards` shards and `num_blocks` processed empty blocks; `blocks[i]` is
 /// at height `i + 1`. Each shard's chunk producers are `shard_producers(shard)`.
 fn chain_with_shards_and_blocks(num_shards: u64, num_blocks: usize) -> (Chain, Vec<Arc<Block>>) {
+    build_chain(num_shards, num_blocks, 10, &[])
+}
+
+/// Accounts that validate chunks and produce nothing, in `chain_with_fallback_validators`.
+fn fallback_validators() -> Vec<AccountId> {
+    (0..20).map(|index| format!("test-validator-{index}").parse().unwrap()).collect()
+}
+
+/// As `chain_with_blocks`, with `fallback_validators()` too, so some validators are outside a
+/// chunk's designated set, and one epoch long enough for every block: nothing is certified, so
+/// the chain cannot cross an epoch boundary.
+fn chain_with_fallback_validators(num_blocks: usize) -> (Chain, Vec<Arc<Block>>) {
+    let validators: Vec<String> =
+        fallback_validators().iter().map(|account| account.to_string()).collect();
+    let validators: Vec<&str> = validators.iter().map(String::as_str).collect();
+    build_chain(2, num_blocks, 100, &validators)
+}
+
+fn build_chain(
+    num_shards: u64,
+    num_blocks: usize,
+    epoch_length: BlockHeight,
+    chunk_validators_only: &[&str],
+) -> (Chain, Vec<Arc<Block>>) {
     // The epoch manager assigns the validators to shards round-robin, last shard first.
     let validators: Vec<String> = (0..TOTAL_PARTS)
         .flat_map(|index| {
@@ -190,8 +226,8 @@ fn chain_with_shards_and_blocks(num_shards: u64, num_blocks: usize) -> (Chain, V
     let genesis = TestGenesisBuilder::new()
         .genesis_height(0)
         .shard_layout(ShardLayout::multi_shard(num_shards, 0))
-        .epoch_length(10)
-        .validators_spec(ValidatorsSpec::desired_roles(&validators, &[]))
+        .epoch_length(epoch_length)
+        .validators_spec(ValidatorsSpec::desired_roles(&validators, chunk_validators_only))
         .build();
     let mut chain = get_chain_with_genesis(Clock::real(), genesis);
     let epoch_id = *chain.genesis_block().header().epoch_id();
@@ -323,7 +359,11 @@ fn save_proof(chain: &Chain, block: &Block, data: &SpiceData) {
 
 /// A witness for `shard` of `block` with no contents.
 fn witness_data(block: &Block, shard: u64) -> SpiceData {
-    let chunk_id = SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(shard) };
+    witness_data_for(SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(shard) })
+}
+
+/// A witness for `chunk_id` with no contents.
+fn witness_data_for(chunk_id: SpiceChunkId) -> SpiceData {
     SpiceData::StateWitness(Box::new(SpiceChunkStateWitness::new(
         chunk_id,
         PartialState::TrieValues(Vec::new()),
@@ -372,7 +412,11 @@ fn test_server(chain: &Chain) -> SpiceDataServer {
 /// The item of a request for `ordinals` of `id`.
 fn requested_item(id: &DataId, ordinals: BTreeSet<u64>) -> RequestedItem {
     let wants = [(SpiceDataIdentifier::from(id), ordinals)].into();
-    CheckedDataRequest::new(wants).expect("the request is within the limits").into_items().remove(0)
+    let (_requester, mut items) =
+        CheckedDataRequest::new(wants, Requester::Unverified(account("requester.near")))
+            .expect("the request is within the limits")
+            .into_parts();
+    items.remove(0)
 }
 
 /// A shard tracker for a node that applies `shard`.
@@ -384,4 +428,29 @@ fn applying_shard_tracker(chain: &Chain, shard: u64) -> ShardTracker {
         chain.epoch_manager.clone(),
         MutableConfigValue::new(None, "validator_signer"),
     )
+}
+
+/// Writes `epoch_id` to the store as a copy of the genesis epoch, edited by `edit`.
+fn store_epoch(chain: &Chain, epoch_id: &EpochId, edit: impl FnOnce(&mut EpochInfoV5)) {
+    let genesis_epoch_id = *chain.genesis_block().header().epoch_id();
+    let mut epoch_info = (*chain.epoch_manager.get_epoch_info(&genesis_epoch_id).unwrap()).clone();
+    let EpochInfo::V5(info) = &mut epoch_info else { panic!("test chains use EpochInfoV5") };
+    edit(info);
+    let mut store_update = chain.chain_store.store().store_update();
+    store_update.epoch_store_update().set_epoch_info(epoch_id, &epoch_info);
+    store_update.commit();
+}
+
+/// Writes `epoch_id` to the store as a copy of the genesis epoch in which the validator of
+/// `signer` holds its key.
+fn store_epoch_with_key(chain: &Chain, epoch_id: &EpochId, signer: &ValidatorSigner) {
+    store_epoch(chain, epoch_id, |info| {
+        let index = info.validator_to_index[signer.validator_id()] as usize;
+        let validator = &info.validators[index];
+        info.validators[index] = ValidatorStake::new(
+            validator.account_id().clone(),
+            signer.public_key(),
+            validator.stake(),
+        );
+    });
 }

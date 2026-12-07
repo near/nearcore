@@ -183,7 +183,7 @@ jobs:
       - name: Run Claude Code Review
         id: claude-review
         if: ${{ steps.key-check.outputs.present == 'true' }}
-        uses: anthropics/claude-code-action@61a9c274fa7110a66dfafc1bbbced03833eb25fe # v1.0.269
+        uses: anthropics/claude-code-action@b316733c35db57a22f891345e735bf74e2ed4ac8 # v1.0.291
         env:
           GH_TOKEN: ${{ github.token }}
           CLAUDE_CODE_EFFORT_LEVEL: auto
@@ -191,6 +191,7 @@ jobs:
           # without github_token the action tries to mint a token via the
           # Claude Code GitHub App, which is not installed on this repo
           github_token: ${{ github.token }}
+          allow_fork_prs: "true"
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           prompt: ${{ env.REVIEW_PROMPT }}
           settings: |
