@@ -83,6 +83,10 @@ impl DataSizeDistribution {
 
         // Print out distributions
         println!("{} Size Distribution:", size_count_type);
+        if self.total_num_of_pairs == 0 {
+            println!("No size statistics available for an empty distribution.\n");
+            return;
+        }
         println!(
             "Minimum size {}: {:?}",
             size_count_type,
@@ -102,17 +106,9 @@ impl DataSizeDistribution {
             size_count_type,
             total_sizes_bytes_sum as f64 / self.total_num_of_pairs as f64
         );
-        let mut size_bytes_median = 0;
-        let mut median_index = self.total_num_of_pairs / 2;
-        for (size, count) in sizes_count.iter().take(top_k) {
-            if median_index < *count {
-                size_bytes_median = *size;
-                break;
-            } else {
-                median_index -= count;
-            }
+        if let Some(median) = upper_median(sizes_count) {
+            println!("Median size {} {}", size_count_type, median);
         }
-        println!("Median size {} {}", size_count_type, size_bytes_median);
         for (size, count) in sizes_count.iter().take(top_k) {
             println!("Size: {}, Count: {}", size, count);
         }
@@ -188,5 +184,54 @@ impl AnalyzeDataSizeDistributionCommand {
         results.print_results(self.top_k);
 
         Ok(())
+    }
+}
+
+/// Return the upper middle observation for an even-sized histogram, retaining
+/// the existing integer-median convention. Display ordering is independent.
+fn upper_median(sizes_count: &[(usize, usize)]) -> Option<usize> {
+    let total = sizes_count.iter().map(|(_, count)| count).sum::<usize>();
+    if total == 0 {
+        return None;
+    }
+    let mut by_size = sizes_count.to_vec();
+    by_size.sort_unstable_by_key(|&(size, _)| size);
+    let mut index = total / 2;
+    for (size, count) in by_size {
+        if index < count {
+            return Some(size);
+        }
+        index -= count;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_is_weighted_by_count_in_size_order() {
+        assert_eq!(upper_median(&[(30, 5), (10, 4), (20, 3)]), Some(20));
+        assert_eq!(upper_median(&[(100, 2), (1, 2)]), Some(100));
+        assert_eq!(upper_median(&[(7, 1)]), Some(7));
+        assert_eq!(upper_median(&[]), None);
+        assert_eq!(upper_median(&[(7, 0)]), None);
+    }
+
+    #[test]
+    fn empty_distribution_can_be_printed() {
+        let distribution = DataSizeDistribution::new(vec![], vec![], vec![]);
+        distribution.print_results(0);
+        distribution.print_results(100);
+    }
+
+    #[test]
+    fn zero_display_limit_does_not_require_an_empty_histogram() {
+        let distribution =
+            DataSizeDistribution::new(vec![(10, 1)], vec![(20, 1)], vec![]);
+        distribution.print_results(0);
+        assert_eq!(upper_median(&distribution.key_sizes), Some(10));
+        assert_eq!(upper_median(&distribution.value_sizes), Some(20));
     }
 }
