@@ -23,7 +23,9 @@ use near_primitives::gas::Gas;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::types::{AccountId, Balance, BlockHeight, NumBlocks, NumShards};
 use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
-use near_primitives::version::{ProtocolVersion, get_protocol_upgrade_schedule};
+use near_primitives::version::{
+    ProtocolVersion, get_protocol_upgrade_schedule_without_env_override,
+};
 use near_primitives_core::num_rational::Rational32;
 use near_store::StoreConfig;
 use near_store::archive::cloud_storage::bucket_config::BucketConfig;
@@ -577,9 +579,9 @@ impl TestLoopBuilder {
             self.test_loop.data.register_actor("UnreachableActor", UnreachableActor {}, None);
         self.test_loop.event_denylist().lock().push("UnreachableActor".to_string());
 
-        let upgrade_schedule = self
-            .upgrade_schedule
-            .unwrap_or_else(|| get_protocol_upgrade_schedule(&genesis.config.chain_id));
+        let upgrade_schedule = self.upgrade_schedule.unwrap_or_else(|| {
+            get_protocol_upgrade_schedule_without_env_override(&genesis.config.chain_id)
+        });
         let shared_state = SharedState {
             genesis,
             rpc_config: self.rpc_config,

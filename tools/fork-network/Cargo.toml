@@ -28,7 +28,6 @@ strum.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 tracing.workspace = true
 
-near-async.workspace = true
 near-chain-configs.workspace = true
 near-chain.workspace = true
 near-crypto.workspace = true
