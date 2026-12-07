@@ -3262,7 +3262,6 @@ dependencies = [
  "base64 0.21.0",
  "borsh",
  "bytesize",
- "chrono",
  "ethabi",
  "futures",
  "hex",
