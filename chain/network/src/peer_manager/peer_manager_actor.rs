@@ -1629,9 +1629,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
             .start_timer();
 
         let requester = match &request.requester_key {
-            Some(key) if self.state.accounts_data.load().keys.contains(key) => {
-                StateRequester::Validator
-            }
+            Some(key) if self.state.is_validator_key(key) => StateRequester::Validator,
             _ => StateRequester::Other,
         };
         let state = self.state.clone();

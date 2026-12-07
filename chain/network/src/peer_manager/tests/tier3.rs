@@ -1328,7 +1328,7 @@ async fn routed_requests_classified_other() {
     host.set_chain_info(make_chain_info(&chain, &[&requester.cfg])).await;
     let key = requester.cfg.validator.signer.get().unwrap().public_key();
     let known = key.clone();
-    assert!(host.with_state(|s| async move { s.accounts_data.load().keys.contains(&known) }).await);
+    assert!(host.with_state(|s| async move { s.is_validator_key(&known) }).await);
     let tier2 = host.tcp.tier2.load();
     let owned_account = tier2.ready[&requester_id].owned_account.as_ref().unwrap();
     assert_eq!(owned_account.account_key, key);
