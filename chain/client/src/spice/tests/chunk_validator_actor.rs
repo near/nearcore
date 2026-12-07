@@ -1,6 +1,6 @@
 use crate::spice::chunk_validator_actor::{
-    MAX_BLOCKS_WITH_PENDING_CONTRACT_ACCESSES, PartialChunkData, SpiceChunkStateWitnessMessage,
-    SpiceChunkValidatorActor, SpiceContractAccessesReceived,
+    PartialChunkData, SpiceChunkStateWitnessMessage, SpiceChunkValidatorActor,
+    SpiceContractAccessesReceived,
 };
 use crate::spice::data_distributor_wire::WireVerifier;
 use assert_matches::assert_matches;
@@ -350,7 +350,7 @@ impl TestActor {
     fn send_accesses(&mut self, accesses: SpiceChunkContractAccesses) {
         let wire = WireVerifier::new(self.chain_store.clone(), self.epoch_manager.clone());
         if let Ok(accesses) = wire.verify_contract_accesses(accesses) {
-            self.handle(SpiceContractAccessesReceived(accesses, RecvMessagePermit::none()));
+            self.handle(SpiceContractAccessesReceived(accesses));
         }
     }
 }
@@ -1236,84 +1236,6 @@ fn witness_waiting_for_its_block_requests_no_code_once_our_endorsement_exists() 
     record_execution_results(&actor, &block, starting_state_root);
     actor.handle(ProcessedBlock { block_hash: *block.hash() });
     assert_no_contract_requests(&mut actor.network_rc);
-}
-
-/// A setup whose only chunk producer is `test-validator`, which this node is, and whose
-/// `test-chunk-validator` validates chunks without producing them.
-fn setup_with_non_producing_validator() -> TestActor {
-    let genesis = TestGenesisBuilder::new()
-        .validators_spec(ValidatorsSpec::desired_roles(
-            &["test-validator"],
-            &["test-chunk-validator"],
-        ))
-        .build();
-    setup_with_genesis(genesis, Arc::new(create_test_signer("test-validator")))
-}
-
-/// Contract accesses for a block we have come only from a chunk producer of the chunk.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_contract_accesses_from_a_validator_not_producing_the_chunk_request_no_code() {
-    let mut actor = setup_with_non_producing_validator();
-    let head = actor.chain_store.head().unwrap();
-    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
-    let hash_a: CodeHash = hash(b"contract_a").into();
-
-    let from_non_producer = make_contract_accesses_with_signer(
-        &block,
-        HashSet::from([hash_a.clone()]),
-        "test-chunk-validator",
-    );
-    actor.send_accesses(from_non_producer);
-    assert!(drain_contract_requests(&mut actor.network_rc).is_empty());
-
-    let from_producer =
-        make_contract_accesses_with_signer(&block, HashSet::from([hash_a]), "test-validator");
-    actor.send_accesses(from_producer);
-    assert_eq!(drain_contract_requests(&mut actor.network_rc).len(), 1);
-}
-
-/// Contract accesses for a block we do not have are buffered only from a chunk producer of the
-/// shard, and only once per sender.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_contract_accesses_for_unknown_block_are_buffered_only_from_a_chunk_producer() {
-    let mut actor = setup_with_non_producing_validator();
-    let head = actor.chain_store.head().unwrap();
-    let prev_block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
-    let block = build_block(&actor.chain, &prev_block);
-    let hash_a: CodeHash = hash(b"contract_a").into();
-
-    let from_non_producer =
-        make_contract_accesses_with_signer(&block, HashSet::from([hash_a]), "test-chunk-validator");
-    actor.send_accesses(from_non_producer);
-    assert_eq!(actor.actor.num_pending_contract_accesses(), 0);
-
-    for _ in 0..2 {
-        send_empty_contract_accesses(&mut actor, &block);
-    }
-    assert_eq!(actor.actor.num_pending_contract_accesses(), 1);
-}
-
-/// A chunk producer naming blocks that never arrive cannot grow the buffer past its cap.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_contract_accesses_for_unknown_blocks_are_capped() {
-    let mut actor = setup();
-    let head = actor.chain_store.head().unwrap();
-    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
-    let signer = create_test_signer("test-validator");
-    let shard_id = block.chunks()[0].shard_id();
-
-    for i in 0..MAX_BLOCKS_WITH_PENDING_CONTRACT_ACCESSES + 5 {
-        let chunk_id = SpiceChunkId { block_hash: hash(&i.to_le_bytes()), shard_id };
-        let accesses = SpiceChunkContractAccesses::new(chunk_id, HashSet::new(), &signer);
-        actor.send_accesses(accesses);
-    }
-    assert_eq!(
-        actor.actor.num_pending_contract_accesses(),
-        MAX_BLOCKS_WITH_PENDING_CONTRACT_ACCESSES
-    );
 }
 
 /// Validates that MAX_CONTRACTS_PER_REQUEST is large enough to cover the maximum

@@ -7,10 +7,10 @@ use crate::spice::chunk_validator_actor::{
 };
 use crate::spice::data_distributor_wire::{Rejected, WireError, WireVerifier, wire_id};
 use crate::spice::data_manager::{
-    DATA_PARTS_RATIO, Decoded, EncodedData, EncodedLengthTooLarge, PartsOutcome,
-    ProcessedBlockOutput, PullConfig, PullRequest, Push, PushError, RequestedItem, Requester,
-    SenderFault, ServeError, ServeOutcome, ServePolicies, SpiceData, SpiceDataManager,
-    SpiceDataServer, encode,
+    ContractAccessesOutcome, DATA_PARTS_RATIO, Decoded, EncodedData, EncodedLengthTooLarge,
+    HandedOver, ParkedMessage, ParkedSenderFault, PartsOutcome, ProcessedBlockOutput, PullConfig,
+    PullRequest, Push, PushError, RequestedItem, Requester, SenderFault, ServeError, ServeOutcome,
+    ServePolicies, SpiceData, SpiceDataManager, SpiceDataServer, encode,
 };
 pub use crate::spice::data_manager::{DataId, NeedChange, RequesterFault};
 use lru::LruCache;
@@ -294,9 +294,7 @@ impl Handler<SpiceIncomingPartialData> for SpiceDataDistributorActor {
             ReceiveError::SenderFault(ref fault) => {
                 // TODO(spice): Implement banning or de-prioritization of nodes from which we
                 // receive invalid data.
-                metrics::SPICE_DATA_SENDER_FAULTS
-                    .with_label_values(&[SpiceMessageKind::PartialData.as_str(), fault.as_str()])
-                    .inc();
+                record_sender_fault(SpiceMessageKind::PartialData, fault);
                 tracing::debug!(target: "spice_data_distribution", err = ?inner, ?block_hash, ?sender, "invalid partial data");
             }
         }
@@ -334,10 +332,11 @@ impl Handler<SpiceContractCodeRequestMessage> for SpiceDataDistributorActor {
     }
 }
 
-// Checked here once, then handed to the chunk validator.
+// Checked here once, then handed to the data manager, which passes on to the chunk validator
+// the accesses of a chunk's producers.
 impl Handler<SpiceChunkContractAccessesMessage> for SpiceDataDistributorActor {
     fn handle(&mut self, msg: SpiceChunkContractAccessesMessage) {
-        let SpiceChunkContractAccessesMessage(accesses, recv_permit) = msg;
+        let SpiceChunkContractAccessesMessage(accesses, _recv_permit) = msg;
         if !self.spice_gate.should_process(
             &self.chain_store,
             self.epoch_manager.as_ref(),
@@ -359,8 +358,20 @@ impl Handler<SpiceChunkContractAccessesMessage> for SpiceDataDistributorActor {
                 return;
             }
         };
-        self.contract_accesses_validator_sender
-            .send(SpiceContractAccessesReceived(accesses, recv_permit));
+        match self.data_manager.on_contract_accesses(accesses) {
+            Ok(ContractAccessesOutcome::FromProducer(accesses)) => {
+                self.contract_accesses_validator_sender
+                    .send(SpiceContractAccessesReceived(accesses));
+            }
+            Ok(ContractAccessesOutcome::Parked) => {}
+            Ok(ContractAccessesOutcome::NotWanted) => {
+                tracing::debug!(target: "spice_data_distribution", ?claimed_sender, "received irrelevant contract accesses");
+            }
+            Err(fault) => {
+                record_sender_fault(SpiceMessageKind::ContractAccesses, &fault);
+                tracing::debug!(target: "spice_data_distribution", ?fault, ?claimed_sender, "invalid contract accesses");
+            }
+        }
     }
 }
 
@@ -1172,12 +1183,33 @@ impl SpiceDataDistributorActor {
         self.handle_data_manager_output(output);
     }
 
-    /// Sends the pull requests the data manager issued and delivers the data it decoded.
+    /// Counts the faults of parked messages' senders, sends the pull requests the data manager
+    /// issued, hands the chunk validator the accesses it released, and delivers the data it
+    /// decoded.
     fn handle_data_manager_output(&self, output: ProcessedBlockOutput) {
-        let ProcessedBlockOutput { pull_requests, decoded } = output;
+        let ProcessedBlockOutput {
+            pull_requests,
+            handed_over: HandedOver { decoded, producer_accesses, sender_faults },
+        } = output;
+        for ParkedSenderFault { message, sender, fault } in sender_faults {
+            let message = match message {
+                ParkedMessage::Parts => SpiceMessageKind::PartialData,
+                ParkedMessage::ContractAccesses => SpiceMessageKind::ContractAccesses,
+            };
+            record_sender_fault(message, &fault);
+            tracing::debug!(target: "spice_data_distribution", ?message, ?fault, ?sender, "invalid parked message");
+        }
         self.send_pull_requests(pull_requests);
+        for accesses in producer_accesses {
+            self.contract_accesses_validator_sender.send(SpiceContractAccessesReceived(accesses));
+        }
         for data in decoded {
             self.deliver_decoded(data);
         }
     }
+}
+
+/// Counts a fault of an authenticated sender of a `message`.
+fn record_sender_fault(message: SpiceMessageKind, fault: &SenderFault) {
+    metrics::SPICE_DATA_SENDER_FAULTS.with_label_values(&[message.as_str(), fault.as_str()]).inc();
 }

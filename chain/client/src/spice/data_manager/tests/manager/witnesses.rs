@@ -402,12 +402,12 @@ fn assert_fallback_push_is_delivered_at_the_opening_and_not_before(processed_bef
     }
     for block in &blocks[processed_before_push..opening] {
         let output = manager.manager.on_block_processed(block.hash(), manager.clock.now());
-        assert_eq!(output.decoded, vec![]);
+        assert_eq!(output.handed_over.decoded, vec![]);
         assert!(!manager.is_tracking(&id));
     }
 
     let output = manager.manager.on_block_processed(blocks[opening].hash(), manager.clock.now());
-    assert_eq!(output.decoded, vec![decoded_data(&id, witness_data(&blocks[0], 0))]);
+    assert_eq!(output.handed_over.decoded, vec![decoded_data(&id, witness_data(&blocks[0], 0))]);
     assert!(DATA_PARTS < TOTAL_PARTS, "some producers stay silent");
     assert_eq!(wants_for(output.pull_requests, &id), BTreeMap::new());
 }
@@ -441,7 +441,7 @@ fn assert_fallback_witness_is_not_parked_or_tracked(
     }
     let output = manager.manager.on_block_processed(blocks[opening].hash(), manager.clock.now());
 
-    assert_eq!(output.decoded, vec![]);
+    assert_eq!(output.handed_over.decoded, vec![]);
     assert!(!manager.is_tracking(&id));
 }
 
@@ -502,7 +502,7 @@ fn a_designated_witness_untracked_for_lack_of_a_signer_is_delivered_at_the_next_
     let output = manager.manager.on_block_processed(blocks[1].hash(), manager.clock.now());
 
     assert!(manager.is_tracking(&id));
-    assert_eq!(output.decoded, vec![decoded_data(&id, witness_data(&blocks[0], 0))]);
+    assert_eq!(output.handed_over.decoded, vec![decoded_data(&id, witness_data(&blocks[0], 0))]);
 }
 
 /// Pulling continues past a delivery the consumer may drop: the silent producers are asked for
@@ -522,7 +522,7 @@ fn the_silent_producers_of_a_fallback_witness_delivered_at_the_opening_are_asked
         assert_matches!(result, Ok(PartsOutcome::Collecting));
     }
     let output = manager.manager.on_block_processed(blocks[opening].hash(), manager.clock.now());
-    assert_eq!(output.decoded, vec![decoded_data(&id, witness_data(&blocks[0], 0))]);
+    assert_eq!(output.handed_over.decoded, vec![decoded_data(&id, witness_data(&blocks[0], 0))]);
 
     let request_timeout = PullConfig::default().request_timeout;
     manager.clock.advance(request_timeout - Duration::milliseconds(1));
@@ -570,7 +570,10 @@ fn every_commitment_decoded_from_parked_parts_at_the_opening_is_delivered() {
 
     let output = manager.manager.on_block_processed(blocks[opening].hash(), manager.clock.now());
 
-    assert_eq!(output.decoded, vec![decoded_data(&id, honest), decoded_data(&id, fake)]);
+    assert_eq!(
+        output.handed_over.decoded,
+        vec![decoded_data(&id, honest), decoded_data(&id, fake)]
+    );
 }
 
 /// Parked parts outlive their block's trigger only up to the age limit.
@@ -598,7 +601,7 @@ fn fallback_push_parts_kept_past_their_blocks_trigger_are_dropped_at_the_age_lim
     let output = manager.manager.on_block_processed(blocks[opening].hash(), manager.clock.now());
 
     assert!(manager.is_tracking(&id));
-    assert_eq!(output.decoded, vec![]);
+    assert_eq!(output.handed_over.decoded, vec![]);
 }
 
 #[test]
@@ -645,7 +648,7 @@ fn a_witness_certified_on_one_fork_is_not_tracked_again_from_another_forks_uncer
 
     let output = manager.manager.on_block_processed(blocks[opening].hash(), manager.clock.now());
 
-    assert_eq!(output.decoded, vec![]);
+    assert_eq!(output.handed_over.decoded, vec![]);
     assert!(!manager.is_tracking(&id));
     for result in push_decoding_parts(&mut manager, &blocks[0]) {
         assert_matches!(result, Ok(PartsOutcome::NotWanted));

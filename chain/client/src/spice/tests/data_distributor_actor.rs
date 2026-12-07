@@ -4126,7 +4126,7 @@ fn test_verified_contract_accesses_reach_the_validator() {
 
     actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
 
-    let Ok(OutgoingMessage::ContractAccessesReceived(SpiceContractAccessesReceived(received, _))) =
+    let Ok(OutgoingMessage::ContractAccessesReceived(SpiceContractAccessesReceived(received))) =
         outgoing_rc.try_recv()
     else {
         panic!("the validator should receive the accesses");
@@ -4134,4 +4134,43 @@ fn test_verified_contract_accesses_reach_the_validator() {
     assert_eq!(received.sender(), &producer);
     assert_eq!(received.payload().chunk, chunk);
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_contract_accesses_for_a_block_not_known_yet_reach_the_validator_once_it_is_processed() {
+    let (_genesis, mut chain) = setup(2, 1);
+    let prev_block = latest_block(&chain);
+    let recipient: AccountId = "test-validator-0".parse().unwrap();
+    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
+    let mut actor = new_actor_for_account(outgoing_sc, &chain, &recipient);
+    actor.handle(ProcessedBlock { block_hash: *prev_block.hash() });
+    drain_all(&mut outgoing_rc);
+    let block = build_block(chain.epoch_manager.as_ref(), &prev_block);
+    let chunk = SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(0) };
+    let producer = chain
+        .epoch_manager
+        .get_epoch_chunk_producers_for_shard(block.header().epoch_id(), chunk.shard_id)
+        .unwrap()
+        .swap_remove(0);
+    let accesses = SpiceChunkContractAccesses::new(
+        chunk.clone(),
+        HashSet::from([CodeHash(hash(b"code"))]),
+        &create_test_signer(producer.as_str()),
+    );
+
+    actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
+    assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
+
+    process_block(&mut chain, &block);
+    actor.handle(ProcessedBlock { block_hash: *block.hash() });
+    let mut received = Vec::new();
+    while let Ok(message) = outgoing_rc.try_recv() {
+        if let OutgoingMessage::ContractAccessesReceived(SpiceContractAccessesReceived(accesses)) =
+            message
+        {
+            received.push((accesses.sender().clone(), accesses.payload().chunk.clone()));
+        }
+    }
+    assert_eq!(received, vec![(producer, chunk)]);
 }
