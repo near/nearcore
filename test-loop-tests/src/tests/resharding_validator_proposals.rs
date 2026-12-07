@@ -54,7 +54,7 @@ fn slow_test_resharding_late_child_chunk_keeps_newer_stake() {
         .epoch_length(epoch_length)
         .max_inflation_rate(Rational32::from_integer(0))
         // A user account gives the staking validator an access key to sign with.
-        .add_user_accounts_simple(&[staker.clone()], Balance::from_near(1_000))
+        .add_user_account_simple(staker.clone(), Balance::from_near(1_000))
         .build();
     // Precondition: the chunk-validator-only nodes hold more than 1/3 of the stake.
     let stake_of = |validator_indices: Range<usize>| -> u128 {
@@ -144,18 +144,35 @@ fn slow_test_resharding_late_child_chunk_keeps_newer_stake() {
         Duration::seconds((3 * epoch_length) as i64),
     );
 
-    // Check: validators accept the children's first chunks. The left child's is in the first
-    // block of the new layout. The right child's is in the block right after the dropped
-    // ones, which is still in the split epoch.
-    let first_block_mask =
-        env.rpc_node().block(head.last_block_hash).header().chunk_mask().to_vec();
-    assert!(first_block_mask[left_index], "left child's first chunk missing");
+    // Precondition: the right child's chunks are missing in the dropped blocks, and the
+    // staker's newer proposal reaches a block header before the right child's first chunk.
     let right_first_chunk_height = head.height + num_dropped_right_chunks as u64;
     assert!(right_first_chunk_height < head.height + epoch_length);
     let chain_store = env.rpc_node().client().chain.chain_store();
+    let mut newer_proposal_seen = false;
+    for height in head.height..right_first_chunk_height {
+        let Ok(block_hash) = chain_store.get_block_hash_by_height(height) else {
+            continue;
+        };
+        let header = chain_store.get_block_header(&block_hash).unwrap();
+        assert!(!header.chunk_mask()[right_index], "right child's chunk not dropped at {height}");
+        newer_proposal_seen |= header
+            .prev_validator_proposals()
+            .any(|p| p.account_id() == &staker && p.stake() == newer_stake);
+    }
+    assert!(newer_proposal_seen, "newer proposal not seen before the right child's first chunk");
+
+    // Check: validators accept the children's first chunks. The left child's is in the first
+    // block of the new layout. The right child's is in the block right after the dropped
+    // ones, which is still in the split epoch, and carries no proposal for the staker.
+    let first_block_mask =
+        env.rpc_node().block(head.last_block_hash).header().chunk_mask().to_vec();
+    assert!(first_block_mask[left_index], "left child's first chunk missing");
     let block_hash = chain_store.get_block_hash_by_height(right_first_chunk_height).unwrap();
-    let right_block_mask = env.rpc_node().block(block_hash).header().chunk_mask().to_vec();
-    assert!(right_block_mask[right_index], "right child's first chunk missing");
+    let block = env.rpc_node().block(block_hash);
+    assert!(block.header().chunk_mask()[right_index], "right child's first chunk missing");
+    let right_first_chunk = block.chunks().iter_raw().nth(right_index).unwrap().clone();
+    assert!(right_first_chunk.prev_validator_proposals().all(|p| p.account_id() != &staker));
 
     // Check: validator selection two epochs after the split uses the newer stake.
     let epoch_info = epoch_manager.get_epoch_info(&env.rpc_node().head().epoch_id).unwrap();

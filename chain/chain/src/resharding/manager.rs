@@ -302,7 +302,8 @@ impl ReshardingManager {
     }
 
     /// Keeps in a child's chunk extra, copied from the parent's, only the validator
-    /// proposals for accounts in the child.
+    /// proposals for accounts in the child. Does nothing before
+    /// `SplitValidatorProposalsByChild`.
     pub fn retain_child_validator_proposals(
         child_chunk_extra: &mut ChunkExtra,
         child_shard_layout: &ShardLayout,
