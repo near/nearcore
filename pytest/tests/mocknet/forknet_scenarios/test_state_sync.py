@@ -1,7 +1,15 @@
 """
 Forknet test cases for state sync, without binary upgrades.
 """
+import copy
+
+from mirror import CommandContext, run_remote_cmd
+
 from .base import TestSetup, NodeHardware
+
+# The forknet images keep the mainnet database version, which master's neard no
+# longer migrates from. 2.15 migrates it to a version master supports.
+MIGRATION_BINARY_URL = 'https://s3-us-west-1.amazonaws.com/build.nearprotocol.com/nearcore/Linux-x86_64/2.15.0-rc.1/neard'
 
 
 class TestStateSync(TestSetup):
@@ -28,6 +36,24 @@ class TestStateSync(TestSetup):
         self.epoch_len = 9000
         self.has_state_dumper = True
         self.regions = "us-east1,europe-west4,asia-east1,us-west1"
+
+    def before_test_setup(self):
+        """
+        Migrate the image's database with MIGRATION_BINARY_URL. new-test runs
+        the migrations with the test binary, which can't open an old database.
+        """
+        super().before_test_setup()
+        binary = '/tmp/neard-migration'
+        for host_type, setup_dir in [('nodes', '~/.near/setup'),
+                                     ('traffic', '~/.near/target/setup')]:
+            run_cmd_args = copy.deepcopy(self.args)
+            run_cmd_args.host_type = host_type
+            run_cmd_args.cmd = (
+                f'[ ! -d {setup_dir} ] || {{ '
+                f'curl -fsSL --retry 3 -o {binary} {MIGRATION_BINARY_URL} && '
+                f'chmod +x {binary} && '
+                f'{binary} --home {setup_dir} database run-migrations; }}')
+            run_remote_cmd(CommandContext(run_cmd_args))
 
     def amend_epoch_config(self):
         super().amend_epoch_config()
