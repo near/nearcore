@@ -3,8 +3,8 @@ use crate::client::{
     BlockApproval, BlockHeadersRequest, BlockHeadersResponse, BlockRequest, BlockResponse,
     ChunkEndorsementMessage, ClientSenderForNetwork, EpochSyncRequestMessage,
     EpochSyncResponseMessage, OptimisticBlockMessage, ProcessTxRequest,
-    SpiceChunkEndorsementMessage, StateRequestUpdate, StateRequestUpdateMessage, TxStatusRequest,
-    TxStatusResponse,
+    SpiceChunkEndorsementMessage, StateRequestUpdate, StateRequestUpdateMessage, StateRequester,
+    TxStatusRequest, TxStatusResponse,
 };
 use crate::concurrency::demux;
 use crate::concurrency::outgoing_queue_limiter::OutgoingQueueLimiter;
@@ -416,6 +416,15 @@ impl NetworkState {
     /// to this node.
     pub(crate) fn is_validator_key(&self, key: &PublicKey) -> bool {
         self.accounts_data.load().keys.contains(key)
+    }
+
+    /// The class of a state request received directly from a peer whose handshake proved that it
+    /// owns `account_key`.
+    fn state_requester(&self, account_key: Option<&PublicKey>) -> StateRequester {
+        match account_key {
+            Some(key) if self.is_validator_key(key) => StateRequester::Validator,
+            _ => StateRequester::Other,
+        }
     }
 
     /// predicate checking whether we should allow an inbound connection from peer_info.
@@ -1079,6 +1088,7 @@ impl NetworkState {
                             account_id: None,
                         },
                         is_direct: false,
+                        requester: StateRequester::Other,
                         body: Tier3RequestBody::StateHeader(StateHeaderRequestBody {
                             shard_id: request.shard_id,
                             sync_hash: request.sync_hash,
@@ -1095,6 +1105,7 @@ impl NetworkState {
                             account_id: None,
                         },
                         is_direct: false,
+                        requester: StateRequester::Other,
                         body: Tier3RequestBody::StatePart(StatePartRequestBody {
                             shard_id: request.shard_id,
                             sync_hash: request.sync_hash,
@@ -1207,6 +1218,7 @@ impl NetworkState {
         self: &Arc<Self>,
         clock: &time::Clock,
         peer_id: PeerId,
+        peer_account_key: Option<PublicKey>,
         msg: PeerMessage,
         was_requested: bool,
         recv_permit: RecvMessagePermit,
@@ -1274,9 +1286,11 @@ impl NetworkState {
             }
             PeerMessage::Challenge(_) => None,
             PeerMessage::StateRequestHeader(shard_id, sync_hash) => {
+                let requester = self.state_requester(peer_account_key.as_ref());
                 self.peer_manager_adapter.send(Tier3Request {
                     peer_info: PeerInfo { id: peer_id, addr: None, account_id: None },
                     is_direct: true,
+                    requester,
                     body: Tier3RequestBody::StateHeader(StateHeaderRequestBody {
                         shard_id,
                         sync_hash,
@@ -1286,9 +1300,11 @@ impl NetworkState {
                 None
             }
             PeerMessage::StateRequestPart(shard_id, sync_hash, part_idx) => {
+                let requester = self.state_requester(peer_account_key.as_ref());
                 self.peer_manager_adapter.send(Tier3Request {
                     peer_info: PeerInfo { id: peer_id, addr: None, account_id: None },
                     is_direct: true,
+                    requester,
                     body: Tier3RequestBody::StatePart(StatePartRequestBody {
                         shard_id,
                         sync_hash,

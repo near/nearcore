@@ -1627,6 +1627,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
             .with_label_values::<&str>(&[(&request.body).into()])
             .start_timer();
 
+        let requester = request.requester;
         let state = self.state.clone();
         let clock = self.clock.clone();
         let transport = self.transport.clone();
@@ -1648,7 +1649,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                                 .inc_msg_type("VersionedStateResponse");
                             (StateRequestAckBody::Busy, None)
                         } else {
-                            match state.state_request_adapter.send_async(StateRequestHeader { shard_id, sync_hash }).await {
+                            match state.state_request_adapter.send_async(StateRequestHeader { shard_id, sync_hash, requester }).await {
                                 Ok(StateRequestResponse::Respond(client_response)) => {
                                     (StateRequestAckBody::WillRespond, Some(PeerMessage::VersionedStateResponse(*client_response.0)))
                                 }
@@ -1684,7 +1685,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                                 .inc_msg_type("VersionedStateResponse");
                             (StateRequestAckBody::Busy, None)
                         } else {
-                            match state.state_request_adapter.send_async(StateRequestPart { shard_id, sync_hash, part_idx }).await {
+                            match state.state_request_adapter.send_async(StateRequestPart { shard_id, sync_hash, part_idx, requester }).await {
                                 Ok(StateRequestResponse::Respond(client_response)) => {
                                     (StateRequestAckBody::WillRespond, Some(PeerMessage::VersionedStateResponse(*client_response.0)))
                                 }
