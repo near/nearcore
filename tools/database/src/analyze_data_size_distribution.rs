@@ -76,43 +76,55 @@ impl DataSizeDistribution {
         size_count_type: &str,
         top_k: usize,
     ) {
-        println!(
+        self.write_sizes_count(&mut std::io::stdout().lock(), sizes_count, size_count_type, top_k)
+            .expect("failed to write size distribution");
+    }
+
+    fn write_sizes_count(
+        &self,
+        output: &mut impl std::io::Write,
+        sizes_count: &[(usize, usize)],
+        size_count_type: &str,
+        top_k: usize,
+    ) -> std::io::Result<()> {
+        writeln!(output, 
             "Total number of pairs read {}\n",
             sizes_count.into_iter().map(|(_, count)| count).sum::<usize>()
-        );
+        )?;
 
         // Print out distributions
-        println!("{} Size Distribution:", size_count_type);
+        writeln!(output, "{} Size Distribution:", size_count_type)?;
         if self.total_num_of_pairs == 0 {
-            println!("No size statistics available for an empty distribution.\n");
-            return;
+            writeln!(output, "No size statistics available for an empty distribution.\n")?;
+            return Ok(());
         }
-        println!(
+        writeln!(output, 
             "Minimum size {}: {:?}",
             size_count_type,
             sizes_count.iter().map(|(size, _)| size).min().unwrap()
-        );
-        println!(
+        )?;
+        writeln!(output, 
             "Maximum size {}: {:?}",
             size_count_type,
             sizes_count.iter().map(|(size, _)| size).max().unwrap()
-        );
-        println!("Most occurring size {}: {:?}", size_count_type, sizes_count.first().unwrap());
-        println!("Least occurring size {}: {:?}", size_count_type, sizes_count.last().unwrap());
+        )?;
+        writeln!(output, "Most occurring size {}: {:?}", size_count_type, sizes_count.first().unwrap())?;
+        writeln!(output, "Least occurring size {}: {:?}", size_count_type, sizes_count.last().unwrap())?;
 
         let total_sizes_bytes_sum = sizes_count.iter().map(|a| a.0 * a.1).sum::<usize>();
-        println!(
+        writeln!(output, 
             "Average size {}: {:?}",
             size_count_type,
             total_sizes_bytes_sum as f64 / self.total_num_of_pairs as f64
-        );
+        )?;
         if let Some(median) = upper_median(sizes_count) {
-            println!("Median size {} {}", size_count_type, median);
+            writeln!(output, "Median size {} {}", size_count_type, median)?;
         }
         for (size, count) in sizes_count.iter().take(top_k) {
-            println!("Size: {}, Count: {}", size, count);
+            writeln!(output, "Size: {}, Count: {}", size, count)?;
         }
-        println!("");
+        writeln!(output)?;
+        Ok(())
     }
 }
 
@@ -228,10 +240,18 @@ mod tests {
 
     #[test]
     fn zero_display_limit_does_not_require_an_empty_histogram() {
-        let distribution =
-            DataSizeDistribution::new(vec![(10, 1)], vec![(20, 1)], vec![]);
-        distribution.print_results(0);
-        assert_eq!(upper_median(&distribution.key_sizes), Some(10));
-        assert_eq!(upper_median(&distribution.value_sizes), Some(20));
+        let distribution = DataSizeDistribution::new(
+            vec![(30, 5), (10, 4), (20, 3)],
+            vec![(1, 12)],
+            vec![],
+        );
+        for top_k in [0, 1] {
+            let mut output = Vec::new();
+            distribution.write_sizes_count(&mut output, &distribution.key_sizes, "Key", top_k)
+                .unwrap();
+            let report = String::from_utf8(output).unwrap();
+            assert!(report.lines().any(|line| line == "Median size Key 20"));
+            assert_eq!(report.lines().filter(|line| line.starts_with("Size: ")).count(), top_k);
+        }
     }
 }
