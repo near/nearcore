@@ -236,7 +236,7 @@ impl RpcHandlerActor {
                 Ok(chunk_extra) => *chunk_extra.state_root(),
                 Err(err) => {
                     if is_forwarded {
-                        tracing::trace!(
+                        tracing::debug!(
                             target: "client",
                             ?me,
                             %shard_id,
