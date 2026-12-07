@@ -12,6 +12,7 @@ use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::types::chunk_extra::ChunkExtra;
+use near_primitives::version::{ProtocolFeature, ProtocolVersion};
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::trie_store::get_shard_uid_mapping;
 use near_store::flat::BlockInfo;
@@ -258,6 +259,12 @@ impl ReshardingManager {
             let mut child_chunk_extra = ChunkExtra::clone(&parent_chunk_extra);
             *child_chunk_extra.state_root_mut() = trie_changes.new_root;
             *child_chunk_extra.congestion_info_mut() = child_congestion_info;
+            Self::retain_child_validator_proposals(
+                &mut child_chunk_extra,
+                &child_shard_layout,
+                new_shard_uid,
+                self.epoch_manager.get_epoch_protocol_version(&child_epoch_id)?,
+            );
 
             chain_store_update.save_chunk_extra(
                 block_hash,
@@ -292,6 +299,22 @@ impl ReshardingManager {
         chain_store_update.commit();
 
         Ok(split_shard_trie_changes)
+    }
+
+    /// Keeps in a child's chunk extra, copied from the parent's, only the validator
+    /// proposals for accounts in the child.
+    pub fn retain_child_validator_proposals(
+        child_chunk_extra: &mut ChunkExtra,
+        child_shard_layout: &ShardLayout,
+        child_shard_uid: &ShardUId,
+        child_protocol_version: ProtocolVersion,
+    ) {
+        if !ProtocolFeature::SplitValidatorProposalsByChild.enabled(child_protocol_version) {
+            return;
+        }
+        child_chunk_extra.retain_validator_proposals(|account_id| {
+            child_shard_layout.account_id_to_shard_id(account_id) == child_shard_uid.shard_id()
+        });
     }
 
     pub fn get_child_congestion_info(

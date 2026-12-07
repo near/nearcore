@@ -752,6 +752,12 @@ pub fn validate_chunk_state_witness_impl(
 
                 let trie_changes =
                     parent_trie.retain_split_shard(&boundary_account, retain_mode)?;
+                ReshardingManager::retain_child_validator_proposals(
+                    &mut chunk_extra,
+                    &child_shard_layout,
+                    &child_shard_uid,
+                    epoch_manager.get_epoch_protocol_version(&child_epoch_id)?,
+                );
 
                 (child_shard_uid, trie_changes.new_root, child_congestion_info)
             }
