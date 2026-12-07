@@ -75,6 +75,7 @@ pub fn setup_client(
         runtime_config_store,
         network_shared_state,
         upgrade_schedule,
+        early_kickout_thresholds,
         chunks_storage,
         drop_conditions,
         disable_compiled_contract_cache,
@@ -109,6 +110,7 @@ pub fn setup_client(
         &genesis.config,
         epoch_config_store.clone(),
     );
+    epoch_manager.write().set_early_kickout_thresholds(*early_kickout_thresholds);
 
     let contract_cache: Box<dyn ContractRuntimeCache> = if *disable_compiled_contract_cache {
         Box::new(NoContractRuntimeCache)
@@ -219,6 +221,7 @@ pub fn setup_client(
                 &genesis.config,
                 epoch_config_store.clone(),
             );
+            view_epoch_manager.write().set_early_kickout_thresholds(*early_kickout_thresholds);
             let view_shard_tracker = ShardTracker::new(
                 client_config.tracked_shards_config.clone(),
                 view_epoch_manager.clone(),
