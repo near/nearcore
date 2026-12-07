@@ -435,7 +435,10 @@ impl EpochManager {
         Ok(epoch_manager)
     }
 
-    /// Drops the cached blacklists, which were computed with the previous thresholds.
+    /// Call before the manager records any block: stored blacklist rows keep the thresholds
+    /// they were computed with. Drops the cached blacklists for the same reason. Never expose
+    /// this through a runtime control (e.g. an adversarial RPC): nodes with different
+    /// thresholds compute different blacklists.
     #[cfg(feature = "test_features")]
     pub fn set_early_kickout_thresholds(&mut self, thresholds: EarlyKickoutThresholds) {
         self.early_kickout_thresholds = thresholds;

@@ -1960,11 +1960,12 @@ fn fork_block_hash(branch: u8, height: u64) -> CryptoHash {
     hash(&[&[branch][..], &height.to_le_bytes()[..]].concat())
 }
 
-/// Shared context for the two fork tests: the epoch-0 single-shard chain they both build
-/// on, plus the genesis block they both fork from.
 const FORK_THRESHOLDS: EarlyKickoutThresholds =
     EarlyKickoutThresholds { min_misses: 10, epoch_grace_blocks: 20 };
 
+/// Shared context for the two fork tests: the epoch-0 single-shard chain they both build
+/// on, plus the genesis block they both fork from. The early-kickout thresholds are
+/// lowered to `FORK_THRESHOLDS`.
 struct ForkFixture {
     handle: EpochManagerHandle,
     epoch_info: Arc<EpochInfo>,

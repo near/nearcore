@@ -23,7 +23,7 @@
 //!   base layout, fires again on the child shard the producer lands on, and the
 //!   persisted rows across the split resolve with no `ChunkProducerNotInDB`.
 //!
-//! All of these require `test_features` (adversarial messages, plus the threshold override
+//! All of these require `test_features` (adversarial messages, plus the threshold setter
 //! below).
 //!
 //! Production accumulates misses from epoch start but keeps the blacklist suppressed
@@ -86,19 +86,6 @@ const TEST_EPOCH_GRACE_BLOCKS: u64 = 20;
 /// Miss floor used by the reassignment and epoch-sync bootstrap tests. A target holding
 /// ~half its shard's slots reaches this within ~10 heights of leaving the grace window.
 const TEST_MIN_MISSES: u64 = 5;
-
-/// Asserts `EarlyKickout` is enabled for the genesis protocol version and returns the
-/// lowered early-kickout thresholds for the test-loop builder.
-fn shrink_early_kickout_thresholds(
-    min_misses: u64,
-    epoch_grace_blocks: u64,
-) -> EarlyKickoutThresholds {
-    assert!(
-        ProtocolFeature::EarlyKickout.enabled(PROTOCOL_VERSION),
-        "test requires EarlyKickout enabled for the genesis protocol version"
-    );
-    EarlyKickoutThresholds { min_misses, epoch_grace_blocks }
-}
 
 /// A chunk producer on a shard that holds at least one other producer, so blacklisting it
 /// leaves a clean replacement. Keeps the all-blacklisted keep-one rule out of the picture; it
@@ -335,8 +322,6 @@ fn scan_layout_history(
 fn test_early_kickout_reassignment() {
     init_test_logger();
 
-    let thresholds = shrink_early_kickout_thresholds(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
-
     // A 50%-share producer clears the grace and the miss floor within ~40 heights.
     // A 200-block epoch leaves comfortable margin so the reassignment lands
     // mid-epoch, before the standard end-of-epoch kickout.
@@ -352,7 +337,10 @@ fn test_early_kickout_reassignment() {
         .kickouts_standard_80_percent()
         .build_store_for_genesis_protocol_version();
     let mut env = TestLoopBuilder::new()
-        .early_kickout_thresholds(thresholds)
+        .early_kickout_thresholds(EarlyKickoutThresholds {
+            min_misses: TEST_MIN_MISSES,
+            epoch_grace_blocks: TEST_EPOCH_GRACE_BLOCKS,
+        })
         .genesis(genesis)
         .epoch_config_store(epoch_config_store)
         .clients(clients)
@@ -491,8 +479,6 @@ fn test_early_kickout_reassignment() {
 fn slow_test_early_kickout_epoch_sync_bootstrap() {
     init_test_logger();
 
-    let thresholds = shrink_early_kickout_thresholds(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
-
     let epoch_length = 100;
     let target_account = create_validator_id(0);
 
@@ -513,7 +499,10 @@ fn slow_test_early_kickout_epoch_sync_bootstrap() {
         .collect();
     // The default epoch config leaves all kickout thresholds at 0 (no standard kickout).
     let mut env = TestLoopBuilder::new()
-        .early_kickout_thresholds(thresholds)
+        .early_kickout_thresholds(EarlyKickoutThresholds {
+            min_misses: TEST_MIN_MISSES,
+            epoch_grace_blocks: TEST_EPOCH_GRACE_BLOCKS,
+        })
         .epoch_length(epoch_length)
         .shard_layout(ShardLayout::multi_shard(2, 1))
         .validators_spec(ValidatorsSpec::raw(validators, 4, 4, 0))
@@ -887,7 +876,6 @@ fn slow_test_early_kickout_state_sync_under_active_kickout() {
     // must be short, and every epoch has to clear its own grace window.
     const GRACE_BLOCKS: u64 = 5;
     const MIN_MISSES: u64 = 3;
-    let thresholds = shrink_early_kickout_thresholds(MIN_MISSES, GRACE_BLOCKS);
 
     // Fits grace, miss accumulation and a post-blacklist runway in one epoch.
     let epoch_length = 30;
@@ -903,7 +891,10 @@ fn slow_test_early_kickout_state_sync_under_active_kickout() {
     // With standard kickout on it would be removed after the first epoch, leaving nobody to
     // rebuild the blacklist. The mid-epoch math ignores those thresholds anyway.
     let mut env = TestLoopBuilder::new()
-        .early_kickout_thresholds(thresholds)
+        .early_kickout_thresholds(EarlyKickoutThresholds {
+            min_misses: MIN_MISSES,
+            epoch_grace_blocks: GRACE_BLOCKS,
+        })
         .epoch_length(epoch_length)
         .shard_layout(ShardLayout::multi_shard_custom(get_boundary_accounts(3), 1))
         .validators_spec(validators_spec)
@@ -1020,8 +1011,6 @@ fn slow_test_early_kickout_state_sync_under_active_kickout() {
 fn slow_test_early_kickout_across_resharding() {
     init_test_logger();
 
-    let thresholds = shrink_early_kickout_thresholds(TEST_MIN_MISSES, TEST_EPOCH_GRACE_BLOCKS);
-
     // Genesis runs one version back, so EarlyKickout must already be active there:
     // for the pre-split kickout and the row writes under the base layout.
     assert!(
@@ -1082,7 +1071,10 @@ fn slow_test_early_kickout_across_resharding() {
         (PROTOCOL_VERSION, Arc::new(new_epoch_config)),
     ]));
     let mut env = TestLoopBuilder::new()
-        .early_kickout_thresholds(thresholds)
+        .early_kickout_thresholds(EarlyKickoutThresholds {
+            min_misses: TEST_MIN_MISSES,
+            epoch_grace_blocks: TEST_EPOCH_GRACE_BLOCKS,
+        })
         .genesis(genesis)
         .epoch_config_store(epoch_config_store)
         .clients(clients)
