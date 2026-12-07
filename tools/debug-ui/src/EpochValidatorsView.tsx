@@ -246,6 +246,8 @@ export const EpochValidatorsView = ({ addr }: EpochValidatorViewProps) => {
         error: epochError,
         isLoading: epochIsLoading,
         isFetching,
+        isPreviousData,
+        dataUpdatedAt,
     } = useQuery<EpochInfoResponse, Error>(['epochInfo', addr, currentEpochId], () => fetchEpochInfo(addr, currentEpochId), {
         onSuccess: (data) => {
             if (!isValidEpochData(data)) {
@@ -335,6 +337,52 @@ export const EpochValidatorsView = ({ addr }: EpochValidatorViewProps) => {
         }
 
         navigateToEpoch(epochs[targetIndex].epoch_id);
+    };
+
+    const canExport = !isFetching && !isPreviousData && epochs !== null &&
+        epochs[1].validator_info != null &&
+        (currentEpochId === null || epochs[1].epoch_id === currentEpochId);
+
+    const exportObservations = () => {
+        if (!canExport || !epochs || !epochData) return;
+        const target = epochs[1];
+        // Derive roles and participation from the exact query response, not
+        // separately updated state or the chain-head version tracker.
+        const observations = processEpochData(epochData).validators.sorted().map((v) => ({
+            account_id: v.accountId,
+            roles_by_epoch: epochs.map((e, index) => ({
+                epoch_id: e.epoch_id,
+                roles: e.validator_info == null && index !== 0 ? null : v.roles[index],
+                observed_block_producer: v.roles[index].some(role => role.kind === 'BlockProducer'),
+            })),
+            current_participation: v.current ? {
+                blocks: v.current.blocks,
+                chunks: v.current.chunks,
+                endorsements: v.current.endorsements,
+                shards: v.current.shards,
+            } : null,
+            previous_epoch_kickout_reason: v.kickoutReason,
+        }));
+        const report = {
+            schema_version: 1,
+            requested_epoch_id: currentEpochId,
+            returned_epoch_id: target.epoch_id,
+            epoch_height: target.epoch_height ?? null,
+            start_height: target.height ?? null,
+            epoch_query_updated_at: new Date(dataUpdatedAt).toISOString(),
+            exported_at: new Date().toISOString(),
+            chain_head_epoch_id: chainHeadEpochId ?? null,
+            chain_head_is_separate_observation: true,
+            validators: observations,
+        };
+        const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], {
+            type: 'application/json',
+        }));
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = 'validator-epoch-observations.json';
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
 
     const handleButtonClick = async () => {
@@ -567,6 +615,7 @@ export const EpochValidatorsView = ({ addr }: EpochValidatorViewProps) => {
                 onChange={handleEpochIdInput}
             />
             <button onClick={handleButtonClick}>Show Validators</button>
+            <button onClick={exportObservations} disabled={!canExport}>Export epoch JSON</button>
             {showNotFound && (
                 <div className="error">
                     Epoch {currentEpochId ? <code>{currentEpochId}</code> : ''} not found.
