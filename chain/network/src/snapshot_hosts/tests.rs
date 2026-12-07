@@ -18,10 +18,22 @@ use near_primitives::types::EpochHeight;
 use near_primitives::types::ShardId;
 use parking_lot::Mutex;
 use rayon::ThreadPoolBuilder;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::Arc;
 
+fn make_snapshot_host_info_for(
+    peer_id: &PeerId,
+    sync_hash: CryptoHash,
+    epoch_height: EpochHeight,
+    shards: Vec<ShardId>,
+    secret_key: &SecretKey,
+) -> SnapshotHostInfo {
+    let addr = "192.0.2.1:24567".parse().unwrap();
+    SnapshotHostInfo::new(peer_id.clone(), sync_hash, epoch_height, shards, addr, secret_key)
+}
+
+/// Makes an info whose sync hash is derived from its epoch height.
 fn make_snapshot_host_info(
     peer_id: &PeerId,
     epoch_height: EpochHeight,
@@ -29,8 +41,7 @@ fn make_snapshot_host_info(
     secret_key: &SecretKey,
 ) -> SnapshotHostInfo {
     let sync_hash = CryptoHash::hash_borsh(epoch_height);
-    let addr = "192.0.2.1:24567".parse().unwrap();
-    SnapshotHostInfo::new(peer_id.clone(), sync_hash, epoch_height, shards, addr, secret_key)
+    make_snapshot_host_info_for(peer_id, sync_hash, epoch_height, shards, secret_key)
 }
 
 fn unwrap<'a, T: std::hash::Hash + std::cmp::Eq, E: std::fmt::Debug>(
@@ -664,7 +675,103 @@ async fn test_discard_removes_shard_hosts() {
     // also disappear from the shard caches.
     cache.set_current_epoch_height(125);
     assert!(cache.get_hosts().is_empty());
-    assert!(cache.shard_host_peers().is_empty());
+    assert_eq!(cache.shard_hosts(), HashMap::new());
+}
+
+#[tokio::test]
+async fn test_renewal_replaces_shard_hosts() {
+    init_test_logger();
+    let mut rng = make_rng(2947294234);
+    let rng = &mut rng;
+
+    let key0 = data::make_secret_key(rng);
+    let peer0 = PeerId::new(key0.public_key());
+
+    let config = Config { snapshot_hosts_cache_size: 1, part_selection_cache_batch_size: 1 };
+    let cache = SnapshotHostsCache::new(config);
+
+    // A local state request makes `sync_hash` the hash whose hosts are listed by shard.
+    let sync_hash = CryptoHash::hash_borsh(0u64);
+    cache.set_current_epoch_height(10);
+    cache.select_host_for_header(&sync_hash, ShardId::new(0));
+
+    // Each renewal names the same sync hash and shards no earlier info named. Only the
+    // latest info's shards stay listed.
+    let max_shards = MAX_SHARDS_PER_SNAPSHOT_HOST_INFO as u64;
+    for (i, epoch_height) in (10..13).enumerate() {
+        cache.set_current_epoch_height(epoch_height);
+        let first_shard = i as u64 * max_shards;
+        let shards = (first_shard..first_shard + max_shards).map(ShardId::new).collect_vec();
+        let info = Arc::new(make_snapshot_host_info_for(
+            &peer0,
+            sync_hash,
+            epoch_height + 1,
+            shards.clone(),
+            &key0,
+        ));
+        let res = cache.insert(vec![info.clone()], HashSet::new).await;
+        assert_eq!([&info].as_set(), unwrap(&res).as_set(), "current epoch {epoch_height}");
+
+        let shard_hosts = cache.shard_hosts();
+        assert_eq!(
+            shard_hosts.len(),
+            MAX_SHARDS_PER_SNAPSHOT_HOST_INFO,
+            "current epoch {epoch_height}"
+        );
+        let want: HashMap<_, _> =
+            shards.into_iter().map(|shard_id| (shard_id, HashSet::from([peer0.clone()]))).collect();
+        assert_eq!(shard_hosts, want, "current epoch {epoch_height}");
+    }
+}
+
+#[tokio::test]
+async fn test_renewal_keeps_other_hosts() {
+    init_test_logger();
+    let mut rng = make_rng(2947294234);
+    let rng = &mut rng;
+
+    let key_a = data::make_secret_key(rng);
+    let key_b = data::make_secret_key(rng);
+    let peer_a = PeerId::new(key_a.public_key());
+    let peer_b = PeerId::new(key_b.public_key());
+
+    let config = Config { snapshot_hosts_cache_size: 100, part_selection_cache_batch_size: 1 };
+    let cache = SnapshotHostsCache::new(config);
+
+    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
+    let want = |entries: &[(u64, &[&PeerId])]| -> HashMap<ShardId, HashSet<PeerId>> {
+        entries
+            .iter()
+            .map(|(shard_id, peers)| {
+                (ShardId::new(*shard_id), peers.iter().map(|&peer_id| peer_id.clone()).collect())
+            })
+            .collect()
+    };
+
+    let sync_hash = CryptoHash::hash_borsh(0u64);
+    cache.set_current_epoch_height(10);
+    cache.select_host_for_header(&sync_hash, ShardId::new(0));
+
+    let info_a =
+        Arc::new(make_snapshot_host_info_for(&peer_a, sync_hash, 10, sid_vec(&[0, 1, 4]), &key_a));
+    let info_b =
+        Arc::new(make_snapshot_host_info_for(&peer_b, sync_hash, 10, sid_vec(&[0, 3]), &key_b));
+    let res = cache.insert(vec![info_a.clone(), info_b.clone()], HashSet::new).await;
+    assert_eq!([&info_a, &info_b].as_set(), unwrap(&res).as_set());
+    assert_eq!(
+        cache.shard_hosts(),
+        want(&[(0, &[&peer_a, &peer_b]), (1, &[&peer_a]), (3, &[&peer_b]), (4, &[&peer_a])])
+    );
+
+    // Peer A's renewal drops shards 0 and 4 and keeps shard 1. Peer B still hosts shard 0.
+    let info_a_new =
+        Arc::new(make_snapshot_host_info_for(&peer_a, sync_hash, 11, sid_vec(&[1, 2]), &key_a));
+    let res = cache.insert(vec![info_a_new.clone()], HashSet::new).await;
+    assert_eq!([&info_a_new].as_set(), unwrap(&res).as_set());
+    assert_eq!(
+        cache.shard_hosts(),
+        want(&[(0, &[&peer_b]), (1, &[&peer_a]), (2, &[&peer_a]), (3, &[&peer_b])])
+    );
 }
 
 // In each test, we will have a list of these, where they will indicate the function we

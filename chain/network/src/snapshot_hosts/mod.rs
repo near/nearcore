@@ -557,4 +557,9 @@ impl SnapshotHostsCache {
     pub(crate) fn shard_host_peers(&self) -> HashSet<PeerId> {
         self.0.lock().hosts_for_shard.values().flatten().cloned().collect()
     }
+
+    #[cfg(test)]
+    pub(crate) fn shard_hosts(&self) -> HashMap<ShardId, HashSet<PeerId>> {
+        self.0.lock().hosts_for_shard.clone()
+    }
 }
