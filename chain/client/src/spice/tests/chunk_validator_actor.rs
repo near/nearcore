@@ -55,7 +55,7 @@ use near_primitives::stateless_validation::{
 };
 use near_primitives::test_utils::{TestBlockBuilder, create_test_signer};
 use near_primitives::types::chunk_extra::ChunkExtra;
-use near_primitives::types::{Balance, ChunkExecutionResult, ShardId, SpiceChunkId};
+use near_primitives::types::{Balance, ChunkExecutionResult, EpochId, ShardId, SpiceChunkId};
 use near_primitives::utils::get_execution_results_key;
 use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::version::PROTOCOL_VERSION;
@@ -67,6 +67,7 @@ use near_store::get_genesis_state_roots;
 use parking_lot::RwLock;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -286,6 +287,7 @@ fn test_witness_arriving_before_block_and_execution_results() {
     assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_some());
 }
 
+#[derive(Clone)]
 struct FakeSpawner {
     sc: UnboundedSender<Box<dyn FnOnce() + Send>>,
 }
@@ -303,6 +305,20 @@ impl AsyncComputationSpawner for FakeSpawner {
     }
 }
 
+/// Counts contract compile jobs and drops every job, so validation in these tests never relies
+/// on a compiled contract.
+struct CompileCountingSpawner {
+    compile_jobs: Arc<AtomicUsize>,
+}
+
+impl AsyncComputationSpawner for CompileCountingSpawner {
+    fn spawn_boxed(&self, name: &str, _f: Box<dyn FnOnce() + Send>) {
+        if name == "spice_precompile_contract" {
+            self.compile_jobs.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 struct TestActor {
     actor: SpiceChunkValidatorActor,
     tasks_rc: UnboundedReceiver<Box<dyn FnOnce() + Send>>,
@@ -313,6 +329,7 @@ struct TestActor {
     epoch_manager: Arc<dyn EpochManagerAdapter>,
     core_reader: SpiceCoreReader,
     core_writer_sender: Sender<SpiceChunkEndorsementMessage>,
+    compile_jobs: Arc<AtomicUsize>,
 }
 
 impl TestActor {
@@ -399,6 +416,7 @@ fn setup_with_genesis(genesis: Genesis, signer: Arc<ValidatorSigner>) -> TestAct
     )));
     let core_writer_sender =
         Sender::from_fn(move |message| core_writer_actor.write().handle(message));
+    let compile_jobs = Arc::new(AtomicUsize::new(0));
     let mut actor = TestActor {
         actor: SpiceChunkValidatorActor::new(
             runtime.store().clone(),
@@ -409,6 +427,7 @@ fn setup_with_genesis(genesis: Genesis, signer: Arc<ValidatorSigner>) -> TestAct
             validator_signer,
             core_writer_sender.clone(),
             ApplyChunksSpawner::Custom(Arc::new(spawner)),
+            Arc::new(CompileCountingSpawner { compile_jobs: compile_jobs.clone() }),
         ),
         tasks_rc,
         network_rc,
@@ -417,6 +436,7 @@ fn setup_with_genesis(genesis: Genesis, signer: Arc<ValidatorSigner>) -> TestAct
         core_reader,
         core_writer_sender,
         chain,
+        compile_jobs,
     };
 
     let mut prev_block = actor.chain.genesis_block();
@@ -1127,7 +1147,7 @@ fn code_past_its_request_cap_is_not_stored_and_other_requests_keep_their_own_cap
     let first: Vec<CodeHash> = (0..5).map(code_hash).collect();
     let second = code_hash(5);
 
-    let mut entry = PartialChunkData::new();
+    let mut entry = PartialChunkData::new(EpochId::default());
     entry.take_unrequested(first.iter().cloned().collect());
     entry.take_unrequested(HashSet::from([second.clone()]));
 
@@ -1173,6 +1193,88 @@ fn honest_witness_after_a_failed_fake_uses_the_code_already_received() {
     );
     actor.handle(honest.span_wrap());
     assert_eq!(drain_endorsements(&mut actor.network_rc).len(), 1);
+}
+
+/// Received code is queued for compiling once per hash: code a pending chunk already holds is
+/// not queued again, and validation uses the received bytes.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn received_code_is_queued_for_compiling_once_per_hash() {
+    let mut actor = setup_two_validators();
+    let head = actor.chain_store.head().unwrap();
+    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
+    let prev_block = actor.chain_store.get_block(&head.prev_block_hash).unwrap();
+    let starting_state_root = test_starting_state_root(&actor);
+    record_execution_results(&actor, &prev_block, starting_state_root);
+
+    let (code_hash, code) = test_contract(b"contract_a");
+    let contracts = HashSet::from([code_hash]);
+    let fake = invalid_witness_message_with_accesses(
+        &actor,
+        &block,
+        &prev_block,
+        &starting_state_root,
+        &contracts,
+    );
+    actor.handle(fake.span_wrap());
+    drain_contract_requests(&mut actor.network_rc);
+    send_contract_code(&mut actor, &block, vec![code.clone()]);
+    assert_eq!(actor.compile_jobs.load(Ordering::Relaxed), 1);
+    send_contract_code(&mut actor, &block, vec![code]);
+    assert_eq!(actor.compile_jobs.load(Ordering::Relaxed), 1);
+
+    let honest = valid_witness_message_with_accesses(
+        &actor,
+        &block,
+        &prev_block,
+        &starting_state_root,
+        &contracts,
+    );
+    actor.handle(honest.span_wrap());
+    assert_eq!(drain_endorsements(&mut actor.network_rc).len(), 1);
+}
+
+/// Code that completes a candidate whose validation starts is not queued for compiling.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn code_completing_a_validated_candidate_is_not_queued_for_compiling() {
+    let mut actor = setup_two_validators();
+    let head = actor.chain_store.head().unwrap();
+    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
+    let prev_block = actor.chain_store.get_block(&head.prev_block_hash).unwrap();
+    let starting_state_root = test_starting_state_root(&actor);
+    record_execution_results(&actor, &prev_block, starting_state_root);
+
+    let (code_hash, code) = test_contract(b"contract_a");
+    let honest = valid_witness_message_with_accesses(
+        &actor,
+        &block,
+        &prev_block,
+        &starting_state_root,
+        &HashSet::from([code_hash]),
+    );
+    actor.handle(honest.span_wrap());
+    drain_contract_requests(&mut actor.network_rc);
+    send_contract_code(&mut actor, &block, vec![code]);
+
+    assert_eq!(actor.compile_jobs.load(Ordering::Relaxed), 0);
+    assert_eq!(drain_endorsements(&mut actor.network_rc).len(), 1);
+}
+
+/// Code for a chunk whose witness has not arrived is queued for compiling.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn code_for_a_chunk_without_a_witness_is_queued_for_compiling() {
+    let mut actor = setup();
+    let head = actor.chain_store.head().unwrap();
+    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
+
+    let (code_hash, code) = test_contract(b"contract_a");
+    actor.send_accesses(make_contract_accesses(&block, HashSet::from([code_hash])));
+    drain_contract_requests(&mut actor.network_rc);
+    send_contract_code(&mut actor, &block, vec![code]);
+
+    assert_eq!(actor.compile_jobs.load(Ordering::Relaxed), 1);
 }
 
 /// A witness that waited for its block is dropped without requesting code once our

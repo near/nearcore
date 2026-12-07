@@ -968,3 +968,11 @@ pub static SPICE_DATA_SENDER_FAULTS: LazyLock<IntCounterVec> = LazyLock::new(|| 
     )
     .unwrap()
 });
+
+pub static SPICE_PRECOMPILE_SKIPPED_BYTES: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_spice_precompile_skipped_bytes_total",
+        "Bytes of received contract code not compiled early because the queued compiles were at their cap",
+    )
+    .unwrap()
+});

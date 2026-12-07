@@ -8,7 +8,7 @@ use anyhow::Context;
 use near_async::messaging::{IntoMultiSender, IntoSender, LateBoundSender, noop};
 use near_async::thread_pool::{
     PartialWitnessValidationThreadPool, WitnessCreationThreadPool,
-    background_contract_compilation_coordinator_pool,
+    background_contract_compilation_coordinator_pool, background_contract_compilation_pool,
 };
 use near_async::time::Clock;
 use near_chain::resharding::resharding_actor::ReshardingActor;
@@ -340,6 +340,7 @@ fn spawn_spice_actors(
         validator_signer,
         spice_core_writer_adapter.as_sender(),
         ApplyChunksSpawner::default(),
+        background_contract_compilation_pool().clone(),
     );
     let spice_chunk_validator_addr = actor_system.spawn_tokio_actor(spice_chunk_validator_actor);
     spice_chunk_validator_adapter.bind(spice_chunk_validator_addr);

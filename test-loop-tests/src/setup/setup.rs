@@ -519,6 +519,7 @@ pub fn setup_client(
         ApplyChunksSpawner::Custom(Arc::new(
             test_loop.async_computation_spawner(identifier, |_| Duration::milliseconds(80)),
         )),
+        Arc::new(test_loop.async_computation_spawner(identifier, |_| Duration::milliseconds(80))),
     );
 
     let spice_chunk_validator_sender = test_loop.data.register_actor(

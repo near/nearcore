@@ -1,6 +1,8 @@
+use crate::spice::chunk_validator_actor::background_precompiler::BackgroundPrecompiler;
 use crate::spice::data_distributor_wire::Authenticated;
 use crate::spice::data_manager::ContractAccesses;
 use crate::stateless_validation::contracts_cache_contains_contract;
+use bytesize::ByteSize;
 use lru::LruCache;
 use near_async::futures::{AsyncComputationSpawner, AsyncComputationSpawnerExt as _};
 use near_async::messaging::{CanSend as _, Handler, IntoSender as _, Sender};
@@ -21,6 +23,7 @@ use near_network::recv_permit::RecvMessagePermit;
 use near_network::spice::data_distribution::SpiceContractCodeResponseMessage;
 use near_network::types::{NetworkRequests, PeerManagerAdapter, PeerManagerMessageRequest};
 use near_o11y::span_wrapped_msg::SpanWrapped;
+use near_parameters::RuntimeConfig;
 use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
@@ -43,6 +46,7 @@ use std::mem;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+mod background_precompiler;
 mod boundary;
 
 // Each pending chunk stores its uncompressed witness candidates plus uncompressed contracts.
@@ -56,6 +60,10 @@ mod boundary;
 // TODO(spice): add test covering the relationship between constants.
 // TODO(spice-data-distribution): bound the bytes held, not the chunks.
 pub(crate) const MAX_PENDING_CHUNKS: usize = 24;
+// Bytes of contract code held by background compiles, each counted once. A queued compile
+// shares its code with the chunk that stored it; a running one holds its own copy instead.
+// Compiler working memory is not counted.
+pub(crate) const MAX_QUEUED_COMPILE_BYTES: ByteSize = ByteSize::mib(64);
 
 pub struct SpiceChunkValidatorActor {
     chain_store: ChainStore,
@@ -71,6 +79,8 @@ pub struct SpiceChunkValidatorActor {
     /// results it depends on, are not in the store.
     waiting_for_block: HashMap<CryptoHash, Vec<SpiceChunkStateWitnessMessage>>,
     validation_spawner: Arc<dyn AsyncComputationSpawner>,
+    /// Compiles received code before validation needs it.
+    precompiler: BackgroundPrecompiler,
 
     /// Per-chunk witness candidates and contract code, until our endorsement exists.
     partial_chunk_data: LruCache<SpiceChunkId, PartialChunkData>,
@@ -80,6 +90,7 @@ pub struct SpiceChunkValidatorActor {
 
 /// A chunk's witness candidates and the contract code requested for them.
 pub(super) struct PartialChunkData {
+    epoch_id: EpochId,
     /// Whether a contract accesses message arrived; only the first one starts a code request.
     accesses_received: bool,
     /// Code requests sent to producers; each hash is in at most one of them.
@@ -87,7 +98,6 @@ pub(super) struct PartialChunkData {
     // that is never answered stalls every candidate needing that code until the chunk is evicted.
     requests: Vec<CodeRequest>,
     /// Requested code received so far.
-    /// TODO(spice),TODO(pipelining): This is not strictly needed - we could send the contracts for compilation/caching as they arrive without waiting for all of them + witness to be present.
     code: HashMap<CodeHash, CodeBytes>,
     /// Candidates whose block is ready, waiting for contract code.
     candidates: Vec<WitnessCandidate>,
@@ -108,8 +118,9 @@ struct WitnessCandidate {
 }
 
 impl PartialChunkData {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(epoch_id: EpochId) -> Self {
         Self {
+            epoch_id,
             accesses_received: false,
             requests: Vec::new(),
             code: HashMap::new(),
@@ -180,6 +191,7 @@ impl SpiceChunkValidatorActor {
         validator_signer: MutableValidatorSigner,
         core_writer_sender: Sender<SpiceChunkEndorsementMessage>,
         validation_spawner: ApplyChunksSpawner,
+        compile_contracts_spawner: Arc<dyn AsyncComputationSpawner>,
     ) -> Self {
         let core_reader =
             SpiceCoreReader::new(store.chain_store(), epoch_manager.clone(), genesis.gas_limit);
@@ -187,6 +199,11 @@ impl SpiceChunkValidatorActor {
         // See ChunkValidator::new in c/c/s/s/chunk_validator/mod.rs for rationale used currently.
         let validation_thread_limit =
             runtime_adapter.get_shard_limit(PROTOCOL_VERSION) as usize * 3;
+        let precompiler = BackgroundPrecompiler::new(
+            compile_contracts_spawner,
+            runtime_adapter.compiled_contract_cache(),
+            MAX_QUEUED_COMPILE_BYTES,
+        );
         Self {
             waiting_for_block: HashMap::new(),
             chain_store: ChainStore::new(store, true, genesis.transaction_validity_period),
@@ -197,6 +214,7 @@ impl SpiceChunkValidatorActor {
             core_reader,
             core_writer_sender,
             validation_spawner: validation_spawner.into_spawner(validation_thread_limit),
+            precompiler,
             partial_chunk_data: LruCache::new(NonZeroUsize::new(MAX_PENDING_CHUNKS).unwrap()),
             spice_gate: SpiceMessageGate::default(),
         }
@@ -557,8 +575,9 @@ impl SpiceChunkValidatorActor {
             return Ok(());
         }
         let uncached = self.uncached_contracts(&epoch_id, &accesses.payload().hashes)?;
-        let entry =
-            self.partial_chunk_data.get_or_insert_mut(chunk_id.clone(), PartialChunkData::new);
+        let entry = self
+            .partial_chunk_data
+            .get_or_insert_mut(chunk_id.clone(), || PartialChunkData::new(epoch_id));
         entry.accesses_received = true;
         let to_request = entry.take_unrequested(uncached);
         if to_request.is_empty() {
@@ -572,7 +591,8 @@ impl SpiceChunkValidatorActor {
     }
 
     /// Handles a contract code response from a chunk producer. Code is kept for every pending
-    /// chunk that requested it, not just the one in the response.
+    /// chunk that requested it, not just the one in the response, and compiled into the compiled
+    /// contract cache.
     fn handle_spice_contract_code_response(
         &mut self,
         response: SpiceContractCodeResponse,
@@ -582,27 +602,50 @@ impl SpiceChunkValidatorActor {
             .into_iter()
             .map(|contract| (CodeHash(hash(&contract.0)), contract))
             .collect();
-        let mut maybe_ready: Vec<SpiceChunkId> = Vec::new();
+        let mut maybe_ready: Vec<(SpiceChunkId, Vec<CodeHash>)> = Vec::new();
+        let mut first_storing_epoch: HashMap<CodeHash, EpochId> = HashMap::new();
         for (chunk_id, entry) in &mut self.partial_chunk_data {
-            let mut added = false;
+            let mut stored = Vec::new();
             for (hash, bytes) in &received {
-                added |= entry.store_code(hash, bytes);
+                if entry.store_code(hash, bytes) {
+                    stored.push(hash.clone());
+                    first_storing_epoch.entry(hash.clone()).or_insert(entry.epoch_id);
+                }
             }
-            if !added {
+            if stored.is_empty() {
                 continue;
             }
             let PartialChunkData { code, candidates, .. } = entry;
             for candidate in candidates {
                 candidate.missing.retain(|hash| !code.contains_key(hash));
             }
-            maybe_ready.push(chunk_id.clone());
+            maybe_ready.push((chunk_id.clone(), stored));
         }
         let signer = self
             .validator_signer
             .get()
             .ok_or_else(|| Error::NotAValidator("no signer".to_owned()))?;
-        for chunk_id in maybe_ready {
-            self.validate_ready_candidates(&chunk_id, signer.clone());
+        // Code that a chunk storing it starts validating with is compiled by that validation.
+        let mut wanted_later: HashSet<CodeHash> = HashSet::new();
+        for (chunk_id, stored) in maybe_ready {
+            if !self.validate_ready_candidates(&chunk_id, signer.clone()) {
+                wanted_later.extend(stored);
+            }
+        }
+        first_storing_epoch.retain(|code_hash, _| wanted_later.contains(code_hash));
+        // TODO(spice-data-distribution): compile once per distinct VM config among the chunks
+        // that want the code; a chunk across a VM-config upgrade now compiles at validation.
+        for (code_hash, epoch_id) in first_storing_epoch {
+            match self.runtime_config(&epoch_id) {
+                Ok(runtime_config) => {
+                    let wasm_config = Arc::clone(&runtime_config.wasm_config);
+                    let code = received[&code_hash].clone();
+                    self.precompiler.submit(wasm_config, code_hash, code);
+                }
+                Err(err) => {
+                    tracing::debug!(target: "spice_chunk_validator", ?err, ?code_hash, "no runtime config to precompile contract code");
+                }
+            }
         }
         Ok(())
     }
@@ -642,8 +685,9 @@ impl SpiceChunkValidatorActor {
             .first()
             .cloned()
             .ok_or_else(|| Error::Other("chunk has no producers".to_owned()))?;
-        let entry =
-            self.partial_chunk_data.get_or_insert_mut(chunk_id.clone(), PartialChunkData::new);
+        let entry = self
+            .partial_chunk_data
+            .get_or_insert_mut(chunk_id.clone(), || PartialChunkData::new(epoch_id));
         let missing: HashSet<CodeHash> =
             uncached.into_iter().filter(|hash| !entry.code.contains_key(hash)).collect();
         let to_request = entry.take_unrequested(missing.clone());
@@ -653,18 +697,22 @@ impl SpiceChunkValidatorActor {
         if !to_request.is_empty() {
             self.request_code(&chunk_id, producer, to_request, &signer);
         }
-        self.validate_ready_candidates(&chunk_id, signer);
+        let _ = self.validate_ready_candidates(&chunk_id, signer);
         Ok(())
     }
 
     /// Submits for validation each candidate of the chunk whose code is all here. Once our
-    /// endorsement exists, drops the chunk instead.
-    fn validate_ready_candidates(&mut self, chunk_id: &SpiceChunkId, signer: Arc<ValidatorSigner>) {
+    /// endorsement exists, drops the chunk instead. Returns whether a validation was spawned.
+    fn validate_ready_candidates(
+        &mut self,
+        chunk_id: &SpiceChunkId,
+        signer: Arc<ValidatorSigner>,
+    ) -> bool {
         if self.forget_if_endorsed(chunk_id, signer.validator_id()) {
-            return;
+            return false;
         }
         let Some(entry) = self.partial_chunk_data.get_mut(chunk_id) else {
-            return;
+            return false;
         };
         let (ready, waiting): (Vec<_>, Vec<_>) =
             mem::take(&mut entry.candidates).into_iter().partition(|c| c.missing.is_empty());
@@ -680,6 +728,7 @@ impl SpiceChunkValidatorActor {
                 (witness, code)
             })
             .collect();
+        let mut spawned = false;
         for (mut witness, code) in ready {
             // A candidate whose block is not ready, or whose readiness cannot be read, waits for
             // the block again; it is not submitted and its code is not merged.
@@ -696,12 +745,14 @@ impl SpiceChunkValidatorActor {
             };
             witness.merge_contracts(code);
             // A failed candidate must not keep the others from validation.
-            if let Err(err) =
-                self.validate_state_witness_and_send_endorsements(&ctx, witness, signer.clone())
-            {
-                tracing::debug!(target: "spice_chunk_validator", ?err, ?chunk_id, "witness candidate failed pre-validation");
+            match self.validate_state_witness_and_send_endorsements(&ctx, witness, signer.clone()) {
+                Ok(()) => spawned = true,
+                Err(err) => {
+                    tracing::debug!(target: "spice_chunk_validator", ?err, ?chunk_id, "witness candidate failed pre-validation");
+                }
             }
         }
+        spawned
     }
 
     /// Whether our endorsement of the chunk exists. If it does, drops every witness held for
@@ -720,14 +771,18 @@ impl SpiceChunkValidatorActor {
         true
     }
 
+    fn runtime_config(&self, epoch_id: &EpochId) -> Result<&RuntimeConfig, Error> {
+        let protocol_version = self.epoch_manager.get_epoch_protocol_version(epoch_id)?;
+        Ok(self.runtime_adapter.get_runtime_config(protocol_version))
+    }
+
     /// The contracts in `contracts` not in the compiled contract cache of `epoch_id`.
     fn uncached_contracts<'a>(
         &self,
         epoch_id: &EpochId,
         contracts: impl IntoIterator<Item = &'a CodeHash>,
     ) -> Result<HashSet<CodeHash>, Error> {
-        let protocol_version = self.epoch_manager.get_epoch_protocol_version(epoch_id)?;
-        let runtime_config = self.runtime_adapter.get_runtime_config(protocol_version);
+        let runtime_config = self.runtime_config(epoch_id)?;
         let cache = self.runtime_adapter.compiled_contract_cache();
         Ok(contracts
             .into_iter()

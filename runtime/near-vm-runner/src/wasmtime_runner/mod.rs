@@ -727,6 +727,8 @@ impl WasmtimeVM {
         }
         // Failures which prevent compilation from returning a result propagate
         // without producing a cache record.
+        // TODO: don't hold the per-key lock while waiting for a compiler daemon worker; a
+        // Background compile holding it blocks a Critical compile of the same contract.
         let artifact = self.compile_uncached(code)?;
         let record = CompiledContractInfo {
             wasm_bytes: code.code().len() as u64,
@@ -879,8 +881,12 @@ impl crate::runner::VM for WasmtimeVM {
         hash: near_primitives_core::hash::CryptoHash,
     ) -> Result<bool, crate::logic::errors::CacheError> {
         let key = get_contract_cache_key(hash, &self.config, self.vm_hash());
-        // Check if we already cached with such a key.
-        cache.has(&key).map_err(CacheError::ReadError)
+        let cached = cache.has(&key).map_err(CacheError::ReadError)?;
+        // A caller that finds the contract cached relies on it staying there until it runs.
+        if cached {
+            cache.touch(&key);
+        }
+        Ok(cached)
     }
 
     fn precompile(
@@ -1224,6 +1230,38 @@ mod tests {
     use core::array;
     use std::thread::{scope, spawn, yield_now};
     use wasmtime::Module;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_contract_reported_cached_outlives_older_entries_in_the_eviction_order() {
+        use crate::runner::VM;
+        use crate::{CompiledContract, CompiledContractInfo, FilesystemContractRuntimeCache};
+
+        const PAYLOAD_LEN: usize = 100;
+        // `put` appends a tag byte and 8 bytes of `wasm_bytes` to the payload.
+        const ENTRY_WEIGHT: u64 = PAYLOAD_LEN as u64 + 1 + 8;
+        let entry = || CompiledContractInfo {
+            wasm_bytes: PAYLOAD_LEN as u64,
+            compiled: CompiledContract::Code(vec![0; PAYLOAD_LEN]),
+        };
+
+        let config = Arc::new(crate::tests::test_vm_config(Some(VMKind::Wasmtime)));
+        let vm = WasmtimeVM::new(Arc::clone(&config));
+        let cache_key = |code_hash| get_contract_cache_key(code_hash, &config, vm.vm_hash());
+        let cache = FilesystemContractRuntimeCache::test_with_disk_cache_bytes(2 * ENTRY_WEIGHT)
+            .expect("failed to create cache");
+
+        let reported = CryptoHash::hash_bytes(b"reported");
+        let older = CryptoHash::hash_bytes(b"older");
+        let newer = CryptoHash::hash_bytes(b"newer");
+        cache.put(&cache_key(reported), entry()).unwrap();
+        cache.put(&cache_key(older), entry()).unwrap();
+        assert!(vm.contract_cached(&cache, reported).unwrap());
+        cache.put(&cache_key(newer), entry()).unwrap();
+
+        assert!(cache.has(&cache_key(reported)).unwrap());
+        assert!(!cache.has(&cache_key(older)).unwrap());
+    }
 
     #[test]
     fn test_semaphore() {
