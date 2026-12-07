@@ -10,14 +10,17 @@ use near_primitives::chains::{MAINNET, TESTNET};
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::epoch_block_info::BlockInfo;
 use near_primitives::genesis::{
-    genesis_block, genesis_chunks, prod_genesis_block, prod_genesis_chunks,
+    genesis_block, genesis_chunks, pinet_genesis_block, pinet_genesis_chunks, prod_genesis_block,
+    prod_genesis_chunks,
 };
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::ShardChunk;
 use near_primitives::types::chunk_extra::{ChunkExtra, ChunkExtraV2};
 use near_primitives::types::{Balance, EpochId, Gas, ShardId, StateRoot};
-use near_primitives::version::{PROD_GENESIS_PROTOCOL_VERSION, ProtocolFeature};
+use near_primitives::version::{
+    PINET_GENESIS_PROTOCOL_VERSION, PROD_GENESIS_PROTOCOL_VERSION, ProtocolFeature,
+};
 use near_runtime::bootstrap_congestion_info;
 use near_store::adapter::StoreUpdateAdapter;
 use near_store::{Store, get_genesis_state_roots};
@@ -33,6 +36,13 @@ impl Chain {
     ) -> Result<(Block, Vec<ShardChunk>), Error> {
         if chain_genesis.protocol_version == PROD_GENESIS_PROTOCOL_VERSION {
             Self::make_prod_genesis_block(epoch_manager, chain_genesis, state_roots)
+        } else if chain_genesis.protocol_version == PINET_GENESIS_PROTOCOL_VERSION {
+            Self::make_pinet_genesis_block(
+                epoch_manager,
+                runtime_adapter,
+                chain_genesis,
+                state_roots,
+            )
         } else {
             Self::make_latest_genesis_block(
                 epoch_manager,
@@ -107,6 +117,36 @@ impl Chain {
         if &chain_genesis.chain_id == TESTNET {
             assert_eq!(hash, "FWJ9kR6KFWoyMoNjpLXXGHeuiy7tEY6GmoFeCA5yuc6b");
         }
+
+        Ok((genesis_block, genesis_chunks))
+    }
+
+    fn make_pinet_genesis_block(
+        epoch_manager: &dyn EpochManagerAdapter,
+        runtime_adapter: &dyn RuntimeAdapter,
+        chain_genesis: &ChainGenesis,
+        state_roots: Vec<CryptoHash>,
+    ) -> Result<(Block, Vec<ShardChunk>), Error> {
+        let congestion_infos =
+            get_genesis_congestion_infos(epoch_manager, runtime_adapter, &state_roots)?;
+        let genesis_chunks = pinet_genesis_chunks(
+            state_roots,
+            congestion_infos,
+            &epoch_manager.shard_ids(&EpochId::default())?,
+            chain_genesis.gas_limit,
+            chain_genesis.height,
+        );
+
+        let validator_stakes =
+            epoch_manager.get_epoch_block_producers_ordered(&EpochId::default())?;
+        let genesis_block = pinet_genesis_block(
+            genesis_chunks.iter().map(|chunk| chunk.cloned_header()).collect(),
+            chain_genesis.time,
+            chain_genesis.height,
+            chain_genesis.min_gas_price,
+            chain_genesis.total_supply,
+            &validator_stakes,
+        );
 
         Ok((genesis_block, genesis_chunks))
     }
@@ -357,9 +397,13 @@ mod test {
     use near_async::time::FakeClock;
     use near_chain_configs::test_genesis::{TestEpochConfigBuilder, TestGenesisBuilder};
     use near_epoch_manager::EpochManager;
+    use near_primitives::block::BlockHeader;
+    use near_primitives::congestion_info::CongestionInfo;
     use near_primitives::hash::CryptoHash;
-    use near_primitives::types::Balance;
-    use near_primitives::version::PROD_GENESIS_PROTOCOL_VERSION;
+    use near_primitives::sharding::{ShardChunkHeader, ShardChunkHeaderInner};
+    use near_primitives::types::{Balance, BlockHeight};
+    use near_primitives::version::{PINET_GENESIS_PROTOCOL_VERSION, PROD_GENESIS_PROTOCOL_VERSION};
+    use near_store::set_genesis_congestion_infos;
     use near_store::test_utils::create_test_store;
     use num_rational::Rational32;
     use std::path::Path;
@@ -407,5 +451,71 @@ mod test {
         // In case this test fails, please make sure the changes do not change the structure of the genesis block.
         let hash = genesis_block.hash().to_string();
         assert_eq!(hash, "3j2i6euhGGm8UG7avGhDnxiDftD2HW42kyTa14jbuKtQ");
+    }
+
+    /// pinet's genesis block was created on protocol 82. Nodes rebuild it and compare to the existing
+    /// genesis block at startup, so its format must not change.
+    #[test]
+    fn test_pinet_genesis_protocol_version_block_consistency() {
+        // The hashes that protocol 82 computes for these genesis heights.
+        // The header's chunk mask depends on whether the height is 0.
+        for (height, expected_hash) in [
+            (0, "J2WJaC9Sr76Zn5Sdice4AYgbE7SHEroTR874jWPN4VE1"),
+            (1000, "9JxV6M3uxyVpdoTgtLGh12bBVAG59eLm4aZHCJQqZiEK"),
+        ] {
+            check_pinet_genesis_hash(height, expected_hash);
+        }
+    }
+
+    fn check_pinet_genesis_hash(genesis_height: BlockHeight, expected_hash: &str) {
+        let genesis = TestGenesisBuilder::new()
+            .protocol_version(PINET_GENESIS_PROTOCOL_VERSION)
+            .genesis_height(genesis_height)
+            .genesis_time_from_clock(&FakeClock::default().clock())
+            .gas_prices(Balance::from_yoctonear(100_000_000), Balance::from_millinear(10))
+            .gas_limit_one_petagas()
+            .add_user_account_simple("alice".parse().unwrap(), Balance::from_yoctonear(1_000_000))
+            .build();
+
+        let epoch_config_store = TestEpochConfigBuilder::from_genesis(&genesis)
+            .build_store_for_genesis_protocol_version();
+
+        let store = create_test_store();
+        let epoch_manager = EpochManager::new_arc_handle_from_epoch_config_store(
+            store.clone(),
+            &genesis.config,
+            epoch_config_store,
+        );
+        let runtime = NightshadeRuntime::test(
+            Path::new("."),
+            store.clone(),
+            &genesis.config,
+            epoch_manager.clone(),
+        );
+
+        // The state root is random, so the congestion info can't be computed
+        // from the state. Store it in the database, where the chain looks first.
+        let mut store_update = store.store_update();
+        set_genesis_congestion_infos(&mut store_update, &[CongestionInfo::default()]);
+        store_update.commit();
+
+        let (genesis_block, genesis_chunks) = Chain::make_genesis_block(
+            epoch_manager.as_ref(),
+            runtime.as_ref(),
+            &ChainGenesis::new(&genesis.config),
+            vec![CryptoHash::from_str("8EhZRfDTYujfZoUZtZ3eSMB9gJyFo5zjscR12dEcaxGU").unwrap()],
+        )
+        .unwrap();
+
+        assert!(matches!(genesis_block.header(), BlockHeader::BlockHeaderV5(_)));
+        let ShardChunkHeader::V3(chunk_header) = genesis_chunks[0].cloned_header() else {
+            panic!("expected ShardChunkHeader::V3");
+        };
+        assert!(matches!(chunk_header.inner, ShardChunkHeaderInner::V4(_)));
+        assert_eq!(
+            genesis_block.hash().to_string(),
+            expected_hash,
+            "genesis height {genesis_height}"
+        );
     }
 }
