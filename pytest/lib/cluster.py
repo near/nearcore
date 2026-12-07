@@ -596,6 +596,10 @@ class LocalNode(BaseNode):
                 'min_num_peers': int(not single_node)
             },
         })
+        # Accept the `adv_*` RPC methods, which `check_store` and the
+        # adversarial tests call, unless the test set another mode.
+        if 'adversarial_mode' not in get_config_json(node_dir):
+            self.change_config({'adversarial_mode': 'Rpc'})
 
         atexit.register(atexit_cleanup, self)
 
@@ -1097,9 +1101,6 @@ def init_cluster(
     # apply config changes
     for i, node_dir in enumerate(node_dirs):
         apply_genesis_changes(node_dir, genesis_config_changes)
-        # Accept the `adv_*` RPC methods, which `check_store` and the
-        # adversarial tests call.
-        apply_config_changes(node_dir, {'adversarial_mode': 'Rpc'})
         overrides = client_config_changes.get(i,
                                               DEFAULT_CLIENT_CONFIG_OVERRIDES)
         if overrides:

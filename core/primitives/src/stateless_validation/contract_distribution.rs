@@ -553,8 +553,7 @@ impl ContractCodeResponseV2Inner {
 
 /// Represents max allowed size of the raw (not compressed) contract code response,
 /// corresponds to the size of borsh-serialized ContractCodeResponse.
-pub const MAX_UNCOMPRESSED_CONTRACT_CODE_RESPONSE_SIZE: u64 =
-    ByteSize::mib(if cfg!(feature = "test_features") { 512 } else { 64 }).0;
+pub const MAX_UNCOMPRESSED_CONTRACT_CODE_RESPONSE_SIZE: u64 = ByteSize::mib(64).0;
 /// Maximum total uncompressed contract code one request may cover, across all the responses that
 /// answer it. Bounds the memory a requester commits to assembling an answer and the traffic a
 /// producer sends for one request: a producer does not serve a set past this, and a requester that

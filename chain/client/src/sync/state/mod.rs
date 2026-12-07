@@ -27,7 +27,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
 use near_primitives::state_part::{StatePart, StatePartIndex};
 use near_primitives::state_sync::ShardStateSyncResponseHeader;
-use near_primitives::types::{BlockHeight, ShardId};
+use near_primitives::types::{BlockHeight, BlockHeightDelta, ShardId};
 use near_store::Store;
 use network::{StateSyncDownloadSourcePeer, StateSyncDownloadSourcePeerSharedState};
 use parking_lot::Mutex;
@@ -44,10 +44,10 @@ use tokio_util::sync::CancellationToken;
 /// its epoch and no peer still serves its state parts.
 pub fn sync_hash_stale_above_height(
     sync_hash_height: BlockHeight,
-    epoch_length: u64,
-    stale_sync_hash_threshold: u64,
+    epoch_length: BlockHeightDelta,
+    stale_sync_hash_threshold: BlockHeightDelta,
 ) -> BlockHeight {
-    sync_hash_height + epoch_length + stale_sync_hash_threshold
+    sync_hash_height.saturating_add(epoch_length).saturating_add(stale_sync_hash_threshold)
 }
 
 /// Module that manages state sync. Internally, it spawns multiple tasks to download state sync
@@ -86,7 +86,8 @@ pub struct StateSync {
 
     /// Concurrency limits.
     concurrency_config: SyncConcurrency,
-    stale_sync_hash_threshold: u64,
+    /// See `StateSyncConfig::stale_sync_hash_threshold`.
+    stale_sync_hash_threshold: BlockHeightDelta,
 }
 
 impl StateSync {

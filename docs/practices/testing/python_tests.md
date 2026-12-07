@@ -52,10 +52,11 @@ cargo build -p neard --features=test_features
 
 Many tests use the `adv_*` RPC methods. They are accepted only when
 `adversarial_mode` in `config.json` is `Rpc`. The default is `None`, and the
-test cluster sets `Rpc` on every node. Outside of tests, this behavior is malicious. A node with
-`adversarial_mode` other than `None` logs an error when it starts, and it does
-not start unless the environment variable `ADVERSARY_CONSENT=1` is set. This
-makes it hard to start such a node by mistake.
+test cluster sets `Rpc` on every local node unless the test sets another mode.
+Outside of tests, this behavior is malicious. A node with `adversarial_mode`
+other than `None` logs an error when it starts, and it does not start unless the
+environment variable `ADVERSARY_CONSENT=1` is set. This makes it hard to start
+such a node by mistake.
 
 You can change the way the tests run (locally or using Google Cloud), and where
 the local tests look for the binary by supplying a config file. For example, if you

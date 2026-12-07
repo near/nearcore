@@ -858,7 +858,7 @@ fn test_far_horizon_stale_sync_hash_detection() {
 
     // Advance the chain past the detection threshold. The stale sync hash check
     // fires on each run_sync_step when in StateSync, and once the verified height
-    // passes sync_hash_stale_above_height(sync_hash_height, epoch_length) the node
+    // passes sync_hash_stale_above_height the node
     // triggers EpochSyncDataReset.
     env.node_runner(0).run_for_number_of_blocks(epoch_length as usize);
 

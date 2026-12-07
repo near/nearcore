@@ -13311,7 +13311,7 @@
           },
           "stale_sync_hash_threshold": {
             "default": 100,
-            "description": "A syncing node restarts from epoch sync when a verified height is more than\n`epoch_length + stale_sync_hash_threshold` blocks above its sync hash.",
+            "description": "A syncing node restarts from epoch sync when a verified height is more than\n`epoch_length + stale_sync_hash_threshold` blocks above its sync hash.\nNode operators should not need to change the default.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

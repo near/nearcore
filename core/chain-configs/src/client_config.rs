@@ -398,6 +398,7 @@ pub struct StateSyncConfig {
     pub parts_compression_lvl: i32,
     /// A syncing node restarts from epoch sync when a verified height is more than
     /// `epoch_length + stale_sync_hash_threshold` blocks above its sync hash.
+    /// Node operators should not need to change the default.
     #[serde(default = "default_stale_sync_hash_threshold")]
     pub stale_sync_hash_threshold: BlockHeightDelta,
 }
@@ -408,6 +409,7 @@ impl Default for StateSyncConfig {
             dump: None,
             sync: SyncConfig::default(),
             concurrency: SyncConcurrency::default(),
+            // The value the derived `Default` gave; nodes without a `state_sync` section use it.
             parts_compression_lvl: 0,
             stale_sync_hash_threshold: default_stale_sync_hash_threshold(),
         }
