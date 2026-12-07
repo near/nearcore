@@ -19,12 +19,17 @@ pub(crate) struct AnalyzeDataSizeDistributionCommand {
     /// Number of count sizes to output
     #[arg(short, long, default_value_t = 100)]
     top_k: usize,
+
+    /// Emit a machine-readable JSON report instead of text.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Clone)]
 struct ColumnFamilyCountAndSize {
     number_of_pairs: usize,
     size: usize,
+    value_size: usize,
 }
 
 struct DataSizeDistribution {
@@ -43,8 +48,8 @@ impl DataSizeDistribution {
         // The reason we sort here is because we want to display sorted
         // output that shows the most occurring sizes (the ones with the
         // biggest count) in descending order, to have histogram like order
-        key_sizes.sort_by(|a, b| b.1.cmp(&a.1));
-        value_sizes.sort_by(|a, b| b.1.cmp(&a.1));
+        key_sizes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        value_sizes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let total_num_of_pairs = key_sizes.iter().map(|(_, count)| count).sum::<usize>();
 
         Self {
@@ -53,6 +58,34 @@ impl DataSizeDistribution {
             total_num_of_pairs: total_num_of_pairs,
             column_families_data: col_families_data,
         }
+    }
+
+    fn json_report(&self, top_k: usize, selected_column: Option<&str>) -> serde_json::Value {
+        let histogram = |sizes: &[(usize, usize)]| {
+            sizes.iter().take(top_k).map(|(size, count)| {
+                serde_json::json!({"size_bytes": size, "count": count})
+            }).collect::<Vec<_>>()
+        };
+        let bytes = |sizes: &[(usize, usize)]| {
+            sizes.iter().map(|(size, count)| size * count).sum::<usize>()
+        };
+        let mut columns = self.column_families_data.iter().collect::<Vec<_>>();
+        columns.sort_by(|a, b| a.0.cmp(&b.0));
+        let columns = columns.into_iter().map(|(name, stats)| {
+            serde_json::json!({"column": name, "pairs": stats.number_of_pairs,
+                "key_bytes": stats.size, "value_bytes": stats.value_size})
+        }).collect::<Vec<_>>();
+        serde_json::json!({
+            "schema_version": 1,
+            "selected_column": selected_column,
+            "top_k": top_k,
+            "pairs": self.total_num_of_pairs,
+            "key_bytes": bytes(&self.key_sizes),
+            "value_bytes": bytes(&self.value_sizes),
+            "key_histogram": histogram(&self.key_sizes),
+            "value_histogram": histogram(&self.value_sizes),
+            "columns": columns,
+        })
     }
 
     fn print_results(&self, top_k: usize) {
@@ -157,6 +190,7 @@ fn read_all_pairs(db: &RocksDB, col_families: &Vec<DBCol>) -> DataSizeDistributi
             let column_family = ColumnFamilyCountAndSize {
                 number_of_pairs: column_number_of_pairs,
                 size: column_size,
+                value_size: local_value_sizes.iter().map(|(&size, &count)| size * count).sum(),
             };
             guard.insert(col_family.to_string(), column_family);
         }
@@ -185,8 +219,36 @@ impl AnalyzeDataSizeDistributionCommand {
         let db = open_rocksdb(home, near_store::Mode::ReadOnly)?;
         let column_families = get_column_families(&self.column)?;
         let results = read_all_pairs(&db, &column_families);
-        results.print_results(self.top_k);
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&results.json_report(self.top_k, self.column.as_deref()))?);
+        } else {
+            results.print_results(self.top_k);
+        }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+
+    #[test]
+    fn report_keeps_full_totals_with_deterministic_top_k() {
+        let distribution = DataSizeDistribution::new(vec![(2, 2), (1, 2)], vec![(3, 4)], vec![]);
+        let report = distribution.json_report(1, Some("State"));
+        assert_eq!(report["pairs"], 4);
+        assert_eq!(report["key_bytes"], 6);
+        assert_eq!(report["value_bytes"], 12);
+        assert_eq!(report["key_histogram"], serde_json::json!([{"size_bytes":1,"count":2}]));
+        assert_eq!(report["selected_column"], "State");
+    }
+
+    #[test]
+    fn empty_report_is_valid_json() {
+        let report = DataSizeDistribution::new(vec![], vec![], vec![]).json_report(0, None);
+        assert_eq!(report["pairs"], 0);
+        assert_eq!(report["key_histogram"], serde_json::json!([]));
+        assert!(report["selected_column"].is_null());
     }
 }
