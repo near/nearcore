@@ -264,7 +264,12 @@ impl AggregatedEpochStatsV1 {
         let block_producer_id = epoch_info.sample_block_producer(block_info_height);
         self.version_tracker.insert(block_producer_id, *block_info.latest_protocol_version());
 
-        // Step 4: update proposals
+        // Step 4: update proposals. A later proposal for an account replaces an earlier one,
+        // also inside one block. A block holds two proposals for one account after a shard
+        // split, where both children copy the parent's proposals and shard order decides,
+        // or at a SPICE epoch boundary, where one chunk holds the proposals of several
+        // uncertified chunks oldest first, so the newest wins. Changing this rule changes
+        // EpochInfo, so it needs a protocol version gate.
         for proposal in block_info.proposals_iter() {
             self.all_proposals.insert(proposal.account_id().clone(), proposal);
         }
