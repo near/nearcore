@@ -199,10 +199,9 @@ available to test them.</p>
 <p>The Client is separated from the runtime via a <code>RuntimeAdapter</code> trait for historical reasons.
 In production, it uses <code>NightshadeRuntime</code> which uses real runtime and epoch managers.
 The same should be used in tests.</p>
-<p>Most of the tests in the client work by setting up either a single node (via
-<code>setup_mock()</code>) or multiple nodes (via <code>setup_mock_all_validators()</code>) and then
-launching the nodes and waiting for a particular message to occur, with a
-predefined timeout.</p>
+<p>Most of the tests in the client work by setting up a single node (via
+<code>setup_mock()</code>) and then launching the node and waiting for a particular
+message to occur, with a predefined timeout.</p>
 <p>For the most basic example of using this infrastructure see <code>produce_two_blocks</code>
 in
 <a href="https://github.com/near/nearcore/blob/master/integration-tests/src/tests/client/process_blocks.rs"><code>tests/process_blocks.rs</code></a>.</p>
@@ -211,15 +210,13 @@ in
 whenever the client sends a message. The return value of the callback is sent
 back to the client, which allows for testing relatively complex scenarios. The
 tests generally expect a particular message to occur, in this case, the tests
-expect two blocks to be produced. <code>near_async::shutdown_all_actors();</code> is the way to
-stop the test and mark it as passed.</li>
+expect two blocks to be produced. <code>done_clone.cancel();</code> marks the test as
+passed, and <code>actor_system.stop();</code> stops the actors.</li>
 <li>See <code>near_network::test_utils::wait_or_timeout</code> for how to wait for some condition
 to be true or panic if it doesn't within a certain time.</li>
 </ol>
-<p>For an example of a test that launches multiple nodes, see
-<code>chunks_produced_and_distributed_common</code> in
-<a href="https://github.com/near/nearcore/blob/master/integration-tests/src/tests/client/chunks_management.rs">integration-tests/src/tests/client/chunks_management.rs | Network chunk management test</a>.
-The <code>setup_mock_all_validators</code> function is the key piece of infrastructure here.</p>
+<p>Tests that launch multiple nodes use test-loop; see
+<a href="https://github.com/near/nearcore/blob/master/test-loop-tests/README.md">test-loop-tests/README.md</a>.</p>
 <h2 id="runtime"><a class="header" href="#runtime">Runtime</a></h2>
 <p>Tests for Runtime are listed in
 <a href="https://github.com/near/nearcore/blob/master/integration-tests/src/tests/standard_cases/runtime.rs">tests/test_cases_runtime.rs</a>.</p>
