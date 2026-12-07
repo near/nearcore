@@ -190,6 +190,9 @@ class BlockId(typing.NamedTuple):
 
 class BaseNode(object):
 
+    def __init__(self):
+        self._rpc_sessions = threading.local()
+
     def check_store(self):
         """Only a `LocalNode` checks its store."""
 
@@ -203,8 +206,6 @@ class BaseNode(object):
         request leaves a socket in TIME_WAIT each time, and a test that polls
         fast runs out of local ports.
         """
-        if not hasattr(self, '_rpc_sessions'):
-            self._rpc_sessions = threading.local()
         sessions = self._rpc_sessions.__dict__
         key = (timeout, max_retries)
         if key not in sessions:
@@ -845,6 +846,7 @@ class GCloudNode(BaseNode):
         return instances
 
     def __init__(self, *args, username=None, project=None, ssh_key_path=None):
+        super().__init__()
         self.port = 24567
         self.rpc_port = 3030
         # Everything you need to know about the GCloud instance
