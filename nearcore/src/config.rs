@@ -2433,29 +2433,24 @@ mod tests {
     }
 
     #[test]
-    fn state_requests_reserved_for_validators_unset_by_default() {
-        let json = serde_json::to_value(Config::default()).unwrap();
-        assert_eq!(json.get("state_requests_reserved_for_validators"), None);
-        let config: Config = serde_json::from_value(json).unwrap();
-        assert_eq!(config.state_requests_reserved_for_validators, None);
-    }
-
-    #[test]
     fn state_requests_reserved_for_validators_round_trip() {
-        for reserved in [0, 5] {
+        assert_eq!(Config::default().state_requests_reserved_for_validators, None);
+        for reserved in [None, Some(0), Some(5)] {
             let mut config = Config::default();
-            config.state_requests_reserved_for_validators = Some(reserved);
+            config.state_requests_reserved_for_validators = reserved;
             let json = serde_json::to_value(&config).unwrap();
-            assert_eq!(json["state_requests_reserved_for_validators"], json!(reserved));
+            // An unset value is left out of the file.
+            let want = reserved.map(|reserved| json!(reserved));
+            assert_eq!(json.get("state_requests_reserved_for_validators"), want.as_ref());
             let config: Config = serde_json::from_value(json).unwrap();
-            assert_eq!(config.state_requests_reserved_for_validators, Some(reserved));
+            assert_eq!(config.state_requests_reserved_for_validators, reserved);
         }
     }
 
     #[test]
     fn near_config_passes_state_requests_reserved_for_validators() {
         let genesis = Genesis::test(vec!["test0".parse().unwrap()], 1);
-        for reserved in [None, Some(5)] {
+        for reserved in [None, Some(0), Some(5)] {
             let mut config = Config::default();
             config.state_requests_reserved_for_validators = reserved;
             let signer =

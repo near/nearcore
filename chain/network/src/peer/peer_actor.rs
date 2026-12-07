@@ -1127,8 +1127,13 @@ impl PeerActor {
         let clock = self.clock.clone();
         let network_state = self.network_state.clone();
         let peer_id = conn.peer_info.id.clone();
-        let peer_account_key =
-            conn.owned_account.as_ref().map(|account| account.account_key.clone());
+        // Only direct state requests need the key.
+        let peer_account_key = match &msg {
+            PeerMessage::StateRequestHeader(..) | PeerMessage::StateRequestPart(..) => {
+                conn.owned_account.as_ref().map(|account| account.account_key.clone())
+            }
+            _ => None,
+        };
 
         let mut handle = self.handle.clone();
         self.handle.spawn(

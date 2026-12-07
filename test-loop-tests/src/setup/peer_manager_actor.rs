@@ -981,6 +981,11 @@ fn network_message_to_partial_witness_handler(
     })
 }
 
+/// The class of every state request in the simulated network, which doesn't check who sends a
+/// request. `ClientConfig::test` reserves no admissions for validators, so other requesters lose
+/// nothing.
+const STATE_REQUESTER: StateRequester = StateRequester::Other;
+
 /// Handles state sync network messages: snapshot host advertisements and
 /// state part/header requests. State sync uses routed messages in production
 /// that can traverse multiple hops, so we bypass the peer blocklist via
@@ -1011,12 +1016,10 @@ fn network_message_to_state_sync_handler(
             let senders = shared_state.senders_for_peer_direct(&target_peer_id);
             let responder = shared_state.senders_for_peer_direct(&my_peer_id);
             let response_peer_id = target_peer_id.clone();
-            let request_future =
-                senders.state_request_sender.state_request_header.send_async(StateRequestHeader {
-                    shard_id,
-                    sync_hash,
-                    requester: StateRequester::Other,
-                });
+            let request_future = senders
+                .state_request_sender
+                .state_request_header
+                .send_async(StateRequestHeader { shard_id, sync_hash, requester: STATE_REQUESTER });
 
             future_spawner.spawn("handle StateRequestHeader", async move {
                 let Ok(response) = request_future.await else {
@@ -1047,7 +1050,7 @@ fn network_message_to_state_sync_handler(
                     shard_id,
                     sync_hash,
                     part_idx,
-                    requester: StateRequester::Other,
+                    requester: STATE_REQUESTER,
                 });
 
             future_spawner.spawn("handle StateRequestPart", async move {

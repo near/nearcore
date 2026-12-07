@@ -488,54 +488,61 @@ mod tests {
         }
     }
 
-    #[test]
-    fn actors_share_throttle() {
-        let clock = FakeClock::default();
+    /// Makes actors which share the throttle built from `config`.
+    fn make_actor_fn(
+        clock: &FakeClock,
+        config: &ClientConfig,
+    ) -> impl Fn() -> StateRequestActor + 'static {
         let (chain, epoch_manager, runtime, _) = setup(clock.clock());
-        let make_actor = StateRequestActor::make_actor_fn(
+        StateRequestActor::make_actor_fn(
             clock.clock(),
             runtime,
             epoch_manager,
             *chain.genesis().hash(),
-            &config(1, 2, Some(0)),
-        );
+            config,
+        )
+    }
+
+    /// A header request for a sync hash which the actors don't know, so it fails if admitted.
+    fn header(requester: StateRequester) -> StateRequestHeader {
+        StateRequestHeader { shard_id: ShardId::new(0), sync_hash: unknown_sync_hash(), requester }
+    }
+
+    /// Like `header`, for a part.
+    fn part(requester: StateRequester) -> StateRequestPart {
+        let sync_hash = unknown_sync_hash();
+        StateRequestPart { shard_id: ShardId::new(0), sync_hash, part_idx: 0, requester }
+    }
+
+    fn unknown_sync_hash() -> CryptoHash {
+        CryptoHash::hash_bytes(&[1])
+    }
+
+    #[test]
+    fn actors_share_throttle() {
+        let clock = FakeClock::default();
+        let make_actor = make_actor_fn(&clock, &config(1, 2, Some(0)));
         let mut first = make_actor();
         let mut second = make_actor();
 
-        // Admitted requests fail for their unknown sync hash.
-        let (shard_id, sync_hash) = (ShardId::new(0), CryptoHash::hash_bytes(&[1]));
-        let requester = StateRequester::Other;
-        let header = StateRequestHeader { shard_id, sync_hash, requester };
-        let part = StateRequestPart { shard_id, sync_hash, part_idx: 0, requester };
-        assert_eq!(first.handle(header.clone()), StateRequestResponse::Error);
-        assert_eq!(second.handle(header.clone()), StateRequestResponse::Error);
-        assert_eq!(first.handle(part.clone()), StateRequestResponse::Busy);
-        assert_eq!(second.handle(part.clone()), StateRequestResponse::Busy);
+        let other = StateRequester::Other;
+        assert_eq!(first.handle(header(other)), StateRequestResponse::Error);
+        assert_eq!(second.handle(header(other)), StateRequestResponse::Error);
+        assert_eq!(first.handle(part(other)), StateRequestResponse::Busy);
+        assert_eq!(second.handle(part(other)), StateRequestResponse::Busy);
 
         clock.advance(PERIOD + Duration::nanoseconds(1));
-        assert_eq!(second.handle(part.clone()), StateRequestResponse::Error);
-        assert_eq!(second.handle(part.clone()), StateRequestResponse::Error);
-        assert_eq!(first.handle(part), StateRequestResponse::Busy);
-        assert_eq!(first.handle(header), StateRequestResponse::Busy);
+        assert_eq!(second.handle(part(other)), StateRequestResponse::Error);
+        assert_eq!(second.handle(part(other)), StateRequestResponse::Error);
+        assert_eq!(first.handle(part(other)), StateRequestResponse::Busy);
+        assert_eq!(first.handle(header(other)), StateRequestResponse::Busy);
     }
 
     #[test]
     fn handlers_admit_by_requester() {
         let clock = FakeClock::default();
-        let (chain, epoch_manager, runtime, _) = setup(clock.clock());
-        let make_actor = StateRequestActor::make_actor_fn(
-            clock.clock(),
-            runtime,
-            epoch_manager,
-            *chain.genesis().hash(),
-            &config(2, 1, Some(1)),
-        );
-        let mut actor = make_actor();
+        let mut actor = make_actor_fn(&clock, &config(2, 1, Some(1)))();
 
-        // Admitted requests fail for their unknown sync hash.
-        let (shard_id, sync_hash) = (ShardId::new(0), CryptoHash::hash_bytes(&[1]));
-        let header = |requester| StateRequestHeader { shard_id, sync_hash, requester };
-        let part = |requester| StateRequestPart { shard_id, sync_hash, part_idx: 0, requester };
         assert_eq!(actor.handle(header(StateRequester::Other)), StateRequestResponse::Error);
         assert_eq!(actor.handle(part(StateRequester::Other)), StateRequestResponse::Busy);
         assert_eq!(actor.handle(part(StateRequester::Validator)), StateRequestResponse::Error);
@@ -568,6 +575,14 @@ mod tests {
         // each thread would be 7 per thread, so 28.
         let throttle = StateRequestThrottle::from_config(clock.clock(), &config(30, 4, None));
         assert_eq!((throttle.limit, throttle.reserved_for_validators), (120, 30));
+
+        // The quarter is rounded down.
+        let throttle = StateRequestThrottle::from_config(clock.clock(), &config(7, 1, None));
+        assert_eq!((throttle.limit, throttle.reserved_for_validators), (7, 1));
+
+        // Zero reserves nothing, unlike unset.
+        let throttle = StateRequestThrottle::from_config(clock.clock(), &config(30, 4, Some(0)));
+        assert_eq!((throttle.limit, throttle.reserved_for_validators), (120, 0));
     }
 
     #[test]

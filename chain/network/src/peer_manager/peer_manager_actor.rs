@@ -1,7 +1,6 @@
 use crate::client::{
     ClientSenderForNetwork, SetNetworkInfo, SpiceChunkEndorsementMessage, StateRequestHeader,
     StateRequestPart, StateRequestResponse, StateRequestUpdate, StateRequestUpdateMessage,
-    StateRequester,
 };
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::config;
@@ -1628,10 +1627,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
             .with_label_values::<&str>(&[(&request.body).into()])
             .start_timer();
 
-        let requester = match &request.requester_key {
-            Some(key) if self.state.is_validator_key(key) => StateRequester::Validator,
-            _ => StateRequester::Other,
-        };
+        let requester = request.requester;
         let state = self.state.clone();
         let clock = self.clock.clone();
         let transport = self.transport.clone();

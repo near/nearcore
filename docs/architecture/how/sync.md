@@ -227,7 +227,9 @@ doesn't serve them.
 Some of these admissions are reserved for validators. By default, the reserve
 is a quarter of all the admissions (30 of 120).
 `state_requests_reserved_for_validators` sets it per server thread instead.
-Other requesters can take only the admissions outside the reserve. Validators
+For example, 8 with 4 threads reserves 32 of 120. A value equal to
+`state_requests_per_throttle_period` reserves all the admissions. Other
+requesters can take only the admissions outside the reserve. Validators
 can take any free admission.
 
 A request counts as a validator's only if it arrives directly over Tier 3, and
