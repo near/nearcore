@@ -51,8 +51,8 @@ cargo build -p neard --features=test_features
 ```
 
 Many tests use the `adv_*` RPC methods. They are accepted only when
-`adversarial_mode` in `config.json` is `Rpc`. The default is `None`, or `Rpc` in
-`test_features` builds. Outside of tests, this behavior is malicious. A node with
+`adversarial_mode` in `config.json` is `Rpc`. The default is `None`, and the
+test cluster sets `Rpc` on every node. Outside of tests, this behavior is malicious. A node with
 `adversarial_mode` other than `None` logs an error when it starts, and it does
 not start unless the environment variable `ADVERSARY_CONSENT=1` is set. This
 makes it hard to start such a node by mistake.
@@ -242,7 +242,7 @@ for an example of signing and submitting a transaction.
 Some tests need certain nodes in the cluster to exercise behavior that is
 impossible to be invoked by an honest node. For such tests, we provide the
 `adv_*` RPC methods. They are accepted only when `adversarial_mode` is `Rpc`,
-which is the default in `test_features` builds (see above).
+which the test cluster sets on every node (see above).
 
 It's an advanced feature, and more thorough documentation is a TODO. Most of the
 tests that use these methods are under `{nearcore}/pytest/tests/adversarial`,

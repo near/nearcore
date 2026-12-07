@@ -154,7 +154,7 @@ launching nodes manually.
 To allow testing adversarial behavior, or generally, behaviors that a node should
 not normally exercise, the node has adversarial controls: the `adv_*` RPC
 methods. They work only when `adversarial_mode` in `config.json` is `Rpc`. The
-default is `None`, or `Rpc` in binaries built with `test_features`. A node with
+default is `None`. The python test cluster sets `Rpc` on every node. A node with
 `adversarial_mode` other than `None` logs an error on launch, and it does not
 start unless `ADVERSARY_CONSENT=1` is set.
 

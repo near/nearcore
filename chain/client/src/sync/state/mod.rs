@@ -40,34 +40,14 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio_util::sync::CancellationToken;
 
-/// Number of blocks past epoch_length that triggers stale sync hash detection.
-///
-/// During state sync, if a peer's verified height exceeds the sync hash block's
-/// height + epoch_length + this threshold, the sync hash is stale and the node
-/// restarts from epoch sync.
-///
-/// Must be large enough to account for epoch stretching due to missing blocks
-/// and finality delays. Epoch boundaries require `last_finalized_height + 3
-/// >= estimated_next_epoch_start`, so with sparse block production, epochs
-/// can extend beyond epoch_length. A 100-block threshold is safe because a
-/// false positive would require 100+ blocks without finality — a catastrophic
-/// consensus failure, not normal missing blocks.
-///
-/// Under `test_features`, the threshold is lowered to 5 so tests with
-/// epoch_length=10 can trigger stale sync hash detection without needing
-/// hundreds of blocks.
-#[cfg(not(feature = "test_features"))]
-const STALE_SYNC_HASH_THRESHOLD: u64 = 100;
-#[cfg(feature = "test_features")]
-const STALE_SYNC_HASH_THRESHOLD: u64 = 5;
-
 /// Above the returned height the sync hash is stale: the network has moved past
 /// its epoch and no peer still serves its state parts.
 pub fn sync_hash_stale_above_height(
     sync_hash_height: BlockHeight,
     epoch_length: u64,
+    stale_sync_hash_threshold: u64,
 ) -> BlockHeight {
-    sync_hash_height + epoch_length + STALE_SYNC_HASH_THRESHOLD
+    sync_hash_height + epoch_length + stale_sync_hash_threshold
 }
 
 /// Module that manages state sync. Internally, it spawns multiple tasks to download state sync
@@ -106,6 +86,7 @@ pub struct StateSync {
 
     /// Concurrency limits.
     concurrency_config: SyncConcurrency,
+    stale_sync_hash_threshold: u64,
 }
 
 impl StateSync {
@@ -171,6 +152,7 @@ impl StateSync {
             chain_requests_sender,
             shard_syncs: HashMap::new(),
             concurrency_config: sync_config.concurrency,
+            stale_sync_hash_threshold: sync_config.stale_sync_hash_threshold,
         }
     }
 
@@ -236,7 +218,11 @@ impl StateSync {
         block_header: &BlockHeader,
         verified_highest_height: Option<BlockHeight>,
     ) -> bool {
-        let stale_above = sync_hash_stale_above_height(block_header.height(), chain.epoch_length);
+        let stale_above = sync_hash_stale_above_height(
+            block_header.height(),
+            chain.epoch_length,
+            self.stale_sync_hash_threshold,
+        );
         if verified_highest_height.is_some_and(|height| height > stale_above) {
             tracing::warn!(
                 target: "sync",

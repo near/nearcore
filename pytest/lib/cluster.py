@@ -1097,6 +1097,9 @@ def init_cluster(
     # apply config changes
     for i, node_dir in enumerate(node_dirs):
         apply_genesis_changes(node_dir, genesis_config_changes)
+        # Accept the `adv_*` RPC methods, which `check_store` and the
+        # adversarial tests call.
+        apply_config_changes(node_dir, {'adversarial_mode': 'Rpc'})
         overrides = client_config_changes.get(i,
                                               DEFAULT_CLIENT_CONFIG_OVERRIDES)
         if overrides:
@@ -1193,6 +1196,7 @@ def apply_config_changes(node_dir: str,
     # file.  Those are often Option<T> types which are not stored in JSON file
     # when None.
     allowed_missing_configs = (
+        'adversarial_mode',
         'archive',
         'consensus.block_header_fetch_horizon',
         'consensus.min_block_production_delay',

@@ -481,9 +481,8 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Tests use the `adv_*` RPC methods, so `test_features` builds accept them by default.
 fn default_adversarial_mode() -> AdversarialMode {
-    if cfg!(feature = "test_features") { AdversarialMode::Rpc } else { AdversarialMode::None }
+    AdversarialMode::None
 }
 
 fn is_default_adversarial_mode(mode: &AdversarialMode) -> bool {
@@ -1932,15 +1931,8 @@ mod tests {
 
     #[test]
     fn test_adversarial_mode_config() {
-        let expected_default = if cfg!(feature = "test_features") {
-            AdversarialMode::Rpc
-        } else {
-            AdversarialMode::None
-        };
         let config: Config = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(config.adversarial_mode, expected_default);
-        // The default is not written, so config.json from a `test_features` build does not turn
-        // on adversarial behavior in a release build.
+        assert_eq!(config.adversarial_mode, AdversarialMode::None);
         let value = serde_json::to_value(&config).unwrap();
         assert!(value.get("adversarial_mode").is_none());
 
@@ -1949,7 +1941,7 @@ mod tests {
                 serde_json::from_value(json!({ "adversarial_mode": mode })).unwrap();
             assert_eq!(config.adversarial_mode, mode);
             let value = serde_json::to_value(&config).unwrap();
-            assert_eq!(value.get("adversarial_mode").is_some(), mode != expected_default);
+            assert_eq!(value.get("adversarial_mode").is_some(), mode != AdversarialMode::None);
         }
     }
 
