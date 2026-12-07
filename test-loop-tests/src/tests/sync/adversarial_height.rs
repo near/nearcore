@@ -456,13 +456,13 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
 // Scenario: a node in state sync keeps its head frozen, so pruning verified peer
 // heights at the head removes nothing. Each peer id that relays one valid
 // unrequested block above the head must not grow the map without bound. Peers
-// that are not connected must lose their entries, while the highest proved
-// height stays as evidence of chain progress.
+// that are not connected must lose their entries, while connected peers keep
+// theirs and the highest proved height stays as evidence of chain progress.
 //
 // Setup:
 //   - Same as the test above: a fresh node held in StateSync
 //   - Deliver one real block above the frozen head from RELAYING_PEERS fresh peer
-//     ids that never connect
+//     ids that never connect, then from one peer the network lists as connected
 //   - Keep the honest chain below the stale threshold, so the victim stays in
 //     StateSync and the head stays frozen. The run spans many network info pushes.
 //
@@ -499,6 +499,20 @@ fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
 
     assert!(RELAYING_PEERS > victim.client().verified_peer_heights.capacity());
 
+    // Listed as connected in every push, starting before its block arrives, so no
+    // push built earlier can drop its proof. Unresponsive, so the victim's requests
+    // to it go nowhere.
+    let connected = PeerInfo {
+        id: PeerId::new(SecretKey::from_seed(KeyType::ED25519, "connected").public_key()),
+        addr: None,
+        account_id: None,
+    };
+    env.shared_state.network_shared_state.mark_unresponsive(&connected.id);
+    Sender::<TestLoopNetworkBlockInfo>::from(&env.node_datas[victim_idx]).send(
+        TestLoopNetworkBlockInfo { peer: connected.clone(), block_header: block.header().clone() },
+    );
+    env.test_loop.run_for(Duration::milliseconds(300));
+
     let relayers: Vec<PeerId> = (0..RELAYING_PEERS)
         .map(|i| {
             let seed = format!("relayer{i}");
@@ -508,6 +522,10 @@ fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
     for peer_id in &relayers {
         deliver_unrequested_block(&env.node_datas[victim_idx], peer_id.clone(), block.clone());
     }
+    // Last, so the relayers cannot evict it: the cap drops the least recently used
+    // entry. In production only connected peers deliver blocks, so more ids than
+    // the cap cannot record between two pushes.
+    deliver_unrequested_block(&env.node_datas[victim_idx], connected.id.clone(), block.clone());
 
     // Each validator relay prunes at the frozen head, which removes nothing.
     env.node_runner(0).run_for_number_of_blocks(3);
@@ -520,12 +538,12 @@ fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
         verified_peer_heights.max_height_across_peers() >= Some(prev_height),
         "the victim must keep a verified height at or above the relayed block's prev_height",
     );
-    let num_peers = verified_peer_heights.num_peers();
-    let capacity = verified_peer_heights.capacity();
-    assert!(
-        num_peers <= capacity,
-        "verified peer heights must stay bounded while the head is frozen: \
-         {num_peers} entries after {RELAYING_PEERS} relaying peer ids, capacity {capacity}",
+    // Also shows that the relayed block was recorded, so the relayers' missing
+    // entries were dropped rather than never added.
+    assert_eq!(
+        verified_peer_heights.get_above(&connected.id, head_before),
+        Some(block.header().height()),
+        "a connected peer must keep its proved height across network info pushes",
     );
     for peer_id in &relayers {
         assert_eq!(

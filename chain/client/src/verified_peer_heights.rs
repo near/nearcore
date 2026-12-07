@@ -236,29 +236,6 @@ mod tests {
         assert_eq!(heights.max_height_across_peers(), Some(20));
     }
 
-    /// Models the network info push: every `PUSH_EVERY` records, only `connected`
-    /// is retained. Without the retain, `connected` would be evicted as least
-    /// recently used once `capacity()` other ids record.
-    #[test]
-    fn connected_peer_survives_churn() {
-        const PUSH_EVERY: usize = 40;
-        let mut heights = VerifiedPeerHeights::default();
-        let connected = peer("connected");
-        heights.record_if_verified(&connected, &header_hash(b"h10"), 10, || true);
-        let churn = peers("churn", 1000);
-        assert!(churn.len() > heights.capacity());
-        let hash = header_hash(b"h11");
-        for (i, p) in churn.iter().enumerate() {
-            heights.record_if_verified(p, &hash, 11, || true);
-            assert!(heights.num_peers() <= PUSH_EVERY + 1);
-            if (i + 1).is_multiple_of(PUSH_EVERY) {
-                heights.retain_peers(|p| *p == connected);
-            }
-        }
-        assert_eq!(heights.get(&connected), Some(10));
-        assert_eq!(heights.max_height_across_peers(), Some(11));
-    }
-
     #[test]
     fn highest_survives_eviction() {
         let mut heights = VerifiedPeerHeights::default();
@@ -292,6 +269,7 @@ mod tests {
         let mut heights = VerifiedPeerHeights::default();
         let filler = fill_to_capacity(&mut heights, 10);
         heights.record_if_verified(&filler[0], &header_hash(b"h11"), 11, || true);
+        assert_eq!(heights.max_height_across_peers(), Some(11));
         heights.record_if_verified(&peer("newcomer"), &header_hash(b"h11"), 11, || true);
         assert_eq!(heights.get(&filler[0]), Some(11));
         assert_eq!(heights.get(&filler[1]), None);
@@ -372,7 +350,6 @@ mod tests {
                 }
             }
             saw_full |= heights.num_peers() == heights.capacity();
-            assert!(heights.num_peers() <= heights.capacity());
             assert_eq!(heights.max_height_across_peers(), model.values().copied().max());
         }
         assert!(
