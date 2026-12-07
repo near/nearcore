@@ -1290,7 +1290,7 @@ fn test_epoch_info_aggregator_overwrites_latest_version_and_proposal() {
 #[test]
 fn test_epoch_info_aggregator_keeps_last_proposal_in_block() {
     // Setup: one validator, and a block whose proposals hold two stakes for one account.
-    // Production blocks carry this after a shard split or at a SPICE epoch boundary.
+    // SPICE blocks carry this at an epoch boundary.
     let stake_amount = Balance::from_yoctonear(1_000_000);
     let validators = vec![("test0".parse().unwrap(), stake_amount)];
     let mut em = setup_default_epoch_manager(validators, 100, 1, 1, 90, 60);
