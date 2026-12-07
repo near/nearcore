@@ -1,3 +1,4 @@
+use crate::setup::env::TestLoopEnv;
 use crate::setup::peer_manager_actor::{HandlerResult, Outgoing};
 use crate::setup::state::{NodeExecutionData, SharedState};
 use crate::utils::node::TestLoopNode;
@@ -10,6 +11,7 @@ use near_client::QueryError;
 use near_network::client::{BlockHeadersRequest, BlockHeadersResponse};
 use near_network::types::{NetworkRequests, NetworkResponses};
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
+use near_primitives::hash::CryptoHash;
 use near_primitives::types::AccountId;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -208,4 +210,21 @@ pub fn throttle_header_sync(
         });
         HandlerResult::Handled(NetworkResponses::NoResponse)
     });
+}
+
+/// Runs node 0 until its head's epoch has a sync hash, and returns it. Waits past the genesis
+/// epoch, so lookups by the sync block's epoch use a real epoch id.
+pub fn await_sync_hash(env: &mut TestLoopEnv) -> CryptoHash {
+    env.node_runner(0).run_until(
+        |node| {
+            let tip = node.head();
+            if tip.epoch_id == Default::default() {
+                return false;
+            }
+            node.client().chain.get_sync_hash(&tip.last_block_hash).unwrap().is_some()
+        },
+        Duration::seconds(20),
+    );
+    let node = env.node(0);
+    node.client().chain.get_sync_hash(&node.head().last_block_hash).unwrap().unwrap()
 }
