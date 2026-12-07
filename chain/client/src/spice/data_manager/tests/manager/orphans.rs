@@ -106,20 +106,21 @@ fn parts_for_an_unknown_block_are_decoded_once_it_is_processed() {
     assert_eq!(output.decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
-/// Parts for an unknown block are checked against the header head's epochs as stored when they
-/// arrive, and again against their block's epoch at its trigger.
+/// Parts for an unknown block are parked by the producers of the header head's epochs, and
+/// handed over at the trigger only from the producers of their block's epoch.
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn parked_parts_signed_with_a_key_not_valid_for_their_block_are_dropped() {
+fn parked_parts_from_a_sender_not_producing_the_item_in_its_blocks_epoch_are_dropped_at_hand_over()
+{
     let (mut chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain).manager;
-    let signer = other_key_signer(&producers()[0]);
-    move_header_head_to_epoch_with_key(&chain, &signer);
+    let sender = shard_producers(1)[0].clone();
+    move_header_head_to_epoch_where_producing_shard_0(&chain, &sender);
     let block = build_block_at(&chain, &blocks[0], 2);
     let id = receipt_id(&block, 0, 1);
     let (commitment, mut parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
     parts.truncate(DATA_PARTS);
-    let result = manager.on_parts_received(signed_by(&signer, &id, &commitment, parts.clone()));
+    let result = manager.receive_from(&sender, &id, &commitment, parts.clone());
     assert_matches!(result, Ok(PartsOutcome::Collecting));
 
     process_block_sync(
@@ -134,26 +135,6 @@ fn parked_parts_signed_with_a_key_not_valid_for_their_block_are_dropped() {
     assert_eq!(output.decoded, vec![]);
     let result = manager.receive_from(&producers()[0], &id, &commitment, parts);
     assert_matches!(result, Ok(PartsOutcome::Decoded(_)));
-}
-
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn parts_for_a_block_with_a_known_header_are_checked_against_its_epoch() {
-    let (chain, blocks) = chain_with_blocks(1);
-    let mut manager = TestManager::new(&chain).manager;
-    let producer = &producers()[0];
-    let signer = other_key_signer(producer);
-    move_header_head_to_epoch_with_key(&chain, &signer);
-    let id = receipt_id(&blocks[0], 0, 1);
-    let (commitment, mut parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
-    parts.truncate(DATA_PARTS);
-
-    let result = manager.on_parts_received(signed_by(&signer, &id, &commitment, parts.clone()));
-    assert_matches!(result, Err(SenderFault::InvalidSignature));
-    let result = manager.receive_from(producer, &id, &commitment, parts);
-    assert_matches!(result, Ok(PartsOutcome::Collecting));
-    let output = manager.on_block_processed(blocks[0].hash(), Clock::real().now());
-    assert_eq!(output.decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
 #[test]
@@ -190,19 +171,6 @@ fn a_parked_receipt_proof_into_an_unknown_shard_is_not_wanted_when_its_block_is_
 
     assert_eq!(output.decoded, vec![]);
     let result = manager.receive_from(sender, &id, &commitment, parts);
-    assert_matches!(result, Ok(PartsOutcome::NotWanted));
-}
-
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn an_empty_message_is_not_parked() {
-    let (chain, blocks) = chain_with_blocks(1);
-    let mut manager = TestManager::new(&chain).manager;
-    let (commitment, _) = encode_to_wire(&encoder(), &receipt_data(0, 1));
-    let id = receipt_id(&blocks[0], 0, 1);
-
-    let result = manager.receive_from(&producers()[0], &id, &commitment, vec![]);
-
     assert_matches!(result, Ok(PartsOutcome::NotWanted));
 }
 
@@ -492,10 +460,14 @@ fn parts_for_unknown_block_are_not_wanted_while_final_head_is_unreadable() {
     assert_matches!(result, Ok(PartsOutcome::NotWanted));
 }
 
-/// Moves the stored header head into a new epoch in which the validator of `signer` holds its key.
-fn move_header_head_to_epoch_with_key(chain: &Chain, signer: &ValidatorSigner) {
-    let epoch_id = EpochId(hash(b"rotated"));
-    store_epoch_with_key(chain, &epoch_id, signer);
+/// Moves the stored header head into a new epoch in which `producer` also produces shard 0.
+fn move_header_head_to_epoch_where_producing_shard_0(chain: &Chain, producer: &AccountId) {
+    let epoch_id = EpochId(hash(b"reassigned"));
+    let shard_index = info_shard_index(chain, 0);
+    store_epoch(chain, &epoch_id, |info| {
+        let index = info.validator_to_index[producer];
+        info.chunk_producers_settlement[shard_index].push(index);
+    });
     let mut header_head = Tip::from_header(
         &chain.get_block_header(&chain.header_head().unwrap().last_block_hash).unwrap(),
     );
@@ -504,4 +476,18 @@ fn move_header_head_to_epoch_with_key(chain: &Chain, signer: &ValidatorSigner) {
     let mut store_update = chain.chain_store.store().store_update();
     store_update.chain_store_update().set_header_head(&header_head);
     store_update.commit();
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_sender_not_producing_the_item_cannot_park_parts_for_an_unknown_block() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let mut manager = TestManager::new(&chain).manager;
+    let block = build_block_at(&chain, &blocks[0], 2);
+    let id = receipt_id(&block, 0, 1);
+    let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
+
+    let result = manager.receive_from(&shard_producers(1)[0], &id, &commitment, parts);
+
+    assert_matches!(result, Ok(PartsOutcome::NotWanted));
 }

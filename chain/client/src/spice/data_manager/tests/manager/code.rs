@@ -1,7 +1,8 @@
 use super::witnesses::validator_manager;
 use super::*;
+use crate::spice::data_manager::code_chunks::MAX_BLOCKS_WITH_PARKED_ACCESSES;
 use near_primitives::hash::hash;
-use near_primitives::spice::partial_data::SpiceDataBody;
+use near_primitives::spice::partial_data::{SpiceDataBody, testonly_create_spice_partial_data};
 use near_primitives::stateless_validation::contract_distribution::{
     CodeBytes, CodeHash, SpiceChunkContractAccesses,
 };
@@ -39,8 +40,24 @@ fn accesses_from(sender: &AccountId, chunk: &SpiceChunkId) -> SpiceChunkContract
 }
 
 impl TestManager {
+    /// `accesses` checked by the wire module of this node.
+    fn verify_accesses(
+        &self,
+        accesses: SpiceChunkContractAccesses,
+    ) -> Result<Authenticated<ContractAccesses>, WireError> {
+        wire(&self.manager.chain_store, &self.manager.epoch_manager)
+            .verify_contract_accesses(accesses)
+    }
+
     fn send_accesses(&mut self, accesses: SpiceChunkContractAccesses) -> Vec<PullRequest> {
-        self.manager.on_contract_accesses(accesses, self.clock.now())
+        let accesses = self.verify_accesses(accesses).expect("the test accesses are signed");
+        self.manager.on_contract_accesses(accesses, self.clock.now()).pull_requests
+    }
+
+    /// The accesses released for the chunks of `block`, processed now.
+    fn producer_accesses_on_processed(&mut self, block: &Block) -> Vec<AccountId> {
+        let output = self.manager.on_block_processed(block.hash(), self.clock.now());
+        output.producer_accesses.iter().map(|accesses| accesses.sender().clone()).collect()
     }
 
     /// The pulls of `holders`' contract accesses for `chunk`, then of the chunk's need for the
@@ -153,7 +170,7 @@ fn a_code_need_with_no_holder_pulls_nothing_until_an_accesses_message_adds_one()
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn accesses_for_a_block_not_known_yet_make_a_holder_once_the_chunks_need_arrives() {
+fn accesses_for_a_block_not_known_yet_are_released_and_make_a_holder_once_it_is_processed() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
     let last = blocks.last().unwrap();
@@ -164,19 +181,74 @@ fn accesses_for_a_block_not_known_yet_make_a_holder_once_the_chunks_need_arrives
     assert!(manager.send_accesses(accesses_from(&holder, &needing)).is_empty());
     process_block_sync(
         &mut chain,
-        unknown.into(),
+        unknown.clone().into(),
         Provenance::PRODUCED,
         &mut BlockProcessingArtifact::default(),
     )
     .unwrap();
-    let pulls = code_pulls(manager.need_code(&needing, &[]));
 
+    assert_eq!(manager.producer_accesses_on_processed(&unknown), vec![holder.clone()]);
+    let pulls = code_pulls(manager.need_code(&needing, &[]));
     assert_eq!(pulls, BTreeMap::from([(holder, needing)]));
+}
+
+/// A block whose chunks' accesses are parked, and the accesses of `sender` for chunks of
+/// `MAX_BLOCKS_WITH_PARKED_ACCESSES` blocks that never arrive.
+fn park_then_flood(
+    manager: &mut TestManager,
+    chain: &mut Chain,
+    blocks: &[Arc<Block>],
+    holder: &AccountId,
+    flooder: &AccountId,
+) -> Arc<Block> {
+    let last = blocks.last().unwrap();
+    let unknown = build_block_at(chain, last, last.header().height() + 1);
+    manager.send_accesses(accesses_from(holder, &chunk(&unknown, 0)));
+    for i in 0..MAX_BLOCKS_WITH_PARKED_ACCESSES as u64 {
+        let never_arrives =
+            SpiceChunkId { block_hash: hash(&i.to_le_bytes()), shard_id: ShardId::new(0) };
+        manager.send_accesses(accesses_from(flooder, &never_arrives));
+    }
+    process_block_sync(
+        chain,
+        unknown.clone().into(),
+        Provenance::PRODUCED,
+        &mut BlockProcessingArtifact::default(),
+    )
+    .unwrap();
+    unknown
 }
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn accesses_signed_with_a_key_other_than_the_producers_make_no_holder() {
+fn accesses_from_a_validator_not_producing_the_shard_are_not_parked_and_evict_nothing() {
+    let (mut chain, blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let holder = shard_producer(0, 1);
+    let other_shards_producer = shard_producer(1, 0);
+
+    let unknown =
+        park_then_flood(&mut manager, &mut chain, &blocks, &holder, &other_shards_producer);
+
+    assert_eq!(manager.producer_accesses_on_processed(&unknown), vec![holder]);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_producer_naming_blocks_that_never_arrive_cannot_park_past_the_block_cap() {
+    let (mut chain, blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let holder = shard_producer(0, 1);
+    let flooder = shard_producer(0, 2);
+
+    let unknown = park_then_flood(&mut manager, &mut chain, &blocks, &holder, &flooder);
+
+    assert!(manager.producer_accesses_on_processed(&unknown).is_empty());
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn accesses_signed_with_a_key_other_than_the_producers_are_rejected_and_make_no_holder() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
     let needing = chunk(&blocks[0], 0);
@@ -187,7 +259,10 @@ fn accesses_signed_with_a_key_other_than_the_producers_make_no_holder() {
         &other_key_signer(&producer),
     );
 
-    assert!(manager.send_accesses(forged).is_empty());
+    assert_matches!(
+        manager.verify_accesses(forged),
+        Err(WireError::Rejected(Rejected::InvalidSignature))
+    );
     assert!(manager.need_code(&needing, &[]).is_empty());
 }
 
@@ -200,14 +275,14 @@ fn code_hashing_to_its_id_is_delivered_and_a_later_copy_is_not_wanted() {
     let needing = chunk(&blocks[0], 0);
     let _ = manager.need_code(&needing, &[&holder]);
 
-    let result = manager.manager.on_parts_received(blob_from(&holder, &needing, CODE));
+    let result = manager.manager.receive(blob_from(&holder, &needing, CODE));
 
     assert_matches!(
         result,
         Ok(PartsOutcome::Decoded(Decoded::ContractCode(hash, CodeBytes(bytes))))
             if hash == code_hash() && &*bytes == CODE
     );
-    let late = manager.manager.on_parts_received(blob_from(&holder, &needing, CODE));
+    let late = manager.manager.receive(blob_from(&holder, &needing, CODE));
     assert_matches!(late, Ok(PartsOutcome::NotWanted));
 }
 
@@ -221,7 +296,7 @@ fn bytes_not_hashing_to_the_id_are_bad_code_bytes_and_the_next_pull_skips_their_
     let _ = manager.need_code(&needing, &[&liar]);
     let _ = manager.need_code(&needing, &[&honest]);
 
-    let result = manager.manager.on_parts_received(blob_from(&liar, &needing, b"other bytes"));
+    let result = manager.manager.receive(blob_from(&liar, &needing, b"other bytes"));
 
     assert_matches!(result, Err(SenderFault::BadCodeBytes));
     let item = manager.code_item(&code_id());
@@ -235,7 +310,7 @@ fn bytes_not_hashing_to_the_id_are_bad_code_bytes_and_the_next_pull_skips_their_
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn an_oversized_blob_naming_a_holder_is_not_wanted_and_blames_no_one() {
+fn an_oversized_blob_is_rejected_before_its_signature_and_blames_no_one() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
     let holder = shard_producer(0, 1);
@@ -253,9 +328,12 @@ fn an_oversized_blob_naming_a_holder_is_not_wanted_and_blames_no_one() {
         &other_key_signer(&holder),
     );
 
-    assert_matches!(manager.manager.on_parts_received(forged), Ok(PartsOutcome::NotWanted));
+    assert_matches!(
+        manager.manager.verify(forged),
+        Err(PartialDataError::Rejected(Rejected::SizeOutOfBounds))
+    );
     assert!(manager.code_item(&code_id()).bad_senders().is_empty());
-    let delivered = manager.manager.on_parts_received(blob_from(&holder, &needing, CODE));
+    let delivered = manager.manager.receive(blob_from(&holder, &needing, CODE));
     assert_matches!(delivered, Ok(PartsOutcome::Decoded(_)));
 }
 
@@ -275,15 +353,18 @@ fn a_blob_with_a_bad_signature_blames_no_one_and_the_holders_code_is_still_deliv
     let body = SpiceDataBody::Blob { bytes: b"other bytes".as_slice().into() };
     let forged = SpicePartialData::new(id, body, &other_key_signer(&holder));
 
-    assert_matches!(manager.manager.on_parts_received(forged), Err(SenderFault::InvalidSignature));
+    assert_matches!(
+        manager.manager.verify(forged),
+        Err(PartialDataError::Rejected(Rejected::InvalidSignature))
+    );
     assert!(manager.code_item(&code_id()).bad_senders().is_empty());
-    let delivered = manager.manager.on_parts_received(blob_from(&holder, &needing, CODE));
+    let delivered = manager.manager.receive(blob_from(&holder, &needing, CODE));
     assert_matches!(delivered, Ok(PartsOutcome::Decoded(_)));
 }
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn a_blob_under_a_coded_id_or_parts_under_a_code_id_is_a_kind_mismatch() {
+fn parts_signed_under_a_code_id_are_a_kind_mismatch_of_the_signer() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
     let holder = shard_producer(0, 1);
@@ -301,22 +382,48 @@ fn a_blob_under_a_coded_id_or_parts_under_a_code_id_is_a_kind_mismatch() {
         &create_test_signer(holder.as_str()),
     );
 
-    assert_matches!(manager.manager.on_parts_received(coded), Err(SenderFault::KindMismatch));
+    assert_matches!(
+        manager.manager.verify(coded),
+        Err(PartialDataError::SenderFault(SenderFault::KindMismatch))
+    );
     assert!(manager.code_item(&code_id()).bad_senders().is_empty());
 }
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn a_blob_from_a_sender_not_producing_the_named_chunk_is_not_wanted() {
+fn a_relay_cannot_pass_a_signed_blob_off_as_parts_with_the_same_hash() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let manager = TestManager::new(&chain);
+    let holder = shard_producer(0, 1);
+    let needing = chunk(&blocks[0], 0);
+    let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
+    // Blob bytes that are also a coded body, so both bodies hash the same.
+    let bytes = borsh::to_vec(&(&commitment, &parts[..1].to_vec())).unwrap();
+    let blob = blob_from(&holder, &needing, &bytes);
+    let swapped = testonly_create_spice_partial_data(
+        blob.id().clone(),
+        SpiceDataBody::Coded { commitment, parts: parts[..1].to_vec() },
+        blob.signature().clone(),
+        holder,
+    );
+
+    assert_matches!(
+        manager.manager.verify(swapped),
+        Err(PartialDataError::Rejected(Rejected::InvalidSignature))
+    );
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_blob_from_a_sender_not_producing_the_named_chunk_is_blamed() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
     let needing = chunk(&blocks[0], 0);
     let _ = manager.need_code(&needing, &[&shard_producer(0, 1)]);
 
-    let result =
-        manager.manager.on_parts_received(blob_from(&shard_producer(1, 1), &needing, CODE));
+    let result = manager.manager.receive(blob_from(&shard_producer(1, 1), &needing, CODE));
 
-    assert_matches!(result, Ok(PartsOutcome::NotWanted));
+    assert_matches!(result, Err(SenderFault::NotAProducer));
     assert!(manager.is_tracking(&code_id()));
 }
 
@@ -330,11 +437,11 @@ fn a_blob_naming_a_shard_outside_the_epoch_layout_is_not_wanted_and_blames_no_on
     let _ = manager.need_code(&needing, &[&holder]);
     let outside_layout = chunk(&blocks[0], 42);
 
-    let result = manager.manager.on_parts_received(blob_from(&holder, &outside_layout, CODE));
+    let result = manager.manager.receive(blob_from(&holder, &outside_layout, CODE));
 
     assert_matches!(result, Ok(PartsOutcome::NotWanted));
     assert!(manager.code_item(&code_id()).bad_senders().is_empty());
-    let delivered = manager.manager.on_parts_received(blob_from(&holder, &needing, CODE));
+    let delivered = manager.manager.receive(blob_from(&holder, &needing, CODE));
     assert_matches!(delivered, Ok(PartsOutcome::Decoded(_)));
 }
 
@@ -441,7 +548,7 @@ fn a_pull_to_a_holder_on_another_shard_than_the_anchor_claims_the_holders_chunk(
     let pulls = code_pulls(manager.need_code(&higher, &[]));
 
     assert_eq!(pulls, BTreeMap::from([(lower_holder.clone(), lower.clone())]));
-    let answer = manager.manager.on_parts_received(blob_from(&lower_holder, &lower, CODE));
+    let answer = manager.manager.receive(blob_from(&lower_holder, &lower, CODE));
     assert_matches!(answer, Ok(PartsOutcome::Decoded(_)));
 }
 
@@ -513,7 +620,7 @@ fn code_from_a_producer_not_known_as_a_holder_is_delivered() {
     let needing = chunk(&blocks[0], 0);
     let _ = manager.need_code(&needing, &[&holder]);
 
-    let result = manager.manager.on_parts_received(blob_from(&other, &needing, CODE));
+    let result = manager.manager.receive(blob_from(&other, &needing, CODE));
 
     assert_matches!(result, Ok(PartsOutcome::Decoded(Decoded::ContractCode(hash, _))) if hash == code_hash());
     manager.assert_forgotten(&code_id());

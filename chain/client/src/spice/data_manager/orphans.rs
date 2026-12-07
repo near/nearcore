@@ -1,4 +1,3 @@
-use super::sender::AuthenticatedSender;
 use super::{
     CodedId, DATA_PARTS_RATIO, DataId, Decoded, MAX_MERKLE_PROOF_ITEMS, PartsOutcome, SenderFault,
     SpiceDataManager, producers_in_epoch, witness,
@@ -6,16 +5,11 @@ use super::{
 use bytesize::ByteSize;
 use itertools::Itertools as _;
 use near_chain::Error;
-use near_crypto::PublicKey;
 use near_primitives::block_header::BlockHeader;
-use near_primitives::errors::EpochError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::MerklePathItem;
 use near_primitives::reed_solomon::{reed_solomon_num_data_parts, reed_solomon_part_length};
-use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataPart, SpicePartialData, SpiceVerifiedCodedData,
-    SpiceVerifiedPartialData,
-};
+use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
 use near_primitives::types::{AccountId, BlockHeight, EpochId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
@@ -39,7 +33,7 @@ pub(super) const PARKED_BLOCK_MAX_AGE: BlockHeight = 256;
 /// Parts received for an untracked item.
 #[derive(Debug)]
 pub(super) struct ParkedParts {
-    sender: AuthenticatedSender,
+    sender: AccountId,
     commitment: SpiceDataCommitment,
     parts: Vec<SpiceDataPart>,
 }
@@ -52,7 +46,7 @@ impl ParkedParts {
 
     #[cfg(test)]
     pub(super) fn new(
-        sender: AuthenticatedSender,
+        sender: AccountId,
         commitment: SpiceDataCommitment,
         parts: Vec<SpiceDataPart>,
     ) -> Self {
@@ -68,12 +62,6 @@ impl ParkedParts {
         });
         bytes.max(PARKED_MESSAGE_CHARGE)
     }
-}
-
-/// The keys a producer of a parked item may sign it with, and the bytes it may park.
-struct ParkingRights {
-    keys: Vec<PublicKey>,
-    budget: u64,
 }
 
 /// Outcome of parking a message.
@@ -124,7 +112,7 @@ impl OrphanPool {
         node_final_height: BlockHeight,
     ) -> ParkOutcome {
         let block_hash = *id.block_hash();
-        let key = (parked.sender.account_id().clone(), parked.commitment.clone());
+        let key = (parked.sender.clone(), parked.commitment.clone());
         let mut seen = self
             .blocks
             .get(&block_hash)
@@ -136,13 +124,13 @@ impl OrphanPool {
         if parked.parts.is_empty() {
             return ParkOutcome::AlreadyParked;
         }
-        let charged = self.charged.get(parked.sender.account_id()).copied().unwrap_or(0);
+        let charged = self.charged.get(&parked.sender).copied().unwrap_or(0);
         let Some(new_charge) =
             charged.checked_add(parked.charge()).filter(|charge| *charge <= budget)
         else {
             return ParkOutcome::SenderOverCap;
         };
-        self.charged.insert(parked.sender.account_id().clone(), new_charge);
+        self.charged.insert(parked.sender.clone(), new_charge);
         let block = self.blocks.entry(block_hash).or_insert_with(|| {
             self.by_parked_at.entry(node_final_height).or_default().insert(block_hash);
             ParkedBlock { parked_at: node_final_height, items: HashMap::new() }
@@ -204,7 +192,7 @@ impl OrphanPool {
     }
 
     fn refund(&mut self, parked: &ParkedParts) {
-        let account_id = parked.sender.account_id();
+        let account_id = &parked.sender;
         let charged = self.charged.get_mut(account_id).expect("a parked sender should be charged");
         *charged -= parked.charge();
         if *charged == 0 {
@@ -240,7 +228,7 @@ impl SpiceDataManager {
         for ParkedParts { sender, commitment, parts, .. } in self.orphans.take(id) {
             let item =
                 self.items.coded(id).expect("parked parts are handed only to a tracked item");
-            let producer_index = self.producer_signed_by(item, &sender);
+            let producer_index = item.producer_index(&sender).ok_or(SenderFault::NotAProducer);
             let result =
                 producer_index.and_then(|index| self.add_parts(id, index, &commitment, parts));
             match result {
@@ -258,12 +246,14 @@ impl SpiceDataManager {
         decoded
     }
 
-    /// Parks parts for an untracked item: of a block not processed yet, or of a processed block
-    /// while this node may still track the item.
+    /// Parks parts `sender` sent for an untracked item: of a block not processed yet, or of a
+    /// processed block while this node may still track the item.
     pub(super) fn handle_untracked_item(
         &mut self,
         id: CodedId,
-        data: SpicePartialData,
+        sender: AccountId,
+        commitment: SpiceDataCommitment,
+        parts: Vec<SpiceDataPart>,
     ) -> Result<PartsOutcome, SenderFault> {
         if self.processed_blocks.contains_key(id.block_hash()) {
             match self.may_still_be_tracked(&id) {
@@ -283,34 +273,23 @@ impl SpiceDataManager {
             return Ok(PartsOutcome::NotWanted);
         }
         let block_epochs = match &header {
-            Some(header) => vec![(*header.epoch_id(), *header.next_epoch_id())],
+            Some(header) => vec![*header.epoch_id()],
             None => {
                 let header_head =
                     self.chain_store.header_head().expect("header head should be stored");
-                // The epoch after the next is not known yet, so a block in the next epoch takes
-                // the next epoch's keys only.
-                vec![
-                    (header_head.epoch_id, header_head.next_epoch_id),
-                    (header_head.next_epoch_id, header_head.next_epoch_id),
-                ]
+                vec![header_head.epoch_id, header_head.next_epoch_id]
             }
         };
-        let rights = match self.parking_rights(&id, data.sender(), &block_epochs) {
-            Ok(rights) => rights,
+        let budget = match self.parking_budget(&id, &sender, &block_epochs) {
+            Ok(budget) => budget,
             // The block's epoch data may not be stored yet, as during epoch sync, or at all.
             Err(err) => {
                 tracing::debug!(target: "spice_data_distribution", ?err, block_hash = %id.block_hash(), "epoch data of a block is unreadable; dropping its parts");
                 return Ok(PartsOutcome::NotWanted);
             }
         };
-        let Some(ParkingRights { keys, budget }) = rights else {
+        let Some(budget) = budget else {
             return Ok(PartsOutcome::NotWanted);
-        };
-        let (sender, verified) = AuthenticatedSender::verify(data, &keys)?;
-        let SpiceVerifiedPartialData::Coded(SpiceVerifiedCodedData { commitment, parts, .. }) =
-            verified
-        else {
-            unreachable!("a coded id verifies only with a coded body");
         };
         // A block off the canonical chain at or below the final head is never processed.
         if header
@@ -333,45 +312,28 @@ impl SpiceDataManager {
         }
     }
 
-    /// What `sender` may park for `id` if it produces `id` for a block in one of `block_epochs`,
-    /// each a block's epoch and the next; `None` if it produces `id` in none. An epoch whose
-    /// layout lacks the item's shard adds nothing.
-    fn parking_rights(
+    /// The bytes `sender` may park for `id` if it produces `id` for a block of one of
+    /// `block_epochs`; `None` if it produces `id` in none. An epoch whose layout lacks the item's
+    /// shard adds nothing.
+    fn parking_budget(
         &self,
         id: &CodedId,
         sender: &AccountId,
-        block_epochs: &[(EpochId, EpochId)],
-    ) -> Result<Option<ParkingRights>, Error> {
+        block_epochs: &[EpochId],
+    ) -> Result<Option<u64>, Error> {
         let source_shard = id.producing_chunk().shard_id;
-        let mut keys = Vec::new();
-        let mut budget = 0;
-        for (epoch_id, next_epoch_id) in block_epochs {
-            // The validator lookup comes first, so a non-validator costs no producer list.
-            let sender_keys = match self.epoch_manager.get_validator_signing_keys(
-                epoch_id,
-                next_epoch_id,
-                sender,
-            ) {
-                Ok(sender_keys) => sender_keys,
-                Err(EpochError::NotAValidator(..)) => continue,
-                Err(err) => return Err(err.into()),
-            };
+        let mut budget = None;
+        for epoch_id in block_epochs {
             let shard_layout = self.epoch_manager.get_shard_layout(epoch_id)?;
             if !shard_layout.shard_ids().contains(&source_shard) {
                 continue;
             }
             let epoch_info = self.epoch_manager.get_epoch_info(epoch_id)?;
             let producers = producers_in_epoch(&epoch_info, &shard_layout, id.producing_chunk())?;
-            if !producers.contains(sender) {
-                continue;
-            }
-            budget = budget.max(sender_budget(producers.len()));
-            for key in sender_keys {
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
+            if producers.contains(sender) {
+                budget = budget.max(Some(sender_budget(producers.len())));
             }
         }
-        Ok((!keys.is_empty()).then_some(ParkingRights { keys, budget }))
+        Ok(budget)
     }
 }

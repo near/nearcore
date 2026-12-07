@@ -2,7 +2,6 @@ use super::*;
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_parameters::RuntimeConfigStore;
 use near_primitives::hash::hash;
-use near_primitives::spice::partial_data::SpiceDataBody;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::utils::get_contract_accesses_key;
 use near_primitives::version::PROTOCOL_VERSION;
@@ -48,16 +47,7 @@ fn store_code(chain: &Chain, chunk: &SpiceChunkId, accessed: &[&[u8]], in_trie: 
 
 /// The item of a request for `ordinals` of the code of `code_hash`, claiming `chunk`.
 fn code_item(chunk: &SpiceChunkId, code_hash: CodeHash, ordinals: BTreeSet<u64>) -> RequestedItem {
-    let id = SpiceDataIdentifier::ContractCode {
-        block_hash: chunk.block_hash,
-        shard_id: chunk.shard_id,
-        code_hash,
-    };
-    let (_requester, mut items) =
-        CheckedDataRequest::new([(id, ordinals)].into(), Requester::Verified(validator()))
-            .expect("the request is within the limits")
-            .into_parts();
-    items.remove(0)
+    RequestedItem::new(RequestedId::ContractCode { code_hash, chunk: chunk.clone() }, ordinals)
 }
 
 fn serve_code(
@@ -84,7 +74,7 @@ fn a_verified_requester_gets_accessed_code_twice_and_then_nothing() {
     for served in 1..=2 {
         assert_matches!(
             serve_code(&mut server, &requester, &chunk, CODE),
-            Ok(ServeOutcome::Served(SpiceDataBody::Blob { bytes })) if &*bytes == CODE
+            Ok(ServeOutcome::Served(ServedBody::Blob { bytes })) if &*bytes == CODE
         );
         let charged = server.served_bytes().served(height, &id, &validator());
         assert_eq!(charged, Some(served * CODE.len() as u64), "the cap is the code twice");

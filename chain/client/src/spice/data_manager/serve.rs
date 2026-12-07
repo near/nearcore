@@ -8,7 +8,7 @@ use itertools::Itertools as _;
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::reed_solomon::ReedSolomonEncoderCache;
-use near_primitives::spice::partial_data::{SpiceDataBody, SpiceDataCommitment, SpiceDataPart};
+use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
 use near_primitives::types::AccountId;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::HashSet;
@@ -22,13 +22,22 @@ pub(crate) struct Push {
     pub(crate) part: SpiceDataPart,
 }
 
+/// The data served for one requested item.
+#[derive(Debug)]
+pub(crate) enum ServedBody {
+    /// The requested parts of the data encoded under `commitment`.
+    Coded { commitment: SpiceDataCommitment, parts: Vec<SpiceDataPart> },
+    /// Contract code.
+    Blob { bytes: Box<[u8]> },
+}
+
 /// Outcome of serving one well-formed requested item.
 /// An honest requester can get any of these.
 #[must_use]
 #[derive(Debug)]
 pub(crate) enum ServeOutcome {
     /// The requested parts, or the whole blob.
-    Served(SpiceDataBody),
+    Served(ServedBody),
     /// This node has not stored the item's data.
     NotStored,
     /// This node does not serve the item to the requester: contract code to an unverified
@@ -199,7 +208,7 @@ impl SpiceDataServer {
                     length,
                     lowest_uncertified,
                 );
-                return Ok(ServeOutcome::Served(SpiceDataBody::Blob { bytes: bytes.into() }));
+                return Ok(ServeOutcome::Served(ServedBody::Blob { bytes: bytes.into() }));
             }
         };
         let Some(data) = self.policies.stored_data(coded_id) else {
@@ -221,7 +230,7 @@ impl SpiceDataServer {
                 lowest_uncertified,
             );
         }
-        Ok(ServeOutcome::Served(SpiceDataBody::Coded { commitment, parts }))
+        Ok(ServeOutcome::Served(ServedBody::Coded { commitment, parts }))
     }
 
     #[cfg(test)]

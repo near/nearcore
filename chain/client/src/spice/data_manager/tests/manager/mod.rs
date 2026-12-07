@@ -56,7 +56,19 @@ impl SpiceDataManager {
         parts: Vec<SpiceDataPart>,
     ) -> Result<PartsOutcome, SenderFault> {
         let signer = create_test_signer(sender.as_str());
-        self.on_parts_received(signed_by(&signer, id, commitment, parts))
+        self.receive(signed_by(&signer, id, commitment, parts))
+    }
+
+    /// `parts` for `id`, signed by `sender`'s test signer, as the wire module checks them.
+    fn verify_from(
+        &self,
+        sender: &AccountId,
+        id: &DataId,
+        commitment: &SpiceDataCommitment,
+        parts: Vec<SpiceDataPart>,
+    ) -> Result<Authenticated<ReceivedData>, PartialDataError> {
+        let signer = create_test_signer(sender.as_str());
+        self.verify(signed_by(&signer, id, commitment, parts))
     }
 }
 
@@ -402,4 +414,10 @@ fn needed_receipt_ids(
     .into_iter()
     .map(DataId::Coded)
     .collect()
+}
+
+/// The index of `shard` in the test chains' layout.
+fn info_shard_index(chain: &Chain, shard: u64) -> usize {
+    let shard_layout = chain.epoch_manager.get_shard_layout(&EpochId::default()).unwrap();
+    shard_layout.get_shard_index(ShardId::new(shard)).unwrap()
 }

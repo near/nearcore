@@ -9,11 +9,12 @@ mod items;
 mod orphans;
 mod policy;
 mod pull;
+mod received;
 mod request;
-mod sender;
 mod serve;
 mod serve_cap;
 
+use crate::spice::data_distributor_wire::Authenticated;
 pub use data_id::{CodedId, DataId, ReceiptProofId};
 pub(crate) use data_id::{Decoded, RequestedId};
 pub(crate) use encode::{EncodedData, EncodedLengthTooLarge, encode};
@@ -25,7 +26,6 @@ use items::{Items, PullOnlyLane};
 use near_async::time::Instant;
 use near_chain::{Block, Error};
 use near_chain_configs::MutableValidatorSigner;
-use near_crypto::PublicKey;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_epoch_manager::{EpochManagerAdapter, epoch_chunk_producers_for_shard};
 use near_primitives::block::Tip;
@@ -34,14 +34,8 @@ use near_primitives::epoch_info::EpochInfo;
 use near_primitives::hash::CryptoHash;
 use near_primitives::reed_solomon::ReedSolomonEncoderCache;
 use near_primitives::shard_layout::ShardLayout;
-use near_primitives::spice::partial_data::{
-    SpiceDataBody, SpiceDataCommitment, SpiceDataIdentifier, SpiceDataPart, SpicePartialData,
-    SpiceVerifiedPartialData, VerifyPartialDataError,
-};
-use near_primitives::stateless_validation::contract_distribution::{
-    CodeHash, MAX_CONTRACTS_PER_REQUEST, SpiceChunkContractAccesses,
-};
-use near_primitives::types::EpochId;
+use near_primitives::spice::partial_data::{CodeBlob, SpiceDataCommitment, SpiceDataPart};
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use near_primitives::utils::get_execution_results_key;
 use near_store::DBCol;
@@ -52,10 +46,10 @@ pub(crate) use policy::ServePolicies;
 use policy::{contract_code, receipt_proof, witness};
 pub(crate) use pull::{Config as PullConfig, PullRequest};
 use pull::{Deliveries, Pulls};
+pub(crate) use received::{ContractAccesses, ReceivedData};
 pub use request::RequesterFault;
-pub(crate) use request::{CheckRequestError, DataRequestChecker, RequestedItem, Requester};
-use sender::AuthenticatedSender;
-pub(crate) use serve::{Push, PushError, ServeError, ServeOutcome, SpiceDataServer};
+pub(crate) use request::{RequestedItem, Requester};
+pub(crate) use serve::{Push, PushError, ServeError, ServeOutcome, ServedBody, SpiceDataServer};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -86,8 +80,9 @@ pub(crate) const MAX_REQUESTED_CODES: usize = 4;
 #[cfg(test)]
 mod tests;
 
-/// What the message got wrong.
-#[derive(Debug, thiserror::Error)]
+/// What a message from an authenticated sender got wrong.
+#[derive(Debug, strum::IntoStaticStr, thiserror::Error)]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum SenderFault {
     #[error("message carries more parts than allowed")]
     TooManyParts,
@@ -101,20 +96,15 @@ pub(crate) enum SenderFault {
     ConflictingCommitment,
     #[error("sender is not a producer of the item")]
     NotAProducer,
-    #[error("message is not signed with a key the sender may use for the item")]
-    InvalidSignature,
-    #[error("message body does not have the shape its id's kind carries")]
-    KindMismatch,
     #[error("contract code bytes do not hash to the code hash")]
     BadCodeBytes,
+    #[error("body does not have the shape its id's kind carries")]
+    KindMismatch,
 }
 
-impl From<VerifyPartialDataError> for SenderFault {
-    fn from(err: VerifyPartialDataError) -> Self {
-        match err {
-            VerifyPartialDataError::InvalidSignature => SenderFault::InvalidSignature,
-            VerifyPartialDataError::KindMismatch => SenderFault::KindMismatch,
-        }
+impl SenderFault {
+    pub(crate) fn as_str(&self) -> &'static str {
+        self.into()
     }
 }
 
@@ -129,8 +119,7 @@ pub(crate) enum PartsOutcome {
     /// The item is done, or the commitment was already settled, to data or to garbage; The parts
     /// were probably OK, but we don't need them any more.
     AlreadySettled,
-    /// Parts this node does not take: too old, never needed here, or a message that fails a check
-    /// made before its sender is authenticated.
+    /// Parts this node does not take: too old, or never needed here.
     NotWanted,
 }
 
@@ -146,7 +135,7 @@ fn producers_in_epoch(
 
 /// The largest encoded length a commitment for `id` may claim; for contract code, the largest
 /// blob.
-fn max_encoded_length(id: &DataId) -> u64 {
+pub(crate) fn max_encoded_length(id: &DataId) -> u64 {
     match id {
         DataId::Coded(id) => max_coded_length(id),
         DataId::ContractCode(_) => contract_code::MAX_LENGTH,
@@ -169,6 +158,15 @@ pub(crate) struct ProcessedBlockOutput {
     pub(crate) pull_requests: Vec<PullRequest>,
     /// Data decoded from parked parts.
     pub(crate) decoded: Vec<Decoded>,
+    /// Parked contract accesses for the block's chunks, each from a producer of its chunk.
+    pub(crate) producer_accesses: Vec<Authenticated<ContractAccesses>>,
+}
+
+/// The result of handling one contract accesses message.
+pub(crate) struct ContractAccessesOutput {
+    pub(crate) pull_requests: Vec<PullRequest>,
+    /// The accesses, when their block is known and their sender is a producer of the chunk.
+    pub(crate) producer_accesses: Option<Authenticated<ContractAccesses>>,
 }
 
 /// A change in which receipt proofs into one shard the chunk executor needs.
@@ -290,26 +288,6 @@ impl SpiceDataManager {
         }
     }
 
-    /// The keys the producer `account_id` of `item` may sign its parts with.
-    fn signing_keys(&self, item: &CodedItem, account_id: &AccountId) -> Vec<PublicKey> {
-        self.epoch_manager
-            .get_validator_signing_keys(&item.epoch_id, &item.next_epoch_id, account_id)
-            .expect("a producer of a tracked item should be a validator in its block's epoch")
-    }
-
-    /// Index of the producer of `item` that `sender` is, if it signed with one of its keys.
-    fn producer_signed_by(
-        &self,
-        item: &CodedItem,
-        sender: &AuthenticatedSender,
-    ) -> Result<usize, SenderFault> {
-        let index = item.producer_index(sender.account_id()).ok_or(SenderFault::NotAProducer)?;
-        if !self.signing_keys(item, sender.account_id()).contains(sender.key()) {
-            return Err(SenderFault::InvalidSignature);
-        }
-        Ok(index)
-    }
-
     /// Whether an item for `id` exists, in any state.
     #[cfg(test)]
     pub(crate) fn is_tracking(&self, id: &DataId) -> bool {
@@ -378,13 +356,7 @@ impl SpiceDataManager {
         let epoch_info = self.epoch_manager.get_epoch_info(block.epoch_id())?;
         let shard_layout = self.epoch_manager.get_shard_layout(block.epoch_id())?;
         let producers = producers_in_epoch(&epoch_info, &shard_layout, id.producing_chunk())?;
-        let item = CodedItem::new(
-            id,
-            block.height(),
-            *block.epoch_id(),
-            *block.next_epoch_id(),
-            producers,
-        );
+        let item = CodedItem::new(id, block.height(), producers);
         Ok(FetchItem::Coded(item))
     }
 
@@ -441,85 +413,79 @@ impl SpiceDataManager {
     }
 
     /// Records the sender of `accesses` as a holder of its chunk's code: sending accesses proves it
-    /// executed the chunk. Accesses for a block not known yet are kept until a need for the chunk
-    /// arrives. Returns the contract code pull requests to send now.
+    /// executed the chunk. Accesses for a block not known yet are kept until it is processed, if
+    /// their sender produces the chunk's shard in the chain head's epoch or the next.
     pub(crate) fn on_contract_accesses(
         &mut self,
-        accesses: SpiceChunkContractAccesses,
+        accesses: Authenticated<ContractAccesses>,
         now: Instant,
-    ) -> Vec<PullRequest> {
-        if let Err(err) = self.record_code_holder(accesses) {
+    ) -> ContractAccessesOutput {
+        let producer_accesses = self.record_code_holder(accesses).unwrap_or_else(|err| {
             tracing::debug!(target: "spice_data_distribution", ?err, "contract accesses not recorded");
+            None
+        });
+        ContractAccessesOutput {
+            pull_requests: self.pulls.code_to_issue(now, &self.items, &mut self.delivered_items),
+            producer_accesses,
         }
-        self.pulls.code_to_issue(now, &self.items, &mut self.delivered_items)
     }
 
-    fn record_code_holder(&mut self, accesses: SpiceChunkContractAccesses) -> Result<(), Error> {
-        if accesses.contracts().len() > MAX_CONTRACTS_PER_REQUEST {
-            return Ok(());
-        }
-        let chunk = accesses.chunk_id().clone();
+    /// `accesses` if its block is known and its sender is a producer of the chunk.
+    fn record_code_holder(
+        &mut self,
+        accesses: Authenticated<ContractAccesses>,
+    ) -> Result<Option<Authenticated<ContractAccesses>>, Error> {
+        let chunk = &accesses.payload().chunk;
         let Some(header) = self.chain_store.get_block_header_if_exists(&chunk.block_hash) else {
-            if let Some(sender) = self.unknown_block_accesses_sender(&accesses)? {
-                self.items.park_code_claim(sender, accesses);
+            if self.may_produce_at_head(chunk.shard_id, accesses.sender())? {
+                self.items.park_contract_accesses(accesses);
             }
-            return Ok(());
+            return Ok(None);
         };
-        let sender =
-            self.contract_accesses_sender(header.epoch_id(), header.next_epoch_id(), &accesses)?;
-        if let Some(sender) = sender {
-            self.items.add_code_holder(&chunk, header.height(), sender);
-        }
-        Ok(())
+        self.holder_accesses(&header, accesses)
     }
 
-    /// The chunk producer that signed `accesses`, for a block not known yet. Such a block is past
-    /// the final head, so the producer is one of the final head's epoch or the next; the exact
-    /// epoch is checked when a need for the chunk arrives.
-    fn unknown_block_accesses_sender(
-        &self,
-        accesses: &SpiceChunkContractAccesses,
-    ) -> Result<Option<AccountId>, Error> {
-        let final_head = self.chain_store.final_head()?;
-        // The epoch after the next one is not known yet, so a block of the next epoch is checked
-        // against that epoch's keys only.
-        for (epoch_id, next_epoch_id) in [
-            (final_head.epoch_id, final_head.next_epoch_id),
-            (final_head.next_epoch_id, final_head.next_epoch_id),
-        ] {
-            let shard_layout = self.epoch_manager.get_shard_layout(&epoch_id)?;
-            if shard_layout.get_shard_index(accesses.chunk_id().shard_id).is_err() {
-                continue;
-            }
-            let sender = self.contract_accesses_sender(&epoch_id, &next_epoch_id, accesses)?;
-            if sender.is_some() {
-                return Ok(sender);
-            }
+    /// `accesses` for a chunk of the block `header`, recorded as its sender's holder claim, if
+    /// the sender is a producer of the chunk.
+    fn holder_accesses(
+        &mut self,
+        header: &BlockHeader,
+        accesses: Authenticated<ContractAccesses>,
+    ) -> Result<Option<Authenticated<ContractAccesses>>, Error> {
+        let chunk = &accesses.payload().chunk;
+        if !self.produces_chunk(header, chunk, accesses.sender())? {
+            return Ok(None);
         }
-        Ok(None)
+        self.items.add_code_holder(chunk, header.height(), accesses.sender().clone());
+        Ok(Some(accesses))
     }
 
-    /// The chunk producer of the chunk's shard in `epoch_id` that signed `accesses` with its key in
-    /// `epoch_id` or `next_epoch_id`, if any.
-    // TODO(spice-data-distribution): verify contract accesses once, in the actor, for both this
-    // manager and the chunk validator, which checks the same signature.
-    fn contract_accesses_sender(
+    /// Whether `account_id` is a chunk producer of `shard_id` in the chain head's epoch or the
+    /// next. A shard outside an epoch's layout has no producers in it.
+    fn may_produce_at_head(
         &self,
-        epoch_id: &EpochId,
-        next_epoch_id: &EpochId,
-        accesses: &SpiceChunkContractAccesses,
-    ) -> Result<Option<AccountId>, Error> {
+        shard_id: ShardId,
+        account_id: &AccountId,
+    ) -> Result<bool, Error> {
+        let head = self.chain_store.head()?;
+        Ok([head.epoch_id, head.next_epoch_id].iter().any(|epoch_id| {
+            self.epoch_manager
+                .get_epoch_chunk_producers_for_shard(epoch_id, shard_id)
+                .is_ok_and(|producers| producers.contains(account_id))
+        }))
+    }
+
+    /// Whether `account_id` is a producer of `chunk`, whose block is `header`.
+    fn produces_chunk(
+        &self,
+        header: &BlockHeader,
+        chunk: &SpiceChunkId,
+        account_id: &AccountId,
+    ) -> Result<bool, Error> {
         let producers = self
             .epoch_manager
-            .get_epoch_chunk_producers_for_shard(epoch_id, accesses.chunk_id().shard_id)?;
-        Ok(producers.into_iter().find(|account_id| {
-            let Ok(public_keys) =
-                self.epoch_manager.get_validator_signing_keys(epoch_id, next_epoch_id, account_id)
-            else {
-                return false;
-            };
-            public_keys.iter().any(|public_key| accesses.verify_signature(public_key))
-        }))
+            .get_epoch_chunk_producers_for_shard(header.epoch_id(), chunk.shard_id)?;
+        Ok(producers.contains(account_id))
     }
 
     /// Records that `chunk` needs each of `hashes`, held by the chunk's holders and by the
@@ -535,16 +501,6 @@ impl SpiceDataManager {
             || self.heights.expired(&DataId::witness(chunk.clone()), header.height())
         {
             return Ok(());
-        }
-        for accesses in self.items.take_parked_code_claims(chunk) {
-            let sender = self.contract_accesses_sender(
-                header.epoch_id(),
-                header.next_epoch_id(),
-                &accesses,
-            )?;
-            if let Some(sender) = sender {
-                self.items.add_code_holder(chunk, header.height(), sender);
-            }
         }
         let witness_producers = self.decoded_witness_producers(chunk);
         let needing = ExecutedChunk { height: header.height(), chunk: chunk.clone() };
@@ -659,13 +615,16 @@ impl SpiceDataManager {
                 None
             }
         };
-        let decoded = match self.chain_store.get_block(block_hash) {
-            Ok(block) => self
-                .track_block(&block)
-                .expect("chain and epoch data of a processed block should be readable"),
+        let (decoded, producer_accesses) = match self.chain_store.get_block(block_hash) {
+            Ok(block) => {
+                let decoded = self
+                    .track_block(&block)
+                    .expect("chain and epoch data of a processed block should be readable");
+                (decoded, self.hand_over_parked_accesses(block.header()))
+            }
             Err(err) => {
                 tracing::error!(target: "spice_data_distribution", ?err, ?block_hash, "failed to read the block");
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         };
         // After the hand-over, so parked parts never age out on the trigger that takes them.
@@ -676,7 +635,27 @@ impl SpiceDataManager {
         ProcessedBlockOutput {
             pull_requests: self.pulls.to_issue(now, &self.items, &mut self.delivered_items),
             decoded,
+            producer_accesses,
         }
+    }
+
+    /// The accesses parked for chunks of the block `header` whose sender is a producer of the
+    /// chunk, recorded as holder claims. The others are dropped.
+    fn hand_over_parked_accesses(
+        &mut self,
+        header: &BlockHeader,
+    ) -> Vec<Authenticated<ContractAccesses>> {
+        let mut producer_accesses = Vec::new();
+        for accesses in self.items.take_parked_contract_accesses(header.hash()) {
+            match self.holder_accesses(header, accesses) {
+                Ok(Some(accesses)) => producer_accesses.push(accesses),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::debug!(target: "spice_data_distribution", ?err, "parked contract accesses not recorded");
+                }
+            }
+        }
+        producer_accesses
     }
 
     /// The lowest height whose pushed items of each kind may still be needed.
@@ -718,48 +697,29 @@ impl SpiceDataManager {
         Ok(cutoff)
     }
 
-    /// Handles a signed message of parts. A message that fails a check made before the signature
-    /// (size bounds, unreadable epoch data, a sender that is not a producer) is not wanted, so it
-    /// blames no sender. Parts for a block not processed
-    /// yet wait for it. Otherwise the whole message is checked before any part is inserted, so a bad message
+    /// Handles parts from an authenticated sender. Parts for a block not processed yet wait for
+    /// it. Otherwise the whole message is checked before any part is inserted, so a bad message
     /// leaves the item untouched. A checked message counts as the sender's answer to its pending
     /// request. Decoded data is checked against the commitment and the id before it is returned.
     pub(crate) fn on_parts_received(
         &mut self,
-        data: SpicePartialData,
+        data: Authenticated<ReceivedData>,
     ) -> Result<PartsOutcome, SenderFault> {
-        let id = DataId::from(data.id());
-        let within_size_bounds = match data.body() {
-            SpiceDataBody::Coded { commitment, parts } => {
-                !parts.is_empty()
-                    && parts.len() <= MAX_REQUESTED_PARTS
-                    && parts.iter().all(|part| part.merkle_proof.len() <= MAX_MERKLE_PROOF_ITEMS)
-                    && commitment.encoded_length <= max_encoded_length(&id)
+        let (sender, data) = data.into_parts();
+        let (id, commitment, parts) = match data {
+            ReceivedData::Blob { code_hash, chunk, blob } => {
+                if !self.items.contains(&DataId::ContractCode(code_hash.clone())) {
+                    return Ok(PartsOutcome::NotWanted);
+                }
+                return self.receive_blob(sender, code_hash, chunk, blob);
             }
-            SpiceDataBody::Blob { bytes } => bytes.len() as u64 <= max_encoded_length(&id),
+            ReceivedData::Coded { id, commitment, parts } => (id, commitment, parts),
         };
-        if !within_size_bounds {
-            return Ok(PartsOutcome::NotWanted);
-        }
-        let coded_id = match &id {
-            DataId::ContractCode(code_hash) if self.items.contains(&id) => {
-                return self.receive_blob(code_hash, data);
-            }
-            DataId::ContractCode(_) => return Ok(PartsOutcome::NotWanted),
-            DataId::Coded(coded_id) => coded_id,
+        let Some(item) = self.items.coded(&id) else {
+            return self.handle_untracked_item(id, sender, commitment, parts);
         };
-        let Some(item) = self.items.coded(coded_id) else {
-            return self.handle_untracked_item(coded_id.clone(), data);
-        };
-        let Some(producer_index) = item.producer_index(data.sender()) else {
-            return Ok(PartsOutcome::NotWanted);
-        };
-        let keys = self.signing_keys(item, data.sender());
-        let (_, verified) = AuthenticatedSender::verify(data, &keys)?;
-        let SpiceVerifiedPartialData::Coded(verified) = verified else {
-            unreachable!("a coded id verifies only with a coded body");
-        };
-        self.add_parts(coded_id, producer_index, &verified.commitment, verified.parts)
+        let producer_index = item.producer_index(&sender).ok_or(SenderFault::NotAProducer)?;
+        self.add_parts(&id, producer_index, &commitment, parts)
     }
 
     /// Handles a blob for the tracked code item of `code_hash`. Its sender must produce the chunk
@@ -768,22 +728,18 @@ impl SpiceDataManager {
     /// the hash alone makes the bytes valid.
     fn receive_blob(
         &mut self,
-        code_hash: &CodeHash,
-        data: SpicePartialData,
+        sender: AccountId,
+        code_hash: CodeHash,
+        chunk: SpiceChunkId,
+        blob: CodeBlob,
     ) -> Result<PartsOutcome, SenderFault> {
-        let SpiceDataIdentifier::ContractCode { block_hash, shard_id, .. } = data.id() else {
-            unreachable!("a contract code item is keyed by a contract code id");
-        };
-        let chunk = SpiceChunkId { block_hash: *block_hash, shard_id: *shard_id };
         let Some(header) = self.chain_store.get_block_header_if_exists(&chunk.block_hash) else {
             return Ok(PartsOutcome::NotWanted);
         };
         if self.heights.expired(&DataId::witness(chunk.clone()), header.height()) {
             return Ok(PartsOutcome::NotWanted);
         }
-        let sender = data.sender().clone();
-        // An unreadable epoch, a shard outside its layout and a sender that is not a producer
-        // all come before the signature, so none of them is the named sender's fault.
+        // A shard outside the epoch's layout names no producers.
         let Ok(producers) = self
             .epoch_manager
             .get_epoch_chunk_producers_for_shard(header.epoch_id(), chunk.shard_id)
@@ -791,24 +747,13 @@ impl SpiceDataManager {
             return Ok(PartsOutcome::NotWanted);
         };
         if !producers.contains(&sender) {
-            return Ok(PartsOutcome::NotWanted);
+            return Err(SenderFault::NotAProducer);
         }
-        let Ok(keys) = self.epoch_manager.get_validator_signing_keys(
-            header.epoch_id(),
-            header.next_epoch_id(),
-            &sender,
-        ) else {
-            return Ok(PartsOutcome::NotWanted);
-        };
-        let (_, verified) = AuthenticatedSender::verify(data, &keys)?;
-        let SpiceVerifiedPartialData::Blob(blob) = verified else {
-            unreachable!("a contract code id verifies only with a blob body");
-        };
         let id = DataId::ContractCode(code_hash.clone());
         self.pulls.record_answer(&id, &sender);
-        let item = self.items.code_mut(code_hash);
+        let item = self.items.code_mut(&code_hash);
         let item = item.expect("receive_blob is called for a tracked code item");
-        match item.insert_blob(&sender, blob.bytes) {
+        match item.insert_blob(&sender, blob) {
             Ok(decoded) => {
                 self.remove_item(&id);
                 Ok(PartsOutcome::Decoded(decoded))

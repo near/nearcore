@@ -1,5 +1,4 @@
-use crate::spice::data_distributor_wire::wire_id;
-use crate::spice::data_manager::RequestedId;
+use crate::spice::data_distributor_wire::{requested_id, wire_id};
 use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::spice::partial_data::SpiceDataIdentifier;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
@@ -22,6 +21,6 @@ fn wire_id_inverts_the_requested_id_read_from_the_wire() {
         },
     ];
     for id in ids {
-        assert_eq!(wire_id(&RequestedId::from(&id)), id);
+        assert_eq!(wire_id(&requested_id(&id)), id);
     }
 }

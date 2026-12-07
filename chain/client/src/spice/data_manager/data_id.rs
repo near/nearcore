@@ -1,7 +1,6 @@
 use super::item::{AssembledDataError, SpiceData};
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
-use near_primitives::spice::partial_data::SpiceDataIdentifier;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::{CodeBytes, CodeHash};
 use near_primitives::types::{ShardId, SpiceChunkId};
@@ -164,37 +163,5 @@ impl RequestedId {
 impl From<CodedId> for RequestedId {
     fn from(id: CodedId) -> Self {
         Self::Coded(id)
-    }
-}
-
-impl From<&SpiceDataIdentifier> for RequestedId {
-    fn from(id: &SpiceDataIdentifier) -> Self {
-        match id {
-            SpiceDataIdentifier::ReceiptProof { block_hash, from_shard_id, to_shard_id } => {
-                Self::Coded(CodedId::ReceiptProof(ReceiptProofId::new(
-                    *block_hash,
-                    *from_shard_id,
-                    *to_shard_id,
-                )))
-            }
-            SpiceDataIdentifier::Witness { block_hash, shard_id } => {
-                Self::Coded(CodedId::Witness(SpiceChunkId {
-                    block_hash: *block_hash,
-                    shard_id: *shard_id,
-                }))
-            }
-            SpiceDataIdentifier::ContractCode { block_hash, shard_id, code_hash } => {
-                Self::ContractCode {
-                    code_hash: code_hash.clone(),
-                    chunk: SpiceChunkId { block_hash: *block_hash, shard_id: *shard_id },
-                }
-            }
-        }
-    }
-}
-
-impl From<&SpiceDataIdentifier> for DataId {
-    fn from(id: &SpiceDataIdentifier) -> Self {
-        RequestedId::from(id).data_id()
     }
 }

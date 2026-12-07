@@ -1,4 +1,6 @@
 use crate::spice::data_distributor_actor::{CodeNeedChange, SpiceContractCodeNeeds};
+use crate::spice::data_distributor_wire::Authenticated;
+use crate::spice::data_manager::ContractAccesses;
 use crate::stateless_validation::contracts_cache_contains_contract;
 use lru::LruCache;
 use near_async::futures::{AsyncComputationSpawner, AsyncComputationSpawnerExt as _};
@@ -17,19 +19,16 @@ use near_chain_configs::MutableValidatorSigner;
 use near_epoch_manager::EpochManagerAdapter;
 use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
-use near_network::spice::data_distribution::SpiceChunkContractAccessesMessage;
 use near_network::types::{NetworkRequests, PeerManagerAdapter, PeerManagerMessageRequest};
 use near_o11y::span_wrapped_msg::SpanWrapped;
-use near_primitives::errors::EpochError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::{
-    CodeBytes, CodeHash, MAX_CONTRACTS_PER_REQUEST,
-    MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE, SpiceChunkContractAccesses,
+    CodeBytes, CodeHash, MAX_CONTRACTS_PER_REQUEST, MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE,
 };
 use near_primitives::types::validator_stake::ValidatorStake;
-use near_primitives::types::{AccountId, EpochId, ShardId};
+use near_primitives::types::{AccountId, EpochId};
 use near_primitives::types::{BlockExecutionResults, SpiceChunkId};
 use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::version::PROTOCOL_VERSION;
@@ -56,11 +55,6 @@ mod boundary;
 // TODO(spice-data-distribution): bound the bytes held, not the chunks.
 pub(crate) const MAX_PENDING_CHUNKS: usize = 24;
 
-/// How many blocks we have not received yet we hold contract accesses for. Honest accesses
-/// only run ahead of their block by network races, so a few blocks suffice; the cap bounds
-/// what a chunk producer can make us hold by naming blocks that never arrive.
-pub(crate) const MAX_BLOCKS_WITH_PENDING_CONTRACT_ACCESSES: usize = 10;
-
 pub struct SpiceChunkValidatorActor {
     chain_store: ChainStore,
     runtime_adapter: Arc<dyn RuntimeAdapter>,
@@ -75,10 +69,6 @@ pub struct SpiceChunkValidatorActor {
     /// Witnesses we cannot process yet because the referenced block, or the execution
     /// results it depends on, are not in the store.
     waiting_for_block: HashMap<CryptoHash, Vec<SpiceChunkStateWitnessMessage>>,
-    /// Contract accesses whose block is not in the store yet, keyed by block and then by
-    /// shard and sender, keeping the first message of each sender.
-    pending_contract_accesses:
-        LruCache<CryptoHash, HashMap<(ShardId, AccountId), SpiceChunkContractAccesses>>,
     validation_spawner: Arc<dyn AsyncComputationSpawner>,
     compile_contracts_spawner: Arc<dyn AsyncComputationSpawner>,
 
@@ -224,6 +214,10 @@ pub struct SpiceChunkStateWitnessMessage {
     pub witness: SpiceChunkStateWitness,
 }
 
+/// Contract accesses from a producer of their chunk, whose block is known.
+#[derive(Debug, PartialEq)]
+pub struct SpiceContractAccessesReceived(pub(crate) Authenticated<ContractAccesses>);
+
 /// Contract code the data distributor fetched and checked against its hash.
 #[derive(Debug, PartialEq)]
 pub struct SpiceContractCodeDelivered {
@@ -254,9 +248,6 @@ impl SpiceChunkValidatorActor {
             runtime_adapter.get_shard_limit(PROTOCOL_VERSION) as usize * 3;
         Self {
             waiting_for_block: HashMap::new(),
-            pending_contract_accesses: LruCache::new(
-                NonZeroUsize::new(MAX_BLOCKS_WITH_PENDING_CONTRACT_ACCESSES).unwrap(),
-            ),
             chain_store: ChainStore::new(store, true, genesis.transaction_validity_period),
             runtime_adapter,
             epoch_manager,
@@ -276,12 +267,6 @@ impl SpiceChunkValidatorActor {
     #[cfg(feature = "test_features")]
     pub fn spice_dropped_count(&self, kind: SpiceMessageKind) -> u64 {
         self.spice_gate.dropped_count(kind)
-    }
-
-    /// How many contract accesses messages are buffered for blocks not in the store yet.
-    #[cfg(test)]
-    pub(crate) fn num_pending_contract_accesses(&self) -> usize {
-        self.pending_contract_accesses.iter().map(|(_, by_sender)| by_sender.len()).sum()
     }
 }
 
@@ -337,16 +322,14 @@ impl Handler<ExecutionResultEndorsed> for SpiceChunkValidatorActor {
     }
 }
 
-impl Handler<SpiceChunkContractAccessesMessage> for SpiceChunkValidatorActor {
-    fn handle(
-        &mut self,
-        SpiceChunkContractAccessesMessage(accesses, _recv_permit): SpiceChunkContractAccessesMessage,
-    ) {
+impl Handler<SpiceContractAccessesReceived> for SpiceChunkValidatorActor {
+    fn handle(&mut self, msg: SpiceContractAccessesReceived) {
+        let SpiceContractAccessesReceived(accesses) = msg;
         if !self.spice_gate.should_process(
             &self.chain_store,
             self.epoch_manager.as_ref(),
             SpiceMessageKind::ContractAccesses,
-            &accesses.chunk_id().block_hash,
+            &accesses.payload().chunk.block_hash,
         ) {
             return;
         }
@@ -477,15 +460,6 @@ impl SpiceChunkValidatorActor {
         signer: Arc<ValidatorSigner>,
     ) -> Result<(), Error> {
         let block_hash = *block.header().hash();
-
-        // Process deferred contract accesses first so that partial_chunk_data entries
-        // have their `missing` set before witnesses try to finalize.
-        let contract_accesses = self.pending_contract_accesses.pop(&block_hash);
-        for accesses in contract_accesses.into_iter().flat_map(HashMap::into_values) {
-            if let Err(err) = self.handle_spice_contract_accesses(accesses) {
-                tracing::error!(target: "spice_chunk_validator", %block_hash, ?err, "error handling deferred contract accesses");
-            }
-        }
 
         let Some(witnesses) = self.waiting_for_block.remove(&block_hash) else {
             return Ok(());
@@ -626,43 +600,14 @@ impl SpiceChunkValidatorActor {
         Ok(())
     }
 
-    /// Handles a contract accesses message from a chunk producer, before any witness arrives.
-    /// The first one for a chunk lists the code the chunk misses.
+    /// Handles a chunk producer's contract accesses, before any witness arrives. The first one
+    /// for a chunk lists the code the chunk misses.
     fn handle_spice_contract_accesses(
         &mut self,
-        accesses: SpiceChunkContractAccesses,
+        accesses: Authenticated<ContractAccesses>,
     ) -> Result<(), Error> {
-        let chunk_id = accesses.chunk_id().clone();
-
-        if accesses.contracts().len() > MAX_CONTRACTS_PER_REQUEST {
-            tracing::debug!(
-                target: "spice_chunk_validator",
-                ?chunk_id,
-                num_contracts = accesses.contracts().len(),
-                "contract accesses message exceeds maximum number of contracts"
-            );
-            return Ok(());
-        }
-
-        // Verify signature of accesses message against any chunk producer for the shard
-        // in the epoch (any node tracking the shard may send contract accesses).
-        let epoch_id = match self.epoch_manager.get_epoch_id(&chunk_id.block_hash) {
-            Ok(epoch_id) => epoch_id,
-            Err(EpochError::EpochOutOfBounds(_)) | Err(EpochError::MissingBlock(_)) => {
-                // Block not in store yet — defer until it arrives.
-                tracing::debug!(
-                    target: "spice_chunk_validator",
-                    ?chunk_id,
-                    "contract accesses for block not yet available; deferring",
-                );
-                return self.add_pending_contract_accesses(accesses);
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let next_epoch_id = self.epoch_manager.get_next_epoch_id(&chunk_id.block_hash)?;
-        if self.find_contract_accesses_sender(&epoch_id, &next_epoch_id, &accesses)?.is_none() {
-            return Err(Error::Other("invalid spice contract accesses signature".to_owned()));
-        }
+        let chunk_id = accesses.payload().chunk.clone();
+        let epoch_id = self.epoch_manager.get_epoch_id(&chunk_id.block_hash)?;
         let signer = self
             .validator_signer
             .get()
@@ -674,74 +619,12 @@ impl SpiceChunkValidatorActor {
         {
             return Ok(());
         }
-        let uncached = self.uncached_contracts(&epoch_id, accesses.contracts())?;
+        let uncached = self.uncached_contracts(&epoch_id, &accesses.payload().hashes)?;
         let entry = self.partial_chunk_data_entry(&chunk_id);
         let missing = uncached.into_iter().filter(|hash| !entry.code.contains_key(hash)).collect();
         entry.accesses = Accesses::Wanting(CodeWanter::new(missing));
         self.send_code_needs(&chunk_id);
         Ok(())
-    }
-
-    /// Buffers contract accesses for a block not in the store yet.
-    ///
-    /// Such a block is past the final head, so the sender must be a chunk producer for the
-    /// shard in the final head's epoch or the next one. The exact epoch is checked once the
-    /// block arrives.
-    fn add_pending_contract_accesses(
-        &mut self,
-        accesses: SpiceChunkContractAccesses,
-    ) -> Result<(), Error> {
-        let chunk_id = accesses.chunk_id().clone();
-        let final_head = self.chain_store.final_head()?;
-        let mut sender = None;
-        // The epoch after the next one is not known yet, so a block of the next epoch is
-        // checked against that epoch's keys only.
-        for (epoch_id, next_epoch_id) in [
-            (final_head.epoch_id, final_head.next_epoch_id),
-            (final_head.next_epoch_id, final_head.next_epoch_id),
-        ] {
-            let shard_layout = self.epoch_manager.get_shard_layout(&epoch_id)?;
-            if shard_layout.get_shard_index(chunk_id.shard_id).is_err() {
-                continue;
-            }
-            sender = self.find_contract_accesses_sender(&epoch_id, &next_epoch_id, &accesses)?;
-            if sender.is_some() {
-                break;
-            }
-        }
-        let Some(sender) = sender else {
-            return Err(Error::Other(
-                "invalid signature on spice contract accesses for unknown block".to_owned(),
-            ));
-        };
-        self.pending_contract_accesses
-            .get_or_insert_mut(chunk_id.block_hash, HashMap::new)
-            .entry((chunk_id.shard_id, sender))
-            .or_insert(accesses);
-        Ok(())
-    }
-
-    /// The chunk producer for the shard in `epoch_id` that signed `accesses` with its key in
-    /// `epoch_id` or `next_epoch_id`, if any.
-    fn find_contract_accesses_sender(
-        &self,
-        epoch_id: &EpochId,
-        next_epoch_id: &EpochId,
-        accesses: &SpiceChunkContractAccesses,
-    ) -> Result<Option<AccountId>, Error> {
-        let producers = self
-            .epoch_manager
-            .get_epoch_chunk_producers_for_shard(epoch_id, accesses.chunk_id().shard_id)?;
-        // TODO(spice),TODO(spice-perf): We could get the expected public key from the message (or
-        // by using sender if possible), check the signature, and then check the public id is in an expected hash set (or just iterate them), to avoid checking many signatures.
-        Ok(producers.into_iter().find(|account_id| {
-            let Ok(public_keys) =
-                self.epoch_manager.get_validator_signing_keys(epoch_id, next_epoch_id, account_id)
-            else {
-                return false;
-            };
-            public_keys.iter().any(|public_key| accesses.verify_signature(public_key))
-        }))
     }
 
     /// Handles contract code the data distributor fetched. Stores it for every pending chunk

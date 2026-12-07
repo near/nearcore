@@ -275,10 +275,11 @@ fn with_corrupted_part(data: &SpicePartialData) -> SpicePartialData {
             *byte ^= 1;
             SpiceDataBody::Coded { commitment: coded.commitment, parts: coded.parts }
         }
-        SpiceVerifiedPartialData::Blob(mut blob) => {
-            let byte = blob.bytes.first_mut().expect("contract code is not empty");
+        SpiceVerifiedPartialData::Blob(blob) => {
+            let mut bytes = blob.blob.into_bytes();
+            let byte = bytes.first_mut().expect("contract code is not empty");
             *byte ^= 1;
-            SpiceDataBody::Blob { bytes: blob.bytes }
+            SpiceDataBody::Blob { bytes }
         }
     };
     SpicePartialData::new(data.id().clone(), body, &signer)

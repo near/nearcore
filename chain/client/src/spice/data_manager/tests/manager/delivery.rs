@@ -17,7 +17,7 @@ fn parts_without_an_item_for_a_processed_block_are_not_wanted() {
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn parts_signed_with_a_key_not_valid_for_the_items_block_are_rejected_and_change_nothing() {
+fn parts_with_a_bad_signature_are_rejected_before_the_manager_and_change_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
     let mut manager = TestManager::new(&chain).manager;
@@ -26,9 +26,9 @@ fn parts_signed_with_a_key_not_valid_for_the_items_block_are_rejected_and_change
     parts.truncate(DATA_PARTS);
     let signer = other_key_signer(&producers()[0]);
 
-    let result = manager.on_parts_received(signed_by(&signer, &id, &commitment, parts.clone()));
+    let result = manager.verify(signed_by(&signer, &id, &commitment, parts.clone()));
 
-    assert_matches!(result, Err(SenderFault::InvalidSignature));
+    assert_matches!(result, Err(PartialDataError::Rejected(Rejected::InvalidSignature)));
     let result = manager.receive_from(&producers()[0], &id, &commitment, parts);
     assert_matches!(result, Ok(PartsOutcome::Decoded(data)) if data == decoded_data(&id, receipt_data(0, 1)));
 }
@@ -177,7 +177,7 @@ fn a_repeated_ordinal_rejects_the_message_whole() {
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn a_message_from_a_sender_that_is_not_a_producer_is_not_wanted_before_any_proof_check() {
+fn an_authenticated_sender_that_is_not_a_producer_is_blamed_before_any_proof_check() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
     let mut manager = TestManager::new(&chain);
@@ -186,9 +186,9 @@ fn a_message_from_a_sender_that_is_not_a_producer_is_not_wanted_before_any_proof
     let mut message = parts_with_ordinals(&parts, &[0, 1, 2]);
     message[0].part[0] ^= 1;
 
-    let result = manager.manager.receive_from(&account("stranger.near"), &id, &commitment, message);
+    let result = manager.manager.receive_from(&shard_producers(1)[0], &id, &commitment, message);
 
-    assert_matches!(result, Ok(PartsOutcome::NotWanted));
+    assert_matches!(result, Err(SenderFault::NotAProducer));
     assert!(manager.coded_item(&id).commitments().unwrap().is_empty());
     // The item is untouched: a producer's parts still decode it.
     manager.deliver(&producers()[0], &id, &receipt_data(0, 1));
@@ -196,7 +196,7 @@ fn a_message_from_a_sender_that_is_not_a_producer_is_not_wanted_before_any_proof
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn an_empty_message_is_not_wanted_whether_or_not_the_id_is_tracked() {
+fn an_empty_message_is_rejected_whether_or_not_the_id_is_tracked() {
     let (chain, blocks) = chain_with_blocks(1);
     let untracked = receipt_id(&blocks[0], 1, 0);
     let (commitment, _) = encode_to_wire(&encoder(), &receipt_data(0, 1));
@@ -206,9 +206,10 @@ fn an_empty_message_is_not_wanted_whether_or_not_the_id_is_tracked() {
     assert!(manager.manager.items.contains(&tracked));
     assert!(!manager.manager.items.contains(&untracked));
 
+    let signer = create_test_signer(producer.as_str());
     for id in [&tracked, &untracked] {
-        let result = manager.manager.receive_from(&producer, id, &commitment, vec![]);
-        assert_matches!(result, Ok(PartsOutcome::NotWanted));
+        let result = manager.manager.verify(signed_by(&signer, id, &commitment, vec![]));
+        assert_matches!(result, Err(PartialDataError::Rejected(Rejected::SizeOutOfBounds)));
     }
     assert!(manager.coded_item(&tracked).commitments().unwrap().is_empty());
     assert!(manager.bound_commitment(&tracked, &producer).is_none());
@@ -216,7 +217,7 @@ fn an_empty_message_is_not_wanted_whether_or_not_the_id_is_tracked() {
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn a_message_over_the_per_message_cap_is_not_wanted() {
+fn a_message_over_the_per_message_cap_is_rejected_and_changes_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let untracked = receipt_id(&blocks[0], 1, 0);
     let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
@@ -228,8 +229,8 @@ fn a_message_over_the_per_message_cap_is_not_wanted() {
         parts.iter().cycle().take(MAX_REQUESTED_PARTS + 1).cloned().collect();
 
     for id in [&tracked, &untracked] {
-        let result = manager.manager.receive_from(&producer, id, &commitment, message.clone());
-        assert_matches!(result, Ok(PartsOutcome::NotWanted));
+        let result = manager.manager.verify_from(&producer, id, &commitment, message.clone());
+        assert_matches!(result, Err(PartialDataError::Rejected(Rejected::SizeOutOfBounds)));
     }
     assert!(manager.coded_item(&tracked).commitments().unwrap().is_empty());
     assert!(manager.bound_commitment(&tracked, &producer).is_none());

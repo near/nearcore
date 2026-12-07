@@ -1,9 +1,10 @@
 use super::code_chunks::CodeChunks;
 use super::item::{CodeItem, CodedItem, ExecutedChunk, FetchItem};
+use super::received::ContractAccesses;
 use super::{CodedId, DataId, remove_indexed};
-use near_primitives::stateless_validation::contract_distribution::{
-    CodeHash, SpiceChunkContractAccesses,
-};
+use crate::spice::data_distributor_wire::Authenticated;
+use near_primitives::hash::CryptoHash;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::AccountId;
 use near_primitives::types::{BlockHeight, ShardId, SpiceChunkId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -283,21 +284,15 @@ impl Items {
             .collect()
     }
 
-    /// Keeps `accesses`, signed by `sender`, until its block is known.
-    pub(super) fn park_code_claim(
-        &mut self,
-        sender: AccountId,
-        accesses: SpiceChunkContractAccesses,
-    ) {
-        self.code_chunks.park(sender, accesses);
+    pub(super) fn park_contract_accesses(&mut self, accesses: Authenticated<ContractAccesses>) {
+        self.code_chunks.park(accesses);
     }
 
-    /// The contract accesses parked for `chunk`, no longer kept.
-    pub(super) fn take_parked_code_claims(
+    pub(super) fn take_parked_contract_accesses(
         &mut self,
-        chunk: &SpiceChunkId,
-    ) -> Vec<SpiceChunkContractAccesses> {
-        self.code_chunks.take_parked(chunk)
+        block_hash: &CryptoHash,
+    ) -> Vec<Authenticated<ContractAccesses>> {
+        self.code_chunks.take_parked(block_hash)
     }
 
     /// Forgets the chunks needing code below `height`, and the holders of every code item whose

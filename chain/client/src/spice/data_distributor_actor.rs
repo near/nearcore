@@ -3,16 +3,19 @@ use crate::spice::chunk_executor_actor::ExecutorIncomingUnverifiedReceipts;
 use crate::spice::chunk_executor_actor::get_contract_accesses;
 use crate::spice::chunk_executor_actor::get_witness;
 use crate::spice::chunk_validator_actor::{
-    SpiceChunkStateWitnessMessage, SpiceContractCodeDelivered, send_spice_chunk_endorsement,
+    SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived, SpiceContractCodeDelivered,
+    send_spice_chunk_endorsement,
 };
-use crate::spice::data_distributor_wire::wire_id;
-use crate::spice::data_manager::{
-    CheckRequestError, CodedId, DATA_PARTS_RATIO, DataRequestChecker, Decoded, EncodedData,
-    EncodedLengthTooLarge, PartsOutcome, ProcessedBlockOutput, PullConfig, PullRequest, Push,
-    PushError, ReceiptProofId, RequestedId, RequestedItem, Requester, SenderFault, ServeError,
-    ServeOutcome, ServePolicies, SpiceData, SpiceDataManager, SpiceDataServer, encode,
+use crate::spice::data_distributor_wire::{
+    PartialDataError, Rejected, WireError, WireVerifier, wire_body, wire_id,
 };
 pub use crate::spice::data_manager::{CodeNeedChange, DataId, NeedChange, RequesterFault};
+use crate::spice::data_manager::{
+    CodedId, ContractAccessesOutput, DATA_PARTS_RATIO, Decoded, EncodedData, EncodedLengthTooLarge,
+    PartsOutcome, ProcessedBlockOutput, PullConfig, PullRequest, Push, PushError, ReceiptProofId,
+    RequestedId, RequestedItem, Requester, SenderFault, ServeError, ServeOutcome, ServePolicies,
+    ServedBody, SpiceData, SpiceDataManager, SpiceDataServer, encode,
+};
 use near_async::MultiSend;
 use near_async::MultiSenderFrom;
 use near_async::futures::DelayedActionRunner;
@@ -71,14 +74,46 @@ pub(crate) enum Error {
     NearChainError(#[from] near_chain::Error),
     #[error("data sender is not a validator")]
     SenderIsNotValidator,
-    #[error("data is irrelevant")]
-    DataIsIrrelevant(SpiceDataIdentifier),
+    #[error("message rejected: {0}")]
+    Rejected(Rejected),
     #[error("requester fault: {0}")]
     RequesterFault(RequesterFault),
     #[error("sender fault: {0}")]
     SenderFault(#[from] SenderFault),
     #[error("other error: {0}")]
     Other(&'static str),
+}
+
+impl From<WireError> for Error {
+    fn from(value: WireError) -> Self {
+        match value {
+            WireError::Rejected(rejected) => Error::Rejected(rejected),
+            WireError::Chain(err) => Error::NearChainError(err),
+        }
+    }
+}
+
+/// Why received partial data was not taken.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReceiveError {
+    #[error("not wanted: {0:?}")]
+    NotWanted(SpiceDataIdentifier),
+    #[error("rejected: {0}")]
+    Rejected(Rejected),
+    #[error("sender fault: {0}")]
+    SenderFault(#[from] SenderFault),
+    #[error("chain read failed: {0}")]
+    Chain(#[from] near_chain::Error),
+}
+
+impl From<PartialDataError> for ReceiveError {
+    fn from(value: PartialDataError) -> Self {
+        match value {
+            PartialDataError::Rejected(rejected) => ReceiveError::Rejected(rejected),
+            PartialDataError::SenderFault(fault) => ReceiveError::SenderFault(fault),
+            PartialDataError::Chain(err) => ReceiveError::Chain(err),
+        }
+    }
 }
 
 impl From<EpochError> for Error {
@@ -106,7 +141,7 @@ pub struct SpiceDataDistributorActor {
     witness_validator_sender: Sender<SpanWrapped<SpiceChunkStateWitnessMessage>>,
     /// Forwarding senders for messages that are routed through the distributor
     /// (via SpiceDataDistributorSenderForNetwork) but ultimately handled by the validator actor.
-    contract_accesses_validator_sender: Sender<SpiceChunkContractAccessesMessage>,
+    contract_accesses_validator_sender: Sender<SpiceContractAccessesReceived>,
     contract_code_validator_sender: Sender<SpiceContractCodeDelivered>,
 
     spice_gate: SpiceMessageGate,
@@ -123,11 +158,15 @@ pub struct SpiceDataDistributorActor {
     /// Production observability is [`metrics::SPICE_DATA_REQUEST_FAULTS`].
     #[cfg(feature = "test_features")]
     requester_faults: HashMap<RequesterFault, u64>,
+    /// Messages rejected before reaching the data manager, by message and reason. Only under
+    /// `test_features`; production observability is [`metrics::SPICE_DATA_REJECTED_MESSAGES`].
+    #[cfg(feature = "test_features")]
+    rejected_messages: HashMap<(&'static str, Rejected), u64>,
 
     /// Fetches the data this node needs.
     data_manager: SpiceDataManager,
-    /// Admits the data requests this node serves.
-    request_checker: DataRequestChecker,
+    /// Checks the signatures of incoming messages and converts them for the data manager.
+    wire: WireVerifier,
     /// Pushes and serves the data this node produces.
     data_server: SpiceDataServer,
 }
@@ -243,24 +282,26 @@ impl Handler<SpiceIncomingPartialData> for SpiceDataDistributorActor {
             return;
         }
         let sender = data.sender().clone();
+        let data_id = data.id().clone();
         let Err(inner) = self.receive_data(data) else {
             return;
         };
         match inner {
-            Error::DataIsIrrelevant(data_id) => {
+            ReceiveError::NotWanted(_) => {
                 tracing::debug!(target: "spice_data_distribution", ?data_id, ?sender, "received irrelevant data");
             }
-            Error::NearChainError(_) | Error::Other(_) => {
+            ReceiveError::Chain(_) => {
                 tracing::warn!(target: "spice_data_distribution", err = ?inner, ?block_hash, ?sender, "failed to handle receiving partial data");
             }
-            // An honest sender can hit this when its view of the epoch differs from ours.
-            Error::SenderIsNotValidator => {
-                tracing::debug!(target: "spice_data_distribution", err = ?inner, ?block_hash, ?sender, "partial data does not match this node's epoch view");
+            ReceiveError::Rejected(rejected) => {
+                self.record_rejected("partial_data", rejected);
+                tracing::debug!(target: "spice_data_distribution", ?rejected, ?data_id, ?sender, "rejected partial data");
             }
-            Error::RequesterFault(_) | Error::SenderFault(_) => {
+            ReceiveError::SenderFault(ref fault) => {
                 // TODO(spice): Implement banning or de-prioritization of nodes from which we
                 // receive invalid data.
-                tracing::debug!(target: "spice_data_distribution", err = ?inner, ?block_hash, ?sender, "rejected invalid partial data");
+                metrics::SPICE_DATA_SENDER_FAULTS.with_label_values(&[fault.as_str()]).inc();
+                tracing::debug!(target: "spice_data_distribution", err = ?inner, ?block_hash, ?sender, "invalid partial data");
             }
         }
     }
@@ -270,19 +311,38 @@ impl Handler<SpiceDataRequestMessage> for SpiceDataDistributorActor {
     fn handle(&mut self, msg: SpiceDataRequestMessage) -> () {
         let claimed_requester = msg.request.requester().clone();
         if let Err(err) = self.handle_data_request(msg.request) {
-            self.record_requester_fault(&err);
+            if let Error::Rejected(rejected) = err {
+                self.record_rejected("data_request", rejected);
+            }
             tracing::debug!(target: "spice_data_distribution", ?err, ?claimed_requester, "not handling data request");
         }
     }
 }
 
-// Routed through the distributor (via SpiceDataDistributorSenderForNetwork) but handled by the
-// SpiceChunkValidatorActor. Forward it.
+// Checked here once, then handed to the data manager, which passes on to the chunk validator
+// the accesses of a chunk's producers.
 impl Handler<SpiceChunkContractAccessesMessage> for SpiceDataDistributorActor {
     fn handle(&mut self, msg: SpiceChunkContractAccessesMessage) {
-        let requests = self.data_manager.on_contract_accesses(msg.0.clone(), self.clock.now());
-        self.send_pull_requests(requests);
-        self.contract_accesses_validator_sender.send(msg);
+        let SpiceChunkContractAccessesMessage(accesses, _recv_permit) = msg;
+        let claimed_sender = accesses.sender().clone();
+        let accesses = match self.wire.verify_contract_accesses(accesses) {
+            Ok(accesses) => accesses,
+            Err(WireError::Rejected(rejected)) => {
+                self.record_rejected("contract_accesses", rejected);
+                tracing::debug!(target: "spice_data_distribution", ?rejected, ?claimed_sender, "rejected contract accesses");
+                return;
+            }
+            Err(WireError::Chain(err)) => {
+                tracing::warn!(target: "spice_data_distribution", ?err, ?claimed_sender, "failed to check contract accesses");
+                return;
+            }
+        };
+        let ContractAccessesOutput { pull_requests, producer_accesses } =
+            self.data_manager.on_contract_accesses(accesses, self.clock.now());
+        self.send_pull_requests(pull_requests);
+        if let Some(accesses) = producer_accesses {
+            self.contract_accesses_validator_sender.send(SpiceContractAccessesReceived(accesses));
+        }
     }
 }
 
@@ -304,6 +364,9 @@ impl Handler<SpiceReceiptProofNeeds> for SpiceDataDistributorActor {
 
 impl Handler<ProcessedBlock> for SpiceDataDistributorActor {
     fn handle(&mut self, ProcessedBlock { block_hash }: ProcessedBlock) {
+        if let Err(err) = self.wire.refresh_head_epochs() {
+            tracing::error!(target: "spice_data_distribution", ?err, "failed to read the chain head");
+        }
         match is_spice_or_last_pre_spice_block(
             &self.chain_store,
             self.epoch_manager.as_ref(),
@@ -337,7 +400,7 @@ impl SpiceDataDistributorActor {
         network_adapter: PeerManagerAdapter,
         executor_sender: Sender<ExecutorIncomingUnverifiedReceipts>,
         witness_validator_sender: Sender<SpanWrapped<SpiceChunkStateWitnessMessage>>,
-        contract_accesses_validator_sender: Sender<SpiceChunkContractAccessesMessage>,
+        contract_accesses_validator_sender: Sender<SpiceContractAccessesReceived>,
         contract_code_validator_sender: Sender<SpiceContractCodeDelivered>,
     ) -> Self {
         let data_manager = SpiceDataManager::new(
@@ -352,11 +415,11 @@ impl SpiceDataDistributorActor {
             epoch_manager.clone(),
             ServePolicies::new(chain_store.clone(), epoch_manager.clone()),
         );
-        let request_checker = DataRequestChecker::new(chain_store.clone(), epoch_manager.clone());
+        let wire = WireVerifier::new(chain_store.clone(), epoch_manager.clone());
         Self {
             clock,
             data_manager,
-            request_checker,
+            wire,
             data_server,
             // TODO(spice): Evaluate whether the same data parts ratio makes sense for all data
             // distributed.
@@ -374,6 +437,8 @@ impl SpiceDataDistributorActor {
             pushed_fallback_witnesses: HashSet::new(),
             #[cfg(feature = "test_features")]
             requester_faults: HashMap::new(),
+            #[cfg(feature = "test_features")]
+            rejected_messages: HashMap::new(),
         }
     }
 
@@ -393,6 +458,21 @@ impl SpiceDataDistributorActor {
     #[cfg(feature = "test_features")]
     pub fn requester_fault_count(&self, reason: RequesterFault) -> u64 {
         self.requester_faults.get(&reason).copied().unwrap_or(0)
+    }
+
+    /// How many `message`s this actor rejected for `reason` before the data manager.
+    #[cfg(all(test, feature = "test_features"))]
+    pub(crate) fn rejected_count(&self, message: &'static str, reason: Rejected) -> u64 {
+        self.rejected_messages.get(&(message, reason)).copied().unwrap_or(0)
+    }
+
+    /// Tallies a message rejected before the data manager.
+    fn record_rejected(&mut self, message: &'static str, reason: Rejected) {
+        metrics::SPICE_DATA_REJECTED_MESSAGES.with_label_values(&[message, reason.as_str()]).inc();
+        #[cfg(feature = "test_features")]
+        {
+            *self.rejected_messages.entry((message, reason)).or_default() += 1;
+        }
     }
 
     /// Tallies a rejected request, ignoring every other error. Errors that are not the sender's
@@ -479,16 +559,17 @@ impl SpiceDataDistributorActor {
         Ok((recipients, producers))
     }
 
-    /// Hands parts to the data manager and delivers the data it decodes.
-    pub(crate) fn receive_data(&mut self, data: SpicePartialData) -> Result<(), Error> {
+    /// Checks partial data, hands it to the data manager and delivers the data it decodes.
+    pub(crate) fn receive_data(&mut self, data: SpicePartialData) -> Result<(), ReceiveError> {
         let id = data.id().clone();
+        let data = self.wire.verify_partial_data(data)?;
         match self.data_manager.on_parts_received(data) {
             Ok(PartsOutcome::Decoded(decoded)) => {
                 self.deliver_decoded(decoded);
                 Ok(())
             }
             Ok(PartsOutcome::Collecting | PartsOutcome::AlreadySettled) => Ok(()),
-            Ok(PartsOutcome::NotWanted) => Err(Error::DataIsIrrelevant(id)),
+            Ok(PartsOutcome::NotWanted) => Err(ReceiveError::NotWanted(id)),
             Err(err) => Err(err.into()),
         }
     }
@@ -734,13 +815,8 @@ impl SpiceDataDistributorActor {
         let Some(signer) = self.validator_signer.get() else {
             return Err(Error::Other("without validator signer we cannot handle data requests"));
         };
-        let (requester, items) = match self.request_checker.check(signer.validator_id(), request) {
-            Ok(request) => request.into_parts(),
-            Err(CheckRequestError::Requester(fault)) => {
-                return Err(Error::RequesterFault(fault));
-            }
-            Err(CheckRequestError::Chain(err)) => return Err(err.into()),
-        };
+        let (requester, items) =
+            self.wire.check_request(signer.validator_id(), request)?.into_parts();
         for item in items {
             if !self.spice_gate.should_process_entry(
                 &self.chain_store,
@@ -788,7 +864,7 @@ impl SpiceDataDistributorActor {
         // lower-priority way for other nodes that aren't validators (e.g. rpc nodes) to get
         // data they require.
         // TODO(spice-data-distribution): Answer requesters without validator keys by route-back.
-        if let SpiceDataBody::Coded { parts, .. } = &body {
+        if let ServedBody::Coded { parts, .. } = &body {
             debug_assert_eq!(parts.len(), item.ordinals().len());
         }
         if let RequestedId::Coded(CodedId::Witness(chunk_id)) = id {
@@ -813,7 +889,7 @@ impl SpiceDataDistributorActor {
         }
         self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
             NetworkRequests::SpicePartialData {
-                partial_data: SpicePartialData::new(wire_id(item.id()), body, signer),
+                partial_data: SpicePartialData::new(wire_id(item.id()), wire_body(body), signer),
                 recipients: HashSet::from([requester.account_id().clone()]),
             },
         ));
@@ -892,10 +968,14 @@ impl SpiceDataDistributorActor {
         self.handle_data_manager_output(output);
     }
 
-    /// Sends the pull requests the data manager issued and delivers the data it decoded.
+    /// Sends the pull requests the data manager issued, then hands the chunk validator the
+    /// accesses it released before the data it decoded, so a witness finds its chunk's accesses.
     fn handle_data_manager_output(&self, output: ProcessedBlockOutput) {
-        let ProcessedBlockOutput { pull_requests, decoded } = output;
+        let ProcessedBlockOutput { pull_requests, decoded, producer_accesses } = output;
         self.send_pull_requests(pull_requests);
+        for accesses in producer_accesses {
+            self.contract_accesses_validator_sender.send(SpiceContractAccessesReceived(accesses));
+        }
         for data in decoded {
             self.deliver_decoded(data);
         }

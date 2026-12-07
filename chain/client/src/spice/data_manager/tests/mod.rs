@@ -1,8 +1,10 @@
 use super::item::{CodedItem, CodedTracker, CommitmentState, PartInsertResult};
-use super::request::{CheckedDataRequest, Requester};
+use super::request::Requester;
 use super::*;
 use crate::spice::chunk_executor_actor::{save_receipt_proof, save_witness_and_contract_accesses};
-use crate::spice::data_distributor_wire::coded_wire_id;
+use crate::spice::data_distributor_wire::{
+    Authenticated, PartialDataError, Rejected, WireError, WireVerifier, coded_wire_id,
+};
 use assert_matches::assert_matches;
 use near_async::time::Clock;
 use near_chain::test_utils::{get_chain_with_genesis, process_block_sync};
@@ -40,7 +42,6 @@ mod item;
 mod manager;
 mod orphans;
 mod request;
-mod sender;
 mod serve;
 mod serve_cap;
 mod serve_code;
@@ -159,7 +160,7 @@ fn producer(index: usize) -> AccountId {
 /// An item whose producers are `producer(0)` to `producer(count - 1)`.
 fn item_with_producers(count: usize) -> CodedItem {
     let producers = (0..count).map(producer).collect();
-    CodedItem::new(item_id(), 1, EpochId::default(), EpochId::default(), producers)
+    CodedItem::new(item_id(), 1, producers)
 }
 
 /// Inserts the first `DATA_PARTS` of `parts`, one from each of `senders`, and returns the
@@ -427,12 +428,32 @@ fn test_server(chain: &Chain) -> SpiceDataServer {
 
 /// The item of a request for `ordinals` of `id`.
 fn requested_item(id: &DataId, ordinals: BTreeSet<u64>) -> RequestedItem {
-    let wants = [(coded_wire_id(&id), ordinals)].into();
-    let (_requester, mut items) =
-        CheckedDataRequest::new(wants, Requester::Unverified(account("requester.near")))
-            .expect("the request is within the limits")
-            .into_parts();
-    items.remove(0)
+    let DataId::Coded(id) = id else { panic!("a contract code request names a chunk") };
+    RequestedItem::new(RequestedId::Coded(id.clone()), ordinals)
+}
+
+/// The wire module of a node on `chain_store` and `epoch_manager`.
+fn wire(
+    chain_store: &ChainStoreAdapter,
+    epoch_manager: &Arc<dyn EpochManagerAdapter>,
+) -> WireVerifier {
+    WireVerifier::new(chain_store.clone(), epoch_manager.clone())
+}
+
+impl SpiceDataManager {
+    /// `data` checked by the wire module of this node.
+    fn verify(
+        &self,
+        data: SpicePartialData,
+    ) -> Result<Authenticated<ReceivedData>, PartialDataError> {
+        wire(&self.chain_store, &self.epoch_manager).verify_partial_data(data)
+    }
+
+    /// Hands `data` to the manager through the wire module, as the actor does.
+    fn receive(&mut self, data: SpicePartialData) -> Result<PartsOutcome, SenderFault> {
+        let data = self.verify(data).expect("the test message passes the wire checks");
+        self.on_parts_received(data)
+    }
 }
 
 /// A shard tracker for a node that applies `shard`.

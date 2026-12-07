@@ -7,10 +7,10 @@ use near_primitives::reed_solomon::{
     ReedSolomonEncoderSerialize, ReedSolomonPartsTracker, reed_solomon_part_length,
 };
 use near_primitives::sharding::ReceiptProof;
-use near_primitives::spice::partial_data::SpiceDataCommitment;
+use near_primitives::spice::partial_data::{CodeBlob, SpiceDataCommitment};
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::{CodeBytes, CodeHash};
-use near_primitives::types::{AccountId, BlockHeight, EpochId, SpiceChunkId};
+use near_primitives::types::{AccountId, BlockHeight, SpiceChunkId};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -44,10 +44,6 @@ pub(crate) struct CodedItem {
     pub(super) id: CodedId,
     /// Height of the item's block.
     pub(super) height: BlockHeight,
-    /// Epoch of the item's block.
-    pub(super) epoch_id: EpochId,
-    /// Epoch after that block's. Producers may sign with their keys in either.
-    pub(super) next_epoch_id: EpochId,
     /// The item's producers, in the parts' encoding order.
     pub(super) producers: Vec<ItemProducer>,
     state: FetchState,
@@ -182,25 +178,12 @@ impl FetchItem {
 }
 
 impl CodedItem {
-    pub(crate) fn new(
-        id: CodedId,
-        height: BlockHeight,
-        epoch_id: EpochId,
-        next_epoch_id: EpochId,
-        producers: Vec<AccountId>,
-    ) -> Self {
+    pub(crate) fn new(id: CodedId, height: BlockHeight, producers: Vec<AccountId>) -> Self {
         let producers = producers
             .into_iter()
             .map(|account_id| ItemProducer { account_id, commitment: None })
             .collect();
-        Self {
-            id,
-            height,
-            epoch_id,
-            next_epoch_id,
-            producers,
-            state: FetchState::Fetching(HashMap::new()),
-        }
+        Self { id, height, producers, state: FetchState::Fetching(HashMap::new()) }
     }
 
     pub(super) fn mark_done(&mut self) {
@@ -365,18 +348,18 @@ impl CodeItem {
         self.holders.retain(|_, executed| executed.height >= height);
     }
 
-    /// Delivers `bytes` as the item's code if they hash to its code hash. Otherwise records
-    /// `sender` as a sender of bad bytes and leaves the item otherwise untouched.
+    /// Delivers `blob` as the item's code if it hashes to the item's code hash. Otherwise
+    /// records `sender` as a sender of bad bytes and leaves the item otherwise untouched.
     pub(super) fn insert_blob(
         &mut self,
         sender: &AccountId,
-        bytes: Box<[u8]>,
+        blob: CodeBlob,
     ) -> Result<Decoded, BadCodeBytes> {
-        if hash(&bytes) != self.code_hash.0 {
+        if blob.hash() != &self.code_hash.0 {
             self.bad_senders.insert(sender.clone());
             return Err(BadCodeBytes);
         }
-        Ok(Decoded::ContractCode(self.code_hash.clone(), CodeBytes(bytes.into())))
+        Ok(Decoded::ContractCode(self.code_hash.clone(), CodeBytes(blob.into_bytes().into())))
     }
 
     #[cfg(test)]
