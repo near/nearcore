@@ -9,7 +9,7 @@ use near_primitives::reed_solomon::{
 use near_primitives::sharding::ReceiptProof;
 use near_primitives::spice::partial_data::SpiceDataCommitment;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
-use near_primitives::types::{AccountId, BlockHeight, EpochId};
+use near_primitives::types::{AccountId, BlockHeight};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -35,10 +35,6 @@ pub(super) struct ItemProducer {
 pub(crate) struct FetchItem {
     /// Height of the item's block.
     pub(crate) height: BlockHeight,
-    /// Epoch of the item's block.
-    pub(super) epoch_id: EpochId,
-    /// Epoch after the block's. Producers may sign with their keys in either.
-    pub(super) next_epoch_id: EpochId,
     /// The item's producers, in the parts' encoding order.
     pub(super) producers: Vec<ItemProducer>,
     state: FetchState,
@@ -60,23 +56,12 @@ pub(super) enum CommitmentState {
 }
 
 impl FetchItem {
-    pub(crate) fn new(
-        height: BlockHeight,
-        epoch_id: EpochId,
-        next_epoch_id: EpochId,
-        producers: Vec<AccountId>,
-    ) -> Self {
+    pub(crate) fn new(height: BlockHeight, producers: Vec<AccountId>) -> Self {
         let producers = producers
             .into_iter()
             .map(|account_id| ItemProducer { account_id, commitment: None })
             .collect();
-        Self {
-            height,
-            epoch_id,
-            next_epoch_id,
-            producers,
-            state: FetchState::Fetching(HashMap::new()),
-        }
+        Self { height, producers, state: FetchState::Fetching(HashMap::new()) }
     }
 
     /// Drops the commitments; later parts are answered with `AlreadySettled`.
