@@ -19,36 +19,6 @@ pub(crate) fn try_fixed_array<const N: usize>(data: &[u8]) -> Result<[u8; N], In
     data.try_into().map_err(|_| InvalidLength { expected: N, received: data.len() })
 }
 
-/// Adapts a `secp256k1::rand` (`rand_core` 0.6) CSPRNG to `rand_core` 0.10's
-/// `TryRng` / `TryCryptoRng` bounds required by `curve25519-dalek` 5.1 and
-/// `ed25519-dalek` 3.0 while the workspace remains on `rand` 0.8.
-#[cfg(feature = "rand")]
-pub(crate) struct CryptoRngCompat<R>(pub(crate) R);
-
-#[cfg(feature = "rand")]
-impl<R: secp256k1::rand::RngCore> ed25519_dalek::rand_core::TryRng for CryptoRngCompat<R> {
-    type Error = ed25519_dalek::rand_core::Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        Ok(self.0.next_u32())
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        Ok(self.0.next_u64())
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        self.0.fill_bytes(dst);
-        Ok(())
-    }
-}
-
-#[cfg(feature = "rand")]
-impl<R: secp256k1::rand::RngCore + secp256k1::rand::CryptoRng>
-    ed25519_dalek::rand_core::TryCryptoRng for CryptoRngCompat<R>
-{
-}
-
 pub trait Packable: Sized {
     type Packed;
     fn unpack(data: &Self::Packed) -> Option<Self>;

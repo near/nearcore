@@ -749,12 +749,13 @@ impl SecretKey {
 
     #[cfg(feature = "rand")]
     pub fn from_random(key_type: KeyType) -> SecretKey {
-        use secp256k1::rand::rngs::OsRng;
+        use secp256k1::rand::{RngCore, rngs::OsRng};
 
         match key_type {
             KeyType::ED25519 => {
-                let mut rng = crate::util::CryptoRngCompat(OsRng);
-                let keypair = ed25519_dalek::SigningKey::generate(&mut rng);
+                let mut seed = [0u8; ed25519_dalek::SECRET_KEY_LENGTH];
+                OsRng.fill_bytes(&mut seed);
+                let keypair = ed25519_dalek::SigningKey::from_bytes(&seed);
                 SecretKey::ED25519(ED25519SecretKey(keypair.to_keypair_bytes()))
             }
             KeyType::SECP256K1 => SecretKey::SECP256K1(secp256k1::SecretKey::new(&mut OsRng)),
