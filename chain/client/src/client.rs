@@ -191,7 +191,7 @@ pub struct Client {
     /// watch::Sender used to notify watchers about new postprocessed blocks.
     pub block_notification_watch_sender:
         tokio::sync::watch::Sender<Option<BlockNotificationMessage>>,
-    pub(crate) verified_peer_heights: VerifiedPeerHeights,
+    pub verified_peer_heights: VerifiedPeerHeights,
 }
 
 impl AsRef<Client> for Client {

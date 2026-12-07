@@ -68,6 +68,11 @@ impl VerifiedPeerHeights {
     pub fn prune_at_or_below(&mut self, height: BlockHeight) {
         self.by_peer.retain(|_, recorded| *recorded > height);
     }
+
+    /// Number of peers with a recorded height.
+    pub fn num_peers(&self) -> usize {
+        self.by_peer.len()
+    }
 }
 
 #[cfg(test)]

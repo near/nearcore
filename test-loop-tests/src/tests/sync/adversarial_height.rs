@@ -8,6 +8,9 @@
 
 use super::util::{TEST_EPOCH_SYNC_HORIZON, run_until_synced, track_sync_status};
 use crate::setup::builder::TestLoopBuilder;
+#[cfg(feature = "test_features")]
+use crate::setup::env::TestLoopEnv;
+#[cfg(feature = "test_features")]
 use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::setup::peer_manager_actor::ClientSenderForTestLoopNetwork;
 use crate::setup::peer_manager_actor::TestLoopNetworkBlockInfo;
@@ -21,11 +24,19 @@ use near_async::messaging::{CanSend, Sender};
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
 use near_client::BlockResponse;
+#[cfg(feature = "test_features")]
+use near_client::SyncStatus;
+#[cfg(feature = "test_features")]
+use near_client::sync::state::sync_hash_stale_above_height;
 use near_crypto::{KeyType, SecretKey};
+#[cfg(feature = "test_features")]
+use near_network::types::NetworkRequests;
 use near_network::types::PeerInfo;
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::block::Block;
+#[cfg(feature = "test_features")]
+use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::Balance;
@@ -304,10 +315,19 @@ fn relay_block_from_peer(node: &NodeExecutionData, peer: &PeerInfo, block: Arc<B
         peer: peer.clone(),
         block_header: block.header().clone(),
     });
+    deliver_unrequested_block(node, peer.id.clone(), block);
+}
+
+/// The client half of [`relay_block_from_peer`]: the block reaches the client, but
+/// the network does not record `peer_id` as connected. Models a peer that relays
+/// once and leaves.
+fn deliver_unrequested_block(node: &NodeExecutionData, peer_id: PeerId, block: Arc<Block>) {
     let client_sender: ClientSenderForTestLoopNetwork = node.into();
-    drop(client_sender.block.send_async(
-        BlockResponse { block, peer_id: peer.id.clone(), was_requested: false }.span_wrap(),
-    ));
+    drop(
+        client_sender
+            .block
+            .send_async(BlockResponse { block, peer_id, was_requested: false }.span_wrap()),
+    );
 }
 
 /// A block claiming `height` that no validator signed.
@@ -319,29 +339,12 @@ fn block_with_raised_height(block: &Block, height: BlockHeight) -> Arc<Block> {
     Arc::new(raised)
 }
 
-// Scenario: a node in state sync is fed a fabricated far-ahead peer height while
-// the real chain has not moved past its sync hash. The stale sync hash check must
-// not act on that claim: acting on it sends the node through an EpochSyncDataReset.
-//
-// Setup:
-//   - 4 validators, epoch_length=10, 4 shards
-//   - Add a fresh node and drop its state part requests so it stays in StateSync
-//   - Advertise a height many epochs ahead, from a peer id nobody vouches for
-//   - Keep the honest chain below the stale threshold, so the claim is the only
-//     thing that could trigger a reset
-//
-// Requires test_features because STALE_SYNC_HASH_THRESHOLD is lowered from 100 to
-// 5 under that feature, making the threshold reachable with epoch_length=10.
-#[test]
+/// Runs 4 validators (4 shards, `epoch_length`) past the epoch sync horizon, then
+/// adds a fresh node "victim" whose state part requests are dropped, so it stays
+/// in state sync with its head frozen. Returns once the victim is in `StateSync`,
+/// with the victim's index and its sync hash.
 #[cfg(feature = "test_features")]
-fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
-    use near_client::SyncStatus;
-    use near_client::sync::state::sync_hash_stale_above_height;
-    use near_network::types::NetworkRequests;
-
-    init_test_logger();
-
-    let epoch_length = 10;
+fn setup_victim_held_in_state_sync(epoch_length: BlockHeight) -> (TestLoopEnv, usize, CryptoHash) {
     let accounts = make_accounts(100);
     let mut env = TestLoopBuilder::new()
         .validators(4, 0)
@@ -379,6 +382,57 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
         unreachable!("run_until returned only once in state sync")
     };
     let victim_sync_hash = state_sync_status.sync_hash;
+    (env, victim_idx, victim_sync_hash)
+}
+
+/// The victim from [`setup_victim_held_in_state_sync`] is still in state sync on
+/// `sync_hash` and was not wiped. The honest chain must stay at or below the stale
+/// threshold: above it the honest chain itself would ask for a reset, and the
+/// caller's assertions would prove nothing.
+#[cfg(feature = "test_features")]
+fn assert_victim_held_in_state_sync(
+    env: &TestLoopEnv,
+    victim_idx: usize,
+    sync_hash: CryptoHash,
+    epoch_length: BlockHeight,
+) {
+    let sync_hash_height =
+        env.node(0).client().chain.get_block_header(&sync_hash).unwrap().height();
+    let validator_height = env.node(0).head().height;
+    let stale_threshold = sync_hash_stale_above_height(sync_hash_height, epoch_length);
+    assert!(
+        validator_height <= stale_threshold,
+        "honest height {validator_height} must stay at or below {stale_threshold}",
+    );
+    let SyncStatus::StateSync(state_sync_status) =
+        &env.node(victim_idx).client().sync_handler.sync_status
+    else {
+        panic!("victim left state sync")
+    };
+    assert_eq!(state_sync_status.sync_hash, sync_hash);
+    assert!(!env.test_loop.is_denylisted("victim"), "victim must not be wiped");
+}
+
+// Scenario: a node in state sync is fed a fabricated far-ahead peer height while
+// the real chain has not moved past its sync hash. The stale sync hash check must
+// not act on that claim: acting on it sends the node through an EpochSyncDataReset.
+//
+// Setup:
+//   - 4 validators, epoch_length=10, 4 shards
+//   - Add a fresh node and drop its state part requests so it stays in StateSync
+//   - Advertise a height many epochs ahead, from a peer id nobody vouches for
+//   - Keep the honest chain below the stale threshold, so the claim is the only
+//     thing that could trigger a reset
+//
+// Requires test_features because STALE_SYNC_HASH_THRESHOLD is lowered from 100 to
+// 5 under that feature, making the threshold reachable with epoch_length=10.
+#[test]
+#[cfg(feature = "test_features")]
+fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
+    init_test_logger();
+
+    let epoch_length = 10;
+    let (mut env, victim_idx, victim_sync_hash) = setup_victim_held_in_state_sync(epoch_length);
     let sync_hash_height =
         env.node(0).client().chain.get_block_header(&victim_sync_hash).unwrap().height();
 
@@ -394,23 +448,77 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
 
     env.node_runner(0).run_for_number_of_blocks(3);
 
-    // The honest chain must stay below the threshold, or it would be the one asking
-    // for the reset and the assertion below would prove nothing.
-    let validator_height = env.node(0).head().height;
-    let stale_threshold = sync_hash_stale_above_height(sync_hash_height, epoch_length);
-    assert!(
-        validator_height <= stale_threshold,
-        "honest height {validator_height} must stay at or below {stale_threshold}",
-    );
-    let SyncStatus::StateSync(state_sync_status) =
-        &env.node(victim_idx).client().sync_handler.sync_status
-    else {
-        panic!("the claim pushed the victim out of state sync")
-    };
-    assert_eq!(state_sync_status.sync_hash, victim_sync_hash);
-    assert!(!env.test_loop.is_denylisted("victim"), "victim must not be wiped");
+    assert_victim_held_in_state_sync(&env, victim_idx, victim_sync_hash, epoch_length);
     assert_execution_kept_up(&env);
     assert_certification_kept_up(&env);
+}
+
+// Scenario: a node in state sync keeps its head frozen, so pruning verified peer
+// heights at the head removes nothing. Each peer id that relays one valid
+// unrequested block above the head must not grow the map without bound.
+//
+// Setup:
+//   - Same as the test above: a fresh node held in StateSync
+//   - Deliver one real block above the frozen head from RELAYING_PEERS fresh peer
+//     ids that never connect
+//   - Keep the honest chain below the stale threshold, so the victim stays in
+//     StateSync and the head stays frozen
+//
+// Requires test_features for the same reason as the test above.
+#[test]
+#[cfg(feature = "test_features")]
+fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
+    // Must exceed the map's capacity once it has one; the fix then asserts
+    // `num_peers() <= capacity`.
+    const RELAYING_PEERS: usize = 300;
+
+    init_test_logger();
+
+    let epoch_length = 10;
+    let (mut env, victim_idx, victim_sync_hash) = setup_victim_held_in_state_sync(epoch_length);
+
+    // A real block the victim can verify: its header head is in an epoch the
+    // victim knows.
+    let victim = env.node(victim_idx);
+    let head_before = victim.head().height;
+    let header_head_hash = victim.client().chain.header_head().unwrap().last_block_hash;
+    let block = env.node(0).block(header_head_hash);
+    victim
+        .client()
+        .chain
+        .verify_header_approvals_without_ancestry(block.header())
+        .expect("the victim must verify the relayed block's approvals");
+    // `prev_height` above the frozen head (so `height` is too): the block records
+    // whether the map stores `height` or `prev_height`.
+    let prev_height = block.header().prev_height().unwrap();
+    assert!(
+        prev_height > head_before,
+        "relayed block's prev_height {prev_height} must be above the frozen head {head_before}",
+    );
+
+    for i in 0..RELAYING_PEERS {
+        let seed = format!("relayer{i}");
+        let peer_id = PeerId::new(SecretKey::from_seed(KeyType::ED25519, &seed).public_key());
+        deliver_unrequested_block(&env.node_datas[victim_idx], peer_id, block.clone());
+    }
+
+    // Each validator relay prunes at the frozen head, which removes nothing.
+    env.node_runner(0).run_for_number_of_blocks(3);
+
+    assert_victim_held_in_state_sync(&env, victim_idx, victim_sync_hash, epoch_length);
+    let victim = env.node(victim_idx);
+    assert_eq!(victim.head().height, head_before, "the victim's head must stay frozen");
+    let verified_peer_heights = &victim.client().verified_peer_heights;
+    assert!(
+        verified_peer_heights.max_height_across_peers() >= Some(prev_height),
+        "the victim must keep a verified height at or above the relayed block's prev_height",
+    );
+    let num_peers = verified_peer_heights.num_peers();
+    assert!(
+        num_peers < RELAYING_PEERS,
+        "verified peer heights must stay bounded while the head is frozen: \
+         {num_peers} entries after {RELAYING_PEERS} relaying peer ids",
+    );
 }
 
 // Scenario: a node bootstrapping from genesis is fed a fabricated far-ahead peer
