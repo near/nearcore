@@ -245,6 +245,30 @@ mod json_tests {
     }
 
     #[test]
+    fn report_sorts_columns_and_preserves_independent_byte_counts() {
+        let distribution = DataSizeDistribution::new(
+            vec![(2, 2), (3, 1)],
+            vec![(5, 2), (7, 1)],
+            vec![
+                ("Zeta".to_string(), ColumnFamilyCountAndSize {
+                    number_of_pairs: 1, size: 3, value_size: 7,
+                }),
+                ("Alpha".to_string(), ColumnFamilyCountAndSize {
+                    number_of_pairs: 2, size: 4, value_size: 10,
+                }),
+            ],
+        );
+        let report = distribution.json_report(1, None);
+        assert_eq!(
+            report["columns"],
+            serde_json::json!([
+                {"column": "Alpha", "pairs": 2, "key_bytes": 4, "value_bytes": 10},
+                {"column": "Zeta", "pairs": 1, "key_bytes": 3, "value_bytes": 7},
+            ])
+        );
+    }
+
+    #[test]
     fn empty_report_is_valid_json() {
         let report = DataSizeDistribution::new(vec![], vec![], vec![]).json_report(0, None);
         assert_eq!(report["pairs"], 0);
