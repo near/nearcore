@@ -412,3 +412,88 @@ impl ReshardingManager {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ReshardingManager;
+    use near_crypto::{KeyType, PublicKey};
+    use near_primitives::bandwidth_scheduler::BandwidthRequests;
+    use near_primitives::congestion_info::CongestionInfo;
+    use near_primitives::hash::CryptoHash;
+    use near_primitives::shard_layout::ShardLayout;
+    use near_primitives::types::chunk_extra::ChunkExtra;
+    use near_primitives::types::validator_stake::ValidatorStake;
+    use near_primitives::types::{AccountId, Balance, Gas, ProtocolVersion};
+    use near_primitives::version::ProtocolFeature;
+    use near_store::ShardUId;
+
+    /// The shard below "test1" splits at "boundary". Returns the child layout and the
+    /// parent's chunk extra, which holds a proposal for "alice" (left child) and "carol"
+    /// (right child).
+    fn split_with_proposal_in_each_child() -> (ShardLayout, ChunkExtra) {
+        let base_shard_layout = ShardLayout::multi_shard(3, 3);
+        let child_shard_layout =
+            ShardLayout::derive_shard_layout(&base_shard_layout, "boundary".parse().unwrap());
+        let proposals = ["alice", "carol"]
+            .map(|account_id| {
+                let public_key = PublicKey::empty(KeyType::ED25519);
+                ValidatorStake::new(account_id.parse().unwrap(), public_key, Balance::from_near(1))
+            })
+            .to_vec();
+        let parent_chunk_extra = ChunkExtra::new(
+            &CryptoHash::default(),
+            CryptoHash::default(),
+            proposals,
+            Gas::ZERO,
+            Gas::ZERO,
+            Balance::ZERO,
+            Some(CongestionInfo::default()),
+            BandwidthRequests::empty(),
+            None,
+        );
+        (child_shard_layout, parent_chunk_extra)
+    }
+
+    fn child_proposal_accounts(
+        parent_chunk_extra: &ChunkExtra,
+        child_shard_layout: &ShardLayout,
+        child_account: &str,
+        protocol_version: ProtocolVersion,
+    ) -> Vec<AccountId> {
+        let child_shard_uid: ShardUId =
+            child_shard_layout.account_id_to_shard_uid(&child_account.parse().unwrap());
+        let mut child_chunk_extra = parent_chunk_extra.clone();
+        ReshardingManager::retain_child_validator_proposals(
+            &mut child_chunk_extra,
+            child_shard_layout,
+            &child_shard_uid,
+            protocol_version,
+        );
+        child_chunk_extra.validator_proposals().map(|p| p.account_id().clone()).collect()
+    }
+
+    #[test]
+    fn test_child_keeps_only_own_validator_proposals() {
+        let (layout, parent) = split_with_proposal_in_each_child();
+        let version = ProtocolFeature::SplitValidatorProposalsByChild.protocol_version();
+
+        // Check: each child keeps only the proposal of its own account.
+        let alice: AccountId = "alice".parse().unwrap();
+        let carol: AccountId = "carol".parse().unwrap();
+        assert_eq!(child_proposal_accounts(&parent, &layout, "alice", version), vec![alice]);
+        assert_eq!(child_proposal_accounts(&parent, &layout, "carol", version), vec![carol]);
+    }
+
+    // TODO: delete once `MIN_SUPPORTED_PROTOCOL_VERSION` reaches
+    // `SplitValidatorProposalsByChild`.
+    #[test]
+    fn test_child_keeps_all_validator_proposals_before_feature() {
+        let (layout, parent) = split_with_proposal_in_each_child();
+        let version = ProtocolFeature::SplitValidatorProposalsByChild.protocol_version() - 1;
+
+        // Check: both children keep all of the parent's proposals.
+        let all: Vec<AccountId> = vec!["alice".parse().unwrap(), "carol".parse().unwrap()];
+        assert_eq!(child_proposal_accounts(&parent, &layout, "alice", version), all);
+        assert_eq!(child_proposal_accounts(&parent, &layout, "carol", version), all);
+    }
+}
