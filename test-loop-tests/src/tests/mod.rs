@@ -90,6 +90,7 @@ mod replay_chunks;
 mod resharding_cold_storage;
 mod resharding_missing_chunks;
 mod resharding_v3;
+mod resharding_validator_proposals;
 mod sha3;
 mod sharded_rpc;
 mod sharded_rpc_reliability;
