@@ -6,7 +6,6 @@
 
 ### Non-protocol Changes
 
-* New `state_sync.stale_sync_hash_threshold` config option (default 100): a state-syncing node restarts from epoch sync once a verified height is more than `epoch_length` plus this many blocks above its sync hash. ([#17083](https://github.com/near/nearcore/pull/17083))
 * All state request server threads share one throttle window, which admits `state_requests_per_throttle_period` times `state_request_server_threads` requests (120 per 30 seconds by default).
 * Raised the minimum supported Rust version to 1.100.0. Building `nearcore` from source now requires a Rust 1.100.0 toolchain.
 * The `validators` RPC no longer returns per-shard chunk endorsement stats for each validator: `shards_endorsed`, `num_produced_endorsements_per_shard` and `num_expected_endorsements_per_shard` are removed from `current_validators` entries. The totals `num_produced_endorsements` and `num_expected_endorsements` are unchanged. The new top-level `chunk_endorsements_per_shard` gives each shard's endorsements in the current epoch, summed over its chunk validators. ([#16608](https://github.com/near/nearcore/pull/16608))
