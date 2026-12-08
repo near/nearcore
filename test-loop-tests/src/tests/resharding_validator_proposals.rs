@@ -112,11 +112,13 @@ fn slow_test_resharding_late_child_chunk_keeps_newer_stake() {
         env.rpc_node().tx_from_actions(&staker, &staker, vec![action])
     };
     let older_stake = env.rpc_node().view_account_query(&staker).unwrap().locked;
+    let max_split_height = env.rpc_node().head().height + 5 * epoch_length;
     while epoch_manager.get_shard_layout(&env.rpc_node().head().epoch_id).unwrap()
         != new_shard_layout
     {
-        env.rpc_node().submit_tx(stake_tx(&env, older_stake));
         let height = env.rpc_node().head().height;
+        assert!(height < max_split_height, "no split by height {max_split_height}");
+        env.rpc_node().submit_tx(stake_tx(&env, older_stake));
         env.rpc_runner().run_until_head_height(height + 1);
     }
 

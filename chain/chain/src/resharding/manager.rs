@@ -227,6 +227,8 @@ impl ReshardingManager {
 
             let child_epoch_id = self.epoch_manager.get_next_epoch_id(&block_hash)?;
             let child_shard_layout = self.epoch_manager.get_shard_layout(&child_epoch_id)?;
+            let child_protocol_version =
+                self.epoch_manager.get_epoch_protocol_version(&child_epoch_id)?;
             let child_congestion_info = Self::get_child_congestion_info(
                 &parent_trie,
                 &parent_shard_layout,
@@ -263,7 +265,7 @@ impl ReshardingManager {
                 &mut child_chunk_extra,
                 &child_shard_layout,
                 new_shard_uid,
-                self.epoch_manager.get_epoch_protocol_version(&child_epoch_id)?,
+                child_protocol_version,
             );
 
             chain_store_update.save_chunk_extra(
