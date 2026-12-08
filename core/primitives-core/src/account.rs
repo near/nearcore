@@ -1,6 +1,7 @@
+use crate::borsh_bounded;
 use crate::hash::CryptoHash;
 use crate::types::{Balance, Nonce, NonceIndex, StorageUsage};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 pub use near_account_id as id;
 use near_account_id::AccountId;
 use near_schema_checker_lib::ProtocolSchema;
@@ -788,6 +789,7 @@ impl BorshSerialize for Account {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Hash,
@@ -868,6 +870,7 @@ impl AccessKey {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Hash,
@@ -879,6 +882,7 @@ impl AccessKey {
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct GasKeyInfo {
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub balance: Balance,
     pub num_nonces: NonceIndex,
 }
@@ -897,6 +901,7 @@ impl GasKeyInfo {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Hash,
@@ -947,6 +952,7 @@ impl AccessKeyPermission {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     PartialEq,
@@ -964,6 +970,7 @@ pub struct FunctionCallPermission {
     /// `None` means unlimited allowance.
     /// NOTE: To change or increase the allowance, the old access key needs to be deleted and a new
     /// access key should be created.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::option_balance")]
     pub allowance: Option<Balance>,
 
     // This isn't an AccountId because already existing records in testnet genesis have invalid
