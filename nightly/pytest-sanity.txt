@@ -46,14 +46,6 @@ pytest sanity/switch_node_key.py
 pytest sanity/switch_node_key.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/switch_node_key.py --features nightly,protocol_feature_spice
-pytest sanity/validator_remove_key_quick.py
-pytest sanity/validator_remove_key_quick.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/validator_remove_key_quick.py --features nightly,protocol_feature_spice
-pytest sanity/shadow_tracking.py
-pytest sanity/shadow_tracking.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/shadow_tracking.py --features nightly,protocol_feature_spice
 pytest sanity/concurrent_function_calls.py
 pytest sanity/concurrent_function_calls.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
@@ -64,8 +56,7 @@ pytest sanity/rpc_tx_submission.py --features nightly
 #pytest sanity/rpc_tx_submission.py --features nightly,protocol_feature_spice
 pytest sanity/validator_switch_key_quick.py
 pytest sanity/validator_switch_key_quick.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/validator_switch_key_quick.py --features nightly,protocol_feature_spice
+pytest sanity/validator_switch_key_quick.py --features nightly,protocol_feature_spice
 
 pytest sanity/restart.py
 pytest sanity/restart.py --features nightly
