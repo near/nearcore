@@ -43,8 +43,14 @@ use tokio_util::sync::CancellationToken;
 
 /// A verified block from a later epoch than the sync hash and above the
 /// returned height makes the sync hash stale. By then the network is near the
-/// next epoch's sync point, and peers no longer serve this sync hash's state
-/// parts.
+/// next epoch's sync point, and peers have most likely replaced this sync
+/// hash's snapshot.
+///
+/// The next sync hash can come later than this height: without spice if the
+/// next epoch misses more chunks early on than this one did, with spice if
+/// execution or certification of its first block lags. Then the check fires
+/// while peers still serve these state parts, and a node that could have
+/// finished resets instead.
 ///
 /// The height must stay within the epoch after the sync hash's epoch. During
 /// state sync the node knows the validators only up to that epoch, so it cannot
