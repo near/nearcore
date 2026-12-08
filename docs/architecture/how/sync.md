@@ -152,7 +152,11 @@ peer requests a proof, the node returns the pre-computed proof directly without
 any on-the-fly derivation. The proof targets epoch T-2 (not T-1) because
 `transaction_validity_period` requires approximately two epochs worth of block
 headers for transaction validation. Proofs older than 3 epochs are rejected
-by the receiving node (this bound matches `MIN_GC_NUM_EPOCHS_TO_KEEP`).
+by the receiving node (this bound matches `MIN_GC_NUM_EPOCHS_TO_KEEP`). The
+receiving node also rejects a proof as too recent when the peer's advertised
+height is below the proof's epoch start plus
+`max(epoch_length, transaction_validity_period)`. A peer at exactly that height,
+such as a peer at the first block of an epoch, passes.
 
 Archival nodes skip epoch sync entirely, since they need the full history.
 
