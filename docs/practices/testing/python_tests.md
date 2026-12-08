@@ -245,10 +245,10 @@ impossible to be invoked by an honest node. For such tests, we provide the
 `adv_*` RPC methods. They are accepted only when `adversarial_mode` is `Rpc`,
 which the test cluster sets on every node (see above).
 
-It's an advanced feature, and more thorough documentation is a TODO. Most of the
-tests that use these methods are under `{nearcore}/pytest/tests/adversarial`,
-refer to them for how they can be used. See `process_adversarial_request_internal`
-in `chain/jsonrpc/src/lib.rs` for the list of methods, and
+It's an advanced feature, and more thorough documentation is a TODO. For an
+example, see `BaseNode.check_store` in `{nearcore}/pytest/lib/cluster.py`, which
+calls `adv_check_store`. See `process_adversarial_request_internal` in
+`chain/jsonrpc/src/lib.rs` for the list of methods, and
 `NetworkAdversarialMessage` in `chain/client/src/client_actor.rs` for how they
 reach the node.
 

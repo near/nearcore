@@ -224,10 +224,7 @@ pub fn modify_header_responses(
         let modify_headers = modify_headers.clone();
         let results = results_clone.clone();
         future_spawner.spawn("modified header response", async move {
-            let Ok(Some(headers)) = future.await else {
-                return;
-            };
-            let headers = modify_headers(headers);
+            let headers = modify_headers(future.await.unwrap().unwrap());
             // The node may be killed before it answers.
             let response = BlockHeadersResponse(headers, peer_id).span_wrap();
             if let Ok(result) = responder.send_async(response).await {

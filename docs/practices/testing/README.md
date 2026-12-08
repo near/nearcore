@@ -165,4 +165,5 @@ that it normally would not perform.
 The actions can include lying about the known chain height, producing multiple
 blocks for the same height, or disabling doomslug.
 
-See all the tests under `pytest/tests/adversarial` for some examples.
+See `test_rpc_adv_switch_to_height` and `test_rpc_adv_produce_blocks` in
+`test-loop-tests/src/tests/jsonrpc.rs` for examples.

@@ -43,6 +43,7 @@ fn test_invalid_header_in_header_sync_is_rejected() {
     );
 
     // Check: the client rejects the first response with `BadBlockHeader`, and the node still syncs.
+    // Header sync has one request in flight at a time, so `results` is in response order.
     run_until_synced(&mut env.test_loop, &env.node_datas, new_node_idx, 0);
     assert_eq!(results.lock().first(), Some(&Err(ReasonForBan::BadBlockHeader)));
 }
