@@ -1,4 +1,4 @@
-use crate::config::SocketOptions;
+use crate::config::{DecodeMemoryLimits, SocketOptions};
 use crate::network_protocol::{
     Encoding, Handshake, HandshakeFailureReason, PartialEdgeInfo, PeerChainInfoV2, PeerIdOrHash,
     PeerMessage, PeerMessageFrames, Ping, Pong, RawRoutedMessage, T2MessageBody, TieredMessageBody,
@@ -566,9 +566,10 @@ impl PeerStream {
         }
 
         self.buf.advance(4);
-        let msg = PeerMessage::deserialize_frames(&PeerMessageFrames::proto(
-            self.buf[..msg_length].to_vec(),
-        ));
+        let msg = PeerMessage::deserialize_frames(
+            &PeerMessageFrames::proto(self.buf[..msg_length].to_vec()),
+            &DecodeMemoryLimits::default(),
+        );
         self.buf.advance(msg_length);
 
         // make sure we can probably read the next message in one syscall next time
@@ -576,7 +577,8 @@ impl PeerStream {
         if max_len_after_next_read < 512 {
             self.buf.reserve(512 - max_len_after_next_read);
         }
-        msg.map(|(_, m)| {
+        msg.map(|decoded| {
+            let m = decoded.msg;
             tracing::debug!(target: "network", connection = ?&self, message = %&m, msg_length, "received peer message");
             (m, first_byte_time)
         })

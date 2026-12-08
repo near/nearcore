@@ -12,7 +12,10 @@ use crate::config::DecodeMemoryTier;
 use borsh::{BorshDeserialize, BorshSerialize};
 
 /// Kind of a `PeerMessage`.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr,
+)]
+#[cfg_attr(test, derive(strum::EnumVariantNames))]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum PeerMessageKind {
@@ -54,7 +57,10 @@ pub enum TieredMessageKind {
 }
 
 /// Kind of a `T1MessageBody`. Discriminants match the ones of `T1MessageBody`.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr,
+)]
+#[cfg_attr(test, derive(strum::EnumVariantNames))]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum T1MessageKind {
@@ -78,7 +84,10 @@ pub enum T1MessageKind {
 }
 
 /// Kind of a `T2MessageBody`. Discriminants match the ones of `T2MessageBody`.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr,
+)]
+#[cfg_attr(test, derive(strum::EnumVariantNames))]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum T2MessageKind {
@@ -97,7 +106,6 @@ pub enum T2MessageKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(strum::EnumIter))]
 pub(crate) enum MessageSizeClass {
     Small,
     Medium,
@@ -130,10 +138,18 @@ impl PeerMessageKind {
         self.size_class().max_size()
     }
 
-    // Unused until message bodies are decoded with a memory limit.
-    #[allow(dead_code)]
     pub(crate) fn decode_memory_tier(&self) -> DecodeMemoryTier {
         self.size_class().decode_memory_tier()
+    }
+
+    /// Name of the message type, the same as `PeerMessage::msg_variant` of a message of this
+    /// kind. A routed kind gives the name of its body.
+    pub(crate) fn variant(&self) -> &'static str {
+        match self {
+            PeerMessageKind::Routed(TieredMessageKind::T1(kind)) => kind.into(),
+            PeerMessageKind::Routed(TieredMessageKind::T2(kind)) => kind.into(),
+            _ => self.into(),
+        }
     }
 
     pub(crate) fn size_class(&self) -> MessageSizeClass {
@@ -322,12 +338,12 @@ mod tests {
     use super::{
         MessageSizeClass, PeerMessageKind, T1MessageKind, T2MessageKind, TieredMessageKind,
     };
-    use crate::config::{DecodeMemoryLimits, DecodeMemoryTier};
+    use crate::config::DecodeMemoryTier;
     use crate::network_protocol::{
         MAX_HUGE_MESSAGE_SIZE, MAX_LARGE_MESSAGE_SIZE, MAX_MEDIUM_MESSAGE_SIZE,
-        MAX_SMALL_MESSAGE_SIZE,
+        MAX_SMALL_MESSAGE_SIZE, PeerMessage, T1MessageBody, T2MessageBody,
     };
-    use strum::IntoEnumIterator;
+    use strum::VariantNames;
 
     #[test]
     fn size_class_max_size() {
@@ -382,12 +398,12 @@ mod tests {
         }
     }
 
+    /// A body over its decode memory limit is labelled by its header kind, a decoded one by
+    /// `msg_variant`, so the names must match.
     #[test]
-    fn default_decode_memory_limits_cover_max_size() {
-        let limits = DecodeMemoryLimits::default();
-        for class in MessageSizeClass::iter() {
-            let limit = limits.limit_bytes(class.decode_memory_tier());
-            assert!(limit >= class.max_size(), "{class:?}: limit {limit} < {}", class.max_size());
-        }
+    fn kind_variant_names_match_message_variant_names() {
+        assert_eq!(PeerMessageKind::VARIANTS, PeerMessage::VARIANTS);
+        assert_eq!(T1MessageKind::VARIANTS, T1MessageBody::VARIANTS);
+        assert_eq!(T2MessageKind::VARIANTS, T2MessageBody::VARIANTS);
     }
 }

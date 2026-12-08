@@ -7,9 +7,12 @@ use crate::testonly::{Rng, make_rng};
 use crate::types::{Disconnect, HandshakeFailureReason, PeerMessage};
 use crate::types::{PartialEncodedChunkRequestMsg, PartialEncodedChunkResponseMsg};
 use anyhow::{Context as _, bail};
+use assert_matches::assert_matches;
 use itertools::Itertools as _;
 use near_async::time;
-use near_crypto::KeyType;
+use near_crypto::{
+    InMemorySigner, KeyType, ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH,
+};
 use near_primitives::action::delegate::{DelegateAction, NonDelegateAction, SignedDelegateAction};
 use near_primitives::action::{Action, TransferAction};
 use near_primitives::challenge::{BlockDoubleSign, ChallengeBody};
@@ -129,11 +132,13 @@ fn serialize_deserialize_signed_structs() {
                 continue;
             }
             for m in &msgs {
-                let (_, m2) = PeerMessage::deserialize_frames(&m.serialize_with_encoding(encoding))
-                    .with_context(|| {
-                        format!("{m}, encoding={encoding:?}, signed={signed_encoding:?}")
-                    })
-                    .unwrap();
+                let m2 = PeerMessage::deserialize_frames(
+                    &m.serialize_with_encoding(encoding),
+                    &DecodeMemoryLimits::default(),
+                )
+                .with_context(|| format!("{m}, encoding={encoding:?}, signed={signed_encoding:?}"))
+                .unwrap()
+                .msg;
                 assert_eq!(*m, m2);
                 // The signed structs are still valid after the round trip.
                 match m2 {
@@ -167,8 +172,12 @@ fn proto_omits_borsh_signed_account_data() {
         incremental: true,
         requesting_full_sync: false,
     });
-    let (_, got) =
-        PeerMessage::deserialize_frames(&msg.serialize_with_encoding(Encoding::Proto)).unwrap();
+    let got = PeerMessage::deserialize_frames(
+        &msg.serialize_with_encoding(Encoding::Proto),
+        &DecodeMemoryLimits::default(),
+    )
+    .unwrap()
+    .msg;
     assert_eq!(
         got,
         PeerMessage::SyncAccountsData(SyncAccountsData {
@@ -459,6 +468,15 @@ fn make_extra_test_messages(rng: &mut Rng, chain: &data::Chain) -> Vec<PeerMessa
     ]
 }
 
+fn make_all_test_messages() -> Vec<PeerMessage> {
+    let mut rng = make_rng(89028037453);
+    let mut clock = time::FakeClock::default();
+    let chain = data::Chain::make(&mut clock, &mut rng, 12);
+    let mut msgs = make_test_messages(&mut rng, &clock, &chain);
+    msgs.extend(make_extra_test_messages(&mut rng, &chain));
+    msgs
+}
+
 #[test]
 fn serialize_deserialize() -> anyhow::Result<()> {
     let mut rng = make_rng(89028037453);
@@ -468,13 +486,20 @@ fn serialize_deserialize() -> anyhow::Result<()> {
 
     // Check that serialize;deserialize = 1
     for encoding in [Encoding::Proto, Encoding::Borsh] {
+        let borsh = encoding == Encoding::Borsh;
         for m in &msgs {
             let frames = m.serialize_with_encoding(encoding);
-            let (_, m2) =
-                PeerMessage::deserialize_frames(&frames).with_context(|| m.to_string())?;
-            if *m != m2 {
-                bail!("deserialize(serialize({m}) = {m2}");
+            let decoded = PeerMessage::deserialize_frames(&frames, &DecodeMemoryLimits::default())
+                .with_context(|| m.to_string())?;
+            if *m != decoded.msg {
+                bail!("deserialize(serialize({m}) = {}", decoded.msg);
             }
+            assert_eq!(
+                decoded.header.map(|header| header.kind()),
+                borsh.then_some(m.kind()),
+                "{m}"
+            );
+            assert_eq!(decoded.charged_bytes.is_some(), borsh, "{m}");
         }
     }
 
@@ -503,6 +528,144 @@ fn bounded_decode_matches_plain() {
     }
 }
 
+#[track_caller]
+fn assert_limit_exceeded(
+    result: Result<DecodedFrames, ParsePeerMessageError>,
+    kind: PeerMessageKind,
+    limit: usize,
+) {
+    let err = result.unwrap_err();
+    let ParsePeerMessageError::DecodeMemoryLimitExceeded { kind: got_kind, exceeded } = err else {
+        panic!("{kind:?}, limit {limit}: {err:?}");
+    };
+    assert_eq!(got_kind, kind, "limit {limit}");
+    assert_eq!(exceeded.limit, limit, "{kind:?}");
+}
+
+/// A borsh body decodes with a limit equal to its charge, and fails with any lower limit.
+#[test]
+fn borsh_decode_limit_is_enforced() {
+    for m in &make_all_test_messages() {
+        let frames = m.serialize_with_encoding(Encoding::Borsh);
+        let used = data::decode_charged_bytes(m);
+        let decoded =
+            PeerMessage::deserialize_frames(&frames, &data::uniform_decode_memory(used)).unwrap();
+        assert_eq!(decoded.msg, *m);
+        assert_eq!(decoded.charged_bytes, Some(used), "{m}");
+        for limit in [used - 1, used / 2, size_of::<PeerMessage>() - 1, 0] {
+            let result =
+                PeerMessage::deserialize_frames(&frames, &data::uniform_decode_memory(limit));
+            assert_limit_exceeded(result, m.kind(), limit);
+        }
+    }
+}
+
+/// A body whose declared lengths need more than the limit fails with the limit error, even if
+/// it is cut short.
+#[test]
+fn borsh_decode_limit_counts_declared_lengths() {
+    let msg = PeerMessage::BlockHeadersRequest(vec![CryptoHash::default(); 1000]);
+    let used = data::decode_charged_bytes(&msg);
+    let mut frames = msg.serialize_with_encoding(Encoding::Borsh);
+    // Keep only the variant tag and the list length.
+    frames.body.truncate(1 + 4);
+    let result = PeerMessage::deserialize_frames(&frames, &data::uniform_decode_memory(used - 1));
+    assert_limit_exceeded(result, msg.kind(), used - 1);
+    let result = PeerMessage::deserialize_frames(&frames, &data::uniform_decode_memory(used));
+    assert_matches!(result, Err(ParsePeerMessageError::BorshDecode(_)));
+}
+
+/// The root and hash list charges come from type sizes. An ML-DSA transaction must cost exactly
+/// the key and signature lengths more than an ED25519 one.
+#[test]
+fn borsh_decode_charges_match_formula() {
+    let root = size_of::<PeerMessage>();
+    assert_eq!(data::decode_charged_bytes(&PeerMessage::EpochSyncRequest), root);
+    for n in [1, 1000] {
+        let msg = PeerMessage::BlockHeadersRequest(vec![CryptoHash::default(); n]);
+        assert_eq!(data::decode_charged_bytes(&msg), root + 32 * n, "{n}");
+    }
+
+    let mut rng = make_rng(89028037453);
+    let mut forward_tx = |key_type| {
+        let account_id: AccountId = "alice.near".parse().unwrap();
+        let signer = InMemorySigner::from_seed(account_id.clone(), key_type, "alice");
+        let tx = SignedTransaction::send_money(
+            1,
+            account_id.clone(),
+            account_id,
+            &signer,
+            Balance::from_yoctonear(1),
+            CryptoHash::default(),
+        );
+        let body = T2MessageBody::ForwardTx(tx.into()).into();
+        PeerMessage::Routed(Box::new(data::make_routed_message(&mut rng, body)))
+    };
+    let ed25519 = data::decode_charged_bytes(&forward_tx(KeyType::ED25519));
+    let ml_dsa = data::decode_charged_bytes(&forward_tx(KeyType::MLDSA65));
+    assert_eq!(ml_dsa, ed25519 + ML_DSA_65_PUBLIC_KEY_LENGTH + ML_DSA_65_SIGNATURE_LENGTH);
+}
+
+/// The kind in the header picks the limit, even if the body has a different kind.
+#[test]
+fn borsh_decode_limit_follows_header_kind() {
+    let msg = PeerMessage::BlockHeadersRequest(vec![CryptoHash::default(); 10]);
+    let used = data::decode_charged_bytes(&msg);
+    let limits =
+        DecodeMemoryLimits { low_bytes: used - 2, medium_bytes: used - 1, high_bytes: used };
+    let routed_ping = PeerMessageKind::Routed(TieredMessageKind::T2(T2MessageKind::Ping));
+    for (kind, limit) in
+        [(msg.kind(), used - 2), (routed_ping, used - 2), (PeerMessageKind::Block, used - 1)]
+    {
+        let frames = data::borsh_frames_with_kind(&msg, kind);
+        assert_limit_exceeded(PeerMessage::deserialize_frames(&frames, &limits), kind, limit);
+    }
+    for kind in [PeerMessageKind::VersionedStateResponse, PeerMessageKind::EpochSyncResponse] {
+        let frames = data::borsh_frames_with_kind(&msg, kind);
+        let decoded = PeerMessage::deserialize_frames(&frames, &limits).unwrap();
+        assert_eq!(decoded.msg, msg);
+        assert_eq!(decoded.header.unwrap().kind(), kind);
+        assert_eq!(decoded.charged_bytes, Some(used), "{kind:?}");
+    }
+}
+
+#[test]
+fn borsh_header_is_required_before_decoding() {
+    let limits = DecodeMemoryLimits::default();
+    let mut frames =
+        PeerMessageFrames { encoding: Encoding::Borsh, header: None, body: vec![0xFF] };
+    assert_matches!(
+        PeerMessage::deserialize_frames(&frames, &limits),
+        Err(ParsePeerMessageError::MissingHeader)
+    );
+    frames.header = PeerMessage::EpochSyncRequest.serialize_with_encoding(Encoding::Borsh).header;
+    assert_matches!(
+        PeerMessage::deserialize_frames(&frames, &limits),
+        Err(ParsePeerMessageError::BorshDecode(_))
+    );
+}
+
+#[test]
+fn protobuf_decode_is_not_limited() {
+    let limits = data::uniform_decode_memory(0);
+    let msg = PeerMessage::PeersRequest(PeersRequest { max_peers: None, max_direct_peers: None });
+    let decoded =
+        PeerMessage::deserialize_frames(&msg.serialize_with_encoding(Encoding::Proto), &limits)
+            .unwrap();
+    assert_eq!(decoded.msg, msg);
+    assert_eq!(decoded.charged_bytes, None);
+    let result =
+        PeerMessage::deserialize_frames(&msg.serialize_with_encoding(Encoding::Borsh), &limits);
+    assert_limit_exceeded(result, msg.kind(), 0);
+}
+
+#[test]
+fn kind_variant_matches_msg_variant() {
+    for m in &make_all_test_messages() {
+        assert_eq!(m.kind().variant(), m.msg_variant());
+    }
+}
+
 /// Older nodes still send AnnounceAccounts in field 2 of RoutingTableUpdate, which is now
 /// reserved. Such messages should still be parsed, with the field ignored.
 #[test]
@@ -518,8 +681,8 @@ fn deserialize_sync_routing_table_with_legacy_accounts() {
     // Encoding of a legacy AnnounceAccount wrapper, whose field 1 held the borsh bytes.
     rtu.special_fields.mut_unknown_fields().add_length_delimited(2, vec![0x0a, 0x03, 1, 2, 3]);
     let frames = PeerMessageFrames::proto(proto_msg.write_to_bytes().unwrap());
-    let (_, got) = PeerMessage::deserialize_frames(&frames).unwrap();
-    assert_eq!(got, msg);
+    let got = PeerMessage::deserialize_frames(&frames, &DecodeMemoryLimits::default()).unwrap();
+    assert_eq!(got.msg, msg);
 }
 
 fn make_chunk_request_message() -> RoutedMessage {

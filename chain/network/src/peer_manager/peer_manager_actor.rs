@@ -7,8 +7,8 @@ use crate::config;
 use crate::debug::{DebugStatus, GetDebugStatus};
 use crate::network_protocol::{self, T2MessageBody};
 use crate::network_protocol::{
-    Disconnect, Edge, PeerIdOrHash, PeerMessage, Ping, Pong, RawRoutedMessage, StateHeaderRequest,
-    StatePartRequest, StateRequestAck,
+    Disconnect, Edge, PeerIdOrHash, PeerMessage, PeerMessageKind, Ping, Pong, RawRoutedMessage,
+    StateHeaderRequest, StatePartRequest, StateRequestAck,
 };
 use crate::network_protocol::{SyncSnapshotHosts, T1MessageBody};
 use crate::peer_manager::connected_peers::ConnectedPeerState;
@@ -164,6 +164,9 @@ pub enum Event {
     HandshakeCompleted(crate::peer::peer_actor::HandshakeCompletedEvent),
     // Reported when the TCP connection has been closed.
     ConnectionClosed(crate::peer::peer_actor::ConnectionClosedEvent),
+    // Reported when a message is dropped because its body exceeds the decode memory limit of
+    // the kind in its header.
+    DecodeMemoryLimitExceeded(PeerMessageKind),
 }
 
 impl messaging::Actor for PeerManagerActor {

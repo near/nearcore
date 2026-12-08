@@ -64,8 +64,8 @@ pub(crate) enum NetworkProtocolViolation {
     FrameTooLarge { got_bytes: usize, want_max_bytes: usize },
     #[error("invalid header: {0}")]
     InvalidHeader(#[source] std::io::Error),
-    #[error("missing header for a {0:?} message")]
-    MissingHeader(PeerMessageKind),
+    #[error("missing header for a borsh message")]
+    MissingHeader,
     #[error("header kind {header:?} doesn't match the body kind {body:?}")]
     KindMismatch { header: PeerMessageKind, body: PeerMessageKind },
     #[error("body of a {kind:?} message too large: got {got_bytes}B, want <={want_max_bytes}B")]
