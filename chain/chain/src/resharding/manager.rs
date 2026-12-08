@@ -492,6 +492,29 @@ mod tests {
         assert_eq!(child_proposal_accounts(&parent, &layout, "carol", version), vec![carol]);
     }
 
+    #[test]
+    fn test_child_chunk_extra_sets_state_root_and_congestion_info() {
+        let (layout, parent) = split_with_proposal_in_each_child();
+        let child_shard_uid = layout.account_id_to_shard_uid(&"alice".parse().unwrap());
+        let child_state_root = CryptoHash::hash_bytes(b"child");
+        let mut child_congestion_info = CongestionInfo::default();
+        child_congestion_info.add_receipt_bytes(100).unwrap();
+        let version = ProtocolFeature::SplitValidatorProposalsByChild.protocol_version();
+
+        let child = ReshardingManager::child_chunk_extra(
+            &parent,
+            child_state_root,
+            child_congestion_info,
+            &layout,
+            &child_shard_uid,
+            version,
+        );
+
+        // Check: the child gets its own state root and congestion info, not the parent's.
+        assert_eq!(child.state_root(), &child_state_root);
+        assert_eq!(child.congestion_info(), child_congestion_info);
+    }
+
     // TODO: delete once `MIN_SUPPORTED_PROTOCOL_VERSION` reaches
     // `SplitValidatorProposalsByChild`.
     #[test]
