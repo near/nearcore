@@ -790,6 +790,11 @@ fn test_view_global_contract_code_on_node_not_tracking_first_shard() {
     h.env.runner_for_account(&h.alice_node).run_tx(deploy, Duration::seconds(5));
     // `run_tx` doesn't wait for the code's distribution.
     h.env.runner_for_account(&h.alice_node).run_for_number_of_blocks(1);
+    // With SPICE, queries read the last executed block, which can trail the head.
+    let head = h.env.node_for_account(&h.alice_node).head_block().header().clone();
+    for node in [&h.alice_node, &h.zoe_node] {
+        h.env.runner_for_account(node).run_until_block_executed(&head, Duration::seconds(5));
+    }
 
     // Check the setup: each RPC node tracks exactly one shard, so one of them does not track
     // the epoch's first shard.
