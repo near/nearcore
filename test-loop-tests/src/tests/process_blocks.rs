@@ -24,9 +24,10 @@ const NUM_VALIDATORS: usize = 4;
 
 /// Changes the block at `bad_block_send_height` with `modify_block` and sends it to the other
 /// nodes, then sends them the original block. Checks that `expected_bans` of them ban the sender,
-/// once each, and that every node still accepts the original block. With `was_requested`, the
-/// modified block arrives as an answer to a request instead of a broadcast. A banned or requested
-/// modified block must not be passed on.
+/// once each, and that every node still accepts the original block. With `was_requested`, both
+/// blocks arrive as answers to a request instead of a broadcast. A requested block must not be
+/// passed on, and neither must a banned modified block. Each node passes on an unrequested
+/// original block.
 fn check_bans_for_modified_block(
     was_requested: bool,
     expected_bans: usize,
@@ -46,11 +47,14 @@ fn check_bans_for_modified_block(
     let sent_blocks: Arc<RwLock<Option<(Arc<Block>, Arc<Block>, PeerId)>>> =
         Arc::new(RwLock::new(None));
     let banned_by: Arc<RwLock<HashSet<AccountId>>> = Arc::new(RwLock::new(HashSet::new()));
+    let original_passed_on_by: Arc<RwLock<HashSet<AccountId>>> =
+        Arc::new(RwLock::new(HashSet::new()));
     let bad_block_send_height = 8;
     for node in &env.node_datas {
         let modify_block = modify_block.clone();
         let sent_blocks = sent_blocks.clone();
         let banned_by = banned_by.clone();
+        let original_passed_on_by = original_passed_on_by.clone();
         let client_senders = client_senders.clone();
         let my_account_id = node.account_id.clone();
         let my_peer_id = node.peer_id.clone();
@@ -60,15 +64,18 @@ fn check_bans_for_modified_block(
                 if block.header().height() != bad_block_send_height {
                     return HandlerResult::Unhandled(NetworkRequests::Block { block });
                 }
-                if let Some((_, modified_block, _)) = &*sent_blocks.read() {
-                    // A block with a valid header is forwarded before its body is checked, unless
-                    // it was requested.
-                    if expected_bans > 0 || was_requested {
+                if let Some((original_block, modified_block, _)) = &*sent_blocks.read() {
+                    assert!(!was_requested, "{my_account_id} passed on a requested block");
+                    // A block with a valid header is passed on before its body is checked.
+                    if expected_bans > 0 {
                         assert_ne!(
                             block.as_ref(),
                             modified_block.as_ref(),
-                            "modified block passed on, was_requested: {was_requested}"
+                            "{my_account_id} passed on the modified block"
                         );
+                    }
+                    if block.as_ref() == original_block.as_ref() {
+                        original_passed_on_by.write().insert(my_account_id.clone());
                     }
                     return HandlerResult::Unhandled(NetworkRequests::Block { block });
                 }
@@ -85,9 +92,7 @@ fn check_bans_for_modified_block(
                     if *account_id == my_account_id {
                         continue;
                     }
-                    for (block, was_requested) in
-                        [(modified_block.clone(), was_requested), (block.clone(), false)]
-                    {
+                    for block in [modified_block.clone(), block.clone()] {
                         sender.send(
                             BlockResponse { block, peer_id: my_peer_id.clone(), was_requested }
                                 .span_wrap(),
@@ -111,6 +116,12 @@ fn check_bans_for_modified_block(
     env.node_runner(0).run_until_head_height(25);
 
     assert_eq!(banned_by.read().len(), expected_bans, "was_requested: {was_requested}");
+    let expected_passed_on = if was_requested { 0 } else { NUM_VALIDATORS - 1 };
+    assert_eq!(
+        original_passed_on_by.read().len(),
+        expected_passed_on,
+        "was_requested: {was_requested}"
+    );
     let (original_block, modified_block, _) = sent_blocks.read().clone().unwrap();
     for node_index in 0..NUM_VALIDATORS {
         let chain = &env.node(node_index).client().chain;
@@ -119,8 +130,12 @@ fn check_bans_for_modified_block(
             Some(*original_block.hash()),
             "node {node_index} lacks the original block, was_requested: {was_requested}"
         );
-        // A modified block with its own hash must not be stored. One with the original's hash
-        // is covered by the check above.
+        // A modified block can keep the original's hash, so compare the stored block in full.
+        assert_eq!(
+            chain.get_block(original_block.hash()).unwrap().as_ref(),
+            original_block.as_ref(),
+            "node {node_index} stored the modified block, was_requested: {was_requested}"
+        );
         if modified_block.hash() != original_block.hash() {
             assert!(
                 chain.get_block(modified_block.hash()).is_err(),
