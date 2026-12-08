@@ -326,8 +326,8 @@ fn test_gc_remove_simple_chain_sanity() {
 }
 
 // Creates simple shorter fork and GCs it
-fn test_gc_remove_fork_common(max_changes_limit: usize) {
-    for max_changes in 1..=max_changes_limit {
+fn test_gc_remove_fork_common(max_changes_values: impl IntoIterator<Item = usize>) {
+    for max_changes in max_changes_values {
         for fork_length in 1..=10 {
             let chains = vec![
                 SimpleChain { from: 0, length: 101, is_removed: false },
@@ -347,12 +347,17 @@ fn test_gc_remove_fork_common(max_changes_limit: usize) {
 
 #[test]
 fn test_gc_remove_fork_small() {
-    test_gc_remove_fork_common(1)
+    test_gc_remove_fork_common([1])
 }
 
 #[test]
-fn slow_test_gc_remove_fork_large() {
-    test_gc_remove_fork_common(20)
+fn slow_test_gc_remove_fork_large_odd() {
+    test_gc_remove_fork_common((1..=20).step_by(2))
+}
+
+#[test]
+fn slow_test_gc_remove_fork_large_even() {
+    test_gc_remove_fork_common((2..=20).step_by(2))
 }
 
 #[test]
@@ -372,8 +377,8 @@ fn test_gc_remove_fork_fail_often() {
 }
 
 // Creates simple shorter fork and NOT GCs it
-fn test_gc_not_remove_fork_common(max_changes_limit: usize) {
-    for max_changes in 1..=max_changes_limit {
+fn test_gc_not_remove_fork_common(max_changes_values: impl IntoIterator<Item = usize>) {
+    for max_changes in max_changes_values {
         for fork_length in 51..=60 {
             let chains = vec![
                 SimpleChain { from: 0, length: 101, is_removed: false },
@@ -393,12 +398,17 @@ fn test_gc_not_remove_fork_common(max_changes_limit: usize) {
 
 #[test]
 fn test_gc_not_remove_fork_small() {
-    test_gc_not_remove_fork_common(1)
+    test_gc_not_remove_fork_common([1])
 }
 
 #[test]
-fn slow_test_gc_not_remove_fork_large() {
-    test_gc_not_remove_fork_common(20)
+fn slow_test_gc_not_remove_fork_large_odd() {
+    test_gc_not_remove_fork_common((1..=20).step_by(2))
+}
+
+#[test]
+fn slow_test_gc_not_remove_fork_large_even() {
+    test_gc_not_remove_fork_common((2..=20).step_by(2))
 }
 
 // Creates simple longer fork and NOT GCs it
@@ -461,8 +471,8 @@ fn slow_test_gc_overlap() {
     }
 }
 
-fn test_gc_boundaries_common(max_changes_limit: usize) {
-    for max_changes in 1..=max_changes_limit {
+fn test_gc_boundaries_common(max_changes_values: impl IntoIterator<Item = usize>) {
+    for max_changes in max_changes_values {
         for i in 45..=51 {
             for len in 1..=5 {
                 let chains = vec![
@@ -477,12 +487,17 @@ fn test_gc_boundaries_common(max_changes_limit: usize) {
 
 #[test]
 fn test_gc_boundaries_small() {
-    test_gc_boundaries_common(1)
+    test_gc_boundaries_common([1])
 }
 
 #[test]
-fn slow_test_gc_boundaries_large() {
-    test_gc_boundaries_common(20)
+fn slow_test_gc_boundaries_large_odd() {
+    test_gc_boundaries_common((1..=20).step_by(2))
+}
+
+#[test]
+fn slow_test_gc_boundaries_large_even() {
+    test_gc_boundaries_common((2..=20).step_by(2))
 }
 
 fn test_gc_random_common(runs: u64) {
@@ -557,8 +572,8 @@ fn slow_test_gc_pine() {
     }
 }
 
-fn test_gc_star_common(max_changes_limit: usize) {
-    for max_changes in 1..=max_changes_limit {
+fn test_gc_star_common(max_changes_values: impl IntoIterator<Item = usize>) {
+    for max_changes in max_changes_values {
         let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
         for i in 1..=67 {
             chains.push(SimpleChain { from: 33, length: i, is_removed: i <= 27 });
@@ -569,12 +584,17 @@ fn test_gc_star_common(max_changes_limit: usize) {
 
 #[test]
 fn test_gc_star_small() {
-    test_gc_star_common(1)
+    test_gc_star_common([1])
 }
 
 #[test]
-fn slow_test_gc_star_large() {
-    test_gc_star_common(20)
+fn slow_test_gc_star_large_odd() {
+    test_gc_star_common((1..=20).step_by(2))
+}
+
+#[test]
+fn slow_test_gc_star_large_even() {
+    test_gc_star_common((2..=20).step_by(2))
 }
 
 #[test]
