@@ -1,4 +1,4 @@
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_crypto::PublicKey;
 use near_schema_checker_lib::ProtocolSchema;
 use std::fmt;
@@ -9,6 +9,7 @@ use std::sync::Arc;
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Clone,
     PartialEq,
     Eq,

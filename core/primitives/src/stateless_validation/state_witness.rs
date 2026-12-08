@@ -7,7 +7,7 @@ use crate::transaction::TransactionEnvelope;
 use crate::types::EpochId;
 use crate::utils::compression::CompressedData;
 use crate::version::ProtocolVersion;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use bytesize::ByteSize;
 use near_primitives_core::hash::CryptoHash;
 use near_primitives_core::types::{BlockHeight, ShardId};
@@ -76,7 +76,16 @@ pub type ChunkStateWitnessSize = usize;
 /// endorsement message. Note that the endorsement message is sent to the next block producer,
 /// while this message is sent back to the originator of the state witness, though this allows
 /// us to approximate the time for transmitting the state witness + transmitting the endorsement.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ChunkStateWitnessAck {
     /// Hash of the chunk for which the state witness was generated.
     pub chunk_hash: ChunkHash,

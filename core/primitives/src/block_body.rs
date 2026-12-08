@@ -2,13 +2,22 @@ use crate::challenge::Challenge;
 use crate::sharding::ShardChunkHeader;
 use crate::spice::chunk_endorsement::SpiceEndorsementCoreStatement;
 use crate::types::{ChunkExecutionResult, SpiceChunkId};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_crypto::Signature;
 use near_crypto::vrf::{Proof, Value};
 use near_primitives_core::hash::CryptoHash;
 use near_schema_checker_lib::ProtocolSchema;
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct BlockBodyV1 {
     pub chunks: Vec<ShardChunkHeader>,
     #[deprecated]
@@ -27,7 +36,16 @@ impl BlockBodyV1 {
 }
 
 /// V1 -> V2: added chunk_endorsements from chunk_validators
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct BlockBodyV2 {
     pub chunks: Vec<ShardChunkHeader>,
     #[deprecated]
@@ -52,7 +70,16 @@ pub type ChunkEndorsementSignatures = Vec<Option<Box<Signature>>>;
 /// V2 -> V3: block body for spice:
 /// - replacing endorsements with core statements.
 /// - removing deprecated challenges.
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct SpiceBlockBodyV3 {
     pub chunks: Vec<ShardChunkHeader>,
 
@@ -63,7 +90,16 @@ pub struct SpiceBlockBodyV3 {
     pub core_statements: SpiceCoreStatements,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub enum SpiceCoreStatement {
     Endorsement(SpiceEndorsementCoreStatement),
     ChunkExecutionResult { chunk_id: SpiceChunkId, execution_result: ChunkExecutionResult },
@@ -78,7 +114,16 @@ impl SpiceCoreStatement {
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct SpiceCoreStatements(Vec<SpiceCoreStatement>);
 
 impl SpiceCoreStatements {
@@ -130,7 +175,16 @@ impl<'a> IntoIterator for &'a SpiceCoreStatements {
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum BlockBody {

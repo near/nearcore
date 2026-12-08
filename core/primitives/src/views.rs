@@ -16,6 +16,7 @@ use crate::action::{
 use crate::bandwidth_scheduler::BandwidthRequests;
 use crate::block::{Block, BlockHeader, Tip};
 use crate::block_header::{BlockHeaderInnerLite, BlockHeaderInnerLiteV2};
+use crate::borsh_bounded;
 use crate::challenge::SlashedValidator;
 use crate::congestion_info::{CongestionInfo, CongestionInfoV1};
 use crate::errors::TxExecutionError;
@@ -53,7 +54,7 @@ use crate::types::{
 use crate::universal_state_init::RawStateInit;
 use crate::utils::create_ecc_outcome_id;
 use crate::version::{ProtocolVersion, Version};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
 use near_crypto::{PublicKey, PublicKeyHandle, Signature};
 use near_fmt::{AbbrBytes, Slice};
 use near_parameters::config::CongestionControlConfig;
@@ -155,6 +156,7 @@ impl From<Account> for AccountView {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Eq,
     PartialEq,
@@ -167,19 +169,23 @@ impl From<Account> for AccountView {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum AccessKeyPermissionView {
     FunctionCall {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::option_balance")]
         allowance: Option<Balance>,
         receiver_id: String,
         method_names: Vec<String>,
     } = 0,
     FullAccess = 1,
     GasKeyFunctionCall {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         balance: Balance,
         num_nonces: NonceIndex,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::option_balance")]
         allowance: Option<Balance>,
         receiver_id: String,
         method_names: Vec<String>,
     } = 2,
     GasKeyFullAccess {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         balance: Balance,
         num_nonces: NonceIndex,
     } = 3,
@@ -245,6 +251,7 @@ impl From<AccessKeyPermissionView> for AccessKeyPermission {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Eq,
     PartialEq,
@@ -1363,6 +1370,7 @@ enum BackwardCompatibleGlobalContractIdentifierView {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Clone,
     Debug,
     PartialEq,
@@ -1377,7 +1385,7 @@ enum BackwardCompatibleGlobalContractIdentifierView {
 pub enum GlobalContractIdentifierView {
     #[serde(rename = "hash")]
     CodeHash(CryptoHash) = 0,
-    AccountId(AccountId) = 1,
+    AccountId(#[borsh(deserialize_with_bounded = "borsh_bounded::account_id")] AccountId) = 1,
 }
 
 impl From<BackwardCompatibleGlobalContractIdentifierView> for GlobalContractIdentifierView {
@@ -1423,6 +1431,7 @@ impl From<GlobalContractIdentifier> for GlobalContractIdentifierView {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Clone,
     Debug,
     PartialEq,
@@ -1437,7 +1446,7 @@ impl From<GlobalContractIdentifier> for GlobalContractIdentifierView {
 pub enum AccountContractView {
     Local(CryptoHash) = 0,
     GlobalHash(CryptoHash) = 1,
-    GlobalAccountId(AccountId) = 2,
+    GlobalAccountId(#[borsh(deserialize_with_bounded = "borsh_bounded::account_id")] AccountId) = 2,
 }
 
 impl AccountContractView {
@@ -1473,6 +1482,7 @@ impl From<GlobalContractIdentifierView> for GlobalContractIdentifier {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Clone,
     Debug,
     PartialEq,
@@ -1497,12 +1507,15 @@ pub enum ActionView {
         method_name: String,
         args: FunctionArgs,
         gas: Gas,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         deposit: Balance,
     } = 2,
     Transfer {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         deposit: Balance,
     } = 3,
     Stake {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         stake: Balance,
         public_key: PublicKey,
     } = 4,
@@ -1514,6 +1527,7 @@ pub enum ActionView {
         public_key: PublicKey,
     } = 6,
     DeleteAccount {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         beneficiary_id: AccountId,
     } = 7,
     Delegate {
@@ -1544,6 +1558,7 @@ pub enum ActionView {
         code_hash: CryptoHash,
     } = 11,
     UseGlobalContractByAccountId {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
     } = 12,
     DeterministicStateInit {
@@ -1551,18 +1566,22 @@ pub enum ActionView {
         #[serde_as(as = "BTreeMap<Base64, Base64>")]
         #[cfg_attr(feature = "schemars", schemars(with = "BTreeMap<String, String>"))]
         data: BTreeMap<Vec<u8>, Vec<u8>>,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         deposit: Balance,
     } = 13,
     TransferToGasKey {
         public_key: PublicKey,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         deposit: Balance,
     } = 14,
     WithdrawFromGasKey {
         public_key: PublicKey,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         amount: Balance,
     } = 15,
     UniversalStateInit {
         state_init: RawStateInit,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         deposit: Balance,
     } = 17,
 }
@@ -1771,6 +1790,7 @@ impl TryFrom<ActionView> for Action {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     PartialEq,
     Eq,
@@ -1780,9 +1800,11 @@ impl TryFrom<ActionView> for Action {
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SignedTransactionView {
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub signer_id: AccountId,
     pub public_key: PublicKey,
     pub nonce: Nonce,
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub receiver_id: AccountId,
     pub actions: Vec<ActionView>,
     /// Deprecated, retained for backward compatibility.
@@ -1823,6 +1845,7 @@ impl From<SignedTransaction> for SignedTransactionView {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     PartialEq,
     Eq,
@@ -1832,6 +1855,7 @@ impl From<SignedTransaction> for SignedTransactionView {
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct EccTransactionView {
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub contract_id: AccountId,
     #[serde_as(as = "Base64")]
     #[cfg_attr(feature = "schemars", schemars(with = "String"))]
@@ -2050,10 +2074,29 @@ impl BorshDeserialize for TransactionEnvelopeView {
     }
 }
 
+/// Kept in sync with the plain impl by
+/// `test_transaction_envelope_view_bounded_decode_matches_plain`.
+impl BorshDeserializeBounded for TransactionEnvelopeView {
+    fn deserialize_bounded_alloc<R: Read>(
+        reader: &mut R,
+        budget: &mut Budget,
+    ) -> Result<Self, IoError> {
+        let prefix = [u8::deserialize_bounded_alloc(reader, budget)?];
+        if prefix[0] == ECC_ESCAPE_BYTE {
+            return Ok(Self::Unsigned(EccTransactionView::deserialize_bounded_alloc(
+                reader, budget,
+            )?));
+        }
+        let mut reader = prefix.chain(reader);
+        Ok(Self::Signed(SignedTransactionView::deserialize_bounded_alloc(&mut reader, budget)?))
+    }
+}
+
 #[serde_as]
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     PartialEq,
@@ -2095,7 +2138,14 @@ impl fmt::Debug for FinalExecutionStatus {
 
 #[serde_as]
 #[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, serde::Deserialize, PartialEq, Eq, Clone,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    serde::Deserialize,
+    PartialEq,
+    Eq,
+    Clone,
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[borsh(use_discriminant = true)]
@@ -2148,6 +2198,7 @@ impl From<ExecutionStatus> for ExecutionStatusView {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Clone,
     Eq,
@@ -2168,6 +2219,7 @@ pub struct CostGasUsed {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Clone,
     Eq,
@@ -2305,6 +2357,7 @@ impl CostGasUsed {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Clone,
     PartialEq,
@@ -2325,9 +2378,11 @@ pub struct ExecutionOutcomeView {
     /// the prepaid gas price might be lower than the actual gas price and it creates a deficit.
     /// `tokens_burnt` also contains the penalty subtracted from refunds, while
     /// `gas_burnt` only contains the gas that we actually burn for the execution.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub tokens_burnt: Balance,
     /// The id of the account on which the execution happens. For transaction this is signer_id,
     /// for receipt this is receiver_id.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub executor_id: AccountId,
     /// Execution status. Contains the result in case of successful execution.
     pub status: ExecutionStatusView,
@@ -2388,6 +2443,7 @@ impl ExecutionOutcomeView {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     PartialEq,
     Eq,
@@ -2494,7 +2550,14 @@ impl TxStatusView {
 /// Execution outcome of the transaction and all the subsequent receipts.
 /// Could be not finalized yet
 #[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, serde::Deserialize, PartialEq, Eq, Clone,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    serde::Deserialize,
+    PartialEq,
+    Eq,
+    Clone,
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct FinalExecutionOutcomeView {
@@ -3557,9 +3620,9 @@ impl CongestionInfoView {
 #[cfg(not(feature = "nightly"))]
 mod tests {
     use super::{
-        ChunkHeaderView, ChunkTransactionView, EccTransactionView, ExecutionMetadataView,
-        FinalExecutionOutcomeViewEnum, QueryRequest, ReceiptView, StateInitView,
-        TransactionEnvelopeView,
+        ActionView, ChunkHeaderView, ChunkTransactionView, EccTransactionView,
+        ExecutionMetadataView, FinalExecutionOutcomeViewEnum, QueryRequest, ReceiptView,
+        StateInitView, TransactionEnvelopeView,
     };
     use crate::action::{Action, TransferAction};
     use crate::profile_data_v2::ProfileDataV2;
@@ -3569,6 +3632,10 @@ mod tests {
         CreationProtocolVersion, Receipt, ReceiptEnum, ReceiptV0,
     };
     use crate::sharding::{ShardChunkHeader, ShardChunkHeaderV3};
+    use crate::test_utils::{
+        assert_bounded_charge, assert_bounded_decode_matches_plain,
+        assert_bounded_decode_matches_plain_on_corruptions,
+    };
     use crate::transaction::{
         ECC_ESCAPE_BYTE, EccTransaction, ExecutionMetadata, SignedTransaction, TransactionEnvelope,
     };
@@ -3714,6 +3781,30 @@ mod tests {
 
         for (view, bytes) in [(signed_view, signed_bytes), (ecc_view, ecc_bytes)] {
             assert_eq!(TransactionEnvelopeView::try_from_slice(&bytes).unwrap(), view);
+        }
+    }
+
+    #[test]
+    fn test_transaction_envelope_view_bounded_decode_matches_plain() {
+        for view in [signed_transaction_view(), external_call_view()] {
+            let bytes = borsh::to_vec(&view).unwrap();
+            let decoded = assert_bounded_decode_matches_plain::<TransactionEnvelopeView>(&bytes);
+            assert_eq!(decoded.unwrap(), view);
+            assert_bounded_decode_matches_plain_on_corruptions::<TransactionEnvelopeView>(&bytes);
+        }
+    }
+
+    #[test]
+    fn test_transaction_envelope_view_bounded_charge() {
+        let root = size_of::<TransactionEnvelopeView>();
+        let signed = root + "alice.near".len() + "bob.near".len() + size_of::<ActionView>();
+        let ecc_view = external_call_view();
+        let TransactionEnvelopeView::Unsigned(ecc) = &ecc_view else { unreachable!() };
+        let state_init_len = ecc.state_init.as_ref().map_or(0, Vec::len);
+        let ecc_charge = root + ecc.contract_id.len() + ecc.payload.len() + state_init_len;
+        for (view, expected) in [(signed_transaction_view(), signed), (ecc_view, ecc_charge)] {
+            let bytes = borsh::to_vec(&view).unwrap();
+            assert_eq!(assert_bounded_charge::<TransactionEnvelopeView>(&bytes, expected), view);
         }
     }
 

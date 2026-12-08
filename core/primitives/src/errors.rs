@@ -1,9 +1,10 @@
 use crate::action::GlobalContractIdentifier;
+use crate::borsh_bounded;
 use crate::hash::CryptoHash;
 use crate::shard_layout::ShardLayoutError;
 use crate::sharding::ChunkHash;
 use crate::types::{AccountId, Balance, EpochId, Nonce, SpiceChunkId};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_crypto::PublicKey;
 pub use near_primitives_core::errors::IntegerOverflowError;
 use near_primitives_core::types::Gas;
@@ -16,6 +17,7 @@ use std::io;
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Clone,
     PartialEq,
@@ -99,6 +101,7 @@ impl std::error::Error for RuntimeError {}
     serde::Serialize,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     ProtocolSchema,
 )]
 #[borsh(use_discriminant = true)]
@@ -135,6 +138,7 @@ impl MissingTrieValueContext {
     serde::Serialize,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     ProtocolSchema,
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -154,6 +158,7 @@ pub struct MissingTrieValue {
     serde::Serialize,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     ProtocolSchema,
 )]
 #[borsh(use_discriminant = true)]
@@ -201,6 +206,7 @@ impl std::error::Error for StorageError {}
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Clone,
     PartialEq,
@@ -222,6 +228,7 @@ pub enum DepositCostFailureReason {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Clone,
     PartialEq,
@@ -246,6 +253,7 @@ pub enum ExternalCallChunkLimit {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Clone,
     PartialEq,
@@ -267,6 +275,7 @@ pub enum InvalidTxError {
     } = 1,
     /// TX signer_id is not found in a storage
     SignerDoesNotExist {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         signer_id: AccountId,
     } = 2,
     /// Transaction nonce must be strictly greater than `account[access_key].nonce`.
@@ -287,15 +296,20 @@ pub enum InvalidTxError {
     InvalidSignature = 6,
     /// Account does not have enough balance to cover TX cost
     NotEnoughBalance {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         signer_id: AccountId,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         balance: Balance,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         cost: Balance,
     } = 7,
     /// Signer account doesn't have enough balance after transaction.
     LackBalanceForState {
         /// An account which doesn't have enough balance to cover storage.
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         signer_id: AccountId,
         /// Required balance to cover the state.
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         amount: Balance,
     } = 8,
     /// An integer overflow occurred during transaction cost estimation.
@@ -322,6 +336,7 @@ pub enum InvalidTxError {
         shard_id: u32,
         /// A value between 0 (no congestion) and 1 (max congestion).
         #[cfg_attr(feature = "schemars", schemars(with = "f64"))]
+        #[borsh(deserialize_with_bounded = "borsh_bounded::not_nan_f64")]
         congestion_level: ordered_float::NotNan<f64>,
     } = 16,
     /// The receiver shard of the transaction missed several chunks and rejects
@@ -342,20 +357,27 @@ pub enum InvalidTxError {
     } = 18,
     /// Gas key does not have enough balance to cover gas costs.
     NotEnoughGasKeyBalance {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         signer_id: AccountId,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         balance: Balance,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         cost: Balance,
     } = 19,
     /// Gas key transaction failed because the account could not cover the deposit cost.
     /// Gas is still charged from the gas key in this case.
     NotEnoughBalanceForDeposit {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         signer_id: AccountId,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         balance: Balance,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         cost: Balance,
         reason: DepositCostFailureReason,
     } = 20,
     /// The target of an external contract call has no contract, or no account.
     ContractNotFound {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         contract_id: AccountId,
     } = 21,
     /// An external contract call didn't run because the chunk's external calls reached one of
@@ -411,6 +433,7 @@ impl std::error::Error for InvalidTxError {}
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Clone,
     PartialEq,
@@ -424,18 +447,29 @@ impl std::error::Error for InvalidTxError {}
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum InvalidAccessKeyError {
     /// The access key identified by the `public_key` doesn't exist for the account
-    AccessKeyNotFound { account_id: AccountId, public_key: Box<PublicKey> } = 0,
+    AccessKeyNotFound {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
+        account_id: AccountId,
+        public_key: Box<PublicKey>,
+    } = 0,
     /// Transaction `receiver_id` doesn't match the access key receiver_id
-    ReceiverMismatch { tx_receiver: AccountId, ak_receiver: String } = 1,
+    ReceiverMismatch {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
+        tx_receiver: AccountId,
+        ak_receiver: String,
+    } = 1,
     /// Transaction method name isn't allowed by the access key
     MethodNameMismatch { method_name: String } = 2,
     /// Transaction requires a full permission access key.
     RequiresFullAccess = 3,
     /// Access Key does not have enough allowance to cover transaction cost
     NotEnoughAllowance {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
         public_key: Box<PublicKey>,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         allowance: Balance,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         cost: Balance,
     } = 4,
     /// Having a deposit with a function call action is not allowed with a function call access key.
@@ -452,6 +486,7 @@ pub enum InvalidAccessKeyError {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Clone,
     PartialEq,
@@ -526,7 +561,9 @@ pub enum ActionsValidationError {
         version: ProtocolVersion,
     } = 13,
     InvalidDeterministicStateInitReceiver {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         receiver_id: AccountId,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         derived_id: AccountId,
     } = 14,
     DeterministicStateInitKeyLengthExceeded {
@@ -542,6 +579,7 @@ pub enum ActionsValidationError {
         limit: NonceIndex,
     } = 17,
     AddGasKeyWithNonZeroBalance {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         balance: Balance,
     } = 18,
     /// Gas keys with FunctionCall permission cannot have an allowance set.
@@ -557,7 +595,9 @@ pub enum ActionsValidationError {
     /// The receiver id of a `UniversalStateInit` action does not match the id
     /// derived from its state init.
     InvalidUniversalStateInitReceiver {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         receiver_id: AccountId,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         derived_id: AccountId,
     } = 22,
     /// A storage key in a `UniversalStateInit` state init exceeds the limit.
@@ -596,6 +636,7 @@ pub enum ActionsValidationError {
     } = 29,
     /// A transfer to a universal account while transfers to them are banned.
     TransferToUniversalAccountNotAllowed {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
     } = 30,
     /// The `AddKey` actions in one receipt add more gas key nonces in total than
@@ -610,6 +651,7 @@ pub enum ActionsValidationError {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Clone,
     PartialEq,
@@ -905,6 +947,7 @@ impl std::error::Error for ActionsValidationError {}
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Clone,
     PartialEq,
@@ -927,6 +970,7 @@ impl std::error::Error for ActionError {}
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Clone,
     PartialEq,
@@ -942,65 +986,87 @@ impl std::error::Error for ActionError {}
 pub enum ActionErrorKind {
     /// Happens when CreateAccount action tries to create an account with account_id which is already exists in the storage
     AccountAlreadyExists {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
     } = 0,
     /// Happens when TX receiver_id doesn't exist (but action is not Action::CreateAccount)
     AccountDoesNotExist {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
     } = 1,
     /// A top-level account ID can only be created by registrar.
     CreateAccountOnlyByRegistrar {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         registrar_account_id: AccountId,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         predecessor_id: AccountId,
     } = 2,
 
     /// A newly created account must be under a namespace of the creator account
     CreateAccountNotAllowed {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         predecessor_id: AccountId,
     } = 3,
     /// Administrative actions like `DeployContract`, `Stake`, `AddKey`, `DeleteKey`. can be proceed only if sender=receiver
     /// or the first TX action is a `CreateAccount` action
     ActorNoPermission {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         actor_id: AccountId,
     } = 4,
     /// Account tries to remove an access key that doesn't exist
     DeleteKeyDoesNotExist {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
         public_key: Box<PublicKey>,
     } = 5,
     /// The public key is already used for an existing access key
     AddKeyAlreadyExists {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
         public_key: Box<PublicKey>,
     } = 6,
     /// Account is staking and can not be deleted
     DeleteAccountStaking {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
     } = 7,
     /// ActionReceipt can't be completed, because the remaining balance will not be enough to cover storage.
     LackBalanceForState {
         /// An account which needs balance
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
         /// Balance required to complete an action.
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         amount: Balance,
     } = 8,
     /// Account is not yet staked, but tries to unstake
     TriesToUnstake {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
     } = 9,
     /// The account doesn't have enough balance to increase the stake.
     TriesToStake {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         stake: Balance,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         locked: Balance,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         balance: Balance,
     } = 10,
     InsufficientStake {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         stake: Balance,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         minimum_stake: Balance,
     } = 11,
     /// An error occurred during a `FunctionCall` Action, parameter is debug message.
@@ -1015,17 +1081,21 @@ pub enum ActionErrorKind {
     /// TODO(#8598): This error is named very poorly. A better name would be
     /// `OnlyNamedAccountCreationAllowed`.
     OnlyImplicitAccountCreationAllowed {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
     } = 14,
     /// Delete account whose state is large is temporarily banned.
     DeleteAccountWithLargeState {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
     } = 15,
     /// Signature does not match the provided actions and given signer public key.
     DelegateActionInvalidSignature = 16,
     /// Receiver of the transaction doesn't match Sender of the delegate action
     DelegateActionSenderDoesNotMatchTxReceiver {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         sender_id: AccountId,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         receiver_id: AccountId,
     } = 17,
     /// Delegate action has expired. `max_block_height` is less than actual block height.
@@ -1047,21 +1117,27 @@ pub enum ActionErrorKind {
     } = 22,
     /// Gas key does not exist for the specified public key
     GasKeyDoesNotExist {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
         public_key: Box<PublicKey>,
     } = 23,
     /// Gas key does not have sufficient balance for the requested withdrawal
     InsufficientGasKeyBalance {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
         public_key: Box<PublicKey>,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         balance: Balance,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         required: Balance,
     } = 24,
     /// Gas key balance is too high to burn during deletion
     GasKeyBalanceTooHigh {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
         /// Set for DeleteKey (specific key), None for DeleteAccount (aggregate)
         public_key: Option<Box<PublicKey>>,
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         balance: Balance,
     } = 25,
     /// DelegateAction nonce index is outside the gas key's nonce range
@@ -1088,6 +1164,7 @@ pub enum ActionErrorKind {
     /// universal account. Distinct from `AccountDoesNotExist`: the account is
     /// there, it just has no access keys, code or data yet.
     AccountNotInitialized {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
     } = 30,
     /// A `FunctionCall` action called the method reserved for external contract calls.
@@ -1615,6 +1692,7 @@ impl From<ShardLayoutError> for EpochError {
     PartialEq,
     Eq,
     BorshDeserialize,
+    BorshDeserializeBounded,
     BorshSerialize,
     serde::Deserialize,
     serde::Serialize,
@@ -1682,6 +1760,7 @@ pub enum PrepareError {
     PartialEq,
     Eq,
     BorshDeserialize,
+    BorshDeserializeBounded,
     BorshSerialize,
     serde::Deserialize,
     serde::Serialize,
@@ -1718,6 +1797,7 @@ pub enum WasmTrap {
     PartialEq,
     Eq,
     BorshDeserialize,
+    BorshDeserializeBounded,
     BorshSerialize,
     serde::Deserialize,
     serde::Serialize,
@@ -1817,6 +1897,7 @@ pub enum HostError {
     PartialEq,
     Eq,
     BorshDeserialize,
+    BorshDeserializeBounded,
     BorshSerialize,
     serde::Deserialize,
     serde::Serialize,
@@ -1838,6 +1919,7 @@ pub enum MethodResolveError {
     PartialEq,
     Eq,
     BorshDeserialize,
+    BorshDeserializeBounded,
     BorshSerialize,
     serde::Deserialize,
     serde::Serialize,
@@ -1849,6 +1931,7 @@ pub enum MethodResolveError {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum CompilationError {
     CodeDoesNotExist {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
         account_id: AccountId,
     } = 0,
     PrepareError(PrepareError) = 1,
@@ -1870,6 +1953,7 @@ pub enum CompilationError {
     PartialEq,
     Eq,
     BorshDeserialize,
+    BorshDeserializeBounded,
     BorshSerialize,
     serde::Serialize,
     serde::Deserialize,

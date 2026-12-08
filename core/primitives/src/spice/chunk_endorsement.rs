@@ -1,9 +1,10 @@
 use crate::block_body::SpiceCoreStatement;
+use crate::borsh_bounded;
 use crate::types::{
     ChunkExecutionResult, ChunkExecutionResultHash, SpiceChunkId, StaticSignatureDifferentiator,
 };
 use crate::validator_signer::ValidatorSigner;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_crypto::{PublicKey, Signature};
 use near_primitives_core::hash::CryptoHash;
 use near_primitives_core::types::{AccountId, ShardId};
@@ -15,7 +16,16 @@ use std::fmt::Debug;
 /// This type intentionally has small amount to getters to make sure that callers verify signature
 /// before accessing endorsement data.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum SpiceChunkEndorsement {
@@ -82,10 +92,20 @@ impl SpiceChunkEndorsement {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct SpiceChunkEndorsementV1 {
     execution_result: ChunkExecutionResult,
     chunk_id: SpiceChunkId,
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     account_id: AccountId,
     // Signature of the SpiceEndorsementSignedData that can be derived from endorsement.
     signature: Signature,
@@ -153,8 +173,18 @@ impl SpiceVerifiedEndorsement {
 /// Endorsement Core Statement that is included in blocks.
 /// This type intentionally has small amount to getters to make sure that callers verify signature
 /// before accessing endorsement data.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct SpiceEndorsementCoreStatement {
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     account_id: AccountId,
     signature: Signature,
     signed_data: SpiceEndorsementSignedData,
@@ -191,7 +221,17 @@ impl SpiceEndorsementCoreStatement {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema, Hash)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+    Hash,
+)]
 pub struct SpiceEndorsementSignedData {
     pub execution_result_hash: ChunkExecutionResultHash,
     pub chunk_id: SpiceChunkId,

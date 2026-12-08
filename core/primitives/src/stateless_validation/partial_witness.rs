@@ -2,7 +2,7 @@ use super::ChunkProductionKey;
 use crate::sharding::ShardChunkHeader;
 use crate::types::{EpochId, SignatureDifferentiator};
 use crate::validator_signer::ValidatorSigner;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use bytesize::ByteSize;
 use near_crypto::{PublicKey, Signature};
 use near_primitives_core::hash::CryptoHash;
@@ -19,7 +19,9 @@ pub const MAX_COMPRESSED_STATE_WITNESS_SIZE: ByteSize = ByteSize::mib(48);
 /// These are created and signed by the chunk producer and sent to the chunk validators.
 /// Note that the chunk validators do not require all the parts of the state witness to
 /// reconstruct the full state witness due to the Reed Solomon erasure encoding.
-#[derive(Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshDeserializeBounded, ProtocolSchema,
+)]
 pub struct PartialEncodedStateWitness {
     inner: PartialEncodedStateWitnessInner,
     pub signature: Signature,
@@ -92,7 +94,9 @@ impl PartialEncodedStateWitness {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshDeserializeBounded, ProtocolSchema,
+)]
 pub struct PartialEncodedStateWitnessInner {
     epoch_id: EpochId,
     shard_id: ShardId,
@@ -125,7 +129,9 @@ impl PartialEncodedStateWitnessInner {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshDeserializeBounded, ProtocolSchema,
+)]
 pub struct PartialEncodedStateWitnessV2 {
     inner: PartialEncodedStateWitnessInnerV2,
     pub signature: Signature,
@@ -210,7 +216,9 @@ impl PartialEncodedStateWitnessV2 {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshDeserializeBounded, ProtocolSchema,
+)]
 pub struct PartialEncodedStateWitnessInnerV2 {
     epoch_id: EpochId,
     shard_id: ShardId,
@@ -269,7 +277,9 @@ impl PartialEncodedStateWitnessInnerV2 {
 /// Cross-version replay resistance: V1 and V2 use distinct
 /// `signature_differentiator` strings, so a signature produced over V1's
 /// inner bytes cannot be grafted onto a V2 struct and verify.
-#[derive(Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshDeserializeBounded, ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum VersionedPartialEncodedStateWitness {

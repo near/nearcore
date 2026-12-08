@@ -4,9 +4,10 @@
 //! This is the module containing the types introduced for delegate actions.
 
 use super::Action;
+use crate::borsh_bounded;
 use crate::signable_message::{SignableMessage, SignableMessageType};
 use crate::transaction::TransactionNonce;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
 use near_crypto::{PublicKey, Signature, Signer};
 use near_primitives_core::hash::{CryptoHash, hash};
 use near_primitives_core::types::BlockHeight;
@@ -34,6 +35,7 @@ const DELEGATE_VARIANT_NAMES: [&str; 2] = ["Delegate", "DelegateV2"];
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Serialize,
     Deserialize,
     PartialEq,
@@ -45,8 +47,10 @@ const DELEGATE_VARIANT_NAMES: [&str; 2] = ["Delegate", "DelegateV2"];
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DelegateAction {
     /// Signer of the delegated actions
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub sender_id: AccountId,
     /// Receiver of the delegated actions.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub receiver_id: AccountId,
     /// List of actions to be executed.
     ///
@@ -66,6 +70,7 @@ pub struct DelegateAction {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Serialize,
     Deserialize,
     PartialEq,
@@ -107,6 +112,7 @@ impl From<SignedDelegateAction> for Action {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Serialize,
     Deserialize,
     PartialEq,
@@ -118,8 +124,10 @@ impl From<SignedDelegateAction> for Action {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DelegateActionV2 {
     /// Signer of the delegated actions
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub sender_id: AccountId,
     /// Receiver of the delegated actions.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub receiver_id: AccountId,
     /// List of actions to be executed.
     pub actions: Vec<NonDelegateAction>,
@@ -145,6 +153,7 @@ impl DelegateActionV2 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Serialize,
     Deserialize,
     PartialEq,
@@ -193,6 +202,7 @@ impl From<DelegateActionV2> for VersionedDelegateActionPayload {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Serialize,
     Deserialize,
     PartialEq,
@@ -441,13 +451,36 @@ mod private_non_delegate_action {
             }
         }
     }
+
+    /// Kept in sync with the plain impl by
+    /// `test_non_delegate_action_bounded_decode_matches_plain`.
+    impl BorshDeserializeBounded for NonDelegateAction {
+        fn deserialize_bounded_alloc<R: Read>(
+            rd: &mut R,
+            budget: &mut Budget,
+        ) -> ::core::result::Result<Self, Error> {
+            match u8::deserialize_bounded_alloc(rd, budget)? {
+                n if DELEGATE_VARIANT_NUMBERS.contains(&n) => Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "DelegateAction mustn't contain a nested one",
+                )),
+                n => borsh::de::EnumExtBounded::deserialize_variant_bounded_alloc(rd, n, budget)
+                    .map(Self),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::CreateAccountAction;
+    use crate::action::{CreateAccountAction, FunctionCallAction, TransferAction};
+    use crate::test_utils::{
+        assert_bounded_charge, assert_bounded_decode_matches_plain,
+        assert_bounded_decode_matches_plain_on_corruptions,
+    };
     use near_crypto::{InMemorySigner, KeyType};
+    use near_primitives_core::types::{Balance, Gas};
 
     #[test]
     fn test_signed_delegate_action_v2_verify() {
@@ -673,5 +706,39 @@ mod tests {
 
         // NonDelegateAction excludes exactly the delegate variants.
         assert_eq!(one_of.len(), action_one_of.len() - DELEGATE_VARIANT_NAMES.len());
+    }
+
+    #[test]
+    fn test_non_delegate_action_bounded_decode_matches_plain() {
+        for tag in DELEGATE_VARIANT_NUMBERS {
+            let err = assert_bounded_decode_matches_plain::<NonDelegateAction>(&[tag]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+        for bytes in [&[200][..], &[]] {
+            assert!(assert_bounded_decode_matches_plain::<NonDelegateAction>(bytes).is_err());
+        }
+        let transfer = Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(1) });
+        let bytes = borsh::to_vec(&transfer).unwrap();
+        let decoded = assert_bounded_decode_matches_plain::<NonDelegateAction>(&bytes).unwrap();
+        assert_eq!(Action::from(decoded), transfer);
+        assert_bounded_decode_matches_plain_on_corruptions::<NonDelegateAction>(&bytes);
+    }
+
+    #[test]
+    fn test_non_delegate_action_bounded_charge() {
+        let function_call = FunctionCallAction {
+            method_name: "method".to_string(),
+            args: vec![1, 2, 3],
+            gas: Gas::from_gas(1),
+            deposit: Balance::from_yoctonear(1),
+        };
+        let expected = size_of::<NonDelegateAction>()
+            + size_of::<FunctionCallAction>()
+            + function_call.method_name.len()
+            + function_call.args.len();
+        let action = Action::FunctionCall(Box::new(function_call));
+        let bytes = borsh::to_vec(&action).unwrap();
+        let decoded = assert_bounded_charge::<NonDelegateAction>(&bytes, expected);
+        assert_eq!(Action::from(decoded), action);
     }
 }
