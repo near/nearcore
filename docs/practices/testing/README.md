@@ -62,10 +62,9 @@ The Client is separated from the runtime via a `RuntimeAdapter` trait for histor
 In production, it uses `NightshadeRuntime` which uses real runtime and epoch managers.
 The same should be used in tests.
 
-Most of the tests in the client work by setting up either a single node (via
-`setup_mock()`) or multiple nodes (via `setup_mock_all_validators()`) and then
-launching the nodes and waiting for a particular message to occur, with a
-predefined timeout.
+Most of the tests in the client work by setting up a single node (via
+`setup_mock()`) and then launching the node and waiting for a particular
+message to occur, with a predefined timeout.
 
 For the most basic example of using this infrastructure see `produce_two_blocks`
 in
@@ -75,15 +74,13 @@ in
    whenever the client sends a message. The return value of the callback is sent
    back to the client, which allows for testing relatively complex scenarios. The
    tests generally expect a particular message to occur, in this case, the tests
-   expect two blocks to be produced. `near_async::shutdown_all_actors();` is the way to
-   stop the test and mark it as passed.
+   expect two blocks to be produced. `done_clone.cancel();` marks the test as
+   passed, and `actor_system.stop();` stops the actors.
 2. See `near_network::test_utils::wait_or_timeout` for how to wait for some condition
    to be true or panic if it doesn't within a certain time.
 
-For an example of a test that launches multiple nodes, see
-`chunks_produced_and_distributed_common` in
-[integration-tests/src/tests/client/chunks_management.rs | Network chunk management test](https://github.com/near/nearcore/blob/master/integration-tests/src/tests/client/chunks_management.rs).
-The `setup_mock_all_validators` function is the key piece of infrastructure here.
+Tests that launch multiple nodes use test-loop; see
+[test-loop-tests/README.md](https://github.com/near/nearcore/blob/master/test-loop-tests/README.md).
 
 ## Runtime
 

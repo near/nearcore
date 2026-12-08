@@ -29,12 +29,14 @@ use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{
     AccountId, AccountInfo, Balance, BlockId, BlockReference, Finality, Gas, ShardId, SpiceChunkId,
 };
+use near_primitives::version::PROTOCOL_VERSION;
 use near_primitives::views::QueryRequest;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
+use testlib::fees_utils::FeeHelper;
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
@@ -907,20 +909,26 @@ fn test_spice_total_supply_decreases_with_gas_burn() {
     let mut env = TestLoopBuilder::new()
         .validators(2, 0)
         .gas_prices(gas_price, gas_price)
+        // No epoch reward, so only the burn changes the supply.
+        .max_inflation_rate(Rational32::new(0, 1))
         .add_user_accounts([&sender, &receiver], Balance::from_near(10))
         .build();
 
     let initial_total_supply = env.validator().head_block().header().total_supply();
+    let runtime_config =
+        env.validator().client().runtime_adapter.get_runtime_config(PROTOCOL_VERSION).clone();
+    let transfer_cost = FeeHelper::new(runtime_config, gas_price).transfer_cost();
 
     let tx = env.validator().tx_send_money(&sender, &receiver, Balance::from_near(1));
     env.validator_runner().run_tx(tx, Duration::seconds(10));
 
-    let block = env.validator().last_executed_block();
-    assert!(
-        block.header().total_supply() < initial_total_supply,
-        "total_supply should decrease after gas is burned: {} >= {}",
-        block.header().total_supply(),
-        initial_total_supply,
+    // A block subtracts the burn of the blocks it newly certifies.
+    let head_height = env.validator().head().height;
+    env.validator_runner().run_until_certified(head_height);
+    assert_eq!(
+        env.validator().head_block().header().total_supply(),
+        initial_total_supply.checked_sub(transfer_cost).unwrap(),
+        "total_supply should decrease by exactly the burnt fees once they are certified",
     );
 }
 
