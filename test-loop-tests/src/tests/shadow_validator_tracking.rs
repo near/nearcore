@@ -78,6 +78,7 @@ fn test_shadow_validator_tracks_shards_after_restart() {
             .iter()
             .find(|chunk_header| chunk_header.shard_id() == shadowed_validator_shard)
             .expect("block has a chunk header for every shard");
+        assert!(chunk_header.is_new_chunk(), "no new chunk of shard {shadowed_validator_shard}");
         assert!(
             node.client().chain.get_chunk(&chunk_header.chunk_hash()).is_ok(),
             "failover node lacks the chunk of shard {shadowed_validator_shard} at height {}",
