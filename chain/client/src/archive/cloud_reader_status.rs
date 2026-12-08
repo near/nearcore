@@ -1,4 +1,5 @@
 use crate::{SyncStatus, metrics};
+use futures::future::{Either, select};
 use near_async::time::{Clock, Duration, Instant};
 use near_chain::metrics as chain_metrics;
 use near_chain_configs::ClientConfig;
@@ -6,16 +7,35 @@ use near_primitives::block::Tip;
 use near_primitives::types::BlockHeight;
 use near_store::Store;
 use near_store::adapter::StoreAdapter;
-use near_store::archive::cloud_storage::{CloudStorage, compute_next_batch};
+use near_store::archive::cloud_storage::{CloudRetrievalError, CloudStorage, compute_next_batch};
+use std::pin::pin;
 use std::sync::Arc;
 use sysinfo::{Pid, ProcessExt, System, SystemExt, get_current_pid};
+
+/// How often a reader that cannot read the bucket's block head warns about it.
+const BUCKET_WARNING_PERIOD: Duration = Duration::minutes(1);
+
+/// Why the reporter has no bucket block head.
+#[derive(Debug)]
+enum BucketHeadError {
+    /// The writer creates the head with its first batch, so a bucket missing it is the
+    /// wrong bucket or one that went away, and the reader pulls nothing.
+    NoHead,
+    ReadFailed(
+        #[allow(dead_code)] // Read through the derived Debug in the warning.
+        CloudRetrievalError,
+    ),
+    /// The read took longer than a reporting period.
+    TimedOut,
+}
 
 /// Reports a cloud archive reader's progress through the metrics and the periodic `stats`
 /// log line a node reports, so the dashboards and alerts built for nodes cover readers too.
 ///
 /// It reads the reader's position from the store rather than from the follow loop, so it
 /// keeps reporting a growing lag while a pull hangs, and it also reports for a store that
-/// only serves.
+/// only serves. Its own bucket read is bounded by the reporting period, so a stalled bucket
+/// does not stop the reports either.
 pub struct CloudReaderStatusReporter {
     clock: Clock,
     store: Store,
@@ -27,6 +47,9 @@ pub struct CloudReaderStatusReporter {
     pid: Option<Pid>,
     /// The head height at the previous report, for the pull rate.
     prev_report: Option<(Instant, BlockHeight)>,
+    /// When the reporter last warned that it cannot read the bucket's block head. `None`
+    /// while the head is readable.
+    last_bucket_warning: Option<Instant>,
 }
 
 impl CloudReaderStatusReporter {
@@ -45,6 +68,7 @@ impl CloudReaderStatusReporter {
             sys: System::new(),
             pid: get_current_pid().ok(),
             prev_report: None,
+            last_bucket_warning: None,
         }
     }
 
@@ -71,7 +95,11 @@ impl CloudReaderStatusReporter {
             chain_metrics::HEAD_LAG_SECONDS_HIST.observe(lag_seconds);
         }
         chain_metrics::BLOCK_HEIGHT_HEAD.set(head.height as i64);
-        metrics::FINAL_BLOCK_HEIGHT.set(head.height as i64);
+        // Only `follow` moves the final head up to the head, and a store a stopped node
+        // left behind can hold blocks above its final head.
+        if let Ok(final_head) = self.store.chain_store().final_head() {
+            metrics::FINAL_BLOCK_HEIGHT.set(final_head.height as i64);
+        }
 
         // The reader's own position can sit above the head, on a height no block was
         // produced at, and it is where the next pull starts.
@@ -116,20 +144,23 @@ impl CloudReaderStatusReporter {
         Some(lag.as_seconds_f64().max(0.0))
     }
 
-    /// The archive's block head, or `None` when nothing follows the bucket or reading it
-    /// failed.
-    async fn cloud_block_head(&self) -> Option<BlockHeight> {
-        let cloud_storage = self.cloud_storage.as_ref()?;
-        match cloud_storage.get_cloud_block_head().await {
-            Ok(Some(height)) => Some(height),
-            // The writer creates the head with its first batch, so a bucket missing it
-            // is the wrong bucket or one that went away, and the reader pulls nothing.
-            Ok(None) => {
-                tracing::warn!(target: "cloud_archival", "the bucket has no block head");
-                None
+    /// The archive's block head, or `None` when nothing follows the bucket or the head
+    /// cannot be read within a reporting period.
+    async fn cloud_block_head(&mut self) -> Option<BlockHeight> {
+        let cloud_storage = self.cloud_storage.clone()?;
+        let read = cloud_storage.get_cloud_block_head();
+        match bounded_head_read(&self.clock, self.period, read).await {
+            Ok(height) => {
+                if self.last_bucket_warning.take().is_some() {
+                    tracing::info!(target: "cloud_archival", height, "the bucket's block head is readable again");
+                }
+                Some(height)
             }
             Err(error) => {
-                tracing::warn!(target: "cloud_archival", ?error, "reading the cloud block head failed");
+                let now = self.clock.now();
+                if should_warn(&mut self.last_bucket_warning, now) {
+                    tracing::warn!(target: "cloud_archival", ?error, "cannot read the bucket's block head");
+                }
                 None
             }
         }
@@ -160,6 +191,29 @@ impl CloudReaderStatusReporter {
     }
 }
 
+/// Waits for `read` for at most `timeout`.
+async fn bounded_head_read(
+    clock: &Clock,
+    timeout: Duration,
+    read: impl Future<Output = Result<Option<BlockHeight>, CloudRetrievalError>>,
+) -> Result<BlockHeight, BucketHeadError> {
+    match select(pin!(read), pin!(clock.sleep(timeout))).await {
+        Either::Left((Ok(Some(height)), _)) => Ok(height),
+        Either::Left((Ok(None), _)) => Err(BucketHeadError::NoHead),
+        Either::Left((Err(error), _)) => Err(BucketHeadError::ReadFailed(error)),
+        Either::Right(((), _)) => Err(BucketHeadError::TimedOut),
+    }
+}
+
+/// Whether a warning is due at `now`, recording it in `last_warning` when it is.
+fn should_warn(last_warning: &mut Option<Instant>, now: Instant) -> bool {
+    if last_warning.is_some_and(|last| now - last < BUCKET_WARNING_PERIOD) {
+        return false;
+    }
+    *last_warning = Some(now);
+    true
+}
+
 /// `NoSync` while the reader is at most one window behind the bucket, which is where a
 /// reader keeping up spends its time: waiting for, or taking, the window being written.
 fn following_sync_status(
@@ -180,8 +234,14 @@ fn following_sync_status(
 
 #[cfg(test)]
 mod tests {
-    use super::following_sync_status;
+    use super::{
+        BUCKET_WARNING_PERIOD, BucketHeadError, bounded_head_read, following_sync_status,
+        should_warn,
+    };
     use crate::SyncStatus;
+    use futures::FutureExt;
+    use near_async::time::{Duration, FakeClock};
+    use std::pin::pin;
 
     fn is_syncing(reader_height: u64, cloud_height: u64) -> bool {
         matches!(
@@ -203,5 +263,38 @@ mod tests {
         // next window runs to the end of the current one.
         assert!(!is_syncing(70, 95));
         assert!(is_syncing(70, 96));
+    }
+
+    #[test]
+    fn test_bounded_head_read() {
+        let fake_clock = FakeClock::default();
+        let clock = fake_clock.clock();
+        let timeout = Duration::seconds(10);
+
+        let read = bounded_head_read(&clock, timeout, async { Ok(Some(5)) });
+        assert!(matches!(read.now_or_never(), Some(Ok(5))));
+        let read = bounded_head_read(&clock, timeout, async { Ok(None) });
+        assert!(matches!(read.now_or_never(), Some(Err(BucketHeadError::NoHead))));
+
+        // A read that never answers gives way once the timeout passes, and not before.
+        let mut read = pin!(bounded_head_read(&clock, timeout, futures::future::pending()));
+        assert!(read.as_mut().now_or_never().is_none());
+        fake_clock.advance(timeout - Duration::milliseconds(1));
+        assert!(read.as_mut().now_or_never().is_none());
+        fake_clock.advance(Duration::milliseconds(1));
+        assert!(matches!(read.as_mut().now_or_never(), Some(Err(BucketHeadError::TimedOut))));
+    }
+
+    #[test]
+    fn test_should_warn() {
+        let fake_clock = FakeClock::default();
+        let clock = fake_clock.clock();
+        let mut last_warning = None;
+        assert!(should_warn(&mut last_warning, clock.now()));
+        fake_clock.advance(BUCKET_WARNING_PERIOD - Duration::seconds(1));
+        assert!(!should_warn(&mut last_warning, clock.now()));
+        fake_clock.advance(Duration::seconds(1));
+        assert!(should_warn(&mut last_warning, clock.now()));
+        assert!(!should_warn(&mut last_warning, clock.now()));
     }
 }
