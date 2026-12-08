@@ -78,6 +78,7 @@ class ValidatorSwitchKeyQuickTest(unittest.TestCase):
         new_validator.remove_validator_key()
         new_validator.reload_updatable_config()
         wait_for_blocks(other_validator, count=5)
+        self.assertIsNone(new_validator.get_status()['validator_account_id'])
 
         new_validator.reset_validator_key(old_validator.validator_key)
         old_validator.kill()

@@ -62,29 +62,44 @@ fn test_shadow_validator_tracks_shards_after_restart() {
     env.node_runner(restarted_index)
         .run_until_head_height_with_timeout(head_height, Duration::seconds(60));
 
-    // Check: in each of the next four epochs, the failover node has the chunk of the shard the
-    // shadowed validator tracks, and that shard changes between epochs.
+    // Check: in each of the next four epochs, the failover node has the chunks of exactly the
+    // shards the shadowed validator tracks this or next epoch, and that validator's shard changes
+    // between epochs.
     let epoch_manager = env.node(restarted_index).client().epoch_manager.clone();
     let mut shadowed_validator_shards = BTreeSet::new();
     for _ in 0..4 {
         env.node_runner(restarted_index).run_for_number_of_blocks(epoch_length as usize);
         let node = env.node(restarted_index);
         let block = node.head_block();
+        let prev_hash = block.header().prev_hash();
+        for chunk_header in block.chunks().iter() {
+            let shard_id = chunk_header.shard_id();
+            assert!(chunk_header.is_new_chunk(), "no new chunk of shard {shard_id}");
+            let shadowed = epoch_manager
+                .cares_about_shard_from_prev_block(prev_hash, &shadowed_validator, shard_id)
+                .unwrap()
+                || epoch_manager
+                    .cares_about_shard_next_epoch_from_prev_block(
+                        prev_hash,
+                        &shadowed_validator,
+                        shard_id,
+                    )
+                    .unwrap();
+            let has_chunk = node.client().chain.get_chunk(&chunk_header.chunk_hash()).is_ok();
+            assert_eq!(
+                has_chunk,
+                shadowed,
+                "failover node has the chunk of shard {shard_id}: {has_chunk}, the shadowed \
+                 validator tracks it this or next epoch: {shadowed}, at height {}",
+                block.header().height()
+            );
+        }
         let epoch_id = block.header().epoch_id();
-        let shadowed_validator_shard =
-            validator_shard(epoch_manager.as_ref(), epoch_id, &shadowed_validator);
-        let chunks = block.chunks();
-        let chunk_header = chunks
-            .iter()
-            .find(|chunk_header| chunk_header.shard_id() == shadowed_validator_shard)
-            .expect("block has a chunk header for every shard");
-        assert!(chunk_header.is_new_chunk(), "no new chunk of shard {shadowed_validator_shard}");
-        assert!(
-            node.client().chain.get_chunk(&chunk_header.chunk_hash()).is_ok(),
-            "failover node lacks the chunk of shard {shadowed_validator_shard} at height {}",
-            block.header().height()
-        );
-        shadowed_validator_shards.insert(shadowed_validator_shard);
+        shadowed_validator_shards.insert(validator_shard(
+            epoch_manager.as_ref(),
+            epoch_id,
+            &shadowed_validator,
+        ));
     }
     assert!(
         shadowed_validator_shards.len() > 1,
