@@ -57,12 +57,8 @@ fn test_rpc_block_by_missing_height() {
 
     // Apply: drop the broadcast of a block not produced yet. Its producer keeps it, so pick a
     // height whose next block has another producer; that one builds on the block before it.
-    let head = env.rpc_node().head();
-    let epoch_manager = env.rpc_node().client().epoch_manager.clone();
-    let epoch_id = epoch_manager.get_epoch_id_from_prev_block(&head.last_block_hash).unwrap();
-    let producer = |height| epoch_manager.get_block_producer(&epoch_id, height).unwrap();
-    let skipped_height =
-        (head.height + 2..).find(|&height| producer(height) != producer(height + 1)).unwrap();
+    let head_height = env.rpc_node().head().height;
+    let (skipped_height, _, _) = env.rpc_node().find_producer_change_in_epoch(head_height + 2);
     env = env.drop(DropCondition::BlocksByHeight(HashSet::from([skipped_height])));
     env.rpc_runner().run_until_executed_height(skipped_height + 3);
     let latest_height = env.rpc_node().head().height;
