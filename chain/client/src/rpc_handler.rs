@@ -21,6 +21,7 @@ use near_network::types::NetworkRequests;
 use near_network::types::PeerManagerAdapter;
 use near_network::types::PeerManagerMessageRequest;
 use near_pool::InsertTransactionResult;
+use near_primitives::errors::InvalidTxError;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::transaction::{TransactionEnvelope, ValidatedTransactionEnvelope};
 use near_primitives::types::AccountId;
@@ -144,7 +145,7 @@ impl RpcHandlerActor {
             Err(err) => {
                 let signer = self.validator_signer.get();
                 let me = signer.as_ref().map(|signer| signer.validator_id());
-                tracing::trace!(target: "client", ?me, ?tx, ?err, "failed to process tx");
+                tracing::error!(target: "client", ?me, ?tx, ?err, "failed to process tx");
                 ProcessTxResponse::InternalError(err.to_string())
             }
         }
@@ -228,25 +229,32 @@ impl RpcHandlerActor {
 
         if self.shard_tracker.cares_about_shard_this_or_next_epoch(&head.last_block_hash, shard_id)
         {
-            let (state_root, constraints) = if let Some(certified_header) = &spice_certified_header
-            {
-                let chunk_store = self.chain_store.chunk_store();
-                let root = match chunk_store.get_chunk_extra(certified_header.hash(), &shard_uid) {
-                    Ok(chunk_extra) => *chunk_extra.state_root(),
-                    Err(_) => {
-                        if is_forwarded {
-                            return Err(near_client_primitives::types::Error::Other(
-                                "Node has not caught up yet".to_string(),
-                            ));
-                        } else {
-                            self.forward_tx(&epoch_id, tx)?;
-                            return Ok(ProcessTxResponse::RequestRouted);
-                        }
+            let chunk_store = self.chain_store.chunk_store();
+            let state_root_block_hash =
+                spice_certified_header.as_deref().map_or(&head.last_block_hash, |h| h.hash());
+            let state_root = match chunk_store.get_chunk_extra(state_root_block_hash, &shard_uid) {
+                Ok(chunk_extra) => *chunk_extra.state_root(),
+                Err(err) => {
+                    if is_forwarded {
+                        tracing::debug!(
+                            target: "client",
+                            ?me,
+                            %shard_id,
+                            tx_hash = ?tx.get_hash(),
+                            ?err,
+                            "node has not caught up yet, dropping forwarded tx"
+                        );
+                        return Ok(ProcessTxResponse::Dropped);
+                    } else {
+                        self.forward_tx(&epoch_id, tx)?;
+                        return Ok(ProcessTxResponse::RequestRouted);
                     }
-                };
+                }
+            };
+            let constraints = if spice_certified_header.is_some() {
                 // TODO(spice): hold ECCs to these constraints as well, once the producer packs
                 // them under Spice
-                let constraints = match tx.as_signed() {
+                match tx.as_signed() {
                     Some(signed_tx) if self.config.spice_pending_transaction_queue_enabled => {
                         let ptq = self.pending_transaction_queue.lock();
                         ptq.get(&shard_uid)
@@ -254,24 +262,9 @@ impl RpcHandlerActor {
                             .unwrap_or_default()
                     }
                     _ => PendingConstraints::default(),
-                };
-                (root, constraints)
+                }
             } else {
-                let chunk_store = self.chain_store.chunk_store();
-                let root = match chunk_store.get_chunk_extra(&head.last_block_hash, &shard_uid) {
-                    Ok(chunk_extra) => *chunk_extra.state_root(),
-                    Err(_) => {
-                        if is_forwarded {
-                            return Err(near_client_primitives::types::Error::Other(
-                                "Node has not caught up yet".to_string(),
-                            ));
-                        } else {
-                            self.forward_tx(&epoch_id, tx)?;
-                            return Ok(ProcessTxResponse::RequestRouted);
-                        }
-                    }
-                };
-                (root, PendingConstraints::default())
+                PendingConstraints::default()
             };
             let state_check = match &validated_tx {
                 ValidatedTransactionEnvelope::Signed(validated_tx) => {
@@ -292,9 +285,15 @@ impl RpcHandlerActor {
                     protocol_version,
                 ),
             };
-            if let Err(err) = state_check {
-                tracing::trace!(target: "client", ?err, "invalid tx");
-                return Ok(ProcessTxResponse::InvalidTx(err));
+            match state_check {
+                Ok(()) => {}
+                Err(InvalidTxError::StorageError(err)) => {
+                    return Err(near_chain_primitives::Error::StorageError(err).into());
+                }
+                Err(err) => {
+                    tracing::trace!(target: "client", ?err, "invalid tx");
+                    return Ok(ProcessTxResponse::InvalidTx(err));
+                }
             }
             if check_only {
                 return Ok(ProcessTxResponse::ValidTx);
@@ -539,5 +538,142 @@ impl RpcHandlerActor {
         } else {
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_matches::assert_matches;
+    use near_async::messaging::{IntoMultiSender, noop};
+    use near_async::time::Clock;
+    use near_chain::runtime::NightshadeRuntime;
+    use near_chain::types::ChainConfig;
+    use near_chain::{Chain, ChainGenesis, DoomslugThresholdMode};
+    use near_chain_configs::{Genesis, MutableConfigValue, TrackedShardsConfig};
+    use near_crypto::InMemorySigner;
+    use near_epoch_manager::EpochManager;
+    use near_epoch_manager::test_utils::TEST_SEED;
+    use near_primitives::hash::CryptoHash;
+    use near_primitives::shard_layout::get_block_shard_uid;
+    use near_primitives::transaction::SignedTransaction;
+    use near_primitives::types::Balance;
+    use near_primitives::types::chunk_extra::ChunkExtra;
+    use near_store::DBCol;
+    use near_store::genesis::initialize_genesis_state;
+    use near_store::test_utils::create_test_store;
+
+    fn setup_rpc_handler() -> (RpcHandlerActor, near_store::Store, Chain, tempfile::TempDir) {
+        let store = create_test_store();
+        let mut genesis = Genesis::test(vec!["test0".parse().unwrap()], 1);
+        genesis.config.epoch_length = 10;
+        genesis.config.transaction_validity_period = 20;
+        let tempdir = tempfile::tempdir().unwrap();
+        initialize_genesis_state(store.clone(), &genesis, Some(tempdir.path()));
+        let epoch_manager = EpochManager::new_arc_handle(store.clone(), &genesis.config, None);
+        let validator_signer = MutableConfigValue::new(None, "validator_signer");
+        let shard_tracker = ShardTracker::new(
+            TrackedShardsConfig::AllShards,
+            epoch_manager.clone(),
+            validator_signer.clone(),
+        );
+        let runtime = NightshadeRuntime::test(
+            tempdir.path(),
+            store.clone(),
+            &genesis.config,
+            epoch_manager.clone(),
+        );
+        let chain_genesis = ChainGenesis::new(&genesis.config);
+        let chain = Chain::new(
+            Clock::real(),
+            epoch_manager.clone(),
+            shard_tracker.clone(),
+            runtime.clone(),
+            &chain_genesis,
+            DoomslugThresholdMode::TwoThirds,
+            ChainConfig::test(),
+            None,
+            Default::default(),
+            Default::default(),
+            validator_signer.clone(),
+            noop().into_multi_sender(),
+            None,
+        )
+        .unwrap();
+        let config = RpcHandlerConfig {
+            handler_threads: 1,
+            tx_routing_height_horizon: 4,
+            disable_tx_routing: false,
+            epoch_length: genesis.config.epoch_length,
+            transaction_validity_period: genesis.config.transaction_validity_period,
+            spice_pending_transaction_queue_enabled: false,
+        };
+        let rpc_handler = RpcHandlerActor::new(
+            config,
+            Arc::new(Mutex::new(ShardedTransactionPool::new(TEST_SEED, None))),
+            Arc::new(Mutex::new(ShardedPendingTransactionQueue::new())),
+            epoch_manager,
+            shard_tracker,
+            validator_signer,
+            runtime,
+            noop().into_multi_sender(),
+        );
+        (rpc_handler, store, chain, tempdir)
+    }
+
+    fn make_signed_tx(account_id: AccountId, block_hash: CryptoHash) -> SignedTransaction {
+        let signer = InMemorySigner::test_signer(&account_id);
+        SignedTransaction::send_money(
+            1,
+            account_id.clone(),
+            account_id,
+            &signer,
+            Balance::from_yoctonear(1),
+            block_hash,
+        )
+    }
+
+    #[test]
+    fn test_forwarded_tx_dropped_when_not_caught_up() {
+        let (rpc_handler, store, chain, _tempdir) = setup_rpc_handler();
+        let account_id: AccountId = "test0".parse().unwrap();
+        let head = chain.head().unwrap();
+        let shard_uid = rpc_handler
+            .epoch_manager
+            .get_shard_layout(&head.epoch_id)
+            .unwrap()
+            .account_id_to_shard_uid(&account_id);
+
+        let mut store_update = store.store_update();
+        store_update
+            .delete(DBCol::ChunkExtra, &get_block_shard_uid(&head.last_block_hash, &shard_uid));
+        store_update.commit();
+
+        let tx = make_signed_tx(account_id, *chain.genesis().hash());
+        assert_eq!(rpc_handler.process_tx(tx, true, false), ProcessTxResponse::Dropped);
+    }
+
+    #[test]
+    fn test_storage_error_in_state_check_returns_internal_error() {
+        let (rpc_handler, store, chain, _tempdir) = setup_rpc_handler();
+        let account_id: AccountId = "test0".parse().unwrap();
+        let head = chain.head().unwrap();
+        let shard_uid = rpc_handler
+            .epoch_manager
+            .get_shard_layout(&head.epoch_id)
+            .unwrap()
+            .account_id_to_shard_uid(&account_id);
+
+        let mut chunk_store_update = store.chunk_store().store_update();
+        chunk_store_update.set_chunk_extra(
+            &head.last_block_hash,
+            &shard_uid,
+            &ChunkExtra::new_with_only_state_root(&CryptoHash([1; 32])),
+        );
+        chunk_store_update.commit();
+
+        let tx = make_signed_tx(account_id, *chain.genesis().hash());
+        let response = rpc_handler.process_tx(tx, false, false);
+        assert_matches!(response, ProcessTxResponse::InternalError(_));
     }
 }
