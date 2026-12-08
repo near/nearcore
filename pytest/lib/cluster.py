@@ -97,6 +97,10 @@ def atexit_cleanup_remote():
             rc.pmap(atexit_cleanup, remote_nodes)
 
 
+class StoreCheckFailed(AssertionError):
+    """A node's store check failed. Retries and start-up error handling let it through."""
+
+
 # custom retry that is used in wait_for_rpc() and get_status()
 def nretry(fn, timeout):
     started = time.time()
@@ -104,6 +108,8 @@ def nretry(fn, timeout):
     while True:
         try:
             return fn()
+        except StoreCheckFailed:
+            raise
         except:
             if time.time() - started >= timeout:
                 raise
@@ -184,9 +190,11 @@ class BlockId(typing.NamedTuple):
 
 class BaseNode(object):
 
-    def __init__(self):
-        self.store_tests = 0
-        self.is_check_store = True
+    def check_store(self):
+        """Only a `LocalNode` checks its store."""
+
+    def stop_checking_store(self):
+        """Only a `LocalNode` checks its store."""
 
     def change_config(self, overrides: typing.Dict[str, typing.Any]) -> None:
         """Change client config.json of a node by applying given overrides.
@@ -280,21 +288,13 @@ class BaseNode(object):
         }
         return self.json_rpc('send_tx', params, timeout=timeout)
 
-    def get_status(self,
-                   check_storage: bool = True,
-                   timeout: float = 4,
-                   verbose: bool = False):
+    def get_status(self, timeout: float = 4, verbose: bool = False):
         with session(timeout) as s:
             r = s.get("http://%s:%s/status" % self.rpc_addr())
             r.raise_for_status()
             status = json.loads(r.content)
         if verbose:
             logger.info(f'Status: {status}')
-        if check_storage and status['sync_info']['syncing'] == False:
-            # Storage is not guaranteed to be in consistent state while syncing
-            self.check_store()
-        if verbose:
-            logger.info(status)
         return status
 
     def get_metrics(self, timeout: float = 4):
@@ -518,28 +518,6 @@ class BaseNode(object):
             map(lambda v: v['account_id'],
                 self.get_status()['validators']))
 
-    def stop_checking_store(self):
-        logger.warning("Stopping checking Storage for inconsistency for %s:%s" %
-                       self.addr())
-        self.is_check_store = False
-
-    def check_store(self):
-        if self.is_check_store:
-            try:
-                res = self.json_rpc('adv_check_store', [])
-                if not 'result' in res:
-                    # cannot check Storage Consistency for the node, possibly not Adversarial Mode is running
-                    pass
-                else:
-                    if res['result'] == 0:
-                        logger.error(
-                            "Storage for %s:%s in inconsistent state, stopping"
-                            % self.addr())
-                        self.kill()
-                    self.store_tests += res['result']
-            except useragent.BadStatusCode:
-                pass
-
 
 class RpcNode(BaseNode):
     """ A running node only interact by rpc queries """
@@ -565,8 +543,10 @@ class LocalNode(BaseNode):
         binary_name=None,
         single_node=False,
         ordinal=None,
+        check_store=True,
     ):
         super(LocalNode, self).__init__()
+        self.store_tests = 0
         self.port = port
         self.rpc_port = rpc_port
         self.near_root = str(near_root)
@@ -600,11 +580,56 @@ class LocalNode(BaseNode):
         # adversarial tests call, unless the test set another mode.
         if 'adversarial_mode' not in get_config_json(node_dir):
             self.change_config({'adversarial_mode': 'Rpc'})
+        self._store_check_stopped = False
+        self._set_check_store(check_store)
 
         atexit.register(atexit_cleanup, self)
 
     def change_config(self, overrides: typing.Dict[str, typing.Any]) -> None:
         apply_config_changes(self.node_dir, overrides)
+
+    def _set_check_store(self, check_store: bool) -> None:
+        self.is_check_store = (check_store and not self._store_check_stopped and
+                               get_config_json(
+                                   self.node_dir)['adversarial_mode'] == 'Rpc')
+
+    def use_binary(self, executables) -> None:
+        """Runs the node with `executables` from its next start."""
+        self.near_root = executables.root
+        self.binary_name = executables.neard
+        self._set_check_store(executables.check_store)
+
+    def get_status(self, check_storage: bool = True, **kwargs):
+        status = super().get_status(**kwargs)
+        if check_storage and status['sync_info']['syncing'] == False:
+            # Storage is not guaranteed to be in consistent state while syncing
+            self.check_store()
+        return status
+
+    def stop_checking_store(self):
+        logger.warning("Stopping checking Storage for inconsistency for %s:%s" %
+                       self.addr())
+        self._store_check_stopped = True
+        self.is_check_store = False
+
+    def check_store(self):
+        if not self.is_check_store:
+            return
+        try:
+            res = self.json_rpc('adv_check_store', [])
+        except useragent.BadStatusCode as e:
+            raise StoreCheckFailed(
+                f'adv_check_store failed on {self.addr()}: {e}') from e
+        if 'result' not in res:
+            raise StoreCheckFailed(
+                f'adv_check_store failed on {self.addr()}: {res}')
+        if res['result'] == 0:
+            logger.error("Storage for %s:%s in inconsistent state, stopping" %
+                         self.addr())
+            self.kill()
+            raise StoreCheckFailed(
+                f'Storage for {self.addr()} is in inconsistent state')
+        self.store_tests += res['result']
 
     def addr(self):
         return ("127.0.0.1", self.port)
@@ -647,6 +672,8 @@ class LocalNode(BaseNode):
 
         try:
             self.wait_for_rpc(10)
+        except StoreCheckFailed:
+            raise
         except:
             logger.error(
                 '=== failed to start node, rpc is not ready in 10 seconds')
@@ -994,7 +1021,8 @@ def spin_up_node(
                          blacklist,
                          config.get('binary_name'),
                          single_node,
-                         ordinal=ordinal)
+                         ordinal=ordinal,
+                         check_store=config.get('check_store', True))
     else:
         # TODO: Figure out how to know IP address beforehand for remote deployment.
         assert len(
@@ -1304,15 +1332,26 @@ def start_cluster(
 
     boot_node = spin_up_node_and_push(0, None)
 
+    # A thread's exception does not reach `join()`, so keep it to raise after all threads end.
+    errors = []
+
+    def spin_up_node_in_thread(i: int, boot_node: BootNode) -> None:
+        try:
+            spin_up_node_and_push(i, boot_node)
+        except BaseException as e:
+            errors.append(e)
+
     handles = []
     for i in range(1, len(node_dirs)):
-        handle = threading.Thread(target=spin_up_node_and_push,
+        handle = threading.Thread(target=spin_up_node_in_thread,
                                   args=(i, boot_node))
         handle.start()
         handles.append(handle)
 
     for handle in handles:
         handle.join()
+    if errors:
+        raise errors[0]
 
     nodes = [node for _, node in sorted(ret)]
 
