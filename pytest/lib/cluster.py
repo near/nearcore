@@ -190,6 +190,12 @@ class BlockId(typing.NamedTuple):
 
 class BaseNode(object):
 
+    def check_store(self):
+        """Only a `LocalNode` checks its store."""
+
+    def stop_checking_store(self):
+        """Only a `LocalNode` checks its store."""
+
     def change_config(self, overrides: typing.Dict[str, typing.Any]) -> None:
         """Change client config.json of a node by applying given overrides.
 
@@ -574,6 +580,7 @@ class LocalNode(BaseNode):
         # adversarial tests call, unless the test set another mode.
         if 'adversarial_mode' not in get_config_json(node_dir):
             self.change_config({'adversarial_mode': 'Rpc'})
+        self._store_check_stopped = False
         self._set_check_store(check_store)
 
         atexit.register(atexit_cleanup, self)
@@ -582,8 +589,9 @@ class LocalNode(BaseNode):
         apply_config_changes(self.node_dir, overrides)
 
     def _set_check_store(self, check_store: bool) -> None:
-        self.is_check_store = check_store and get_config_json(
-            self.node_dir)['adversarial_mode'] == 'Rpc'
+        self.is_check_store = (check_store and not self._store_check_stopped and
+                               get_config_json(
+                                   self.node_dir)['adversarial_mode'] == 'Rpc')
 
     def use_binary(self, executables) -> None:
         """Runs the node with `executables` from its next start."""
@@ -601,6 +609,7 @@ class LocalNode(BaseNode):
     def stop_checking_store(self):
         logger.warning("Stopping checking Storage for inconsistency for %s:%s" %
                        self.addr())
+        self._store_check_stopped = True
         self.is_check_store = False
 
     def check_store(self):
@@ -1323,15 +1332,26 @@ def start_cluster(
 
     boot_node = spin_up_node_and_push(0, None)
 
+    # A thread's exception does not reach `join()`, so keep it to raise after all threads end.
+    errors = []
+
+    def spin_up_node_in_thread(i: int, boot_node: BootNode) -> None:
+        try:
+            spin_up_node_and_push(i, boot_node)
+        except BaseException as e:
+            errors.append(e)
+
     handles = []
     for i in range(1, len(node_dirs)):
-        handle = threading.Thread(target=spin_up_node_and_push,
+        handle = threading.Thread(target=spin_up_node_in_thread,
                                   args=(i, boot_node))
         handle.start()
         handles.append(handle)
 
     for handle in handles:
         handle.join()
+    if errors:
+        raise errors[0]
 
     nodes = [node for _, node in sorted(ret)]
 
