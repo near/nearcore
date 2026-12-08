@@ -328,6 +328,7 @@
         "petagas",
         "PGAS",
         "pids",
+        "pinet",
         "pinnable",
         "pipenv",
         "pgrep",
