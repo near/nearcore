@@ -27,6 +27,7 @@ use near_async::messaging::Handler;
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
 use near_client::{GetBlock, SyncStatus};
+use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::test_utils::{create_test_signer, create_user_test_signer};
 use near_primitives::transaction::SignedTransaction;
@@ -791,20 +792,18 @@ fn test_far_horizon_tx_during_sync() {
 //   - Network runs past the epoch sync horizon
 //   - Add a fresh node, add a network rule that drops state part requests
 //   - Node enters StateSync (parts blocked), record the sync hash
-//   - Advance the chain until validators have a different sync hash
+//   - Advance the chain to sync_hash_stale_above_height, then one block more
 //
 // Assertions:
-//   - The syncing node's sync hash differs from the validators' current one
-//   - Node is denylisted via EpochSyncDataReset
+//   - Node is not denylisted at sync_hash_stale_above_height
+//   - Node is denylisted via EpochSyncDataReset one block later
 #[test]
 fn test_far_horizon_stale_sync_hash_detection() {
     use near_client::sync::state::sync_hash_stale_above_height;
-    use near_network::types::NetworkRequests;
 
     init_test_logger();
 
     let epoch_length = 10;
-    let stale_sync_hash_threshold = 5;
     let accounts = make_accounts(100);
     let mut env = TestLoopBuilder::new()
         .validators(4, 0)
@@ -823,7 +822,6 @@ fn test_far_horizon_stale_sync_hash_detection() {
         .config_modifier(|config| {
             config.tracked_shards_config = TrackedShardsConfig::AllShards;
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
-            config.state_sync.stale_sync_hash_threshold = stale_sync_hash_threshold;
         })
         .build();
     let new_node_idx = env.add_node("new_node", node_state);
@@ -849,34 +847,17 @@ fn test_far_horizon_stale_sync_hash_detection() {
     );
     let node_sync_hash = node_sync_hash.unwrap();
 
-    // Advance the chain by one epoch so the validators get a new sync hash.
-    env.node_runner(0).run_for_number_of_blocks(epoch_length as usize);
-
-    // validator sync hash should have changed to a new epoch
-    let validator_sync_hash = env.node(0).client().chain.find_sync_hash().unwrap().unwrap();
-    assert_ne!(node_sync_hash, validator_sync_hash);
-
-    // Advance the chain past the detection threshold. The stale sync hash check
-    // fires on each run_sync_step when in StateSync, and once the verified height
-    // passes sync_hash_stale_above_height the node
-    // triggers EpochSyncDataReset.
-    env.node_runner(0).run_for_number_of_blocks(epoch_length as usize);
-
-    assert!(env.test_loop.is_denylisted("new_node"));
-
-    // Verify the chain advanced past the detection threshold. The syncing node
-    // verifies those heights from the blocks the validators relay to it.
+    // The stale sync hash check fires on each run_sync_step when in StateSync.
+    // Once the node verifies a block from the next epoch above
+    // sync_hash_stale_above_height, it triggers EpochSyncDataReset. The syncing
+    // node verifies those blocks as the validators relay them to it.
     let sync_hash_height =
         env.node(0).client().chain.get_block_header(&node_sync_hash).unwrap().height();
-    let validator_height = env.node(0).head().height;
-    let expected_threshold =
-        sync_hash_stale_above_height(sync_hash_height, epoch_length, stale_sync_hash_threshold);
-    assert!(
-        validator_height > expected_threshold,
-        "validator height {validator_height} should exceed threshold {expected_threshold}",
-    );
-    assert_execution_kept_up(&env);
-    assert_certification_kept_up(&env);
+    let stale_above = sync_hash_stale_above_height(sync_hash_height, epoch_length);
+    env.node_runner(0).run_until_head_height(stale_above);
+    assert!(!env.test_loop.is_denylisted("new_node"));
+    env.node_runner(0).run_until_head_height(stale_above + 1);
+    assert!(env.test_loop.is_denylisted("new_node"));
 }
 
 // Scenario: a far-behind node finishes state sync while it has not verified any peer at a

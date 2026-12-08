@@ -7,6 +7,7 @@ mod util;
 
 use crate::metrics;
 use crate::sync::peers::{PeerAdvertisedHead, PeerSelector, SyncPeers};
+use crate::verified_peer_heights::VerifiedBlockInfo;
 use chain_requests::ChainSenderForStateSync;
 use downloader::StateSyncDownloader;
 use futures::future::BoxFuture;
@@ -40,14 +41,19 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio_util::sync::CancellationToken;
 
-/// Above the returned height the sync hash is stale: the network has moved past
-/// its epoch and no peer still serves its state parts.
+/// A verified block from a later epoch than the sync hash and above the
+/// returned height makes the sync hash stale. By then the network is near the
+/// next epoch's sync point, and peers no longer serve this sync hash's state
+/// parts.
+///
+/// The height must stay within the epoch after the sync hash's epoch. During
+/// state sync the node knows the validators only up to that epoch, so it cannot
+/// verify any block past it.
 pub fn sync_hash_stale_above_height(
     sync_hash_height: BlockHeight,
     epoch_length: BlockHeightDelta,
-    stale_sync_hash_threshold: BlockHeightDelta,
 ) -> BlockHeight {
-    sync_hash_height.saturating_add(epoch_length).saturating_add(stale_sync_hash_threshold)
+    sync_hash_height.saturating_add(epoch_length)
 }
 
 /// Module that manages state sync. Internally, it spawns multiple tasks to download state sync
@@ -86,8 +92,6 @@ pub struct StateSync {
 
     /// Concurrency limits.
     concurrency_config: SyncConcurrency,
-    /// See `StateSyncConfig::stale_sync_hash_threshold`.
-    stale_sync_hash_threshold: BlockHeightDelta,
 }
 
 impl StateSync {
@@ -153,7 +157,6 @@ impl StateSync {
             chain_requests_sender,
             shard_syncs: HashMap::new(),
             concurrency_config: sync_config.concurrency,
-            stale_sync_hash_threshold: sync_config.stale_sync_hash_threshold,
         }
     }
 
@@ -211,29 +214,29 @@ impl StateSync {
         }
     }
 
-    /// The height must be verified: a peer-claimed one would let a single peer
-    /// ask us to delete our data.
+    /// The block must be verified: a peer-claimed one would let a single peer
+    /// ask us to delete our data. Its epoch must differ from the sync hash's,
+    /// which proves the sync hash's epoch ended, however long that epoch ran.
     fn cannot_finish(
         &self,
         chain: &Chain,
         block_header: &BlockHeader,
-        verified_highest_height: Option<BlockHeight>,
+        verified_highest: Option<&VerifiedBlockInfo>,
     ) -> bool {
-        let stale_above = sync_hash_stale_above_height(
-            block_header.height(),
-            chain.epoch_length,
-            self.stale_sync_hash_threshold,
-        );
-        if verified_highest_height.is_some_and(|height| height > stale_above) {
-            tracing::warn!(
-                target: "sync",
-                ?block_header,
-                ?verified_highest_height,
-                "state sync cannot finish, restarting from epoch sync"
-            );
-            return true;
+        let Some(verified) = verified_highest else {
+            return false;
+        };
+        let stale_above = sync_hash_stale_above_height(block_header.height(), chain.epoch_length);
+        if &verified.epoch_id == block_header.epoch_id() || verified.height <= stale_above {
+            return false;
         }
-        false
+        tracing::warn!(
+            target: "sync",
+            ?block_header,
+            ?verified,
+            "state sync cannot finish, restarting from epoch sync"
+        );
+        true
     }
 
     /// Checks if the sync blocks are available and requests them if needed.
@@ -303,7 +306,7 @@ impl StateSync {
     ) -> Result<StateSyncResult, near_chain::Error> {
         let sync_hash = sync_status.sync_hash;
         let block_header = chain.get_block_header(&sync_hash)?;
-        if self.cannot_finish(chain, &block_header, peers.verified_highest_height) {
+        if self.cannot_finish(chain, &block_header, peers.verified_highest.as_ref()) {
             self.abandon();
             return Ok(StateSyncResult::StaleSyncHash);
         }

@@ -276,10 +276,13 @@ the state header must have a `from_shard_id` whose shard index matches their
 merkle path index.
 
 If the network moves past the sync hash's epoch, peers no longer serve its state
-parts. When the verified highest height is above
-`sync_hash_height + epoch_length + StateSyncConfig::stale_sync_hash_threshold`
-(100), state sync
-stops and the node returns to epoch sync.
+parts. State sync stops and the node returns to epoch sync when the highest
+verified block is from a later epoch than the sync hash and its height is above
+`sync_hash_height + epoch_length`. The epoch check proves the sync hash's epoch
+ended. The height puts the trigger near the next epoch's sync point, when peers
+have replaced the snapshot. Header sync does not run during state sync, so the
+node knows the validators only up to the epoch after the sync hash's epoch, and
+can verify blocks only up to its end. The trigger height is inside that range.
 
 ##### State sync under spice
 

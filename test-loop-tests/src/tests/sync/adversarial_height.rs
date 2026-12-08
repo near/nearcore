@@ -338,7 +338,6 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
     init_test_logger();
 
     let epoch_length = 10;
-    let stale_sync_hash_threshold = 5;
     let accounts = make_accounts(100);
     let mut env = TestLoopBuilder::new()
         .validators(4, 0)
@@ -357,7 +356,6 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
         .config_modifier(|config| {
             config.tracked_shards_config = TrackedShardsConfig::AllShards;
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
-            config.state_sync.stale_sync_hash_threshold = stale_sync_hash_threshold;
         })
         .build();
     let victim_idx = env.add_node("victim", node_state);
@@ -395,8 +393,7 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
     // The honest chain must stay below the threshold, or it would be the one asking
     // for the reset and the assertion below would prove nothing.
     let validator_height = env.node(0).head().height;
-    let stale_threshold =
-        sync_hash_stale_above_height(sync_hash_height, epoch_length, stale_sync_hash_threshold);
+    let stale_threshold = sync_hash_stale_above_height(sync_hash_height, epoch_length);
     assert!(
         validator_height <= stale_threshold,
         "honest height {validator_height} must stay at or below {stale_threshold}",

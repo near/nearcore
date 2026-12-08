@@ -1,3 +1,4 @@
+use crate::verified_peer_heights::VerifiedBlockInfo;
 use lru::LruCache;
 use near_async::time::{Duration, Utc};
 use near_network::types::FullPeerInfo;
@@ -39,10 +40,10 @@ pub struct SyncPeers {
     /// head during block sync, an unverified claim otherwise. It picks the sync
     /// phase and the download targets, never anything that discards data.
     pub highest_height: BlockHeight,
-    /// Highest height backed by a header with >2/3 stake approvals from an epoch
+    /// Highest block backed by a header with >2/3 stake approvals from an epoch
     /// we know. `None` when nothing is verifiable. Required by any decision that
     /// discards data.
-    pub verified_highest_height: Option<BlockHeight>,
+    pub verified_highest: Option<VerifiedBlockInfo>,
     /// Peers we may ask: those advertising a head above ours. `PeerSelector`
     /// decides which of them to ask.
     pub peers_ahead: Vec<PeerAdvertisedHead>,

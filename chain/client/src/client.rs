@@ -20,7 +20,7 @@ use crate::sync::handler::SyncHandler;
 use crate::sync::header::HeaderSync;
 use crate::sync::state::chain_requests::ChainSenderForStateSync;
 use crate::sync::state::{StateSync, StateSyncShardResult};
-use crate::verified_peer_heights::VerifiedPeerHeights;
+use crate::verified_peer_heights::{VerifiedBlockInfo, VerifiedPeerHeights};
 use crate::{ProduceChunkResult, metrics};
 use itertools::Itertools;
 use near_async::futures::RayonAsyncComputationSpawner;
@@ -1234,7 +1234,8 @@ impl Client {
         if height <= self.sync_trigger_height(head_height) {
             return;
         }
-        self.verified_peer_heights.record_if_verified(peer_id, block.hash(), height, || {
+        let verified_info = VerifiedBlockInfo { height, epoch_id: *block.header().epoch_id() };
+        self.verified_peer_heights.record_if_verified(peer_id, block.hash(), verified_info, || {
             self.chain.verify_header_approvals_without_ancestry(block.header()).is_ok()
         });
     }

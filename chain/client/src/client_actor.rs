@@ -2039,7 +2039,7 @@ impl ClientActor {
         let head_height = self.client.chain.head().map_or(0, |tip| tip.height);
         let peers = SyncPeers {
             highest_height,
-            verified_highest_height: self.client.verified_peer_heights.max_height_across_peers(),
+            verified_highest: self.client.verified_peer_heights.highest_across_peers(),
             peers_ahead: self.peers_advertising_above(head_height),
         };
         let sync_step_result = match self.client.sync_handler.handle_sync_needed(
