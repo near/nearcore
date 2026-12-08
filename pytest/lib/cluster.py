@@ -97,6 +97,10 @@ def atexit_cleanup_remote():
             rc.pmap(atexit_cleanup, remote_nodes)
 
 
+class StoreCheckFailed(AssertionError):
+    """A node's store check failed. Retries and start-up error handling let it through."""
+
+
 # custom retry that is used in wait_for_rpc() and get_status()
 def nretry(fn, timeout):
     started = time.time()
@@ -104,6 +108,8 @@ def nretry(fn, timeout):
     while True:
         try:
             return fn()
+        except StoreCheckFailed:
+            raise
         except:
             if time.time() - started >= timeout:
                 raise
@@ -602,14 +608,17 @@ class LocalNode(BaseNode):
             return
         try:
             res = self.json_rpc('adv_check_store', [])
-        except useragent.BadStatusCode:
-            return
-        assert 'result' in res, f'adv_check_store failed on {self.addr()}: {res}'
+        except useragent.BadStatusCode as e:
+            raise StoreCheckFailed(
+                f'adv_check_store failed on {self.addr()}: {e}') from e
+        if 'result' not in res:
+            raise StoreCheckFailed(
+                f'adv_check_store failed on {self.addr()}: {res}')
         if res['result'] == 0:
             logger.error("Storage for %s:%s in inconsistent state, stopping" %
                          self.addr())
             self.kill()
-            raise AssertionError(
+            raise StoreCheckFailed(
                 f'Storage for {self.addr()} is in inconsistent state')
         self.store_tests += res['result']
 
@@ -654,6 +663,8 @@ class LocalNode(BaseNode):
 
         try:
             self.wait_for_rpc(10)
+        except StoreCheckFailed:
+            raise
         except:
             logger.error(
                 '=== failed to start node, rpc is not ready in 10 seconds')
