@@ -1,24 +1,43 @@
+use crate::borsh_bounded;
 use crate::hash::CryptoHash;
 use crate::merkle::MerklePath;
 use crate::receipt::{Receipt, ReceiptEnum};
 use crate::sharding::{EncodedShardChunk, ShardChunk, ShardChunkHeader};
 use crate::state::PartialState;
 use crate::types::AccountId;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
 use near_crypto::Signature;
 use near_primitives_core::types::BlockHeight;
 use near_schema_checker_lib::ProtocolSchema;
 use std::fmt::Debug;
 use std::io::{Error, ErrorKind, Read};
 
-#[derive(BorshSerialize, BorshDeserialize, PartialEq, Eq, Clone, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    ProtocolSchema,
+)]
 pub struct BlockDoubleSign {
     pub left_block_header: Vec<u8>,
     pub right_block_header: Vec<u8>,
 }
 
 /// Invalid chunk (body of the chunk doesn't match proofs or invalid encoding).
-#[derive(BorshSerialize, BorshDeserialize, PartialEq, Eq, Clone, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    ProtocolSchema,
+)]
 pub struct ChunkProofs {
     /// Encoded block header that contains invalid chunk.
     pub block_header: Vec<u8>,
@@ -33,7 +52,16 @@ pub struct ChunkProofs {
 /// `Encoded` is still needed in case a challenge challenges an invalid encoded chunk that can't be
 /// decoded.
 #[allow(clippy::large_enum_variant)] // both variants are large
-#[derive(BorshSerialize, BorshDeserialize, PartialEq, Eq, Clone, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum MaybeEncodedShardChunk {
@@ -42,7 +70,16 @@ pub enum MaybeEncodedShardChunk {
 }
 
 /// Doesn't match post-{state root, outgoing receipts, gas used, etc} results after applying previous chunk.
-#[derive(BorshSerialize, BorshDeserialize, PartialEq, Eq, Clone, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    ProtocolSchema,
+)]
 pub struct ChunkState {
     /// Encoded prev block header.
     pub prev_block_header: Vec<u8>,
@@ -62,7 +99,16 @@ pub struct ChunkState {
     pub partial_state: PartialState,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, PartialEq, Eq, Clone, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    ProtocolSchema,
+)]
 // TODO(#1313): Use Box
 #[allow(clippy::large_enum_variant)]
 #[borsh(use_discriminant = true)]
@@ -139,9 +185,31 @@ impl BorshDeserialize for Challenge {
     }
 }
 
+/// Kept in sync with the plain impl by `test_challenge_bounded_decode_matches_plain`.
+impl BorshDeserializeBounded for Challenge {
+    fn deserialize_bounded_alloc<R: Read>(
+        reader: &mut R,
+        budget: &mut Budget,
+    ) -> std::io::Result<Self> {
+        let body = ChallengeBody::deserialize_bounded_alloc(reader, budget)?;
+        if body.holds_ecc_or_receipt_v3() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "challenge holds an ECC or a V3 receipt",
+            ));
+        }
+        let account_id = borsh_bounded::account_id(reader, budget)?;
+        let signature = Signature::deserialize_bounded_alloc(reader, budget)?;
+        let mut challenge = Self { body, account_id, signature, hash: CryptoHash::default() };
+        challenge.init();
+        Ok(challenge)
+    }
+}
+
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -152,6 +220,7 @@ impl BorshDeserialize for Challenge {
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SlashedValidator {
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub account_id: AccountId,
     pub is_double_sign: bool,
 }
@@ -163,9 +232,13 @@ mod tests {
         ActionReceiptV3, AuthorizationContext, CreationProtocolVersion, ReceiptV0,
     };
     use crate::sharding::ShardChunkHeader;
+    use crate::test_utils::{
+        assert_bounded_charge, assert_bounded_decode_matches_plain,
+        assert_bounded_decode_matches_plain_on_corruptions,
+    };
     use crate::transaction::{EccTransaction, SignedTransaction, TransactionEnvelope};
     use crate::version::{PROTOCOL_VERSION, ProtocolFeature};
-    use near_crypto::KeyType;
+    use near_crypto::{KeyType, ML_DSA_65_SIGNATURE_LENGTH};
     use near_primitives_core::types::{Balance, ShardId};
 
     fn chunk_with(transactions: Vec<TransactionEnvelope>) -> ShardChunk {
@@ -305,9 +378,42 @@ mod tests {
         assert_decodes(&chunk_state(chunk_with(signed_txs())));
     }
 
+    fn block_double_sign() -> Challenge {
+        let body = BlockDoubleSign { left_block_header: vec![1], right_block_header: vec![2] };
+        challenge(ChallengeBody::BlockDoubleSign(body))
+    }
+
     #[test]
     fn test_block_double_sign_decodes() {
-        let body = BlockDoubleSign { left_block_header: vec![1], right_block_header: vec![2] };
-        assert_decodes(&challenge(ChallengeBody::BlockDoubleSign(body)));
+        assert_decodes(&block_double_sign());
+    }
+
+    #[test]
+    fn test_challenge_bounded_decode_matches_plain() {
+        for refused in [chunk_proofs(chunk_with(ecc_txs())), chunk_state(receipt_v3_chunk())] {
+            let bytes = borsh::to_vec(&refused).unwrap();
+            assert!(assert_bounded_decode_matches_plain::<Challenge>(&bytes).is_err());
+        }
+        for accepted in [chunk_state(chunk_with(signed_txs())), block_double_sign()] {
+            let bytes = borsh::to_vec(&accepted).unwrap();
+            let decoded = assert_bounded_decode_matches_plain::<Challenge>(&bytes).unwrap();
+            assert_eq!(decoded, accepted);
+            assert_eq!(decoded.hash, CryptoHash::hash_borsh(&accepted.body));
+        }
+        let bytes = borsh::to_vec(&block_double_sign()).unwrap();
+        assert_bounded_decode_matches_plain_on_corruptions::<Challenge>(&bytes);
+    }
+
+    #[test]
+    fn test_challenge_bounded_charge() {
+        let ed25519 = block_double_sign();
+        let mut ml_dsa = ed25519.clone();
+        ml_dsa.signature = Signature::empty(KeyType::MLDSA65);
+        let base = size_of::<Challenge>() + 1 + 1 + "alice.near".len();
+        for (challenge, expected) in [(ed25519, base), (ml_dsa, base + ML_DSA_65_SIGNATURE_LENGTH)]
+        {
+            let bytes = borsh::to_vec(&challenge).unwrap();
+            assert_eq!(assert_bounded_charge::<Challenge>(&bytes, expected), challenge);
+        }
     }
 }

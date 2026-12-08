@@ -2,12 +2,13 @@ pub mod delegate;
 
 // This type used to be defined here, then moved to core primitives to give access to the vm
 // runtime. Reexporting it here avoids breakage on depending crates.
+use crate::borsh_bounded;
 use crate::{
     deterministic_account_id::DeterministicAccountStateInit,
     trie_key::GlobalContractCodeIdentifier,
     universal_state_init::{RawStateInit, UniversalStateInit, state_init_counts},
 };
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_crypto::PublicKey;
 use near_primitives_core::account::AccessKey;
 pub use near_primitives_core::global_contract::GlobalContractIdentifier;
@@ -27,6 +28,7 @@ pub fn base64(s: &[u8]) -> String {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -47,6 +49,7 @@ pub struct AddKeyAction {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -61,6 +64,7 @@ pub struct CreateAccountAction {}
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -71,12 +75,14 @@ pub struct CreateAccountAction {}
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DeleteAccountAction {
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub beneficiary_id: AccountId,
 }
 
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -96,6 +102,7 @@ pub struct DeleteKeyAction {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     PartialEq,
@@ -122,6 +129,7 @@ impl fmt::Debug for DeployContractAction {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     PartialEq,
@@ -148,6 +156,7 @@ pub enum GlobalContractDeployMode {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     PartialEq,
@@ -191,6 +200,7 @@ impl From<GlobalContractCodeIdentifier> for GlobalContractIdentifier {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     PartialEq,
@@ -208,6 +218,7 @@ pub struct UseGlobalContractAction {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     PartialEq,
@@ -219,6 +230,7 @@ pub struct UseGlobalContractAction {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DeterministicStateInitAction {
     pub state_init: DeterministicAccountStateInit,
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub deposit: Balance,
 }
 
@@ -232,6 +244,7 @@ pub struct DeterministicStateInitAction {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     PartialEq,
@@ -243,6 +256,7 @@ pub struct DeterministicStateInitAction {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct UniversalStateInitAction {
     pub state_init: RawStateInit,
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub deposit: Balance,
 }
 
@@ -250,6 +264,7 @@ pub struct UniversalStateInitAction {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     PartialEq,
@@ -264,6 +279,7 @@ pub struct FunctionCallAction {
     #[cfg_attr(feature = "schemars", schemars(with = "String"))]
     pub args: Vec<u8>,
     pub gas: Gas,
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub deposit: Balance,
 }
 
@@ -282,6 +298,7 @@ impl fmt::Debug for FunctionCallAction {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -293,6 +310,7 @@ impl fmt::Debug for FunctionCallAction {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct StakeAction {
     /// Amount of tokens to stake.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub stake: Balance,
     /// Validator key which will be used to sign transactions on behalf of signer_id
     pub public_key: PublicKey,
@@ -301,6 +319,7 @@ pub struct StakeAction {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -311,6 +330,7 @@ pub struct StakeAction {
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TransferAction {
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub deposit: Balance,
 }
 
@@ -318,6 +338,7 @@ pub struct TransferAction {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -331,6 +352,7 @@ pub struct TransferToGasKeyAction {
     /// The public key of the gas key to fund
     pub public_key: PublicKey,
     /// Amount of NEAR to transfer to the gas key
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub deposit: Balance,
 }
 
@@ -341,6 +363,7 @@ pub struct TransferToGasKeyAction {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -354,12 +377,14 @@ pub struct WithdrawFromGasKeyAction {
     /// The public key of the gas key to withdraw from
     pub public_key: PublicKey,
     /// Amount of NEAR to transfer from the gas key
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub amount: Balance,
 }
 
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Debug,

@@ -1,7 +1,7 @@
 use crate::hash_domain::HashDomainTag;
 use crate::util::try_fixed_array;
 use aws_lc_rs::signature::{ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
 use ed25519_dalek::ed25519::signature::{Signer, Verifier};
 use near_schema_checker_lib::ProtocolSchema;
 use primitive_types::U256;
@@ -424,6 +424,33 @@ impl BorshDeserialize for PublicKey {
                 "borsh tag 3 is reserved for PublicKeyHandle (ML-DSA-65 hash); not a valid PublicKey",
             )),
         }
+    }
+}
+
+/// Charges `boxed_len(tag)`, as a bounded `Box<[u8; N]>` would, then decodes with the plain
+/// decoder. `boxed_len` is 0 for inline variants and for unknown tags, which the plain decoder
+/// rejects.
+fn deserialize_charging_boxed_variant<T: BorshDeserialize, R: Read>(
+    rd: &mut R,
+    budget: &mut Budget,
+    boxed_len: fn(u8) -> usize,
+) -> std::io::Result<T> {
+    let tag = u8::deserialize_bounded_alloc(rd, budget)?;
+    budget.charge_bytes(boxed_len(tag))?;
+    T::deserialize_reader(&mut [tag].as_slice().chain(rd))
+}
+
+/// Kept in sync with the plain impl by `keys_and_signatures_match_plain_on_corruptions` in
+/// near-primitives.
+impl BorshDeserializeBounded for PublicKey {
+    fn deserialize_bounded_alloc<R: Read>(
+        rd: &mut R,
+        budget: &mut Budget,
+    ) -> std::io::Result<Self> {
+        deserialize_charging_boxed_variant(rd, budget, |tag| match KeyTag::try_from(tag) {
+            Ok(KeyTag::MlDsa65Full) => ML_DSA_65_PUBLIC_KEY_LENGTH,
+            Ok(KeyTag::Ed25519 | KeyTag::Secp256k1 | KeyTag::MlDsa65Hash) | Err(_) => 0,
+        })
     }
 }
 
@@ -1175,6 +1202,20 @@ impl BorshDeserialize for Signature {
                 Ok(Signature::MLDSA65(MlDsa65Signature(buf)))
             }
         }
+    }
+}
+
+/// Kept in sync with the plain impl by `keys_and_signatures_match_plain_on_corruptions` in
+/// near-primitives.
+impl BorshDeserializeBounded for Signature {
+    fn deserialize_bounded_alloc<R: Read>(
+        rd: &mut R,
+        budget: &mut Budget,
+    ) -> std::io::Result<Self> {
+        deserialize_charging_boxed_variant(rd, budget, |tag| match KeyType::try_from(tag) {
+            Ok(KeyType::MLDSA65) => ML_DSA_65_SIGNATURE_LENGTH,
+            Ok(KeyType::ED25519 | KeyType::SECP256K1) | Err(_) => 0,
+        })
     }
 }
 

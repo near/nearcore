@@ -8,9 +8,10 @@ use crate::transaction::TransactionEnvelope;
 use crate::transaction::ValidatedTransactionEnvelope;
 use crate::types::validator_stake::{ValidatorStake, ValidatorStakeIter, ValidatorStakeV1};
 use crate::types::{Balance, BlockHeight, EpochId, Gas, MerkleHash, ShardId, StateRoot};
+use crate::utils::impl_init_bounded;
 use crate::validator_signer::{EmptyValidatorSigner, ValidatorSigner};
 use crate::version::ProtocolVersion;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_crypto::Signature;
 use near_fmt::AbbrBytes;
 use near_primitives_core::version::ProtocolFeature;
@@ -22,6 +23,7 @@ use tracing::debug_span;
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Hash,
     Eq,
     PartialEq,
@@ -135,8 +137,17 @@ pub use shard_chunk_header_inner::{
     ShardChunkHeaderInnerV3,
 };
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
-#[borsh(init=init)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct ShardChunkHeaderV1 {
     pub inner: ShardChunkHeaderInnerV1,
 
@@ -149,8 +160,17 @@ pub struct ShardChunkHeaderV1 {
     pub hash: ChunkHash,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
-#[borsh(init=init)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct ShardChunkHeaderV2 {
     pub inner: ShardChunkHeaderInnerV1,
 
@@ -232,8 +252,17 @@ impl ShardChunkHeaderV2 {
 }
 
 // V2 -> V3: Use versioned ShardChunkHeaderInner structure
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
-#[borsh(init=init)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct ShardChunkHeaderV3 {
     pub inner: ShardChunkHeaderInner,
 
@@ -245,6 +274,8 @@ pub struct ShardChunkHeaderV3 {
     #[borsh(skip)]
     pub hash: ChunkHash,
 }
+
+impl_init_bounded!(ShardChunkHeaderV1, ShardChunkHeaderV2, ShardChunkHeaderV3);
 
 impl ShardChunkHeaderV3 {
     pub fn new_dummy(
@@ -367,7 +398,16 @@ impl ShardChunkHeaderV3 {
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum ShardChunkHeader {
@@ -761,7 +801,16 @@ impl ShardChunkHeaderV1 {
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum PartialEncodedChunk {
@@ -913,14 +962,32 @@ impl PartialEncodedChunk {
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct PartialEncodedChunkV2 {
     pub header: ShardChunkHeader,
     pub parts: Vec<PartialEncodedChunkPart>,
     pub prev_outgoing_receipts: Vec<ReceiptProof>,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct PartialEncodedChunkV3 {
     pub header: ShardChunkHeader,
     pub parts: Vec<PartialEncodedChunkPart>,
@@ -952,7 +1019,16 @@ impl From<PartialEncodedChunk> for PartialEncodedChunkV2 {
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct PartialEncodedChunkV1 {
     pub header: ShardChunkHeaderV1,
     pub parts: Vec<PartialEncodedChunkPart>,
@@ -992,6 +1068,7 @@ impl From<PartialEncodedChunkWithArcReceipts> for PartialEncodedChunk {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Clone,
     Eq,
@@ -1008,6 +1085,7 @@ pub struct ShardProof {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     Clone,
     Eq,
@@ -1042,7 +1120,9 @@ impl ReceiptProof {
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize, BorshDeserialize, BorshDeserializeBounded, Clone, Eq, PartialEq, ProtocolSchema,
+)]
 pub struct PartialEncodedChunkPart {
     pub part_ord: u64,
     pub part: Box<[u8]>,
@@ -1059,7 +1139,16 @@ impl std::fmt::Debug for PartialEncodedChunkPart {
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct ShardChunkV1 {
     pub chunk_hash: ChunkHash,
     pub header: ShardChunkHeaderV1,
@@ -1067,7 +1156,16 @@ pub struct ShardChunkV1 {
     pub prev_outgoing_receipts: Vec<Receipt>,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct ShardChunkV2 {
     pub chunk_hash: ChunkHash,
     pub header: ShardChunkHeader,
@@ -1075,7 +1173,16 @@ pub struct ShardChunkV2 {
     pub prev_outgoing_receipts: Vec<Receipt>,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 #[allow(clippy::large_enum_variant)]
@@ -1253,7 +1360,15 @@ impl ShardChunk {
 }
 
 #[derive(
-    Default, BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq, ProtocolSchema,
+    Default,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    ProtocolSchema,
 )]
 pub struct EncodedShardChunkBody {
     pub parts: Vec<Option<Box<[u8]>>>,
@@ -1285,19 +1400,46 @@ pub struct ReceiptList<'a>(pub ShardId, pub &'a [Receipt]);
 #[derive(BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct TransactionReceipt(pub Vec<TransactionEnvelope>, pub Vec<Receipt>);
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    ProtocolSchema,
+)]
 pub struct EncodedShardChunkV1 {
     pub header: ShardChunkHeaderV1,
     pub content: EncodedShardChunkBody,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    ProtocolSchema,
+)]
 pub struct EncodedShardChunkV2 {
     pub header: ShardChunkHeader,
     pub content: EncodedShardChunkBody,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 #[allow(clippy::large_enum_variant)]

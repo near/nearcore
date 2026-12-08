@@ -5,15 +5,33 @@ use crate::sharding::{
 };
 use crate::state_part::{StatePart, StatePartIndex, StatePartV0};
 use crate::types::{BlockHeight, ChunkExecutionResult, EpochId, ShardId, StateRoot, StateRootNode};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_primitives_core::types::EpochHeight;
 use near_schema_checker_lib::ProtocolSchema;
 use std::sync::Arc;
 
-#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ReceiptProofResponse(pub CryptoHash, pub Arc<Vec<ReceiptProof>>);
 
-#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct RootProof(pub CryptoHash, pub MerklePath);
 
 #[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, ProtocolSchema)]
@@ -23,7 +41,16 @@ pub struct StateHeaderKey(pub ShardId, pub CryptoHash);
 pub struct StatePartKey(pub CryptoHash, pub ShardId, pub StatePartIndex);
 
 #[derive(
-    Copy, PartialEq, Eq, Clone, Debug, Hash, BorshSerialize, BorshDeserialize, ProtocolSchema,
+    Copy,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub enum PartOrHeader {
     Part { part_idx: StatePartIndex },
@@ -39,7 +66,17 @@ impl Into<&'static str> for PartOrHeader {
     }
 }
 
-#[derive(Copy, PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Copy,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub enum StateRequestAckBody {
     WillRespond,
     Busy,
@@ -56,7 +93,16 @@ impl Into<&'static str> for StateRequestAckBody {
     }
 }
 
-#[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct StateRequestAck {
     /// Requested shard id
     pub shard_id: ShardId,
@@ -68,7 +114,16 @@ pub struct StateRequestAck {
     pub body: StateRequestAckBody,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ShardStateSyncResponseHeaderV1 {
     pub chunk: ShardChunkV1,
     pub chunk_proof: MerklePath,
@@ -88,7 +143,16 @@ pub struct ShardStateSyncResponseHeaderV1 {
 /// And let B_prev_chunk = B[B_chunk.prev_hash]. So, the block before the last block with a new chunk before B_sync.
 ///
 /// Given these definitions, the meaning of fields are explained below.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ShardStateSyncResponseHeaderV2 {
     /// The chunk whose header in included as B_prev.chunks[shard_id]
     /// This chunk will be applied after downloading state
@@ -132,7 +196,16 @@ pub struct ShardStateSyncResponseHeaderV2 {
 /// id and the hash of the whole result. Header sync precedes state sync, so the syncing node
 /// already holds that header and needs only the result and the merkle path from the result's
 /// leaf.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ShardStateSyncResponseHeaderV3 {
     /// The root node of the trie the parts rebuild: the state after the sync block's chunk ran.
     pub state_root_node: StateRootNode,
@@ -147,7 +220,16 @@ pub struct ShardStateSyncResponseHeaderV3 {
     pub execution_result_proof: MerklePath,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum CachedParts {
@@ -160,7 +242,16 @@ pub enum CachedParts {
 }
 
 /// Represents an array of boolean values in a compact form.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct BitArray {
     data: Vec<u8>,
     capacity: u64,
@@ -293,7 +384,16 @@ impl ShardStateSyncResponseHeader {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ShardStateSyncResponseV1 {
     pub header: Option<ShardStateSyncResponseHeaderV1>,
     pub part: Option<(StatePartIndex, Vec<u8>)>,
@@ -309,13 +409,31 @@ impl ShardStateSyncResponseV1 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ShardStateSyncResponseV2 {
     pub header: Option<ShardStateSyncResponseHeaderV2>,
     pub part: Option<(StatePartIndex, Vec<u8>)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ShardStateSyncResponseV3 {
     pub header: Option<ShardStateSyncResponseHeaderV2>,
     pub part: Option<(StatePartIndex, Vec<u8>)>,
@@ -324,20 +442,47 @@ pub struct ShardStateSyncResponseV3 {
 }
 
 /// Between V3 to V4 we removed unused fields `cached_parts` and `can_generate` and introduced versioned `StatePart`.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ShardStateSyncResponseV4 {
     pub header: Option<ShardStateSyncResponseHeaderV2>,
     pub part: Option<(StatePartIndex, StatePart)>,
 }
 
 /// V4 to V5: the header is a `ShardStateSyncResponseHeaderV3`, which is what spice serves.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ShardStateSyncResponseV5 {
     pub header: Option<ShardStateSyncResponseHeaderV3>,
     pub part: Option<(StatePartIndex, StatePart)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum ShardStateSyncResponse {

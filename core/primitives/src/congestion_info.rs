@@ -1,5 +1,5 @@
 use crate::errors::RuntimeError;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_parameters::config::CongestionControlConfig;
 use near_primitives_core::types::{Gas, ShardId};
 use near_schema_checker_lib::ProtocolSchema;
@@ -163,6 +163,7 @@ pub enum RejectTransactionReason {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     Debug,
@@ -431,6 +432,7 @@ impl ExtendedCongestionInfo {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     Default,

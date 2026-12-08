@@ -6,7 +6,7 @@ use crate::types::validator_stake::ValidatorStake;
 use crate::utils::compression::CompressedData;
 use crate::version::BLOCK_HEADER_V3_PROTOCOL_VERSION;
 use crate::{block_header::BlockHeader, merkle::MerklePathItem};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use bytesize::ByteSize;
 use near_crypto::Signature;
 use near_primitives_core::types::ProtocolVersion;
@@ -74,6 +74,7 @@ const EPOCH_SYNC_COMPRESSION_LEVEL: i32 = 3;
     Eq,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     derive_more::From,
     derive_more::AsRef,
     ProtocolSchema,

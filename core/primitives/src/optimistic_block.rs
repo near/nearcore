@@ -2,7 +2,8 @@
 use crate::block::BlockHeader;
 use crate::hash::{CryptoHash, hash};
 use crate::types::{BlockHeight, SignatureDifferentiator};
-use borsh::{BorshDeserialize, BorshSerialize};
+use crate::utils::impl_init_bounded;
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 #[cfg(feature = "rand")]
 use near_crypto::InMemorySigner;
 use near_crypto::Signature;
@@ -13,7 +14,16 @@ use std::fmt::Debug;
 #[cfg(feature = "rand")]
 use std::str::FromStr;
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    Debug,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct OptimisticBlockInner {
     pub prev_block_hash: CryptoHash,
     pub block_height: BlockHeight,
@@ -40,8 +50,17 @@ pub enum OptimisticBlockAdvType {
 /// and distributed immediately after the previous block is processed.
 /// This block is shared with the validators and used to optimistically process
 /// chunks before they get included in the block.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, Eq, PartialEq, ProtocolSchema)]
-#[borsh(init=init)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    Debug,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct OptimisticBlock {
     pub inner: OptimisticBlockInner,
     /// Signature of the block producer.
@@ -49,6 +68,8 @@ pub struct OptimisticBlock {
     #[borsh(skip)]
     pub hash: CryptoHash,
 }
+
+impl_init_bounded!(OptimisticBlock);
 
 impl OptimisticBlock {
     #[cfg(feature = "clock")]

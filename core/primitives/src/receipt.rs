@@ -1,4 +1,5 @@
 use crate::action::GlobalContractIdentifier;
+use crate::borsh_bounded;
 use crate::errors::{EpochError, IntegerOverflowError};
 use crate::fees::{compute_receipt_congestion_gas, compute_receipt_congestion_size};
 use crate::hash::CryptoHash;
@@ -6,7 +7,7 @@ use crate::shard_layout::ShardLayout;
 use crate::transaction::{Action, TransferAction};
 use crate::types::{AccountId, Balance, BlockHeight, ProtocolVersion, ShardId};
 use crate::version::ProtocolFeature;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
 use itertools::Itertools;
 use near_crypto::{KeyType, PublicKey};
 use near_fmt::AbbrBytes;
@@ -27,6 +28,7 @@ use std::sync::Arc;
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Hash,
     Clone,
     Debug,
@@ -39,6 +41,7 @@ use std::sync::Arc;
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DataReceiver {
     pub data_id: CryptoHash,
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub receiver_id: AccountId,
 }
 
@@ -47,6 +50,7 @@ pub struct DataReceiver {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     PartialEq,
     Eq,
@@ -59,8 +63,10 @@ pub struct DataReceiver {
 pub struct ReceiptV0 {
     /// An issuer account_id of a particular receipt.
     /// `predecessor_id` could be either `Transaction` `signer_id` or intermediate contract's `account_id`.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub predecessor_id: AccountId,
     /// `receiver_id` is a receipt destination.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub receiver_id: AccountId,
     /// An unique id for the receipt
     pub receipt_id: CryptoHash,
@@ -183,6 +189,16 @@ impl BorshSerialize for Receipt {
 impl BorshDeserialize for Receipt {
     fn deserialize_reader<R: Read>(reader: &mut R) -> std::io::Result<Self> {
         Ok(Receipt::V0(ReceiptV0::deserialize_reader(reader)?))
+    }
+}
+
+/// Kept in sync with the plain impl by `test_receipt_bounded_decode_and_charge`.
+impl BorshDeserializeBounded for Receipt {
+    fn deserialize_bounded_alloc<R: Read>(
+        reader: &mut R,
+        budget: &mut Budget,
+    ) -> std::io::Result<Self> {
+        Ok(Receipt::V0(ReceiptV0::deserialize_bounded_alloc(reader, budget)?))
     }
 }
 
@@ -496,6 +512,7 @@ impl Receipt {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Clone,
     Debug,
     PartialEq,
@@ -632,6 +649,7 @@ impl ReceiptEnum {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     PartialEq,
     Eq,
@@ -643,10 +661,12 @@ impl ReceiptEnum {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ActionReceipt {
     /// A signer of the original transaction
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub signer_id: AccountId,
     /// An access key which was used to sign the original transaction
     pub signer_public_key: PublicKey,
     /// A gas_price which has been used to buy gas in the original transaction
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub gas_price: Balance,
     /// If present, where to route the output data
     pub output_data_receivers: Vec<DataReceiver>,
@@ -664,6 +684,7 @@ pub struct ActionReceipt {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     PartialEq,
     Eq,
@@ -675,12 +696,15 @@ pub struct ActionReceipt {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ActionReceiptV2 {
     /// A signer of the original transaction
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub signer_id: AccountId,
     /// The receiver of any balance refunds from this receipt if it is different from receiver_id.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::option_account_id")]
     pub refund_to: Option<AccountId>,
     /// An access key which was used to sign the original transaction
     pub signer_public_key: PublicKey,
     /// A gas_price which has been used to buy gas in the original transaction
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub gas_price: Balance,
     /// If present, where to route the output data
     pub output_data_receivers: Vec<DataReceiver>,
@@ -699,6 +723,7 @@ pub struct ActionReceiptV2 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     PartialEq,
     Eq,
@@ -710,12 +735,15 @@ pub struct ActionReceiptV2 {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ActionReceiptV3 {
     /// A signer of the original transaction, or the contract that accepted an external call
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub signer_id: AccountId,
     /// The receiver of any balance refunds from this receipt if it is different from receiver_id.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::option_account_id")]
     pub refund_to: Option<AccountId>,
     /// What authorized the chain of receipts this receipt belongs to
     pub authorization_context: AuthorizationContext,
     /// A gas_price which has been used to buy gas in the original transaction or external call
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub gas_price: Balance,
     /// The protocol version at which this receipt was created.
     ///
@@ -749,6 +777,7 @@ pub struct ActionReceiptV3 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     PartialEq,
     Eq,
@@ -767,6 +796,7 @@ pub struct CreationProtocolVersion(pub ProtocolVersion);
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Debug,
     PartialEq,
     Eq,
@@ -1022,6 +1052,7 @@ impl<'a> From<ReceiptEnum> for VersionedReceiptEnum<'a> {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Hash,
     PartialEq,
     Eq,
@@ -1067,6 +1098,7 @@ impl fmt::Debug for ReceivedData {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Hash,
     PartialEq,
     Eq,
@@ -1192,6 +1224,7 @@ impl GlobalContractDistributionReceipt {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Hash,
     PartialEq,
     Eq,
@@ -1225,6 +1258,7 @@ impl fmt::Debug for GlobalContractDistributionReceiptV1 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Hash,
     PartialEq,
     Eq,
@@ -1344,6 +1378,9 @@ pub type ReceiptResult = HashMap<ShardId, Vec<Receipt>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{
+        assert_bounded_charge, assert_bounded_decode_matches_plain_on_corruptions,
+    };
 
     fn get_receipt_v0() -> Receipt {
         let receipt_v0 = Receipt::V0(ReceiptV0 {
@@ -1535,6 +1572,25 @@ mod tests {
         let bytes = borsh::to_vec(&info).unwrap();
         let decoded: ReceiptToTxInfo = borsh::from_slice(&bytes).unwrap();
         assert_eq!(info, decoded);
+    }
+
+    #[test]
+    fn test_receipt_bounded_decode_and_charge() {
+        let receipt = Receipt::V0(ReceiptV0 {
+            predecessor_id: "alice.near".parse().unwrap(),
+            receiver_id: "bob.near".parse().unwrap(),
+            receipt_id: CryptoHash::default(),
+            receipt: ReceiptEnum::Data(DataReceipt {
+                data_id: CryptoHash::default(),
+                data: Some(vec![1, 2, 3]),
+            }),
+        });
+        let bytes = borsh::to_vec(&receipt).unwrap();
+        let expected = size_of::<Receipt>() + "alice.near".len() + "bob.near".len() + 3;
+        assert_eq!(assert_bounded_charge::<Receipt>(&bytes, expected), receipt);
+        assert_bounded_decode_matches_plain_on_corruptions::<Receipt>(&bytes);
+        let bytes = borsh::to_vec(&get_receipt_v0()).unwrap();
+        assert_bounded_decode_matches_plain_on_corruptions::<Receipt>(&bytes);
     }
 }
 
