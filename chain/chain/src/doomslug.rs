@@ -70,6 +70,13 @@ struct DoomslugTip {
     height: BlockHeight,
 }
 
+impl DoomslugTip {
+    /// The tip before Doomslug has seen any block. `set_tip` accepts any height after it.
+    fn unset() -> Self {
+        Self { block_hash: CryptoHash::default(), height: 0 }
+    }
+}
+
 struct DoomslugApprovalsTracker {
     clock: Clock,
     witness: HashMap<AccountId, (Approval, Utc)>,
@@ -133,9 +140,7 @@ struct DoomslugApprovalsTrackersAtHeight {
     last_approval_per_account: HashMap<AccountId, ApprovalInner>,
 }
 
-/// Contains all the logic for Doomslug, but no integration with chain or storage. The integration
-/// happens via `PersistentDoomslug` struct. The split is to simplify testing of the logic separate
-/// from the chain.
+/// Contains all the logic for Doomslug, but no integration with chain or storage.
 pub struct Doomslug {
     clock: Clock,
     /// How many approvals to have before producing a block. In production should be always
@@ -407,7 +412,7 @@ impl Doomslug {
                 0,
                 &metrics::LARGEST_THRESHOLD_HEIGHT,
             ),
-            tip: DoomslugTip { block_hash: CryptoHash::default(), height: 0 },
+            tip: DoomslugTip::unset(),
             endorsement_pending: false,
             timer: DoomslugTimer {
                 started: clock.now(),
@@ -422,9 +427,16 @@ impl Doomslug {
         }
     }
 
-    #[cfg(feature = "test_features")]
     pub fn adv_disable(&mut self) {
         self.threshold_mode = DoomslugThresholdMode::NoApprovals
+    }
+
+    /// Prepares for the chain head to switch back to the block at `height`. Forgets the tip, so
+    /// that the next `set_tip` can move it to a lower height, and lowers the largest target
+    /// height, so that the node approves blocks above `height` again.
+    pub fn adv_switch_to_height(&mut self, height: BlockHeight) {
+        self.tip = DoomslugTip::unset();
+        self.largest_target_height.set(height);
     }
 
     /// Returns the `(hash, height)` of the current tip. Currently is only used by tests.
@@ -678,7 +690,7 @@ impl Doomslug {
     }
 
     /// Records an approval message, and return whether the block has passed the threshold / ready
-    /// to be produced without waiting any further. See the comment for `DoomslugApprovalTracker::process_approval`
+    /// to be produced without waiting any further. See the comment for `DoomslugApprovalsTracker::process_approval`
     /// for details
     #[must_use]
     fn on_approval_message_internal(
@@ -862,7 +874,7 @@ mod tests {
         // Same tip => no approval
         assert_eq!(ds.process_timer(&signer), vec![]);
 
-        // The block was `ds_final` and therefore started the timer. Try checking before one second expires
+        // The block was doomslug-final and therefore started the timer. Try checking before one second expires
         clock.advance(Duration::milliseconds(599));
         assert_eq!(ds.process_timer(&signer), vec![]);
 

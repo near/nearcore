@@ -764,6 +764,11 @@ impl PeerActor {
             tier3_requester: tier == tcp::Tier::T3
                 && self.peer_type == PeerType::Inbound
                 && !self.network_state.pending_tier3_requests.contains_key(&peer_info.id),
+            // The owned account was verified above.
+            validator: handshake
+                .owned_account
+                .as_ref()
+                .is_some_and(|account| self.network_state.is_validator_key(&account.account_key)),
             stats: self.stats.clone(),
             _peer_connections_metric: peer_connections_metric,
             last_time_peer_requested: AtomicCell::new(None),
@@ -803,9 +808,8 @@ impl PeerActor {
         #[cfg(test)]
         let edge_clone = edge.clone();
         // Here we stop processing any PeerActor events until PeerManager
-        // decides whether to accept the connection or not: ctx.wait makes
-        // the actor event loop poll on the future until it completes before
-        // processing any other events.
+        // decides whether to accept the connection or not: events that arrive
+        // in the meantime are buffered in `registration_buffered_actions`.
         debug_assert!(
             matches!(
                 self.registration_buffered_actions,
@@ -940,9 +944,7 @@ impl PeerActor {
                                         }
                                     });
                                 }
-                                // Sync the RoutingTable.
                                 act.sync_routing_table();
-                                // Sync snapshot hosts
                                 act.sync_snapshot_hosts();
                             }
 

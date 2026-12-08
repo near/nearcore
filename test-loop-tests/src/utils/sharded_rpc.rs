@@ -195,3 +195,11 @@ pub(crate) fn assert_rpc_error(err: &RpcError, expected_name: &str) {
         other => panic!("expected HandlerError({expected_name}), got: {other:?}"),
     }
 }
+
+/// The `info` of the handler error in `err`.
+pub(crate) fn rpc_error_info(err: &RpcError) -> &serde_json::Value {
+    match err.error_struct.as_ref().expect("expected error_struct") {
+        RpcErrorKind::HandlerError(val) => &val["info"],
+        other => panic!("expected HandlerError, got: {other:?}"),
+    }
+}

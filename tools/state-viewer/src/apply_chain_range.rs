@@ -346,7 +346,6 @@ fn apply_block_from_range(
     only_contracts: bool,
     storage: StorageSource,
 ) {
-    // Gather inputs for chunk application
     let input_or_skip: ApplicationInputOrSkip = get_chunk_application_input(
         height,
         shard_id,
@@ -581,18 +580,14 @@ fn apply_block_from_range(
             apply_result.trie_changes.deletions_into(&mut fake_store_update);
         }
         (_, StorageSource::Trie | StorageSource::Memtrie) => {
-            if let Err(err) = maybe_save_trie_changes(
+            maybe_save_trie_changes(
                 write_store,
                 &genesis.config,
                 block_hash,
                 apply_result,
                 height,
                 shard_id,
-            ) {
-                panic!(
-                    "Error while saving trie changes at height {height}, shard {shard_id} ({err})"
-                );
-            }
+            );
         }
         (_, StorageSource::Recorded) => {
             panic!("Recorded storage is supported only in the benchmark mode")

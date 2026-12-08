@@ -14,7 +14,6 @@ use near_client::archive::cloud_reader_trie_utils::build_shard_tries;
 use near_primitives::block::Block;
 use near_primitives::chunk_apply_stats::ChunkApplyStats;
 use near_primitives::epoch_info::EpochInfo;
-use near_primitives::epoch_manager::AGGREGATOR_KEY;
 use near_primitives::gas::Gas;
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{ProcessedReceiptMetadata, ReceiptSource};
@@ -565,9 +564,6 @@ pub fn snapshots_sanity_check(
     let mut epoch_heights_with_snapshot = HashSet::<EpochHeight>::new();
     let mut epoch_heights_with_epoch_data = HashSet::<EpochHeight>::new();
     for (epoch_id, epoch_info) in store.iter(DBCol::EpochInfo) {
-        if epoch_id.as_ref() == AGGREGATOR_KEY {
-            continue;
-        }
         let epoch_id = EpochId::try_from_slice(epoch_id.as_ref()).unwrap();
         let epoch_info = EpochInfo::try_from_slice(epoch_info.as_ref()).unwrap();
         let epoch_height = epoch_info.epoch_height();
@@ -748,8 +744,8 @@ pub(crate) fn add_reader_node(env: &mut TestLoopEnv, reader_id: &AccountId) -> S
     env.node_for_account(reader_id).store()
 }
 
-/// Bootstraps a reader node from cloud storage and checks it reconstructed every
-/// shard's state through `target_block_height`.
+/// Brings up a reader node and bootstraps it from cloud storage over
+/// `[start_height, target_block_height]`, as `bootstrap_reader_range` does.
 pub fn bootstrap_historical_reader(
     env: &mut TestLoopEnv,
     reader_id: &AccountId,
@@ -758,7 +754,19 @@ pub fn bootstrap_historical_reader(
     skip_state: bool,
 ) {
     add_reader_node(env, reader_id);
+    bootstrap_reader_range(env, reader_id, start_height, target_block_height, skip_state);
+}
 
+/// Bootstraps the reader node's store from cloud storage over `[start_height,
+/// target_block_height]` and checks it reconstructed every shard's state through
+/// `target_block_height`.
+pub fn bootstrap_reader_range(
+    env: &TestLoopEnv,
+    reader_id: &AccountId,
+    start_height: BlockHeight,
+    target_block_height: BlockHeight,
+    skip_state: bool,
+) {
     let cloud_storage = get_cloud_storage(env, reader_id);
     {
         let client = env.node_for_account(reader_id).client();
@@ -811,7 +819,6 @@ pub fn bootstrap_historical_reader(
         let trie = tries.get_trie_for_shard(shard_uid, target_state_root);
         let items = trie
             .disk_iter()
-            .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap_or_else(|error| panic!("shard {shard_uid} trie is incomplete: {error}"));
         assert!(!items.is_empty(), "trie for shard {shard_uid} holds no state after bootstrap");

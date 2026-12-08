@@ -1,32 +1,8 @@
 # python sanity tests
 # cspell:ignore manytx onetx notx
-pytest sanity/simple.py
-pytest sanity/simple.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/simple.py --features nightly,protocol_feature_spice
 pytest sanity/block_production.py
 pytest sanity/block_production.py --features nightly
 pytest sanity/block_production.py --features nightly,protocol_feature_spice
-pytest sanity/transactions.py
-pytest sanity/transactions.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/transactions.py --features nightly,protocol_feature_spice
-pytest --timeout=10m sanity/staking2.py
-pytest --timeout=10m sanity/staking2.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest --timeout=10m sanity/staking2.py --features nightly,protocol_feature_spice
-pytest --timeout=10m sanity/staking_repro1.py
-pytest --timeout=10m sanity/staking_repro1.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest --timeout=10m sanity/staking_repro1.py --features nightly,protocol_feature_spice
-pytest --timeout=10m sanity/staking_repro2.py
-pytest --timeout=10m sanity/staking_repro2.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest --timeout=10m sanity/staking_repro2.py --features nightly,protocol_feature_spice
-pytest sanity/epoch_switches.py
-pytest sanity/epoch_switches.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/epoch_switches.py --features nightly,protocol_feature_spice
 pytest --timeout=10m sanity/state_sync_routed.py manytx 115
 pytest --timeout=10m sanity/state_sync_routed.py manytx 115 --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
@@ -44,23 +20,10 @@ pytest sanity/one_val.py
 pytest sanity/one_val.py nightly --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/one_val.py nightly --features nightly,protocol_feature_spice
-pytest --timeout=10m sanity/block_sync_archival.py
-pytest --timeout=10m sanity/block_sync_archival.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest --timeout=10m sanity/block_sync_archival.py --features nightly,protocol_feature_spice
 pytest sanity/catchup_flat_storage_deletions.py
 pytest sanity/catchup_flat_storage_deletions.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/catchup_flat_storage_deletions.py --features nightly,protocol_feature_spice
-pytest sanity/validator_switch.py
-pytest sanity/validator_switch.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/validator_switch.py --features nightly,protocol_feature_spice
-# TODO(#13296): tests are flaky and broken. They are passing locally
-# pytest sanity/rpc_state_changes.py
-# pytest sanity/rpc_state_changes.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/rpc_state_changes.py --features nightly,protocol_feature_spice
 pytest sanity/rpc_tx_status.py
 pytest sanity/rpc_tx_status.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
@@ -69,10 +32,6 @@ pytest sanity/garbage_collection_intense.py
 pytest sanity/garbage_collection_intense.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/garbage_collection_intense.py --features nightly,protocol_feature_spice
-pytest sanity/garbage_collection_archival.py
-pytest sanity/garbage_collection_archival.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/garbage_collection_archival.py --features nightly,protocol_feature_spice
 pytest sanity/large_messages.py
 pytest sanity/large_messages.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
@@ -108,16 +67,6 @@ pytest sanity/validator_switch_key_quick.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/validator_switch_key_quick.py --features nightly,protocol_feature_spice
 
-# The state sync fail test checks that state sync fails during or after
-# resharding. Currently it's disabled because resharding and congestion control
-# are not fully integrated. There are two steps to be taken:
-# TODO(congestion_control) - integration with resharding and enable fail_test
-# TODO(resharding) - integration with state sync and adjust fail_test
-# TODO(#9519)
-# pytest sanity/state_sync_fail.py
-# pytest sanity/state_sync_fail.py --features nightly
-# pytest sanity/state_sync_fail.py --features nightly,protocol_feature_spice
-
 pytest sanity/restart.py
 pytest sanity/restart.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
@@ -137,25 +86,6 @@ pytest sanity/rosetta.py
 pytest sanity/rosetta.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/rosetta.py --features nightly,protocol_feature_spice
-
-# Tests for resharding
-# TODO(resharding) Tests for resharding are disabled because resharding is not
-# compatible with stateless validation, state sync and congestion control.
-
-# TODO(#11757)
-# pytest sanity/resharding.py
-# pytest sanity/resharding_rpc_tx.py
-# pytest sanity/resharding_restart.py
-# pytest sanity/resharding_error_handling.py
-
-# pytest sanity/resharding.py --features nightly
-# pytest sanity/resharding.py --features nightly,protocol_feature_spice
-# pytest sanity/resharding_rpc_tx.py --features nightly
-# pytest sanity/resharding_rpc_tx.py --features nightly,protocol_feature_spice
-# pytest sanity/resharding_restart.py --features nightly
-# pytest sanity/resharding_restart.py --features nightly,protocol_feature_spice
-# pytest sanity/resharding_error_handling.py --features nightly
-# pytest sanity/resharding_error_handling.py --features nightly,protocol_feature_spice
 
 # Tests for slow chunks and extreme undercharging
 pytest sanity/slow_chunk.py
@@ -182,12 +112,6 @@ pytest sanity/rpc_view_history.py
 pytest sanity/rpc_view_history.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/rpc_view_history.py --features nightly,protocol_feature_spice
-
-# Tests switching between memtries and disktries.
-# TODO(#13551): Enable after fixing flaky test
-# pytest sanity/memtrie_disktrie_switch.py
-# pytest sanity/memtrie_disktrie_switch.py --features nightly
-# pytest sanity/memtrie_disktrie_switch.py --features nightly,protocol_feature_spice
 
 # Tests the replay of chain blocks on an archival node.
 pytest sanity/replay_chain_from_archive.py

@@ -1,5 +1,8 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
+use crate::utils::setups::two_upgrades_voting_schedule;
 use itertools::Itertools;
 use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
@@ -188,23 +191,22 @@ pub(crate) fn test_protocol_upgrade(
         }
     }
     assert_eq!(&*observed_missing_chunks.borrow(), &expected_missing_chunks);
+
+    if cfg!(feature = "protocol_feature_spice") {
+        assert_execution_kept_up(&env);
+        assert_certification_kept_up(&env);
+    }
 }
 
 #[test]
-// The mainnet-derived epoch config
-// rotates the producers' shard assignments at each epoch boundary, so rotated-in
-// producers must state sync, which spice does not support yet: a spice chain stores no
-// incoming receipts, so the state sync header cannot be built and the sync never
-// completes. The spice activation itself is covered by
-// tests/spice/activation_boundary.rs, with pinned assignments.
-// TODO(spice-test): blocked on state sync under spice.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_no_missing_chunks() {
     test_protocol_upgrade(PROTOCOL_VERSION - 1, PROTOCOL_VERSION, HashMap::new());
 }
 
 #[test]
-// TODO(spice-test): blocked on state sync, see slow_test_protocol_upgrade_no_missing_chunks.
+// TODO(spice-test): `ProtocolUpgradeChunkRange` drops the chunks' endorsements, which spice blocks
+// don't need, so no chunk goes missing. Enable once a drop condition keeps chunks out of spice
+// blocks.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_with_missing_chunk_one() {
     test_protocol_upgrade(
@@ -215,7 +217,9 @@ fn slow_test_protocol_upgrade_with_missing_chunk_one() {
 }
 
 #[test]
-// TODO(spice-test): blocked on state sync, see slow_test_protocol_upgrade_no_missing_chunks.
+// TODO(spice-test): `ProtocolUpgradeChunkRange` drops the chunks' endorsements, which spice blocks
+// don't need, so no chunk goes missing. Enable once a drop condition keeps chunks out of spice
+// blocks.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_with_missing_chunks_two() {
     test_protocol_upgrade(
@@ -229,9 +233,6 @@ fn slow_test_protocol_upgrade_with_missing_chunks_two() {
 /// There was a bug which caused `test_protocol_upgrade` to always upgrade to `PROTOCOL_VERSION`,
 /// this test ensures that the bug is fixed and it upgrades to the desired version, not the latest one.
 #[test]
-// TODO(spice-test): blocked on state sync, see slow_test_protocol_upgrade_no_missing_chunks.
-// In a spice build both versions have spice enabled too.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_not_latest() {
     test_protocol_upgrade(PROTOCOL_VERSION - 2, PROTOCOL_VERSION - 1, HashMap::new());
 }
@@ -239,8 +240,42 @@ fn slow_test_protocol_upgrade_not_latest() {
 /// Test protocol upgrade that skips a version, jumping straight from
 /// `PROTOCOL_VERSION - 2` to `PROTOCOL_VERSION` in a single epoch transition.
 #[test]
-// TODO(spice-test): blocked on state sync, see slow_test_protocol_upgrade_no_missing_chunks.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_skip_version() {
     test_protocol_upgrade(PROTOCOL_VERSION - 2, PROTOCOL_VERSION, HashMap::new());
+}
+
+#[test]
+fn test_two_scheduled_upgrades_are_adopted_one_per_epoch() {
+    init_test_logger();
+    let start_protocol = PROTOCOL_VERSION - 2;
+    let mut env = TestLoopBuilder::new()
+        .epoch_length(5)
+        .protocol_version(start_protocol)
+        // Both upgrades are due at once, so nodes must still vote for them one at a time.
+        .protocol_upgrade_schedule(two_upgrades_voting_schedule(PROTOCOL_VERSION))
+        .build();
+
+    let mut epoch_protocol_versions = vec![env.node(0).protocol_version_at_head()];
+    for _ in 0..3 {
+        env.node_runner(0).run_until_new_epoch();
+        epoch_protocol_versions.push(env.node(0).protocol_version_at_head());
+    }
+    // A vote takes effect two epochs later.
+    assert_eq!(
+        epoch_protocol_versions,
+        vec![start_protocol, start_protocol, PROTOCOL_VERSION - 1, PROTOCOL_VERSION]
+    );
+
+    // Each block votes for one version above the next epoch's version.
+    let client = env.node(0).client();
+    let mut header = client.chain.get_block_header(&env.node(0).head().last_block_hash).unwrap();
+    while !header.is_genesis() {
+        let next_epoch_protocol_version =
+            client.epoch_manager.get_epoch_protocol_version(header.next_epoch_id()).unwrap();
+        assert_eq!(
+            header.latest_protocol_version(),
+            (next_epoch_protocol_version + 1).min(PROTOCOL_VERSION),
+        );
+        header = client.chain.get_block_header(header.prev_hash()).unwrap();
+    }
 }

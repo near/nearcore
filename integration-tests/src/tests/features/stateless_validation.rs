@@ -168,7 +168,7 @@ fn run_chunk_validation_test(
 
         let height_offset = height - tip.height;
         let block_producer = env.get_block_producer_at_offset(&tip, height_offset);
-        tracing::debug!(
+        tracing::trace!(
             target: "client",
             %height, %block_producer, "producing block at height by block producer"
         );
@@ -177,7 +177,7 @@ fn run_chunk_validation_test(
         // Apply the block.
         for i in 0..env.clients.len() {
             let validator_id = env.get_client_id(i);
-            tracing::debug!(
+            tracing::trace!(
                 target: "client",
                 height = %block.header().height(), %validator_id, "applying block at height at validator"
             );
@@ -207,7 +207,7 @@ fn run_chunk_validation_test(
     // state witness against non-trivial recorded storage is checked.
     let mut has_executed_txs = false;
     for tx_hash in tx_hashes {
-        let outcome = env.clients[0].chain.get_final_transaction_result(&tx_hash);
+        let outcome = env.get_final_transaction_result(&tx_hash);
         if let Ok(outcome) = outcome {
             if let FinalExecutionStatus::SuccessValue(_) = outcome.status {
                 has_executed_txs = true;
@@ -564,7 +564,7 @@ fn produce_block(env: &mut TestEnv) {
 
     for i in 0..env.clients.len() {
         let validator_id = env.get_client_id(i);
-        tracing::debug!(
+        tracing::trace!(
             target: "client",
             height = %block.header().height(), %validator_id, "applying block at height at validator"
         );

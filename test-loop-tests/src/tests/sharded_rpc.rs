@@ -1,4 +1,4 @@
-use crate::utils::sharded_rpc::{TwoShardHarness, assert_rpc_error};
+use crate::utils::sharded_rpc::{TwoShardHarness, assert_rpc_error, rpc_error_info};
 use near_async::time::Duration;
 use near_crypto::{KeyType, PublicKeyHandle, SecretKey};
 use near_jsonrpc::client::ChunkId;
@@ -823,6 +823,7 @@ fn test_rpc_query_call_function_error_format() {
 /// EXPERIMENTAL_receipt queries should fan out across shards and return the receipt
 /// regardless of which RPC node receives the query.
 #[test]
+// TODO(spice-test): SPICE does not save receipts to DBCol::Receipts, see #17045.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_receipt_forwarding() {
     init_test_logger();
@@ -875,9 +876,11 @@ fn test_rpc_receipt_forwarding() {
 
     let err = run_receipt_query(&mut h, &alice_node, bogus_receipt_id).unwrap_err();
     assert_rpc_error(&err, "UNKNOWN_RECEIPT");
+    assert_eq!(rpc_error_info(&err)["receipt_id"], bogus_receipt_id.to_string());
 
     let err = run_receipt_query(&mut h, &zoe_node, bogus_receipt_id).unwrap_err();
     assert_rpc_error(&err, "UNKNOWN_RECEIPT");
+    assert_eq!(rpc_error_info(&err)["receipt_id"], bogus_receipt_id.to_string());
 }
 
 /// EXPERIMENTAL_view_code queries should be forwarded to the right shard.
@@ -1090,7 +1093,6 @@ fn test_rpc_experimental_call_function_forwarding() {
 
 /// EXPERIMENTAL_congestion_level with BlockShardId should be forwarded to the right shard.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_experimental_congestion_level_block_shard_id_forwarding() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
@@ -1098,6 +1100,10 @@ fn test_rpc_experimental_congestion_level_block_shard_id_forwarding() {
     let shard_layout = ShardLayout::multi_shard(2, 1);
     let shard_uids: Vec<ShardUId> = shard_layout.shard_uids().collect();
     let head_height = h.env.node_for_account(&h.validator).head().height;
+    // Under SPICE execution trails the head; each RPC node must have executed the queried block.
+    for node in [h.alice_node.clone(), h.zoe_node.clone()] {
+        h.env.runner_for_account(&node).run_until_executed_height(head_height);
+    }
 
     let mut run_congestion_level =
         |node_id: &AccountId, shard_uid: ShardUId| -> Result<(), RpcError> {
@@ -1126,7 +1132,6 @@ fn test_rpc_experimental_congestion_level_block_shard_id_forwarding() {
 
 /// EXPERIMENTAL_congestion_level with ChunkHash should be forwarded across shards.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_experimental_congestion_level_chunk_hash_forwarding() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
@@ -1134,6 +1139,10 @@ fn test_rpc_experimental_congestion_level_chunk_hash_forwarding() {
     // Get a chunk hash from the head block.
     let validator = h.validator.clone();
     let head_block = h.env.node_for_account(&validator).head_block();
+    // Under SPICE execution trails the head; each RPC node must have executed the queried block.
+    for node in [h.alice_node.clone(), h.zoe_node.clone()] {
+        h.env.runner_for_account(&node).run_until_executed_height(head_block.header().height());
+    }
     let chunk_hash = head_block.chunks()[0].chunk_hash().0;
 
     let mut run_congestion_level =
@@ -1159,7 +1168,6 @@ fn test_rpc_experimental_congestion_level_chunk_hash_forwarding() {
 
 /// chunk queries by BlockId::Height + ShardId should be forwarded across shards.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_chunk_block_height_shard_id_forwarding() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
@@ -1192,7 +1200,6 @@ fn test_rpc_chunk_block_height_shard_id_forwarding() {
 
 /// chunk queries by BlockId::Hash + ShardId should be forwarded across shards.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_chunk_block_hash_shard_id_forwarding() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
@@ -1224,7 +1231,6 @@ fn test_rpc_chunk_block_hash_shard_id_forwarding() {
 
 /// chunk queries by ChunkHash should be forwarded across shards.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_chunk_hash_forwarding() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
@@ -1449,13 +1455,16 @@ fn test_rpc_call_function_finality_final() {
 /// Queries with an explicit BlockId::Height should succeed cross-shard,
 /// exercising the BlockHint::Height code path in nodes_for_query.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_query_view_account_by_block_height() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
 
     let validator = h.validator.clone();
     let head_height = h.env.node_for_account(&validator).head().height;
+    // Under SPICE execution trails the head; each RPC node must have executed the queried block.
+    for node in [h.alice_node.clone(), h.zoe_node.clone()] {
+        h.env.runner_for_account(&node).run_until_executed_height(head_height);
+    }
 
     let mut run_query = |node_id: &AccountId,
                          account: &AccountId,
@@ -1492,13 +1501,17 @@ fn test_rpc_query_view_account_by_block_height() {
 /// Queries with an explicit BlockId::Hash should succeed cross-shard,
 /// exercising the BlockHint::Hash code path in nodes_for_query.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_query_view_account_by_block_hash() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
 
     let validator = h.validator.clone();
-    let head_hash = h.env.node_for_account(&validator).head().last_block_hash;
+    let head = h.env.node_for_account(&validator).head();
+    // Under SPICE execution trails the head; each RPC node must have executed the queried block.
+    for node in [h.alice_node.clone(), h.zoe_node.clone()] {
+        h.env.runner_for_account(&node).run_until_executed_height(head.height);
+    }
+    let head_hash = head.last_block_hash;
 
     let mut run_query = |node_id: &AccountId,
                          account: &AccountId,
@@ -1574,7 +1587,6 @@ fn test_rpc_query_unknown_block_fallback() {
 /// derived from the account in `TransactionOrReceiptId` under the epoch of
 /// `light_client_head`, for both transaction and receipt variants.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_light_client_proof_forwarding() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
@@ -1602,8 +1614,6 @@ fn test_rpc_light_client_proof_forwarding() {
     let receipt_id = h
         .env
         .node_for_account(&validator)
-        .client()
-        .chain
         .get_execution_outcome(&tx_hash)
         .unwrap()
         .outcome_with_id
@@ -1670,7 +1680,6 @@ fn test_rpc_light_client_proof_forwarding() {
 /// local (target-shard node resolves directly) and the forwarded (other-shard
 /// node forwards via the coordinator) paths.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_light_client_proof_unknown_outcome() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
@@ -1806,20 +1815,10 @@ fn test_rpc_changes_scatter_gather() {
     let target_height = h.env.node_for_account(&validator).head().height + 10;
     h.env.runner_for_account(&validator).run_until_executed_height(target_height);
 
-    let alice_outcome = h
-        .env
-        .node_for_account(&validator)
-        .client()
-        .chain
-        .get_execution_outcome(&tx_alice_hash)
-        .unwrap();
-    let zoe_outcome = h
-        .env
-        .node_for_account(&validator)
-        .client()
-        .chain
-        .get_execution_outcome(&tx_zoe_hash)
-        .unwrap();
+    let alice_outcome =
+        h.env.node_for_account(&validator).get_execution_outcome(&tx_alice_hash).unwrap();
+    let zoe_outcome =
+        h.env.node_for_account(&validator).get_execution_outcome(&tx_zoe_hash).unwrap();
 
     // Both TXs are on different shards, so they execute in chunks of the same block.
     let block_hash = alice_outcome.block_hash;
@@ -1897,19 +1896,21 @@ fn test_rpc_changes_scatter_gather() {
     );
 }
 
-/// `changes` with empty account_ids returns an empty result without error.
-/// Empty account_ids means "no accounts requested" — the scatter-gather
-/// coordinator short-circuits without fanning out.
+/// `changes` with empty account_ids returns an empty result for the requested
+/// block without error. Empty account_ids means "no accounts requested" — the
+/// scatter-gather coordinator short-circuits without fanning out.
 #[test]
 fn test_rpc_changes_empty_account_ids_scatter_gather() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
 
     let zoe_node = h.zoe_node.clone();
-    let head_height = h.env.node_for_account(&h.validator).head().height;
+    let head = h.env.node_for_account(&h.validator).head();
+    // With spice, the node answers only for blocks it has executed.
+    h.env.runner_for_account(&zoe_node).run_until_executed_height(head.height);
 
     let params = serde_json::to_value(RpcStateChangesInBlockByTypeRequest {
-        block_reference: BlockReference::BlockId(BlockId::Height(head_height)),
+        block_reference: BlockReference::BlockId(BlockId::Height(head.height)),
         state_changes_request: StateChangesRequestView::AccountChanges { account_ids: vec![] },
     })
     .unwrap();
@@ -1931,6 +1932,7 @@ fn test_rpc_changes_empty_account_ids_scatter_gather() {
             let value = resp.result.expect("empty account_ids request should succeed");
             let parsed: RpcStateChangesInBlockResponse =
                 serde_json::from_value(value).expect("failed to parse");
+            assert_eq!(parsed.block_hash, head.last_block_hash);
             assert!(
                 parsed.changes.is_empty(),
                 "empty account_ids should return empty changes, got: {:?}",

@@ -30,7 +30,6 @@ use near_primitives::types::{
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::instrument;
@@ -234,10 +233,6 @@ impl ShardTries {
 
     pub fn state_snapshot_config(&self) -> &StateSnapshotConfig {
         &self.0.state_snapshot_config
-    }
-
-    pub fn state_snapshots_dir(&self) -> Option<&Path> {
-        self.state_snapshot_config().state_snapshots_dir()
     }
 
     pub(crate) fn state_snapshot(&self) -> &Arc<RwLock<Option<StateSnapshot>>> {

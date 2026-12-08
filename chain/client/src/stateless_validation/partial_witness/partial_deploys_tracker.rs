@@ -1,7 +1,6 @@
 use crate::metrics;
 use lru::LruCache;
 use near_async::time::Instant;
-use near_chain::Error;
 use near_primitives::hash::CryptoHash;
 use near_primitives::reed_solomon::{
     InsertPartResult, ReedSolomonEncoder, ReedSolomonPartsTracker,
@@ -55,7 +54,7 @@ impl CacheEntry {
     ) -> Option<std::io::Result<ChunkContractDeploys>> {
         let part_ord = part.part_ord;
         if self.parts.encoded_length() != part.encoded_length {
-            tracing::warn!(
+            tracing::debug!(
                 target: "client",
                 expected = self.parts.encoded_length(),
                 actual = part.encoded_length,
@@ -67,7 +66,7 @@ impl CacheEntry {
         match self.parts.insert_part(part_ord, part.data, None) {
             InsertPartResult::Accepted => None,
             InsertPartResult::PartAlreadyAvailable => {
-                tracing::warn!(
+                tracing::debug!(
                     target: "client",
                     ?key,
                     part_ord,
@@ -76,7 +75,7 @@ impl CacheEntry {
                 None
             }
             InsertPartResult::InvalidPartOrd => {
-                tracing::warn!(
+                tracing::debug!(
                     target: "client",
                     ?key,
                     part_ord,
@@ -114,7 +113,7 @@ impl PartialEncodedContractDeploysTracker {
             .peek(key)
             .is_some_and(|entry| entry.parts.has_part(partial_deploys.part().part_ord))
         {
-            tracing::warn!(
+            tracing::debug!(
                 target: "client",
                 ?key,
                 part = ?partial_deploys.part(),
@@ -129,7 +128,7 @@ impl PartialEncodedContractDeploysTracker {
         &mut self,
         partial_deploys: PartialEncodedContractDeploys,
         encoder: Arc<ReedSolomonEncoder>,
-    ) -> Result<Option<ChunkContractDeploys>, Error> {
+    ) -> Option<ChunkContractDeploys> {
         let key = DeploysCacheKey::new(&partial_deploys);
         let (_, part) = partial_deploys.into();
         if !self.parts_cache.contains(&key) {
@@ -137,7 +136,7 @@ impl PartialEncodedContractDeploysTracker {
             if let Some((evicted_key, evicted_entry)) =
                 self.parts_cache.push(key.clone(), new_entry)
             {
-                tracing::warn!(
+                tracing::debug!(
                     target: "client",
                     ?evicted_key,
                     data_parts_present = ?evicted_entry.parts.data_parts_present(),
@@ -156,18 +155,18 @@ impl PartialEncodedContractDeploysTracker {
             let deploys = match decode_result {
                 Ok(deploys) => deploys,
                 Err(err) => {
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "client",
                         ?err,
                         ?key,
                         "failed to reed solomon decode deployed contracts"
                     );
-                    return Ok(None);
+                    return None;
                 }
             };
             self.processed_deploys.push(key, ());
-            return Ok(Some(deploys));
+            return Some(deploys);
         }
-        Ok(None)
+        None
     }
 }

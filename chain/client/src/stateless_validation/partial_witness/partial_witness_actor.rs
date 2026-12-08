@@ -403,7 +403,7 @@ impl PartialWitnessActor {
         state_witness_tracker: &Arc<Mutex<ChunkStateWitnessTracker>>,
         protocol_version: ProtocolVersion,
     ) {
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "client",
             "send_state_witness_parts",
             chunk_hash = ?chunk_header.chunk_hash(),
@@ -460,7 +460,7 @@ impl PartialWitnessActor {
         &self,
         partial_witness: VersionedPartialEncodedStateWitness,
     ) -> Result<(), Error> {
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "client",
             "handle_partial_encoded_state_witness",
             height = partial_witness.chunk_production_key().height_created,
@@ -469,7 +469,7 @@ impl PartialWitnessActor {
             tag_witness_distribution = true,
         )
         .entered();
-        tracing::debug!(target: "client", ?partial_witness, "received partial encoded state witness");
+        tracing::trace!(target: "client", ?partial_witness, "received partial encoded state witness");
 
         let ChunkProductionKey { shard_id, epoch_id, height_created } =
             partial_witness.chunk_production_key();
@@ -486,7 +486,7 @@ impl PartialWitnessActor {
                 target: "client",
                 ?epoch_id,
                 version = partial_witness.version_label(),
-                "dropping partial witness: kickout gate",
+                "dropping partial witness: version gate",
             );
             return Ok(());
         }
@@ -609,7 +609,7 @@ impl PartialWitnessActor {
                 }
                 Err(err) => {
                     // TODO: ban sending peer
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "client",
                         chunk_production_key = ?partial_witness.chunk_production_key(),
                         ?err,
@@ -627,7 +627,7 @@ impl PartialWitnessActor {
         &self,
         partial_witness: VersionedPartialEncodedStateWitness,
     ) -> Result<(), Error> {
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "client",
             "handle_partial_encoded_state_witness_forward",
             height = partial_witness.chunk_production_key().height_created,
@@ -636,7 +636,7 @@ impl PartialWitnessActor {
             tag_witness_distribution = true,
         )
         .entered();
-        tracing::debug!(target: "client", ?partial_witness, "received partial encoded state witness forward message");
+        tracing::trace!(target: "client", ?partial_witness, "received partial encoded state witness forward message");
 
         {
             let ChunkProductionKey { shard_id, epoch_id, .. } =
@@ -654,7 +654,7 @@ impl PartialWitnessActor {
                     target: "client",
                     ?epoch_id,
                     version = partial_witness.version_label(),
-                    "dropping forwarded partial witness: kickout gate",
+                    "dropping forwarded partial witness: version gate",
                 );
                 return Ok(());
             }
@@ -711,7 +711,7 @@ impl PartialWitnessActor {
                     }
                     Err(err) => {
                         // TODO: ban sending peer
-                        tracing::warn!(
+                        tracing::debug!(
                             target: "client",
                             chunk_production_key = ?partial_witness.chunk_production_key(),
                             ?err,
@@ -735,7 +735,7 @@ impl PartialWitnessActor {
         &mut self,
         partial_deploys: PartialEncodedContractDeploys,
     ) -> Result<(), Error> {
-        tracing::debug!(target: "client", ?partial_deploys, "received partial encoded contract deploys");
+        tracing::trace!(target: "client", ?partial_deploys, "received partial encoded contract deploys");
         if self.should_drop_for_version(
             &partial_deploys.chunk_production_key(),
             matches!(&partial_deploys, PartialEncodedContractDeploys::V2(_)),
@@ -797,7 +797,7 @@ impl PartialWitnessActor {
         let my_account_id = signer.validator_id();
         let Some(my_part_ord) = part_owners.iter().position(|validator| validator == my_account_id)
         else {
-            tracing::warn!(
+            tracing::debug!(
                 target: "client",
                 ?key,
                 "validator is not a part of contract deploys distribution"
@@ -825,12 +825,12 @@ impl PartialWitnessActor {
         let encoder = self.contract_deploys_encoder(part_owners.len());
         if let Some(deploys) = self
             .partial_deploys_tracker
-            .store_partial_encoded_contract_deploys(partial_deploys, encoder)?
+            .store_partial_encoded_contract_deploys(partial_deploys, encoder)
         {
             let contracts = match deploys.decompress_contracts() {
                 Ok(contracts) => contracts,
                 Err(err) => {
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "client",
                         ?err,
                         ?key,
@@ -843,7 +843,7 @@ impl PartialWitnessActor {
             let runtime = self.runtime.clone();
             self.compile_contracts_spawner.spawn("precompile_deployed_contracts", move || {
                 if let Err(err) = runtime.precompile_contracts(&key.epoch_id, contract_codes) {
-                    tracing::error!(
+                    tracing::debug!(
                         target: "client",
                         ?err,
                         ?key,
@@ -878,7 +878,7 @@ impl PartialWitnessActor {
     ) -> bool {
         let version = self.epoch_manager.get_epoch_protocol_version(&key.epoch_id).ok();
         if version_mismatch(version, is_v2) {
-            tracing::debug!(target: "client", ?key, message_type, "dropping message: kickout gate");
+            tracing::debug!(target: "client", ?key, message_type, "dropping message: version gate");
             return true;
         }
         false
@@ -1180,7 +1180,7 @@ impl PartialWitnessActor {
         let key = request.chunk_production_key();
         let processed_requests_key = (key.clone(), request.requester().clone());
         if self.processed_contract_code_requests.contains(&processed_requests_key) {
-            tracing::warn!(
+            tracing::debug!(
                 target: "client",
                 ?processed_requests_key,
                 "contract code request from this account was already processed"
@@ -1209,7 +1209,7 @@ impl PartialWitnessActor {
                 main_transition_key.shard_id,
             ),
         ) else {
-            tracing::warn!(
+            tracing::debug!(
                 target: "client",
                 ?key,
                 ?main_transition_key,
@@ -1231,7 +1231,7 @@ impl PartialWitnessActor {
         let mut contracts = BoundedContractCodes::default();
         for contract_hash in request.contracts() {
             if !valid_accesses.contains(contract_hash) {
-                tracing::warn!(
+                tracing::debug!(
                     target: "client",
                     ?key,
                     ?contract_hash,
@@ -1244,7 +1244,7 @@ impl PartialWitnessActor {
                     // Bounds what one request can make us send; the requester gives up on a set
                     // past this anyway.
                     if !contracts.push(CodeBytes(bytes)) {
-                        tracing::warn!(
+                        tracing::debug!(
                             target: "client",
                             ?key,
                             requester = ?request.requester(),
@@ -1255,7 +1255,7 @@ impl PartialWitnessActor {
                     }
                 }
                 Err(StorageError::MissingTrieValue(_)) => {
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "client",
                         ?contract_hash,
                         chunk_production_key = ?key,
@@ -1340,7 +1340,7 @@ pub fn generate_state_witness_parts(
     signer: &ValidatorSigner,
     protocol_version: ProtocolVersion,
 ) -> Vec<(AccountId, VersionedPartialEncodedStateWitness)> {
-    let _span = tracing::debug_span!(
+    let _span = tracing::trace_span!(
         target: "client",
         "generate_state_witness_parts",
         chunk_hash = ?chunk_header.chunk_hash(),
@@ -1377,7 +1377,7 @@ pub fn generate_state_witness_parts(
 }
 
 pub fn compress_witness(witness: &ChunkStateWitness) -> Result<EncodedChunkStateWitness, Error> {
-    let _span = tracing::debug_span!(
+    let _span = tracing::trace_span!(
         target: "client",
         "compress_witness",
         chunk_hash = ?witness.chunk_header().chunk_hash(),

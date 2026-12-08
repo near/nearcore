@@ -79,17 +79,22 @@ impl<'a> ChainUpdate<'a> {
     }
 
     /// Commit changes to the chain into the database.
-    pub fn commit(self) -> Result<(), Error> {
-        self.chain_store_update.commit()
+    pub fn commit(self) {
+        self.chain_store_update.commit();
     }
 
+    #[tracing::instrument(
+        level = "trace",
+        target = "chain",
+        skip_all,
+        fields(height = block.header().height()),
+    )]
     pub fn apply_chunk_postprocessing(
         &mut self,
         block: &Block,
         apply_results: Vec<ShardUpdateResult>,
         should_save_state_transition_data: bool,
     ) -> Result<(), Error> {
-        let _span = tracing::debug_span!(target: "chain", "apply_chunk_postprocessing", height=block.header().height()).entered();
         Self::bandwidth_scheduler_state_sanity_check(&apply_results);
         for result in apply_results {
             self.process_apply_chunk_result(block, result, should_save_state_transition_data)?;
@@ -97,7 +102,6 @@ impl<'a> ChainUpdate<'a> {
         Ok(())
     }
 
-    /// Process results of applying chunk
     fn process_apply_chunk_result(
         &mut self,
         block: &Block,
@@ -201,10 +205,10 @@ impl<'a> ChainUpdate<'a> {
     ) {
         self.chain_store_update.save_incoming_receipt(hash, shard_id, receipt_proof);
     }
-    /// This is the last step of process_block_single, where we take the preprocess block info
+    /// This is the last step of block processing, where we take the preprocess block info
     /// apply chunk results and store the results on chain.
     #[tracing::instrument(
-        level = "debug",
+        level = "trace",
         target = "chain",
         "ChainUpdate::postprocess_block",
         skip_all
@@ -220,7 +224,7 @@ impl<'a> ChainUpdate<'a> {
         let prev_hash = block.header().prev_hash();
         let results = apply_chunks_results.into_iter().map(|(shard_id, x)| {
             if let Err(err) = &x {
-                tracing::warn!(target: "chain", %shard_id, hash = %block.hash(), %err, "error in applying chunk for block");
+                tracing::debug!(target: "chain", %shard_id, hash = %block.hash(), %err, "error in applying chunk for block");
             }
             x
         }).collect::<Result<Vec<_>, Error>>()?;
@@ -230,7 +234,7 @@ impl<'a> ChainUpdate<'a> {
             block_preprocess_info;
 
         if !is_caught_up {
-            tracing::debug!(target: "chain", %prev_hash, hash = %*block.hash(), "add block to catch up");
+            tracing::trace!(target: "chain", %prev_hash, hash = %*block.hash(), "add block to catch up");
             self.chain_store_update.add_block_to_catchup(*prev_hash, *block.hash());
         }
 
@@ -322,7 +326,7 @@ impl<'a> ChainUpdate<'a> {
             // On the epoch switch record the epoch light client block
             // Note that we only do it if `res.is_some()`, i.e. if the current block is the head.
             // This is necessary because the computation of the light client block relies on
-            // `ColNextBlockHash`-es populated, and they are only populated for the canonical
+            // `NextBlockHashes` populated, and they are only populated for the canonical
             // chain. We need to be careful to avoid a situation when the first block of the epoch
             // never becomes a tip of the canonical chain.
             // Presently the epoch boundary is defined by the height, and the fork choice rule
@@ -374,7 +378,7 @@ impl<'a> ChainUpdate<'a> {
         if header.height() > header_head.height {
             let tip = Tip::from_header(header);
             self.chain_store_update.save_header_head(&tip)?;
-            tracing::debug!(target: "chain", last_block_hash = ?tip.last_block_hash, height = %tip.height, "header head updated");
+            tracing::trace!(target: "chain", last_block_hash = ?tip.last_block_hash, height = %tip.height, "header head updated");
             metrics::HEADER_HEAD_HEIGHT.set(tip.height as i64);
 
             Ok(Some(tip))
@@ -394,7 +398,7 @@ impl<'a> ChainUpdate<'a> {
         if last_final_block_header.height() > final_head.height {
             let tip = Tip::from_header(&last_final_block_header);
             self.record_chunk_certifying_blocks(&last_final_block_header, final_head.height)?;
-            self.chain_store_update.save_final_head(&tip)?;
+            self.chain_store_update.save_final_head(&tip);
             Ok(Some(tip))
         } else {
             Ok(None)
@@ -458,7 +462,7 @@ impl<'a> ChainUpdate<'a> {
         if header.height() > head.height {
             let tip = Tip::from_header(header);
 
-            self.chain_store_update.save_body_head(&tip)?;
+            self.chain_store_update.save_body_head(&tip);
             metrics::BLOCK_HEIGHT_HEAD.set(tip.height as i64);
             metrics::BLOCK_ORDINAL_HEAD.set(header.block_ordinal() as i64);
             let now_ns = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
@@ -466,7 +470,7 @@ impl<'a> ChainUpdate<'a> {
             let lag = (now_ns.saturating_sub(block_ns) as f64 / 1_000_000_000.0).max(0.0);
             metrics::HEAD_LAG_SECONDS.set(lag);
             metrics::HEAD_LAG_SECONDS_HIST.observe(lag);
-            tracing::debug!(target: "chain", last_block_hash = ?tip.last_block_hash, height = %tip.height, "head updated");
+            tracing::trace!(target: "chain", last_block_hash = ?tip.last_block_hash, height = %tip.height, "head updated");
             Ok(Some(tip))
         } else {
             Ok(None)

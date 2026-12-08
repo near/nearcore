@@ -454,7 +454,6 @@ mod trie_recording_tests {
         TestTriesBuilder, gen_larger_changes, simplify_changes, test_populate_flat_storage,
         test_populate_trie,
     };
-    use crate::trie::mem::metrics::MEMTRIE_NUM_LOOKUPS;
     use crate::trie::{AccessOptions, AccessTracker, TrieNodesCount};
     use crate::{
         DBCol, KeyLookupMode, PartialStorage, ShardTries, StorageError, Store, Trie, TrieUpdate,
@@ -701,8 +700,6 @@ mod trie_recording_tests {
             } else {
                 KeyLookupMode::MemOrTrie
             };
-            let memtrie_lookup_counts_before = MEMTRIE_NUM_LOOKUPS.get();
-
             // Check that while using flat storage counters are all zero.
             // Only use get_optimized_ref(), because get() will actually
             // dereference values which can cause trie reads.
@@ -746,6 +743,7 @@ mod trie_recording_tests {
             let opts = AccessOptions { trie_access_tracker: &tracker, ..AccessOptions::DEFAULT };
             let trie = get_trie_for_shard(&tries, shard_uid, state_root, use_flat_storage)
                 .recording_reads_new_recorder();
+            assert!(!trie.has_memtries());
             for key in &keys_to_get {
                 assert_eq!(trie.get(key, opts).unwrap(), data_in_trie.get(key).cloned());
             }
@@ -764,7 +762,6 @@ mod trie_recording_tests {
 
             // Now let's do this again with memtries enabled. Check that counters
             // are the same.
-            assert_eq!(MEMTRIE_NUM_LOOKUPS.get(), memtrie_lookup_counts_before);
             tries.load_memtrie(&shard_uid, None, false).unwrap();
             // Delete the on-disk state so that we really know we're using
             // in-memory tries.
@@ -773,6 +770,8 @@ mod trie_recording_tests {
             let opts = AccessOptions { trie_access_tracker: &tracker, ..AccessOptions::DEFAULT };
             let trie = get_trie_for_shard(&tries, shard_uid, state_root, use_flat_storage)
                 .recording_reads_new_recorder();
+            // sanity check that we did indeed use in-memory tries.
+            assert!(trie.has_memtries());
             for key in &keys_to_get {
                 assert_eq!(trie.get(key, opts).unwrap(), data_in_trie.get(key).cloned());
             }
@@ -832,11 +831,6 @@ mod trie_recording_tests {
             assert_eq!(tracker.get_trie_nodes_count(), baseline_trie_nodes_count);
             trie.update(updates.iter().cloned(), opts).unwrap();
             assert_partial_storage(&baseline_partial_storage, &trie.recorded_storage().unwrap());
-
-            if !keys_to_get.is_empty() || !keys_to_get_ref.is_empty() {
-                // sanity check that we did indeed use in-memory tries.
-                assert!(MEMTRIE_NUM_LOOKUPS.get() > memtrie_lookup_counts_before);
-            }
         }
     }
 
@@ -1275,7 +1269,7 @@ mod memtrie_batch_iteration_tests {
     ) -> Option<Vec<u8>> {
         let read_trie = trie.lock_for_iter();
         // Get the iterator for the trie, skipping the first key if needed
-        let mut iter = read_trie.iter().expect("failed to get iterator");
+        let mut iter = read_trie.iter();
         if let Some(key) = previous_batch_last_key {
             iter.seek(Bound::Excluded(key)).expect("failed to seek");
         }
@@ -1349,7 +1343,7 @@ mod memtrie_batch_iteration_tests {
         let trie = new_tries.get_trie_for_shard(shard_uid, root).recording_reads_new_recorder();
         {
             let read_trie = trie.lock_for_iter();
-            let iter = read_trie.iter().expect("failed to get iterator");
+            let iter = read_trie.iter();
             let got = iter
                 .map(|item| item.expect("got error iterating"))
                 .map(|(k, v)| (k, Some(v)))

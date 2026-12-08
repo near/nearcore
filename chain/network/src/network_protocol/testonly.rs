@@ -119,7 +119,7 @@ pub fn make_signed_transaction<R: Rng>(rng: &mut R) -> SignedTransaction {
     )
 }
 
-// Based on ShardsManager::prepare_partial_encoded_chunk_response_from_chunk.
+// Based on how ShardsManager prepares partial encoded chunk responses.
 // I give no guarantee that it will produce correct data, I'm just approximating
 // the real thing, since this functionality is not encapsulated in
 // the production code well enough to reuse it in tests.
@@ -354,6 +354,22 @@ pub fn make_account_data(
         version,
         timestamp: to_unix_nanos(timestamp),
     }
+}
+
+/// Makes an `OwnedAccount` with the account key of `signer` and `peer_id`, signed by `signer` using
+/// `encoding`.
+pub fn make_signed_owned_account(
+    signer: &ValidatorSigner,
+    clock: &time::Clock,
+    peer_id: PeerId,
+    encoding: Encoding,
+) -> SignedOwnedAccount {
+    OwnedAccount {
+        account_key: signer.public_key(),
+        peer_id,
+        timestamp: to_unix_nanos(clock.now_utc()),
+    }
+    .sign(signer, encoding)
 }
 
 pub fn make_signed_account_data(

@@ -1,28 +1,26 @@
 use crate::setup::builder::TestLoopBuilder;
-use crate::setup::env::TestLoopEnv;
-use crate::setup::peer_manager_actor::HandlerResult;
+use crate::setup::network_rules::NetworkRequestsMatcher;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::{assert_caught_up_shards_applied, assert_execution_kept_up};
 use crate::utils::rotating_validators_runner::RotatingValidatorsRunner;
 use crate::utils::transactions::get_anchor_hash;
 use itertools::Itertools as _;
 use near_async::messaging::{CanSend as _, Handler as _};
 use near_async::time::Duration;
-use near_chain::ChainStoreAccess as _;
-use near_chain::near_chain_primitives::ApplyChunksMode;
 use near_chain_configs::test_genesis::TestEpochConfigBuilder;
 use near_client::{ProcessTxRequest, Query};
 use near_network::types::NetworkRequests;
-use near_network::types::NetworkResponses;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{AccountId, Balance, BlockHeight, BlockReference, NumSeats, ShardId};
+use near_primitives::types::{AccountId, Balance, BlockReference, NumSeats, ShardId};
 use near_primitives::views::{QueryRequest, QueryResponseKind};
-use std::cell::RefCell;
+use parking_lot::Mutex;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Verifies that fetching of random parts works properly by issuing transactions during the
 /// third epoch, and then making sure that the balances are correct for the next three epochs.
@@ -38,7 +36,7 @@ fn ultra_slow_test_catchup_random_single_part_sync() {
     })
 }
 
-// Same test as `test_catchup_random_single_part_sync`, but skips the chunks on height 23 and 24
+// Same test as `ultra_slow_test_catchup_random_single_part_sync`, but skips the chunks on height 23 and 24
 // It causes all the receipts to be applied only on height 25, which is the next epoch.
 // It tests that the incoming receipts are property synced through epochs
 #[test]
@@ -131,21 +129,15 @@ fn test_catchup_random_single_part_sync_common(
         .epoch_config_store(epoch_config_store)
         .build();
 
-    for node_datas in &env.node_datas {
-        node_datas.register_override_handler(&mut env.test_loop.data, move |request| {
-            if let NetworkRequests::PartialEncodedChunkMessage { partial_encoded_chunk, .. } =
-                &request
-            {
-                if skip_24 {
-                    if partial_encoded_chunk.header.height_created() == 23
-                        || partial_encoded_chunk.header.height_created() == 24
-                    {
-                        return HandlerResult::Handled(NetworkResponses::NoResponse);
-                    }
-                }
-            }
-            HandlerResult::Unhandled(request)
-        });
+    for index in 0..env.node_datas.len() {
+        env.node_network(index).drop_messages(NetworkRequestsMatcher::new(move |request| {
+            let NetworkRequests::PartialEncodedChunkMessage { partial_encoded_chunk, .. } = request
+            else {
+                return false;
+            };
+            let height_created = partial_encoded_chunk.header.height_created();
+            skip_24 && (height_created == 23 || height_created == 24)
+        }));
     }
 
     let client_actor_handle = &env.node_datas[0].client_sender.actor_handle();
@@ -260,6 +252,8 @@ fn test_catchup_random_single_part_sync_common(
         }
     }
     assert_execution_kept_up(&env);
+    assert_caught_up_shards_applied(&env);
+    assert_certification_kept_up(&env);
 }
 
 /// Makes sure that consecutive blocks are produced by 12 validators split into three epochs.
@@ -309,11 +303,11 @@ fn slow_test_catchup_sanity_blocks_produced() {
         })
         .build();
 
-    let heights = Rc::new(RefCell::new(HashMap::new()));
-    for node_datas in &env.node_datas {
+    let heights = Arc::new(Mutex::new(HashMap::new()));
+    for index in 0..env.node_datas.len() {
         let check_height = {
             let heights = heights.clone();
-            move |hash: CryptoHash, height| match heights.borrow_mut().entry(hash) {
+            move |hash: CryptoHash, height| match heights.lock().entry(hash) {
                 Entry::Occupied(entry) => {
                     assert_eq!(*entry.get(), height);
                 }
@@ -323,8 +317,12 @@ fn slow_test_catchup_sanity_blocks_produced() {
             }
         };
 
-        node_datas.register_override_handler(&mut env.test_loop.data, move |request| {
-            if let NetworkRequests::Block { block } = &request {
+        env.node_network(index).observe_messages(
+            NetworkRequestsMatcher::new(|request| matches!(request, NetworkRequests::Block { .. })),
+            move |request| {
+                let NetworkRequests::Block { block } = request else {
+                    return;
+                };
                 check_height(*block.hash(), block.header().height());
 
                 if block.header().height() % 10 == 5 {
@@ -332,14 +330,12 @@ fn slow_test_catchup_sanity_blocks_produced() {
                 } else {
                     check_height(*block.header().prev_hash(), block.header().height() - 1);
                 }
-
-                // Do not propagate blocks at %10=4
-                if block.header().height() % 10 == 4 {
-                    return HandlerResult::Handled(NetworkResponses::NoResponse);
-                }
-            }
-            HandlerResult::Unhandled(request)
-        });
+            },
+        );
+        // Do not propagate blocks at %10=4
+        env.node_network(index).drop_messages(NetworkRequestsMatcher::new(|request| {
+            matches!(request, NetworkRequests::Block { block } if block.header().height() % 10 == 4)
+        }));
     }
 
     let client_actor_handle = &env.node_datas[0].client_sender.actor_handle();
@@ -353,6 +349,8 @@ fn slow_test_catchup_sanity_blocks_produced() {
         Duration::seconds(120),
     );
     assert_execution_kept_up(&env);
+    assert_caught_up_shards_applied(&env);
+    assert_certification_kept_up(&env);
 }
 
 #[test]
@@ -388,17 +386,18 @@ fn slow_test_all_chunks_accepted() {
 
     let mut env = TestLoopBuilder::new().genesis(genesis).clients(accounts).build();
 
-    let seen_chunk_same_sender = Rc::new(RefCell::new(HashSet::<(AccountId, u64, ShardId)>::new()));
-    for node_datas in &env.node_datas {
+    let seen_chunk_same_sender = Arc::new(Mutex::new(HashSet::<(AccountId, u64, ShardId)>::new()));
+    for index in 0..env.node_datas.len() {
         let seen_chunk_same_sender = seen_chunk_same_sender.clone();
-        node_datas.register_override_handler(&mut env.test_loop.data, move |msg| {
-            match msg {
+        env.node_network(index).observe_messages(
+            NetworkRequestsMatcher::new(|_| true),
+            move |msg| match msg {
                 NetworkRequests::PartialEncodedChunkMessage {
-                    ref account_id,
-                    ref partial_encoded_chunk,
+                    account_id,
+                    partial_encoded_chunk,
                 } => {
                     let header = &partial_encoded_chunk.header;
-                    if seen_chunk_same_sender.borrow().contains(&(
+                    if seen_chunk_same_sender.lock().contains(&(
                         account_id.clone(),
                         header.height_created(),
                         header.shard_id(),
@@ -406,13 +405,13 @@ fn slow_test_all_chunks_accepted() {
                         println!("=== SAME CHUNK AGAIN!");
                         assert!(false);
                     };
-                    seen_chunk_same_sender.borrow_mut().insert((
+                    seen_chunk_same_sender.lock().insert((
                         account_id.clone(),
                         header.height_created(),
                         header.shard_id(),
                     ));
                 }
-                NetworkRequests::Block { ref block } => {
+                NetworkRequests::Block { block } => {
                     if block.header().chunks_included() != num_shards {
                         println!(
                             "BLOCK WITH {:?} CHUNKS, {:?}",
@@ -423,9 +422,8 @@ fn slow_test_all_chunks_accepted() {
                     }
                 }
                 _ => (),
-            }
-            HandlerResult::Unhandled(msg)
-        });
+            },
+        );
     }
 
     let client_actor_handle = &env.node_datas[0].client_sender.actor_handle();
@@ -439,73 +437,6 @@ fn slow_test_all_chunks_accepted() {
         Duration::seconds(last_height as i64),
     );
     assert_execution_kept_up(&env);
-}
-
-/// How far a node's execution head may fall behind its head at the end of a test.
-const MAX_EXECUTION_LAG: BlockHeight = 3;
-
-/// Asserts that every node's execution head is within `MAX_EXECUTION_LAG` blocks of its head, and
-/// that every node applied the shards it caught up.
-fn assert_execution_kept_up(env: &TestLoopEnv) {
-    for (idx, node_data) in env.node_datas.iter().enumerate() {
-        let node = env.node(idx);
-        let head = node.head().height;
-        let executed = node.last_executed().height;
-        assert!(
-            executed + MAX_EXECUTION_LAG >= head,
-            "execution of {} fell behind the head: head {head}, executed {executed}",
-            node_data.account_id
-        );
-    }
-    assert_caught_up_shards_applied(env);
-}
-
-/// Asserts that every node applied each shard it caught up for an epoch in every canonical block of
-/// that epoch after the epoch's first block, where spice syncs the shard, for the epochs its
-/// execution has moved past and garbage collection has not reached yet, and that there was at
-/// least one such shard to check.
-fn assert_caught_up_shards_applied(env: &TestLoopEnv) {
-    if !cfg!(feature = "protocol_feature_spice") {
-        return;
-    }
-    let mut num_checked = 0;
-    for idx in 0..env.node_datas.len() {
-        let node = env.node(idx);
-        let client = node.client();
-        let chain_store = client.chain.chain_store();
-        let executed = node.last_executed();
-        for height in chain_store.tail() + 1..=executed.height {
-            let Ok(block_hash) = chain_store.get_block_hash_by_height(height) else {
-                continue;
-            };
-            let header = chain_store.get_block_header(&block_hash).unwrap();
-            // The epoch data of a parent at the garbage collection tail can be gone already.
-            let Ok(is_epoch_start) =
-                client.epoch_manager.is_next_block_epoch_start(header.prev_hash())
-            else {
-                continue;
-            };
-            if is_epoch_start || header.epoch_id() == &executed.epoch_id {
-                continue;
-            }
-            let shard_layout = client.epoch_manager.get_shard_layout(header.epoch_id()).unwrap();
-            for shard_uid in shard_layout.shard_uids() {
-                if !client.shard_tracker.should_apply_chunk(
-                    ApplyChunksMode::OnlyCatchupShards,
-                    header.prev_hash(),
-                    shard_uid.shard_id(),
-                ) {
-                    continue;
-                }
-                num_checked += 1;
-                assert!(
-                    chain_store.get_chunk_extra(&block_hash, &shard_uid).is_ok(),
-                    "{} did not apply caught-up shard {} at height {height}",
-                    env.node_datas[idx].account_id,
-                    shard_uid.shard_id()
-                );
-            }
-        }
-    }
-    assert!(num_checked > 0, "no node caught up a shard in an epoch its execution moved past");
+    assert_caught_up_shards_applied(&env);
+    assert_certification_kept_up(&env);
 }

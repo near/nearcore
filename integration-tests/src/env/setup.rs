@@ -48,7 +48,9 @@ use near_primitives::network::PeerId;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, Balance, BlockHeightDelta, Gas, NumSeats};
 use near_primitives::validator_signer::EmptyValidatorSigner;
-use near_primitives::version::{PROTOCOL_VERSION, get_protocol_upgrade_schedule};
+use near_primitives::version::{
+    PROTOCOL_VERSION, get_protocol_upgrade_schedule_without_env_override,
+};
 use near_store::adapter::StoreAdapter;
 use near_store::genesis::initialize_genesis_state;
 use near_store::test_utils::create_test_store;
@@ -230,7 +232,7 @@ fn setup(
         resharding_sender.into_multi_sender(),
         block_notification_watch_sender,
         SpiceClientConfig {
-            chunk_executor_sender: noop().into_sender(),
+            chunk_executor_sender: noop().into_multi_sender(),
             spice_chunk_validator_sender: noop().into_sender(),
             spice_data_distributor_sender: noop().into_sender(),
             spice_core_writer_sender: noop().into_sender(),
@@ -479,7 +481,8 @@ pub fn setup_client_with_runtime(
     config.save_receipt_to_tx = save_receipt_to_tx;
     config.protocol_version_check = protocol_version_check;
     config.epoch_length = chain_genesis.epoch_length;
-    let protocol_upgrade_schedule = get_protocol_upgrade_schedule(&chain_genesis.chain_id);
+    let protocol_upgrade_schedule =
+        get_protocol_upgrade_schedule_without_env_override(&chain_genesis.chain_id);
     let multi_spawner = AsyncComputationMultiSpawner::default()
         .custom_apply_chunks(Arc::new(RayonAsyncComputationSpawner)); // Use rayon instead of the default thread pool
     // TestEnv bypasses chunk validation actors and handles chunk validation
