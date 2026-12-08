@@ -54,7 +54,7 @@ fn test_congestion_control_genesis_bootstrap() {
         .gc_num_epochs_to_keep(2)
         .build();
 
-    // Run until GC has removed the blocks of the first epochs.
+    // Run until GC has removed the blocks of the first epoch.
     env.node_runner(0).run_until(|node| node.tail() > epoch_length, Duration::seconds(30));
     for i in 0..clients.len() {
         check_genesis_congestion_info_in_store(&mut env.node_mut(i).client_actor().client);
