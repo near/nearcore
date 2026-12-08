@@ -35,7 +35,7 @@ fn check_bans_for_modified_block(
 ) {
     init_test_logger();
 
-    let mut env = TestLoopBuilder::new().validators(NUM_VALIDATORS, 0).epoch_length(100).build();
+    let mut env = TestLoopBuilder::new().validators(NUM_VALIDATORS, 0).build();
     let client_senders: HashMap<_, _> = env
         .node_datas
         .iter()
