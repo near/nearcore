@@ -371,7 +371,8 @@ the state header must have a <code>from_shard_id</code> whose shard index matche
 merkle path index.</p>
 <p>If the network moves past the sync hash's epoch, peers no longer serve its state
 parts. When the verified highest height is above
-<code>sync_hash_height + epoch_length + STALE_SYNC_HASH_THRESHOLD</code> (100), state sync
+<code>sync_hash_height + epoch_length + StateSyncConfig::stale_sync_hash_threshold</code>
+(100), state sync
 stops and the node returns to epoch sync.</p>
 <h5 id="state-sync-under-spice"><a class="header" href="#state-sync-under-spice">State sync under spice</a></h5>
 <p>Spice picks a different sync point and a different state to sync to.</p>

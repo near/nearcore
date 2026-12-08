@@ -775,7 +775,8 @@ to the label, such as the <code>itoa</code> crate.</p>
 <p><strong>Rationale:</strong> We've encountered issues caused by the runtime costs of
 incrementing metrics before. Avoid runtime costs of incrementing metrics too
 often.</p>
-<h3 id="testing"><a class="header" href="#testing">Testing</a></h3>
+<h2 id="testing"><a class="header" href="#testing">Testing</a></h2>
+<h3 id="do-not-read-metrics-in-tests"><a class="header" href="#do-not-read-metrics-in-tests">Do not read metrics in tests</a></h3>
 <p>Do not read metric values in tests. The need to assert on a metric often shows
 a design that is hard to test. Consider returning a more expressive value, such
 as an enum that says what the function did, or assert on stored data. If nothing
@@ -785,6 +786,29 @@ else shows the event, add a per-instance counter gated by
 increments from other tests in the same process, so its result depends on which
 tests ran before and alongside it. CI runs each test in its own process with
 nextest, but <code>cargo test</code> runs tests as threads of one process.</p>
+<h3 id="do-not-change-production-defaults-globally-for-tests"><a class="header" href="#do-not-change-production-defaults-globally-for-tests">Do not change production defaults globally for tests</a></h3>
+<p>Do not give a constant, default or setting a different value in test builds
+with <code>#[cfg(test)]</code>, <code>#[cfg(feature = &quot;test_features&quot;)]</code> or <code>cfg!(...)</code>. Make
+the value a function parameter or a config field with the production default,
+and let the test that needs another value set it.</p>
+<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>// GOOD
+pub struct RetryConfig {
+    pub max_retries: u32,
+}
+
+// BAD
+#[cfg(not(feature = &quot;test_features&quot;))]
+const MAX_RETRIES: u32 = 10;
+#[cfg(feature = &quot;test_features&quot;)]
+const MAX_RETRIES: u32 = 2;
+<span class="boring">}
+</span></code></pre></pre>
+<p><strong>Rationale:</strong> A per-build value changes behavior for every test in the build,
+not only for the test that needs it. Tests then run code that production does
+not run, and a test can depend on the value without saying so. A parameter or
+config field puts the value in the test that uses it.</p>
 
                     </main>
 
