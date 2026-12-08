@@ -208,6 +208,12 @@ impl ProtocolFeature {
 /// The protocol version of the genesis block on mainnet and testnet.
 pub const PROD_GENESIS_PROTOCOL_VERSION: ProtocolVersion = 29;
 
+/// The protocol version of the genesis block on pinet, a private chain.
+/// Its genesis block has protocol version 82 and we must maintain backwards
+/// compatibility when regenerating it on node startup, similar to the mainnet
+/// genesis at protocol 29.
+pub const PINET_GENESIS_PROTOCOL_VERSION: ProtocolVersion = 82;
+
 /// Minimum supported protocol version for the current binary
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = 85;
 
