@@ -25,3 +25,29 @@ test('zero assignments are not failures and malformed rows are unavailable', () 
     assert.equal(participationFindings(undefined), null);
     assert.equal(participationFindings([{}]), null);
 });
+
+test('invalid produced and expected counts are unknown, not zero', () => {
+    const valid = {
+        account_id: 'fixture.near',
+        num_produced_blocks: 2, num_expected_blocks: 2,
+        num_produced_chunks: 2, num_expected_chunks: 2,
+        num_produced_endorsements: 2, num_expected_endorsements: 2,
+    };
+    for (const value of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '2', null, NaN, Infinity]) {
+        for (const metric of ['blocks', 'chunks', 'endorsements']) {
+            for (const side of ['produced', 'expected']) {
+                const result = participationFindings([{
+                    ...valid,
+                    ['num_' + side + '_' + metric]: value,
+                }]);
+                assert.deepEqual(result, [{
+                    accountId: 'fixture.near',
+                    metric,
+                    status: 'unknown',
+                    produced: side === 'produced' ? null : 2,
+                    expected: side === 'expected' ? null : 2,
+                }]);
+            }
+        }
+    }
+});
