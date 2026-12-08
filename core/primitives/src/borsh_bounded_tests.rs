@@ -7,6 +7,7 @@ use crate::test_utils::{
 use crate::types::{AccountId, Balance, ShardId};
 use borsh::error::LimitExceeded;
 use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
+use near_crypto::{ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH, PublicKey, Signature};
 use ordered_float::NotNan;
 use std::fmt::Debug;
 
@@ -138,4 +139,71 @@ fn not_nan_rejects_nan_like_plain() {
     let err =
         assert_bounded_decode_matches_plain::<OneNotNan>(&f64::NAN.to_le_bytes()).unwrap_err();
     assert_eq!(err.to_string(), "For portability reasons we do not allow to deserialize NaNs.");
+}
+
+fn tagged(tag: u8, len: usize) -> Vec<u8> {
+    let mut bytes = vec![tag];
+    bytes.resize(len + 1, 0);
+    bytes
+}
+
+/// Valid encodings with zeroed key bytes, with the expected charge on top of the root.
+fn keys() -> [(Vec<u8>, usize); 3] {
+    [
+        (tagged(0, 32), 0),
+        (tagged(1, 64), 0),
+        (tagged(2, ML_DSA_65_PUBLIC_KEY_LENGTH), ML_DSA_65_PUBLIC_KEY_LENGTH),
+    ]
+}
+
+fn signatures() -> [(Vec<u8>, usize); 3] {
+    [
+        (tagged(0, 64), 0),
+        (tagged(1, 65), 0),
+        (tagged(2, ML_DSA_65_SIGNATURE_LENGTH), ML_DSA_65_SIGNATURE_LENGTH),
+    ]
+}
+
+#[test]
+fn keys_and_signatures_charge_only_ml_dsa_boxes() {
+    for (bytes, boxed) in keys() {
+        let key = assert_bounded_charge::<PublicKey>(&bytes, size_of::<PublicKey>() + boxed);
+        assert_eq!(key, PublicKey::try_from_slice(&bytes).unwrap());
+    }
+    for (bytes, boxed) in signatures() {
+        let signature = assert_bounded_charge::<Signature>(&bytes, size_of::<Signature>() + boxed);
+        assert_eq!(signature, Signature::try_from_slice(&bytes).unwrap());
+    }
+}
+
+#[test]
+fn keys_and_signatures_match_plain_on_corruptions() {
+    for (bytes, _) in keys() {
+        assert_bounded_decode_matches_plain_on_corruptions::<PublicKey>(&bytes);
+    }
+    for (bytes, _) in signatures() {
+        assert_bounded_decode_matches_plain_on_corruptions::<Signature>(&bytes);
+    }
+}
+
+#[test]
+fn key_and_signature_bad_tags_match_plain() {
+    for bytes in [tagged(3, 32), tagged(4, 32), tagged(255, 32)] {
+        assert_plain_error_within_limit::<PublicKey>(&bytes, size_of::<PublicKey>());
+    }
+    let mut ed25519_high_bit = tagged(0, 64);
+    *ed25519_high_bit.last_mut().unwrap() = 0xFF;
+    for bytes in [tagged(3, 64), tagged(255, 64), ed25519_high_bit] {
+        assert_plain_error_within_limit::<Signature>(&bytes, size_of::<Signature>());
+    }
+}
+
+#[test]
+fn ml_dsa_box_is_charged_before_its_bytes_are_read() {
+    let exceeded =
+        limit_exceeded::<PublicKey>(&[2], size_of::<PublicKey>() + ML_DSA_65_PUBLIC_KEY_LENGTH - 1);
+    assert_eq!(exceeded.requested, ML_DSA_65_PUBLIC_KEY_LENGTH);
+    let exceeded =
+        limit_exceeded::<Signature>(&[2], size_of::<Signature>() + ML_DSA_65_SIGNATURE_LENGTH - 1);
+    assert_eq!(exceeded.requested, ML_DSA_65_SIGNATURE_LENGTH);
 }
