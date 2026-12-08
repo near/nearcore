@@ -2,7 +2,7 @@
 //! Runs in a loop until the cloud head catches up with the hot final head.
 use futures::FutureExt;
 use near_async::futures::FutureSpawner;
-use near_async::time::Clock;
+use near_async::time::{Clock, Instant};
 use near_chain::state_sync::derive_epoch_sync_hash;
 use near_chain::types::Tip;
 use near_chain_configs::{CloudArchivalWriterConfig, InterruptHandle};
@@ -32,6 +32,15 @@ enum InitializationAttempt {
     WaitingForGenesis,
     /// Initialization failed.
     Error(CloudArchivalInitializationError),
+}
+
+/// How often the writer logs its progress.
+const PROGRESS_LOG_PERIOD: Duration = Duration::minutes(1);
+
+/// Batches the writer archived since it last logged its progress.
+struct ArchivingProgress {
+    since: Instant,
+    batches_archived: u64,
 }
 
 /// Outcome of a single archiving attempt.
@@ -226,6 +235,7 @@ impl CloudArchivalWriter {
 
     async fn cloud_archival_loop(self) {
         let mut initialized = false;
+        let mut progress = ArchivingProgress { since: self.clock.now(), batches_archived: 0 };
         while !self.handle.0.is_cancelled() {
             let sleep_duration = if !initialized {
                 match self.try_initialize().await {
@@ -244,7 +254,15 @@ impl CloudArchivalWriter {
                     }
                 }
             } else {
-                match self.try_archive_data().await {
+                let outcome = self.try_archive_data().await;
+                if matches!(
+                    outcome,
+                    Ok(CloudArchivingOutcome::Recent { .. } | CloudArchivingOutcome::Old { .. })
+                ) {
+                    progress.batches_archived += 1;
+                }
+                self.maybe_log_progress(&mut progress);
+                match outcome {
                     // The delay protects the head objects, so a batch that wrote
                     // none needs none.
                     Ok(CloudArchivingOutcome::Old { cloud_head_written: false, .. }) => {
@@ -257,6 +275,28 @@ impl CloudArchivalWriter {
             self.clock.sleep(sleep_duration).await;
         }
         tracing::debug!(target: "cloud_archival", "stopping the cloud archival loop");
+    }
+
+    /// Logs how far the archive is once every `PROGRESS_LOG_PERIOD`, since each batch is
+    /// logged at trace level only.
+    fn maybe_log_progress(&self, progress: &mut ArchivingProgress) {
+        let now = self.clock.now();
+        if now - progress.since < PROGRESS_LOG_PERIOD {
+            return;
+        }
+        let Some(cloud_head) = self.hot_store.cloud_archival_store().writer_min_head() else {
+            return;
+        };
+        let hot_final_height = self.get_hot_final_head_height();
+        tracing::info!(
+            target: "cloud_archival",
+            cloud_head,
+            hot_final_height,
+            behind = hot_final_height.saturating_sub(cloud_head),
+            batches_archived = progress.batches_archived,
+            "archiving progress"
+        );
+        *progress = ArchivingProgress { since: now, batches_archived: 0 };
     }
 
     /// Checks if the node is ready, then initializes the cloud archive writer.
