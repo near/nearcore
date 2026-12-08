@@ -38,9 +38,6 @@ impl Node for ProcessNode {
     fn start(&mut self) {
         match self.state {
             ProcessNodeState::Stopped => {
-                unsafe {
-                    std::env::set_var("ADVERSARY_CONSENT", "1");
-                }
                 let child =
                     self.get_start_node_command().spawn().expect("start node command failed");
                 self.state = ProcessNodeState::Running(child);

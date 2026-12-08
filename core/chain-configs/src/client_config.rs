@@ -380,7 +380,7 @@ impl SyncConcurrency {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct StateSyncConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -396,6 +396,34 @@ pub struct StateSyncConfig {
     /// Zstd compression level for state parts.
     #[serde(default = "default_state_parts_compression_level")]
     pub parts_compression_lvl: i32,
+    /// A syncing node restarts from epoch sync when a verified height is more than
+    /// `epoch_length + stale_sync_hash_threshold` blocks above its sync hash.
+    /// Not read from `config.json`: only tests change it.
+    #[serde(skip, default = "default_stale_sync_hash_threshold")]
+    pub stale_sync_hash_threshold: BlockHeightDelta,
+}
+
+impl Default for StateSyncConfig {
+    fn default() -> Self {
+        Self {
+            dump: None,
+            sync: SyncConfig::default(),
+            concurrency: SyncConcurrency::default(),
+            // The value the derived `Default` gave; nodes without a `state_sync` section use it.
+            parts_compression_lvl: 0,
+            stale_sync_hash_threshold: default_stale_sync_hash_threshold(),
+        }
+    }
+}
+
+/// Must be large enough to account for epoch stretching due to missing blocks
+/// and finality delays. Epoch boundaries require `last_finalized_height + 3
+/// >= estimated_next_epoch_start`, so with sparse block production, epochs
+/// can extend beyond epoch_length. A 100-block threshold is safe because a
+/// false positive would require 100+ blocks without finality, a catastrophic
+/// consensus failure, not normal missing blocks.
+fn default_stale_sync_hash_threshold() -> BlockHeightDelta {
+    100
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]

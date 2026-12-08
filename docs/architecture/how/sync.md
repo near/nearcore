@@ -273,7 +273,8 @@ merkle path index.
 
 If the network moves past the sync hash's epoch, peers no longer serve its state
 parts. When the verified highest height is above
-`sync_hash_height + epoch_length + STALE_SYNC_HASH_THRESHOLD` (100), state sync
+`sync_hash_height + epoch_length + StateSyncConfig::stale_sync_hash_threshold`
+(100), state sync
 stops and the node returns to epoch sync.
 
 ##### State sync under spice
