@@ -585,10 +585,11 @@ impl RunCmd {
                 UpdatableConfigLoader::new(updatable_configs.clone(), tx_config_update);
             let config_updater = ConfigUpdater::new(rx_config_update);
 
+            let actor_system = ActorSystem::new();
             let start_result = nearcore::start_with_config_and_synchronization(
                 home_dir,
                 near_config,
-                ActorSystem::new(),
+                actor_system.clone(),
                 Some(tx_crash),
                 Some(config_updater),
             )
@@ -626,7 +627,7 @@ impl RunCmd {
                 handle.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             resharding_handle.0.stop();
-            near_async::shutdown_all_actors();
+            actor_system.stop();
             // Disable the subscriber to properly shutdown the tracer.
             near_o11y::reload(Some("error"), None, Some("off"), None).unwrap();
 
