@@ -1,4 +1,4 @@
-use super::DataId;
+use super::RequestedId;
 use near_primitives::types::AccountId;
 use std::collections::BTreeSet;
 use strum::IntoStaticStr;
@@ -43,21 +43,21 @@ impl Requester {
 /// One item of a checked data request.
 #[derive(Debug)]
 pub(crate) struct RequestedItem {
-    id: DataId,
+    id: RequestedId,
     /// Never empty.
     ordinals: BTreeSet<u64>,
 }
 
 impl RequestedItem {
     /// The item asking for `ordinals` of `id`, or `None` if `ordinals` is empty.
-    pub(crate) fn new(id: DataId, ordinals: BTreeSet<u64>) -> Option<Self> {
+    pub(crate) fn new(id: RequestedId, ordinals: BTreeSet<u64>) -> Option<Self> {
         if ordinals.is_empty() {
             return None;
         }
         Some(Self { id, ordinals })
     }
 
-    pub(crate) fn id(&self) -> &DataId {
+    pub(crate) fn id(&self) -> &RequestedId {
         &self.id
     }
 

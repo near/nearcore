@@ -22,8 +22,10 @@ fn an_encoded_length_over_its_kinds_cap_is_rejected_for_a_tracked_item_and_an_or
     assert!(manager.is_tracking(&tracked));
     let unknown_block = hash(b"unknown block");
     let orphan_proof = DataId::receipt_proof(unknown_block, ShardId::new(0), ShardId::new(1));
-    let orphan_witness =
-        DataId::Witness(SpiceChunkId { block_hash: unknown_block, shard_id: ShardId::new(0) });
+    let orphan_witness = DataId::Coded(CodedId::Witness(SpiceChunkId {
+        block_hash: unknown_block,
+        shard_id: ShardId::new(0),
+    }));
     let cases = [
         (&tracked, receipt_proof::MAX_ENCODED_LENGTH),
         (&orphan_proof, receipt_proof::MAX_ENCODED_LENGTH),
@@ -50,7 +52,10 @@ fn an_encoded_length_at_its_kinds_cap_is_accepted() {
             receipt_proof::MAX_ENCODED_LENGTH,
         ),
         (
-            DataId::Witness(SpiceChunkId { block_hash: unknown_block, shard_id: ShardId::new(0) }),
+            DataId::Coded(CodedId::Witness(SpiceChunkId {
+                block_hash: unknown_block,
+                shard_id: ShardId::new(0),
+            })),
             witness::MAX_ENCODED_LENGTH,
         ),
     ];

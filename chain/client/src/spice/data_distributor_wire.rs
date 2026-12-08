@@ -2,9 +2,9 @@
 //! messages and converts between wire types and the data manager's types.
 
 use crate::spice::data_manager::{
-    ContractAccesses, DataId, MAX_MERKLE_PROOF_ITEMS, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS,
-    MAX_REQUESTED_WITNESSES, ReceiptProofId, ReceivedData, RequestedItem, Requester,
-    max_encoded_length,
+    CodedId, ContractAccesses, MAX_MERKLE_PROOF_ITEMS, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS,
+    MAX_REQUESTED_WITNESSES, ReceiptProofId, ReceivedData, RequestedId, RequestedItem, Requester,
+    max_coded_length,
 };
 use near_chain::Error;
 use near_crypto::PublicKey;
@@ -13,7 +13,8 @@ use near_primitives::errors::EpochError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
-    SpiceDataIdentifier, SpicePartialData, SpiceVerifiedPartialData,
+    SpiceCodedDataIdentifier, SpiceDataBody, SpiceDataIdentifier, SpicePartialData,
+    SpiceVerifiedPartialData, VerifyPartialDataError,
 };
 use near_primitives::stateless_validation::contract_distribution::{
     MAX_CONTRACTS_PER_REQUEST, SpiceChunkContractAccesses,
@@ -162,9 +163,15 @@ impl WireVerifier {
         if keys.is_empty() {
             return Err(Rejected::UnknownSender.into());
         }
-        let SpiceVerifiedPartialData { id, commitment, parts, sender } =
-            data.into_verified(&keys).ok_or(Rejected::InvalidSignature)?;
-        Ok(Authenticated { sender, payload: ReceivedData { id: data_id(&id), commitment, parts } })
+        let verified = data.into_verified(&keys).map_err(|err| match err {
+            VerifyPartialDataError::InvalidSignature => Rejected::InvalidSignature,
+        })?;
+        let SpiceVerifiedPartialData::Coded(verified) = verified;
+        let (id, commitment, parts, sender) = verified.into_parts();
+        Ok(Authenticated {
+            sender,
+            payload: ReceivedData::Coded { id: CodedId::from(&id), commitment, parts },
+        })
     }
 
     /// The accesses `accesses` lists, if within the size bound and signed by its sender.
@@ -212,7 +219,7 @@ impl WireVerifier {
         let items = wants
             .into_iter()
             .map(|(id, ordinals)| {
-                RequestedItem::new(data_id(&id), ordinals)
+                RequestedItem::new(requested_id(&id), ordinals)
                     .expect("check_limits rejects entries without ordinals")
             })
             .collect();
@@ -224,11 +231,13 @@ impl WireVerifier {
 /// [`MAX_REQUESTED_PARTS`], proofs no taller than [`MAX_MERKLE_PROOF_ITEMS`], and an encoded
 /// length within the kind's cap.
 fn within_size_bounds(data: &SpicePartialData) -> bool {
-    let parts = data.parts();
+    let (SpiceDataIdentifier::Coded(id), SpiceDataBody::Coded { commitment, parts }) =
+        (data.id(), data.body());
+    let max_length = max_coded_length(&CodedId::from(id));
     !parts.is_empty()
         && parts.len() <= MAX_REQUESTED_PARTS
         && parts.iter().all(|part| part.merkle_proof.len() <= MAX_MERKLE_PROOF_ITEMS)
-        && data.commitment().encoded_length <= max_encoded_length(&data_id(data.id()))
+        && commitment.encoded_length <= max_length
 }
 
 /// Whether `wants` is within the limits documented on [`CheckedDataRequest`].
@@ -239,8 +248,12 @@ fn check_limits(wants: &BTreeMap<SpiceDataIdentifier, BTreeSet<u64>>) -> Result<
     if wants.len() > MAX_REQUESTED_DATA_IDS {
         return Err(Rejected::TooManyEntries);
     }
-    let witnesses =
-        wants.keys().filter(|id| matches!(id, SpiceDataIdentifier::Witness { .. })).count();
+    let witnesses = wants
+        .keys()
+        .filter(|id| {
+            matches!(id, SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::Witness { .. }))
+        })
+        .count();
     if witnesses > MAX_REQUESTED_WITNESSES {
         return Err(Rejected::TooManyWitnesses);
     }
@@ -253,27 +266,42 @@ fn check_limits(wants: &BTreeMap<SpiceDataIdentifier, BTreeSet<u64>>) -> Result<
     Ok(())
 }
 
-pub(crate) fn wire_id(id: &DataId) -> SpiceDataIdentifier {
+pub(crate) fn wire_id(id: &RequestedId) -> SpiceDataIdentifier {
     match id {
-        DataId::ReceiptProof(id) => SpiceDataIdentifier::ReceiptProof {
-            block_hash: id.source.block_hash,
-            from_shard_id: id.source.shard_id,
-            to_shard_id: id.to_shard,
-        },
-        DataId::Witness(chunk_id) => SpiceDataIdentifier::Witness {
-            block_hash: chunk_id.block_hash,
-            shard_id: chunk_id.shard_id,
-        },
+        RequestedId::Coded(id) => SpiceDataIdentifier::Coded(id.into()),
     }
 }
 
-pub(crate) fn data_id(id: &SpiceDataIdentifier) -> DataId {
+pub(crate) fn requested_id(id: &SpiceDataIdentifier) -> RequestedId {
     match id {
-        SpiceDataIdentifier::ReceiptProof { block_hash, from_shard_id, to_shard_id } => {
-            DataId::ReceiptProof(ReceiptProofId::new(*block_hash, *from_shard_id, *to_shard_id))
+        SpiceDataIdentifier::Coded(id) => RequestedId::Coded(id.into()),
+    }
+}
+
+impl From<&CodedId> for SpiceCodedDataIdentifier {
+    fn from(id: &CodedId) -> Self {
+        match id {
+            CodedId::ReceiptProof(id) => Self::ReceiptProof {
+                block_hash: id.source.block_hash,
+                from_shard_id: id.source.shard_id,
+                to_shard_id: id.to_shard,
+            },
+            CodedId::Witness(chunk_id) => {
+                Self::Witness { block_hash: chunk_id.block_hash, shard_id: chunk_id.shard_id }
+            }
         }
-        SpiceDataIdentifier::Witness { block_hash, shard_id } => {
-            DataId::Witness(SpiceChunkId { block_hash: *block_hash, shard_id: *shard_id })
+    }
+}
+
+impl From<&SpiceCodedDataIdentifier> for CodedId {
+    fn from(id: &SpiceCodedDataIdentifier) -> Self {
+        match id {
+            SpiceCodedDataIdentifier::ReceiptProof { block_hash, from_shard_id, to_shard_id } => {
+                Self::ReceiptProof(ReceiptProofId::new(*block_hash, *from_shard_id, *to_shard_id))
+            }
+            SpiceCodedDataIdentifier::Witness { block_hash, shard_id } => {
+                Self::Witness(SpiceChunkId { block_hash: *block_hash, shard_id: *shard_id })
+            }
         }
     }
 }

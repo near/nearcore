@@ -16,13 +16,13 @@ mod serve_cap;
 
 use crate::spice::data_distributor_wire::Authenticated;
 use crate::spice::produces_shard_in;
-pub(crate) use data_id::Decoded;
-pub use data_id::{DataId, ReceiptProofId};
+pub use data_id::{CodedId, DataId, ReceiptProofId};
+pub(crate) use data_id::{Decoded, RequestedId};
 pub(crate) use encode::{EncodedData, EncodedLengthTooLarge, encode};
 use heights::{ChainHeights, ExpiredHeights, LowestNeededHeights};
 use item::VerifiedCodedPart;
 pub(crate) use item::{AssembledDataError, SpiceData};
-use item::{FetchItem, PartInsertResult};
+use item::{CodedItem, PartInsertResult};
 use items::Items;
 use near_async::time::Instant;
 use near_chain::{Block, Error};
@@ -131,21 +131,21 @@ pub(crate) enum ContractAccessesOutcome {
     NotWanted,
 }
 
-/// The producers of `id` in the epoch of `epoch_info` and `shard_layout`, in the parts' encoding
-/// order. Fetching and serving both take part ordinals from this list.
+/// The producers of `chunk` in the epoch of `epoch_info` and `shard_layout`, in the parts'
+/// encoding order. Fetching and serving both take part ordinals from this list.
 fn producers_in_epoch(
     epoch_info: &EpochInfo,
     shard_layout: &ShardLayout,
-    id: &DataId,
+    chunk: &SpiceChunkId,
 ) -> Result<Vec<AccountId>, Error> {
-    Ok(epoch_chunk_producers_for_shard(epoch_info, shard_layout, id.producing_chunk().shard_id)?)
+    Ok(epoch_chunk_producers_for_shard(epoch_info, shard_layout, chunk.shard_id)?)
 }
 
-/// The largest encoded length a commitment for `id` may claim.
-pub(crate) fn max_encoded_length(id: &DataId) -> u64 {
+/// The largest encoded length a commitment for the coded `id` may claim.
+pub(crate) fn max_coded_length(id: &CodedId) -> u64 {
     match id {
-        DataId::ReceiptProof(_) => receipt_proof::MAX_ENCODED_LENGTH,
-        DataId::Witness(_) => witness::MAX_ENCODED_LENGTH,
+        CodedId::ReceiptProof(_) => receipt_proof::MAX_ENCODED_LENGTH,
+        CodedId::Witness(_) => witness::MAX_ENCODED_LENGTH,
     }
 }
 
@@ -162,7 +162,7 @@ pub(crate) struct ProcessedBlockOutput {
 /// A message parked while its block was unknown: its kind and what it was for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParkedMessage {
-    Parts(DataId),
+    Parts(CodedId),
     ContractAccesses(SpiceChunkId),
 }
 
@@ -261,7 +261,7 @@ impl SpiceDataManager {
     }
 
     /// The ids of every data kind pushed to this node from `block`.
-    fn needed_items(&self, block: &BlockHeader) -> Result<Vec<DataId>, Error> {
+    fn needed_items(&self, block: &BlockHeader) -> Result<Vec<CodedId>, Error> {
         let epoch_manager = self.epoch_manager.as_ref();
         let me = self.me();
         let mut ids =
@@ -271,30 +271,30 @@ impl SpiceDataManager {
     }
 
     /// Whether `id` is pushed to this node.
-    fn is_pushed_to_me(&self, id: &DataId) -> Result<bool, Error> {
+    fn is_pushed_to_me(&self, id: &CodedId) -> Result<bool, Error> {
         let me = self.me();
         match id {
-            DataId::ReceiptProof(id) => {
+            CodedId::ReceiptProof(id) => {
                 receipt_proof::is_pushed_to(self.epoch_manager.as_ref(), me.as_ref(), id)
             }
-            DataId::Witness(_) => Ok(witness::is_pushed_to(me.as_ref())),
+            CodedId::Witness(_) => Ok(witness::is_pushed_to(me.as_ref())),
         }
     }
 
     /// Whether the item is completed as far as data distribution is concerned.
-    fn is_done(&self, id: &DataId) -> bool {
+    fn is_done(&self, id: &CodedId) -> bool {
         let store = self.chain_store.store();
         match id {
-            DataId::ReceiptProof(id) => receipt_proof::is_done(&store, &id.source, id.to_shard),
-            DataId::Witness(chunk_id) => witness::is_done(&store, self.me().as_ref(), chunk_id),
+            CodedId::ReceiptProof(id) => receipt_proof::is_done(&store, &id.source, id.to_shard),
+            CodedId::Witness(chunk_id) => witness::is_done(&store, self.me().as_ref(), chunk_id),
         }
     }
 
     /// Whether this node may start tracking the untracked `id` of a processed block.
-    fn may_still_be_tracked(&self, id: &DataId) -> Result<bool, Error> {
+    fn may_still_be_tracked(&self, id: &CodedId) -> Result<bool, Error> {
         match id {
-            DataId::ReceiptProof(_) => Ok(receipt_proof::may_still_be_tracked()),
-            DataId::Witness(chunk_id) => witness::may_still_be_tracked(
+            CodedId::ReceiptProof(_) => Ok(receipt_proof::may_still_be_tracked()),
+            CodedId::Witness(chunk_id) => witness::may_still_be_tracked(
                 &self.chain_store,
                 self.epoch_manager.as_ref(),
                 &self.shard_tracker,
@@ -327,10 +327,10 @@ impl SpiceDataManager {
     /// Opens the items `block` makes pullable, tracking the witnesses this node may still track,
     /// and marks done the witnesses of the chunks it certifies, dropping the parts parked for
     /// them. Returns the witnesses it started tracking.
-    fn apply_core_statements(&mut self, block: &Block) -> Result<Vec<DataId>, Error> {
+    fn apply_core_statements(&mut self, block: &Block) -> Result<Vec<CodedId>, Error> {
         let opened = self.mark_pullable_by(block)?;
         for id in witness::certified_by(block) {
-            self.mark_done(&id);
+            self.mark_done(&DataId::Coded(id.clone()));
             self.orphans.take(&id);
         }
         Ok(opened)
@@ -338,7 +338,7 @@ impl SpiceDataManager {
 
     /// Starts tracking each of `ids`, pushed to this node from `block`, that it doesn't already have
     /// or track.
-    fn track_pushed(&mut self, block: &BlockHeader, ids: Vec<DataId>) -> Result<(), Error> {
+    fn track_pushed(&mut self, block: &BlockHeader, ids: Vec<CodedId>) -> Result<(), Error> {
         let height = block.height();
         if self.is_fork_at_or_below_final_head(block)? {
             return Ok(());
@@ -346,12 +346,15 @@ impl SpiceDataManager {
         let new_items = ids
             .into_iter()
             .filter(|id| {
-                !self.heights.expired(id, height) && !self.items.contains(id) && !self.is_done(id)
+                let data_id = DataId::Coded(id.clone());
+                !self.heights.expired(&data_id, height)
+                    && !self.items.contains(&data_id)
+                    && !self.is_done(id)
             })
-            .map(|id| Ok((self.new_item(block, &id)?, id)))
+            .map(|id| self.new_item(block, id))
             .collect::<Result<Vec<_>, Error>>()?;
-        for (item, id) in new_items {
-            self.items.insert_push(id, item);
+        for item in new_items {
+            self.items.insert_push(item);
         }
         Ok(())
     }
@@ -364,11 +367,11 @@ impl SpiceDataManager {
     }
 
     /// A new item for `id` from `block`.
-    fn new_item(&self, block: &BlockHeader, id: &DataId) -> Result<FetchItem, Error> {
+    fn new_item(&self, block: &BlockHeader, id: CodedId) -> Result<CodedItem, Error> {
         let epoch_info = self.epoch_manager.get_epoch_info(block.epoch_id())?;
         let shard_layout = self.epoch_manager.get_shard_layout(block.epoch_id())?;
-        let producers = producers_in_epoch(&epoch_info, &shard_layout, id)?;
-        Ok(FetchItem::new(block.height(), producers))
+        let producers = producers_in_epoch(&epoch_info, &shard_layout, id.producing_chunk())?;
+        Ok(CodedItem::new(id, block.height(), producers))
     }
 
     /// Applies a change in the receipt proofs into `to_shard` the chunk executor needs, and stops
@@ -382,8 +385,8 @@ impl SpiceDataManager {
         match change {
             NeedChange::Needed(sources) => {
                 for source in sources {
-                    let id = DataId::ReceiptProof(ReceiptProofId { source, to_shard });
-                    if let Err(err) = self.track_missing_item(&id) {
+                    let id = ReceiptProofId { source, to_shard };
+                    if let Err(err) = self.track_missing_receipt_proof(&id) {
                         tracing::error!(target: "spice_data_distribution", ?err, ?id, "failed to track a receipt proof the chunk executor misses");
                     }
                 }
@@ -436,22 +439,24 @@ impl SpiceDataManager {
         }
     }
 
-    /// Tracks `id`, which the chunk executor misses, unless it is tracked or done, and makes it
-    /// pullable. An item pushed to this node is skipped below its kind's lowest needed height,
-    /// where it expires.
-    fn track_missing_item(&mut self, id: &DataId) -> Result<(), Error> {
-        if self.items.contains(id) || self.is_done(id) {
+    /// Tracks the receipt proof `id`, which the chunk executor misses, unless it is tracked or
+    /// done, and makes it pullable. A proof pushed to this node is skipped below the kind's lowest
+    /// needed height, where it expires.
+    fn track_missing_receipt_proof(&mut self, id: &ReceiptProofId) -> Result<(), Error> {
+        let coded_id = CodedId::ReceiptProof(id.clone());
+        let data_id = DataId::Coded(coded_id.clone());
+        if self.items.contains(&data_id) || self.is_done(&coded_id) {
             return Ok(());
         }
-        let block = self.chain_store.get_block_header(id.block_hash())?;
+        let block = self.chain_store.get_block_header(&id.source.block_hash)?;
         if self.is_fork_at_or_below_final_head(&block)? {
             return Ok(());
         }
-        let pushed = self.is_pushed_to_me(id)?;
-        if pushed && self.heights.expired(id, block.height()) {
+        let pushed = self.is_pushed_to_me(&coded_id)?;
+        if pushed && self.heights.expired(&data_id, block.height()) {
             return Ok(());
         }
-        let source = id.producing_chunk();
+        let source = &id.source;
         debug_assert!(
             !block.is_spice()
                 || self.chain_store.store().exists(
@@ -460,29 +465,30 @@ impl SpiceDataManager {
                 ),
             "the chunk executor misses only receipt proofs from certified chunks",
         );
-        let item = self.new_item(&block, id)?;
+        let item = self.new_item(&block, coded_id)?;
         if pushed {
-            self.items.insert_push(id.clone(), item);
+            self.items.insert_push(item);
         } else {
-            self.items.insert_pull_only(id.clone(), item);
+            self.items.insert_pull_only(item);
         }
-        self.items.mark_pullable(id);
+        self.items.mark_pullable(&data_id);
         Ok(())
     }
 
     /// Opens to pulling the items `block` makes pullable, first tracking the untracked witnesses
     /// this node may still track. Returns the witnesses it started tracking.
-    fn mark_pullable_by(&mut self, block: &Block) -> Result<Vec<DataId>, Error> {
+    fn mark_pullable_by(&mut self, block: &Block) -> Result<Vec<CodedId>, Error> {
         let epoch_manager = self.epoch_manager.as_ref();
         let mut ids = receipt_proof::made_pullable_by(&self.chain_store, epoch_manager, block)?;
         let mut opened = Vec::new();
         if let Some(me) = &self.me() {
             let witnesses = witness::made_pullable_by(&self.chain_store, epoch_manager, me, block)?;
             for id in &witnesses {
-                if !self.items.contains(id) && self.may_still_be_tracked(id)? {
+                let data_id = DataId::Coded(id.clone());
+                if !self.items.contains(&data_id) && self.may_still_be_tracked(id)? {
                     let header = self.chain_store.get_block_header(id.block_hash())?;
                     self.track_pushed(&header, vec![id.clone()])?;
-                    if self.items.contains(id) {
+                    if self.items.contains(&data_id) {
                         opened.push(id.clone());
                     }
                 }
@@ -490,6 +496,7 @@ impl SpiceDataManager {
             ids.extend(witnesses);
         }
         for id in ids {
+            let id = DataId::Coded(id);
             if !self.items.is_marked_done(&id) {
                 self.items.mark_pullable(&id);
             }
@@ -587,8 +594,8 @@ impl SpiceDataManager {
         &mut self,
         data: Authenticated<ReceivedData>,
     ) -> Result<PartsOutcome, SenderFault> {
-        let (sender, ReceivedData { id, commitment, parts }) = data.into_parts();
-        let Some(item) = self.items.get(&id) else {
+        let (sender, ReceivedData::Coded { id, commitment, parts }) = data.into_parts();
+        let Some(item) = self.items.coded(&id) else {
             return self.handle_untracked_item(id, sender, commitment, parts);
         };
         let producer_index = item.producer_index(&sender).ok_or(SenderFault::NotAProducer)?;
@@ -598,12 +605,14 @@ impl SpiceDataManager {
     /// Adds the parts the producer at `producer_index` signed to the tracked item `id`.
     fn add_parts(
         &mut self,
-        id: &DataId,
+        coded_id: &CodedId,
         producer_index: usize,
         commitment: &SpiceDataCommitment,
         parts: Vec<SpiceDataPart>,
     ) -> Result<PartsOutcome, SenderFault> {
-        let item = self.items.get_mut(id).expect("parts are added only to a tracked item");
+        let id = &DataId::Coded(coded_id.clone());
+        let item = self.items.coded_mut(coded_id);
+        let item = item.expect("parts are added only to a tracked coded item");
         let total_parts = item.producers.len();
         if parts.len() > total_parts {
             return Err(SenderFault::TooManyParts);
@@ -625,7 +634,7 @@ impl SpiceDataManager {
         self.pulls.record_answer(id, &item.producers[producer_index].account_id);
         let encoder = self.encoders.entry(total_parts);
         for part in verified {
-            match item.insert_part(&encoder, id, producer_index, part) {
+            match item.insert_part(&encoder, producer_index, part) {
                 PartInsertResult::Decoded(data) => {
                     self.delivered_items.insert(id.clone(), None);
                     return Ok(PartsOutcome::Decoded(data));
@@ -652,10 +661,14 @@ impl SpiceDataManager {
             return;
         }
         let expired_receipt_proofs = receipt_proofs.into_iter().flat_map(|heights| {
-            self.items.push_ids_in(heights).filter(|id| matches!(id, DataId::ReceiptProof(_)))
+            self.items
+                .push_ids_in(heights)
+                .filter(|id| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))))
         });
         let expired_witnesses = witnesses.clone().into_iter().flat_map(|heights| {
-            self.items.push_ids_in(heights).filter(|id| matches!(id, DataId::Witness(_)))
+            self.items
+                .push_ids_in(heights)
+                .filter(|id| matches!(id, DataId::Coded(CodedId::Witness(_))))
         });
         let expired: Vec<DataId> =
             expired_receipt_proofs.chain(expired_witnesses).cloned().collect();
@@ -682,7 +695,7 @@ impl SpiceDataManager {
         let mut removed: Vec<DataId> = self
             .items
             .done_ids_in(..=final_height)
-            .filter(|id| matches!(id, DataId::ReceiptProof(_)))
+            .filter(|id| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))))
             .cloned()
             .collect();
         for height in self.items.heights_in((from, Bound::Included(final_height))) {
@@ -696,7 +709,10 @@ impl SpiceDataManager {
             removed.extend(
                 self.items
                     .ids_in(height..=height)
-                    .filter(|(_, id)| Some(*id.block_hash()) != canonical)
+                    .filter(|(_, id)| {
+                        let DataId::Coded(id) = id;
+                        Some(*id.block_hash()) != canonical
+                    })
                     .map(|(_, id)| id.clone()),
             );
         }
@@ -716,8 +732,12 @@ impl SpiceDataManager {
 
     /// Marks the delivered items that are done, and stops pulling them.
     fn handle_done_items(&mut self) {
-        let done: Vec<DataId> =
-            self.delivered_items.keys().filter(|id| self.is_done(id)).cloned().collect();
+        let done: Vec<DataId> = self
+            .delivered_items
+            .keys()
+            .filter(|id| matches!(id, DataId::Coded(id) if self.is_done(id)))
+            .cloned()
+            .collect();
         for id in done {
             self.mark_done(&id);
         }

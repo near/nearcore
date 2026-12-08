@@ -23,7 +23,8 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataIdentifier, testonly_create_spice_partial_data,
+    SpiceCodedDataIdentifier, SpiceDataBody, SpiceDataCommitment, SpiceDataIdentifier,
+    testonly_create_spice_partial_data,
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::state::PartialState;
@@ -270,16 +271,21 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
         RecvMessagePermit::none(),
     ));
 
-    let data_id = SpiceDataIdentifier::Witness { block_hash: *block.hash(), shard_id };
+    let data_id = SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::Witness {
+        block_hash: *block.hash(),
+        shard_id,
+    });
     node_data.spice_data_distributor_sender.send(SpiceIncomingPartialData {
         data: testonly_create_spice_partial_data(
             data_id.clone(),
-            SpiceDataCommitment {
-                hash: CryptoHash::default(),
-                root: CryptoHash::default(),
-                encoded_length: 0,
+            SpiceDataBody::Coded {
+                commitment: SpiceDataCommitment {
+                    hash: CryptoHash::default(),
+                    root: CryptoHash::default(),
+                    encoded_length: 0,
+                },
+                parts: vec![],
             },
-            vec![],
             Default::default(),
             requester,
         ),

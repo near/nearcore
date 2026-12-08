@@ -15,7 +15,8 @@ use near_network::types::{NetworkRequests, NetworkResponses};
 use near_primitives::hash::hash;
 use near_primitives::merkle::compute_root_from_path_and_item;
 use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataIdentifier, SpicePartialData,
+    SpiceCodedDataIdentifier, SpiceDataBody, SpiceDataCommitment, SpiceDataIdentifier,
+    SpicePartialData,
 };
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, SpiceChunkId};
@@ -69,8 +70,10 @@ pub enum SpiceDataKind {
 impl SpiceDataKind {
     fn of(id: &SpiceDataIdentifier) -> Self {
         match id {
-            SpiceDataIdentifier::Witness { .. } => Self::Witness,
-            SpiceDataIdentifier::ReceiptProof { .. } => Self::ReceiptProof,
+            SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::Witness { .. }) => Self::Witness,
+            SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::ReceiptProof { .. }) => {
+                Self::ReceiptProof
+            }
         }
     }
 }
@@ -261,14 +264,11 @@ fn install_spice_partial_data_fault_handler(
 // testing once the receiver verifies every part before inserting any.
 fn with_corrupted_part(data: &SpicePartialData) -> SpicePartialData {
     let signer = create_test_signer(data.sender().as_str());
-    let mut verified = data
-        .clone()
-        .into_verified(&[signer.public_key()])
-        .expect("test-loop nodes sign with create_test_signer keys");
-    let part = verified.parts.first_mut().expect("pushed data carries a part");
+    let SpiceDataBody::Coded { commitment, mut parts } = data.body().clone();
+    let part = parts.first_mut().expect("pushed data carries a part");
     let byte = part.part.first_mut().expect("part is not empty");
     *byte ^= 1;
-    SpicePartialData::new(verified.id, verified.commitment, verified.parts, &signer)
+    SpicePartialData::new(data.id().clone(), SpiceDataBody::Coded { commitment, parts }, &signer)
 }
 
 /// Builds a second `SpicePartialData` carrying the sender's first part with a flipped byte, under a
@@ -276,17 +276,18 @@ fn with_corrupted_part(data: &SpicePartialData) -> SpicePartialData {
 /// the recipient tracks a second commitment for the item, holding parts under both.
 fn with_conflicting_commitment(data: &SpicePartialData) -> SpicePartialData {
     let signer = create_test_signer(data.sender().as_str());
-    let verified = data
-        .clone()
-        .into_verified(&[signer.public_key()])
-        .expect("test-loop nodes sign with create_test_signer keys");
-    let mut part = verified.parts.into_iter().next().expect("partial data carries a part");
+    let SpiceDataBody::Coded { commitment, parts } = data.body();
+    let mut part = parts.first().expect("partial data carries a part").clone();
     let byte = part.part.first_mut().expect("part is not empty");
     *byte ^= 1;
     let commitment = SpiceDataCommitment {
         root: compute_root_from_path_and_item(&part.merkle_proof, &part.part),
-        hash: hash(verified.commitment.hash.as_bytes()),
-        encoded_length: verified.commitment.encoded_length,
+        hash: hash(commitment.hash.as_bytes()),
+        encoded_length: commitment.encoded_length,
     };
-    SpicePartialData::new(verified.id, commitment, vec![part], &signer)
+    SpicePartialData::new(
+        data.id().clone(),
+        SpiceDataBody::Coded { commitment, parts: vec![part] },
+        &signer,
+    )
 }

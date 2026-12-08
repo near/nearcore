@@ -1,6 +1,6 @@
 use super::code_chunks::CodeChunks;
-use super::item::FetchItem;
-use super::{DataId, remove_indexed};
+use super::item::CodedItem;
+use super::{CodedId, DataId, remove_indexed};
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -9,7 +9,7 @@ use std::ops::RangeBounds;
 /// Tracked items, indexed by their block's height.
 #[derive(Default)]
 struct ItemMap {
-    items: HashMap<DataId, FetchItem>,
+    items: HashMap<DataId, CodedItem>,
     by_height: BTreeMap<BlockHeight, HashSet<DataId>>,
     /// The ids of the items that may be pulled, by height.
     pullable: BTreeMap<BlockHeight, HashSet<DataId>>,
@@ -18,12 +18,14 @@ struct ItemMap {
 }
 
 impl ItemMap {
-    fn insert(&mut self, id: DataId, item: FetchItem) {
+    /// Tracks `item` under its own id.
+    fn insert(&mut self, item: CodedItem) {
+        let id = DataId::Coded(item.id.clone());
         self.by_height.entry(item.height).or_default().insert(id.clone());
         self.items.insert(id, item);
     }
 
-    fn remove(&mut self, id: &DataId) -> Option<FetchItem> {
+    fn remove(&mut self, id: &DataId) -> Option<CodedItem> {
         let item = self.items.remove(id)?;
         remove_indexed(&mut self.by_height, item.height, id);
         remove_indexed(&mut self.pullable, item.height, id);
@@ -134,32 +136,38 @@ impl Items {
         self.pull_only.get_mut(&to_shard(id)?).filter(|map| map.items.contains_key(id))
     }
 
-    pub(super) fn get(&self, id: &DataId) -> Option<&FetchItem> {
+    pub(super) fn get(&self, id: &DataId) -> Option<&CodedItem> {
         self.map_of(id)?.items.get(id)
     }
 
-    pub(super) fn get_mut(&mut self, id: &DataId) -> Option<&mut FetchItem> {
-        self.map_of_mut(id)?.items.get_mut(id)
+    pub(super) fn coded(&self, id: &CodedId) -> Option<&CodedItem> {
+        self.get(&DataId::Coded(id.clone()))
+    }
+
+    pub(super) fn coded_mut(&mut self, id: &CodedId) -> Option<&mut CodedItem> {
+        let id = DataId::Coded(id.clone());
+        self.map_of_mut(&id)?.items.get_mut(&id)
     }
 
     pub(super) fn contains(&self, id: &DataId) -> bool {
         self.map_of(id).is_some()
     }
 
-    /// Tracks the untracked `id`, pushed to this node.
-    pub(super) fn insert_push(&mut self, id: DataId, item: FetchItem) {
-        debug_assert!(!self.contains(&id), "an item is tracked once");
-        self.push.insert(id, item);
+    /// Tracks the untracked `item`, pushed to this node.
+    pub(super) fn insert_push(&mut self, item: CodedItem) {
+        debug_assert!(!self.contains(&DataId::Coded(item.id.clone())), "an item is tracked once");
+        self.push.insert(item);
     }
 
-    /// Tracks the untracked receipt proof `id`, which is only pulled.
-    pub(super) fn insert_pull_only(&mut self, id: DataId, item: FetchItem) {
+    /// Tracks the untracked receipt proof `item`, which is only pulled.
+    pub(super) fn insert_pull_only(&mut self, item: CodedItem) {
+        let id = DataId::Coded(item.id.clone());
         debug_assert!(!self.contains(&id), "an item is tracked once");
         let to_shard = to_shard(&id).expect("only receipt proofs are pulled only");
-        self.pull_only.entry(to_shard).or_default().insert(id, item);
+        self.pull_only.entry(to_shard).or_default().insert(item);
     }
 
-    pub(super) fn remove(&mut self, id: &DataId) -> Option<FetchItem> {
+    pub(super) fn remove(&mut self, id: &DataId) -> Option<CodedItem> {
         if let Some(item) = self.push.remove(id) {
             return Some(item);
         }
@@ -278,7 +286,7 @@ impl Items {
 /// The destination shard of a receipt proof; `None` for other kinds.
 fn to_shard(id: &DataId) -> Option<ShardId> {
     match id {
-        DataId::ReceiptProof(id) => Some(id.to_shard),
-        DataId::Witness(_) => None,
+        DataId::Coded(CodedId::ReceiptProof(id)) => Some(id.to_shard),
+        DataId::Coded(CodedId::Witness(_)) => None,
     }
 }

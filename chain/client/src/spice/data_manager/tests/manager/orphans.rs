@@ -141,7 +141,7 @@ fn parked_parts_from_a_sender_not_producing_the_item_in_its_blocks_epoch_are_its
             message: ParkedMessage::Parts(parked_id),
             sender: faulty,
             fault: SenderFault::NotAProducer,
-        }] if *faulty == sender && *parked_id == id
+        }] if *faulty == sender && DataId::Coded(parked_id.clone()) == id
     );
     let result = manager.receive_from(&producers()[0], &id, &commitment, parts);
     assert_matches!(result, Ok(PartsOutcome::Decoded(_)));

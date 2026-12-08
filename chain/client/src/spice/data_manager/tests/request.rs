@@ -13,7 +13,7 @@ fn wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceDataIdentifier, BTreeSet
         .map(|shard| {
             let id =
                 DataId::receipt_proof(CryptoHash::default(), ShardId::new(shard), ShardId::new(0));
-            (wire_id(&id), self::ordinals(ordinals))
+            (coded_wire_id(&id), self::ordinals(ordinals))
         })
         .collect()
 }
@@ -91,11 +91,11 @@ fn a_request_over_the_limits_is_rejected_for_its_limits_before_its_signature_is_
 fn witness_wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceDataIdentifier, BTreeSet<u64>> {
     (0..count)
         .map(|shard| {
-            let id = DataId::Witness(SpiceChunkId {
+            let id = DataId::Coded(CodedId::Witness(SpiceChunkId {
                 block_hash: CryptoHash::default(),
                 shard_id: ShardId::new(shard),
-            });
-            (wire_id(&id), self::ordinals(ordinals))
+            }));
+            (coded_wire_id(&id), self::ordinals(ordinals))
         })
         .collect()
 }
@@ -134,7 +134,7 @@ fn proof_request(
     signer: &ValidatorSigner,
 ) -> SpiceDataRequest {
     let id = receipt_id(&blocks[0], 0, 1);
-    SpiceDataRequest::new([(wire_id(&id), ordinals(&[0]))].into(), producer, signer)
+    SpiceDataRequest::new([(coded_wire_id(&id), ordinals(&[0]))].into(), producer, signer)
 }
 
 #[test]
