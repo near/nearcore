@@ -546,22 +546,6 @@ impl<'a> TestLoopNodeMut<'a> {
         let handle = self.node_data.view_client_sender.actor_handle();
         self.data.get_mut(&handle)
     }
-
-    #[cfg(feature = "test_features")]
-    pub fn validate_store(&mut self) {
-        if cfg!(feature = "protocol_feature_spice") {
-            return;
-        }
-        use near_async::messaging::Handler;
-        use near_client::NetworkAdversarialMessage;
-        let handle = self.node_data.client_sender.actor_handle();
-        let client_actor = self.data.get_mut(&handle);
-        let result = Handler::<NetworkAdversarialMessage, Option<u64>>::handle(
-            client_actor,
-            NetworkAdversarialMessage::AdvCheckStorageConsistency,
-        );
-        assert_ne!(result, Some(0), "store validation failed");
-    }
 }
 
 /// Drives the test loop forward while observing a specific node.
@@ -819,6 +803,25 @@ impl<'a> NodeRunner<'a> {
         maximum_duration: Duration,
     ) -> Result<RpcQueryResponse, RpcError> {
         self.run_with_jsonrpc_client(|client| client.query(request), maximum_duration)
+    }
+
+    /// Runs until the node has executed its head block, so the check covers every block, then
+    /// validates the store.
+    #[cfg(feature = "test_features")]
+    pub fn validate_store(&mut self) {
+        use near_async::messaging::Handler;
+        use near_client::NetworkAdversarialMessage;
+        self.run_until(
+            |node| node.last_executed().last_block_hash == node.head().last_block_hash,
+            Duration::seconds(5),
+        );
+        let handle = self.node_data.client_sender.actor_handle();
+        let client_actor = self.test_loop.data.get_mut(&handle);
+        let result = Handler::<NetworkAdversarialMessage, Option<u64>>::handle(
+            client_actor,
+            NetworkAdversarialMessage::AdvCheckStorageConsistency,
+        );
+        assert_ne!(result, Some(0), "store validation failed");
     }
 
     #[cfg(feature = "test_features")]
