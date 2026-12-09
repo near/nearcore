@@ -380,7 +380,7 @@ impl SyncConcurrency {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct StateSyncConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -396,18 +396,6 @@ pub struct StateSyncConfig {
     /// Zstd compression level for state parts.
     #[serde(default = "default_state_parts_compression_level")]
     pub parts_compression_lvl: i32,
-}
-
-impl Default for StateSyncConfig {
-    fn default() -> Self {
-        Self {
-            dump: None,
-            sync: SyncConfig::default(),
-            concurrency: SyncConcurrency::default(),
-            // The value the derived `Default` gave; nodes without a `state_sync` section use it.
-            parts_compression_lvl: 0,
-        }
-    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
