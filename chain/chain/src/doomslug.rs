@@ -427,10 +427,6 @@ impl Doomslug {
         }
     }
 
-    pub fn adv_disable(&mut self) {
-        self.threshold_mode = DoomslugThresholdMode::NoApprovals
-    }
-
     /// Prepares for the chain head to switch back to the block at `height`. Forgets the tip, so
     /// that the next `set_tip` can move it to a lower height, and lowers the largest target
     /// height, so that the node approves blocks above `height` again.

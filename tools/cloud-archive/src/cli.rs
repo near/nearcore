@@ -3,6 +3,7 @@ use crate::recent_reader::FollowCmd;
 use crate::status::StatusCmd;
 use crate::utils::ServeCmd;
 use near_chain_configs::GenesisValidationMode;
+use near_primitives::version::Version;
 use std::path::Path;
 
 #[derive(clap::Parser)]
@@ -28,12 +29,14 @@ impl CloudArchiveCommand {
         self,
         home_dir: &Path,
         genesis_validation: GenesisValidationMode,
+        // The binary's version, which `follow` and `serve` report.
+        version: Version,
     ) -> anyhow::Result<()> {
         match self.subcmd {
             SubCommand::Status(cmd) => cmd.run(home_dir, genesis_validation),
             SubCommand::Bootstrap(cmd) => cmd.run(home_dir, genesis_validation),
-            SubCommand::Follow(cmd) => cmd.run(home_dir, genesis_validation),
-            SubCommand::Serve(cmd) => cmd.run(home_dir, genesis_validation),
+            SubCommand::Follow(cmd) => cmd.run(home_dir, genesis_validation, version),
+            SubCommand::Serve(cmd) => cmd.run(home_dir, genesis_validation, version),
         }
     }
 }

@@ -70,12 +70,18 @@ impl NeardCmd {
     pub(super) fn parse_and_run() -> anyhow::Result<()> {
         let neard_cmd: Self = clap::Parser::parse();
 
-        // Enable logging of the current thread.
-        let _subscriber_guard = default_subscriber(
+        let subscriber = default_subscriber(
             make_env_filter(neard_cmd.opts.verbose_target())?,
             &neard_cmd.opts.o11y,
-        )
-        .local();
+        );
+        // Most commands log from this thread alone, and `run` and `fork-network` install a
+        // global subscriber of their own, which a global one here would make panic. The
+        // cloud archive reader logs from its actor, RPC and read-ahead threads too.
+        let _subscriber_guard = if matches!(neard_cmd.subcmd, NeardSubCommand::CloudArchive(_)) {
+            subscriber.global()
+        } else {
+            subscriber.local()
+        };
 
         tracing::info!(
             target: "neard",
@@ -117,7 +123,7 @@ impl NeardCmd {
                 cmd.run()?;
             }
             NeardSubCommand::CloudArchive(cmd) => {
-                cmd.run(&home_dir, genesis_validation)?;
+                cmd.run(&home_dir, genesis_validation, crate::neard_version())?;
             }
             NeardSubCommand::ColdStore(cmd) => {
                 cmd.run(&home_dir, genesis_validation)?;
@@ -585,10 +591,11 @@ impl RunCmd {
                 UpdatableConfigLoader::new(updatable_configs.clone(), tx_config_update);
             let config_updater = ConfigUpdater::new(rx_config_update);
 
+            let actor_system = ActorSystem::new();
             let start_result = nearcore::start_with_config_and_synchronization(
                 home_dir,
                 near_config,
-                ActorSystem::new(),
+                actor_system.clone(),
                 Some(tx_crash),
                 Some(config_updater),
             )
@@ -626,7 +633,7 @@ impl RunCmd {
                 handle.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             resharding_handle.0.stop();
-            near_async::shutdown_all_actors();
+            actor_system.stop();
             // Disable the subscriber to properly shutdown the tracer.
             near_o11y::reload(Some("error"), None, Some("off"), None).unwrap();
 

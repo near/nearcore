@@ -299,13 +299,13 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
         RecvMessagePermit::none(),
     ));
 
-    // The distributor forwards these two to the validator, which is where they are
-    // gated, so each is counted once at the end of a two-hop route the test does not
-    // have to replay by hand.
+    // Gated in the distributor before its signature is checked.
     node_data.spice_data_distributor_sender.send(SpiceChunkContractAccessesMessage(
         SpiceChunkContractAccesses::new(chunk_id.clone(), HashSet::new(), &signer),
         RecvMessagePermit::none(),
     ));
+    // The distributor forwards this to the validator, which is where it is gated, so it is
+    // counted once at the end of a two-hop route the test does not have to replay by hand.
     node_data.spice_data_distributor_sender.send(SpiceContractCodeResponseMessage(
         SpiceContractCodeResponse::encode(chunk_id.clone(), &vec![]).unwrap(),
         RecvMessagePermit::none(),
@@ -348,11 +348,12 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
             SpiceMessageKind::ChunkEndorsement => (core_writer.spice_dropped_count(kind), 2),
             SpiceMessageKind::PartialData
             | SpiceMessageKind::DataRequest
-            | SpiceMessageKind::ContractCodeRequest => (distributor.spice_dropped_count(kind), 1),
+            | SpiceMessageKind::ContractCodeRequest
+            | SpiceMessageKind::ContractAccesses => (distributor.spice_dropped_count(kind), 1),
             // Gated at the validator, at the far end of the distributor's forwarding hop.
-            SpiceMessageKind::ContractAccesses
-            | SpiceMessageKind::ContractCodeResponse
-            | SpiceMessageKind::StateWitness => (validator.spice_dropped_count(kind), 1),
+            SpiceMessageKind::ContractCodeResponse | SpiceMessageKind::StateWitness => {
+                (validator.spice_dropped_count(kind), 1)
+            }
         };
         assert_eq!(dropped, expected, "unexpected drop count for {} messages", kind.as_str());
     }

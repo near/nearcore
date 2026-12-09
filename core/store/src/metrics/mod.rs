@@ -625,7 +625,5 @@ mod test {
         init_test_logger();
 
         test_db_metrics_loop_impl().await.expect("test impl failed");
-
-        near_async::shutdown_all_actors();
     }
 }

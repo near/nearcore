@@ -44,6 +44,7 @@ mod early_kickout_withheld_block;
 mod early_prepare_transactions;
 mod ecc_reserved_method;
 mod ecc_submission;
+mod ecc_wallet;
 #[cfg(feature = "test_features")]
 mod epoch_info_aggregator_migration;
 mod eth_implicit_missing_global_contract;
@@ -89,7 +90,9 @@ mod replay_chunks;
 mod resharding_cold_storage;
 mod resharding_missing_chunks;
 mod resharding_v3;
+mod resharding_validator_proposals;
 mod sha3;
+mod shadow_validator_tracking;
 mod sharded_rpc;
 mod sharded_rpc_reliability;
 mod sharded_rpc_resharding;

@@ -304,11 +304,9 @@ fn transfer_and_check_balances(
 /// block before it, then sends it.
 fn run_with_fork(env: &mut TestLoopEnv) {
     let head = env.rpc_node().head();
+    let (height, held_producer, _) = env.rpc_node().find_producer_change_in_epoch(head.height + 2);
     let epoch_manager = env.rpc_node().client().epoch_manager.clone();
     let epoch_id = epoch_manager.get_epoch_id_from_prev_block(&head.last_block_hash).unwrap();
-    let producer = |height| epoch_manager.get_block_producer(&epoch_id, height).unwrap();
-    let height = (head.height + 2..).find(|&h| producer(h) != producer(h + 1)).unwrap();
-    let held_producer = producer(height);
 
     let held = Arc::new(Mutex::new(Vec::new()));
     let held_clone = held.clone();

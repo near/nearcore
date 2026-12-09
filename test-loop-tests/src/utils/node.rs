@@ -71,6 +71,25 @@ impl<'a> TestLoopNode<'a> {
         self.client().chain.tail()
     }
 
+    /// Finds the first height from `min_height` on, in the next block's epoch, whose next height has
+    /// another producer. Returns the height and both producers. If that height's block is dropped
+    /// or held back, the next producer builds on the block before it.
+    pub fn find_producer_change_in_epoch(
+        &self,
+        min_height: BlockHeight,
+    ) -> (BlockHeight, AccountId, AccountId) {
+        let head = self.head();
+        let epoch_manager = &self.client().epoch_manager;
+        let epoch_id = epoch_manager.get_epoch_id_from_prev_block(&head.last_block_hash).unwrap();
+        let head_info = epoch_manager.get_block_info(&head.last_block_hash).unwrap();
+        let next_epoch_start = epoch_manager.get_estimated_next_epoch_start(&head_info).unwrap();
+        let producer = |height| epoch_manager.get_block_producer(&epoch_id, height).unwrap();
+        (min_height..next_epoch_start - 1)
+            .map(|height| (height, producer(height), producer(height + 1)))
+            .find(|(_, producer, next_producer)| producer != next_producer)
+            .expect("the epoch has no height whose next height has another producer")
+    }
+
     pub fn chunk_tail(&self) -> BlockHeight {
         self.client().chain.chain_store().chunk_tail()
     }
@@ -546,22 +565,6 @@ impl<'a> TestLoopNodeMut<'a> {
         let handle = self.node_data.view_client_sender.actor_handle();
         self.data.get_mut(&handle)
     }
-
-    #[cfg(feature = "test_features")]
-    pub fn validate_store(&mut self) {
-        if cfg!(feature = "protocol_feature_spice") {
-            return;
-        }
-        use near_async::messaging::Handler;
-        use near_client::NetworkAdversarialMessage;
-        let handle = self.node_data.client_sender.actor_handle();
-        let client_actor = self.data.get_mut(&handle);
-        let result = Handler::<NetworkAdversarialMessage, Option<u64>>::handle(
-            client_actor,
-            NetworkAdversarialMessage::AdvCheckStorageConsistency,
-        );
-        assert_ne!(result, Some(0), "store validation failed");
-    }
 }
 
 /// Drives the test loop forward while observing a specific node.
@@ -819,6 +822,25 @@ impl<'a> NodeRunner<'a> {
         maximum_duration: Duration,
     ) -> Result<RpcQueryResponse, RpcError> {
         self.run_with_jsonrpc_client(|client| client.query(request), maximum_duration)
+    }
+
+    /// Runs until the node has executed its head block, so the check covers every block, then
+    /// validates the store.
+    #[cfg(feature = "test_features")]
+    pub fn validate_store(&mut self) {
+        use near_async::messaging::Handler;
+        use near_client::NetworkAdversarialMessage;
+        self.run_until(
+            |node| node.last_executed().last_block_hash == node.head().last_block_hash,
+            Duration::seconds(5),
+        );
+        let handle = self.node_data.client_sender.actor_handle();
+        let client_actor = self.test_loop.data.get_mut(&handle);
+        let result = Handler::<NetworkAdversarialMessage, Option<u64>>::handle(
+            client_actor,
+            NetworkAdversarialMessage::AdvCheckStorageConsistency,
+        );
+        assert_ne!(result, Some(0), "store validation failed");
     }
 
     #[cfg(feature = "test_features")]

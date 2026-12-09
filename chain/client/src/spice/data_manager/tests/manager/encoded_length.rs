@@ -15,7 +15,7 @@ fn claiming(encoded_length: u64) -> (SpiceDataCommitment, Vec<SpiceDataPart>) {
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn an_encoded_length_over_its_kinds_cap_is_a_sender_fault_for_a_tracked_item_and_an_orphan() {
+fn an_encoded_length_over_its_kinds_cap_is_rejected_for_a_tracked_item_and_an_orphan() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
     let tracked = manager.track_needed_proof(&blocks[0]);
@@ -32,8 +32,8 @@ fn an_encoded_length_over_its_kinds_cap_is_a_sender_fault_for_a_tracked_item_and
     for (id, cap) in cases {
         for encoded_length in [cap + 1, u64::MAX] {
             let (commitment, parts) = claiming(encoded_length);
-            let result = manager.manager.receive_from(&producers()[0], id, &commitment, parts);
-            assert_matches!(result, Err(SenderFault::EncodedLengthTooLarge), "{id:?}");
+            let result = manager.manager.verify_from(&producers()[0], id, &commitment, parts);
+            assert_matches!(result, Err(WireError::Rejected(Rejected::SizeOutOfBounds)), "{id:?}");
         }
     }
 }
@@ -89,7 +89,7 @@ fn with_proof_items(proof_items: usize) -> (SpiceDataCommitment, Vec<SpiceDataPa
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn a_merkle_proof_taller_than_any_items_tree_is_a_sender_fault_for_a_tracked_item_and_an_orphan() {
+fn a_merkle_proof_taller_than_any_items_tree_is_rejected_for_a_tracked_item_and_an_orphan() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
     let tracked = manager.track_needed_proof(&blocks[0]);
@@ -98,9 +98,9 @@ fn a_merkle_proof_taller_than_any_items_tree_is_a_sender_fault_for_a_tracked_ite
     for id in [&tracked, &orphan] {
         let (commitment, parts) = with_proof_items(MAX_MERKLE_PROOF_ITEMS + 1);
 
-        let result = manager.manager.receive_from(&producers()[0], id, &commitment, parts);
+        let result = manager.manager.verify_from(&producers()[0], id, &commitment, parts);
 
-        assert_matches!(result, Err(SenderFault::MerkleProofTooLong), "{id:?}");
+        assert_matches!(result, Err(WireError::Rejected(Rejected::SizeOutOfBounds)), "{id:?}");
     }
 }
 

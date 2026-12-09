@@ -8,9 +8,7 @@
 
 use super::util::{TEST_EPOCH_SYNC_HORIZON, run_until_synced, track_sync_status};
 use crate::setup::builder::TestLoopBuilder;
-#[cfg(feature = "test_features")]
 use crate::setup::env::TestLoopEnv;
-#[cfg(feature = "test_features")]
 use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::setup::peer_manager_actor::ClientSenderForTestLoopNetwork;
 use crate::setup::peer_manager_actor::TestLoopNetworkBlockInfo;
@@ -24,23 +22,20 @@ use near_async::messaging::{CanSend, Sender};
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
 use near_client::BlockResponse;
-#[cfg(feature = "test_features")]
 use near_client::SyncStatus;
-#[cfg(feature = "test_features")]
 use near_client::sync::state::sync_hash_stale_above_height;
 use near_crypto::{KeyType, SecretKey};
-#[cfg(feature = "test_features")]
 use near_network::types::NetworkRequests;
 use near_network::types::PeerInfo;
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::block::Block;
-#[cfg(feature = "test_features")]
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::Balance;
 use near_primitives::types::BlockHeight;
+use near_primitives::types::BlockHeightDelta;
 use std::sync::Arc;
 
 #[test]
@@ -338,9 +333,11 @@ fn block_with_raised_height(block: &Block, height: BlockHeight) -> Arc<Block> {
     Arc::new(raised)
 }
 
+/// Reachable within one epoch of `epoch_length = 10`; the default 100 is not.
+const STALE_SYNC_HASH_THRESHOLD: BlockHeightDelta = 5;
+
 /// Adds a fresh node "victim" whose state part requests are dropped, so it stays in
 /// state sync with its head frozen. Returns the victim's index and sync hash.
-#[cfg(feature = "test_features")]
 fn setup_victim_held_in_state_sync(epoch_length: BlockHeight) -> (TestLoopEnv, usize, CryptoHash) {
     let accounts = make_accounts(100);
     let mut env = TestLoopBuilder::new()
@@ -360,6 +357,7 @@ fn setup_victim_held_in_state_sync(epoch_length: BlockHeight) -> (TestLoopEnv, u
         .config_modifier(|config| {
             config.tracked_shards_config = TrackedShardsConfig::AllShards;
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
+            config.state_sync.stale_sync_hash_threshold = STALE_SYNC_HASH_THRESHOLD;
         })
         .build();
     let victim_idx = env.add_node("victim", node_state);
@@ -385,7 +383,6 @@ fn setup_victim_held_in_state_sync(epoch_length: BlockHeight) -> (TestLoopEnv, u
 /// The honest chain must stay at or below the stale threshold: above it the honest
 /// chain itself would ask for a reset, and the caller's assertions would prove
 /// nothing.
-#[cfg(feature = "test_features")]
 fn assert_victim_held_in_state_sync(
     env: &TestLoopEnv,
     victim_idx: usize,
@@ -395,7 +392,8 @@ fn assert_victim_held_in_state_sync(
     let sync_hash_height =
         env.node(0).client().chain.get_block_header(&sync_hash).unwrap().height();
     let validator_height = env.node(0).head().height;
-    let stale_threshold = sync_hash_stale_above_height(sync_hash_height, epoch_length);
+    let stale_threshold =
+        sync_hash_stale_above_height(sync_hash_height, epoch_length, STALE_SYNC_HASH_THRESHOLD);
     assert!(
         validator_height <= stale_threshold,
         "honest height {validator_height} must stay at or below {stale_threshold}",
@@ -419,11 +417,7 @@ fn assert_victim_held_in_state_sync(
 //   - Advertise a height many epochs ahead, from a peer id nobody vouches for
 //   - Keep the honest chain below the stale threshold, so the claim is the only
 //     thing that could trigger a reset
-//
-// Requires test_features because STALE_SYNC_HASH_THRESHOLD is lowered from 100 to
-// 5 under that feature, making the threshold reachable with epoch_length=10.
 #[test]
-#[cfg(feature = "test_features")]
 fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
     init_test_logger();
 
@@ -461,10 +455,7 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
 //     ids that never connect, then from one peer the network lists as connected
 //   - Keep the honest chain below the stale threshold, so the victim stays in
 //     StateSync and the head stays frozen. The run spans many network info pushes.
-//
-// Requires test_features for the same reason as the test above.
 #[test]
-#[cfg(feature = "test_features")]
 fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
     const RELAYING_PEERS: usize = 300;
 
