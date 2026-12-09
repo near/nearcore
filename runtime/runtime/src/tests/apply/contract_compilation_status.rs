@@ -729,6 +729,54 @@ fn delayed_head_can_overrun_once_even_after_ecc_hits_the_limit() {
     assert_eq!(f.apply(&[]).outcomes[0].id, *tail.receipt_id());
 }
 
+/// An ECC whose code does not fit the budget is skipped, but doesn't stop the chunk's receipts:
+/// they run as long as their code is compiled or fits what is left. The first receipt that does
+/// not fit still stops the ones after it.
+#[test]
+fn skipped_ecc_does_not_stop_receipts() {
+    let mut f = setup();
+    let ecc_code = ecc_contract("nop");
+    let [warm, cold, _] = budget_contracts();
+    f.apply(&[f.receipt(0, vec![deploy(&warm)])]);
+    f.assert_cached(&warm);
+    f.install_cold(&[f.receipt(1, vec![deploy(&ecc_code)]), f.receipt(2, vec![deploy(&cold)])]);
+    // Room for carol's code, but not for bob's.
+    assert!(cold.len() < ecc_code.len());
+    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk = cold.len() as u64;
+
+    let ecc = EccTransaction::new(bob_account(), vec![0]);
+    let fee = ecc_cost(&f.state.config, &ecc, f.state.gas_price).unwrap();
+    let warm_call = f.receipt(0, vec![call("main")]);
+    let cold_call = f.receipt(2, vec![call("main")]);
+    let too_big = f.receipt(1, vec![call("cb")]);
+    let after_too_big = f.receipt(0, vec![call("main")]);
+    let result = f.apply_with_eccs(
+        &[warm_call.clone(), cold_call.clone(), too_big.clone(), after_too_big.clone()],
+        vec![ecc],
+    );
+
+    // The skipped ECC gets no outcome and counts only its fee compute.
+    assert_eq!(result.metrics.unwrap().tx_gas_and_compute(), (0, fee.compute_burnt));
+    let ran = result.outcomes.iter().map(|outcome| outcome.id).collect_vec();
+    assert_eq!(ran, vec![*warm_call.receipt_id(), *cold_call.receipt_id()]);
+    for outcome in &result.outcomes {
+        assert_matches!(outcome.outcome.status, ExecutionStatus::SuccessValue(_));
+    }
+    assert_eq!(result.cold_contract_bytes, cold.len() as u64);
+    f.assert_cached(&cold);
+    assert_eq!(f.compilation_status(&ecc_code), None);
+    // Bob's code does not fit, so his receipt waits, and the one after it waits too.
+    assert_eq!(result.delayed_receipts_count, 2);
+
+    // With room for bob's code, both run, in order.
+    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk = ecc_code.len() as u64;
+    let retry = f.apply(&[]);
+    let ran = retry.outcomes.iter().map(|outcome| outcome.id).collect_vec();
+    assert_eq!(ran, vec![*too_big.receipt_id(), *after_too_big.receipt_id()]);
+    assert_eq!(retry.delayed_receipts_count, 0);
+    f.assert_cached(&ecc_code);
+}
+
 #[test]
 fn local_receipt_defers_after_transaction_acceptance_and_executes_on_retry() {
     let mut f = setup();

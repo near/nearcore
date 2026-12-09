@@ -49,6 +49,8 @@ static_assertions::assert_impl_all!(TrieUpdate: Send, Sync);
 struct ContractCompilationTracker {
     compilations: BTreeSet<CryptoHash>,
     total_bytes: u64,
+    /// Whether a receipt did not fit the budget, so the chunk processes no
+    /// further receipts. An external call that does not fit leaves it unset.
     limit_reached: bool,
     allow_one_overrun: bool,
 }
@@ -195,6 +197,19 @@ impl TrieUpdate {
         limit: u64,
     ) -> ContractCompilationAdmission {
         self.contract_compilation_tracker.try_admit(code_hash, code_len, limit)
+    }
+
+    /// Like [`Self::try_admit_contract_compilation`], for the code of an
+    /// external call. It draws on the same budget, but has no overrun, and a
+    /// call that does not fit doesn't mark the budget as reached, so the
+    /// chunk's receipts go on.
+    pub fn try_admit_external_call_compilation(
+        &mut self,
+        code_hash: CryptoHash,
+        code_len: u64,
+        limit: u64,
+    ) -> ContractCompilationAdmission {
+        self.contract_compilation_tracker.try_admit_external_call(code_hash, code_len, limit)
     }
 
     pub fn is_contract_compilation_admitted(&self, code_hash: &CryptoHash) -> bool {
@@ -446,6 +461,23 @@ impl ContractCompilationTracker {
         ContractCompilationAdmission::Admitted
     }
 
+    fn try_admit_external_call(
+        &mut self,
+        code_hash: CryptoHash,
+        code_len: u64,
+        limit: u64,
+    ) -> ContractCompilationAdmission {
+        if self.compilations.contains(&code_hash) {
+            return ContractCompilationAdmission::Admitted;
+        }
+        if code_len > limit.saturating_sub(self.total_bytes) {
+            return ContractCompilationAdmission::Deferred;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(code_len);
+        self.compilations.insert(code_hash);
+        ContractCompilationAdmission::Admitted
+    }
+
     fn take(&mut self) -> (BTreeSet<CryptoHash>, u64) {
         let tracker = std::mem::take(self);
         (tracker.compilations, tracker.total_bytes)
@@ -464,6 +496,38 @@ mod tests {
 
     fn test_key(key: Vec<u8>) -> TrieKey {
         TrieKey::ContractData { account_id: "alice".parse().unwrap(), key }
+    }
+
+    #[test]
+    fn contract_compilation_tracker_external_call_does_not_reach_the_limit() {
+        let mut tracker = ContractCompilationTracker::default();
+        let first = hash(b"first");
+        let second = hash(b"second");
+        let third = hash(b"third");
+
+        // External calls draw on the same budget, with no overrun.
+        tracker.allow_one_overrun = true;
+        let admitted = tracker.try_admit_external_call(first, 6, 10);
+        assert_eq!(admitted, ContractCompilationAdmission::Admitted);
+        let deferred = tracker.try_admit_external_call(second, 6, 10);
+        assert_eq!(deferred, ContractCompilationAdmission::Deferred);
+        assert!(tracker.allow_one_overrun);
+        // A call that does not fit leaves the limit unset, so receipts go on.
+        assert!(!tracker.limit_reached);
+
+        // Receipts see what external calls used, and code admitted by one is free for the other.
+        assert_eq!(tracker.try_admit(first, 6, 10), ContractCompilationAdmission::Admitted);
+        assert_eq!(tracker.try_admit(third, 4, 10), ContractCompilationAdmission::Admitted);
+        assert!(!tracker.limit_reached);
+        let shared = tracker.try_admit_external_call(third, 4, 10);
+        assert_eq!(shared, ContractCompilationAdmission::Admitted);
+        // A receipt that does not fit still reaches it.
+        assert_eq!(tracker.try_admit(second, 6, 10), ContractCompilationAdmission::Admitted);
+        assert!(tracker.limit_reached);
+
+        let (compilations, total_bytes) = tracker.take();
+        assert_eq!(compilations, BTreeSet::from([first, second, third]));
+        assert_eq!(total_bytes, 16);
     }
 
     #[test]

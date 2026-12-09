@@ -346,11 +346,17 @@ does the storage proof it recorded toward the storage proof share, because
 validators did that work. Unlike the head of the delayed receipt queue,
 external calls get no overrun of the budget, but the budget is at least
 `max_contract_size`, so the first call in a chunk to code that is not compiled
-yet always fits. A call that does not fit marks the budget as reached, as a
-receipt that does not fit does, so the chunk's receipts wait for a later chunk,
-except the head of the delayed receipt queue. An admission stays even if the
-contract rejects the call, since the code was compiled either way, and nobody
-pays for it.
+yet always fits. An admission stays even if the contract rejects the call,
+since the code was compiled either way, and nobody pays for it.
+
+A receipt whose code does not fit marks the budget as reached: it and every
+receipt after it in the chunk wait for a later chunk, except the head of the
+delayed receipt queue, which may go one contract over the budget. A call that
+does not fit doesn't mark it, so the chunk's receipts still run as long as
+their code is compiled or fits what is left. Only a dishonest producer puts
+calls into a chunk that apply skips or that their contracts reject. It can
+still use up the budget with them, but it can't hold back receipts whose code
+needs no compiling.
 
 The chunk producer runs the calls against the budget as apply does, and leaves
 a call whose code does not fit in the pool for a later chunk. It forgets the

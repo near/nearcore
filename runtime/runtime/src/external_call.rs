@@ -18,7 +18,7 @@ use crate::cache_warming::spawn_lazy_cache_warming;
 use crate::config::{
     EccCost, ecc_cost, receipt_gas_price, safe_add_balance, safe_add_compute, safe_gas_to_balance,
 };
-use crate::contract_compilation_status::try_admit_contract_compilation;
+use crate::contract_compilation_status::try_admit_external_call_compilation;
 use crate::contract_preparation::{
     ContractPreparation, prepare_contract_metadata, prepare_function_call,
 };
@@ -777,11 +777,14 @@ pub(crate) fn run_external_call(
                             .to_string(),
                     ));
                 };
-                // TODO(ecc): This contract compilation admission is
-                // completely free if the ecc is refused. But it can still
-                // block a shard from executing. Solve this before
-                // increasing `max_eccs`.
-                if try_admit_contract_compilation(
+                // A call whose contract refuses it keeps its admission, as its code is compiled
+                // either way, and nobody pays for it. Only a malicious chunk producer packs such
+                // calls: an honest one leaves out the calls that its dry runs refuse or that don't
+                // fit. That producer can still use up the budget with them, but a call that does
+                // not fit doesn't mark the budget as reached, as a receipt that does not fit
+                // would. So the chunk's receipts still run as long as their code is compiled or
+                // fits what is left, rather than all of them waiting for a later chunk.
+                if try_admit_external_call_compilation(
                     runtime_ext.trie_update,
                     apply_state,
                     contract_identifier.hash(),
