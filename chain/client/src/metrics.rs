@@ -950,3 +950,21 @@ pub static SPICE_DATA_REQUEST_FAULTS: LazyLock<IntCounterVec> = LazyLock::new(||
     )
     .unwrap()
 });
+
+pub static SPICE_DATA_REJECTED_MESSAGES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "near_spice_data_rejected_messages_total",
+        "Number of spice data messages dropped before the data manager, blaming no sender, by message and reason",
+        &["message", "reason"],
+    )
+    .unwrap()
+});
+
+pub static SPICE_DATA_SENDER_FAULTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "near_spice_data_sender_faults_total",
+        "Number of spice data messages from an authenticated sender rejected as its fault, by message and reason",
+        &["message", "reason"],
+    )
+    .unwrap()
+});

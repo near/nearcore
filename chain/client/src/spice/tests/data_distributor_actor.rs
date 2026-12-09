@@ -1,11 +1,14 @@
 use crate::spice::chunk_executor_actor::{
     ExecutorIncomingUnverifiedReceipts, save_receipt_proof, save_witness_and_contract_accesses,
 };
-use crate::spice::chunk_validator_actor::SpiceChunkStateWitnessMessage;
+use crate::spice::chunk_validator_actor::{
+    SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived,
+};
 use crate::spice::data_distributor_actor::{
-    Error, NeedChange, RequesterFault, SpiceDataDistributorActor, SpiceDistributorOutgoingReceipts,
+    NeedChange, ReceiveError, SpiceDataDistributorActor, SpiceDistributorOutgoingReceipts,
     SpiceDistributorStateWitness, SpiceReceiptProofNeeds,
 };
+use crate::spice::data_distributor_wire::{self, Rejected, wire_id};
 use crate::spice::data_manager::{AssembledDataError, DATA_PARTS_RATIO, DataId, SenderFault};
 use crate::spice::tests::{
     build_pre_spice_block, build_to_last_pre_spice_block, pre_spice_boundary_genesis,
@@ -42,7 +45,8 @@ use near_epoch_manager::shard_tracker::ShardTracker;
 use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
 use near_network::spice::data_distribution::{
-    SpiceContractCodeRequestMessage, SpiceDataRequestMessage, SpiceIncomingPartialData,
+    SpiceChunkContractAccessesMessage, SpiceContractCodeRequestMessage, SpiceDataRequestMessage,
+    SpiceIncomingPartialData,
 };
 use near_network::types::{
     NetworkRequestWithPermit, NetworkRequests, PeerManagerAdapter, PeerManagerMessageRequest,
@@ -72,7 +76,7 @@ use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::state::{PartialState, TrieValue};
 use near_primitives::stateless_validation::chunk_endorsements_bitmap::ChunkEndorsementsBitmap;
 use near_primitives::stateless_validation::contract_distribution::{
-    CodeHash, SpiceContractCodeRequest,
+    CodeHash, SpiceChunkContractAccesses, SpiceContractCodeRequest,
 };
 use near_primitives::stateless_validation::state_witness::MAX_UNCOMPRESSED_STATE_WITNESS_SIZE;
 use near_primitives::test_utils::{
@@ -133,11 +137,12 @@ fn produce_blocks_until_final(chain: &mut Chain, block: &Block) -> Arc<Block> {
 }
 
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 enum OutgoingMessage {
     NetworkRequests { request: NetworkRequests },
     ExecutorIncomingUnverifiedReceipts(ExecutorIncomingUnverifiedReceipts),
     ChunkStateWitnessMessage(SpiceChunkStateWitnessMessage),
+    ContractAccessesReceived(SpiceContractAccessesReceived),
 }
 
 fn latest_block(chain: &Chain) -> Arc<Block> {
@@ -328,13 +333,16 @@ impl ActorBuilder {
                 }
             }),
             Sender::from_fn({
+                let outgoing_sc = outgoing_sc.clone();
                 move |message: SpanWrapped<SpiceChunkStateWitnessMessage>| {
                     outgoing_sc
                         .send(OutgoingMessage::ChunkStateWitnessMessage(message.span_unwrap()))
                         .unwrap();
                 }
             }),
-            Sender::from_fn(|_| {}),
+            Sender::from_fn(move |message| {
+                outgoing_sc.send(OutgoingMessage::ContractAccessesReceived(message)).unwrap();
+            }),
             Sender::from_fn(|_| {}),
         )
     }
@@ -990,7 +998,7 @@ fn witness_incoming_data_from(
 }
 
 macro_rules! test_invalid_incoming_partial_data {
-    ($($name:ident ( $error:pat,  $partial_data_func:ident, $default:ident , $build_block:block ) )+) => {
+    ($($name:ident ( $result:pat,  $partial_data_func:ident, $default:ident , $build_block:block ) )+) => {
         mod test_invalid_incoming_partial_data {
             use super::*;
             $(
@@ -1012,7 +1020,7 @@ macro_rules! test_invalid_incoming_partial_data {
                         assert!(chain.chain_store.block_exists(partial_data.block_hash()));
                         let result = actor.receive_data(partial_data);
                         assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
-                        assert_matches!(result, Err($error));
+                        assert_matches!(result, $result);
                     }
                     actor.handle(incoming_data);
                     assert_matches!(outgoing_rc.try_recv(), Ok(_));
@@ -1023,7 +1031,7 @@ macro_rules! test_invalid_incoming_partial_data {
 }
 
 test_invalid_incoming_partial_data! {
-    invalid_receipt_proof_from_shard_id(Error::DataIsIrrelevant(_), receipt_proof_incoming_data, default, {
+    invalid_receipt_proof_from_shard_id(Ok(()), receipt_proof_incoming_data, default, {
         let SpiceDataIdentifier::ReceiptProof { from_shard_id: _, block_hash, to_shard_id } =
             default.id
         else {
@@ -1034,7 +1042,7 @@ test_invalid_incoming_partial_data! {
             .id(SpiceDataIdentifier::ReceiptProof { from_shard_id, block_hash, to_shard_id })
             .build()
     })
-    invalid_receipt_proof_to_shard_id(Error::DataIsIrrelevant(_), receipt_proof_incoming_data, default, {
+    invalid_receipt_proof_to_shard_id(Ok(()), receipt_proof_incoming_data, default, {
         let SpiceDataIdentifier::ReceiptProof { from_shard_id, block_hash, to_shard_id: _ } =
             default.id
         else {
@@ -1045,7 +1053,7 @@ test_invalid_incoming_partial_data! {
             .id(SpiceDataIdentifier::ReceiptProof { from_shard_id, block_hash, to_shard_id })
             .build()
     })
-    invalid_witness_shard_id(Error::DataIsIrrelevant(_), witness_incoming_data, default, {
+    invalid_witness_shard_id(Ok(()), witness_incoming_data, default, {
         let SpiceDataIdentifier::Witness { shard_id: _, block_hash } = default.id else {
             panic!();
         };
@@ -1054,12 +1062,12 @@ test_invalid_incoming_partial_data! {
             .id(SpiceDataIdentifier::Witness { block_hash, shard_id })
             .build()
     })
-    sender_is_not_validator(Error::SenderFault(SenderFault::NotAProducer), receipt_proof_incoming_data, default, {
+    sender_is_not_validator(Err(ReceiveError::Rejected(Rejected::UnknownSender)), receipt_proof_incoming_data, default, {
         SpicePartialDataBuilder::from_verified(default)
             .sender(AccountId::from_str("invalid-sender").unwrap())
             .build()
     })
-    node_is_not_recipient(Error::DataIsIrrelevant(_), receipt_proof_incoming_data, default, {
+    node_is_not_recipient(Ok(()), receipt_proof_incoming_data, default, {
         let SpiceDataIdentifier::ReceiptProof { from_shard_id, to_shard_id: _, block_hash } =
             default.id
         else {
@@ -1070,20 +1078,20 @@ test_invalid_incoming_partial_data! {
             .id(SpiceDataIdentifier::ReceiptProof { from_shard_id, block_hash, to_shard_id })
             .build()
     })
-    merkle_path_does_not_match_commitment_root(Error::SenderFault(SenderFault::InvalidMerkleProof), receipt_proof_incoming_data, default, {
+    merkle_path_does_not_match_commitment_root(Err(ReceiveError::SenderFault(SenderFault::InvalidMerkleProof)), receipt_proof_incoming_data, default, {
         let mut commitment = default.commitment.clone();
         commitment.root = CryptoHash::default();
         SpicePartialDataBuilder::from_verified(default).commitment(commitment).build()
     })
-    empty_parts(Error::SenderFault(SenderFault::EmptyMessage), receipt_proof_incoming_data, default, {
+    empty_parts(Err(ReceiveError::Rejected(Rejected::SizeOutOfBounds)), receipt_proof_incoming_data, default, {
         SpicePartialDataBuilder::from_verified(default).parts(vec![]).build()
     })
-    invalid_part_ord(Error::SenderFault(SenderFault::InvalidMerkleProof), receipt_proof_incoming_data, default, {
+    invalid_part_ord(Err(ReceiveError::SenderFault(SenderFault::InvalidMerkleProof)), receipt_proof_incoming_data, default, {
         let mut parts = default.parts.clone();
         parts[0].part_ord = 42;
         SpicePartialDataBuilder::from_verified(default).parts(parts).build()
     })
-    invalid_signature(Error::SenderFault(SenderFault::InvalidSignature), receipt_proof_incoming_data, default, {
+    invalid_signature(Err(ReceiveError::Rejected(Rejected::InvalidSignature)), receipt_proof_incoming_data, default, {
         SpicePartialDataBuilder::from_verified(default)
             .build_with_signature(Signature::default())
     })
@@ -1091,7 +1099,7 @@ test_invalid_incoming_partial_data! {
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_a_receipt_proof_from_a_non_producer_of_its_source_shard_is_refused() {
+fn test_a_receipt_proof_from_a_non_producer_of_its_source_shard_is_its_senders_fault() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
     let (incoming_data, recipient) = receipt_proof_incoming_data(&chain, &block);
@@ -1106,7 +1114,7 @@ fn test_a_receipt_proof_from_a_non_producer_of_its_source_shard_is_refused() {
 
     let result = actor.receive_data(from_non_producer);
 
-    assert_matches!(result, Err(Error::SenderFault(SenderFault::NotAProducer)));
+    assert_matches!(result, Err(ReceiveError::SenderFault(SenderFault::NotAProducer)));
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
     actor.handle(incoming_data);
     assert_matches!(outgoing_rc.try_recv(), Ok(_));
@@ -1136,7 +1144,9 @@ fn test_a_garbage_decode_delivers_nothing_and_the_item_keeps_collecting() {
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
     assert_matches!(
         result,
-        Err(Error::SenderFault(SenderFault::GarbageCommitment(AssembledDataError::HashMismatch)))
+        Err(ReceiveError::SenderFault(SenderFault::GarbageCommitment(
+            AssembledDataError::HashMismatch
+        )))
     );
     assert_matches!(actor.receive_data(data), Ok(()));
 
@@ -1226,7 +1236,7 @@ fn test_incoming_partial_data_for_already_known_receipts() {
     let SpiceIncomingPartialData { data, .. } = incoming_data;
     let result = actor.receive_data(data);
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
-    assert_matches!(result, Err(Error::DataIsIrrelevant(_)));
+    assert_matches!(result, Ok(()));
 }
 
 fn test_execution_result() -> ChunkExecutionResult {
@@ -1272,7 +1282,7 @@ fn test_incoming_partial_data_for_already_endorsed_witness() {
     let SpiceIncomingPartialData { data, .. } = incoming_data;
     let result = actor.receive_data(data);
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
-    assert_matches!(result, Err(Error::DataIsIrrelevant(_)));
+    assert_matches!(result, Ok(()));
 }
 
 #[test]
@@ -1297,7 +1307,7 @@ fn test_incoming_partial_data_for_witness_with_receipt_id() {
         assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
         assert_matches!(
             result,
-            Err(Error::SenderFault(SenderFault::GarbageCommitment(
+            Err(ReceiveError::SenderFault(SenderFault::GarbageCommitment(
                 AssembledDataError::IdAndDataMismatch
             )))
         );
@@ -1353,7 +1363,7 @@ fn test_incoming_partial_data_for_receipt_with_witness_id() {
         assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
         assert_matches!(
             result,
-            Err(Error::SenderFault(SenderFault::GarbageCommitment(
+            Err(ReceiveError::SenderFault(SenderFault::GarbageCommitment(
                 AssembledDataError::IdAndDataMismatch
             )))
         );
@@ -1401,7 +1411,7 @@ fn test_incoming_partial_data_for_witness_with_wrong_shard_id() {
         assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
         assert_matches!(
             result,
-            Err(Error::SenderFault(SenderFault::GarbageCommitment(
+            Err(ReceiveError::SenderFault(SenderFault::GarbageCommitment(
                 AssembledDataError::InvalidWitnessChunkId
             )))
         );
@@ -1433,7 +1443,7 @@ fn test_incoming_partial_data_for_witness_with_wrong_block_hash() {
         assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
         assert_matches!(
             result,
-            Err(Error::SenderFault(SenderFault::GarbageCommitment(
+            Err(ReceiveError::SenderFault(SenderFault::GarbageCommitment(
                 AssembledDataError::InvalidWitnessChunkId
             )))
         );
@@ -1442,7 +1452,7 @@ fn test_incoming_partial_data_for_witness_with_wrong_block_hash() {
 }
 
 macro_rules! test_invalid_incoming_partial_data_without_block {
-    ($($name:ident ( $error:pat, $partial_data_func:ident, $default:ident , $build_block:block ) )+) => {
+    ($($name:ident ( $result:pat, $partial_data_func:ident, $default:ident , $build_block:block ) )+) => {
         mod test_invalid_incoming_partial_data_without_block {
             use super::*;
             $(
@@ -1468,7 +1478,7 @@ macro_rules! test_invalid_incoming_partial_data_without_block {
                         assert!(!receiver_chain.chain_store.block_exists(partial_data.block_hash()));
                         let result = actor.receive_data(partial_data);
                         assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
-                        assert_matches!(result, Err($error));
+                        assert_matches!(result, $result);
                     }
                 }
             )+
@@ -1477,17 +1487,17 @@ macro_rules! test_invalid_incoming_partial_data_without_block {
 }
 
 test_invalid_incoming_partial_data_without_block! {
-    invalid_sender_of_receipts(Error::DataIsIrrelevant(_), receipt_proof_incoming_data, default, {
+    invalid_sender_of_receipts(Err(ReceiveError::Rejected(Rejected::UnknownSender)), receipt_proof_incoming_data, default, {
         SpicePartialDataBuilder::from_verified(default)
             .sender(AccountId::from_str("invalid-sender").unwrap())
             .build()
     })
-    invalid_sender_of_witness(Error::DataIsIrrelevant(_), witness_incoming_data, default, {
+    invalid_sender_of_witness(Err(ReceiveError::Rejected(Rejected::UnknownSender)), witness_incoming_data, default, {
         SpicePartialDataBuilder::from_verified(default)
             .sender(AccountId::from_str("invalid-sender").unwrap())
             .build()
     })
-    sender_is_not_producer(Error::DataIsIrrelevant(_), receipt_proof_incoming_data, default, {
+    sender_is_not_producer(Ok(()), receipt_proof_incoming_data, default, {
         let SpiceDataIdentifier::ReceiptProof { from_shard_id: _, block_hash, to_shard_id } =
             default.id
         else {
@@ -1498,7 +1508,7 @@ test_invalid_incoming_partial_data_without_block! {
             .id(SpiceDataIdentifier::ReceiptProof { from_shard_id, block_hash, to_shard_id })
             .build()
     })
-    unknown_receipts_from_shard(Error::DataIsIrrelevant(_), receipt_proof_incoming_data, default, {
+    unknown_receipts_from_shard(Ok(()), receipt_proof_incoming_data, default, {
         let SpiceDataIdentifier::ReceiptProof { from_shard_id: _, block_hash, to_shard_id } =
             default.id
         else {
@@ -1509,7 +1519,7 @@ test_invalid_incoming_partial_data_without_block! {
             .id(SpiceDataIdentifier::ReceiptProof { from_shard_id, block_hash, to_shard_id })
             .build()
     })
-    unknown_witness_shard_id(Error::DataIsIrrelevant(_), witness_incoming_data, default, {
+    unknown_witness_shard_id(Ok(()), witness_incoming_data, default, {
         let SpiceDataIdentifier::Witness { shard_id: _, block_hash } = default.id
         else {
             panic!();
@@ -1519,11 +1529,11 @@ test_invalid_incoming_partial_data_without_block! {
             .id(SpiceDataIdentifier::Witness { block_hash, shard_id })
             .build()
     })
-    invalid_signature(Error::SenderFault(SenderFault::InvalidSignature), receipt_proof_incoming_data, default, {
+    invalid_signature(Err(ReceiveError::Rejected(Rejected::InvalidSignature)), receipt_proof_incoming_data, default, {
         SpicePartialDataBuilder::from_verified(default)
             .build_with_signature(Signature::default())
     })
-    empty_parts(Error::SenderFault(SenderFault::EmptyMessage), receipt_proof_incoming_data, default, {
+    empty_parts(Err(ReceiveError::Rejected(Rejected::SizeOutOfBounds)), receipt_proof_incoming_data, default, {
         SpicePartialDataBuilder::from_verified(default).parts(vec![]).build()
     })
 }
@@ -1595,7 +1605,7 @@ fn test_a_receipt_proof_for_a_stored_unprocessed_block_from_a_non_producer_is_no
 
     let result = actor.receive_data(from_non_producer);
 
-    assert_matches!(result, Err(Error::SenderFault(SenderFault::NotAProducer)));
+    assert_matches!(result, Err(ReceiveError::SenderFault(SenderFault::NotAProducer)));
     process_block_dropping_witness_pulls(&mut actor, &mut outgoing_rc, &recipient, &block);
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
     actor.handle(incoming_data);
@@ -1654,7 +1664,7 @@ fn test_a_receipt_proof_not_needed_for_a_block_walked_on_startup_is_irrelevant()
 
     let result = actor.receive_data(not_needed.data);
 
-    assert_matches!(result, Err(Error::DataIsIrrelevant(_)));
+    assert_matches!(result, Ok(()));
 }
 
 /// The startup walk starts at the cut-off, which follows certification on a node that applies
@@ -1947,11 +1957,7 @@ fn test_a_proof_certified_before_a_restart_is_pulled_after_it() {
     fake_runner.run_queued_actions(&mut actor);
     actor.handle(ProcessedBlock { block_hash: *later_block.hash() });
 
-    let data_id = SpiceDataIdentifier::from(&DataId::receipt_proof(
-        *block.hash(),
-        from_shard_id,
-        to_shard_id,
-    ));
+    let data_id = wire_id(&DataId::receipt_proof(*block.hash(), from_shard_id, to_shard_id));
     let requested = requested_receipt_proofs(&mut outgoing_rc);
     let producers = chain
         .epoch_manager
@@ -2012,7 +2018,7 @@ fn test_a_receipt_proof_the_chunk_executor_misses_is_tracked_and_pulled_at_once(
         .unwrap();
     for producer in producers {
         assert!(
-            requested.contains(&(producer.clone(), SpiceDataIdentifier::from(&id))),
+            requested.contains(&(producer.clone(), wire_id(&id))),
             "{producer} was not asked for the proof: {requested:?}"
         );
     }
@@ -2109,7 +2115,7 @@ fn test_tracking_witness_for_new_block_when_validator() {
     process_block(&mut receiver_chain, &next_block);
     actor.handle(ProcessedBlock { block_hash: *next_block.hash() });
 
-    assert!(actor.is_tracking(&DataId::from(&data_id)));
+    assert!(actor.is_tracking(&data_distributor_wire::data_id(&data_id)));
     let requests = drain_outgoing_data_requests(&mut outgoing_rc);
     assert!(!requests.into_iter().map(|(data_id, _)| data_id).contains(&data_id));
 }
@@ -2279,7 +2285,7 @@ fn test_processed_block_pulls_a_certified_receipt_proof_from_its_producers() {
     let block = latest_block(&chain);
     let (receipt_proof, producers, recipient) = receipt_proof_pull_setup(&chain, &block);
     let pushed = pushed_receipt_proof_part(&chain, &block, &producers[0], receipt_proof);
-    let data_id = SpiceDataIdentifier::from(&test_receipt_proof_data_id(&block));
+    let data_id = wire_id(&test_receipt_proof_data_id(&block));
     let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
     let mut actor = new_actor_for_account(outgoing_sc, &chain, &recipient);
 
@@ -2420,9 +2426,9 @@ fn reconstructs_pending_witness_across_key_rotation(sign_with_new_key: bool) -> 
         first_rotated_block: block,
     } = setup_spice_key_rotation();
     let mut receiver_chain = new_chain(&chain, &genesis);
-    // While the block is unknown, data is checked against the keys of the final head's epoch and
-    // the next one, which is where the block is.
-    assert_eq!(receiver_chain.chain_store.final_head().unwrap().next_epoch_id, rotation_epoch_id);
+    // Data for a block not stored is checked against the keys of the header head's epoch and the
+    // next, which is where the block is.
+    assert_eq!(receiver_chain.chain_store.header_head().unwrap().next_epoch_id, rotation_epoch_id);
     process_block(&mut chain, &block);
 
     // The producer's actor signs with the key from before the rotation.
@@ -2460,19 +2466,18 @@ fn reconstructs_pending_witness_across_key_rotation(sign_with_new_key: bool) -> 
     reconstructed
 }
 
-/// Data for a block in epoch X may be signed with the sender's key in X or X+1. Data received
-/// before its block is known passes a first check against the keys of the final head's epoch and
-/// the next one, so it is checked again once the block shows its epoch.
+/// Data for a block not stored is checked against the sender's keys of the header head's epoch
+/// and the next, so data signed with the key a rotation in the next epoch brings in is used.
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_pending_data_signed_with_key_rotated_out_by_its_block_is_discarded() {
-    assert!(!reconstructs_pending_witness_across_key_rotation(false));
+fn test_pending_data_signed_with_the_key_rotated_in_by_the_next_epoch_is_used() {
+    assert!(reconstructs_pending_witness_across_key_rotation(true));
 }
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_pending_data_signed_with_key_of_its_block_is_used() {
-    assert!(reconstructs_pending_witness_across_key_rotation(true));
+fn test_pending_data_signed_with_the_key_before_a_rotation_in_the_next_epoch_is_used() {
+    assert!(reconstructs_pending_witness_across_key_rotation(false));
 }
 
 #[test]
@@ -2781,7 +2786,7 @@ fn a_forged_data_request_sends_no_parts_and_counts_as_an_invalid_signature() {
     });
 
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
-    assert_eq!(actor.requester_fault_count(RequesterFault::InvalidSignature), 1);
+    assert_eq!(actor.rejected_count(SpiceMessageKind::DataRequest, Rejected::InvalidSignature), 1);
 }
 
 #[test]
@@ -2808,7 +2813,7 @@ fn test_handling_data_request_with_no_entries() {
         recv_permit: RecvMessagePermit::none(),
     });
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
-    assert_eq!(actor.requester_fault_count(RequesterFault::NoEntries), 1);
+    assert_eq!(actor.rejected_count(SpiceMessageKind::DataRequest, Rejected::NoEntries), 1);
 }
 
 #[test]
@@ -4039,4 +4044,94 @@ fn signed_request(
     producer: &AccountId,
 ) -> SpiceDataRequest {
     SpiceDataRequest::new(wants, producer, &create_test_signer(requester.as_str()))
+}
+
+/// The actor of a validator that produces nothing, with a chunk and one of its producers.
+struct ContractAccessesSetup {
+    actor: SpiceDataDistributorActor,
+    outgoing_rc: UnboundedReceiver<OutgoingMessage>,
+    /// The chunk of shard 0 in the latest block.
+    chunk: SpiceChunkId,
+    /// One of `chunk`'s producers.
+    producer: AccountId,
+}
+
+fn contract_accesses_setup() -> ContractAccessesSetup {
+    let (_genesis, chain) = setup(2, 1);
+    let block = latest_block(&chain);
+    let recipient: AccountId = "test-validator-0".parse().unwrap();
+    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
+    let mut actor = new_actor_for_account(outgoing_sc, &chain, &recipient);
+    actor.handle(ProcessedBlock { block_hash: *block.hash() });
+    drain_all(&mut outgoing_rc);
+    let chunk = SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(0) };
+    let producer = chain
+        .epoch_manager
+        .get_epoch_chunk_producers_for_shard(block.header().epoch_id(), chunk.shard_id)
+        .unwrap()
+        .swap_remove(0);
+    ContractAccessesSetup { actor, outgoing_rc, chunk, producer }
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_contract_accesses_with_a_bad_signature_do_not_reach_the_validator() {
+    let ContractAccessesSetup { mut actor, mut outgoing_rc, chunk, producer } =
+        contract_accesses_setup();
+    let forged_signer = InMemoryValidatorSigner::from_seed(producer, KeyType::ED25519, "forged");
+    let forged = SpiceChunkContractAccesses::new(
+        chunk,
+        HashSet::from([CodeHash(hash(b"code"))]),
+        &forged_signer,
+    );
+
+    actor.handle(SpiceChunkContractAccessesMessage(forged, RecvMessagePermit::none()));
+
+    assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(
+        actor.rejected_count(SpiceMessageKind::ContractAccesses, Rejected::InvalidSignature),
+        1
+    );
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_contract_accesses_from_an_account_without_a_key_are_rejected_as_unknown_sender() {
+    let ContractAccessesSetup { mut actor, mut outgoing_rc, chunk, .. } = contract_accesses_setup();
+    let accesses = SpiceChunkContractAccesses::new(
+        chunk,
+        HashSet::from([CodeHash(hash(b"code"))]),
+        &create_test_signer("not-a-chunk-producer"),
+    );
+
+    actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
+
+    assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(
+        actor.rejected_count(SpiceMessageKind::ContractAccesses, Rejected::UnknownSender),
+        1
+    );
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_verified_contract_accesses_reach_the_validator() {
+    let ContractAccessesSetup { mut actor, mut outgoing_rc, chunk, producer } =
+        contract_accesses_setup();
+    let accesses = SpiceChunkContractAccesses::new(
+        chunk.clone(),
+        HashSet::from([CodeHash(hash(b"code"))]),
+        &create_test_signer(producer.as_str()),
+    );
+
+    actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
+
+    let Ok(OutgoingMessage::ContractAccessesReceived(SpiceContractAccessesReceived(received, _))) =
+        outgoing_rc.try_recv()
+    else {
+        panic!("the validator should receive the accesses");
+    };
+    assert_eq!(received.sender(), &producer);
+    assert_eq!(received.payload().chunk, chunk);
+    assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
 }

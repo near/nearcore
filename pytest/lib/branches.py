@@ -61,12 +61,14 @@ def __get_latest_deploy(chain_id: str) -> typing.Tuple[str, str]:
 class Executables(typing.NamedTuple):
     root: pathlib.Path
     neard: pathlib.Path
+    check_store: bool = True
 
     def node_config(self) -> typing.Dict[str, typing.Any]:
         return {
             'local': True,
             'near_root': self.root,
-            'binary_name': self.neard.name
+            'binary_name': self.neard.name,
+            'check_store': self.check_store,
         }
 
 
@@ -241,7 +243,7 @@ def prepare_ab_test(chain_id: str = 'mainnet') -> ABExecutables:
     else:
         current = _compile_current(current_branch())
 
-    return ABExecutables(stable=stable,
+    return ABExecutables(stable=stable._replace(check_store=False),
                          current=current,
                          release=release,
                          deploy=deploy)

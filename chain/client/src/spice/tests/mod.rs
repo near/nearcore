@@ -24,6 +24,7 @@ use std::sync::Arc;
 mod chunk_executor_actor;
 mod chunk_validator_actor;
 mod data_distributor_actor;
+mod data_distributor_wire;
 
 /// Saves `block` and records it in the epoch manager the way block postprocessing
 /// does, without processing the block: the epoch manager has to know the block

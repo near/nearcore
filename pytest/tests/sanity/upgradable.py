@@ -307,8 +307,7 @@ class TestUpgrade:
         logger.info(f"Restarting nodes with new binary")
         for node in self._stable_nodes:
             node.kill()
-            node.near_root = self._executables.current.root
-            node.binary_name = self._executables.current.neard
+            node.use_binary(self._executables.current)
             node.start(
                 boot_node=self._stable_nodes[0],
                 extra_env={

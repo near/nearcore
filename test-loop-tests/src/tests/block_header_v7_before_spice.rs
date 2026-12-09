@@ -58,11 +58,7 @@ fn setup_v7_block_broadcast(protocol_version: ProtocolVersion) -> (TestLoopEnv, 
     let mut env =
         TestLoopBuilder::new().validators(4, 0).protocol_version(protocol_version).build();
     let head = env.node(0).head();
-    let epoch_manager = env.node(0).client().epoch_manager.clone();
-    let block_producer = |height| epoch_manager.get_block_producer(&head.epoch_id, height).unwrap();
-    let v7_height = (head.height + 3..)
-        .find(|&height| block_producer(height) != block_producer(height + 1))
-        .unwrap();
+    let (v7_height, v7_producer, _) = env.node(0).find_producer_change_in_epoch(head.height + 3);
     for node_data in &env.node_datas {
         let signer = create_test_signer(node_data.account_id.as_str());
         let peer_actor = env.test_loop.data.get_mut(&node_data.peer_manager_sender.actor_handle());
@@ -79,7 +75,6 @@ fn setup_v7_block_broadcast(protocol_version: ProtocolVersion) -> (TestLoopEnv, 
             other => HandlerResult::Unhandled(other),
         }));
     }
-    let v7_producer = block_producer(v7_height);
     (env, V7BlockBroadcast { v7_height, v7_producer })
 }
 

@@ -1,3 +1,4 @@
+mod adversarial_header_sync;
 mod adversarial_height;
 mod adversarial_sync_block;
 mod continuous_epoch_sync;

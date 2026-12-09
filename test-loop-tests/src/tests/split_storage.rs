@@ -85,8 +85,8 @@ fn test_split_storage_cold_head_advances() {
 
     #[cfg(feature = "test_features")]
     {
-        env.validator_mut().validate_store();
-        env.archival_node_mut().validate_store();
+        env.validator_runner().validate_store();
+        env.archival_runner().validate_store();
     }
 }
 
