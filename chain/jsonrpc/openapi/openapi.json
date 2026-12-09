@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "NEAR Protocol JSON RPC API",
-    "version": "1.3.43"
+    "version": "1.3.44"
   },
   "paths": {
     "/EXPERIMENTAL_call_function": {
@@ -23148,6 +23148,13 @@
             "default": 1,
             "description": "Zstd compression level for state parts.",
             "format": "int32",
+            "type": "integer"
+          },
+          "stale_sync_hash_threshold": {
+            "default": 100,
+            "description": "A syncing node restarts from epoch sync when a verified height is more than\n`epoch_length + stale_sync_hash_threshold` blocks above its sync hash.\nDuring state sync the node can verify blocks only up to the end of the\nepoch after its sync hash's epoch, so networks with short epochs must set\na lower value. Mainnet and testnet do not need to change it.",
+            "format": "uint64",
+            "minimum": 0,
             "type": "integer"
           },
           "sync": {

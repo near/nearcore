@@ -398,8 +398,10 @@ pub struct StateSyncConfig {
     pub parts_compression_lvl: i32,
     /// A syncing node restarts from epoch sync when a verified height is more than
     /// `epoch_length + stale_sync_hash_threshold` blocks above its sync hash.
-    /// Not read from `config.json`: only tests change it.
-    #[serde(skip, default = "default_stale_sync_hash_threshold")]
+    /// During state sync the node can verify blocks only up to the end of the
+    /// epoch after its sync hash's epoch, so networks with short epochs must set
+    /// a lower value. Mainnet and testnet do not need to change it.
+    #[serde(default = "default_stale_sync_hash_threshold")]
     pub stale_sync_hash_threshold: BlockHeightDelta,
 }
 
