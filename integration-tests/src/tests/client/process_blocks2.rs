@@ -1,6 +1,5 @@
 use crate::env::test_env::TestEnv;
 use crate::env::test_env_builder::TestEnvBuilder;
-use assert_matches::assert_matches;
 use near_async::messaging::{IntoSender, noop};
 use near_chain::test_utils::is_optimistic_block_in_processing;
 use near_chain::validate::validate_chunk_with_chunk_extra;
@@ -67,6 +66,8 @@ fn test_not_process_height_twice() {
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_not_process_same_block_twice() {
+    use assert_matches::assert_matches;
+
     let mut env = TestEnv::default_builder().build();
 
     // Produce block 1
