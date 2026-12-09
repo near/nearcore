@@ -907,7 +907,8 @@ impl BorshDeserialize for EccTransaction {
 }
 
 /// Kept in sync with the plain impl by `test_ecc_bounded_decode_matches_plain`. The buffers
-/// `new_with_state_init` hashes are dropped before it returns, so they are not charged.
+/// `new_with_state_init` hashes are not charged. Charges count only the memory the decoded value
+/// keeps, not peak memory, and those buffers are dropped before it returns.
 impl BorshDeserializeBounded for EccTransaction {
     fn deserialize_bounded_alloc<R: Read>(
         reader: &mut R,
@@ -2557,7 +2558,7 @@ mod tests {
             assert_eq!(assert_bounded_decode_matches_plain::<Transaction>(&bytes).unwrap(), tx);
             assert_bounded_decode_matches_plain_on_corruptions::<Transaction>(&bytes);
         }
-        for bytes in [vec![2, 5, 0, 0, 0, 0, 0, 0], vec![0, 0, 0, 0]] {
+        for bytes in [vec![2, 5, 0, 0, 0, 0, 0, 0], vec![0, 0, 0, 0], vec![1, 0, 0, 0, 0]] {
             assert!(assert_bounded_decode_matches_plain::<Transaction>(&bytes).is_err());
         }
     }

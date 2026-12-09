@@ -3,9 +3,7 @@
 
 use borsh::io::{Read, Result};
 use borsh::{BorshDeserialize, Budget};
-pub use near_primitives_core::borsh_bounded::{
-    account_id, balance, gas, option_account_id, option_balance, option_shard_id_and_account_id,
-};
+pub use near_primitives_core::borsh_bounded::*;
 use ordered_float::NotNan;
 
 /// `NotNan<f64>` is an `f64` plus a NaN check, so its plain decoder never allocates.

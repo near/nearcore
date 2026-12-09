@@ -1601,7 +1601,7 @@ where
 }
 
 /// Checks that a bounded decode of `bytes` charges exactly `expected` bytes, the root
-/// `size_of::<T>()` included, and that a limit one byte lower fails with `LimitExceeded`.
+/// `size_of::<T>()` included, and that every lower limit fails with `LimitExceeded`.
 #[track_caller]
 pub fn assert_bounded_charge<T: BorshDeserializeBounded + Debug>(
     bytes: &[u8],
@@ -1610,8 +1610,9 @@ pub fn assert_bounded_charge<T: BorshDeserializeBounded + Debug>(
     let mut budget = Budget::from_bytes(usize::MAX);
     let value = T::try_from_slice_bounded(bytes, &mut budget).unwrap();
     assert_eq!(budget.used_bytes(), expected);
-    let limit = expected.checked_sub(1).expect("the root size_of is always charged");
-    let err = T::try_from_slice_bounded(bytes, &mut Budget::from_bytes(limit)).unwrap_err();
-    assert!(LimitExceeded::from_io_error(&err).is_some(), "{err}");
+    for limit in 0..expected {
+        let err = T::try_from_slice_bounded(bytes, &mut Budget::from_bytes(limit)).unwrap_err();
+        assert!(LimitExceeded::from_io_error(&err).is_some(), "limit {limit}: {err}");
+    }
     value
 }
