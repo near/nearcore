@@ -42,9 +42,13 @@ use tokio::sync::oneshot::error::TryRecvError;
 use tokio_util::sync::CancellationToken;
 
 /// A verified block from a later epoch than the sync hash and above the
-/// returned height makes the sync hash stale. By then the network is near the
-/// next epoch's sync point, and peers have most likely replaced this sync
-/// hash's snapshot.
+/// returned height makes the sync hash stale.
+///
+/// The epoch check alone fires too early. Without spice, the sync hash is a few
+/// blocks into its epoch. Peers replace the snapshot when they set the next sync
+/// hash, a few blocks into the next epoch. Until then they still serve these
+/// parts. This height keeps the node syncing until about that point. With short
+/// epochs (tests), these few blocks are a large part of the time the node has.
 ///
 /// The next sync hash can come later than this height: without spice if the
 /// next epoch misses more chunks early on than this one did, with spice if
