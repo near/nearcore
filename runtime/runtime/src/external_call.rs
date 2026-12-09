@@ -183,7 +183,7 @@ pub(crate) enum ExternalCallResult {
 ///
 /// Returns `Deferred`, with nothing written, when the call's cold code does not fit the chunk's
 /// compilation budget. Unlike receipts, external calls are skipped rather than queued for retry,
-/// like calls beyond the chunk's ECC count limit, and get no outcome. What was recorded for them
+/// like a repeat of a transaction earlier in the chunk, and get no outcome. What was recorded for them
 /// still counts toward the storage proof share, and their fee compute counts toward both the
 /// chunk's compute and its ECC compute share.
 ///
@@ -701,6 +701,10 @@ fn gas_exceeded() -> TxExecutionError {
 /// compilation budget. Unlike receipts, external calls are skipped rather than queued for retry.
 /// Admission survives a refused call's rollback because compilation work has already been done.
 ///
+/// Before a protocol upgrade that changes the compiled-contract cache key, an admitted call's code
+/// is also compiled for the next VM config in the background, as receipts' code is in the
+/// preparation pipeline.
+///
 /// A `RuntimeError`, such as a storage error, stops applying the chunk.
 pub(crate) fn run_external_call(
     state_update: &mut TrieUpdate,
@@ -764,9 +768,15 @@ pub(crate) fn run_external_call(
             {
                 // The size comes from the preparation above, which read it outside the recording
                 // budget. Reading it again here, inside the budget, could fail the read and stop
-                // the chunk instead of refusing the call.
-                let code_len = code_len
-                    .expect("ECCs exist only with fix_contract_loading_cost, which sizes the code");
+                // the chunk instead of refusing the call. The preparation always sizes an ECC's
+                // code, as ECCs exist only with `fix_contract_loading_cost`
+                // (`test_external_calls_have_contract_loading_cost_fix`).
+                let Some(code_len) = code_len else {
+                    return Err(RuntimeError::ExecutionInvariantBroken(
+                        "external call without the code size, which fix_contract_loading_cost provides"
+                            .to_string(),
+                    ));
+                };
                 // TODO(ecc): This contract compilation admission is
                 // completely free if the ecc is refused. But it can still
                 // block a shard from executing. Solve this before
