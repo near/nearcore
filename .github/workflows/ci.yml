@@ -1,6 +1,6 @@
 name: CI
 
-#cspell:ignore endgroup etime ppid
+#cspell:ignore choco endgroup etime ppid
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
