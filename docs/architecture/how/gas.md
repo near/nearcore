@@ -328,6 +328,36 @@ that the chunk processes no receipts, at no cost to anyone and with the chunk
 still produced and rewarded. The work of rejecting such calls is bounded by
 `max_external_calls_per_chunk` instead.
 
+A chunk also limits how much contract code it compiles (the
+`ContractCompilationStatus` protocol feature). Code counts as compiled once a
+chunk has compiled it at the current VM config, which the state records by code
+hash. Code that is not compiled yet counts its size toward the chunk's budget,
+`max_cold_contract_bytes_per_chunk`, 4 MiB, once per chunk however often it
+runs. External calls share the budget with receipts and run first, so the code
+they admit counts toward it before any receipt's, and is free for receipts
+afterwards.
+
+A call's code is admitted after its fees are checked and its state init is
+installed, right before the run. A call whose code does not fit what is left of
+the budget is skipped. It gets no outcome and pays nothing, its state init
+install is rolled back, and nothing else it would write is written. The
+compute of its fees still counts toward the chunk and the compute share, as
+does the storage proof it recorded toward the storage proof share, because
+validators did that work. Unlike the head of the delayed receipt queue,
+external calls get no overrun of the budget, but the budget is at least
+`max_contract_size`, so the first call in a chunk to code that is not compiled
+yet always fits. A call that does not fit marks the budget as reached, as a
+receipt that does not fit does, so the chunk's receipts wait for a later chunk,
+except the head of the delayed receipt queue. An admission stays even if the
+contract rejects the call, since the code was compiled either way, and nobody
+pays for it.
+
+The chunk producer runs the calls against the budget as apply does, and leaves
+a call whose code does not fit in the pool for a later chunk. It forgets the
+admission of a call that the contract rejects, since that call stays out of the
+chunk and apply never compiles its code. So only a dishonest producer puts a
+call that apply skips into a chunk.
+
 The producer puts signed transactions into the chunk first, and then runs the
 calls one at a time on a thread of their own, on the state at the start of the
 chunk. A call sees its contract's balance after the signed transactions ahead of
