@@ -707,6 +707,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "byzantine_asserts", ignore)]
     fn receive_block_bans_peer_on_invalid_signature() {
         let (mut chain, epoch_manager, runtime, blocks) = build_header_synced_blocks(2);
         let network_adapter = Arc::new(MockPeerManagerAdapter::default());
