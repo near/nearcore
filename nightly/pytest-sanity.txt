@@ -12,10 +12,6 @@ pytest sanity/rpc_tx_forwarding.py
 pytest sanity/rpc_tx_forwarding.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/rpc_tx_forwarding.py --features nightly,protocol_feature_spice
-pytest sanity/rpc_missing_block.py
-pytest sanity/rpc_missing_block.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/rpc_missing_block.py --features nightly,protocol_feature_spice
 pytest sanity/one_val.py
 pytest sanity/one_val.py nightly --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
@@ -73,18 +69,9 @@ pytest sanity/slow_chunk.py --features nightly
 #pytest sanity/slow_chunk.py --features nightly,protocol_feature_spice
 
 pytest sanity/large_witness.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/large_witness.py --features nightly,protocol_feature_spice
-
-# Tests for congestion control
-pytest sanity/congestion_control.py
-pytest sanity/congestion_control.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/congestion_control.py --features nightly,protocol_feature_spice
-pytest sanity/congestion_control_genesis_bootstrap.py
-pytest sanity/congestion_control_genesis_bootstrap.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/congestion_control_genesis_bootstrap.py --features nightly,protocol_feature_spice
+# Under spice a chunk is included without waiting for endorsements, so a large witness causes no
+# missing chunks. `test_spice_large_witness_is_certified` in
+# `test-loop-tests/src/tests/spice/large_witness.rs` covers the spice witness path.
 
 # Tests the correct operation of the view client without using memtries (#11312).
 pytest sanity/rpc_view_history.py

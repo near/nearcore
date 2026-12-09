@@ -1,8 +1,8 @@
 //! Transaction-inclusion limits and RPC rejection under congestion control: how
-//! many transactions get included per chunk as a shard becomes congested, and that
-//! the RPC layer rejects transactions to a fully-congested shard. Runs under spice
-//! and non-spice; congestion is read from the executed `ChunkExtra` at the
-//! execution head.
+//! many transactions get included per chunk as a shard becomes congested, that
+//! the RPC layer rejects transactions to a fully-congested shard, and that the
+//! shard drains afterwards. Runs under spice and non-spice; congestion is read
+//! from the executed `ChunkExtra` at the execution head.
 
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
@@ -25,6 +25,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::{ShardLayout, ShardUId};
 use near_primitives::sharding::ShardChunk;
 use near_primitives::transaction::SignedTransaction;
+use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{Balance, Gas, ShardId};
 use near_primitives::version::PROTOCOL_VERSION;
 use near_primitives::views::FinalExecutionStatus;
@@ -95,20 +96,19 @@ fn head_chunk_num_tx(node: &TestLoopNode, shard_id: ShardId) -> usize {
     head_chunk(node, shard_id).to_transactions().len()
 }
 
-/// Congestion info of the shard's last executed chunk, from its `ChunkExtra` at
-/// `last_executed()` (the execution head, which trails consensus under spice).
-fn head_congestion_info(node: &TestLoopNode, shard_id: ShardId) -> CongestionInfo {
+/// `ChunkExtra` of the shard's last executed chunk, at `last_executed()` (the execution head,
+/// which trails consensus under spice).
+fn head_chunk_extra(node: &TestLoopNode, shard_id: ShardId) -> Arc<ChunkExtra> {
     let executed_hash = node.last_executed().last_block_hash;
     let block = node.block(executed_hash);
     let shard_layout =
         node.client().epoch_manager.get_shard_layout(block.header().epoch_id()).unwrap();
     let shard_uid = ShardUId::from_shard_id_and_layout(shard_id, &shard_layout);
-    node.client()
-        .chain
-        .chain_store()
-        .get_chunk_extra(&executed_hash, &shard_uid)
-        .unwrap()
-        .congestion_info()
+    node.client().chain.chain_store().get_chunk_extra(&executed_hash, &shard_uid).unwrap()
+}
+
+fn head_congestion_info(node: &TestLoopNode, shard_id: ShardId) -> CongestionInfo {
+    head_chunk_extra(node, shard_id).congestion_info()
 }
 
 fn head_congestion_control_config(node: &TestLoopNode) -> CongestionControlConfig {
@@ -468,7 +468,7 @@ fn slow_test_transaction_filtering() {
 }
 
 /// Test that RPC clients stop accepting transactions when the receiver is
-/// fully congested.
+/// fully congested, and that the receiver drains once the load stops.
 #[test]
 fn test_rpc_client_rejection() {
     init_test_logger();
@@ -501,5 +501,37 @@ fn test_rpc_client_rejection() {
     assert_matches!(
         process_tx(&env, fn_tx),
         ProcessTxResponse::InvalidTx(InvalidTxError::ShardCongested { .. })
+    );
+
+    // Check that the receiver shard uses its whole gas limit and delays receipts, while another
+    // shard delays nothing. The receiver also buffers a little: refunds go to the sender's shard.
+    let contract_id: AccountId = CONTRACT_ID.parse().unwrap();
+    let shard_layout = env
+        .validator()
+        .client()
+        .epoch_manager
+        .get_shard_layout(&env.validator().head().epoch_id)
+        .unwrap();
+    let contract_shard_id = shard_layout.account_id_to_shard_id(&contract_id);
+    let other_shard_id = shard_layout.shard_ids().find(|&id| id != contract_shard_id).unwrap();
+    let chunk_extra = head_chunk_extra(&env.validator(), contract_shard_id);
+    let congestion_info = chunk_extra.congestion_info();
+    assert!(chunk_extra.gas_used() >= chunk_extra.gas_limit(), "{chunk_extra:?}");
+    assert!(congestion_info.delayed_receipts_gas() > 0, "{congestion_info:?}");
+    assert!(congestion_info.receipt_bytes() > 0, "{congestion_info:?}");
+    let other_congestion_info = head_congestion_info(&env.validator(), other_shard_id);
+    assert_eq!(other_congestion_info.delayed_receipts_gas(), 0, "{other_congestion_info:?}");
+
+    // Check that the receiver shard drains once no more transactions arrive.
+    env.validator_runner().run_until(
+        |node| {
+            let chunk_extra = head_chunk_extra(node, contract_shard_id);
+            let congestion_info = chunk_extra.congestion_info();
+            chunk_extra.gas_used() == Gas::ZERO
+                && congestion_info.delayed_receipts_gas() == 0
+                && congestion_info.buffered_receipts_gas() == 0
+                && congestion_info.receipt_bytes() == 0
+        },
+        Duration::seconds(300),
     );
 }

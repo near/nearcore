@@ -1,7 +1,11 @@
 use crate::setup::builder::TestLoopBuilder;
+use crate::setup::drop_condition::DropCondition;
 use crate::utils::account::{create_account_id, create_validator_id};
 use crate::utils::sharded_rpc::{assert_rpc_error, rpc_error_info};
+use axum::http::StatusCode;
+use futures::FutureExt;
 use near_async::time::Duration;
+use near_jsonrpc::client::JSONRPC_RESPONSE_LIMIT;
 use near_jsonrpc_primitives::errors::ServerError;
 use near_jsonrpc_primitives::message::Message;
 use near_jsonrpc_primitives::types::config::RpcProtocolConfigRequest;
@@ -19,6 +23,7 @@ use near_primitives::types::{
 use near_primitives::version::PROTOCOL_VERSION;
 use near_primitives::views::TxExecutionStatus;
 use serde_json::json;
+use std::collections::HashSet;
 
 /// Get a block by height using jsonrpc
 #[test]
@@ -36,6 +41,73 @@ fn test_rpc_block_by_height() {
         .unwrap();
 
     assert_eq!(result.header.height, 1, "expected block height 1, got {}", result.header.height);
+}
+
+#[test]
+fn test_rpc_block_by_missing_height() {
+    init_test_logger();
+
+    // Setup: four validators, so the chain keeps going without the block at the skipped height.
+    // Dropping a block right after genesis stops the chain, so run into the middle of the second
+    // epoch first.
+    let epoch_length = 10;
+    let mut env =
+        TestLoopBuilder::new().validators(4, 0).enable_rpc().epoch_length(epoch_length).build();
+    env.rpc_runner().run_until_head_height(epoch_length + epoch_length / 2);
+
+    // Apply: drop the broadcast of a block not produced yet. Its producer keeps it, so pick a
+    // height whose next block has another producer; that one builds on the block before it.
+    let head_height = env.rpc_node().head().height;
+    let (skipped_height, _, _) = env.rpc_node().find_producer_change_in_epoch(head_height + 2);
+    env = env.drop(DropCondition::BlocksByHeight(HashSet::from([skipped_height])));
+    env.rpc_runner().run_until_executed_height(skipped_height + 3);
+    let latest_height = env.rpc_node().head().height;
+    assert!(
+        env.rpc_node().client().chain.get_block_hash_by_height(skipped_height).is_err(),
+        "the chain has a block at the skipped height {skipped_height}"
+    );
+
+    // Check: a height without a block returns HTTP 422 with `UNKNOWN_BLOCK` below the latest
+    // block, and HTTP 200 with `UNKNOWN_BLOCK` above it. Every other height returns its block.
+    let mut block_by_height = |height| {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": "dontcare",
+            "method": "block",
+            "params": { "block_id": height },
+        });
+        let (status, body) = env
+            .rpc_runner()
+            .run_with_jsonrpc_client(
+                |client| {
+                    let transport = client.transport.clone();
+                    async move {
+                        let body = request.to_string().into_bytes();
+                        Ok(transport
+                            .send_http_request("/", body, JSONRPC_RESPONSE_LIMIT, &[])
+                            .await
+                            .unwrap())
+                    }
+                    .boxed()
+                },
+                Duration::seconds(5),
+            )
+            .unwrap();
+        (status, serde_json::from_slice::<serde_json::Value>(&body).unwrap())
+    };
+    for height in 1..=latest_height {
+        let (status, body) = block_by_height(height);
+        if height == skipped_height {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "height {height}: {body}");
+            assert_eq!(body["error"]["cause"]["name"], "UNKNOWN_BLOCK", "height {height}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "height {height}: {body}");
+            assert_eq!(body["result"]["header"]["height"], height, "height {height}");
+        }
+    }
+    let (status, body) = block_by_height(latest_height + 9999);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["error"]["cause"]["name"], "UNKNOWN_BLOCK");
 }
 
 /// Submit a simple transfer transaction using jsonrpc "broadcast_tx_commit" and wait for it to finish.

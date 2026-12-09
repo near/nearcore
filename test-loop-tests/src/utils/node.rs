@@ -71,6 +71,25 @@ impl<'a> TestLoopNode<'a> {
         self.client().chain.tail()
     }
 
+    /// Finds the first height from `min_height` on, in the next block's epoch, whose next height has
+    /// another producer. Returns the height and both producers. If that height's block is dropped
+    /// or held back, the next producer builds on the block before it.
+    pub fn find_producer_change_in_epoch(
+        &self,
+        min_height: BlockHeight,
+    ) -> (BlockHeight, AccountId, AccountId) {
+        let head = self.head();
+        let epoch_manager = &self.client().epoch_manager;
+        let epoch_id = epoch_manager.get_epoch_id_from_prev_block(&head.last_block_hash).unwrap();
+        let head_info = epoch_manager.get_block_info(&head.last_block_hash).unwrap();
+        let next_epoch_start = epoch_manager.get_estimated_next_epoch_start(&head_info).unwrap();
+        let producer = |height| epoch_manager.get_block_producer(&epoch_id, height).unwrap();
+        (min_height..next_epoch_start - 1)
+            .map(|height| (height, producer(height), producer(height + 1)))
+            .find(|(_, producer, next_producer)| producer != next_producer)
+            .expect("the epoch has no height whose next height has another producer")
+    }
+
     pub fn chunk_tail(&self) -> BlockHeight {
         self.client().chain.chain_store().chunk_tail()
     }
