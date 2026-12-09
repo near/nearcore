@@ -14406,7 +14406,8 @@ start unless <code>ADVERSARY_CONSENT=1</code> is set.</p>
 that it normally would not perform.</p>
 <p>The actions can include lying about the known chain height, producing multiple
 blocks for the same height, or disabling doomslug.</p>
-<p>See all the tests under <code>pytest/tests/adversarial</code> for some examples.</p>
+<p>See <code>test_rpc_adv_switch_to_height</code> and <code>test_rpc_adv_produce_blocks</code> in
+<code>test-loop-tests/src/tests/jsonrpc.rs</code> for examples.</p>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="python-tests-1"><a class="header" href="#python-tests-1">Python Tests</a></h1>
 <p>To simplify writing integration tests for nearcore we have a python
@@ -14593,10 +14594,10 @@ for an example of signing and submitting a transaction.</p>
 impossible to be invoked by an honest node. For such tests, we provide the
 <code>adv_*</code> RPC methods. They are accepted only when <code>adversarial_mode</code> is <code>Rpc</code>,
 which the test cluster sets on every node (see above).</p>
-<p>It's an advanced feature, and more thorough documentation is a TODO. Most of the
-tests that use these methods are under <code>{nearcore}/pytest/tests/adversarial</code>,
-refer to them for how they can be used. See <code>process_adversarial_request_internal</code>
-in <code>chain/jsonrpc/src/lib.rs</code> for the list of methods, and
+<p>It's an advanced feature, and more thorough documentation is a TODO. For an
+example, see <code>BaseNode.check_store</code> in <code>{nearcore}/pytest/lib/cluster.py</code>, which
+calls <code>adv_check_store</code>. See <code>process_adversarial_request_internal</code> in
+<code>chain/jsonrpc/src/lib.rs</code> for the list of methods, and
 <code>NetworkAdversarialMessage</code> in <code>chain/client/src/client_actor.rs</code> for how they
 reach the node.</p>
 <h2 id="interfering-with-the-network"><a class="header" href="#interfering-with-the-network">Interfering with the network</a></h2>

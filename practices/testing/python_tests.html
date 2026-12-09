@@ -326,10 +326,10 @@ for an example of signing and submitting a transaction.</p>
 impossible to be invoked by an honest node. For such tests, we provide the
 <code>adv_*</code> RPC methods. They are accepted only when <code>adversarial_mode</code> is <code>Rpc</code>,
 which the test cluster sets on every node (see above).</p>
-<p>It's an advanced feature, and more thorough documentation is a TODO. Most of the
-tests that use these methods are under <code>{nearcore}/pytest/tests/adversarial</code>,
-refer to them for how they can be used. See <code>process_adversarial_request_internal</code>
-in <code>chain/jsonrpc/src/lib.rs</code> for the list of methods, and
+<p>It's an advanced feature, and more thorough documentation is a TODO. For an
+example, see <code>BaseNode.check_store</code> in <code>{nearcore}/pytest/lib/cluster.py</code>, which
+calls <code>adv_check_store</code>. See <code>process_adversarial_request_internal</code> in
+<code>chain/jsonrpc/src/lib.rs</code> for the list of methods, and
 <code>NetworkAdversarialMessage</code> in <code>chain/client/src/client_actor.rs</code> for how they
 reach the node.</p>
 <h2 id="interfering-with-the-network"><a class="header" href="#interfering-with-the-network">Interfering with the network</a></h2>
