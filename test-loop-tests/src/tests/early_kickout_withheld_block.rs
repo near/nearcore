@@ -133,8 +133,6 @@ fn build_env() -> TestLoopEnv {
 }
 
 #[test]
-// TODO(spice-test): Check relevance to SPICE and enable if applicable.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_withheld_block_mid_epoch() {
     init_test_logger();
     let env = build_env();
@@ -149,8 +147,6 @@ fn slow_test_withheld_block_mid_epoch() {
 
 /// Both siblings open the next epoch, leaving the canonical basis in the previous epoch.
 #[test]
-// TODO(spice-test): Check relevance to SPICE and enable if applicable.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_withheld_block_at_epoch_boundary() {
     init_test_logger();
     let mut env = build_env();
