@@ -31,7 +31,7 @@ use near_async::time::{Clock, Duration, Instant};
 use near_chain::chain::{
     BlockCatchUpRequest, BlockMissingChunks, BlocksCatchUpState, VerifyBlockHashAndSignatureResult,
 };
-use near_chain::orphan::OrphanMissingChunks;
+use near_chain::orphan::{MAX_ORPHAN_SIZE, OrphanMissingChunks};
 use near_chain::resharding::types::ReshardingSender;
 use near_chain::spice::core::find_newly_certified_block_hashes;
 use near_chain::state_snapshot_actor::SnapshotCallbacks;
@@ -1318,6 +1318,7 @@ impl Client {
         }
 
         let prev_hash = *block.header().prev_hash();
+        let block_height = block.header().height();
         let block = block.into();
         self.verify_and_rebroadcast_block(&block, was_requested, &peer_id)?;
         let provenance =
@@ -1326,9 +1327,14 @@ impl Client {
         match &res {
             Ok(()) => {}
             Err(near_chain::Error::Orphan) => {
+                // If the previous block is not known, try to fetch the previous bocks, as long as
+                // they'll fit in the orphan cache.
                 let is_orphan = self.chain.is_orphan(&prev_hash);
-                tracing::trace!(target: "chain", ?prev_hash, is_orphan, "orphan error");
-                if !is_orphan {
+                let head_height = self.chain.head()?.height;
+                let near_head =
+                    block_height.saturating_sub(head_height) < MAX_ORPHAN_SIZE as BlockHeight;
+                tracing::trace!(target: "chain", ?prev_hash, is_orphan, near_head, "orphan error");
+                if !is_orphan && near_head {
                     self.request_block(prev_hash, peer_id)
                 }
             }

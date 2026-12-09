@@ -16,7 +16,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 /// Maximum number of orphans chain can store.
-const MAX_ORPHAN_SIZE: usize = 32;
+pub const MAX_ORPHAN_SIZE: usize = 32;
 
 /// Maximum age of orphan to store in the chain.
 const MAX_ORPHAN_AGE_SECS: u64 = 300;
