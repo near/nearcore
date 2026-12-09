@@ -16,8 +16,7 @@ use std::sync::Arc;
 const GARBAGE_SIZE_MBS: u64 = 20;
 
 #[test]
-// Needs `test_features` for the storage proof garbage.
-#[cfg_attr(not(all(feature = "protocol_feature_spice", feature = "test_features")), ignore)]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_large_witness_is_certified() {
     init_test_logger();
 

@@ -23,9 +23,6 @@
 //!   base layout, fires again on the child shard the producer lands on, and the
 //!   persisted rows across the split resolve with no `ChunkProducerNotInDB`.
 //!
-//! All of these require `test_features` (adversarial messages, plus the threshold setter
-//! below).
-//!
 //! Production accumulates misses from epoch start but keeps the blacklist suppressed
 //! through a 1000-block start-of-epoch grace, so the earliest exclusion is ~1000 blocks
 //! in — far more than a test-loop chain can run. All of them therefore shrink both
