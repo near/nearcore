@@ -7,7 +7,7 @@ use crate::{
     universal_state_init::{RawStateInit, UniversalStateInit, state_init_counts},
 };
 use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
-use near_crypto::PublicKey;
+use near_crypto::{PublicKey, StakingKey};
 use near_primitives_core::account::AccessKey;
 // This type used to be defined here, then moved to core primitives to give access to the vm
 // runtime. Reexporting it here avoids breakage on depending crates.
@@ -313,7 +313,7 @@ pub struct StakeAction {
     #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub stake: Balance,
     /// Validator key which will be used to sign transactions on behalf of signer_id
-    pub public_key: PublicKey,
+    pub public_key: StakingKey,
 }
 
 #[derive(
@@ -452,6 +452,10 @@ impl Action {
         }))
     }
 
+    pub fn stake(stake: Balance, public_key: impl Into<StakingKey>) -> Self {
+        Action::Stake(Box::new(StakeAction { stake, public_key: public_key.into() }))
+    }
+
     /// Whether this is a delegate action (meta transaction). Delegate actions
     /// must not be nested inside one another, so this is the single predicate
     /// the nesting guard and JSON schema filter rely on. Exhaustive by design:
@@ -521,8 +525,13 @@ impl Action {
                         .iter()
                         .any(|handle| handle.key_type().is_post_quantum())
                 }),
+            // A hybrid staking key carries only the hash of a post-quantum key, and it is
+            // not verified against anything.
+            Action::Stake(a) => match &a.public_key {
+                StakingKey::Unsupported(public_key) => public_key.key_type().is_post_quantum(),
+                StakingKey::Ed25519(_) | StakingKey::Hybrid { .. } => false,
+            },
             // Each of these carries a single pubkey.
-            Action::Stake(a) => a.public_key.key_type().is_post_quantum(),
             Action::AddKey(a) => a.public_key.key_type().is_post_quantum(),
             Action::DeleteKey(a) => a.public_key.key_type().is_post_quantum(),
             Action::TransferToGasKey(a) => a.public_key.key_type().is_post_quantum(),

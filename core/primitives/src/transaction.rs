@@ -1608,10 +1608,7 @@ mod tests {
                     Balance::from_yoctonear(1_000_000),
                 ),
                 Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(123) }),
-                Action::Stake(Box::new(StakeAction {
-                    public_key: public_key.clone(),
-                    stake: Balance::from_yoctonear(1_000_000),
-                })),
+                Action::stake(Balance::from_yoctonear(1_000_000), public_key.clone()),
                 Action::AddKey(Box::new(AddKeyAction {
                     public_key: public_key.clone(),
                     access_key: AccessKey {
@@ -1649,10 +1646,7 @@ mod tests {
                     Balance::from_yoctonear(1_000_000),
                 ),
                 Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(123) }),
-                Action::Stake(Box::new(StakeAction {
-                    public_key: public_key.clone(),
-                    stake: Balance::from_yoctonear(1_000_000),
-                })),
+                Action::stake(Balance::from_yoctonear(1_000_000), public_key.clone()),
                 Action::AddKey(Box::new(AddKeyAction {
                     public_key: public_key.clone(),
                     access_key: AccessKey {
@@ -2185,10 +2179,7 @@ mod tests {
                 access_key: AccessKey::full_access(),
             })),
             Action::DeleteKey(Box::new(DeleteKeyAction { public_key: ed.clone() })),
-            Action::Stake(Box::new(StakeAction {
-                public_key: ed,
-                stake: Balance::from_yoctonear(1),
-            })),
+            Action::stake(Balance::from_yoctonear(1), ed),
         ];
         for action in cases {
             assert!(
@@ -2209,10 +2200,7 @@ mod tests {
                 access_key: AccessKey::full_access(),
             })),
             Action::DeleteKey(Box::new(DeleteKeyAction { public_key: pq.clone() })),
-            Action::Stake(Box::new(StakeAction {
-                public_key: pq,
-                stake: Balance::from_yoctonear(1),
-            })),
+            Action::stake(Balance::from_yoctonear(1), pq),
         ];
         for action in cases {
             assert!(
