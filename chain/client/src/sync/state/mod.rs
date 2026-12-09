@@ -187,10 +187,10 @@ impl StateSync {
         block_hash: &CryptoHash,
         now: Utc,
     ) -> (bool, bool) {
-        // The sync hash block is saved as an orphan. The other blocks are saved
-        // as regular blocks. Check if block exists depending on that.
+        // The sync hash block is kept in memory by the chain. The other blocks are
+        // saved as regular blocks. Check if block exists depending on that.
         let block_exists = if sync_hash == block_hash {
-            chain.is_orphan(block_hash)
+            chain.state_sync_block(block_hash).is_some()
         } else {
             chain.block_exists(block_hash)
         };
