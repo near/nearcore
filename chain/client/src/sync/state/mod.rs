@@ -28,7 +28,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
 use near_primitives::state_part::{StatePart, StatePartIndex};
 use near_primitives::state_sync::ShardStateSyncResponseHeader;
-use near_primitives::types::{BlockHeight, BlockHeightDelta, ShardId};
+use near_primitives::types::ShardId;
 use near_store::Store;
 use network::{StateSyncDownloadSourcePeer, StateSyncDownloadSourcePeerSharedState};
 use parking_lot::Mutex;
@@ -40,27 +40,6 @@ use task_tracker::{TaskHandle, TaskTracker};
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio_util::sync::CancellationToken;
-
-/// A verified block from a later epoch than the sync hash and above the
-/// returned height makes the sync hash stale. By then the network is near the
-/// next epoch's sync point, and peers have most likely replaced this sync
-/// hash's snapshot.
-///
-/// The next sync hash can come later than this height: without spice if the
-/// next epoch misses more chunks early on than this one did, with spice if
-/// execution or certification of its first block lags. Then the check fires
-/// while peers still serve these state parts, and a node that could have
-/// finished resets instead.
-///
-/// The height must stay within the epoch after the sync hash's epoch. During
-/// state sync the node knows the validators only up to that epoch, so it cannot
-/// verify any block past it.
-pub fn sync_hash_stale_above_height(
-    sync_hash_height: BlockHeight,
-    epoch_length: BlockHeightDelta,
-) -> BlockHeight {
-    sync_hash_height.saturating_add(epoch_length)
-}
 
 /// Module that manages state sync. Internally, it spawns multiple tasks to download state sync
 /// headers and parts in parallel for the requested shards, but externally, all that it exposes
@@ -221,19 +200,17 @@ impl StateSync {
     }
 
     /// The block must be verified: a peer-claimed one would let a single peer
-    /// ask us to delete our data. Its epoch must differ from the sync hash's,
-    /// which proves the sync hash's epoch ended, however long that epoch ran.
+    /// ask us to delete our data. A block from a later epoch than the sync hash
+    /// shows that the sync hash's epoch ended.
     fn cannot_finish(
         &self,
-        chain: &Chain,
         block_header: &BlockHeader,
         verified_highest: Option<&VerifiedBlockInfo>,
     ) -> bool {
         let Some(verified) = verified_highest else {
             return false;
         };
-        let stale_above = sync_hash_stale_above_height(block_header.height(), chain.epoch_length);
-        if &verified.epoch_id == block_header.epoch_id() || verified.height <= stale_above {
+        if &verified.epoch_id == block_header.epoch_id() {
             return false;
         }
         tracing::warn!(
@@ -312,7 +289,7 @@ impl StateSync {
     ) -> Result<StateSyncResult, near_chain::Error> {
         let sync_hash = sync_status.sync_hash;
         let block_header = chain.get_block_header(&sync_hash)?;
-        if self.cannot_finish(chain, &block_header, peers.verified_highest.as_ref()) {
+        if self.cannot_finish(&block_header, peers.verified_highest.as_ref()) {
             self.abandon();
             return Ok(StateSyncResult::StaleSyncHash);
         }

@@ -332,7 +332,6 @@ fn block_with_raised_height(block: &Block, height: BlockHeight) -> Arc<Block> {
 #[test]
 fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
     use near_client::SyncStatus;
-    use near_client::sync::state::sync_hash_stale_above_height;
     use near_network::types::NetworkRequests;
 
     init_test_logger();
@@ -388,16 +387,12 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
     env.shared_state.network_shared_state.mark_unresponsive(&attacker.id);
     relay_block_from_peer(&env.node_datas[victim_idx], &attacker, fake_block);
 
-    env.node_runner(0).run_for_number_of_blocks(3);
-
-    // The honest chain must stay below the threshold, or it would be the one asking
-    // for the reset and the assertion below would prove nothing.
-    let validator_height = env.node(0).head().height;
-    let stale_threshold = sync_hash_stale_above_height(sync_hash_height, epoch_length);
-    assert!(
-        validator_height <= stale_threshold,
-        "honest height {validator_height} must stay at or below {stale_threshold}",
-    );
+    // The honest chain must stay in the sync hash's epoch, or it would be the one
+    // asking for the reset and the assertion below would prove nothing.
+    let next_epoch_start =
+        env.node(0).client().epoch_manager.get_epoch_start_height(&victim_sync_hash).unwrap()
+            + epoch_length;
+    env.node_runner(0).run_until_head_height(next_epoch_start - 1);
     let SyncStatus::StateSync(state_sync_status) =
         &env.node(victim_idx).client().sync_handler.sync_status
     else {
