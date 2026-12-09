@@ -736,7 +736,24 @@ const MAX_RETRIES: u32 = 10;
 const MAX_RETRIES: u32 = 2;
 ```
 
+The same applies to checks. Do not turn off an assert in test builds. To test
+the rejection path, build the invalid value in the test, for example by changing
+a field after signing.
+
+```rust
+// GOOD: the test builds the invalid value.
+let mut message = SignedMessage::new(data, &key);
+message.data = other_data;
+assert_eq!(message.verify(), Err(Error::InvalidSignature));
+
+// BAD: the check is off in every test.
+#[cfg(not(test))]
+assert_eq!(key.public_key(), sender.public_key());
+```
+
 **Rationale:** A per-build value changes behavior for every test in the build,
 not only for the test that needs it. Tests then run code that production does
 not run, and a test can depend on the value without saying so. A parameter or
-config field puts the value in the test that uses it.
+config field puts the value in the test that uses it. An assert that is off in
+test builds is off for every test, not only for the tests that need to bypass
+it.

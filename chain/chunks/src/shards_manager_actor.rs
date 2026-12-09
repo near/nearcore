@@ -2300,7 +2300,6 @@ impl ShardsManagerActor {
             .start_timer();
         // TODO: if the number of validators exceeds the number of parts, this logic must be changed
         let chunk_header = encoded_chunk.cloned_header();
-        #[cfg(not(feature = "test_features"))]
         debug_assert_eq!(chunk_header, partial_chunk.cloned_header());
         let prev_block_hash = chunk_header.prev_block_hash();
 
