@@ -792,15 +792,15 @@ fn test_far_horizon_tx_during_sync() {
 //   - Network runs past the epoch sync horizon
 //   - Add a fresh node, add a network rule that drops state part requests
 //   - Node enters StateSync (parts blocked), record the sync hash
-//   - Advance the chain to the last block of the sync hash's epoch, then one
-//     block more
+//   - Advance the chain to sync_hash_stale_above_height, then one block more
 //
 // Assertions:
-//   - Node is not denylisted at the last block of the sync hash's epoch
-//   - Node is denylisted via EpochSyncDataReset at the first block of the next
-//     epoch
+//   - Node is not denylisted at sync_hash_stale_above_height
+//   - Node is denylisted via EpochSyncDataReset one block later
 #[test]
 fn test_far_horizon_stale_sync_hash_detection() {
+    use near_client::sync::state::sync_hash_stale_above_height;
+
     init_test_logger();
 
     let epoch_length = 10;
@@ -848,15 +848,15 @@ fn test_far_horizon_stale_sync_hash_detection() {
     let node_sync_hash = node_sync_hash.unwrap();
 
     // The stale sync hash check fires on each run_sync_step when in StateSync.
-    // Once the node verifies a block from the next epoch, it triggers
-    // EpochSyncDataReset. The syncing node verifies those blocks as the
-    // validators relay them to it.
-    let next_epoch_start =
-        env.node(0).client().epoch_manager.get_epoch_start_height(&node_sync_hash).unwrap()
-            + epoch_length;
-    env.node_runner(0).run_until_head_height(next_epoch_start - 1);
+    // Once the node verifies a block from the next epoch above
+    // sync_hash_stale_above_height, it triggers EpochSyncDataReset. The syncing
+    // node verifies those blocks as the validators relay them to it.
+    let sync_hash_height =
+        env.node(0).client().chain.get_block_header(&node_sync_hash).unwrap().height();
+    let stale_above = sync_hash_stale_above_height(sync_hash_height, epoch_length);
+    env.node_runner(0).run_until_head_height(stale_above);
     assert!(!env.test_loop.is_denylisted("new_node"));
-    env.node_runner(0).run_until_head_height(next_epoch_start);
+    env.node_runner(0).run_until_head_height(stale_above + 1);
     assert!(env.test_loop.is_denylisted("new_node"));
 }
 
