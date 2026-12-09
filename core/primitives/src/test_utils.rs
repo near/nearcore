@@ -16,7 +16,7 @@ use crate::sharding::{ShardChunkHeader, ShardChunkHeaderV3};
 use crate::stateless_validation::chunk_endorsements_bitmap::ChunkEndorsementsBitmap;
 use crate::transaction::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction,
-    DeployContractAction, NonceMode, SignedTransaction, StakeAction, Transaction, TransactionNonce,
+    DeployContractAction, NonceMode, SignedTransaction, Transaction, TransactionNonce,
     TransactionV0, TransactionV1, TransferAction,
 };
 #[cfg(feature = "clock")]
@@ -155,7 +155,7 @@ impl Transaction {
     }
 
     pub fn stake(mut self, stake: Balance, public_key: PublicKey) -> Self {
-        self.actions_mut().push(Action::Stake(Box::new(StakeAction { stake, public_key })));
+        self.actions_mut().push(Action::stake(stake, public_key));
         self
     }
     pub fn add_key(mut self, public_key: PublicKey, access_key: AccessKey) -> Self {
@@ -286,7 +286,7 @@ impl SignedTransaction {
             signer_id.clone(),
             signer_id,
             signer,
-            vec![Action::Stake(Box::new(StakeAction { stake, public_key }))],
+            vec![Action::stake(stake, public_key)],
             block_hash,
         )
     }

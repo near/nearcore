@@ -1,6 +1,7 @@
 use crate::config::total_prepaid_gas;
 use crate::verifier::ValidateReceiptMode;
-use near_crypto::key_conversion::is_valid_staking_key;
+use near_crypto::StakingKey;
+use near_crypto::key_conversion::is_valid_ed25519_staking_key;
 use near_primitives::account::AccessKeyPermission;
 use near_primitives::action::delegate::VersionedDelegateActionRef;
 use near_primitives::action::{
@@ -189,7 +190,7 @@ fn validate_action_with_mode(
             validate_function_call_action(limit_config, a, current_protocol_version, mode)
         }
         Action::Transfer(_) => validate_transfer_action(receiver, current_protocol_version, mode),
-        Action::Stake(a) => validate_stake_action(a),
+        Action::Stake(a) => validate_stake_action(a, current_protocol_version),
         Action::AddKey(a) => validate_add_key_action(limit_config, a),
         Action::DeleteKey(_) => Ok(()),
         Action::DeleteAccount(a) => validate_delete_action(a),
@@ -365,10 +366,24 @@ fn validate_function_call_action(
 }
 
 /// Validates `StakeAction`. Checks that the `public_key` is a valid staking key.
-fn validate_stake_action(action: &StakeAction) -> Result<(), ActionsValidationError> {
-    if !is_valid_staking_key(&action.public_key) {
+///
+/// A hybrid key is valid from `PostQuantumCheckpoints`. Before, it was a SECP256K1 key, and the error
+/// for it has to stay the same, as it is in the outcomes of old receipts.
+fn validate_stake_action(
+    action: &StakeAction,
+    current_protocol_version: ProtocolVersion,
+) -> Result<(), ActionsValidationError> {
+    let is_valid = match &action.public_key {
+        StakingKey::Ed25519(ed25519) => is_valid_ed25519_staking_key(ed25519),
+        StakingKey::Hybrid { ed25519, .. } => {
+            ProtocolFeature::PostQuantumCheckpoints.enabled(current_protocol_version)
+                && is_valid_ed25519_staking_key(ed25519)
+        }
+        StakingKey::Unsupported(_) => false,
+    };
+    if !is_valid {
         return Err(ActionsValidationError::UnsuitableStakingKey {
-            public_key: Box::new(action.public_key.clone()),
+            public_key: Box::new(action.public_key.to_public_key()),
         });
     }
 
@@ -620,7 +635,9 @@ fn truncate_string(s: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use itertools::Itertools;
-    use near_crypto::{KeyType, PublicKey, PublicKeyHandle, SecretKey, Signature};
+    use near_crypto::{
+        KeyType, MlDsa65PublicKeyHandle, PublicKey, PublicKeyHandle, SecretKey, Signature,
+    };
     use near_parameters::RuntimeConfigStore;
     use near_primitives::account::{AccessKey, AccessKeyPermission, FunctionCallPermission};
     use near_primitives::action::delegate::{
@@ -983,37 +1000,92 @@ mod tests {
         .expect("valid action");
     }
 
-    #[test]
-    fn test_validate_action_valid_stake() {
+    fn stake_action(public_key: impl Into<StakingKey>) -> Action {
+        Action::stake(Balance::from_yoctonear(100), public_key)
+    }
+
+    fn validate_stake(
+        public_key: impl Into<StakingKey>,
+        protocol_version: ProtocolVersion,
+    ) -> Result<(), ActionsValidationError> {
         validate_action(
             &test_limit_config(),
-            &Action::Stake(Box::new(StakeAction {
-                stake: Balance::from_yoctonear(100),
-                public_key: "ed25519:KuTCtARNzxZQ3YvXDeLjx83FDqxv2SdQTSbiq876zR7".parse().unwrap(),
-            })),
+            &stake_action(public_key),
             &"alice.near".parse().unwrap(),
-            PROTOCOL_VERSION,
+            protocol_version,
         )
-        .expect("valid action");
+    }
+
+    fn valid_staking_key() -> PublicKey {
+        "ed25519:KuTCtARNzxZQ3YvXDeLjx83FDqxv2SdQTSbiq876zR7".parse().unwrap()
+    }
+
+    fn hybrid_staking_key(ed25519: PublicKey) -> StakingKey {
+        let PublicKey::ED25519(ed25519) = ed25519 else { panic!("not an Ed25519 key") };
+        StakingKey::Hybrid { ed25519, pq_hash: MlDsa65PublicKeyHandle([1; 32]) }
+    }
+
+    #[test]
+    fn test_validate_action_valid_stake() {
+        validate_stake(valid_staking_key(), PROTOCOL_VERSION).expect("valid action");
     }
 
     #[test]
     fn test_validate_action_invalid_staking_key() {
         assert_eq!(
-            validate_action(
-                &test_limit_config(),
-                &Action::Stake(Box::new(StakeAction {
-                    stake: Balance::from_yoctonear(100),
-                    public_key: PublicKey::empty(KeyType::ED25519),
-                })),
-                &"alice.near".parse().unwrap(),
-                PROTOCOL_VERSION,
-            )
-            .expect_err("Expected an error"),
+            validate_stake(PublicKey::empty(KeyType::ED25519), PROTOCOL_VERSION)
+                .expect_err("Expected an error"),
             ActionsValidationError::UnsuitableStakingKey {
                 public_key: PublicKey::empty(KeyType::ED25519).into(),
             },
         );
+    }
+
+    #[test]
+    fn test_validate_action_stake_hybrid_key() {
+        let key = hybrid_staking_key(valid_staking_key());
+        let enabled_from = ProtocolFeature::PostQuantumCheckpoints.protocol_version();
+        validate_stake(key.clone(), enabled_from).expect("valid action");
+
+        // Before the feature the key is a SECP256K1 key. The error must stay the same, it is
+        // in the outcomes of old receipts.
+        let secp256k1 = key.to_public_key();
+        assert!(matches!(secp256k1, PublicKey::SECP256K1(_)));
+        assert_eq!(
+            validate_stake(key, enabled_from - 1).expect_err("Expected an error"),
+            ActionsValidationError::UnsuitableStakingKey { public_key: secp256k1.into() },
+        );
+    }
+
+    #[test]
+    fn test_validate_action_stake_hybrid_key_with_invalid_ed25519() {
+        let key = hybrid_staking_key(PublicKey::empty(KeyType::ED25519));
+        let enabled_from = ProtocolFeature::PostQuantumCheckpoints.protocol_version();
+        assert_eq!(
+            validate_stake(key.clone(), enabled_from).expect_err("Expected an error"),
+            ActionsValidationError::UnsuitableStakingKey { public_key: key.to_public_key().into() },
+        );
+    }
+
+    #[test]
+    fn test_validate_action_stake_secp256k1_key_is_hybrid() {
+        // What a pool passes: the encoding of a SECP256K1 key made of the two parts.
+        let key = hybrid_staking_key(valid_staking_key()).to_public_key();
+        let enabled_from = ProtocolFeature::PostQuantumCheckpoints.protocol_version();
+        validate_stake(key, enabled_from).expect("valid action");
+    }
+
+    #[test]
+    fn test_validate_action_stake_ml_dsa_key() {
+        let key = SecretKey::from_seed(KeyType::MLDSA65, "staking").public_key();
+        for version in
+            [ProtocolFeature::PostQuantumCheckpoints.protocol_version() - 1, PROTOCOL_VERSION]
+        {
+            assert_eq!(
+                validate_stake(key.clone(), version).expect_err("Expected an error"),
+                ActionsValidationError::UnsuitableStakingKey { public_key: key.clone().into() },
+            );
+        }
     }
 
     #[test]

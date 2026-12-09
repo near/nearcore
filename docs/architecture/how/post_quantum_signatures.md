@@ -193,8 +193,9 @@ Gas:
 
 ### 8. Out-of-scope (and why)
 
-- **Validator / staking keys** remain ed25519-only. `is_valid_staking_key`
-  (`core/crypto/src/key_conversion.rs`) returns false for any ML-DSA-65
+- **Validator / staking keys** stay ed25519. A stake action may also carry the
+  hash of a validator's ML-DSA-65 key, see §9. `is_valid_staking_key`
+  (`core/crypto/src/key_conversion.rs`) still returns false for any ML-DSA-65
   variant.
 - **Implicit accounts** (NEAR-style and ETH-style) unchanged. PQ implicit
   accounts are a separate research item.
@@ -204,6 +205,27 @@ Gas:
 - **ETH wallet contract** (`integration-tests/src/tests/features/wallet_contract.rs`)
   marks ML-DSA-65 unreachable in the AddKey selector path - wallet contracts
   are explicitly ed25519/secp256k1.
+
+### 9. Hybrid staking key (nightly, `PostQuantumCheckpoints`)
+
+A stake action can carry an Ed25519 key together with the hash of a validator's
+ML-DSA-65 key. Staking pools cannot be upgraded, so the pair travels in the
+encoding of a SECP256K1 public key (tag `1`, 64 bytes), which was never a valid
+staking key: the 32 bytes of the Ed25519 key, then the 32-byte hash
+(`MlDsa65PublicKey::to_public_key_handle`).
+
+- `StakeAction.public_key` is a `StakingKey` (`core/crypto/src/staking_key.rs`).
+  Its borsh, serde and JSON schema encodings are those of `PublicKey`, and the
+  conversion to and from it is lossless, so transaction hashes and RPC views do
+  not change. Decoding accepts everything `PublicKey` accepts, so an unsuitable
+  key is still rejected by action validation, not by deserialization.
+- `promise_batch_action_stake` is unchanged. It already accepted a SECP256K1
+  key, and only action validation rejected it.
+- Before `PostQuantumCheckpoints` a hybrid key is rejected with the same
+  `UnsuitableStakingKey` error as before, carrying the SECP256K1 key. The error
+  is part of old receipt outcomes. From the feature on, the Ed25519 half has to
+  pass `is_valid_ed25519_staking_key`. The hash is not checked.
+- The validator proposal gets the Ed25519 key. The hash is not stored yet.
 
 ## Caveats
 

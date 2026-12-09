@@ -4022,6 +4022,11 @@ pub fn promise_batch_action_add_gas_key_with_function_call(
 /// Appends `Stake` action to the batch of actions for the given promise pointed by
 /// `promise_idx`.
 ///
+/// The public key is a borsh-encoded Ed25519 key. From `PostQuantumCheckpoints` it can also have the
+/// encoding of a SECP256K1 key, whose 64 bytes are an Ed25519 key followed by the hash of the
+/// validator's ML-DSA-65 key. The host function itself does not tell the two apart, the stake
+/// action is validated when its receipt is created.
+///
 /// # Errors
 ///
 /// * If `promise_idx` does not correspond to an existing promise returns `InvalidPromiseIndex`.
