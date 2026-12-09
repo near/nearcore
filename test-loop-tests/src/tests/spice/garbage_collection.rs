@@ -22,7 +22,7 @@ use near_primitives::types::{Balance, BlockId, BlockReference, ShardId};
 use near_primitives::utils::{get_block_shard_id, get_block_shard_id_rev};
 #[cfg(feature = "test_features")]
 use near_primitives::utils::{get_spice_invalid_chunk_key, get_spice_invalid_chunk_key_rev};
-use near_primitives::views::QueryRequest;
+use near_primitives::views::{FinalExecutionStatus, QueryRequest};
 use near_store::DBCol;
 #[cfg(feature = "test_features")]
 use std::collections::HashSet;
@@ -79,21 +79,23 @@ fn test_spice_gc_waits_for_lagging_executor() {
         })
         .build();
 
-    // Each transfer has its base block an epoch before the block that includes it.
+    // Each transfer refers to a block hash from a prior epoch. If the header is GC'd incorrectly
+    // on lagging nodes, this triggers a divergence.
     env.validator_runner().run_until_head_height(epoch_length + 5);
+    let mut transfers = Vec::new();
     for _ in 0..(gc_num_epochs_to_keep + 2) * epoch_length {
         let validator = env.validator();
         let chain_store = validator.client().chain.chain_store();
         let base_block =
             chain_store.get_block_hash_by_height(validator.head().height - epoch_length).unwrap();
-        validator.submit_tx(SignedTransaction::send_money(
+        transfers.push(validator.submit_tx(SignedTransaction::send_money(
             validator.get_next_nonce(&sender),
             sender.clone(),
             receiver.clone(),
             &create_user_test_signer(&sender),
             Balance::from_millinear(1),
             base_block,
-        ));
+        )));
         env.validator_runner().run_for_number_of_blocks(1);
     }
     let head = env.rpc_node().head();
@@ -114,6 +116,25 @@ fn test_spice_gc_waits_for_lagging_executor() {
     assert!(response.is_ok(), "query at the last executed block failed: {response:?}");
 
     slow_apply.store(false, Ordering::Relaxed);
+    // Each transfer succeeds on the RPC node. Its result is read once final, before GC, which
+    // follows execution again, collects the block that holds it.
+    env.rpc_runner().run_until(
+        |node| {
+            transfers.retain(|tx_hash| {
+                let Ok(result) = node.get_final_transaction_result(tx_hash) else {
+                    return true;
+                };
+                assert!(
+                    matches!(result.status, FinalExecutionStatus::SuccessValue(_)),
+                    "transfer {tx_hash} failed on the RPC node: {:?}",
+                    result.status,
+                );
+                false
+            });
+            transfers.is_empty()
+        },
+        Duration::seconds(60),
+    );
     env.rpc_runner().run_until_executed_height(head.height);
     assert_eq!(
         env.rpc_node().view_account_balance_at(head.last_block_hash, &receiver).unwrap(),

@@ -12,6 +12,7 @@ use near_chain_configs::{DEFAULT_GC_NUM_EPOCHS_TO_KEEP, GCConfig};
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::epoch_sync::update_epoch_sync_proof;
 use near_primitives::block::Block;
+use near_primitives::block_header::BlockHeader;
 use near_primitives::epoch_block_info::BlockInfo;
 use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::PartialMerkleTree;
@@ -29,13 +30,14 @@ use rand::Rng;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// Saves `tip` as the head. Nothing executes the blocks of these tests, so for spice it also moves
-/// the final execution head, which GC does not pass.
-fn save_executed_head(store_update: &mut ChainStoreUpdate, tip: &Tip) {
-    store_update.save_head(tip).unwrap();
-    if cfg!(feature = "protocol_feature_spice") {
+/// Saves the block of `header` as the head. Nothing executes the blocks of these tests, so for a
+/// spice block it also moves the final execution head, which GC does not pass.
+fn save_executed_head(store_update: &mut ChainStoreUpdate, header: &BlockHeader) {
+    let tip = Tip::from_header(header);
+    store_update.save_head(&tip).unwrap();
+    if header.is_spice() {
         let mut spice_update = store_update.store().store_update();
-        spice_update.chain_store_update().set_spice_final_execution_head(tip);
+        spice_update.chain_store_update().set_spice_final_execution_head(&tip);
         store_update.merge(spice_update);
     }
 }
@@ -110,7 +112,7 @@ fn do_fork(
         store_update.save_block_header(block.header().clone()).unwrap();
         let tip = Tip::from_header(block.header());
         if head.height < tip.height {
-            save_executed_head(&mut store_update, &tip);
+            save_executed_head(&mut store_update, block.header());
         }
         let final_height =
             final_block_height.unwrap_or_else(|| block.header().height().saturating_sub(2));
@@ -763,7 +765,7 @@ fn add_block(
     store_update.save_block(block.clone());
     store_update.inc_block_refcount(block.header().prev_hash()).unwrap();
     store_update.save_block_header(block.header().clone()).unwrap();
-    save_executed_head(&mut store_update, &Tip::from_header(block.header()));
+    save_executed_head(&mut store_update, block.header());
     store_update
         .chain_store_cache_update
         .height_to_hashes
