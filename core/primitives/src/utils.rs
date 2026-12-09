@@ -459,8 +459,9 @@ macro_rules! unwrap_or_return {
     };
 }
 
-/// Adds the `init_bounded` that the bounded borsh derive calls in place of `init`. The buffers
-/// `init` allocates are dropped before it returns, so there is nothing to charge.
+/// Adds the `init_bounded` that the bounded borsh derive calls in place of `init`. It charges
+/// nothing. Charges count only the memory the decoded value keeps, not peak memory, and the
+/// buffers `init` allocates are dropped before it returns.
 macro_rules! impl_init_bounded {
     ($($ty:ty),+ $(,)?) => {
         $(

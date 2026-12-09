@@ -1,7 +1,5 @@
 pub mod delegate;
 
-// This type used to be defined here, then moved to core primitives to give access to the vm
-// runtime. Reexporting it here avoids breakage on depending crates.
 use crate::borsh_bounded;
 use crate::{
     deterministic_account_id::DeterministicAccountStateInit,
@@ -11,6 +9,8 @@ use crate::{
 use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_crypto::PublicKey;
 use near_primitives_core::account::AccessKey;
+// This type used to be defined here, then moved to core primitives to give access to the vm
+// runtime. Reexporting it here avoids breakage on depending crates.
 pub use near_primitives_core::global_contract::GlobalContractIdentifier;
 use near_primitives_core::types::{AccountId, Balance, Gas};
 use near_schema_checker_lib::ProtocolSchema;

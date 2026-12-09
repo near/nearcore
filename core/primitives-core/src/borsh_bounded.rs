@@ -2,6 +2,12 @@
 //! `#[borsh(deserialize_with_bounded = "borsh_bounded::...")]`. A new foreign field type needs
 //! its own decoder, after checking what its plain decoder allocates. It goes here, or in
 //! `near_primitives::borsh_bounded` when primitives-core does not depend on the type's crate.
+//!
+//! Rules for bounded decoding:
+//! - A type with a hand-written `BorshDeserialize` needs a hand-written `BorshDeserializeBounded`
+//!   next to it, not a derived one. `scripts/check_borsh_bounded.py` checks this.
+//! - A caller must only drop the input on `LimitExceeded`. It must never ban a peer or make a
+//!   block or chunk invalid. Each node sets its own limit, and charges can differ between builds.
 
 use crate::types::{AccountId, Balance, ShardId};
 use borsh::io::{Read, Result};

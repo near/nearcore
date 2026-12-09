@@ -430,6 +430,10 @@ impl BorshDeserialize for PublicKey {
 /// Charges `boxed_len(tag)`, as a bounded `Box<[u8; N]>` would, then decodes with the plain
 /// decoder. `boxed_len` is 0 for inline variants and for unknown tags, which the plain decoder
 /// rejects.
+///
+/// Values and errors come from the plain decoder, so only the charge can drift from it.
+/// `boxed_len` must change when the plain decoder changes which variants it boxes.
+/// `keys_and_signatures_charge_only_ml_dsa_boxes` in near-primitives pins today's charges.
 fn deserialize_charging_boxed_variant<T: BorshDeserialize, R: Read>(
     rd: &mut R,
     budget: &mut Budget,
@@ -440,8 +444,7 @@ fn deserialize_charging_boxed_variant<T: BorshDeserialize, R: Read>(
     T::deserialize_reader(&mut [tag].as_slice().chain(rd))
 }
 
-/// Kept in sync with the plain impl by `keys_and_signatures_match_plain_on_corruptions` in
-/// near-primitives.
+/// Kept in sync with the plain impl as `deserialize_charging_boxed_variant` describes.
 impl BorshDeserializeBounded for PublicKey {
     fn deserialize_bounded_alloc<R: Read>(
         rd: &mut R,
@@ -1205,8 +1208,7 @@ impl BorshDeserialize for Signature {
     }
 }
 
-/// Kept in sync with the plain impl by `keys_and_signatures_match_plain_on_corruptions` in
-/// near-primitives.
+/// Kept in sync with the plain impl as `deserialize_charging_boxed_variant` describes.
 impl BorshDeserializeBounded for Signature {
     fn deserialize_bounded_alloc<R: Read>(
         rd: &mut R,
