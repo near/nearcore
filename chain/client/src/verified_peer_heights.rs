@@ -4,9 +4,9 @@ use near_primitives::network::PeerId;
 use near_primitives::types::BlockHeight;
 use std::num::NonZeroUsize;
 
-/// Memory budget for the per-peer map, about 512 KB with ML-DSA peer ids. Not tied
-/// to `max_num_peers`: `retain_peers` keeps the map to connected peers, so it fills
-/// only if more than this many ids record between two network info pushes.
+/// Memory budget, about 512 KB with ML-DSA peer ids. `retain_peers` keeps the map
+/// to connected peers, so it fills only if more ids than this record between two
+/// network info pushes.
 const MAX_VERIFIED_PEERS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const MAX_VERIFIED_HEADERS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
@@ -14,11 +14,9 @@ const MAX_VERIFIED_HEADERS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 /// block whose approvals we checked against a known epoch's validators (>2/3
 /// stake).
 pub struct VerifiedPeerHeights {
-    /// Kept to connected peers by `retain_peers`. The LRU cap bounds it if that
-    /// stops running.
     by_peer: LruCache<PeerId, BlockHeight>,
-    /// Highest height recorded since the head last reached it. It outlives the
-    /// peer that proved it: `retain_peers` and LRU eviction leave it alone.
+    /// Highest height recorded since the head last reached it. Outlives the peer
+    /// that proved it.
     highest: Option<BlockHeight>,
     /// Headers whose approvals already verified; bounds the signature checks
     /// to one pass per distinct header, however many peers relay or replay it.
@@ -38,8 +36,7 @@ impl Default for VerifiedPeerHeights {
 impl VerifiedPeerHeights {
     /// Record `height` for `peer_id` if the header is verified: by an earlier
     /// call, or established now by `verify_approvals` (invoked at most once
-    /// per distinct header). Keeps the highest height per peer. Only a recorded
-    /// height marks the peer as recently used, so a rejected claim evicts nothing.
+    /// per distinct header). Keeps the highest height per peer.
     pub fn record_if_verified(
         &mut self,
         peer_id: &PeerId,
@@ -77,7 +74,6 @@ impl VerifiedPeerHeights {
         self.highest
     }
 
-    /// Drops what the head has caught up to.
     pub fn prune_at_or_below(&mut self, height: BlockHeight) {
         self.remove_where(|_, recorded| recorded <= height);
         if self.highest.is_some_and(|highest| highest <= height) {
@@ -85,7 +81,6 @@ impl VerifiedPeerHeights {
         }
     }
 
-    /// Drops the entries of peers `keep` rejects. Leaves the highest height alone.
     pub fn retain_peers(&mut self, mut keep: impl FnMut(&PeerId) -> bool) {
         self.remove_where(|peer_id, _| !keep(peer_id));
     }
@@ -103,12 +98,10 @@ impl VerifiedPeerHeights {
         }
     }
 
-    /// Number of peers with a recorded height.
     pub fn num_peers(&self) -> usize {
         self.by_peer.len()
     }
 
-    /// Most peers the map holds at once.
     pub fn capacity(&self) -> usize {
         self.by_peer.cap().get()
     }
@@ -192,8 +185,7 @@ mod tests {
         (0..count).map(|i| peer(&format!("{prefix}{i}"))).collect()
     }
 
-    /// Fills the map to capacity with fresh peers at `height`, the first one least
-    /// recently used.
+    /// The first returned peer is the least recently used.
     fn fill_to_capacity(heights: &mut VerifiedPeerHeights, height: BlockHeight) -> Vec<PeerId> {
         let filler = peers("filler", heights.capacity());
         let hash = header_hash(&height.to_le_bytes());
@@ -303,7 +295,6 @@ mod tests {
     #[test]
     fn max_matches_unbounded_model() {
         const STEPS: usize = 20_000;
-        // Recorded heights lie in `head..head + HEIGHT_SPREAD`.
         const HEIGHT_SPREAD: u64 = 512;
         let mut heights = VerifiedPeerHeights::default();
         let pool = peers("pool", 3 * heights.capacity());

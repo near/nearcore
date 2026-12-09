@@ -318,9 +318,8 @@ fn relay_block_from_peer(node: &NodeExecutionData, peer: &PeerInfo, block: Arc<B
     deliver_unrequested_block(node, peer.id.clone(), block);
 }
 
-/// The client half of [`relay_block_from_peer`]: the block reaches the client, but
-/// the network does not record `peer_id` as connected. Models a peer that relays
-/// once and leaves.
+/// [`relay_block_from_peer`] without the announcement, so the network never lists
+/// `peer_id` as connected.
 fn deliver_unrequested_block(node: &NodeExecutionData, peer_id: PeerId, block: Arc<Block>) {
     let client_sender: ClientSenderForTestLoopNetwork = node.into();
     drop(
@@ -339,10 +338,8 @@ fn block_with_raised_height(block: &Block, height: BlockHeight) -> Arc<Block> {
     Arc::new(raised)
 }
 
-/// Runs 4 validators (4 shards, `epoch_length`) past the epoch sync horizon, then
-/// adds a fresh node "victim" whose state part requests are dropped, so it stays
-/// in state sync with its head frozen. Returns once the victim is in `StateSync`,
-/// with the victim's index and its sync hash.
+/// Adds a fresh node "victim" whose state part requests are dropped, so it stays in
+/// state sync with its head frozen. Returns the victim's index and sync hash.
 #[cfg(feature = "test_features")]
 fn setup_victim_held_in_state_sync(epoch_length: BlockHeight) -> (TestLoopEnv, usize, CryptoHash) {
     let accounts = make_accounts(100);
@@ -385,10 +382,9 @@ fn setup_victim_held_in_state_sync(epoch_length: BlockHeight) -> (TestLoopEnv, u
     (env, victim_idx, victim_sync_hash)
 }
 
-/// The victim from [`setup_victim_held_in_state_sync`] is still in state sync on
-/// `sync_hash` and was not wiped. The honest chain must stay at or below the stale
-/// threshold: above it the honest chain itself would ask for a reset, and the
-/// caller's assertions would prove nothing.
+/// The honest chain must stay at or below the stale threshold: above it the honest
+/// chain itself would ask for a reset, and the caller's assertions would prove
+/// nothing.
 #[cfg(feature = "test_features")]
 fn assert_victim_held_in_state_sync(
     env: &TestLoopEnv,
@@ -470,7 +466,6 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
 #[test]
 #[cfg(feature = "test_features")]
 fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
-    // Above the map's capacity, so the relays alone would overflow it.
     const RELAYING_PEERS: usize = 300;
 
     init_test_logger();
@@ -489,8 +484,6 @@ fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
         .chain
         .verify_header_approvals_without_ancestry(block.header())
         .expect("the victim must verify the relayed block's approvals");
-    // `prev_height` above the frozen head (so `height` is too): the block records
-    // whether the map stores `height` or `prev_height`.
     let prev_height = block.header().prev_height().unwrap();
     assert!(
         prev_height > head_before,
@@ -499,9 +492,8 @@ fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
 
     assert!(RELAYING_PEERS > victim.client().verified_peer_heights.capacity());
 
-    // Listed as connected in every push, starting before its block arrives, so no
-    // push built earlier can drop its proof. Unresponsive, so the victim's requests
-    // to it go nowhere.
+    // Listed as connected before its block arrives, so no earlier push can drop its
+    // proof. Unresponsive, so the victim's requests to it go nowhere.
     let connected = PeerInfo {
         id: PeerId::new(SecretKey::from_seed(KeyType::ED25519, "connected").public_key()),
         addr: None,
@@ -522,12 +514,10 @@ fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
     for peer_id in &relayers {
         deliver_unrequested_block(&env.node_datas[victim_idx], peer_id.clone(), block.clone());
     }
-    // Last, so the relayers cannot evict it: the cap drops the least recently used
-    // entry. In production only connected peers deliver blocks, so more ids than
-    // the cap cannot record between two pushes.
+    // Last, so the relayers cannot evict it. In production only connected peers
+    // deliver blocks, so more ids than the cap cannot record between two pushes.
     deliver_unrequested_block(&env.node_datas[victim_idx], connected.id.clone(), block.clone());
 
-    // Each validator relay prunes at the frozen head, which removes nothing.
     env.node_runner(0).run_for_number_of_blocks(3);
 
     assert_victim_held_in_state_sync(&env, victim_idx, victim_sync_hash, epoch_length);
