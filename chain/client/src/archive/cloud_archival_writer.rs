@@ -287,7 +287,13 @@ impl CloudArchivalWriter {
         let Some(cloud_head) = self.hot_store.cloud_archival_store().writer_min_head() else {
             return;
         };
-        let hot_final_height = self.get_hot_final_head_height();
+        let hot_final_height = match self.get_hot_final_head_height() {
+            Ok(height) => height,
+            Err(err) => {
+                tracing::warn!(target: "cloud_archival", ?err, "cannot read the hot final head");
+                return;
+            }
+        };
         tracing::info!(
             target: "cloud_archival",
             cloud_head,
