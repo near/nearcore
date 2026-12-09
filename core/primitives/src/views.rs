@@ -3617,12 +3617,71 @@ impl CongestionInfoView {
 }
 
 #[cfg(test)]
+mod envelope_view_tests {
+    use super::{ActionView, EccTransactionView, TransactionEnvelopeView};
+    use crate::test_utils::{
+        assert_bounded_charge, assert_bounded_decode_matches_plain,
+        assert_bounded_decode_matches_plain_on_corruptions,
+    };
+    use crate::transaction::{EccTransaction, SignedTransaction};
+    use near_crypto::InMemorySigner;
+    use near_primitives_core::hash::CryptoHash;
+    use near_primitives_core::types::Balance;
+
+    pub(super) fn signed_transaction_view() -> TransactionEnvelopeView {
+        let signer = InMemorySigner::test_signer(&"alice.near".parse().unwrap());
+        let signed_tx = SignedTransaction::send_money(
+            1,
+            "alice.near".parse().unwrap(),
+            "bob.near".parse().unwrap(),
+            &signer,
+            Balance::from_yoctonear(1),
+            CryptoHash::default(),
+        );
+        TransactionEnvelopeView::Signed(signed_tx.into())
+    }
+
+    pub(super) fn external_call_view() -> TransactionEnvelopeView {
+        let ecc = EccTransaction::new("wallet.near".parse().unwrap(), vec![1, 2, 3]);
+        TransactionEnvelopeView::Unsigned(EccTransactionView::new(
+            ecc,
+            CryptoHash::hash_bytes(b"id"),
+        ))
+    }
+
+    #[test]
+    fn test_transaction_envelope_view_bounded_decode_matches_plain() {
+        for view in [signed_transaction_view(), external_call_view()] {
+            let bytes = borsh::to_vec(&view).unwrap();
+            let decoded = assert_bounded_decode_matches_plain::<TransactionEnvelopeView>(&bytes);
+            assert_eq!(decoded.unwrap(), view);
+            assert_bounded_decode_matches_plain_on_corruptions::<TransactionEnvelopeView>(&bytes);
+        }
+    }
+
+    #[test]
+    fn test_transaction_envelope_view_bounded_charge() {
+        let root = size_of::<TransactionEnvelopeView>();
+        let signed = root + "alice.near".len() + "bob.near".len() + size_of::<ActionView>();
+        let ecc_view = external_call_view();
+        let TransactionEnvelopeView::Unsigned(ecc) = &ecc_view else { unreachable!() };
+        let state_init_len = ecc.state_init.as_ref().map_or(0, Vec::len);
+        let ecc_charge = root + ecc.contract_id.len() + ecc.payload.len() + state_init_len;
+        for (view, expected) in [(signed_transaction_view(), signed), (ecc_view, ecc_charge)] {
+            let bytes = borsh::to_vec(&view).unwrap();
+            assert_eq!(assert_bounded_charge::<TransactionEnvelopeView>(&bytes, expected), view);
+        }
+    }
+}
+
+#[cfg(test)]
 #[cfg(not(feature = "nightly"))]
 mod tests {
+    use super::envelope_view_tests::{external_call_view, signed_transaction_view};
     use super::{
-        ActionView, ChunkHeaderView, ChunkTransactionView, EccTransactionView,
-        ExecutionMetadataView, FinalExecutionOutcomeViewEnum, QueryRequest, ReceiptView,
-        StateInitView, TransactionEnvelopeView,
+        ChunkHeaderView, ChunkTransactionView, ExecutionMetadataView,
+        FinalExecutionOutcomeViewEnum, QueryRequest, ReceiptView, StateInitView,
+        TransactionEnvelopeView,
     };
     use crate::action::{Action, TransferAction};
     use crate::profile_data_v2::ProfileDataV2;
@@ -3632,12 +3691,8 @@ mod tests {
         CreationProtocolVersion, Receipt, ReceiptEnum, ReceiptV0,
     };
     use crate::sharding::{ShardChunkHeader, ShardChunkHeaderV3};
-    use crate::test_utils::{
-        assert_bounded_charge, assert_bounded_decode_matches_plain,
-        assert_bounded_decode_matches_plain_on_corruptions,
-    };
     use crate::transaction::{
-        ECC_ESCAPE_BYTE, EccTransaction, ExecutionMetadata, SignedTransaction, TransactionEnvelope,
+        ECC_ESCAPE_BYTE, EccTransaction, ExecutionMetadata, TransactionEnvelope,
     };
     use crate::trie_split::TrieSplit;
     use crate::universal_state_init::RawStateInit;
@@ -3645,7 +3700,7 @@ mod tests {
     use crate::views::GlobalContractIdentifierView;
     use assert_matches::assert_matches;
     use borsh::BorshDeserialize;
-    use near_crypto::{InMemorySigner, KeyType, PublicKey};
+    use near_crypto::{KeyType, PublicKey};
     use near_primitives_core::hash::CryptoHash;
     use near_primitives_core::serialize::to_base64;
     use near_primitives_core::types::Balance;
@@ -3683,27 +3738,6 @@ mod tests {
             assert_eq!(value.get("state_init"), state_init.as_ref());
             assert_eq!(serde_json::from_value::<QueryRequest>(value).unwrap(), request);
         }
-    }
-
-    fn signed_transaction_view() -> TransactionEnvelopeView {
-        let signer = InMemorySigner::test_signer(&"alice.near".parse().unwrap());
-        let signed_tx = SignedTransaction::send_money(
-            1,
-            "alice.near".parse().unwrap(),
-            "bob.near".parse().unwrap(),
-            &signer,
-            Balance::from_yoctonear(1),
-            CryptoHash::default(),
-        );
-        TransactionEnvelopeView::Signed(signed_tx.into())
-    }
-
-    fn external_call_view() -> TransactionEnvelopeView {
-        let ecc = EccTransaction::new("wallet.near".parse().unwrap(), vec![1, 2, 3]);
-        TransactionEnvelopeView::Unsigned(EccTransactionView::new(
-            ecc,
-            CryptoHash::hash_bytes(b"id"),
-        ))
     }
 
     /// Both kinds round-trip in JSON, and a signed transaction keeps its fields beside `kind`.
@@ -3781,30 +3815,6 @@ mod tests {
 
         for (view, bytes) in [(signed_view, signed_bytes), (ecc_view, ecc_bytes)] {
             assert_eq!(TransactionEnvelopeView::try_from_slice(&bytes).unwrap(), view);
-        }
-    }
-
-    #[test]
-    fn test_transaction_envelope_view_bounded_decode_matches_plain() {
-        for view in [signed_transaction_view(), external_call_view()] {
-            let bytes = borsh::to_vec(&view).unwrap();
-            let decoded = assert_bounded_decode_matches_plain::<TransactionEnvelopeView>(&bytes);
-            assert_eq!(decoded.unwrap(), view);
-            assert_bounded_decode_matches_plain_on_corruptions::<TransactionEnvelopeView>(&bytes);
-        }
-    }
-
-    #[test]
-    fn test_transaction_envelope_view_bounded_charge() {
-        let root = size_of::<TransactionEnvelopeView>();
-        let signed = root + "alice.near".len() + "bob.near".len() + size_of::<ActionView>();
-        let ecc_view = external_call_view();
-        let TransactionEnvelopeView::Unsigned(ecc) = &ecc_view else { unreachable!() };
-        let state_init_len = ecc.state_init.as_ref().map_or(0, Vec::len);
-        let ecc_charge = root + ecc.contract_id.len() + ecc.payload.len() + state_init_len;
-        for (view, expected) in [(signed_transaction_view(), signed), (ecc_view, ecc_charge)] {
-            let bytes = borsh::to_vec(&view).unwrap();
-            assert_eq!(assert_bounded_charge::<TransactionEnvelopeView>(&bytes, expected), view);
         }
     }
 

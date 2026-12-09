@@ -2558,7 +2558,7 @@ mod tests {
             assert_eq!(assert_bounded_decode_matches_plain::<Transaction>(&bytes).unwrap(), tx);
             assert_bounded_decode_matches_plain_on_corruptions::<Transaction>(&bytes);
         }
-        for bytes in [vec![2, 5, 0, 0, 0, 0, 0, 0], vec![0, 0, 0, 0]] {
+        for bytes in [vec![2, 5, 0, 0, 0, 0, 0, 0], vec![0, 0, 0, 0], vec![1, 0, 0, 0, 0]] {
             assert!(assert_bounded_decode_matches_plain::<Transaction>(&bytes).is_err());
         }
     }
