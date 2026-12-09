@@ -16,7 +16,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 /// Maximum number of orphans chain can store.
-const MAX_ORPHAN_SIZE: usize = 1024;
+const MAX_ORPHAN_SIZE: usize = 32;
 
 /// Maximum age of orphan to store in the chain.
 const MAX_ORPHAN_AGE_SECS: u64 = 300;
@@ -560,7 +560,7 @@ mod tests {
 
         let mut pool = OrphanBlockPool::new();
 
-        // 1025 orphans, all children of P, at distinct heights.
+        // MAX_ORPHAN_SIZE + 1 orphans, all children of P, at distinct heights.
         // Height-based eviction removes the highest ones first.
         for i in 0..=(MAX_ORPHAN_SIZE as u64) {
             let child = make_block_at(&parent, base_height + 1 + i, parent_hash, &signer);
