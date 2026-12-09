@@ -671,10 +671,6 @@ impl Chain {
         })
     }
 
-    pub fn adv_disable_doomslug(&mut self) {
-        self.doomslug_threshold_mode = DoomslugThresholdMode::NoApprovals
-    }
-
     pub fn compute_bp_hash(
         epoch_manager: &dyn EpochManagerAdapter,
         epoch_id: EpochId,

@@ -1943,9 +1943,6 @@ impl Handler<NetworkAdversarialMessage, Option<u64>> for ViewClientActor {
             .with_label_values(&["NetworkAdversarialMessage"])
             .start_timer();
         match msg {
-            NetworkAdversarialMessage::AdvDisableDoomslug => {
-                tracing::info!(target: "adversary", "turning doomslug off");
-            }
             NetworkAdversarialMessage::AdvDisableHeaderSync => {
                 tracing::info!(target: "adversary", "blocking header sync");
                 self.adv.set_disable_header_sync(true);
