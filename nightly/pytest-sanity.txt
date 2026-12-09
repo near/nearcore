@@ -47,11 +47,6 @@ pytest sanity/rpc_finality.py --features nightly
 # TODO(spice): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/rpc_finality.py --features nightly,protocol_feature_spice
 
-pytest sanity/rpc_hash.py
-pytest sanity/rpc_hash.py --features nightly
-# TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/rpc_hash.py --features nightly,protocol_feature_spice
-
 # Rosetta RPC tests
 pytest sanity/rosetta.py
 pytest sanity/rosetta.py --features nightly

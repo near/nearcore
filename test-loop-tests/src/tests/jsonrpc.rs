@@ -16,6 +16,7 @@ use near_jsonrpc_primitives::types::transactions::{RpcTransactionStatusRequest, 
 use near_network::types::{NetworkRequests, ReasonForBan};
 use near_o11y::testonly::init_test_logger;
 use near_parameters::{RuntimeConfigStore, RuntimeConfigView};
+use near_primitives::block_header::BlockHeader;
 use near_primitives::errors::{InvalidTxError, TxExecutionError};
 use near_primitives::fees::tx_cost;
 use near_primitives::hash::CryptoHash;
@@ -493,4 +494,39 @@ fn test_rpc_tx_status_unknown_transaction() {
         )
         .unwrap_err();
     assert_eq!(*err.data.unwrap(), json!(format!("Transaction {tx_hash} doesn't exist")));
+}
+
+#[test]
+fn test_rpc_header_view_gives_back_block_hash() {
+    init_test_logger();
+
+    // Setup: run past an epoch start. The check below only notices a hashed field missing from
+    // the RPC view when the real header has a non-default value in it, and only the first block
+    // of an epoch has an `epoch_sync_data_hash`. The golden hashes in `views.rs` pin how the
+    // view is hashed, including empty fields and a missing approval.
+    let epoch_length = 10;
+    let mut env = TestLoopBuilder::new().enable_rpc().epoch_length(epoch_length).build();
+    env.rpc_runner().run_until_new_epoch();
+    // The RPC only returns executed blocks.
+    let epoch_start_height = env.rpc_node().head().height;
+    env.rpc_runner().run_until_executed_height(epoch_start_height);
+
+    // Check: the header of every block the RPC returns, from the last executed block back to
+    // genesis, gives back the block hash.
+    let mut block_hash = env.rpc_node().last_executed().last_block_hash;
+    while block_hash != CryptoHash::default() {
+        let header = env
+            .rpc_runner()
+            .run_with_jsonrpc_client(
+                |client| client.block_by_id(BlockId::Hash(block_hash)),
+                Duration::seconds(5),
+            )
+            .unwrap()
+            .header;
+        assert_eq!(header.hash, block_hash);
+        let height = header.height;
+        let prev_hash = header.prev_hash;
+        assert_eq!(*BlockHeader::from(header).hash(), block_hash, "at height {height}");
+        block_hash = prev_hash;
+    }
 }
