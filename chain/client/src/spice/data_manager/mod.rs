@@ -8,11 +8,12 @@ mod items;
 mod orphans;
 mod policy;
 mod pull;
+mod received;
 mod request;
-mod sender;
 mod serve;
 mod serve_cap;
 
+use crate::spice::data_distributor_wire::Authenticated;
 pub(crate) use data_id::Decoded;
 pub use data_id::{DataId, ReceiptProofId};
 pub(crate) use encode::{EncodedData, EncodedLengthTooLarge, encode};
@@ -24,7 +25,6 @@ use items::Items;
 use near_async::time::Instant;
 use near_chain::{Block, Error};
 use near_chain_configs::MutableValidatorSigner;
-use near_crypto::PublicKey;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_epoch_manager::{EpochManagerAdapter, epoch_chunk_producers_for_shard};
 use near_primitives::block::Tip;
@@ -33,9 +33,7 @@ use near_primitives::epoch_info::EpochInfo;
 use near_primitives::hash::CryptoHash;
 use near_primitives::reed_solomon::ReedSolomonEncoderCache;
 use near_primitives::shard_layout::ShardLayout;
-use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataPart, SpicePartialData, SpiceVerifiedPartialData,
-};
+use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use near_primitives::utils::get_execution_results_key;
 use near_store::DBCol;
@@ -46,9 +44,9 @@ pub(crate) use policy::ServePolicies;
 use policy::{receipt_proof, witness};
 pub(crate) use pull::{Config as PullConfig, PullRequest};
 use pull::{Deliveries, Pulls};
+pub(crate) use received::{ContractAccesses, ReceivedData};
 pub use request::RequesterFault;
-pub(crate) use request::{CheckRequestError, DataRequestChecker, RequestedItem, Requester};
-use sender::AuthenticatedSender;
+pub(crate) use request::{RequestedItem, Requester};
 pub(crate) use serve::{Push, PushError, ServeError, ServeOutcome, SpiceDataServer};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
@@ -76,11 +74,10 @@ pub(crate) const MAX_REQUESTED_WITNESSES: usize = 2;
 #[cfg(test)]
 mod tests;
 
-/// What the message got wrong.
-#[derive(Debug, thiserror::Error)]
+/// What a message from an authenticated sender got wrong.
+#[derive(Debug, strum::IntoStaticStr, thiserror::Error)]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum SenderFault {
-    #[error("message carries no parts")]
-    EmptyMessage,
     #[error("message carries more parts than allowed")]
     TooManyParts,
     #[error("message carries the same part ordinal twice")]
@@ -93,12 +90,12 @@ pub(crate) enum SenderFault {
     ConflictingCommitment,
     #[error("sender is not a producer of the item")]
     NotAProducer,
-    #[error("message is not signed with a key the sender may use for the item")]
-    InvalidSignature,
-    #[error("commitment claims an encoded length over its kind's cap")]
-    EncodedLengthTooLarge,
-    #[error("part merkle proof is longer than any item's tree is tall")]
-    MerkleProofTooLong,
+}
+
+impl SenderFault {
+    pub(crate) fn as_str(&self) -> &'static str {
+        self.into()
+    }
 }
 
 /// Outcome of accepting parts for an item.
@@ -112,7 +109,7 @@ pub(crate) enum PartsOutcome {
     /// The item is done, or the commitment was already settled, to data or to garbage; The parts
     /// were probably OK, but we don't need them any more.
     AlreadySettled,
-    /// The part that we do not need. Too old or shouldn't ended up here at all.
+    /// Parts this node does not take: too old, or never needed here.
     NotWanted,
 }
 
@@ -127,7 +124,7 @@ fn producers_in_epoch(
 }
 
 /// The largest encoded length a commitment for `id` may claim.
-fn max_encoded_length(id: &DataId) -> u64 {
+pub(crate) fn max_encoded_length(id: &DataId) -> u64 {
     match id {
         DataId::ReceiptProof(_) => receipt_proof::MAX_ENCODED_LENGTH,
         DataId::Witness(_) => witness::MAX_ENCODED_LENGTH,
@@ -251,26 +248,6 @@ impl SpiceDataManager {
         }
     }
 
-    /// The keys the producer `account_id` of `item` may sign its parts with.
-    fn signing_keys(&self, item: &FetchItem, account_id: &AccountId) -> Vec<PublicKey> {
-        self.epoch_manager
-            .get_validator_signing_keys(&item.epoch_id, &item.next_epoch_id, account_id)
-            .expect("a producer of a tracked item should be a validator in its block's epoch")
-    }
-
-    /// Index of the producer of `item` that `sender` is, if it signed with one of its keys.
-    fn producer_signed_by(
-        &self,
-        item: &FetchItem,
-        sender: &AuthenticatedSender,
-    ) -> Result<usize, SenderFault> {
-        let index = item.producer_index(sender.account_id()).ok_or(SenderFault::NotAProducer)?;
-        if !self.signing_keys(item, sender.account_id()).contains(sender.key()) {
-            return Err(SenderFault::InvalidSignature);
-        }
-        Ok(index)
-    }
-
     /// Whether an item for `id` exists, in any state.
     #[cfg(test)]
     pub(crate) fn is_tracking(&self, id: &DataId) -> bool {
@@ -336,7 +313,7 @@ impl SpiceDataManager {
         let epoch_info = self.epoch_manager.get_epoch_info(block.epoch_id())?;
         let shard_layout = self.epoch_manager.get_shard_layout(block.epoch_id())?;
         let producers = producers_in_epoch(&epoch_info, &shard_layout, id)?;
-        Ok(FetchItem::new(block.height(), *block.epoch_id(), *block.next_epoch_id(), producers))
+        Ok(FetchItem::new(block.height(), producers))
     }
 
     /// Applies a change in the receipt proofs into `to_shard` the chunk executor needs, and stops
@@ -514,34 +491,19 @@ impl SpiceDataManager {
         Ok(cutoff)
     }
 
-    /// Handles a signed message of parts. Parts for a block not processed yet wait for it.
-    /// Otherwise the whole message is checked before any part is inserted, so a bad message
+    /// Handles parts from an authenticated sender. Parts for a block not processed yet wait for
+    /// it. Otherwise the whole message is checked before any part is inserted, so a bad message
     /// leaves the item untouched. A checked message counts as the sender's answer to its pending
     /// request. Decoded data is checked against the commitment and the id before it is returned.
     pub(crate) fn on_parts_received(
         &mut self,
-        data: SpicePartialData,
+        data: Authenticated<ReceivedData>,
     ) -> Result<PartsOutcome, SenderFault> {
-        if data.num_parts() == 0 {
-            return Err(SenderFault::EmptyMessage);
-        }
-        if data.num_parts() > MAX_REQUESTED_PARTS {
-            return Err(SenderFault::TooManyParts);
-        }
-        if data.parts().iter().any(|part| part.merkle_proof.len() > MAX_MERKLE_PROOF_ITEMS) {
-            return Err(SenderFault::MerkleProofTooLong);
-        }
-        let id = DataId::from(data.id());
-        if data.commitment().encoded_length > max_encoded_length(&id) {
-            return Err(SenderFault::EncodedLengthTooLarge);
-        }
+        let (sender, ReceivedData { id, commitment, parts }) = data.into_parts();
         let Some(item) = self.items.get(&id) else {
-            return self.handle_untracked_item(id, data);
+            return self.handle_untracked_item(id, sender, commitment, parts);
         };
-        let producer_index = item.producer_index(data.sender()).ok_or(SenderFault::NotAProducer)?;
-        let keys = self.signing_keys(item, data.sender());
-        let (_, SpiceVerifiedPartialData { commitment, parts, .. }) =
-            AuthenticatedSender::verify(data, &keys).ok_or(SenderFault::InvalidSignature)?;
+        let producer_index = item.producer_index(&sender).ok_or(SenderFault::NotAProducer)?;
         self.add_parts(&id, producer_index, &commitment, parts)
     }
 

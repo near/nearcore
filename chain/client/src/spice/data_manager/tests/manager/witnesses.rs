@@ -4,7 +4,6 @@ use crate::spice::data_manager::orphans::{
 };
 use near_chain::spice::all_stake_fallback::SPICE_FALLBACK_CERTIFICATION_DELAY;
 use near_primitives::types::SpiceUncertifiedChunkInfo;
-use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::utils::get_endorsements_key;
 use near_store::DBCol;
 
@@ -242,61 +241,6 @@ fn a_witness_whose_certifying_block_is_never_processed_expires_at_its_lowest_nee
     let (commitment, parts) = encode_to_wire(&encoder(), &witness_data(&blocks[0], 0));
     let result = manager.manager.receive_from(&producers()[0], &id, &commitment, parts);
     assert_matches!(result, Ok(PartsOutcome::NotWanted));
-}
-
-/// The index of `shard` in the test chains' layout.
-fn info_shard_index(chain: &Chain, shard: u64) -> usize {
-    let shard_layout = chain.epoch_manager.get_shard_layout(&EpochId::default()).unwrap();
-    shard_layout.get_shard_index(ShardId::new(shard)).unwrap()
-}
-
-/// For a block not stored yet, the epoch pairs of the header head decide the keys: a sender that
-/// produces only in the next epoch may sign only with its key of that epoch.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn witness_parts_for_a_block_not_stored_from_a_next_epoch_producer_need_its_next_epoch_key() {
-    let (chain, blocks) = chain_with_blocks(1);
-    let sender = producers()[0].clone();
-    let next_key_signer = other_key_signer(&sender);
-    // In the header head's epoch the sender is a validator with its test key but no producer of
-    // shard 0; in the next one it produces shard 0 with another key.
-    let epoch_id = EpochId(hash(b"current"));
-    let next_epoch_id = EpochId(hash(b"next"));
-    let shard_index = info_shard_index(&chain, 0);
-    store_epoch(&chain, &epoch_id, |info| {
-        let index = info.validator_to_index[&sender];
-        info.chunk_producers_settlement[shard_index].retain(|producer| *producer != index);
-    });
-    store_epoch(&chain, &next_epoch_id, |info| {
-        let index = info.validator_to_index[&sender] as usize;
-        let validator = &info.validators[index];
-        info.validators[index] = ValidatorStake::new(
-            validator.account_id().clone(),
-            next_key_signer.public_key(),
-            validator.stake(),
-        );
-    });
-    let mut header_head = Tip::from_header(
-        &chain.get_block_header(&chain.header_head().unwrap().last_block_hash).unwrap(),
-    );
-    header_head.epoch_id = epoch_id;
-    header_head.next_epoch_id = next_epoch_id;
-    let mut store_update = chain.chain_store.store().store_update();
-    store_update.chain_store_update().set_header_head(&header_head);
-    store_update.commit();
-    let mut manager = TestManager::new(&chain).manager;
-    let block = build_block_at(&chain, &blocks[0], 2);
-    let id = witness_id(&block, 0);
-    let (commitment, parts) = encode_to_wire(&encoder(), &witness_data(&block, 0));
-    let current_key_signer = create_test_signer(sender.as_str());
-
-    let with_current_key =
-        manager.on_parts_received(signed_by(&current_key_signer, &id, &commitment, parts.clone()));
-    let with_next_key =
-        manager.on_parts_received(signed_by(&next_key_signer, &id, &commitment, parts));
-
-    assert_matches!(with_current_key, Err(SenderFault::InvalidSignature));
-    assert_matches!(with_next_key, Ok(PartsOutcome::Collecting));
 }
 
 /// After state sync, the final head is genesis and only the blocks from the sync block's
