@@ -8189,6 +8189,9 @@ header from <code>DBCol::BlockHeader</code>. Sufficient headers are always kept 
 transaction validation: <code>transaction_validity_period</code> requires headers for
 approximately the last two epochs, and GC retains at least
 <code>MIN_GC_NUM_EPOCHS_TO_KEEP = 3</code> epochs of data.</p>
+<p>With SPICE, chunk execution can lag behind the head. While it does, <code>gc_stop</code> is
+counted back from the final execution head instead, so that GC keeps both the
+blocks that are not executed yet and the headers their transactions need.</p>
 <p>On archival nodes with split storage, block headers are copied to cold storage
 before being removed from the hot store.</p>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
