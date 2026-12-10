@@ -868,7 +868,7 @@ fn smart_equals(extra1: &ChunkExtra, extra2: &ChunkExtra) -> bool {
         let p1 = proposals1.next().unwrap();
         let p2 = proposals2.next().unwrap();
 
-        if p1.into_v1() != p2.into_v1() {
+        if p1 != p2 {
             return false;
         }
     }

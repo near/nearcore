@@ -2,6 +2,7 @@ use crate::setup::builder::TestLoopBuilder;
 use crate::utils::account::{
     create_account_id, create_validator_ids, create_validators_spec, validators_spec_clients,
 };
+use crate::utils::node::TestLoopNode;
 use crate::utils::transactions::get_shared_block_hash;
 use crate::utils::validators::get_epoch_all_validators_sorted;
 use near_async::messaging::Handler;
@@ -315,7 +316,8 @@ fn test_staking_with_hybrid_key() {
     let PublicKey::MLDSA65(pq_key) = PublicKey::from_seed(KeyType::MLDSA65, "pq-validator") else {
         panic!("not an ML-DSA-65 key")
     };
-    let hybrid_key = StakingKey::Hybrid { ed25519, pq_hash: pq_key.to_public_key_handle() };
+    let pq_key_hash = pq_key.to_public_key_handle();
+    let hybrid_key = StakingKey::Hybrid { ed25519, pq_hash: pq_key_hash };
 
     let validators: Vec<AccountInfo> = accounts[..2]
         .iter()
@@ -348,11 +350,30 @@ fn test_staking_with_hybrid_key() {
     );
     assert_eq!(env.node(0).view_account_query(&accounts[2]).unwrap().locked, TESTING_INIT_STAKE);
 
-    let client = env.node(0).client();
-    let epoch_id = client.chain.head().unwrap().epoch_id;
-    let validators = client.epoch_manager.get_epoch_all_validators(&epoch_id).unwrap();
-    let validator = validators.iter().find(|v| v.account_id() == &accounts[2]).unwrap();
-    assert_eq!(validator.public_key(), &validator_key);
+    // The new validator keeps its hash, the others have none.
+    let check_pq_key_hashes = |node: &TestLoopNode<'_>| {
+        let client = node.client();
+        let epoch_id = client.chain.head().unwrap().epoch_id;
+        let validators = client.epoch_manager.get_epoch_all_validators(&epoch_id).unwrap();
+        let hashes: HashMap<_, _> =
+            validators.iter().map(|v| (v.account_id().clone(), v.pq_key_hash())).collect();
+        let expected: HashMap<_, _> = accounts
+            .iter()
+            .map(|a| (a.clone(), (a == &accounts[2]).then_some(&pq_key_hash)))
+            .collect();
+        assert_eq!(hashes, expected);
+        let validator = validators.iter().find(|v| v.account_id() == &accounts[2]).unwrap();
+        assert_eq!(validator.public_key(), &validator_key);
+    };
+    check_pq_key_hashes(&env.node(0));
+
+    // The hash is carried over when the validator does not stake again.
+    let epoch_id = env.node(0).client().chain.head().unwrap().epoch_id;
+    env.node_runner(0).run_until(
+        |node| node.client().chain.head().unwrap().epoch_id != epoch_id,
+        Duration::seconds(30),
+    );
+    check_pq_key_hashes(&env.node(0));
 }
 
 /// `execution_delay` is the number of blocks by which chunk endorsement propagation

@@ -277,7 +277,9 @@ export interface ValidatorStakeView {
     account_id: string;
     public_key: string;
     stake: string;
-    validator_stake_struct_version: 'V1';
+    validator_stake_struct_version: 'V1' | 'V2';
+    // Only in V2: hash of the validator's ML-DSA-65 public key.
+    pq_key_hash?: string;
 }
 
 export interface ValidatorKickoutView {

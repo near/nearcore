@@ -1975,6 +1975,10 @@ pub fn compute_bp_hash_from_validator_stakes(
     if use_versioned_bp_hash_format {
         CryptoHash::hash_borsh_iter(validator_stakes)
     } else {
+        debug_assert!(
+            validator_stakes.iter().all(|stake| stake.pq_key_hash().is_none()),
+            "the legacy bp hash format cannot carry a post-quantum key hash"
+        );
         let stakes = validator_stakes.into_iter().map(|stake| stake.clone().into_v1());
         CryptoHash::hash_borsh_iter(stakes)
     }

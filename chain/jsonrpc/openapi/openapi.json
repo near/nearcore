@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "NEAR Protocol JSON RPC API",
-    "version": "1.3.43"
+    "version": "1.3.44"
   },
   "paths": {
     "/EXPERIMENTAL_call_function": {
@@ -12918,6 +12918,9 @@
           }
         ]
       },
+      "MlDsa65PublicKeyHandle": {
+        "type": "string"
+      },
       "MutableConfigValue": {
         "type": "string"
       },
@@ -24168,6 +24171,25 @@
               "validator_stake_struct_version"
             ],
             "type": "object"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ValidatorStakeViewV2"
+              }
+            ],
+            "properties": {
+              "validator_stake_struct_version": {
+                "enum": [
+                  "V2"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "validator_stake_struct_version"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -24187,6 +24209,34 @@
           "account_id",
           "public_key",
           "stake"
+        ],
+        "type": "object"
+      },
+      "ValidatorStakeViewV2": {
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/AccountId"
+          },
+          "pq_key_hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MlDsa65PublicKeyHandle"
+              }
+            ],
+            "description": "Hash of the validator's ML-DSA-65 public key."
+          },
+          "public_key": {
+            "$ref": "#/components/schemas/PublicKey"
+          },
+          "stake": {
+            "$ref": "#/components/schemas/NearToken"
+          }
+        },
+        "required": [
+          "account_id",
+          "public_key",
+          "stake",
+          "pq_key_hash"
         ],
         "type": "object"
       },

@@ -231,7 +231,16 @@ staking key: the 32 bytes of the Ed25519 key, then the 32-byte hash
   real key are a point of secp256k1, and those of a hybrid key are not, except
   with probability about 2^-256. `StakingKey::from` makes such a key
   `Unsupported`.
-- The validator proposal gets the Ed25519 key. The hash is not stored yet.
+- A hybrid key makes a `ValidatorStake::V2` proposal, which is the Ed25519 key,
+  the stake and the hash. An Ed25519 key still makes a `V1` one, so nothing
+  changes for validators without a hash. Nothing signs with the hash yet.
+- The proposal goes through the chunk header, `BlockInfo` and `EpochInfo`
+  unchanged, and a validator that does not stake again keeps its hash in the
+  next epoch. Staking again with an Ed25519 key drops it.
+- `next_bp_hash` is computed from the borsh encoding of `ValidatorStake`, so it
+  covers the hashes. That makes them part of the epoch sync proof.
+  `ValidatorStakeView::V2` carries the hash, so a light client can still
+  recompute the hash of `next_bps`.
 
 ## Caveats
 
