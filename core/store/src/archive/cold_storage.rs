@@ -591,6 +591,21 @@ fn get_keys_from_store(
                                         .map(|m| m.receipt_id().as_bytes().to_vec()),
                                 ),
                         );
+                        // Spice chunks carry no receipts: their incoming receipts are listed here.
+                        if cfg!(feature = "protocol_feature_spice") {
+                            let incoming_receipt_ids: Vec<CryptoHash> = store
+                                .get_ser(
+                                    DBCol::spice_incoming_receipt_ids(),
+                                    &join_two_keys(
+                                        &block_hash_key,
+                                        &chunk.shard_id().to_le_bytes(),
+                                    ),
+                                )
+                                .unwrap_or_default();
+                            receipt_ids.extend(
+                                incoming_receipt_ids.iter().map(|id| id.as_bytes().to_vec()),
+                            );
+                        }
                     }
                     receipt_ids
                 }

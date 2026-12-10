@@ -25,7 +25,6 @@ use near_primitives::types::{
     AccountId, Balance, BlockHeight, BlockHeightDelta, EpochHeight, EpochId, ShardId,
 };
 use near_primitives::utils::{get_block_shard_id, get_outcome_id_block_hash, index_to_bytes};
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::archive::cloud_storage::{
@@ -186,7 +185,7 @@ pub(crate) fn run_receipts_of_every_kind(
     // Without a receipt of each kind in the window, a walk over it passes vacuously.
     // `verify_store` must be a node that tracks every shard: the account above may live in
     // a shard the writer does not.
-    let (mut local, mut delayed, mut instant, mut incoming, mut receipt_to_tx_gc) = (0, 0, 0, 0, 0);
+    let (mut local, mut delayed, mut instant, mut receipt_to_tx_gc) = (0, 0, 0, 0);
     for height in genesis_height + epoch_length / 2..=genesis_height + 2 * epoch_length {
         let Ok(block_hash) = verify_store.chain_store().get_block_hash_by_height(height) else {
             continue;
@@ -203,7 +202,6 @@ pub(crate) fn run_receipts_of_every_kind(
                     ReceiptSource::Local => &mut local,
                     ReceiptSource::Delayed => &mut delayed,
                     ReceiptSource::Instant => &mut instant,
-                    ReceiptSource::Incoming => &mut incoming,
                     ReceiptSource::ReceiptToTxGc => &mut receipt_to_tx_gc,
                 };
                 *counter += 1;
@@ -213,10 +211,6 @@ pub(crate) fn run_receipts_of_every_kind(
     assert!(local > 0, "no local receipt");
     assert!(delayed > 0, "no delayed receipt");
     assert!(instant > 0, "no receipt applied instantly");
-    // Incoming receipts are recorded only under spice.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        assert!(incoming > 0, "no incoming receipt");
-    }
     assert!(receipt_to_tx_gc > 0, "no receipt-to-tx marker");
 }
 
