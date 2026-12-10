@@ -6,6 +6,7 @@
 
 ### Non-protocol Changes
 
+* Reject truncated XZ downloads during node initialization instead of saving incomplete decompressed files. Failed downloads leave existing destination files unchanged.
 * All state request server threads share one throttle window, which admits `state_requests_per_throttle_period` times `state_request_server_threads` requests (120 per 30 seconds by default).
 * Global contract code RPC queries now use the first shard for which the local node has state at the queried block, instead of always using the epoch's first shard, avoiding spurious `UNAVAILABLE_SHARD` errors on nodes that track only a subset of shards. ([#17051](https://github.com/near/nearcore/pull/17051))
 * Raised the minimum supported Rust version to 1.100.0. Building `nearcore` from source now requires a Rust 1.100.0 toolchain.
