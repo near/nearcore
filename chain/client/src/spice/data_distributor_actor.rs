@@ -8,7 +8,7 @@ use crate::spice::chunk_validator_actor::{
 use crate::spice::data_distributor_wire::{Rejected, WireError, WireVerifier, wire_id};
 use crate::spice::data_manager::{
     ContractAccessesOutcome, DATA_PARTS_RATIO, Decoded, EncodedData, EncodedLengthTooLarge,
-    HandedOver, ParkedMessage, ParkedSenderFault, PartsOutcome, ProcessedBlockOutput, PullConfig,
+    ParkedMessage, ParkedOutput, ParkedSenderFault, PartsOutcome, ProcessedBlockOutput, PullConfig,
     PullRequest, Push, PushError, RequestedItem, Requester, SenderFault, ServeError, ServeOutcome,
     ServePolicies, SpiceData, SpiceDataManager, SpiceDataServer, encode,
 };
@@ -346,6 +346,7 @@ impl Handler<SpiceChunkContractAccessesMessage> for SpiceDataDistributorActor {
             return;
         }
         let claimed_sender = accesses.sender().clone();
+        let chunk = accesses.chunk_id().clone();
         let accesses = match self.wire.verify_contract_accesses(accesses) {
             Ok(accesses) => accesses,
             Err(WireError::Rejected(rejected)) => {
@@ -365,11 +366,11 @@ impl Handler<SpiceChunkContractAccessesMessage> for SpiceDataDistributorActor {
             }
             Ok(ContractAccessesOutcome::Parked) => {}
             Ok(ContractAccessesOutcome::NotWanted) => {
-                tracing::debug!(target: "spice_data_distribution", ?claimed_sender, "received irrelevant contract accesses");
+                tracing::debug!(target: "spice_data_distribution", ?chunk, ?claimed_sender, "received irrelevant contract accesses");
             }
             Err(fault) => {
                 record_sender_fault(SpiceMessageKind::ContractAccesses, &fault);
-                tracing::debug!(target: "spice_data_distribution", ?fault, ?claimed_sender, "invalid contract accesses");
+                tracing::debug!(target: "spice_data_distribution", ?fault, ?chunk, ?claimed_sender, "invalid contract accesses");
             }
         }
     }
@@ -1189,14 +1190,14 @@ impl SpiceDataDistributorActor {
     fn handle_data_manager_output(&self, output: ProcessedBlockOutput) {
         let ProcessedBlockOutput {
             pull_requests,
-            handed_over: HandedOver { decoded, producer_accesses, sender_faults },
+            handed_over: ParkedOutput { decoded, producer_accesses, sender_faults },
         } = output;
         for ParkedSenderFault { message, sender, fault } in sender_faults {
-            let message = match message {
-                ParkedMessage::Parts => SpiceMessageKind::PartialData,
-                ParkedMessage::ContractAccesses => SpiceMessageKind::ContractAccesses,
+            let kind = match &message {
+                ParkedMessage::Parts(_) => SpiceMessageKind::PartialData,
+                ParkedMessage::ContractAccesses(_) => SpiceMessageKind::ContractAccesses,
             };
-            record_sender_fault(message, &fault);
+            record_sender_fault(kind, &fault);
             tracing::debug!(target: "spice_data_distribution", ?message, ?fault, ?sender, "invalid parked message");
         }
         self.send_pull_requests(pull_requests);

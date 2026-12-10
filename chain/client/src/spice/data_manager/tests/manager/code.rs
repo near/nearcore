@@ -1,6 +1,6 @@
 use super::*;
 use crate::spice::data_manager::orphans::{
-    PARKED_ACCESSES_CHARGE, PARKED_BLOCK_MAX_AGE, sender_budget,
+    MIN_PARKED_ACCESSES_CHARGE, PARKED_BLOCK_MAX_AGE, sender_budget,
 };
 use near_primitives::hash::hash;
 use near_primitives::stateless_validation::contract_distribution::{
@@ -147,10 +147,10 @@ fn parked_accesses_from_a_sender_not_producing_the_chunk_are_its_fault_when_the_
     assert_matches!(
         output.handed_over.sender_faults.as_slice(),
         [ParkedSenderFault {
-            message: ParkedMessage::ContractAccesses,
+            message: ParkedMessage::ContractAccesses(parked_chunk),
             sender: faulty,
             fault: SenderFault::NotAProducer,
-        }] if *faulty == sender
+        }] if *faulty == sender && *parked_chunk == chunk(&unknown, 0)
     );
 }
 
@@ -227,8 +227,9 @@ fn a_sender_over_its_budget_has_new_accesses_not_wanted_and_earlier_ones_release
     // Parts for shard 0 that leave less room than one more accesses message.
     let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
     let mut filler = parts[0].clone();
-    filler.part = vec![0; (sender_budget(TOTAL_PARTS) - 2 * PARKED_ACCESSES_CHARGE + 1) as usize]
-        .into_boxed_slice();
+    filler.part =
+        vec![0; (sender_budget(TOTAL_PARTS) - 2 * MIN_PARKED_ACCESSES_CHARGE + 1) as usize]
+            .into_boxed_slice();
     filler.merkle_proof = vec![];
     let unknown_item =
         DataId::receipt_proof(hash(b"unknown block"), ShardId::new(0), ShardId::new(1));

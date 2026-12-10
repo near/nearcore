@@ -1,7 +1,7 @@
 use super::received::ContractAccesses;
 use super::{
-    ContractAccessesOutcome, DATA_PARTS_RATIO, DataId, HandedOver, MAX_MERKLE_PROOF_ITEMS,
-    ParkedMessage, ParkedSenderFault, PartsOutcome, SenderFault, SpiceDataManager, witness,
+    ContractAccessesOutcome, DATA_PARTS_RATIO, DataId, MAX_MERKLE_PROOF_ITEMS, ParkedMessage,
+    ParkedOutput, ParkedSenderFault, PartsOutcome, SenderFault, SpiceDataManager, witness,
 };
 use crate::spice::data_distributor_wire::Authenticated;
 use crate::spice::produces_shard_in;
@@ -29,19 +29,19 @@ pub(super) fn sender_budget(producers: usize) -> u64 {
 }
 
 /// The least a parked message is charged, however few bytes its parts and their proofs hold.
-pub(super) const PARKED_MESSAGE_CHARGE: u64 = ByteSize::kib(32).0;
+pub(super) const MIN_PARKED_MESSAGE_CHARGE: u64 = ByteSize::kib(32).0;
 
 /// The least parked contract accesses are charged, however few hashes they list. Small, since
 /// honest accesses list a few hashes and park next to a sender's parts. Accesses share the
 /// sender's budget with its parts, so a sender whose parts fill it has its accesses refused; the
 /// validator then learns the hashes from the witness.
-pub(super) const PARKED_ACCESSES_CHARGE: u64 = ByteSize::kib(1).0;
+pub(super) const MIN_PARKED_ACCESSES_CHARGE: u64 = ByteSize::kib(1).0;
 
 /// What parking `accesses` costs their sender: the bytes of their hashes and chunk id, at least
-/// `PARKED_ACCESSES_CHARGE`.
+/// `MIN_PARKED_ACCESSES_CHARGE`.
 fn accesses_charge(accesses: &ContractAccesses) -> u64 {
     let hash_bytes = (accesses.hashes.len() as u64).saturating_mul(size_of::<CodeHash>() as u64);
-    hash_bytes.saturating_add(size_of::<SpiceChunkId>() as u64).max(PARKED_ACCESSES_CHARGE)
+    hash_bytes.saturating_add(size_of::<SpiceChunkId>() as u64).max(MIN_PARKED_ACCESSES_CHARGE)
 }
 
 /// Final-head heights a parked block is kept for: 4-5 minutes of blocks, enough for a node
@@ -72,13 +72,13 @@ impl ParkedParts {
     }
 
     /// What parking the message costs its sender: the bytes its parts and their proofs hold,
-    /// at least `PARKED_MESSAGE_CHARGE`.
+    /// at least `MIN_PARKED_MESSAGE_CHARGE`.
     fn charge(&self) -> u64 {
         let bytes = self.parts.iter().fold(0u64, |bytes, part| {
             let proof_bytes = part.merkle_proof.len() * size_of::<MerklePathItem>();
             bytes.saturating_add(part.part.len() as u64).saturating_add(proof_bytes as u64)
         });
-        bytes.max(PARKED_MESSAGE_CHARGE)
+        bytes.max(MIN_PARKED_MESSAGE_CHARGE)
     }
 }
 
@@ -87,7 +87,8 @@ impl ParkedParts {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ParkOutcome {
     Parked,
-    /// Every part is already parked under the same sender, item and commitment; nothing changed.
+    /// Already parked: every part under the same sender, item and commitment, or accesses from
+    /// the same sender for the chunk; nothing changed.
     AlreadyParked,
     /// Parking it would take the sender over its cap; nothing changed.
     SenderOverCap,
@@ -106,11 +107,17 @@ pub(super) struct OrphanPool {
     charged: HashMap<(AccountId, ShardId), u64>,
 }
 
+/// What one parked message was charged, and to which sender and shard.
+struct Charge {
+    key: (AccountId, ShardId),
+    bytes: u64,
+}
+
 struct ParkedBlock {
     parked_at: BlockHeight,
     items: HashMap<DataId, ParkedItem>,
     /// Contract accesses for the block's chunks, each sender's first per shard.
-    accesses: HashMap<(ShardId, AccountId), Authenticated<ContractAccesses>>,
+    accesses: HashMap<(ShardId, AccountId), (Charge, Authenticated<ContractAccesses>)>,
 }
 
 impl ParkedBlock {
@@ -121,7 +128,7 @@ impl ParkedBlock {
 
 #[derive(Default)]
 struct ParkedItem {
-    messages: Vec<ParkedParts>,
+    messages: Vec<(Charge, ParkedParts)>,
     /// The ordinals parked under each sender's commitment.
     // TODO(spice-data-distribution): Drop once the network layer drops replayed messages.
     ordinals: HashMap<(AccountId, SpiceDataCommitment), HashSet<u64>>,
@@ -152,12 +159,12 @@ impl OrphanPool {
             return ParkOutcome::AlreadyParked;
         }
         let shard_id = id.producing_chunk().shard_id;
-        if !self.charge(&parked.sender, shard_id, parked.charge(), budget) {
+        let Some(charge) = self.charge(&parked.sender, shard_id, parked.charge(), budget) else {
             return ParkOutcome::SenderOverCap;
-        }
+        };
         let item = self.block_mut(block_hash, node_final_height).items.entry(id).or_default();
         item.ordinals.insert(key, seen);
-        item.messages.push(parked);
+        item.messages.push((charge, parked));
         ParkOutcome::Parked
     }
 
@@ -175,10 +182,11 @@ impl OrphanPool {
         if self.blocks.get(&block_hash).is_some_and(|block| block.accesses.contains_key(&key)) {
             return ParkOutcome::AlreadyParked;
         }
-        if !self.charge(&key.1, key.0, accesses_charge(accesses.payload()), budget) {
+        let Some(charge) = self.charge(&key.1, key.0, accesses_charge(accesses.payload()), budget)
+        else {
             return ParkOutcome::SenderOverCap;
-        }
-        self.block_mut(block_hash, node_final_height).accesses.insert(key, accesses);
+        };
+        self.block_mut(block_hash, node_final_height).accesses.insert(key, (charge, accesses));
         ParkOutcome::Parked
     }
 
@@ -190,13 +198,15 @@ impl OrphanPool {
         let Some(block) = self.blocks.get_mut(block_hash) else {
             return Vec::new();
         };
-        let accesses: Vec<_> = mem::take(&mut block.accesses).into_values().collect();
+        let parked = mem::take(&mut block.accesses);
         self.remove_if_empty(block_hash);
-        for accesses in &accesses {
-            let shard_id = accesses.payload().chunk.shard_id;
-            self.refund(accesses.sender(), shard_id, accesses_charge(accesses.payload()));
-        }
-        accesses
+        parked
+            .into_values()
+            .map(|(charge, accesses)| {
+                self.refund(charge);
+                accesses
+            })
+            .collect()
     }
 
     /// The items of `block_hash` with parked messages.
@@ -216,11 +226,13 @@ impl OrphanPool {
             return Vec::new();
         };
         self.remove_if_empty(block_hash);
-        let shard_id = id.producing_chunk().shard_id;
-        for parked in &item.messages {
-            self.refund(&parked.sender, shard_id, parked.charge());
-        }
         item.messages
+            .into_iter()
+            .map(|(charge, parked)| {
+                self.refund(charge);
+                parked
+            })
+            .collect()
     }
 
     /// Drops, and refunds, the blocks parked `PARKED_BLOCK_MAX_AGE` or more heights below
@@ -235,35 +247,37 @@ impl OrphanPool {
         let kept = self.by_parked_at.split_off(&oldest_kept);
         for block_hash in mem::replace(&mut self.by_parked_at, kept).into_values().flatten() {
             let block = self.blocks.remove(&block_hash).expect("indexed blocks should be parked");
-            for (id, item) in &block.items {
-                let shard_id = id.producing_chunk().shard_id;
-                for parked in &item.messages {
-                    self.refund(&parked.sender, shard_id, parked.charge());
+            for item in block.items.into_values() {
+                for (charge, _) in item.messages {
+                    self.refund(charge);
                 }
             }
-            for ((shard_id, sender), accesses) in &block.accesses {
-                self.refund(sender, *shard_id, accesses_charge(accesses.payload()));
+            for (charge, _) in block.accesses.into_values() {
+                self.refund(charge);
             }
         }
     }
 
-    /// Charges `sender`'s messages for `shard_id` another `charge`, unless that takes them over
-    /// `budget`. Returns whether it did.
-    fn charge(&mut self, sender: &AccountId, shard_id: ShardId, charge: u64, budget: u64) -> bool {
+    /// Charges `sender`'s messages for `shard_id` another `bytes`, unless that takes them over
+    /// `budget`.
+    fn charge(
+        &mut self,
+        sender: &AccountId,
+        shard_id: ShardId,
+        bytes: u64,
+        budget: u64,
+    ) -> Option<Charge> {
         let key = (sender.clone(), shard_id);
         let charged = self.charged.get(&key).copied().unwrap_or(0);
-        let Some(new_charge) = charged.checked_add(charge).filter(|charged| *charged <= budget)
-        else {
-            return false;
-        };
-        self.charged.insert(key, new_charge);
-        true
+        let new_charge = charged.checked_add(bytes).filter(|charged| *charged <= budget)?;
+        self.charged.insert(key.clone(), new_charge);
+        Some(Charge { key, bytes })
     }
 
-    fn refund(&mut self, sender: &AccountId, shard_id: ShardId, charge: u64) {
-        let key = (sender.clone(), shard_id);
+    fn refund(&mut self, charge: Charge) {
+        let Charge { key, bytes } = charge;
         let charged = self.charged.get_mut(&key).expect("a parked sender should be charged");
-        *charged -= charge;
+        *charged -= bytes;
         if *charged == 0 {
             self.charged.remove(&key);
         }
@@ -309,9 +323,11 @@ impl SpiceDataManager {
     /// Records the block as processed and settles what was parked for it: hands over the contract
     /// accesses for its chunks, hands the parts for its items to the tracked items, keeps those of
     /// the items this node may still track and drops the rest.
-    pub(super) fn release_parked(&mut self, block: &BlockHeader) -> Result<HandedOver, Error> {
+    pub(super) fn release_parked(&mut self, block: &BlockHeader) -> Result<ParkedOutput, Error> {
         self.processed_blocks.insert(*block.hash(), block.height());
-        let mut handed_over = self.hand_over_parked_accesses(block);
+        let (producer_accesses, sender_faults) = self.hand_over_parked_accesses(block)?;
+        let mut handed_over =
+            ParkedOutput { decoded: Vec::new(), producer_accesses, sender_faults };
         for id in self.orphans.parked_ids(block.hash()) {
             if self.items.contains(&id) {
                 handed_over.extend(self.hand_over_parked(&id));
@@ -325,10 +341,10 @@ impl SpiceDataManager {
         Ok(handed_over)
     }
 
-    /// Feeds the parts parked for the tracked item `id` to it. Yields the data decoded, one entry
-    /// per decoded commitment.
-    pub(super) fn hand_over_parked(&mut self, id: &DataId) -> HandedOver {
-        let mut handed_over = HandedOver::default();
+    /// Feeds the parts parked for the tracked item `id` to it. Returns the data decoded, one entry
+    /// per decoded commitment, and the faults of the parts' senders.
+    pub(super) fn hand_over_parked(&mut self, id: &DataId) -> ParkedOutput {
+        let mut handed_over = ParkedOutput::default();
         for ParkedParts { sender, commitment, parts, .. } in self.orphans.take(id) {
             let item = self.items.get(id).expect("parked parts are handed only to a tracked item");
             let producer_index = item.producer_index(&sender).ok_or(SenderFault::NotAProducer);
@@ -342,7 +358,7 @@ impl SpiceDataManager {
                     | PartsOutcome::NotWanted,
                 ) => {}
                 Err(fault) => handed_over.sender_faults.push(ParkedSenderFault {
-                    message: ParkedMessage::Parts,
+                    message: ParkedMessage::Parts(id.clone()),
                     sender,
                     fault,
                 }),
@@ -353,34 +369,30 @@ impl SpiceDataManager {
 
     /// The contract accesses parked for chunks of the block `header`: those of the chunk's
     /// producers, and the faults of the other senders.
-    fn hand_over_parked_accesses(&mut self, header: &BlockHeader) -> HandedOver {
-        let mut handed_over = HandedOver::default();
+    fn hand_over_parked_accesses(
+        &mut self,
+        header: &BlockHeader,
+    ) -> Result<(Vec<Authenticated<ContractAccesses>>, Vec<ParkedSenderFault>), Error> {
+        let mut producer_accesses = Vec::new();
+        let mut sender_faults = Vec::new();
         for accesses in self.orphans.take_accesses(header.hash()) {
             let shard_id = accesses.payload().chunk.shard_id;
             let sender = accesses.sender();
-            match produces_shard_in(
-                self.epoch_manager.as_ref(),
-                header.epoch_id(),
-                shard_id,
-                sender,
-            ) {
-                Ok(true) => {
-                    let chunk = &accesses.payload().chunk;
-                    if self.items.add_code_holder(chunk, header.height(), sender.clone()) {
-                        handed_over.producer_accesses.push(accesses);
-                    }
-                }
-                Ok(false) => handed_over.sender_faults.push(ParkedSenderFault {
-                    message: ParkedMessage::ContractAccesses,
+            let epoch_id = header.epoch_id();
+            if !produces_shard_in(self.epoch_manager.as_ref(), epoch_id, shard_id, sender)? {
+                sender_faults.push(ParkedSenderFault {
+                    message: ParkedMessage::ContractAccesses(accesses.payload().chunk.clone()),
                     sender: sender.clone(),
                     fault: SenderFault::NotAProducer,
-                }),
-                Err(err) => {
-                    tracing::error!(target: "spice_data_distribution", ?err, "parked contract accesses not recorded");
-                }
+                });
+                continue;
+            }
+            let chunk = &accesses.payload().chunk;
+            if self.items.add_code_holder(chunk, header.height(), sender.clone()) {
+                producer_accesses.push(accesses);
             }
         }
-        handed_over
+        Ok((producer_accesses, sender_faults))
     }
 
     /// Parks contract accesses for a chunk of a block not known yet, if their sender produces the

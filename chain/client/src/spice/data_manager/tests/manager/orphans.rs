@@ -1,6 +1,6 @@
 use super::*;
 use crate::spice::data_manager::orphans::{
-    PARKED_BLOCK_MAX_AGE, PARKED_MESSAGE_CHARGE, sender_budget,
+    MIN_PARKED_MESSAGE_CHARGE, PARKED_BLOCK_MAX_AGE, sender_budget,
 };
 use near_store::FINAL_HEAD_KEY;
 
@@ -138,10 +138,10 @@ fn parked_parts_from_a_sender_not_producing_the_item_in_its_blocks_epoch_are_its
     assert_matches!(
         output.handed_over.sender_faults.as_slice(),
         [ParkedSenderFault {
-            message: ParkedMessage::Parts,
+            message: ParkedMessage::Parts(parked_id),
             sender: faulty,
             fault: SenderFault::NotAProducer,
-        }] if *faulty == sender
+        }] if *faulty == sender && *parked_id == id
     );
     let result = manager.receive_from(&producers()[0], &id, &commitment, parts);
     assert_matches!(result, Ok(PartsOutcome::Decoded(_)));
@@ -238,8 +238,9 @@ fn a_producer_whose_parked_parts_are_swept_can_park_its_next_push() {
     // The parked parts and the next push are each charged the minimum; the filler leaves room for
     // one of them alone.
     let mut filler = parts[0].clone();
-    filler.part = vec![0; (sender_budget(TOTAL_PARTS) - 2 * PARKED_MESSAGE_CHARGE + 1) as usize]
-        .into_boxed_slice();
+    filler.part =
+        vec![0; (sender_budget(TOTAL_PARTS) - 2 * MIN_PARKED_MESSAGE_CHARGE + 1) as usize]
+            .into_boxed_slice();
     filler.merkle_proof = vec![];
     let unknown = DataId::receipt_proof(hash(b"unknown block"), ShardId::new(1), ShardId::new(1));
     let result = manager.manager.receive_from(sender, &unknown, &commitment, vec![filler]);
@@ -383,7 +384,7 @@ fn sender_over_its_cap_gets_not_wanted_and_its_earlier_parts_still_decode_at_tri
     let result = manager.manager.receive_from(sender, &earlier, &commitment, parts.clone());
     assert_matches!(result, Ok(PartsOutcome::Collecting));
     // The earlier message, a few small parts, is charged the minimum.
-    let room = sender_budget(TOTAL_PARTS) - PARKED_MESSAGE_CHARGE;
+    let room = sender_budget(TOTAL_PARTS) - MIN_PARKED_MESSAGE_CHARGE;
     let filler = |bytes: u64| {
         let mut part = parts[0].clone();
         part.part = vec![0; bytes as usize].into_boxed_slice();

@@ -149,36 +149,36 @@ pub(crate) fn max_encoded_length(id: &DataId) -> u64 {
     }
 }
 
-/// What a processed block yields.
+/// The result of handling a processed block.
 #[must_use]
 #[derive(Debug, Default)]
 pub(crate) struct ProcessedBlockOutput {
     /// Requests for the pullable items, grouped by producer.
     pub(crate) pull_requests: Vec<PullRequest>,
     /// The block's parked messages handed over.
-    pub(crate) handed_over: HandedOver,
+    pub(crate) handed_over: ParkedOutput,
 }
 
-/// The kind of a message parked while its block was unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A message parked while its block was unknown: its kind and what it was for.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParkedMessage {
-    Parts,
-    ContractAccesses,
+    Parts(DataId),
+    ContractAccesses(SpiceChunkId),
 }
 
 /// A fault found when a message parked while its block was unknown is handed over.
 #[derive(Debug)]
 pub(crate) struct ParkedSenderFault {
-    /// The kind of the parked message.
+    /// The parked message's kind and the item or chunk it is for.
     pub(crate) message: ParkedMessage,
     /// The authenticated sender of the message.
     pub(crate) sender: AccountId,
     pub(crate) fault: SenderFault,
 }
 
-/// What handing a block's parked messages over yields.
+/// The result of handing over the messages parked for a block.
 #[derive(Debug, Default)]
-pub(crate) struct HandedOver {
+pub(crate) struct ParkedOutput {
     /// Data decoded from parked parts.
     pub(crate) decoded: Vec<Decoded>,
     /// Parked contract accesses, each from a producer of its chunk sending them for the first
@@ -188,8 +188,8 @@ pub(crate) struct HandedOver {
     pub(crate) sender_faults: Vec<ParkedSenderFault>,
 }
 
-impl HandedOver {
-    fn extend(&mut self, other: HandedOver) {
+impl ParkedOutput {
+    fn extend(&mut self, other: ParkedOutput) {
         self.decoded.extend(other.decoded);
         self.producer_accesses.extend(other.producer_accesses);
         self.sender_faults.extend(other.sender_faults);
@@ -313,7 +313,7 @@ impl SpiceDataManager {
     /// Tracks the items a processed block needs or makes pullable, marks done the witnesses of
     /// the chunks it certifies, and settles what was parked for it. Idempotent. Fails only on a
     /// read of the block's stored chain or epoch data.
-    fn track_block(&mut self, block: &Block) -> Result<HandedOver, Error> {
+    fn track_block(&mut self, block: &Block) -> Result<ParkedOutput, Error> {
         let ids = self.needed_items(block.header())?;
         self.track_pushed(block.header(), ids)?;
         let opened = self.apply_core_statements(block)?;
@@ -428,8 +428,9 @@ impl SpiceDataManager {
                 }
             }
             Ok(false) => Err(SenderFault::NotAProducer),
+            // The block's epoch data may not be stored yet, as during epoch sync.
             Err(err) => {
-                tracing::error!(target: "spice_data_distribution", ?err, "contract accesses not recorded");
+                tracing::debug!(target: "spice_data_distribution", ?err, ?chunk, ?sender, "epoch data of a block is unreadable; dropping contract accesses");
                 Ok(ContractAccessesOutcome::NotWanted)
             }
         }
@@ -496,8 +497,8 @@ impl SpiceDataManager {
         Ok(opened)
     }
 
-    /// Handles a processed block. Returns the pull requests to send now and what the messages
-    /// that waited for the block yield.
+    /// Handles a processed block. Returns the pull requests to send now and the result of handing
+    /// over the messages parked for the block.
     pub(crate) fn on_block_processed(
         &mut self,
         block_hash: &CryptoHash,
@@ -525,7 +526,7 @@ impl SpiceDataManager {
                 .expect("chain and epoch data of a processed block should be readable"),
             Err(err) => {
                 tracing::error!(target: "spice_data_distribution", ?err, ?block_hash, "failed to read the block");
-                HandedOver::default()
+                ParkedOutput::default()
             }
         };
         // After the hand-over, so parked parts never age out on the trigger that takes them.

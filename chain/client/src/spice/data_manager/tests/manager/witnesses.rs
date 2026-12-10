@@ -1,6 +1,6 @@
 use super::*;
 use crate::spice::data_manager::orphans::{
-    PARKED_BLOCK_MAX_AGE, PARKED_MESSAGE_CHARGE, sender_budget,
+    MIN_PARKED_MESSAGE_CHARGE, PARKED_BLOCK_MAX_AGE, sender_budget,
 };
 use near_chain::spice::all_stake_fallback::SPICE_FALLBACK_CERTIFICATION_DELAY;
 use near_primitives::types::SpiceUncertifiedChunkInfo;
@@ -675,8 +675,9 @@ fn a_producer_whose_parked_witness_is_certified_can_park_its_next_push() {
     // The parked part and the next push are each charged the minimum; the filler leaves room for
     // one of them alone.
     let mut filler = parts[0].clone();
-    filler.part = vec![0; (sender_budget(TOTAL_PARTS) - 2 * PARKED_MESSAGE_CHARGE + 1) as usize]
-        .into_boxed_slice();
+    filler.part =
+        vec![0; (sender_budget(TOTAL_PARTS) - 2 * MIN_PARKED_MESSAGE_CHARGE + 1) as usize]
+            .into_boxed_slice();
     filler.merkle_proof = vec![];
     let unknown = DataId::Witness(SpiceChunkId {
         block_hash: hash(b"unknown block"),

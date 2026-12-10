@@ -102,8 +102,8 @@ pub(super) struct Items {
 }
 
 impl Items {
-    /// Records `holder`, a verified sender of contract accesses for `chunk` at `height`. Whether
-    /// it was not recorded for the chunk before; never for a chunk below the pruned heights.
+    /// Records `holder`, a verified sender of contract accesses for `chunk` at `height`. Returns
+    /// `true` if it is newly recorded.
     pub(super) fn add_code_holder(
         &mut self,
         chunk: &SpiceChunkId,
