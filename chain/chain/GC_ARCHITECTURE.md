@@ -100,7 +100,7 @@ See [Storage Architecture](../../core/store/STORAGE_ARCHITECTURE.md) for details
 
 ### gc_stop_height Calculation
 
-`gc_stop_height` is computed in `get_gc_stop_height_impl()`: starting from the head block, walk back `gc_num_epochs_to_keep` epochs and return the first block height of the oldest kept epoch. For archival nodes with split storage, this is additionally bounded by the cold head or cloud head.
+`gc_stop_height` is computed in `get_gc_stop_height_impl()`: starting from the given block, walk back `gc_num_epochs_to_keep` epochs and return the first block height of the oldest kept epoch. For archival nodes with split storage, this is additionally bounded by the cold head or cloud head. `clear_old_blocks_data()` starts from `ChainStoreAdapter::gc_head()`: the head, or with SPICE the final execution head while chunk execution lags behind the head, so that GC keeps the blocks that are not executed yet and the headers their transactions need. `clear_archive_data()` starts from the head.
 
 ### Untracked Shard State Cleanup
 

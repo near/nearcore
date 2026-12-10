@@ -1,19 +1,27 @@
 use crate::setup::builder::TestLoopBuilder;
+use crate::utils::account::{create_account_id, rpc_account_id};
 use crate::utils::node::TestLoopNode;
+use near_async::messaging::Handler;
 use near_async::time::Duration;
 use near_chain::spice::core::get_last_certified_block_header;
 use near_client::NetworkAdversarialMessage;
+use near_client::Query;
 use near_client::client_actor::AdvProduceChunksMode;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::ChunkHash;
+use near_primitives::test_utils::create_user_test_signer;
+use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::BlockHeight;
-use near_primitives::types::ShardId;
+use near_primitives::types::{Balance, BlockId, BlockReference, ShardId};
 use near_primitives::utils::{get_block_shard_id, get_block_shard_id_rev};
 use near_primitives::utils::{get_spice_invalid_chunk_key, get_spice_invalid_chunk_key_rev};
+use near_primitives::views::{FinalExecutionStatus, QueryRequest};
 use near_store::DBCol;
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
@@ -33,6 +41,102 @@ fn test_spice_garbage_collection() {
 
     // We want to make sure that gc runs at least once and it doesn't trigger any asserts.
     env.rpc_runner().run_until(|node| node.tail() >= epoch_length, Duration::seconds(20));
+}
+
+/// The chunk executor of the RPC node falls further behind consensus than the epochs GC keeps. GC
+/// must not pass the blocks it has yet to apply, nor the epochs behind them, which hold the base
+/// blocks of their transactions.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_gc_waits_for_lagging_executor() {
+    init_test_logger();
+
+    let epoch_length = 10;
+    let gc_num_epochs_to_keep = 3;
+    let sender = create_account_id("sender");
+    let receiver = create_account_id("receiver");
+    let slow_apply = Arc::new(AtomicBool::new(true));
+    let mut env = TestLoopBuilder::new()
+        .validators(1, 0)
+        .enable_rpc()
+        .epoch_length(epoch_length)
+        .gc_num_epochs_to_keep(gc_num_epochs_to_keep)
+        .add_user_accounts([&sender, &receiver], Balance::from_near(10))
+        .task_delay_fn({
+            let slow_apply = slow_apply.clone();
+            move |account_id, task_name| {
+                (account_id == &rpc_account_id()
+                    && task_name == "apply_chunks"
+                    && slow_apply.load(Ordering::Relaxed))
+                .then(|| Duration::seconds(3))
+            }
+        })
+        .build();
+
+    // Each transfer refers to a block hash from a prior epoch. If the header is GC'd incorrectly
+    // on lagging nodes, this triggers a divergence.
+    env.validator_runner().run_until_head_height(epoch_length + 5);
+    let mut transfers = Vec::new();
+    for _ in 0..(gc_num_epochs_to_keep + 2) * epoch_length {
+        let validator = env.validator();
+        let chain_store = validator.client().chain.chain_store();
+        let base_block =
+            chain_store.get_block_hash_by_height(validator.head().height - epoch_length).unwrap();
+        transfers.push(validator.submit_tx(SignedTransaction::send_money(
+            validator.get_next_nonce(&sender),
+            sender.clone(),
+            receiver.clone(),
+            &create_user_test_signer(&sender),
+            Balance::from_millinear(1),
+            base_block,
+        )));
+        env.validator_runner().run_for_number_of_blocks(1);
+    }
+    let head = env.rpc_node().head();
+    let executed = env.rpc_node().last_executed();
+    assert!(
+        executed.height + gc_num_epochs_to_keep * epoch_length < head.height,
+        "execution at {} does not lag the head at {} enough",
+        executed.height,
+        head.height,
+    );
+
+    // The RPC node serves the last block it executed, however far back it is.
+    let query = Query::new(
+        BlockReference::BlockId(BlockId::Height(executed.height)),
+        QueryRequest::ViewAccount { account_id: receiver.clone() },
+    );
+    let response = env.rpc_node_mut().view_client_actor().handle(query);
+    assert!(response.is_ok(), "query at the last executed block failed: {response:?}");
+
+    slow_apply.store(false, Ordering::Relaxed);
+    // Each transfer succeeds on the RPC node. Its result is read once final, before GC, which
+    // follows execution again, collects the block that holds it.
+    env.rpc_runner().run_until(
+        |node| {
+            transfers.retain(|tx_hash| {
+                let Ok(result) = node.get_final_transaction_result(tx_hash) else {
+                    return true;
+                };
+                assert!(
+                    matches!(result.status, FinalExecutionStatus::SuccessValue(_)),
+                    "transfer {tx_hash} failed on the RPC node: {:?}",
+                    result.status,
+                );
+                false
+            });
+            transfers.is_empty()
+        },
+        Duration::seconds(60),
+    );
+    env.rpc_runner().run_until_executed_height(head.height);
+    assert_eq!(
+        env.rpc_node().view_account_balance_at(head.last_block_hash, &receiver).unwrap(),
+        env.validator().view_account_balance_at(head.last_block_hash, &receiver).unwrap(),
+    );
+
+    // GC resumes once execution has caught up.
+    env.rpc_runner().run_until(|node| node.tail() > executed.height, Duration::seconds(20));
 }
 
 // TODO(spice-resharding): Add a test for witness GC during resharding.
