@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
 mod batching;
+mod code;
 mod delivery;
 mod encoded_length;
 mod lifecycle;
@@ -403,6 +404,24 @@ fn needed_receipt_ids(
     .unwrap()
     .into_iter()
     .collect()
+}
+
+/// Moves the stored header head into a new epoch in which `producer` also produces shard 0.
+fn move_header_head_to_epoch_where_producing_shard_0(chain: &Chain, producer: &AccountId) {
+    let epoch_id = EpochId(hash(b"reassigned"));
+    let shard_index = info_shard_index(chain, 0);
+    store_epoch(chain, &epoch_id, |info| {
+        let index = info.validator_to_index[producer];
+        info.chunk_producers_settlement[shard_index].push(index);
+    });
+    let mut header_head = Tip::from_header(
+        &chain.get_block_header(&chain.header_head().unwrap().last_block_hash).unwrap(),
+    );
+    header_head.epoch_id = epoch_id;
+    header_head.next_epoch_id = epoch_id;
+    let mut store_update = chain.chain_store.store().store_update();
+    store_update.chain_store_update().set_header_head(&header_head);
+    store_update.commit();
 }
 
 /// The index of `shard` in the test chains' layout.
