@@ -120,6 +120,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          # Empty outside workflow_dispatch: checkout then uses the event ref.
+          ref: ${{ github.event.inputs.neard-branch }}
           persist-credentials: false
       - uses: ./.github/actions/setup-sccache
       - uses: WarpBuilds/setup-python@6cfa838faedb1152a7dc8626f00fdc041d8ebd82 # v5.1.4

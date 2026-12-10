@@ -1,6 +1,7 @@
+use super::code_chunks::CodeChunks;
 use super::item::FetchItem;
 use super::{DataId, remove_indexed};
-use near_primitives::types::{BlockHeight, ShardId};
+use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::RangeBounds;
@@ -43,15 +44,19 @@ impl ItemMap {
     }
 
     fn mark_done(&mut self, id: &DataId) {
-        if let Some(item) = self.items.get(id) {
+        if let Some(item) = self.items.get_mut(id) {
+            item.mark_done();
             self.done.entry(item.height).or_default().insert(id.clone());
         }
     }
 
     fn is_marked_done(&self, id: &DataId) -> bool {
-        self.items
-            .get(id)
-            .is_some_and(|item| self.done.get(&item.height).is_some_and(|ids| ids.contains(id)))
+        let Some(item) = self.items.get(id) else {
+            return false;
+        };
+        let indexed = self.done.get(&item.height).is_some_and(|ids| ids.contains(id));
+        debug_assert_eq!(indexed, item.is_done(), "the done index matches the item's state");
+        indexed
     }
 
     fn done_ids_in(&self, heights: impl RangeBounds<BlockHeight>) -> impl Iterator<Item = &DataId> {
@@ -91,9 +96,30 @@ pub(super) struct Items {
     /// Items only pulled, by destination shard. The chunk executor declares and releases them.
     // TODO(spice-data-distribution): consider a fallback for a shard whose release never arrives.
     pull_only: HashMap<ShardId, ItemMap>,
+    /// The senders of each chunk's contract accesses. Pruned below the witness kind's lowest
+    /// needed height.
+    code_chunks: CodeChunks,
 }
 
 impl Items {
+    /// Records `holder`, a verified sender of contract accesses for `chunk` at `height`. Returns
+    /// `true` if it is newly recorded.
+    pub(super) fn add_code_holder(
+        &mut self,
+        chunk: &SpiceChunkId,
+        height: BlockHeight,
+        holder: AccountId,
+    ) -> bool {
+        self.code_chunks
+            .get_or_default(height, chunk)
+            .is_some_and(|chunk| chunk.holders.insert(holder))
+    }
+
+    /// Forgets the senders of contract accesses for chunks below `height`.
+    pub(super) fn prune_code_below(&mut self, height: BlockHeight) {
+        self.code_chunks.prune_below(height);
+    }
+
     fn map_of(&self, id: &DataId) -> Option<&ItemMap> {
         if self.push.items.contains_key(id) {
             return Some(&self.push);
@@ -159,7 +185,8 @@ impl Items {
         }
     }
 
-    /// Marks the tracked item `id` done; does nothing for an untracked one.
+    /// Marks the tracked item `id` done and drops the parts it holds; does nothing for an untracked
+    /// one.
     pub(super) fn mark_done(&mut self, id: &DataId) {
         if let Some(map) = self.map_of_mut(id) {
             map.mark_done(id);

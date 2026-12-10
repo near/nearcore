@@ -10,8 +10,6 @@ use near_primitives::transaction::{ExecutionStatus, TransactionEnvelope};
 use near_primitives::types::Balance;
 
 /// Example test that creates a chunk which, when applied, creates a delayed receipt.
-/// Requires "test_features" feature to be enabled in order to use `burn_gas_raw`
-/// function from the test contract.
 #[test]
 fn delayed_receipt_example_test() {
     init_test_logger();

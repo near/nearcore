@@ -694,7 +694,7 @@ pub fn validate_chunk_state_witness_impl(
                 *boundary_block_hash
             }
         };
-        let (shard_uid, new_state_root, new_congestion_info) = match implicit_transition_params {
+        let (shard_uid, next_chunk_extra) = match implicit_transition_params {
             ImplicitTransitionParams::ApplyOldChunk(block, shard_uid) => {
                 let shard_context = ShardContext { shard_uid, should_apply_chunk: false };
                 let old_chunk_data = OldChunkData {
@@ -716,8 +716,7 @@ pub fn validate_chunk_state_witness_impl(
                     // Recorded-storage replay; no memtrie path.
                     MaybePinnedMemtrieRoot::no_memtries(),
                 )?;
-                let congestion_info = chunk_extra.congestion_info();
-                (shard_uid, apply_result.new_root, congestion_info)
+                (shard_uid, chunk_extra.next_for_old_chunk(apply_result.new_root))
             }
             ImplicitTransitionParams::Resharding(
                 boundary_account,
@@ -752,13 +751,20 @@ pub fn validate_chunk_state_witness_impl(
 
                 let trie_changes =
                     parent_trie.retain_split_shard(&boundary_account, retain_mode)?;
+                let child_chunk_extra = ReshardingManager::child_chunk_extra(
+                    &chunk_extra,
+                    trie_changes.new_root,
+                    child_congestion_info,
+                    &child_shard_layout,
+                    &child_shard_uid,
+                    epoch_manager.get_epoch_protocol_version(&child_epoch_id)?,
+                );
 
-                (child_shard_uid, trie_changes.new_root, child_congestion_info)
+                (child_shard_uid, child_chunk_extra)
             }
         };
 
-        *chunk_extra.state_root_mut() = new_state_root;
-        *chunk_extra.congestion_info_mut() = new_congestion_info;
+        chunk_extra = next_chunk_extra;
         if chunk_extra.state_root() != &transition.post_state_root {
             // This is an early check, it's not for correctness, only for better
             // error reporting in case of an invalid state witness due to a bug.
@@ -856,7 +862,7 @@ impl Chain {
         let shard_id = witness.chunk_header().shard_id();
         let height_created = witness.chunk_header().height_created();
         let chunk_hash = witness.chunk_header().chunk_hash().clone();
-        let parent_span = tracing::debug_span!(
+        let parent_span = tracing::trace_span!(
             target: "chain", "shadow_validate", %shard_id, height_created);
         let (encoded_witness, raw_witness_size) = {
             let shard_id_label = shard_id.to_string();

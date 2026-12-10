@@ -13,6 +13,12 @@ This framework is an attempt to achieve the best of all our previous frameworks,
 - `src/examples/` — **start here** — minimal self-contained examples demonstrating the API
 - `src/tests/` — full integration tests
 
+## Features
+
+The crate builds only with `--features test_features` (see `src/lib.rs`). Use
+test hooks such as adversarial messages and `test_only_*` methods directly. Do
+not gate code in this crate with `#[cfg(feature = "test_features")]`.
+
 Here's a step-by-step guide on how to create a test.
 
 ## 1. Build the environment
@@ -207,6 +213,8 @@ env.node_network(1).drop_messages(approvals());
 - Neither incoming rules nor `drop_messages_to` affect the other recipients of a broadcast.
 - Dropping a block broadcast does not keep the block from the network: peers can still
   fetch it by hash. To keep peers from fetching it, a test also drops the `BlockRequest`s for it.
+- `env.add_drop_condition` returns one handle for a drop condition on every account,
+  including nodes added later.
 - `register_override_handler` is still available for tests that deliver messages
   themselves.
 

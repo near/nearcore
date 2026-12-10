@@ -111,7 +111,7 @@ impl OrphanStateWitnessPool {
             if witness_height <= final_height {
                 to_remove.push(cache_key.clone());
                 let header = &cache_entry.witness.chunk_header();
-                tracing::debug!(
+                tracing::trace!(
                     target: "client",
                     final_height,
                     ejected_witness_height = witness_height,

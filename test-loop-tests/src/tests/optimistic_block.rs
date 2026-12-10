@@ -5,18 +5,12 @@ use crate::setup::peer_manager_actor::HandlerResult;
 use itertools::Itertools;
 use near_async::time::Duration;
 use near_chain_configs::test_genesis::ValidatorsSpec;
-#[cfg(feature = "test_features")]
 use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
-#[cfg(feature = "test_features")]
 use near_primitives::optimistic_block::{OptimisticBlock, OptimisticBlockAdvType};
-use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{AccountId, Balance, BlockHeight};
-#[cfg(feature = "test_features")]
 use near_primitives::validator_signer::ValidatorSigner;
-#[cfg(feature = "test_features")]
 use std::sync::Arc;
-#[cfg(feature = "test_features")]
 use std::sync::atomic::Ordering;
 
 fn get_builder(num_shards: usize) -> TestLoopBuilder {
@@ -64,7 +58,6 @@ fn test_optimistic_block() {
     }
 }
 
-#[cfg(feature = "test_features")]
 /// Create an invalid optimistic block based on the adversarial type.
 fn make_invalid_ob(env: &TestLoopEnv, adv_type: OptimisticBlockAdvType) -> OptimisticBlock {
     let client = env.node(0).client();
@@ -95,7 +88,6 @@ fn make_invalid_ob(env: &TestLoopEnv, adv_type: OptimisticBlockAdvType) -> Optim
 }
 
 #[test]
-#[cfg(feature = "test_features")]
 /// Check if validation fails on malformed optimistic blocks.
 fn test_invalid_optimistic_block() {
     let mut env = get_builder(3).build();
@@ -150,37 +142,6 @@ fn test_invalid_optimistic_block() {
     );
 }
 
-/// Returns the block height within the epoch where the next producer is not the same.
-/// Returns the height, the producer at the height and the next producer.
-/// This is due to the limitation of the Block message dropper.
-fn get_height_to_skip_and_producers(
-    env: &TestLoopEnv,
-) -> (BlockHeight, ValidatorStake, ValidatorStake) {
-    let client = env.node(0).client();
-    let chain = &client.chain;
-    let head = chain.head().unwrap();
-    let epoch_manager = &client.epoch_manager;
-    let parent_hash = &head.last_block_hash;
-    let epoch_id = epoch_manager.get_epoch_id_from_prev_block(parent_hash).unwrap();
-    let epoch_end_height = epoch_manager
-        .get_estimated_next_epoch_start(&&epoch_manager.get_block_info(parent_hash).unwrap())
-        .unwrap();
-
-    let start_height = head.height + 3;
-    let mut prev_block_producer =
-        epoch_manager.get_block_producer_info(&epoch_id, start_height - 1).unwrap();
-    for height in start_height..(epoch_end_height - 1) {
-        let block_producer = epoch_manager.get_block_producer_info(&epoch_id, height).unwrap();
-        if block_producer != prev_block_producer {
-            return (height - 1, prev_block_producer, block_producer);
-        }
-        prev_block_producer = block_producer;
-    }
-    panic!(
-        "No block producer change found. Either the epoch is too short or the test setup is incorrect."
-    );
-}
-
 #[test]
 /// Test that the optimistic block production does not break after a missing block.
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
@@ -191,7 +152,8 @@ fn test_optimistic_block_after_missing_block() {
 
     env.test_loop.run_for(Duration::seconds(10));
 
-    let (height_to_skip, producer, next_producer) = get_height_to_skip_and_producers(&env);
+    let (height_to_skip, producer, next_producer) =
+        env.node(0).find_producer_change_in_epoch(env.node(0).head().height + 2);
     tracing::info!(target: "test", ?height_to_skip, ?producer, "skipping block at height");
     env = env.drop(DropCondition::BlocksByHeight([height_to_skip].into_iter().collect()));
 
@@ -200,7 +162,7 @@ fn test_optimistic_block_after_missing_block() {
 
     // Wait for a few blocks after the missed block for optimistic blocks to be used again.
     let wait_blocks_after_skip = 5;
-    env.runner_for_account(next_producer.account_id()).run_until(
+    env.runner_for_account(&next_producer).run_until(
         |node| node.head().height > height_to_skip + wait_blocks_after_skip,
         Duration::seconds(10),
     );
@@ -218,7 +180,6 @@ fn test_optimistic_block_after_missing_block() {
     );
 }
 
-#[cfg(feature = "test_features")]
 fn alter_optimistic_block_at_height(
     env: &mut TestLoopEnv,
     height: BlockHeight,
@@ -253,15 +214,14 @@ fn alter_optimistic_block_at_height(
     }
 }
 
-fn get_hit_count_and_height(env: &TestLoopEnv, producer: &ValidatorStake) -> (usize, BlockHeight) {
-    let chain = &env.node_for_account(producer.account_id()).client().chain;
+fn get_hit_count_and_height(env: &TestLoopEnv, producer: &AccountId) -> (usize, BlockHeight) {
+    let chain = &env.node_for_account(producer).client().chain;
     (chain.apply_chunk_results_cache.hits(), chain.head().unwrap().height)
 }
 
 #[test]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
-#[cfg(feature = "test_features")]
 /// Test that the optimistic block outcome is dropped on other nodes when
 /// the optimistic block content is different than the block.
 /// In this test we change the block timestamp of the optimistic block that
@@ -272,11 +232,12 @@ fn test_optimistic_block_with_invalidated_outcome() {
 
     env.test_loop.run_for(Duration::seconds(10));
 
-    let (height_to_skip, producer, next_producer) = get_height_to_skip_and_producers(&env);
+    let (height_to_skip, producer, next_producer) =
+        env.node(0).find_producer_change_in_epoch(env.node(0).head().height + 2);
 
     tracing::info!(target: "test", ?height_to_skip, ?producer, "alter optimistic block at height");
 
-    let client = env.node_for_account(producer.account_id()).client();
+    let client = env.node_for_account(&producer).client();
     let signer = client.validator_signer.get().unwrap();
     alter_optimistic_block_at_height(&mut env, height_to_skip, signer);
 
@@ -287,7 +248,7 @@ fn test_optimistic_block_with_invalidated_outcome() {
         get_hit_count_and_height(&env, &next_producer);
 
     let wait_blocks_after_skip = 5;
-    env.runner_for_account(next_producer.account_id()).run_until(
+    env.runner_for_account(&next_producer).run_until(
         |node| node.head().height > height_to_skip + wait_blocks_after_skip,
         Duration::seconds(20),
     );
@@ -326,7 +287,6 @@ fn test_optimistic_block_with_invalidated_outcome() {
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 #[test]
-#[cfg(feature = "test_features")]
 fn test_optimistic_apply_memtrie_gc_race() {
     let num_shards = 3;
 

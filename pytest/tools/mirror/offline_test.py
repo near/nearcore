@@ -25,6 +25,13 @@ import utils
 import mirror_utils
 
 MIRROR_DIR = pathlib.Path.home() / '.near' / 'test-mirror'
+# Source blocks of post-fork traffic. The test cases need about 15 blocks for
+# their txs to land, and the mirror must still be replaying at its scripted
+# restart 30s in.
+POST_FORK_BLOCKS = 40
+# Final target blocks past the head at mirror exit, so the mirror's last txs
+# and their receipts have executed before the checks run.
+SETTLE_BLOCKS = 5
 TARGET_VALIDATORS = mirror_utils.TARGET_VALIDATORS
 
 
@@ -307,20 +314,14 @@ class GasKeyTest(MirrorTestCase):
         self._block_count += 1
         if self._transfers_sent or self._block_count <= 10:
             return
-        # Gas key V1 tx nonces are uniquely identified by the (nonce, nonce_index)
-        # pair, so reusing the same nonce value across different nonce_index slots
-        # is valid. The * 1000000 + 1 ensures the nonce exceeds the current
-        # access key nonce so the transaction is accepted.
         for gas_key, num_nonces, recipient in [
             (self.gas_key_1, self.num_nonces_1, self.gk1_recipient),
             (self.gas_key_2, self.num_nonces_2, self.gk2_recipient),
         ]:
-            for nonce_index in range(num_nonces):
-                mirror_utils.send_gas_key_transfer(ctx.node, gas_key,
-                                                   recipient.account_id(),
-                                                   10**24,
-                                                   ctx.nonce * 1000000 + 1,
-                                                   nonce_index, ctx.bhash)
+            mirror_utils.send_gas_key_transfers(ctx.node, gas_key, gas_key.pk,
+                                                num_nonces,
+                                                recipient.account_id(), 10**24,
+                                                ctx.bhash)
         self._transfers_sent = True
 
     def check(self, node):
@@ -483,15 +484,14 @@ class MlDsa65Test(MirrorTestCase):
         # The gas key signs V1 txs instead, so the mirror maps its full pubkey
         # through NonceKind::GasKey(i) / view_gas_key_nonces rather than the
         # access key path. One tx per nonce index: a gas key V1 nonce is keyed
-        # by (nonce, nonce_index), and * 1000000 + 1 keeps it above the current
-        # access key nonce.
-        nonce_index = self._sent['gas']
-        if nonce_index < self.txs_per_key:
-            mirror_utils.send_gas_key_transfer(ctx.node, self.gas_key,
-                                               self.gas_recipient.account_id(),
-                                               10**24, ctx.nonce * 1000000 + 1,
-                                               nonce_index, ctx.bhash)
-            self._sent['gas'] = nonce_index + 1
+        # by (nonce, nonce_index).
+        if self._sent['gas'] < self.txs_per_key:
+            mirror_utils.send_gas_key_transfers(ctx.node, self.gas_key,
+                                                self.gas_key.full_pk,
+                                                self.txs_per_key,
+                                                self.gas_recipient.account_id(),
+                                                10**24, ctx.bhash)
+            self._sent['gas'] = self.txs_per_key
 
     def check(self, node):
         for label, mldsa_key in [('access', self.access_key),
@@ -546,10 +546,27 @@ class MlDsa65Test(MirrorTestCase):
                     'keys and the txs they signed')
 
 
+def wait_for_flat_head(node, target_height):
+    """Waits until the flat head of every shard is at `target_height` or above.
+
+    The node takes a state snapshot soon after it starts, and a pending
+    snapshot holds the flat head in place. On a slow machine the snapshot can
+    take longer than the pre-fork phase.
+    """
+    metrics = utils.MetricsTracker(node)
+    for _ in utils.poll_blocks(node, timeout=mirror_utils.TIMEOUT):
+        samples = metrics.get_metric_all_values('near_flat_storage_head_height')
+        flat_heads = [int(value) for _, value in samples]
+        logger.info(f'flat heads {flat_heads}, waiting for {target_height}')
+        if flat_heads and min(flat_heads) >= target_height:
+            return
+
+
 def build_images(config, test_cases):
     """Phases 1-5: build target image (forked state) and source image (chain with traffic).
 
-    Returns (target_img, source_img, validator_keys, end_source_height).
+    Returns (target_img, source_img, validator_keys, end_source_height,
+    total_source_txs).
     """
     neard = os.path.join(config['near_root'],
                          config.get('binary_name', 'neard'))
@@ -578,6 +595,8 @@ def build_images(config, test_cases):
                                node_dirs[0],
                                ordinal=0,
                                single_node=True)
+    # Otherwise each status poll runs the store validator on the client actor.
+    source_node.stop_checking_store()
 
     # Phase 2: call pre_fork once, then drive traffic from returned senders,
     # until height > 12.
@@ -604,6 +623,10 @@ def build_images(config, test_cases):
                              ctx.bhash)
         if height > 12:
             break
+
+    # fork-network forks at the flat head, so the flat head must include the
+    # pre-fork transactions before the node stops.
+    wait_for_flat_head(source_node, height)
 
     # Phase 3: stop source, copy its DB, run fork-network on the copy -> target image
     logger.info('Phase 3: creating target image via fork-network')
@@ -637,12 +660,11 @@ def build_images(config, test_cases):
     logger.info('forked state verified')
     temp_node.kill()
 
-    # Phase 5: restart source, call post_fork once, then drive traffic for ~100
-    # blocks to source image.
+    # Phase 5: restart source, call post_fork once, then drive traffic for
+    # POST_FORK_BLOCKS blocks to source image.
     logger.info('Phase 5: sending traffic to create source image')
     source_node.start()
-    # Wait for the source node to be ready to accept RPCs after restart.
-    time.sleep(5)
+    source_node.wait_for_rpc(timeout=30)
 
     tip = source_node.get_latest_block()
     ctx.bhash = base58.b58decode(tip.hash.encode('utf8'))
@@ -669,27 +691,27 @@ def build_images(config, test_cases):
         for tc in test_cases:
             tc.on_post_fork_block(ctx)
 
-        if height - start_source_height >= 100:
+        if height - start_source_height >= POST_FORK_BLOCKS:
             break
 
     end_source_height = source_node.get_latest_block().height
+    with open(fork_base / 'genesis.json') as f:
+        genesis_height = json.load(f)['genesis_height']
+    total_source_txs = mirror_utils.count_total_txs(source_node,
+                                                    min_height=genesis_height)
     source_node.kill()
     logger.info('Phase 5: source stopped, source image ready')
 
-    return fork_base, source_home, validator_keys, end_source_height
+    return (fork_base, source_home, validator_keys, end_source_height,
+            total_source_txs)
 
 
 def run_mirror(config, test_cases, target_img, source_img, validator_keys,
-               end_source_height):
+               end_source_height, total_source_txs):
     """Phases 6-7: start target network, run mirror, validate."""
     near_root = config['near_root']
 
     logger.info('Phase 6: setting up target network')
-    for name in ['stdout', 'stderr', 'config.json']:
-        p = MIRROR_DIR / name
-        if p.exists():
-            p.unlink()
-
     # Set up working copies for the source and target mirror dirs.
     source_dir = MIRROR_DIR / 'source'
     mirror_utils.copy_near_home(source_img, source_dir)
@@ -721,7 +743,9 @@ def run_mirror(config, test_cases, target_img, source_img, validator_keys,
                             near_root,
                             target_node_dirs[i],
                             base_ordinal + i,
-                            boot_node=target_nodes or None)
+                            boot_node=target_nodes or None,
+                            sleep_after_start=0)
+        node.stop_checking_store()
         target_nodes.append(node)
 
     # Point mirror's target node at all validators
@@ -751,34 +775,22 @@ def run_mirror(config, test_cases, target_img, source_img, validator_keys,
             mirror.process.terminate()
             mirror.process.wait()
             assert False, f'mirror process timed out after {int(elapsed)}s'
+    assert mirror.restarted, 'mirror finished before its scripted restart'
 
-    # Let target validators finalize the remaining mirrored blocks.
     logger.info('Waiting for target chain to settle')
-    time.sleep(15)
+    settle_height = target_nodes[0].get_latest_block().height + SETTLE_BLOCKS
+    for _ in utils.poll_blocks(target_nodes[0], timeout=mirror_utils.TIMEOUT):
+        if target_nodes[0].get_final_block_id().height >= settle_height:
+            break
 
     # Phase 7: validate that mirror replayed a substantial fraction of txs.
     # Can't require exact match: blocks before the fork point are baked into
     # forked state and some mapped txs fail (nonce conflicts, etc.).
     logger.info('Phase 7: validating results')
-    # Next free ordinal: skip base_ordinal..base_ordinal+3 (4 target validators)
-    # and +1 for the mirror target node that also binds ports.
-    source_ordinal = base_ordinal + len(TARGET_VALIDATORS) + 1
-    source_node = spin_up_node(config,
-                               near_root,
-                               str(source_dir),
-                               source_ordinal,
-                               single_node=True)
-    # Wait for the source node to be ready to accept RPC queries.
-    time.sleep(5)
-
-    with open(os.path.join(target_node_dirs[0], 'genesis.json')) as f:
-        genesis_height = json.load(f)['genesis_height']
-    total_source = mirror_utils.count_total_txs(source_node,
-                                                min_height=genesis_height)
     total_target = mirror_utils.count_total_txs(target_nodes[0])
-    logger.info(f'source txs: {total_source}, target txs: {total_target}')
-    assert total_target >= total_source * 0.5, \
-        f'target has too few txs: {total_target} vs source {total_source}'
+    logger.info(f'source txs: {total_source_txs}, target txs: {total_target}')
+    assert total_target >= total_source_txs * 0.5, \
+        f'target has too few txs: {total_target} vs source {total_source_txs}'
 
     for tc in test_cases:
         tc.check(target_nodes[0])
@@ -796,10 +808,10 @@ def main():
         GasKeyTest(),
         MlDsa65Test(),
     ]
-    target_img, source_img, validator_keys, end_source_height = build_images(
-        config, test_cases)
+    (target_img, source_img, validator_keys, end_source_height,
+     total_source_txs) = build_images(config, test_cases)
     run_mirror(config, test_cases, target_img, source_img, validator_keys,
-               end_source_height)
+               end_source_height, total_source_txs)
 
 
 if __name__ == '__main__':

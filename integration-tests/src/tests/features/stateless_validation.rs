@@ -168,7 +168,7 @@ fn run_chunk_validation_test(
 
         let height_offset = height - tip.height;
         let block_producer = env.get_block_producer_at_offset(&tip, height_offset);
-        tracing::debug!(
+        tracing::trace!(
             target: "client",
             %height, %block_producer, "producing block at height by block producer"
         );
@@ -177,7 +177,7 @@ fn run_chunk_validation_test(
         // Apply the block.
         for i in 0..env.clients.len() {
             let validator_id = env.get_client_id(i);
-            tracing::debug!(
+            tracing::trace!(
                 target: "client",
                 height = %block.header().height(), %validator_id, "applying block at height at validator"
             );
@@ -564,7 +564,7 @@ fn produce_block(env: &mut TestEnv) {
 
     for i in 0..env.clients.len() {
         let validator_id = env.get_client_id(i);
-        tracing::debug!(
+        tracing::trace!(
             target: "client",
             height = %block.header().height(), %validator_id, "applying block at height at validator"
         );

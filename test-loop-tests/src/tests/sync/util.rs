@@ -1,3 +1,4 @@
+use crate::setup::env::TestLoopEnv;
 use crate::setup::peer_manager_actor::{HandlerResult, Outgoing};
 use crate::setup::state::{NodeExecutionData, SharedState};
 use crate::utils::node::TestLoopNode;
@@ -8,9 +9,12 @@ use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
 use near_client::QueryError;
 use near_network::client::{BlockHeadersRequest, BlockHeadersResponse};
-use near_network::types::{NetworkRequests, NetworkResponses};
+use near_network::types::{NetworkRequests, NetworkResponses, ReasonForBan};
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
+use near_primitives::block_header::BlockHeader;
+use near_primitives::hash::CryptoHash;
 use near_primitives::types::AccountId;
+use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -182,10 +186,27 @@ pub fn throttle_header_sync(
     node_data: &NodeExecutionData,
     max_headers: usize,
 ) {
+    modify_header_responses(test_loop, shared_state, node_data, move |headers| {
+        headers.into_iter().take(max_headers).collect()
+    });
+}
+
+/// Answers a node's header requests from the peer's ViewClient (same as the default handler), but
+/// passes each answer through `modify_headers` before sending it back. Returns the client's result
+/// for each answer, in order; an `Err` is the reason the network layer would ban the peer for.
+pub fn modify_header_responses(
+    test_loop: &mut TestLoopV2,
+    shared_state: &SharedState,
+    node_data: &NodeExecutionData,
+    modify_headers: impl Fn(Vec<Arc<BlockHeader>>) -> Vec<Arc<BlockHeader>> + Send + Sync + 'static,
+) -> Arc<Mutex<Vec<Result<(), ReasonForBan>>>> {
     let network_shared_state = shared_state.network_shared_state.clone();
     let account_id = node_data.account_id.clone();
     let future_spawner: Arc<dyn FutureSpawner> =
         Arc::new(test_loop.future_spawner(&node_data.identifier));
+    let modify_headers = Arc::new(modify_headers);
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let results_clone = results.clone();
 
     node_data.register_override_handler(&mut test_loop.data, move |request| {
         let outgoing = network_shared_state.outgoing(&account_id, &request);
@@ -200,12 +221,34 @@ pub fn throttle_header_sync(
             .senders_for_peer(&outgoing, &peer_id)
             .view_client_sender
             .send_async(BlockHeadersRequest(hashes));
-        future_spawner.spawn("throttled header response", async move {
-            let response = future.await.unwrap().unwrap();
-            let truncated = response.into_iter().take(max_headers).collect();
-            let future = responder.send_async(BlockHeadersResponse(truncated, peer_id).span_wrap());
-            drop(future);
+        let modify_headers = modify_headers.clone();
+        let results = results_clone.clone();
+        future_spawner.spawn("modified header response", async move {
+            let headers = modify_headers(future.await.unwrap().unwrap());
+            // The node may be killed before it answers.
+            let response = BlockHeadersResponse(headers, peer_id).span_wrap();
+            if let Ok(result) = responder.send_async(response).await {
+                results.lock().push(result);
+            }
         });
         HandlerResult::Handled(NetworkResponses::NoResponse)
     });
+    results
+}
+
+/// Runs node 0 until its head's epoch has a sync hash, and returns it. Waits past the genesis
+/// epoch, so lookups by the sync block's epoch use a real epoch id.
+pub fn await_sync_hash(env: &mut TestLoopEnv) -> CryptoHash {
+    env.node_runner(0).run_until(
+        |node| {
+            let tip = node.head();
+            if tip.epoch_id == Default::default() {
+                return false;
+            }
+            node.client().chain.get_sync_hash(&tip.last_block_hash).unwrap().is_some()
+        },
+        Duration::seconds(20),
+    );
+    let node = env.node(0);
+    node.client().chain.get_sync_hash(&node.head().last_block_hash).unwrap().unwrap()
 }

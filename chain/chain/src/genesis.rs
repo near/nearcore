@@ -168,7 +168,7 @@ impl Chain {
             );
         }
         store_update.merge(tmp_store_update);
-        store_update.commit()?;
+        store_update.commit();
         tracing::info!(target: "chain", height = %block_head.height, ?block_head.last_block_hash, ?state_roots, "genesis has been saved");
         Ok(())
     }
@@ -309,7 +309,7 @@ fn get_genesis_congestion_infos_impl(
 
     // Check we had already computed the congestion infos from the genesis state roots.
     if let Some(saved_infos) = near_store::get_genesis_congestion_infos(runtime.store()) {
-        tracing::debug!(target: "chain", "reading genesis congestion infos from database");
+        tracing::trace!(target: "chain", "reading genesis congestion infos from database");
         return Ok(saved_infos);
     }
 
@@ -325,7 +325,7 @@ fn get_genesis_congestion_infos_impl(
     // Store it in DB so that we can read it later, instead of recomputing from genesis state roots.
     // Note that this is necessary because genesis state roots will be garbage-collected and will not
     // be available, for example, when the node restarts later.
-    tracing::debug!(target: "chain", "saving genesis congestion infos to database");
+    tracing::trace!(target: "chain", "saving genesis congestion infos to database");
     let mut store_update = runtime.store().store_update();
     near_store::set_genesis_congestion_infos(&mut store_update, &new_infos);
     store_update.commit();
@@ -374,7 +374,7 @@ fn get_genesis_congestion_info(
     // genesis and doesn't have this block in flat state and memtrie.
     let trie = runtime.get_view_trie_for_shard(shard_id, prev_hash, state_root)?;
     let congestion_info = bootstrap_congestion_info(&trie, shard_id)?;
-    tracing::debug!(target: "chain", %shard_id, ?state_root, ?congestion_info, "computed genesis congestion info");
+    tracing::trace!(target: "chain", %shard_id, ?state_root, ?congestion_info, "computed genesis congestion info");
     Ok(congestion_info)
 }
 

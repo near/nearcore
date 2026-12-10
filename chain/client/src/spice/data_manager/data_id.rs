@@ -1,14 +1,15 @@
 use super::item::{AssembledDataError, SpiceData};
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
-use near_primitives::spice::partial_data::SpiceDataIdentifier;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::types::{ShardId, SpiceChunkId};
 use std::iter;
+use strum::IntoStaticStr;
 
 /// Identity of one piece of distributed data the engine serves or tracks.
 /// Methods depend only on the id and the data it names, never on the chain.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum DataId {
     /// Produced by `source`'s producers, needed by next-block producers of `to_shard`.
     ReceiptProof(ReceiptProofId),
@@ -92,37 +93,6 @@ impl DataId {
             | (DataId::Witness(_), SpiceData::ReceiptProof(_)) => {
                 Err(AssembledDataError::IdAndDataMismatch)
             }
-        }
-    }
-}
-
-impl From<&SpiceDataIdentifier> for DataId {
-    fn from(id: &SpiceDataIdentifier) -> Self {
-        match id {
-            SpiceDataIdentifier::ReceiptProof { block_hash, from_shard_id, to_shard_id } => {
-                Self::receipt_proof(*block_hash, *from_shard_id, *to_shard_id)
-            }
-            SpiceDataIdentifier::Witness { block_hash, shard_id } => {
-                Self::Witness(SpiceChunkId { block_hash: *block_hash, shard_id: *shard_id })
-            }
-        }
-    }
-}
-
-impl From<&DataId> for SpiceDataIdentifier {
-    fn from(id: &DataId) -> Self {
-        match id {
-            DataId::ReceiptProof(ReceiptProofId { source, to_shard }) => {
-                SpiceDataIdentifier::ReceiptProof {
-                    block_hash: source.block_hash,
-                    from_shard_id: source.shard_id,
-                    to_shard_id: *to_shard,
-                }
-            }
-            DataId::Witness(chunk_id) => SpiceDataIdentifier::Witness {
-                block_hash: chunk_id.block_hash,
-                shard_id: chunk_id.shard_id,
-            },
         }
     }
 }

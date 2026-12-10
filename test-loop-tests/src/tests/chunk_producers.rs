@@ -153,7 +153,10 @@ mod cold_storage_tests {
     const GC_NUM_EPOCHS_TO_KEEP: u64 = 3;
 
     #[test]
-    // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+    // TODO(spice-resharding)
+    // Resharding under spice is not supported yet: the child shards never get a ChunkExtra,
+    // so execution stalls at the boundary and the cold copy stops there ("TrieChanges for
+    // <parent shard> not present in hot store").
     #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     fn test_chunk_producers_copied_to_cold_store() {
         init_test_logger();
@@ -347,6 +350,8 @@ mod cold_storage_tests {
 /// the chain, so reaching the target height at all is the liveness check.
 mod hot_gc_tests {
     use crate::setup::builder::TestLoopBuilder;
+    use crate::utils::certification::assert_certification_kept_up;
+    use crate::utils::execution::assert_execution_kept_up;
     use crate::utils::setups::derive_new_epoch_config_from_boundary;
     use near_async::time::Duration;
     use near_chain_configs::test_genesis::TestEpochConfigBuilder;
@@ -366,8 +371,6 @@ mod hot_gc_tests {
     const GC_NUM_EPOCHS_TO_KEEP: u64 = 3;
 
     #[test]
-    // TODO(spice-test): assess relevance for spice.
-    #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     fn test_chunk_producers_garbage_collected() {
         init_test_logger();
 
@@ -424,6 +427,8 @@ mod hot_gc_tests {
             epoch_manager.get_chunk_producer_info_from_prev_block(&child_hash, shard_id).is_ok(),
             "retained in-window anchor must still resolve"
         );
+        assert_execution_kept_up(&env);
+        assert_certification_kept_up(&env);
     }
 
     /// Hot GC deletes a reshard-boundary anchor's rows, keyed by the anchor's OWN
@@ -432,7 +437,9 @@ mod hot_gc_tests {
     /// legacy row keyed by a NEXT-layout shard id (how DBs written before the own-epoch
     /// row writer keyed boundary rows) and asserts the prefix scan drops it too.
     #[test]
-    // TODO(spice-test): assess relevance for spice.
+    // TODO(spice-resharding)
+    // Resharding under spice is not supported yet: the child shards never get a ChunkExtra,
+    // so execution stalls at the boundary and GC never reaches the boundary block.
     #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     fn test_chunk_producers_garbage_collected_at_reshard_boundary() {
         init_test_logger();

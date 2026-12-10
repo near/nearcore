@@ -210,7 +210,7 @@ impl ChainStore {
                 chain_store_update.update_fork_tail(gc_stop_height);
                 fork_tail = gc_stop_height;
             }
-            chain_store_update.commit()?;
+            chain_store_update.commit();
         }
         let mut gc_blocks_remaining = gc_config.gc_blocks_limit;
         let _span = tracing::debug_span!(
@@ -244,7 +244,7 @@ impl ChainStore {
             }
             let mut chain_store_update = self.store_update();
             chain_store_update.update_fork_tail(height);
-            chain_store_update.commit()?;
+            chain_store_update.commit();
         }
 
         tracing::debug!(
@@ -305,7 +305,7 @@ impl ChainStore {
                 gc_blocks_remaining -= 1;
             }
             chain_store_update.update_tail(height);
-            chain_store_update.commit()?;
+            chain_store_update.commit();
         }
 
         Ok(())
@@ -453,14 +453,12 @@ impl ChainStore {
     /// storage, archival nodes do garbage collect that data.
     ///
     /// `gc_height_limit` limits how many heights will the function process.
+    #[tracing::instrument(level = "trace", target = "chain", skip_all, fields(gc_height_limit = gc_height_limit))]
     pub fn clear_archive_data(
         &mut self,
         gc_height_limit: BlockHeightDelta,
         runtime_adapter: Arc<dyn RuntimeAdapter>,
     ) -> Result<(), Error> {
-        let _span =
-            tracing::debug_span!(target: "chain", "clear_archive_data", gc_height_limit).entered();
-
         let head = self.head()?;
         let gc_stop_height = runtime_adapter.get_gc_stop_height(&head.last_block_hash);
         if gc_stop_height > head.height {
@@ -471,7 +469,8 @@ impl ChainStore {
         chain_store_update.clear_redundant_chunk_data(gc_stop_height, gc_height_limit);
         metrics::CHUNK_TAIL_HEIGHT.set(chain_store_update.chunk_tail() as i64);
         metrics::GC_STOP_HEIGHT.set(gc_stop_height as i64);
-        chain_store_update.commit()
+        chain_store_update.commit();
+        Ok(())
     }
 
     fn clear_forks_data(
@@ -512,7 +511,7 @@ impl ChainStore {
                         current_hash,
                         GCMode::Fork(tries.clone()),
                     )?;
-                    chain_store_update.commit()?;
+                    chain_store_update.commit();
                     *gc_blocks_remaining -= 1;
 
                     current_hash = prev_hash;
@@ -699,6 +698,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     if !boundary_hashes.contains(&hash) {
                         self.gc_col(DBCol::BlockHeader, hash.as_bytes());
                         self.gc_col(DBCol::BlockInfo, hash.as_bytes());
+                        self.gc_col(DBCol::AggregatedEpochStats, hash.as_bytes());
                     }
                 }
             }
@@ -788,6 +788,7 @@ impl<'a> ChainStoreUpdate<'a> {
                 // else header-only hashes (never given a body, so never seen by
                 // clear_block_data) orphan their rows.
                 self.gc_chunk_producers_for_block(&header_hash);
+                self.gc_col(DBCol::AggregatedEpochStats, header_hash.as_bytes());
             }
 
             // 4. Delete chunks_tail-related data
@@ -962,6 +963,7 @@ impl<'a> ChainStoreUpdate<'a> {
             self.gc_chunk_producers_for_block(&block_hash);
             self.gc_col(DBCol::BlockHeader, block_hash.as_bytes());
             self.gc_col(DBCol::BlockInfo, block_hash.as_bytes());
+            self.gc_col(DBCol::AggregatedEpochStats, block_hash.as_bytes());
             self.gc_col_block_per_height(&block_hash, height, block.header().epoch_id())?;
         }
 
@@ -1209,6 +1211,7 @@ impl<'a> ChainStoreUpdate<'a> {
         // delete it here alongside BlockInfo. Insert-only, so the stale row must go before
         // re-processing rewrites it.
         self.gc_chunk_producers_for_block(&block_hash);
+        self.gc_col(DBCol::AggregatedEpochStats, block_hash.as_bytes());
         self.gc_col(DBCol::StateDlInfos, block_hash.as_bytes());
         self.gc_col(DBCol::StateSyncNewChunks, block_hash.as_bytes());
 
@@ -1327,12 +1330,13 @@ impl<'a> ChainStoreUpdate<'a> {
     fn gc_outcomes(&mut self, block: &Block) {
         let block_hash = block.hash();
         let store_update = self.store().store_update();
-        for chunk_header in block.chunks().iter_new() {
-            // It is ok to use the shard id from the header because it is a new
-            // chunk. An old chunk may have the shard id from the parent shard.
-            let shard_id = chunk_header.shard_id();
-            let outcome_ids =
-                self.chain_store().get_outcomes_by_block_hash_and_shard_id(block_hash, shard_id);
+        // Scan by block hash, not by the block's new chunks: SPICE also writes outcomes for a
+        // shard whose chunk is missing from the block.
+        let outcome_rows: Vec<(Box<[u8]>, Vec<CryptoHash>)> = self
+            .store()
+            .iter_prefix_ser::<Vec<CryptoHash>>(DBCol::OutcomeIds, block_hash.as_ref())
+            .collect();
+        for (outcome_ids_key, outcome_ids) in outcome_rows {
             for outcome_id in outcome_ids {
                 let key = get_outcome_id_block_hash(&outcome_id, block_hash);
                 self.gc_col(DBCol::TransactionResultForBlock, &key);
@@ -1342,7 +1346,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     self.gc_col(DBCol::ExternalCallTransactions, &key);
                 }
             }
-            self.gc_col(DBCol::OutcomeIds, &get_block_shard_id(block_hash, shard_id));
+            self.gc_col(DBCol::OutcomeIds, &outcome_ids_key);
         }
         self.merge(store_update);
     }
@@ -1505,7 +1509,7 @@ mod tests {
 
         let mut update = chain.mut_chain_store().store_update();
         update.clear_redundant_chunk_data(height + 1, 10);
-        update.commit().unwrap();
+        update.commit();
 
         let store = chain.chain_store().store();
         assert!(chain.chain_store().chunk_tail() > height, "gc did not pass the height");
@@ -1524,7 +1528,7 @@ mod tests {
 
         let mut update = chain.mut_chain_store().store_update();
         update.clear_chunk_data_and_headers(height + 1).unwrap();
-        update.commit().unwrap();
+        update.commit();
 
         let store = chain.chain_store().store();
         assert!(chain.chain_store().chunk_tail() > height, "gc did not pass the height");
@@ -1545,7 +1549,7 @@ mod tests {
             .clear_data_before_state_sync_tail_update(epoch_manager.as_ref(), tail_hash, height + 1)
             .unwrap();
         update.update_chunk_tail(height + 1);
-        update.commit().unwrap();
+        update.commit();
 
         let store = chain.chain_store().store();
         assert!(!store.exists(DBCol::spice_invalid_chunks(), &key));

@@ -152,7 +152,11 @@ peer requests a proof, the node returns the pre-computed proof directly without
 any on-the-fly derivation. The proof targets epoch T-2 (not T-1) because
 `transaction_validity_period` requires approximately two epochs worth of block
 headers for transaction validation. Proofs older than 3 epochs are rejected
-by the receiving node (this bound matches `MIN_GC_NUM_EPOCHS_TO_KEEP`).
+by the receiving node (this bound matches `MIN_GC_NUM_EPOCHS_TO_KEEP`). The
+receiving node also rejects a proof as too recent when the peer's advertised
+height is below the proof's epoch start plus
+`max(epoch_length, transaction_validity_period)`. A peer at exactly that height,
+such as a peer at the first block of an epoch, passes.
 
 Archival nodes skip epoch sync entirely, since they need the full history.
 
@@ -204,7 +208,11 @@ sends its requests over it, and the host sends the acknowledgements and the
 state headers and parts back over the same connection. Concurrent requests to a
 host share one connection. A host accepts up to
 `network.max_inbound_tier3_connections` (64 by default) connections from
-requesters at a time.
+requesters at a time. A quarter of them is reserved for requesters that prove
+in their handshake that they own the account key of a validator, and other
+requesters can take only the rest
+(`network.inbound_tier3_connections_reserved_for_validators` changes the
+number).
 
 Requests to hosts whose advertisement carries no address, such as hosts on
 older releases, are routed over Tier 2 along with the requester's own public
@@ -213,6 +221,12 @@ address. A node routes its requests to all hosts this way if
 acknowledgements over Tier 2, then connect back to the requester over Tier 3 to
 send the state headers and parts. State response payloads are accepted only on
 Tier 3 connections.
+
+A host admits up to `state_requests_per_throttle_period` (30 by default) times
+`state_request_server_threads` (4 by default) state requests per
+`state_request_throttle_period` (30 seconds by default). All the threads share
+one window. The host acknowledges the requests over the limit as busy and
+doesn't serve them.
 
 A node puts its own public address into the state requests it routes, so that
 hosts can connect back to it, and into its snapshot advertisements, described
@@ -263,8 +277,11 @@ merkle path index.
 
 If the network moves past the sync hash's epoch, peers no longer serve its state
 parts. When the verified highest height is above
-`sync_hash_height + epoch_length + STALE_SYNC_HASH_THRESHOLD` (100), state sync
-stops and the node returns to epoch sync.
+`sync_hash_height + epoch_length + stale_sync_hash_threshold`, state sync stops
+and the node returns to epoch sync. `stale_sync_hash_threshold` is the config
+field `state_sync.stale_sync_hash_threshold` (default 100). During state sync
+the node can verify blocks only up to the end of the epoch after the sync hash's
+epoch, so networks with short epochs must lower it.
 
 ##### State sync under spice
 

@@ -13,7 +13,6 @@ pub use crate::network_protocol::{
 };
 use crate::recv_permit::RecvMessagePermit;
 use crate::routing::routing_table_view::RoutingTableInfo;
-use crate::spice::data_distribution::SpiceDataRequest;
 use near_async::messaging::{AsyncSender, Sender};
 use near_async::{MultiSend, MultiSenderFrom, time};
 use near_crypto::PublicKey;
@@ -25,6 +24,7 @@ use near_primitives::network::PeerId;
 use near_primitives::optimistic_block::OptimisticBlock;
 use near_primitives::sharding::PartialEncodedChunkWithArcReceipts;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
+use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::SpicePartialData;
 use near_primitives::state_part::StatePartIndex;
 use near_primitives::state_sync::{PartOrHeader, StateRequestAckBody};

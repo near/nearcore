@@ -209,7 +209,7 @@ impl Block {
         let (time, vrf_value, vrf_proof, random_value) = optimistic_block
             .as_ref()
             .map(|ob| {
-                tracing::debug!(target: "client", "taking metadata from optimistic block");
+                tracing::trace!(target: "client", "taking metadata from optimistic block");
                 (
                     ob.inner.block_timestamp,
                     ob.inner.vrf_value,
@@ -920,5 +920,132 @@ impl Tip {
             epoch_id: *header.epoch_id(),
             next_epoch_id: *header.next_epoch_id(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bandwidth_scheduler::BandwidthRequests;
+    use crate::congestion_info::CongestionInfo;
+    use crate::genesis::genesis_block;
+    use crate::hash::CryptoHash;
+    use crate::sharding::{ShardChunkHeader, ShardChunkHeaderV3};
+    use crate::test_utils::{TestBlockBuilder, create_test_signer, pre_spice_protocol_version};
+    use crate::types::chunk_extra::ChunkExtra;
+    use crate::types::{
+        Balance, BlockExecutionResults, BlockHeight, ChunkExecutionResult, Gas, ShardId,
+    };
+    use crate::validator_signer::ValidatorSigner;
+    use crate::version::ProtocolFeature;
+    use near_time::Clock;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn chunk_header(
+        prev_block_hash: CryptoHash,
+        height: BlockHeight,
+        prev_balance_burnt: Balance,
+        signer: &ValidatorSigner,
+    ) -> ShardChunkHeader {
+        let mut header = ShardChunkHeader::V3(ShardChunkHeaderV3::new(
+            prev_block_hash,
+            CryptoHash::default(),
+            CryptoHash::default(),
+            CryptoHash::default(),
+            0,
+            height,
+            ShardId::new(0),
+            Gas::ZERO,
+            Gas::ZERO,
+            prev_balance_burnt,
+            CryptoHash::default(),
+            CryptoHash::default(),
+            vec![],
+            CongestionInfo::default(),
+            BandwidthRequests::empty(),
+            None,
+            signer,
+        ));
+        *header.height_included_mut() = height;
+        header
+    }
+
+    #[test]
+    fn test_pre_spice_total_supply_with_mint_and_burn_in_one_block() {
+        let signer = Arc::new(create_test_signer("test"));
+        let prev_total_supply = Balance::from_yoctonear(1_000_000);
+        let genesis = genesis_block(
+            pre_spice_protocol_version(),
+            vec![chunk_header(CryptoHash::default(), 0, Balance::ZERO, &signer)],
+            Clock::real().now_utc(),
+            0,
+            Balance::ZERO,
+            prev_total_supply,
+            &vec![],
+        );
+        let minted = Balance::from_yoctonear(300);
+        let burnt = Balance::from_yoctonear(20);
+        let block = TestBlockBuilder::from_prev_block(Clock::real(), &genesis, signer.clone())
+            .protocol_version(pre_spice_protocol_version())
+            .chunks([chunk_header(*genesis.hash(), 1, burnt, &signer)])
+            .minted_amount(minted)
+            .build();
+
+        assert_eq!(block.header().total_supply(), Balance::from_yoctonear(1_000_280));
+        assert_eq!(block.verify_total_supply_checked(prev_total_supply, Some(minted)), Some(true));
+        assert_eq!(block.verify_total_supply_checked(prev_total_supply, None), Some(false));
+    }
+
+    #[test]
+    fn test_spice_total_supply_with_mint_and_burn_in_one_block() {
+        let signer = Arc::new(create_test_signer("test"));
+        let prev_total_supply = Balance::from_yoctonear(1_000_000);
+        let genesis = genesis_block(
+            pre_spice_protocol_version(),
+            vec![chunk_header(CryptoHash::default(), 0, Balance::ZERO, &signer)],
+            Clock::real().now_utc(),
+            0,
+            Balance::ZERO,
+            prev_total_supply,
+            &vec![],
+        );
+        let minted = Balance::from_yoctonear(300);
+        let burnt = Balance::from_yoctonear(20);
+        let chunk_extra = ChunkExtra::new(
+            &CryptoHash::default(),
+            CryptoHash::default(),
+            vec![],
+            Gas::ZERO,
+            Gas::ZERO,
+            burnt,
+            Some(CongestionInfo::default()),
+            BandwidthRequests::empty(),
+            None,
+        );
+        let execution_result =
+            ChunkExecutionResult { chunk_extra, outgoing_receipts_root: CryptoHash::default() };
+        let certified_results = vec![BlockExecutionResults(HashMap::from([(
+            ShardId::new(0),
+            Arc::new(execution_result),
+        )]))];
+        let block = TestBlockBuilder::from_prev_block(Clock::real(), &genesis, signer)
+            .protocol_version(ProtocolFeature::Spice.protocol_version())
+            .newly_certified_block_execution_results(certified_results.clone())
+            .minted_amount(minted)
+            .build();
+
+        assert_eq!(block.header().total_supply(), Balance::from_yoctonear(1_000_280));
+        assert_eq!(
+            block.verify_total_supply_checked_spice(
+                prev_total_supply,
+                Some(minted),
+                &certified_results
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            block.verify_total_supply_checked_spice(prev_total_supply, None, &certified_results),
+            Some(false)
+        );
     }
 }

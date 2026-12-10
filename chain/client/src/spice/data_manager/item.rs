@@ -9,7 +9,7 @@ use near_primitives::reed_solomon::{
 use near_primitives::sharding::ReceiptProof;
 use near_primitives::spice::partial_data::SpiceDataCommitment;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
-use near_primitives::types::{AccountId, BlockHeight, EpochId};
+use near_primitives::types::{AccountId, BlockHeight};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -35,14 +35,16 @@ pub(super) struct ItemProducer {
 pub(crate) struct FetchItem {
     /// Height of the item's block.
     pub(crate) height: BlockHeight,
-    /// Epoch of the item's block.
-    pub(super) epoch_id: EpochId,
-    /// Epoch after the block's. Producers may sign with their keys in either.
-    pub(super) next_epoch_id: EpochId,
     /// The item's producers, in the parts' encoding order.
     pub(super) producers: Vec<ItemProducer>,
-    /// Tracks the state of commitments.
-    pub(super) commitments: HashMap<SpiceDataCommitment, CommitmentState>,
+    state: FetchState,
+}
+
+enum FetchState {
+    /// Each commitment seen, with its state.
+    Fetching(HashMap<SpiceDataCommitment, CommitmentState>),
+    /// The consumer has the item; parts are no longer taken.
+    Done,
 }
 
 #[derive(Debug)]
@@ -54,22 +56,34 @@ pub(super) enum CommitmentState {
 }
 
 impl FetchItem {
-    pub(crate) fn new(
-        height: BlockHeight,
-        epoch_id: EpochId,
-        next_epoch_id: EpochId,
-        producers: Vec<AccountId>,
-    ) -> Self {
+    pub(crate) fn new(height: BlockHeight, producers: Vec<AccountId>) -> Self {
         let producers = producers
             .into_iter()
             .map(|account_id| ItemProducer { account_id, commitment: None })
             .collect();
-        Self { height, epoch_id, next_epoch_id, producers, commitments: HashMap::new() }
+        Self { height, producers, state: FetchState::Fetching(HashMap::new()) }
+    }
+
+    /// Drops the commitments; later parts are answered with `AlreadySettled`.
+    pub(super) fn mark_done(&mut self) {
+        self.state = FetchState::Done;
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        matches!(self.state, FetchState::Done)
+    }
+
+    /// Each commitment seen, with its state; `None` once the item is done.
+    pub(super) fn commitments(&self) -> Option<&HashMap<SpiceDataCommitment, CommitmentState>> {
+        match &self.state {
+            FetchState::Fetching(commitments) => Some(commitments),
+            FetchState::Done => None,
+        }
     }
 
     /// Each commitment still collecting parts, with the producers bound to it and its tracker.
     pub(super) fn live_pools(&self) -> impl Iterator<Item = (Vec<&AccountId>, &CodedTracker)> {
-        self.commitments.iter().filter_map(|(commitment, state)| match state {
+        self.commitments().into_iter().flatten().filter_map(|(commitment, state)| match state {
             CommitmentState::Tracking(tracker) => {
                 Some((self.contributors(commitment).into_iter().collect(), tracker))
             }
@@ -95,11 +109,6 @@ impl FetchItem {
             .collect()
     }
 
-    /// Whether `commitment` was decoded, to data or to garbage.
-    fn is_settled(&self, commitment: &SpiceDataCommitment) -> bool {
-        matches!(self.commitments.get(commitment), Some(CommitmentState::Settled))
-    }
-
     /// Index of the producer with `account_id`; `None` if it is not a producer of the item.
     pub(super) fn producer_index(&self, account_id: &AccountId) -> Option<usize> {
         self.producers.iter().position(|slot| &slot.account_id == account_id)
@@ -107,7 +116,8 @@ impl FetchItem {
 
     /// Inserts a verified part sent by the producer at `producer_index`, under its commitment.
     /// Any claim binds the producer to the commitment; a claim of the wrong width or part length
-    /// settles the commitment as garbage. A decoding insert settles it in the same call.
+    /// settles the commitment as garbage. A decoding insert settles it in the same call. A done
+    /// item takes no part and binds no producer.
     pub(crate) fn insert_part(
         &mut self,
         encoder: &Arc<ReedSolomonEncoder>,
@@ -116,17 +126,18 @@ impl FetchItem {
         verified: VerifiedCodedPart,
     ) -> PartInsertResult {
         let VerifiedCodedPart { commitment, total_parts, ordinal, part } = verified;
+        let FetchState::Fetching(commitments) = &mut self.state else {
+            return PartInsertResult::AlreadySettled;
+        };
         let bound = &mut self.producers[producer_index].commitment;
         if bound.as_ref().is_some_and(|bound| bound != &commitment) {
             return PartInsertResult::ConflictingCommitment;
         }
         *bound = Some(commitment.clone());
 
-        if self.is_settled(&commitment) {
+        if matches!(commitments.get(&commitment), Some(CommitmentState::Settled)) {
             return PartInsertResult::AlreadySettled;
         }
-        // TODO(spice-data-distribution): cap encoded_length against the max payload size;
-        // the only cap today is MAX_ENCODED_LENGTH inside the decode.
         let encoded_length =
             usize::try_from(commitment.encoded_length).expect("encoded length should fit in usize");
         // equal widths plus a verified proof imply the ordinal is in range
@@ -135,7 +146,7 @@ impl FetchItem {
         } else if part.len() != reed_solomon_part_length(encoded_length, encoder.data_parts()) {
             PartInsertResult::Garbage(AssembledDataError::WrongPartLength)
         } else {
-            let state = self.commitments.entry(commitment.clone()).or_insert_with(|| {
+            let state = commitments.entry(commitment.clone()).or_insert_with(|| {
                 CommitmentState::Tracking(CodedTracker::new(encoder.clone(), encoded_length))
             });
             let CommitmentState::Tracking(tracker) = state else {
@@ -145,7 +156,7 @@ impl FetchItem {
         };
         match &result {
             PartInsertResult::Decoded(_) | PartInsertResult::Garbage(_) => {
-                self.commitments.insert(commitment.clone(), CommitmentState::Settled);
+                commitments.insert(commitment.clone(), CommitmentState::Settled);
             }
             PartInsertResult::Accepted
             | PartInsertResult::Duplicate

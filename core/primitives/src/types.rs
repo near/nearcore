@@ -812,7 +812,7 @@ pub mod chunk_extra {
     use crate::types::validator_stake::{ValidatorStake, ValidatorStakeIter};
     use borsh::{BorshDeserialize, BorshSerialize};
     use near_primitives_core::hash::CryptoHash;
-    use near_primitives_core::types::{Balance, Gas};
+    use near_primitives_core::types::{AccountId, Balance, Gas};
 
     /// Information after chunk was processed, used to produce or check next chunk.
     #[derive(Debug, PartialEq, BorshSerialize, BorshDeserialize, Clone, Eq, serde::Serialize)]
@@ -990,6 +990,17 @@ pub mod chunk_extra {
             let mut new_extra = self.clone();
             *new_extra.state_root_mut() = state_root;
             new_extra
+        }
+
+        /// Keeps the validator proposals whose account satisfies `keep`.
+        pub fn retain_validator_proposals(&mut self, mut keep: impl FnMut(&AccountId) -> bool) {
+            match self {
+                Self::V1(v1) => v1.validator_proposals.retain(|p| keep(&p.account_id)),
+                Self::V2(v2) => v2.validator_proposals.retain(|p| keep(p.account_id())),
+                Self::V3(v3) => v3.validator_proposals.retain(|p| keep(p.account_id())),
+                Self::V4(v4) => v4.validator_proposals.retain(|p| keep(p.account_id())),
+                Self::V5(v5) => v5.validator_proposals.retain(|p| keep(p.account_id())),
+            }
         }
 
         #[inline]

@@ -3021,6 +3021,22 @@ pub struct EpochValidatorInfo {
     /// E-1 (via `ValidatorAccountsUpdate`).
     #[serde(default)]
     pub validator_reward_paid_prev_epoch: HashMap<AccountId, Balance>,
+    /// Chunk endorsements of each shard so far in the current epoch, summed over the shard's
+    /// chunk validators, in shard id order. Empty for a finished epoch.
+    #[serde(default)]
+    pub chunk_endorsements_per_shard: Vec<ShardChunkEndorsementsView>,
+}
+
+/// Chunk endorsements of one shard, summed over its chunk validators.
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ShardChunkEndorsementsView {
+    pub shard_id: ShardId,
+    /// Number of chunk endorsements the blocks recorded for this shard.
+    pub num_produced_endorsements: NumBlocks,
+    /// Number of chunk endorsements expected for this shard: one per chunk validator per block,
+    /// including blocks that miss the shard's chunk.
+    pub num_expected_endorsements: NumBlocks,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
@@ -3058,15 +3074,6 @@ pub struct CurrentEpochValidatorInfo {
     pub num_produced_endorsements: NumBlocks,
     #[serde(default)]
     pub num_expected_endorsements: NumBlocks,
-    #[serde(default)]
-    pub num_produced_endorsements_per_shard: Vec<NumBlocks>,
-    /// Number of chunks this validator was expected to validate and endorse in each shard.
-    /// Each entry in the array corresponds to the shard in the `shards_endorsed` array.
-    #[serde(default)]
-    pub num_expected_endorsements_per_shard: Vec<NumBlocks>,
-    /// Shards this validator is assigned to as chunk validator in the current epoch.
-    #[serde(default)]
-    pub shards_endorsed: Vec<ShardId>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
@@ -3567,7 +3574,7 @@ mod tests {
     };
     use crate::trie_split::TrieSplit;
     use crate::universal_state_init::RawStateInit;
-    use crate::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION};
+    use crate::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, ProtocolFeature};
     use crate::views::GlobalContractIdentifierView;
     use assert_matches::assert_matches;
     use borsh::BorshDeserialize;
@@ -4027,5 +4034,94 @@ mod tests {
         json: serde_json::Value,
     ) -> GlobalContractIdentifierView {
         serde_json::from_value(json).unwrap()
+    }
+
+    /// A fixed block header in the JSON form the `block` RPC returns. The values are arbitrary;
+    /// `hash` is a placeholder, since the conversion to `BlockHeader` recomputes it.
+    fn golden_header_view(latest_protocol_version: u32) -> super::BlockHeaderView {
+        serde_json::from_value(serde_json::json!({
+            "height": 4,
+            "prev_height": 3,
+            "epoch_id": "11111111111111111111111111111111",
+            "next_epoch_id": "AuatKw3hiGmXed3uT2u4Die6ZRGZhEHn34kTyVpGnYLM",
+            "hash": "11111111111111111111111111111111",
+            "prev_hash": "BUcVEkMq3DcZzDGgeh1sb7FFuD86XYcXpEt25Cf34LuP",
+            "prev_state_root": "Bn786g4GdJJigSP4qRSaVCfeMotWVX88cV1LTZhD6o3z",
+            "block_body_hash": "4K3NiGuqYGqKPnYp6XeGd2kdN4P9veL6rYcWkLKWXZCu",
+            "chunk_receipts_root": "9ETNjrt6MkwTgSVMMbpukfxRshSD1avBUUa4R4NuqwHv",
+            "chunk_headers_root": "Fk7jeakmi8eruvv4L4ToKs7MV1YG64ETZtASQYjGBWK1",
+            "chunk_tx_root": "7tkzFg8RHBmMw1ncRJZCCZAizgq4rwCftTKYLce8RU8t",
+            "outcome_root": "7tkzFg8RHBmMw1ncRJZCCZAizgq4rwCftTKYLce8RU8t",
+            "chunks_included": 1,
+            "challenges_root": "11111111111111111111111111111111",
+            "timestamp": 1642022757141096960u64,
+            "timestamp_nanosec": "1642022757141096960",
+            "random_value": "GxYrjCxQtfG2K7hX6w4aPs3usTskzfCkbVc2icSQMF7h",
+            "validator_proposals": [],
+            "chunk_mask": [true],
+            "gas_price": "1000000000",
+            "block_ordinal": 4,
+            "total_supply": "3000000000000000000000000000000000",
+            "challenges_result": [],
+            "last_final_block": "GTudmqKJQjEVCrdi31vcHqXoEpvEScmZ9BhBf3gPJ4pp",
+            "last_ds_final_block": "BUcVEkMq3DcZzDGgeh1sb7FFuD86XYcXpEt25Cf34LuP",
+            "next_bp_hash": "236RGxQc2xSqukyiBkixtZSqKu679ZxeS6vP8zzAL9vW",
+            "block_merkle_root": "Gf3uWgULzc5WDuaAq4feehh7M1TFRFxTWVv2xH6AsnpA",
+            "epoch_sync_data_hash": "4JTQn5LGcxdx4xstsAXgXHcP3oHKatzdzHBw6atBDSWV",
+            "approvals": [
+                "ed25519:5Jdeg8rk5hAbcooyxXQSTcxBgUK39Z8Qtfkhqmpi26biU26md5wBiFvkAEGXrMyn3sgq3cTMG8Lr3HD7RxWPjkPh",
+                "ed25519:4vqTaN6bucu6ALsb1m15e8HWGGxLQeKJhWrcU8zPRrzfkZbakaSzW8rfas2ZG89rFKheZUyrnZRKooRny6YKFyKi"
+            ],
+            "signature": "ed25519:5mGi9dyuyt7TnSpPFjbEWSJThDdiEV9NNQB11knXvRbxSv8XfBT5tdVVFypeqpZjeB3fD7qgJpWhTj3KvdGbcXdu",
+            "latest_protocol_version": latest_protocol_version,
+            "chunk_endorsements": [[]],
+            "shard_split": null,
+            "prev_last_certified_block_epoch_id": "AuatKw3hiGmXed3uT2u4Die6ZRGZhEHn34kTyVpGnYLM",
+            "spice_chunk_endorsement_stats": [{"produced": 1, "expected": 1}],
+            "chunk_execution_root": "Fk7jeakmi8eruvv4L4ToKs7MV1YG64ETZtASQYjGBWK1"
+        }))
+        .unwrap()
+    }
+
+    fn block_hash(view: &super::BlockHeaderView) -> String {
+        crate::block_header::BlockHeader::from(view.clone()).hash().to_string()
+    }
+
+    #[test]
+    fn test_block_header_view_golden_hashes_v6() {
+        // A protocol version before SPICE, so the view becomes a V6 header. It is fixed because
+        // the protocol version is part of the hash.
+        const PRE_SPICE_PROTOCOL_VERSION: u32 = 85;
+        assert!(!ProtocolFeature::Spice.enabled(PRE_SPICE_PROTOCOL_VERSION));
+        let mut view = golden_header_view(PRE_SPICE_PROTOCOL_VERSION);
+        assert_eq!(block_hash(&view), "FBcx8PKXWQtSKfmJQvH6be2tNf8PRHbYUNYFX9XoxUGa");
+
+        view.block_body_hash =
+            Some("4rMxTeTF9LehPbzB2xhVa4xWVtbyjRfvL7qsxc8sL7WP".parse().unwrap());
+        assert_eq!(block_hash(&view), "FAn344x1fj21imw7vVvV4iD9MVpLc6Hiu1yBPsmbmAEn");
+
+        view.epoch_sync_data_hash = None;
+        assert_eq!(block_hash(&view), "DD2m1gUMpqwmvMAYx4Ksz46X36pwGJ1cRZKwKd7tFnD1");
+
+        view.approvals[1] = None;
+        assert_eq!(block_hash(&view), "385ho8UR9G3eEJvcCRRHr4JyNXRGyLPEX3qyWBx6NKc8");
+    }
+
+    #[test]
+    fn test_block_header_view_golden_hashes_v8() {
+        // The first SPICE protocol version, so the view becomes a V8 header. The protocol version
+        // is part of the hash: moving it changes these hashes.
+        let mut view = golden_header_view(ProtocolFeature::Spice.protocol_version());
+        assert_eq!(block_hash(&view), "997GVd13gtx1FURrxM8ao1AhSnBtB2encX4zkEdyk9az");
+
+        view.block_body_hash =
+            Some("4rMxTeTF9LehPbzB2xhVa4xWVtbyjRfvL7qsxc8sL7WP".parse().unwrap());
+        assert_eq!(block_hash(&view), "38JaXHLjT4XGTpuorr3TruXDMC7FWMEtkm2cfvkvNywB");
+
+        view.epoch_sync_data_hash = None;
+        assert_eq!(block_hash(&view), "88wkaYfAiZVuJ9gbFRkYwf5aCrmjZ5Xucar8bQYsfeLF");
+
+        view.approvals[1] = None;
+        assert_eq!(block_hash(&view), "GiW2PF8J5EnAEqeN4ccwRBhREXMScRyLVPEHCoGrydY1");
     }
 }

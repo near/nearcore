@@ -1,20 +1,18 @@
-use super::encode::{EncodedData, encode};
-use super::{
-    DATA_PARTS_RATIO, DataId, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES,
-    ServePolicies, SpiceData, producers_in_epoch,
-};
+use super::encode::{EncodedData, EncodedLengthTooLarge, encode};
+use super::policy::witness;
+use super::request::{RequestedItem, Requester, RequesterFault};
+use super::serve_cap::ServedBytes;
+use super::{DATA_PARTS_RATIO, DataId, ServePolicies, SpiceData, producers_in_epoch};
+use crate::metrics;
 use itertools::Itertools as _;
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::reed_solomon::ReedSolomonEncoderCache;
-use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataIdentifier, SpiceDataPart,
-};
+use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
 use near_primitives::types::AccountId;
 use near_store::adapter::chain_store::ChainStoreAdapter;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
-use strum::IntoStaticStr;
 
 /// A producer's push of data it produced: its own part, for every recipient.
 pub(crate) struct Push {
@@ -35,101 +33,25 @@ pub(crate) enum ServeOutcome {
     NotStored,
 }
 
-/// Why an inbound data request was rejected as malformed. A peer cannot produce any of these
-/// without violating the request grammar, so each is attributable to the sender.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, IntoStaticStr, thiserror::Error)]
-#[strum(serialize_all = "snake_case")]
-pub enum MalformedDataRequest {
-    #[error("no entries")]
-    NoEntries,
-    #[error("too many entries")]
-    TooManyEntries,
-    #[error("too many witness entries")]
-    TooManyWitnesses,
-    #[error("entry without ordinals")]
-    EntryWithoutOrdinals,
-    #[error("too many ordinals")]
-    TooManyOrdinals,
-    #[error("ordinal outside the producer set")]
-    OrdinalOutsideProducerSet,
-    #[error("shard id outside the shard layout")]
-    UnknownShard,
-    #[error("asked a node that does not produce the data")]
-    NotAProducer,
-}
-
-impl MalformedDataRequest {
-    pub fn as_str(self) -> &'static str {
-        self.into()
-    }
-}
-
-/// A data request within what every server accepts: it has items, at most
-/// [`MAX_REQUESTED_DATA_IDS`] and at most [`MAX_REQUESTED_WITNESSES`] of them witnesses, each
-/// asks for at least one ordinal, and at most [`MAX_REQUESTED_PARTS`] in total.
-#[derive(Debug)]
-pub(crate) struct CheckedDataRequest {
-    items: Vec<RequestedItem>,
-}
-
-/// One item of a [`CheckedDataRequest`].
-#[derive(Debug)]
-pub(crate) struct RequestedItem {
-    id: DataId,
-    /// Never empty.
-    ordinals: BTreeSet<u64>,
-}
-
-impl CheckedDataRequest {
-    pub(crate) fn new(
-        wants: BTreeMap<SpiceDataIdentifier, BTreeSet<u64>>,
-    ) -> Result<Self, MalformedDataRequest> {
-        if wants.is_empty() {
-            return Err(MalformedDataRequest::NoEntries);
-        }
-        if wants.len() > MAX_REQUESTED_DATA_IDS {
-            return Err(MalformedDataRequest::TooManyEntries);
-        }
-        let witnesses =
-            wants.keys().filter(|id| matches!(id, SpiceDataIdentifier::Witness { .. })).count();
-        if witnesses > MAX_REQUESTED_WITNESSES {
-            return Err(MalformedDataRequest::TooManyWitnesses);
-        }
-        if wants.values().any(BTreeSet::is_empty) {
-            return Err(MalformedDataRequest::EntryWithoutOrdinals);
-        }
-        if wants.values().map(BTreeSet::len).sum::<usize>() > MAX_REQUESTED_PARTS {
-            return Err(MalformedDataRequest::TooManyOrdinals);
-        }
-        let items = wants
-            .into_iter()
-            .map(|(id, ordinals)| RequestedItem { id: DataId::from(&id), ordinals })
-            .collect();
-        Ok(Self { items })
-    }
-
-    pub(crate) fn into_items(self) -> Vec<RequestedItem> {
-        self.items
-    }
-}
-
-impl RequestedItem {
-    pub(crate) fn id(&self) -> &DataId {
-        &self.id
-    }
-
-    pub(crate) fn ordinals(&self) -> &BTreeSet<u64> {
-        &self.ordinals
-    }
-}
-
-/// Why serving one requested item failed: malformed request, or a read on this node failed.
+/// Why serving one requested item failed: a requester fault, a read on this node failed, or the
+/// stored data is longer than any commitment for it may claim.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ServeError {
-    #[error("malformed request: {0}")]
-    Requester(#[from] MalformedDataRequest),
+    #[error("requester fault: {0}")]
+    Requester(#[from] RequesterFault),
     #[error("chain read failed: {0}")]
     Chain(#[from] Error),
+    #[error("stored data is too large to serve: {0}")]
+    DataTooLarge(#[from] EncodedLengthTooLarge),
+}
+
+/// Why a producer cannot push data it produced.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PushError {
+    #[error("chain read failed: {0}")]
+    Chain(#[from] Error),
+    #[error("data is too large to push: {0}")]
+    DataTooLarge(#[from] EncodedLengthTooLarge),
 }
 
 /// Computes the parts this node sends for the data it produces: its own part for a push,
@@ -139,6 +61,12 @@ pub(crate) struct SpiceDataServer {
     chain_store: ChainStoreAdapter,
     epoch_manager: Arc<dyn EpochManagerAdapter>,
     policies: ServePolicies,
+    /// Charged for pulls by verified requesters; records below the lowest uncertified height are
+    /// dropped.
+    served_bytes: ServedBytes,
+    /// Bytes asked for by requests over the cap.
+    #[cfg(test)]
+    over_cap_requested_bytes: u64,
 }
 
 impl SpiceDataServer {
@@ -152,6 +80,9 @@ impl SpiceDataServer {
             chain_store,
             epoch_manager,
             policies,
+            served_bytes: ServedBytes::default(),
+            #[cfg(test)]
+            over_cap_requested_bytes: 0,
         }
     }
 
@@ -161,10 +92,12 @@ impl SpiceDataServer {
         me: &AccountId,
         id: &DataId,
         data: &SpiceData,
-    ) -> Result<Push, Error> {
+    ) -> Result<Push, PushError> {
         let header = self.chain_store.get_block_header(id.block_hash())?;
-        let epoch_info = self.epoch_manager.get_epoch_info(header.epoch_id())?;
-        let shard_layout = self.epoch_manager.get_shard_layout(header.epoch_id())?;
+        let epoch_info =
+            self.epoch_manager.get_epoch_info(header.epoch_id()).map_err(Error::from)?;
+        let shard_layout =
+            self.epoch_manager.get_shard_layout(header.epoch_id()).map_err(Error::from)?;
         let producers = producers_in_epoch(&epoch_info, &shard_layout, id)?;
         let recipients = self
             .policies
@@ -177,38 +110,81 @@ impl SpiceDataServer {
             .position(|producer| producer == me)
             .expect("a node pushes only data it produced");
         let EncodedData { commitment, mut parts } =
-            encode(&self.encoders.entry(producers.len()), data);
+            encode(&self.encoders.entry(producers.len()), id, data)?;
         Ok(Push { recipients, commitment, part: parts.swap_remove(own_ordinal) })
     }
 
-    /// The requested parts of `item`, re-encoded from the stored data.
+    /// The requested parts of `item`, re-encoded from the stored data. A verified requester is
+    /// charged for the parts it gets, until a request would take it past its cap for the item;
+    /// that request is counted and served as an unverified one.
+    // TODO(spice-data-distribution): Bound the outbound bytes per (data_id, requester) for
+    // requests past the serve cap and from unverified requesters.
     pub(crate) fn requested_parts(
         &mut self,
         me: &AccountId,
+        requester: &Requester,
         item: &RequestedItem,
     ) -> Result<ServeOutcome, ServeError> {
-        let RequestedItem { id, ordinals } = item;
+        let (id, ordinals) = (item.id(), item.ordinals());
         let header = self.chain_store.get_block_header(id.block_hash())?;
         let shard_layout =
             self.epoch_manager.get_shard_layout(header.epoch_id()).map_err(Error::from)?;
         if !id.shard_ids().all(|shard_id| shard_layout.shard_ids().contains(&shard_id)) {
-            return Err(MalformedDataRequest::UnknownShard.into());
+            return Err(RequesterFault::UnknownShard.into());
         }
         let epoch_info =
             self.epoch_manager.get_epoch_info(header.epoch_id()).map_err(Error::from)?;
         let producers = producers_in_epoch(&epoch_info, &shard_layout, id)?;
         if !producers.contains(me) {
-            return Err(MalformedDataRequest::NotAProducer.into());
+            return Err(RequesterFault::NotAProducer.into());
         }
-        if ordinals.last().is_some_and(|highest| *highest >= producers.len() as u64) {
-            return Err(MalformedDataRequest::OrdinalOutsideProducerSet.into());
+        let requested = item.parts_in_range(producers.len() as u64)?;
+        let height = header.height();
+        let over_cap = match requester {
+            Requester::Verified(account) => {
+                self.served_bytes.over_cap(height, id, account, requested)
+            }
+            Requester::Unverified(_) => None,
+        };
+        if let Some(cost) = over_cap {
+            tracing::debug!(target: "spice_data_distribution", ?id, ?requester, cost, "request over the serve cap");
+            metrics::SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES
+                .with_label_values(&[<&'static str>::from(id)])
+                .inc_by(cost);
+            #[cfg(test)]
+            {
+                self.over_cap_requested_bytes += cost;
+            }
         }
         let Some(data) = self.policies.stored_data(id) else {
             return Ok(ServeOutcome::NotStored);
         };
         let EncodedData { commitment, parts } =
-            encode(&self.encoders.entry(producers.len()), &data);
-        let parts = parts.into_iter().filter(|part| ordinals.contains(&part.part_ord)).collect();
+            encode(&self.encoders.entry(producers.len()), id, &data)?;
+        let part_length = parts.first().expect("the producer set is not empty").part.len() as u64;
+        let parts: Vec<_> =
+            parts.into_iter().filter(|part| ordinals.contains(&part.part_ord)).collect();
+        if let (Requester::Verified(account), None) = (requester, over_cap) {
+            let lowest_uncertified = witness::lowest_needed_height(&self.chain_store)?;
+            self.served_bytes.charge(
+                height,
+                id,
+                account,
+                requested,
+                part_length,
+                lowest_uncertified,
+            );
+        }
         Ok(ServeOutcome::Parts { commitment, parts })
+    }
+
+    #[cfg(test)]
+    pub(super) fn served_bytes(&self) -> &ServedBytes {
+        &self.served_bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn over_cap_requested_bytes(&self) -> u64 {
+        self.over_cap_requested_bytes
     }
 }

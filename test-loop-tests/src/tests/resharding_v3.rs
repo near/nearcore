@@ -7,7 +7,6 @@ use crate::utils::receipts::{
     check_receipts_presence_at_resharding_block,
 };
 use crate::utils::resharding::call_promise_yield_with_id;
-#[cfg(feature = "test_features")]
 use crate::utils::resharding::fork_before_resharding_block;
 use crate::utils::resharding::{
     TrackedShardSchedule, assert_after_resharding, call_burn_gas_contract, call_promise_yield,
@@ -52,7 +51,7 @@ const DEFAULT_EPOCH_LENGTH: u64 = 7;
 /// Epoch length to use in tests involving two reshardings.
 /// Using smaller epoch length resulted in 1 block producer not being assigned to any block
 /// for the entire second epoch (bad luck). Because of that, it was not included in
-/// `EpochInfoAggregator::version_tracker` and the second shard split happened two epochs
+/// `AggregatedEpochStats::version_tracker` and the second shard split happened two epochs
 /// (instead of 1 epoch) after the first resharding.
 const TWO_RESHARDINGS_EPOCH_LENGTH: u64 = 9;
 
@@ -839,7 +838,6 @@ fn test_resharding_v3_base(params: TestReshardingParameters) {
     let client_handles =
         env.node_datas.iter().map(|data| data.client_sender.actor_handle()).collect_vec();
 
-    #[cfg(feature = "test_features")]
     {
         if params.delay_flat_state_resharding > 0 {
             for node_data in &env.node_datas {
@@ -1418,7 +1416,6 @@ fn slow_test_resharding_v3_drop_chunks_all() {
 }
 
 #[test]
-#[cfg(feature = "test_features")]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_resharding_block_in_fork() {
@@ -1438,7 +1435,6 @@ fn slow_test_resharding_v3_resharding_block_in_fork() {
 // Scenario:
 // Two double signed blocks B(height=15) and B'(height=15) processed in the order B -> B'.
 // In this scenario the chain discards the resharding at B' and performs resharding at B.
-#[cfg(feature = "test_features")]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
@@ -1459,7 +1455,6 @@ fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
 // Two double signed blocks B(height=15) and B'(height=15) and a third block C(height=19)
 // processed in the order B -> B' -> C.
 // In this scenario the chain discards the reshardings at B and B' and performs resharding at C.
-#[cfg(feature = "test_features")]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_double_sign_resharding_block_last_fork() {
@@ -1608,7 +1603,6 @@ fn slow_test_resharding_v3_gas_key() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_delayed_receipts_left_child() {
@@ -1630,7 +1624,6 @@ fn slow_test_resharding_v3_delayed_receipts_left_child() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_global_contract_by_hash() {
@@ -1643,7 +1636,6 @@ fn slow_test_resharding_v3_global_contract_by_hash() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_global_contract_by_account_id() {
@@ -1685,7 +1677,6 @@ fn test_resharding_v3_global_contract_base(
 }
 
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_delayed_receipts_right_child() {
@@ -1708,7 +1699,6 @@ fn slow_test_resharding_v3_delayed_receipts_right_child() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_split_parent_buffered_receipts() {
@@ -1739,7 +1729,6 @@ fn slow_test_resharding_v3_split_parent_buffered_receipts() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_buffered_receipts_towards_splitted_shard() {
@@ -1803,7 +1792,6 @@ fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_outgoing_receipts_towards_splitted_shard() {
@@ -1823,7 +1811,6 @@ fn slow_test_resharding_v3_outgoing_receipts_towards_splitted_shard() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_outgoing_receipts_from_splitted_shard() {
@@ -1853,7 +1840,6 @@ fn slow_test_resharding_v3_load_memtrie() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_slower_post_processing_tasks() {
@@ -1870,7 +1856,6 @@ fn slow_test_resharding_v3_slower_post_processing_tasks() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_shard_shuffling_slower_post_processing_tasks() {
@@ -1992,7 +1977,6 @@ fn slow_test_resharding_v3_promise_yield_indices_gc_correctness() {
 /// Check that accumulating new delayed receipts after resharding in one child doesn't
 /// leave the other child's delayed receipts indices with a dangling trie value.
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_delayed_receipts_gc_correctness() {

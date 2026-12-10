@@ -4,27 +4,21 @@ use crate::utils::node::TestLoopNode;
 use near_async::messaging::Handler;
 use near_async::time::Duration;
 use near_chain::spice::core::get_last_certified_block_header;
-#[cfg(feature = "test_features")]
 use near_client::NetworkAdversarialMessage;
 use near_client::Query;
-#[cfg(feature = "test_features")]
 use near_client::client_actor::AdvProduceChunksMode;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
-#[cfg(feature = "test_features")]
 use near_primitives::sharding::ChunkHash;
 use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::transaction::SignedTransaction;
-#[cfg(feature = "test_features")]
 use near_primitives::types::BlockHeight;
 use near_primitives::types::{Balance, BlockId, BlockReference, ShardId};
 use near_primitives::utils::{get_block_shard_id, get_block_shard_id_rev};
-#[cfg(feature = "test_features")]
 use near_primitives::utils::{get_spice_invalid_chunk_key, get_spice_invalid_chunk_key_rev};
 use near_primitives::views::{FinalExecutionStatus, QueryRequest};
 use near_store::DBCol;
-#[cfg(feature = "test_features")]
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -253,7 +247,45 @@ fn test_spice_chunk_certifying_block_index_is_collected_with_its_block() {
     assert!(indexed_chunks > 0, "expected the index to hold chunks of retained blocks");
 }
 
-#[cfg(feature = "test_features")]
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_outcome_ids_of_missing_chunks_are_collected() {
+    init_test_logger();
+
+    let epoch_length = 5;
+    let mut env = TestLoopBuilder::new()
+        .validators(2, 0)
+        .epoch_length(epoch_length)
+        .gc_num_epochs_to_keep(1)
+        .build();
+
+    // Setup: node 0 stops producing chunks, so its blocks have no new chunk. Execution still
+    // applies the shard for these blocks and writes OutcomeIds for them.
+    env.node_runner(0).send_adversarial_message(NetworkAdversarialMessage::AdvProduceChunks(
+        AdvProduceChunksMode::StopProduce,
+    ));
+    env.node_runner(1).run_until(|node| node.tail() >= 2 * epoch_length, Duration::seconds(30));
+
+    // Check: every OutcomeIds row belongs to a block that GC has not collected.
+    let node = env.node(1);
+    let chain_store = &node.client().chain.chain_store;
+    let tail = node.tail();
+    let mut outcome_blocks = HashSet::new();
+    for (key, _) in node.store().iter(DBCol::OutcomeIds) {
+        let (block_hash, shard_id) = get_block_shard_id_rev(&key).unwrap();
+        chain_store.get_block(&block_hash).unwrap_or_else(|_| {
+            panic!("OutcomeIds ({block_hash}, {shard_id}) outlived its block, tail {tail}")
+        });
+        outcome_blocks.insert(block_hash);
+    }
+    // Check: the rows are exactly those of the executed blocks GC keeps, one shard each.
+    let execution_head = chain_store.spice_execution_head().unwrap();
+    let executed_blocks: HashSet<CryptoHash> = (tail..=execution_head.height)
+        .filter_map(|height| chain_store.get_block_hash_by_height(height).ok())
+        .collect();
+    assert_eq!(outcome_blocks, executed_blocks);
+}
+
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_invalid_chunks_are_collected() {
@@ -308,7 +340,6 @@ fn test_spice_invalid_chunks_are_collected() {
     }
 }
 
-#[cfg(feature = "test_features")]
 fn stored_invalid_chunks(node: &TestLoopNode) -> HashSet<(BlockHeight, ChunkHash)> {
     node.store()
         .iter(DBCol::spice_invalid_chunks())

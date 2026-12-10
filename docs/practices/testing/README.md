@@ -62,10 +62,9 @@ The Client is separated from the runtime via a `RuntimeAdapter` trait for histor
 In production, it uses `NightshadeRuntime` which uses real runtime and epoch managers.
 The same should be used in tests.
 
-Most of the tests in the client work by setting up either a single node (via
-`setup_mock()`) or multiple nodes (via `setup_mock_all_validators()`) and then
-launching the nodes and waiting for a particular message to occur, with a
-predefined timeout.
+Most of the tests in the client work by setting up a single node (via
+`setup_mock()`) and then launching the node and waiting for a particular
+message to occur, with a predefined timeout.
 
 For the most basic example of using this infrastructure see `produce_two_blocks`
 in
@@ -75,15 +74,13 @@ in
    whenever the client sends a message. The return value of the callback is sent
    back to the client, which allows for testing relatively complex scenarios. The
    tests generally expect a particular message to occur, in this case, the tests
-   expect two blocks to be produced. `near_async::shutdown_all_actors();` is the way to
-   stop the test and mark it as passed.
+   expect two blocks to be produced. `done_clone.cancel();` marks the test as
+   passed, and `actor_system.stop();` stops the actors.
 2. See `near_network::test_utils::wait_or_timeout` for how to wait for some condition
    to be true or panic if it doesn't within a certain time.
 
-For an example of a test that launches multiple nodes, see
-`chunks_produced_and_distributed_common` in
-[integration-tests/src/tests/client/chunks_management.rs | Network chunk management test](https://github.com/near/nearcore/blob/master/integration-tests/src/tests/client/chunks_management.rs).
-The `setup_mock_all_validators` function is the key piece of infrastructure here.
+Tests that launch multiple nodes use test-loop; see
+[test-loop-tests/README.md](https://github.com/near/nearcore/blob/master/test-loop-tests/README.md).
 
 ## Runtime
 
@@ -148,9 +145,6 @@ python tests/sanity/block_production.py
 Use `pytest/tests/sanity/block_production.py` as the basic example of starting a
 cluster with multiple nodes, and doing RPC calls.
 
-See `pytest/tests/contracts/deploy_call_smart_contract.py` to see how contracts can
-be deployed, or transactions called.
-
 See `pytest/tests/sanity/state_sync_routed.py` to see how to delay the launch of the
 whole cluster by using `init_cluster` instead of `start_cluster`, and then
 launching nodes manually.
@@ -160,7 +154,7 @@ launching nodes manually.
 To allow testing adversarial behavior, or generally, behaviors that a node should
 not normally exercise, the node has adversarial controls: the `adv_*` RPC
 methods. They work only when `adversarial_mode` in `config.json` is `Rpc`. The
-default is `None`, or `Rpc` in binaries built with `test_features`. A node with
+default is `None`. The python test cluster sets `Rpc` on every local node. A node with
 `adversarial_mode` other than `None` logs an error on launch, and it does not
 start unless `ADVERSARY_CONSENT=1` is set.
 
@@ -171,4 +165,5 @@ that it normally would not perform.
 The actions can include lying about the known chain height, producing multiple
 blocks for the same height, or disabling doomslug.
 
-See all the tests under `pytest/tests/adversarial` for some examples.
+See `test_rpc_adv_switch_to_height` and `test_rpc_adv_produce_blocks` in
+`test-loop-tests/src/tests/jsonrpc.rs` for examples.

@@ -91,6 +91,12 @@ pub(crate) fn is_done(store: &Store, source: &SpiceChunkId, to_shard: ShardId) -
     receipt_proof_exists(store, &source.block_hash, to_shard, source.shard_id)
 }
 
+/// Whether this node may start tracking an untracked proof of a processed block: never. A pushed
+/// proof is tracked at its block's trigger, a pull-only one before it is pulled.
+pub(crate) fn may_still_be_tracked() -> bool {
+    false
+}
+
 /// The proofs into every shard from every chunk `block` certifies, whether or not they are pushed
 /// to this node: the item's map, chosen when it was tracked, decides.
 pub(crate) fn made_pullable_by(

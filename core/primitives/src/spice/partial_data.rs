@@ -83,8 +83,9 @@ impl SpicePartialData {
         parts: Vec<SpiceDataPart>,
         signer: &ValidatorSigner,
     ) -> Self {
+        let body_hash = body_hash(&commitment, &parts);
+        let signature = signer.sign_bytes(&SpicePartialDataInner::signed_bytes(&id, &body_hash));
         let inner = SpicePartialDataInner { id, commitment, parts };
-        let signature = signer.sign_bytes(&inner.serialize_for_signing());
         Self::V1(SpicePartialDataV1 { inner, signature, sender: signer.validator_id().clone() })
     }
 
@@ -106,50 +107,27 @@ impl SpicePartialData {
         }
     }
 
-    pub fn has_parts(&self) -> bool {
+    pub fn commitment(&self) -> &SpiceDataCommitment {
         match self {
-            Self::V1(v1) => !v1.inner.parts.is_empty(),
+            Self::V1(v1) => &v1.inner.commitment,
         }
     }
 
-    pub fn num_parts(&self) -> usize {
+    pub fn parts(&self) -> &[SpiceDataPart] {
         match self {
-            Self::V1(v1) => v1.inner.parts.len(),
+            Self::V1(v1) => &v1.inner.parts,
         }
     }
 
-    /// Returns whether the signature matches any of `public_keys`.
-    pub fn verify_signature(&self, public_keys: &[PublicKey]) -> bool {
-        match self {
-            Self::V1(v1) => {
-                let data = v1.inner.serialize_for_signing();
-                public_keys.iter().any(|public_key| v1.signature.verify(&data, public_key))
-            }
-        }
-    }
-
+    /// The data, if its signature matches one of `public_keys`. The body is hashed once.
     pub fn into_verified(self, public_keys: &[PublicKey]) -> Option<SpiceVerifiedPartialData> {
-        self.into_verified_with_key(public_keys).map(|(verified, _)| verified)
-    }
-
-    /// Like `into_verified`, also returning the key of `public_keys` that signed it.
-    pub fn into_verified_with_key(
-        self,
-        public_keys: &[PublicKey],
-    ) -> Option<(SpiceVerifiedPartialData, PublicKey)> {
-        match self {
-            Self::V1(v1) => {
-                let data = v1.inner.serialize_for_signing();
-                let key = public_keys.iter().find(|key| v1.signature.verify(&data, key))?;
-                let verified = SpiceVerifiedPartialData {
-                    id: v1.inner.id,
-                    commitment: v1.inner.commitment,
-                    parts: v1.inner.parts,
-                    sender: v1.sender,
-                };
-                Some((verified, key.clone()))
-            }
+        let Self::V1(SpicePartialDataV1 { inner, sender, signature }) = self;
+        let SpicePartialDataInner { id, commitment, parts } = inner;
+        let data = SpicePartialDataInner::signed_bytes(&id, &body_hash(&commitment, &parts));
+        if !public_keys.iter().any(|key| signature.verify(&data, key)) {
+            return None;
         }
+        Some(SpiceVerifiedPartialData { id, commitment, parts, sender })
     }
 }
 
@@ -164,15 +142,21 @@ struct SpicePartialDataInner {
 }
 
 impl SpicePartialDataInner {
-    fn serialize_for_signing(&self) -> Vec<u8> {
+    /// The signed bytes: `id` and `body_hash`, the hash of the body.
+    fn signed_bytes(id: &SpiceDataIdentifier, body_hash: &CryptoHash) -> Vec<u8> {
         static SIGNATURE_DIFFERENTIATOR: StaticSignatureDifferentiator = "SpicePartialData";
-        let data = (self, SIGNATURE_DIFFERENTIATOR);
+        let data = (id, body_hash, SIGNATURE_DIFFERENTIATOR);
         borsh::to_vec(&data).unwrap()
     }
 }
 
+/// The hash a `SpicePartialData` signs in place of its body: of the commitment and parts.
+fn body_hash(commitment: &SpiceDataCommitment, parts: &[SpiceDataPart]) -> CryptoHash {
+    CryptoHash::hash_borsh((commitment, parts))
+}
+
 /// Spice partial data with verified signature.
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpiceVerifiedPartialData {
     pub id: SpiceDataIdentifier,
     pub commitment: SpiceDataCommitment,
