@@ -3792,36 +3792,76 @@ fn test_is_next_block_in_next_epoch_spice_gate() {
         "anchor must sit on the finality-predicate epoch boundary",
     );
 
-    let make_v5 = |last_certified_block_epoch: EpochId| {
+    let make_v5 = |info: &BlockInfo,
+                   hash: CryptoHash,
+                   last_final_block_hash: CryptoHash,
+                   last_certified_block_epoch: EpochId| {
         BlockInfo::V5(BlockInfoV5 {
-            hash: *anchor_info.hash(),
-            height: anchor_info.height(),
-            last_finalized_height: anchor_info.last_finalized_height(),
-            last_final_block_hash: *anchor_info.last_final_block_hash(),
-            prev_hash: *anchor_info.prev_hash(),
-            epoch_first_block: *anchor_info.epoch_first_block(),
-            epoch_id: block_epoch,
+            hash,
+            height: info.height(),
+            last_finalized_height: info.last_finalized_height(),
+            last_final_block_hash,
+            prev_hash: *info.prev_hash(),
+            epoch_first_block: *info.epoch_first_block(),
+            epoch_id: *info.epoch_id(),
             proposals: vec![],
-            chunk_mask: anchor_info.chunk_mask().to_vec(),
-            latest_protocol_version: *anchor_info.latest_protocol_version(),
-            total_supply: *anchor_info.total_supply(),
-            timestamp_nanosec: *anchor_info.timestamp_nanosec(),
-            chunk_endorsements: anchor_info.chunk_endorsements().cloned().unwrap_or_default(),
+            chunk_mask: info.chunk_mask().to_vec(),
+            latest_protocol_version: *info.latest_protocol_version(),
+            total_supply: *info.total_supply(),
+            timestamp_nanosec: *info.timestamp_nanosec(),
+            chunk_endorsements: info.chunk_endorsements().cloned().unwrap_or_default(),
             shard_split: None,
             last_certified_block_epoch,
             spice_chunk_endorsement_stats: vec![],
         })
     };
 
-    let v5_matching = make_v5(block_epoch);
+    // The rule reads the certification seen by the anchor's last final block. BlockInfo is
+    // write once, so store two copies of that block under new hashes.
+    let last_final_info =
+        epoch_manager.get_block_info(anchor_info.last_final_block_hash()).unwrap();
+    let last_final_certified = hash(b"last final block, certification in block epoch");
+    let last_final_lagging = hash(b"last final block, certification behind");
+    let mut store_update = epoch_manager.store.store_update();
+    store_update.set_block_info(&make_v5(
+        &last_final_info,
+        last_final_certified,
+        *last_final_info.last_final_block_hash(),
+        block_epoch,
+    ));
+    store_update.set_block_info(&make_v5(
+        &last_final_info,
+        last_final_lagging,
+        *last_final_info.last_final_block_hash(),
+        EpochId::default(),
+    ));
+    store_update.commit();
+
+    let anchor = |last_final_block_hash, last_certified_block_epoch| {
+        make_v5(
+            &anchor_info,
+            *anchor_info.hash(),
+            last_final_block_hash,
+            last_certified_block_epoch,
+        )
+    };
     assert!(
-        epoch_manager.is_next_block_in_next_epoch(&v5_matching).unwrap(),
+        epoch_manager
+            .is_next_block_in_next_epoch(&anchor(last_final_certified, block_epoch))
+            .unwrap(),
         "epoch should advance when last_certified_block_epoch matches block epoch"
     );
-    let v5_lagging = make_v5(EpochId::default());
     assert!(
-        !epoch_manager.is_next_block_in_next_epoch(&v5_lagging).unwrap(),
+        !epoch_manager
+            .is_next_block_in_next_epoch(&anchor(last_final_lagging, EpochId::default()))
+            .unwrap(),
         "epoch should not advance when last_certified_block_epoch is behind block epoch"
+    );
+    assert!(
+        !epoch_manager
+            .is_next_block_in_next_epoch(&anchor(last_final_lagging, block_epoch))
+            .unwrap(),
+        "epoch should not advance when the last final block saw certification behind block epoch"
     );
 }
 
