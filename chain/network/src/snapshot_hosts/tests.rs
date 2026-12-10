@@ -4,7 +4,7 @@ use crate::network_protocol::{
 };
 use crate::snapshot_hosts::{Config, SnapshotHostInfoError, SnapshotHostsCache, priority_score};
 use crate::testonly::assert_is_superset;
-use crate::testonly::{AsSet as _, make_rng};
+use crate::testonly::{AsSet as _, Rng, make_rng};
 use crate::types::SnapshotHostInfo;
 use futures::FutureExt;
 use futures::future::join_all;
@@ -18,10 +18,23 @@ use near_primitives::types::EpochHeight;
 use near_primitives::types::ShardId;
 use parking_lot::Mutex;
 use rayon::ThreadPoolBuilder;
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::Arc;
 
+fn make_snapshot_host_info_for(
+    peer_id: &PeerId,
+    sync_hash: CryptoHash,
+    epoch_height: EpochHeight,
+    shards: Vec<ShardId>,
+    secret_key: &SecretKey,
+) -> SnapshotHostInfo {
+    let addr = "192.0.2.1:24567".parse().unwrap();
+    SnapshotHostInfo::new(peer_id.clone(), sync_hash, epoch_height, shards, addr, secret_key)
+}
+
+/// Makes an info whose sync hash is derived from its epoch height.
 fn make_snapshot_host_info(
     peer_id: &PeerId,
     epoch_height: EpochHeight,
@@ -29,8 +42,7 @@ fn make_snapshot_host_info(
     secret_key: &SecretKey,
 ) -> SnapshotHostInfo {
     let sync_hash = CryptoHash::hash_borsh(epoch_height);
-    let addr = "192.0.2.1:24567".parse().unwrap();
-    SnapshotHostInfo::new(peer_id.clone(), sync_hash, epoch_height, shards, addr, secret_key)
+    make_snapshot_host_info_for(peer_id, sync_hash, epoch_height, shards, secret_key)
 }
 
 fn unwrap<'a, T: std::hash::Hash + std::cmp::Eq, E: std::fmt::Debug>(
@@ -40,6 +52,40 @@ fn unwrap<'a, T: std::hash::Hash + std::cmp::Eq, E: std::fmt::Debug>(
         panic!("unexpected error: {err:?}");
     }
     &v.0
+}
+
+fn sid_vec(v: &[u64]) -> Vec<ShardId> {
+    v.iter().cloned().map(Into::into).collect_vec()
+}
+
+/// Shard listings built from `(shard_id, hosts)` pairs.
+fn shard_map(entries: &[(u64, &[&PeerId])]) -> HashMap<ShardId, HashSet<PeerId>> {
+    entries
+        .iter()
+        .map(|(shard_id, peers)| {
+            (ShardId::new(*shard_id), peers.iter().map(|&peer_id| peer_id.clone()).collect())
+        })
+        .collect()
+}
+
+/// Keys ordered by the priority score of their peer for the given part, highest first.
+fn keys_by_priority(
+    rng: &mut Rng,
+    n: usize,
+    shard_id: ShardId,
+    part_idx: StatePartIndex,
+) -> Vec<SecretKey> {
+    let mut keys = (0..n).map(|_| data::make_secret_key(rng)).collect_vec();
+    keys.sort_by_cached_key(|key| {
+        Reverse(priority_score(&PeerId::new(key.public_key()), shard_id, part_idx))
+    });
+    keys
+}
+
+/// Inserts `infos`, which must all be accepted.
+async fn insert_all(cache: &SnapshotHostsCache, infos: &[Arc<SnapshotHostInfo>]) {
+    let res = cache.insert(infos.to_vec(), HashSet::new).await;
+    assert_eq!(infos.iter().collect::<HashSet<_>>(), unwrap(&res).as_set());
 }
 
 #[tokio::test]
@@ -59,8 +105,6 @@ async fn happy_path() {
     let config = Config { snapshot_hosts_cache_size: 100, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new(config);
     assert_eq!(cache.get_hosts().len(), 0); // initially empty
-
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
 
     // initial insert
     let info0 = Arc::new(make_snapshot_host_info(&peer0, 123, sid_vec(&[0, 1, 2, 3]), &key0));
@@ -97,8 +141,6 @@ async fn invalid_signature() {
     let config = Config { snapshot_hosts_cache_size: 100, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new(config);
 
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
-
     let shards = sid_vec(&[0, 1, 2, 3]);
     let info0_invalid_sig = Arc::new(make_snapshot_host_info(&peer0, 1, shards.clone(), &key1));
     let info1 = Arc::new(make_snapshot_host_info(&peer1, 1, shards, &key1));
@@ -132,8 +174,6 @@ async fn too_many_shards() {
 
     let config = Config { snapshot_hosts_cache_size: 100, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new(config);
-
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
 
     // info0 is valid
     let info0 = Arc::new(make_snapshot_host_info(&peer0, 1, sid_vec(&[0, 1, 2, 3]), &key0));
@@ -170,8 +210,6 @@ async fn duplicate_peer_id() {
 
     let config = Config { snapshot_hosts_cache_size: 100, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new(config);
-
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
 
     let info00 = Arc::new(make_snapshot_host_info(&peer0, 1, sid_vec(&[0, 1, 2, 3]), &key0));
     let info01 = Arc::new(make_snapshot_host_info(&peer0, 2, sid_vec(&[0, 3]), &key0));
@@ -294,8 +332,6 @@ async fn test_full_cache_keeps_known_hosts() {
     let config = Config { snapshot_hosts_cache_size: 2, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new(config);
 
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
-
     // initial inserts to capacity
     let info0 = Arc::new(make_snapshot_host_info(&peer0, 123, sid_vec(&[0, 1, 2, 3]), &key0));
     let res = cache.insert(vec![info0.clone()], HashSet::new).await;
@@ -311,20 +347,27 @@ async fn test_full_cache_keeps_known_hosts() {
     // All hosts here share epoch height 123, hence the same sync hash.
     let sync_hash = CryptoHash::hash_borsh(123u64);
     cache.select_host_for_header(&sync_hash, ShardId::new(2));
-    assert_eq!([&peer0, &peer1].as_set(), cache.shard_host_peers().iter().collect::<HashSet<_>>());
+    let both_listed =
+        shard_map(&[(0, &[&peer0]), (1, &[&peer0]), (2, &[&peer0, &peer1]), (3, &[&peer0])]);
+    assert_eq!(cache.shard_hosts(), both_listed.clone());
 
     // A new host gets no slot: nothing is stored, so nothing is returned for broadcasting.
     let info2 = Arc::new(make_snapshot_host_info(&peer2, 123, sid_vec(&[1, 3]), &key2));
     let res = cache.insert(vec![info2.clone()], HashSet::new).await;
     assert!(unwrap(&res).is_empty());
     assert_eq!([&info0, &info1].as_set(), cache.get_hosts().iter().collect::<HashSet<_>>());
-    assert_eq!([&peer0, &peer1].as_set(), cache.shard_host_peers().iter().collect::<HashSet<_>>());
+    assert_eq!(cache.shard_hosts(), both_listed);
 
-    // A known host still renews its info in place.
+    // A known host still renews its info in place. The new info names another sync hash, so
+    // the host is no longer listed.
     let info1_new = Arc::new(make_snapshot_host_info(&peer1, 124, sid_vec(&[2]), &key1));
     let res = cache.insert(vec![info1_new.clone()], HashSet::new).await;
     assert_eq!([&info1_new].as_set(), unwrap(&res).as_set());
     assert_eq!([&info0, &info1_new].as_set(), cache.get_hosts().iter().collect::<HashSet<_>>());
+    assert_eq!(
+        cache.shard_hosts(),
+        shard_map(&[(0, &[&peer0]), (1, &[&peer0]), (2, &[&peer0]), (3, &[&peer0])]),
+    );
 }
 
 #[tokio::test]
@@ -341,8 +384,6 @@ async fn test_infos_without_slot_are_not_verified() {
 
     let config = Config { snapshot_hosts_cache_size: 1, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new(config);
-
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
 
     // info0 takes the only free slot. info1 has an invalid signature, but there is no slot
     // left for it, so it is dropped without being verified and no error is reported.
@@ -361,8 +402,6 @@ async fn test_replayed_batch_is_ignored() {
 
     let config = Config { snapshot_hosts_cache_size: 2, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new(config);
-
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
 
     // A batch with more new hosts than free slots.
     let batch = (0..5)
@@ -403,8 +442,6 @@ async fn test_reserved_hosts_do_not_need_free_slot() {
     let config = Config { snapshot_hosts_cache_size: 1, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new(config);
 
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
-
     // info0 takes the only unreserved slot.
     let info0 = Arc::new(make_snapshot_host_info(&peer0, 123, sid_vec(&[0]), &key0));
     let res = cache.insert(vec![info0.clone()], HashSet::new).await;
@@ -436,8 +473,6 @@ async fn test_validator_holds_one_reserved_slot() {
 
     let config = Config { snapshot_hosts_cache_size: 1, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new(config);
-
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
 
     // An ordinary host takes the only unreserved slot.
     let ordinary_key = data::make_secret_key(rng);
@@ -482,8 +517,6 @@ async fn test_concurrent_inserts_keep_one_reserved_slot_per_validator() {
     let cache = SnapshotHostsCache::new(config);
     let cache = &cache;
 
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
-
     // A validator moves from node to node while inserts are in flight, and each insert carries
     // the node that was listed when it started.
     let keys = (0..16).map(|_| data::make_secret_key(rng)).collect_vec();
@@ -514,8 +547,6 @@ async fn test_validator_move_during_verification_keeps_new_node() {
     // No unreserved slots, so a node is stored only while its validator lists it.
     let config = Config { snapshot_hosts_cache_size: 0, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new(config);
-
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
 
     let key1 = data::make_secret_key(rng);
     let key2 = data::make_secret_key(rng);
@@ -558,8 +589,6 @@ async fn test_discard_frees_slots() {
     let config = Config { snapshot_hosts_cache_size: 1, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new_with_epoch_retention_window(config, 1);
 
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
-
     let info0 = Arc::new(make_snapshot_host_info(&peer0, 123, sid_vec(&[0]), &key0));
     let info1 = Arc::new(make_snapshot_host_info(&peer1, 125, sid_vec(&[0]), &key1));
     cache.insert(vec![info0], HashSet::new).await;
@@ -585,7 +614,6 @@ async fn test_epoch_window() {
     let config = Config { snapshot_hosts_cache_size: 10, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new_with_epoch_retention_window(config, 1);
 
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
     let info = |i: usize, epoch_height: EpochHeight| {
         Arc::new(make_snapshot_host_info(&peers[i], epoch_height, sid_vec(&[0]), &keys[i]))
     };
@@ -614,7 +642,7 @@ async fn test_epoch_window() {
 }
 
 #[tokio::test]
-async fn test_update_keeps_shard_hosts() {
+async fn test_renewal_across_sync_hashes() {
     init_test_logger();
     let mut rng = make_rng(2947294234);
     let rng = &mut rng;
@@ -625,19 +653,26 @@ async fn test_update_keeps_shard_hosts() {
     let config = Config { snapshot_hosts_cache_size: 100, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new(config);
 
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
-
     let info0 = Arc::new(make_snapshot_host_info(&peer0, 123, sid_vec(&[0, 1]), &key0));
-    cache.insert(vec![info0.clone()], HashSet::new).await;
-    let sync_hash = CryptoHash::hash_borsh(123u64);
+    let res = cache.insert(vec![info0.clone()], HashSet::new).await;
+    assert_eq!([&info0].as_set(), unwrap(&res).as_set());
+    let sync_hash = info0.sync_hash();
     cache.select_host_for_header(&sync_hash, ShardId::new(0));
-    assert_eq!([&peer0].as_set(), cache.shard_host_peers().iter().collect::<HashSet<_>>());
+    assert_eq!(cache.shard_hosts(), shard_map(&[(0, &[&peer0]), (1, &[&peer0])]));
 
-    // Re-inserting the same peer displaces only its own previous entry, which is
-    // not an eviction and must not drop it from the shard caches.
-    let info0_new = Arc::new(make_snapshot_host_info(&peer0, 124, sid_vec(&[0, 1]), &key0));
-    cache.insert(vec![info0_new.clone()], HashSet::new).await;
-    assert_eq!([&peer0].as_set(), cache.shard_host_peers().iter().collect::<HashSet<_>>());
+    // A host keeps one snapshot. Once it renews to another sync hash, it can't serve the
+    // snapshot being synced, so it is no longer listed.
+    let info0_other = Arc::new(make_snapshot_host_info(&peer0, 124, sid_vec(&[0, 1]), &key0));
+    let res = cache.insert(vec![info0_other.clone()], HashSet::new).await;
+    assert_eq!([&info0_other].as_set(), unwrap(&res).as_set());
+    assert_eq!(cache.shard_hosts(), HashMap::new());
+
+    // A later info for the synced hash lists it again, under that info's shards.
+    let info0_back =
+        Arc::new(make_snapshot_host_info_for(&peer0, sync_hash, 125, sid_vec(&[1, 2]), &key0));
+    let res = cache.insert(vec![info0_back.clone()], HashSet::new).await;
+    assert_eq!([&info0_back].as_set(), unwrap(&res).as_set());
+    assert_eq!(cache.shard_hosts(), shard_map(&[(1, &[&peer0]), (2, &[&peer0])]));
 }
 
 #[tokio::test]
@@ -652,19 +687,290 @@ async fn test_discard_removes_shard_hosts() {
     let config = Config { snapshot_hosts_cache_size: 100, part_selection_cache_batch_size: 1 };
     let cache = SnapshotHostsCache::new_with_epoch_retention_window(config, 1);
 
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
-
     let info0 = Arc::new(make_snapshot_host_info(&peer0, 123, sid_vec(&[0, 1]), &key0));
-    cache.insert(vec![info0.clone()], HashSet::new).await;
-    let sync_hash = CryptoHash::hash_borsh(123u64);
+    let res = cache.insert(vec![info0.clone()], HashSet::new).await;
+    assert_eq!([&info0].as_set(), unwrap(&res).as_set());
+    let sync_hash = info0.sync_hash();
     cache.select_host_for_header(&sync_hash, ShardId::new(0));
-    assert_eq!([&peer0].as_set(), cache.shard_host_peers().iter().collect::<HashSet<_>>());
+    assert_eq!(cache.shard_hosts(), shard_map(&[(0, &[&peer0]), (1, &[&peer0])]));
 
     // Advancing the epoch past the retention window discards peer0, which must
     // also disappear from the shard caches.
     cache.set_current_epoch_height(125);
     assert!(cache.get_hosts().is_empty());
-    assert!(cache.shard_host_peers().is_empty());
+    assert_eq!(cache.shard_hosts(), HashMap::new());
+}
+
+#[tokio::test]
+async fn test_renewal_keeps_other_hosts() {
+    init_test_logger();
+    let mut rng = make_rng(2947294234);
+    let rng = &mut rng;
+
+    let key_a = data::make_secret_key(rng);
+    let key_b = data::make_secret_key(rng);
+    let peer_a = PeerId::new(key_a.public_key());
+    let peer_b = PeerId::new(key_b.public_key());
+
+    let config = Config { snapshot_hosts_cache_size: 100, part_selection_cache_batch_size: 1 };
+    let cache = SnapshotHostsCache::new(config);
+
+    let sync_hash = CryptoHash::hash_borsh(0u64);
+    cache.set_current_epoch_height(10);
+    cache.select_host_for_header(&sync_hash, ShardId::new(0));
+
+    let info_a =
+        Arc::new(make_snapshot_host_info_for(&peer_a, sync_hash, 10, sid_vec(&[0, 1, 4]), &key_a));
+    let info_b =
+        Arc::new(make_snapshot_host_info_for(&peer_b, sync_hash, 10, sid_vec(&[0, 3]), &key_b));
+    let res = cache.insert(vec![info_a.clone(), info_b.clone()], HashSet::new).await;
+    assert_eq!([&info_a, &info_b].as_set(), unwrap(&res).as_set());
+    assert_eq!(
+        cache.shard_hosts(),
+        shard_map(&[(0, &[&peer_a, &peer_b]), (1, &[&peer_a]), (3, &[&peer_b]), (4, &[&peer_a])]),
+    );
+
+    // Peer A's renewal drops shards 0 and 4 and keeps shard 1. Peer B still hosts shard 0.
+    let info_a_new =
+        Arc::new(make_snapshot_host_info_for(&peer_a, sync_hash, 11, sid_vec(&[1, 2]), &key_a));
+    let res = cache.insert(vec![info_a_new.clone()], HashSet::new).await;
+    assert_eq!([&info_a_new].as_set(), unwrap(&res).as_set());
+    assert_eq!(cache.get_host_info(&peer_a), Some(info_a_new));
+    assert_eq!(
+        cache.shard_hosts(),
+        shard_map(&[(0, &[&peer_b]), (1, &[&peer_a]), (2, &[&peer_a]), (3, &[&peer_b])]),
+    );
+}
+
+#[tokio::test]
+async fn test_duplicate_shard_ids() {
+    init_test_logger();
+    let mut rng = make_rng(2947294234);
+    let rng = &mut rng;
+
+    let key_a = data::make_secret_key(rng);
+    let key_b = data::make_secret_key(rng);
+    let peer_a = PeerId::new(key_a.public_key());
+    let peer_b = PeerId::new(key_b.public_key());
+
+    let config = Config { snapshot_hosts_cache_size: 100, part_selection_cache_batch_size: 1 };
+    let cache = SnapshotHostsCache::new(config);
+
+    let sync_hash = CryptoHash::hash_borsh(0u64);
+    cache.select_host_for_header(&sync_hash, ShardId::new(0));
+
+    // Peer A names shard 0, which peer B also hosts, and shard 1, which it hosts alone, twice
+    // each.
+    let info_a = Arc::new(make_snapshot_host_info_for(
+        &peer_a,
+        sync_hash,
+        10,
+        sid_vec(&[0, 0, 1, 1]),
+        &key_a,
+    ));
+    let info_b =
+        Arc::new(make_snapshot_host_info_for(&peer_b, sync_hash, 10, sid_vec(&[0]), &key_b));
+    insert_all(&cache, &[info_a, info_b]).await;
+    assert_eq!(cache.shard_hosts(), shard_map(&[(0, &[&peer_a, &peer_b]), (1, &[&peer_a])]));
+
+    let info_a_new =
+        Arc::new(make_snapshot_host_info_for(&peer_a, sync_hash, 11, sid_vec(&[1]), &key_a));
+    insert_all(&cache, &[info_a_new]).await;
+    assert_eq!(cache.shard_hosts(), shard_map(&[(0, &[&peer_b]), (1, &[&peer_a])]));
+}
+
+#[tokio::test]
+async fn test_unlisted_validator_leaves_shard_hosts() {
+    init_test_logger();
+    let mut rng = make_rng(2947294234);
+    let rng = &mut rng;
+
+    let key_v = data::make_secret_key(rng);
+    let key_w = data::make_secret_key(rng);
+    let peer_v = PeerId::new(key_v.public_key());
+    let peer_w = PeerId::new(key_w.public_key());
+
+    // No unreserved slots, so a node is stored only while its validator lists it.
+    let config = Config { snapshot_hosts_cache_size: 0, part_selection_cache_batch_size: 1 };
+    let cache = SnapshotHostsCache::new(config);
+
+    let sync_hash = CryptoHash::hash_borsh(0u64);
+    cache.select_host_for_header(&sync_hash, ShardId::new(0));
+
+    let info_v =
+        Arc::new(make_snapshot_host_info_for(&peer_v, sync_hash, 10, sid_vec(&[0]), &key_v));
+    let res = cache.insert(vec![info_v.clone()], || [peer_v.clone()].into_iter().collect()).await;
+    assert_eq!([&info_v].as_set(), unwrap(&res).as_set());
+    assert_eq!(cache.shard_hosts(), shard_map(&[(0, &[&peer_v])]));
+
+    // The validator moves to node W. Node V is dropped when W's info is stored.
+    let info_w =
+        Arc::new(make_snapshot_host_info_for(&peer_w, sync_hash, 10, sid_vec(&[1]), &key_w));
+    let res = cache.insert(vec![info_w.clone()], || [peer_w.clone()].into_iter().collect()).await;
+    assert_eq!([&info_w].as_set(), unwrap(&res).as_set());
+    assert_eq!([&info_w].as_set(), cache.get_hosts().iter().collect::<HashSet<_>>());
+    assert_eq!(cache.shard_hosts(), shard_map(&[(1, &[&peer_w])]));
+}
+
+#[tokio::test]
+async fn test_shard_sets_shrink_when_hosts_leave() {
+    init_test_logger();
+    let mut rng = make_rng(2947294234);
+    let rng = &mut rng;
+
+    let num_hosts = 100;
+    let keys = (0..num_hosts).map(|_| data::make_secret_key(rng)).collect_vec();
+    let peers = keys.iter().map(|key| PeerId::new(key.public_key())).collect_vec();
+
+    let config =
+        Config { snapshot_hosts_cache_size: num_hosts as u32, part_selection_cache_batch_size: 1 };
+    let cache = SnapshotHostsCache::new(config);
+
+    let sync_hash = CryptoHash::hash_borsh(0u64);
+    let shard_0 = ShardId::new(0);
+    cache.select_host_for_header(&sync_hash, shard_0);
+
+    let host_info = |i: usize, epoch_height: EpochHeight, shards: &[u64]| {
+        Arc::new(make_snapshot_host_info_for(
+            &peers[i],
+            sync_hash,
+            epoch_height,
+            sid_vec(shards),
+            &keys[i],
+        ))
+    };
+    let infos = (0..num_hosts).map(|i| host_info(i, 10, &[0])).collect_vec();
+    insert_all(&cache, &infos).await;
+    assert!(cache.shard_hosts_capacity(shard_0).unwrap() >= num_hosts);
+
+    // All hosts but two move to shard 1.
+    let renewals = (2..num_hosts).map(|i| host_info(i, 11, &[1])).collect_vec();
+    insert_all(&cache, &renewals).await;
+    let want = HashMap::from([
+        (shard_0, peers[..2].iter().cloned().collect()),
+        (ShardId::new(1), peers[2..].iter().cloned().collect()),
+    ]);
+    assert_eq!(cache.shard_hosts(), want);
+
+    // Shard 0's set no longer holds room for 100 hosts. The bound is loose because the set
+    // decides how far to round its capacity up.
+    let capacity = cache.shard_hosts_capacity(shard_0).unwrap();
+    assert!(capacity <= 16, "capacity {capacity}");
+}
+
+#[tokio::test]
+async fn test_selector_admits_replacement_host() {
+    init_test_logger();
+    let mut rng = make_rng(2947294234);
+    let rng = &mut rng;
+
+    let key_a = data::make_secret_key(rng);
+    let key_b = data::make_secret_key(rng);
+    let peer_a = PeerId::new(key_a.public_key());
+    let peer_b = PeerId::new(key_b.public_key());
+
+    let config = Config { snapshot_hosts_cache_size: 2, part_selection_cache_batch_size: 1 };
+    let cache = SnapshotHostsCache::new_with_epoch_retention_window(config, 1);
+
+    let sync_hash = CryptoHash::hash_borsh(0u64);
+    let shard_id = ShardId::new(0);
+    let select = || cache.select_host_for_part(&sync_hash, shard_id, 0);
+    cache.set_current_epoch_height(10);
+
+    let info_a =
+        Arc::new(make_snapshot_host_info_for(&peer_a, sync_hash, 9, sid_vec(&[0]), &key_a));
+    insert_all(&cache, &[info_a]).await;
+    assert_eq!(select(), Some(peer_a.clone()));
+
+    // Peer B joins, then peer A ages out. The shard again has one host.
+    let info_b =
+        Arc::new(make_snapshot_host_info_for(&peer_b, sync_hash, 10, sid_vec(&[0]), &key_b));
+    insert_all(&cache, &[info_b]).await;
+    cache.set_current_epoch_height(11);
+    assert_eq!(cache.shard_hosts(), shard_map(&[(0, &[&peer_b])]));
+    assert_eq!(select(), Some(peer_b.clone()));
+}
+
+#[tokio::test]
+async fn test_selector_keeps_request_counts() {
+    init_test_logger();
+    let mut rng = make_rng(2947294234);
+
+    let shard_id = ShardId::new(0);
+    let part_idx = 0;
+    let keys = keys_by_priority(&mut rng, 3, shard_id, part_idx);
+    let peers = keys.iter().map(|key| PeerId::new(key.public_key())).collect_vec();
+
+    let config = Config { snapshot_hosts_cache_size: 3, part_selection_cache_batch_size: 3 };
+    let cache = SnapshotHostsCache::new_with_epoch_retention_window(config, 1);
+
+    let sync_hash = CryptoHash::hash_borsh(0u64);
+    let select = || cache.select_host_for_part(&sync_hash, shard_id, part_idx);
+    cache.set_current_epoch_height(10);
+
+    // Host 1's info is an epoch older than the others.
+    let infos = [(0, 10), (1, 9), (2, 10)].map(|(i, epoch_height)| {
+        Arc::new(make_snapshot_host_info_for(
+            &peers[i],
+            sync_hash,
+            epoch_height,
+            sid_vec(&[0]),
+            &keys[i],
+        ))
+    });
+    insert_all(&cache, &infos).await;
+    // Each host is tried once in priority order, then host 0 again.
+    for i in [0, 1, 2, 0] {
+        assert_eq!(select(), Some(peers[i].clone()), "want host {i}");
+    }
+
+    // Host 1 ages out. Host 2 has been tried fewer times than host 0, so it goes next.
+    cache.set_current_epoch_height(11);
+    assert_eq!(cache.shard_hosts(), shard_map(&[(0, &[&peers[0], &peers[2]])]));
+    for i in [2, 0, 2] {
+        assert_eq!(select(), Some(peers[i].clone()), "want host {i}");
+    }
+}
+
+#[tokio::test]
+async fn test_selector_drops_host_that_renews_away() {
+    init_test_logger();
+    let mut rng = make_rng(2947294234);
+
+    let shard_id = ShardId::new(0);
+    let part_idx = 0;
+    let keys = keys_by_priority(&mut rng, 2, shard_id, part_idx);
+    let peers = keys.iter().map(|key| PeerId::new(key.public_key())).collect_vec();
+
+    let config = Config { snapshot_hosts_cache_size: 2, part_selection_cache_batch_size: 2 };
+    let cache = SnapshotHostsCache::new(config);
+
+    let sync_hash = CryptoHash::hash_borsh(0u64);
+    let select = || cache.select_host_for_part(&sync_hash, shard_id, part_idx);
+    let host_info = |i: usize, epoch_height: EpochHeight, shards: &[u64]| {
+        Arc::new(make_snapshot_host_info_for(
+            &peers[i],
+            sync_hash,
+            epoch_height,
+            sid_vec(shards),
+            &keys[i],
+        ))
+    };
+
+    insert_all(&cache, &[host_info(0, 10, &[0]), host_info(1, 10, &[0])]).await;
+    // Both hosts enter the selector. Host 0 is tried, host 1 is not.
+    assert_eq!(select(), Some(peers[0].clone()));
+
+    // Host 1 renews and moves to shard 1. It is still stored, but no longer hosts shard 0, so it
+    // is dropped although it was never tried.
+    insert_all(&cache, &[host_info(1, 11, &[1])]).await;
+    assert_eq!(cache.shard_hosts(), shard_map(&[(0, &[&peers[0]]), (1, &[&peers[1]])]));
+    assert_eq!(select(), Some(peers[0].clone()));
+
+    // Once host 0 moves too, shard 0 has no hosts.
+    insert_all(&cache, &[host_info(0, 11, &[1])]).await;
+    assert_eq!(cache.shard_hosts(), shard_map(&[(1, &[&peers[0], &peers[1]])]));
+    assert_eq!(select(), None);
 }
 
 // In each test, we will have a list of these, where they will indicate the function we
@@ -880,24 +1186,14 @@ fn make_snapshot_hosts_info(
     keys: &[SecretKey],
     epoch_height: EpochHeight,
 ) -> Vec<Arc<SnapshotHostInfo>> {
-    let mut peers = Vec::with_capacity(keys.len());
-    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
-    for host in hosts {
-        let key = &keys[*host];
-        let peer_id = PeerId::new(key.public_key());
-        let sync_hash = CryptoHash::hash_borsh(epoch_height);
-        let info = Arc::new(SnapshotHostInfo::new(
-            peer_id,
-            sync_hash,
-            epoch_height,
-            sid_vec(&[0, 1, 2, 3]),
-            "192.0.2.1:24567".parse().unwrap(),
-            &key,
-        ));
-        peers.push(info);
-    }
-
-    peers
+    hosts
+        .iter()
+        .map(|&host| {
+            let key = &keys[host];
+            let peer_id = PeerId::new(key.public_key());
+            Arc::new(make_snapshot_host_info(&peer_id, epoch_height, sid_vec(&[0, 1, 2, 3]), key))
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -906,18 +1202,7 @@ async fn test_select_peer() {
     let mut rng = make_rng(2947294234);
     let part_id = 0;
     let num_peers = SELECT_PEER_CASES.iter().map(|t| t.num_peers).max().unwrap();
-
-    let mut keys = Vec::with_capacity(num_peers);
-
-    for _ in 0..num_peers {
-        let key = data::make_secret_key(&mut rng);
-        let peer_id = PeerId::new(key.public_key());
-        let score = priority_score(&peer_id, ShardId::new(0), part_id);
-        keys.push((key, score));
-    }
-    // cspell:ignore lkey lscore rkey rscore
-    keys.sort_by(|(_lkey, lscore), (_rkey, rscore)| lscore.partial_cmp(rscore).unwrap().reverse());
-    let keys = keys.into_iter().map(|(key, _score)| key).collect::<Vec<_>>();
+    let keys = keys_by_priority(&mut rng, num_peers, ShardId::new(0), part_id);
 
     for t in SELECT_PEER_CASES {
         run_select_peer_test(

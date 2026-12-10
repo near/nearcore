@@ -26,7 +26,7 @@ use rand::prelude::IteratorRandom;
 use rand::thread_rng;
 use rayon::iter::ParallelBridge;
 use sha2::{Digest, Sha256};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, hash_map};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -133,6 +133,11 @@ impl PartPeerSelector {
         self.peers.extend(peers);
     }
 
+    /// Drops the hosts that are no longer in `listed`. The others keep their request counts.
+    fn retain_listed(&mut self, listed: &HashSet<PeerId>) {
+        self.peers.retain(|host| listed.contains(&host.peer_id));
+    }
+
     fn len(&self) -> usize {
         self.peers.len()
     }
@@ -182,7 +187,8 @@ struct Inner {
     /// Epoch of the latest block header, as last reported by the client. Snapshot infos for
     /// epochs outside the window around it are discarded. None until the first report.
     current_epoch_height: Option<EpochHeight>,
-    /// Available hosts for the active state sync, by shard
+    /// Available hosts for the active state sync, by shard. Lists each info in `hosts` whose
+    /// sync hash is `current_state_sync_hash` under that info's shards, and holds no empty sets.
     hosts_for_shard: HashMap<ShardId, HashSet<PeerId>>,
     /// Local data structures used to distribute state part requests among known hosts
     peer_selector: HashMap<(ShardId, StatePartIndex), PartPeerSelector>,
@@ -250,22 +256,42 @@ impl Inner {
         }
     }
 
-    fn remove_from_shard_hosts(&mut self, peer_id: &PeerId) {
-        for hosts in self.hosts_for_shard.values_mut() {
-            hosts.remove(peer_id);
+    /// Undoes `add_to_shard_hosts` for an info that was stored. A peer is listed only through
+    /// its stored info, so for an info that was not listed this changes nothing.
+    fn remove_from_shard_hosts(&mut self, info: &SnapshotHostInfo) {
+        for shard_id in info.shards() {
+            let hash_map::Entry::Occupied(mut entry) = self.hosts_for_shard.entry(*shard_id) else {
+                continue;
+            };
+            let hosts = entry.get_mut();
+            if !hosts.remove(info.peer_id()) {
+                continue;
+            }
+            if hosts.is_empty() {
+                entry.remove();
+            } else if hosts.len() * 4 <= hosts.capacity() {
+                // A set doesn't shrink on its own, so one that once held many hosts would keep
+                // its memory. Shrinking only once it is a quarter full keeps the cost amortized.
+                hosts.shrink_to_fit();
+            }
         }
     }
 
     fn remove(&mut self, peer_id: &PeerId) {
-        self.hosts.remove(peer_id);
+        if let Some(info) = self.hosts.remove(peer_id) {
+            self.remove_from_shard_hosts(&info);
+        }
         self.unreserved_hosts.remove(peer_id);
         self.validator_hosts.remove(peer_id);
-        self.remove_from_shard_hosts(peer_id);
     }
 
     /// Inserts a new SnapshotHostInfo into the cache unconditionally:
     /// assumes that the info is valid and new, and that it has a slot
     fn insert(&mut self, d: &Arc<SnapshotHostInfo>, kind: HostKind) {
+        // A renewal replaces the host's listings: it may name other shards or another sync hash.
+        if let Some(old) = self.hosts.insert(d.peer_id().clone(), d.clone()) {
+            self.remove_from_shard_hosts(&old);
+        }
         self.add_to_shard_hosts(d.as_ref());
         // A renewal can move a host to another kind of slot, e.g. out of an unreserved slot
         // once its node becomes a validator's.
@@ -280,7 +306,6 @@ impl Inner {
                 self.unreserved_hosts.insert(d.peer_id().clone());
             }
         }
-        self.hosts.insert(d.peer_id().clone(), d.clone());
     }
 
     /// Removes the validators' hosts whose nodes are no longer in `validators`. AccountData
@@ -358,11 +383,13 @@ impl Inner {
     ) -> Option<PeerId> {
         self.update_current_state_sync_hash(sync_hash);
 
-        let selector =
-            self.peer_selector.entry((shard_id, part_idx)).or_insert(PartPeerSelector::default());
+        let available_hosts = self.hosts_for_shard.get(&shard_id)?;
+        let selector = self.peer_selector.entry((shard_id, part_idx)).or_default();
+        // Hosts that left the shard's listing are never returned. Dropping them also lets the
+        // check below admit the hosts that replaced them.
+        selector.retain_listed(available_hosts);
 
         // Insert more hosts into the selector if needed
-        let available_hosts = self.hosts_for_shard.get(&shard_id)?;
         if selector.tried_everybody() && selector.len() < available_hosts.len() {
             let mut new_peers = BinaryHeap::new();
             let already_included = selector.peer_set();
@@ -554,7 +581,12 @@ impl SnapshotHostsCache {
     }
 
     #[cfg(test)]
-    pub(crate) fn shard_host_peers(&self) -> HashSet<PeerId> {
-        self.0.lock().hosts_for_shard.values().flatten().cloned().collect()
+    pub(crate) fn shard_hosts(&self) -> HashMap<ShardId, HashSet<PeerId>> {
+        self.0.lock().hosts_for_shard.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shard_hosts_capacity(&self, shard_id: ShardId) -> Option<usize> {
+        self.0.lock().hosts_for_shard.get(&shard_id).map(HashSet::capacity)
     }
 }
