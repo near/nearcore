@@ -1,4 +1,5 @@
 use crate::setup::builder::TestLoopBuilder;
+use crate::setup::drop_condition::DropCondition;
 use crate::setup::env::TestLoopEnv;
 use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::utils::account::{
@@ -19,6 +20,7 @@ use near_chain::{Error, Provenance};
 use near_chain_configs::test_genesis::ValidatorsSpec;
 use near_client::{GetBlock, ProcessTxRequest, Query, QueryError};
 use near_client_primitives::types::GetBlockError;
+use near_epoch_manager::epoch_sync::derive_epoch_sync_proof_from_last_block;
 use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
@@ -31,6 +33,7 @@ use near_primitives::types::{
 };
 use near_primitives::version::PROTOCOL_VERSION;
 use near_primitives::views::QueryRequest;
+use near_store::adapter::StoreAdapter as _;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -299,6 +302,105 @@ fn test_spice_epoch_gated_by_certification() {
         current_epoch_id, new_epoch_id,
         "epoch should have advanced after delay is lifted with normal amount of blocks"
     );
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_epoch_gated_by_certification_ends_on_final_block() {
+    init_test_logger();
+
+    // BlocksByHeight needs more than 2 nodes to keep the chain moving.
+    let epoch_length = 10;
+    let mut env =
+        TestLoopBuilder::new().epoch_length(epoch_length).validators(4, 0).delay_warmup().build();
+
+    // Setup: execution lags consensus by more than an epoch, so certification holds the
+    // epoch open past its estimated end.
+    env.delay_endorsements_propagation(2 * epoch_length);
+    env = env.warmup();
+    env.node_runner(0).run_until(
+        |node| {
+            let head = node.head();
+            let epoch_manager = node.client().epoch_manager.as_ref();
+            let epoch_start = epoch_manager.get_epoch_start_height(&head.last_block_hash).unwrap();
+            head.height > epoch_start + epoch_length + 2
+        },
+        Duration::seconds(300),
+    );
+    let extended_epoch_id = env.node(0).head().epoch_id;
+
+    // Apply: skip four heights while certification catches up, so the block where
+    // certification reaches the epoch likely follows a skipped height.
+    let head_height = env.node(0).head().height;
+    let dropped_heights: HashSet<_> = (1..8).step_by(2).map(|i| head_height + i).collect();
+    let dropped = env.add_drop_condition(DropCondition::BlocksByHeight(dropped_heights));
+    env.delay_endorsements_propagation(0);
+    env.test_loop.run_for(Duration::seconds(15));
+    dropped.remove();
+    env.node_runner(0)
+        .run_until(|node| node.head().epoch_id != extended_epoch_id, Duration::seconds(300));
+    // Two more epochs, so an epoch sync proof can target an epoch after the extended one.
+    env.node_runner(0).run_for_number_of_blocks(2 * epoch_length as usize);
+
+    // Check: every epoch ends on a block that advances finality, so its grandparent is the
+    // last final block and the three blocks have consecutive heights. The two blocks after
+    // that final block carry approvals from the next epoch's block producers, so finality
+    // across the switch has a quorum of the next epoch's set.
+    let node = env.node(0);
+    let chain_store = node.client().chain.chain_store();
+    let epoch_manager = node.client().epoch_manager.as_ref();
+    let mut child = chain_store.get_block_header(&node.head().last_block_hash).unwrap();
+    let mut epoch_ends = 0;
+    let mut latest_epoch_last_block = None;
+    let genesis_height = node.client().chain.genesis().height();
+    while child.height() > genesis_height {
+        let last = chain_store.get_block_header(child.prev_hash()).unwrap();
+        if last.epoch_id() != child.epoch_id() && last.height() > genesis_height {
+            epoch_ends += 1;
+            latest_epoch_last_block.get_or_insert(*last.hash());
+            let second_last = chain_store.get_block_header(last.prev_hash()).unwrap();
+            assert_eq!(
+                last.last_final_block(),
+                second_last.prev_hash(),
+                "epoch {:?} ends at height {} whose grandparent is not final",
+                last.epoch_id(),
+                last.height()
+            );
+            assert_eq!(
+                second_last.height() + 1,
+                last.height(),
+                "epoch {:?} ends after a skipped height",
+                last.epoch_id()
+            );
+            // The approvers of a block are set by its parent.
+            for block in [&second_last, &last] {
+                let approvers =
+                    epoch_manager.get_epoch_block_approvers_ordered(block.prev_hash()).unwrap();
+                assert!(
+                    approvers.iter().any(|approver| approver.stake_next_epoch > Balance::ZERO),
+                    "block at height {} lacks approvals from the next epoch",
+                    block.height()
+                );
+            }
+        }
+        child = last;
+    }
+    assert!(epoch_ends >= 2, "too few epoch ends checked");
+
+    // Check: an epoch sync proof through the latest finished epoch, which covers the
+    // extended epoch, verifies.
+    let latest_epoch_last_block = latest_epoch_last_block.unwrap();
+    let proof = derive_epoch_sync_proof_from_last_block(
+        &node.store().epoch_store(),
+        &latest_epoch_last_block,
+        false,
+    )
+    .expect("failed to derive epoch sync proof");
+    node.client()
+        .sync_handler
+        .epoch_sync
+        .verify_proof(&proof.into_v1(), epoch_manager)
+        .expect("epoch sync proof does not verify");
 }
 
 /// Sets up a spice env with delayed endorsements so execution lags behind
