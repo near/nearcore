@@ -1561,8 +1561,21 @@ impl Chain {
             return Ok(());
         }
 
+        let final_height = self
+            .header_head()
+            .and_then(|head| self.get_block_header(&head.last_block_hash))
+            .and_then(|head_header| {
+                self.chain_store.get_block_height(head_header.last_final_block())
+            })
+            .unwrap_or(0);
+
         // Validate header and then add to the chain.
         for header in &headers {
+            // Ignore headers below the final height, they can never become final anyway, it would
+            // be wasted effort to process them.
+            if header.height() <= final_height {
+                continue;
+            }
             match self.check_block_header_known(header) {
                 BlockKnowledge::Unknown => {}
                 BlockKnowledge::Known(_) => continue,
