@@ -225,6 +225,12 @@ staking key: the 32 bytes of the Ed25519 key, then the 32-byte hash
   `UnsuitableStakingKey` error as before, carrying the SECP256K1 key. The error
   is part of old receipt outcomes. From the feature on, the Ed25519 half has to
   pass `is_valid_ed25519_staking_key`. The hash is not checked.
+- A real SECP256K1 key has the same encoding and stays invalid, with the same
+  error. About 1 in 16 of them would otherwise pass, because their first half
+  is a valid Ed25519 key. They are told apart by the curve: the 64 bytes of a
+  real key are a point of secp256k1, and those of a hybrid key are not, except
+  with probability about 2^-256. `StakingKey::from` makes such a key
+  `Unsupported`.
 - The validator proposal gets the Ed25519 key. The hash is not stored yet.
 
 ## Caveats
