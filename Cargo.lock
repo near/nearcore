@@ -7573,7 +7573,6 @@ dependencies = [
  "near-store",
  "nearcore",
  "serde_json",
- "testlib",
  "yansi",
 ]
 

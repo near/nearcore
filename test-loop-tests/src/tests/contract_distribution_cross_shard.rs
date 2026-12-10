@@ -28,7 +28,6 @@ const NUM_ACCOUNTS: usize = NUM_VALIDATORS + NUM_RPC;
 /// Test setup: 2 shards with 9 accounts, for 8 validators and 1 RPC node.
 /// Deploys contract to one account from each shard.
 /// Make 2 accounts from each shard make calls to these contracts.
-#[cfg_attr(not(feature = "test_features"), ignore)]
 #[test]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]

@@ -56,7 +56,6 @@ pub struct TestLoopNode<'a> {
     pub(crate) node_data: &'a NodeExecutionData,
 }
 
-#[cfg_attr(not(feature = "test_features"), allow(dead_code))]
 impl<'a> TestLoopNode<'a> {
     pub fn client(&self) -> &'a Client {
         let handle = self.node_data.client_sender.actor_handle();
@@ -554,7 +553,6 @@ pub struct TestLoopNodeMut<'a> {
     pub(crate) node_data: &'a NodeExecutionData,
 }
 
-#[cfg_attr(not(feature = "test_features"), allow(dead_code))]
 impl<'a> TestLoopNodeMut<'a> {
     pub fn client_actor(&mut self) -> &mut ClientActor {
         let handle = self.node_data.client_sender.actor_handle();
@@ -578,7 +576,6 @@ pub struct NodeRunner<'a> {
     pub(crate) node_data: &'a NodeExecutionData,
 }
 
-#[cfg_attr(not(feature = "test_features"), allow(dead_code))]
 impl<'a> NodeRunner<'a> {
     pub fn run_until(
         &mut self,
@@ -826,7 +823,6 @@ impl<'a> NodeRunner<'a> {
 
     /// Runs until the node has executed its head block, so the check covers every block, then
     /// validates the store.
-    #[cfg(feature = "test_features")]
     pub fn validate_store(&mut self) {
         use near_async::messaging::Handler;
         use near_client::NetworkAdversarialMessage;
@@ -843,7 +839,6 @@ impl<'a> NodeRunner<'a> {
         assert_ne!(result, Some(0), "store validation failed");
     }
 
-    #[cfg(feature = "test_features")]
     pub fn send_adversarial_message(&self, message: near_client::NetworkAdversarialMessage) {
         let client_sender = self.node_data.client_sender.clone();
         let account_id = self.node_data.account_id.clone();

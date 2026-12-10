@@ -45,7 +45,6 @@ fn test_epoch_sync_proof_update() {
 }
 
 // Test that epoch sync proof is correctly updated even in presence of forks.
-#[cfg(feature = "test_features")]
 #[test]
 fn test_epoch_sync_proof_update_with_forks() {
     use near_client::client_actor::AdvProduceBlockHeightSelection;

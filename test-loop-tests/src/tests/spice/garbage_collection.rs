@@ -2,23 +2,17 @@ use crate::setup::builder::TestLoopBuilder;
 use crate::utils::node::TestLoopNode;
 use near_async::time::Duration;
 use near_chain::spice::core::get_last_certified_block_header;
-#[cfg(feature = "test_features")]
 use near_client::NetworkAdversarialMessage;
-#[cfg(feature = "test_features")]
 use near_client::client_actor::AdvProduceChunksMode;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
-#[cfg(feature = "test_features")]
 use near_primitives::sharding::ChunkHash;
-#[cfg(feature = "test_features")]
 use near_primitives::types::BlockHeight;
 use near_primitives::types::ShardId;
 use near_primitives::utils::{get_block_shard_id, get_block_shard_id_rev};
-#[cfg(feature = "test_features")]
 use near_primitives::utils::{get_spice_invalid_chunk_key, get_spice_invalid_chunk_key_rev};
 use near_store::DBCol;
-#[cfg(feature = "test_features")]
 use std::collections::HashSet;
 
 #[test]
@@ -149,7 +143,6 @@ fn test_spice_chunk_certifying_block_index_is_collected_with_its_block() {
     assert!(indexed_chunks > 0, "expected the index to hold chunks of retained blocks");
 }
 
-#[cfg(feature = "test_features")]
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_outcome_ids_of_missing_chunks_are_collected() {
@@ -189,7 +182,6 @@ fn test_spice_outcome_ids_of_missing_chunks_are_collected() {
     assert_eq!(outcome_blocks, executed_blocks);
 }
 
-#[cfg(feature = "test_features")]
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_invalid_chunks_are_collected() {
@@ -244,7 +236,6 @@ fn test_spice_invalid_chunks_are_collected() {
     }
 }
 
-#[cfg(feature = "test_features")]
 fn stored_invalid_chunks(node: &TestLoopNode) -> HashSet<(BlockHeight, ChunkHash)> {
     node.store()
         .iter(DBCol::spice_invalid_chunks())

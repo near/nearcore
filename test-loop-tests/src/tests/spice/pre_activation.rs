@@ -1,7 +1,6 @@
 //! A spice-enabled binary must be able to run a chain whose protocol version predates
 //! spice activation. In a spice build the spice actors are spawned unconditionally, so
 //! before spice is enabled, they must stay inert at runtime.
-#![cfg(feature = "test_features")] // required for the actors' drop tallies
 
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
