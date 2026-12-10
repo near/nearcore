@@ -268,30 +268,6 @@ pub(crate) fn from_unix_nanos_i64(nanos: i64) -> time::Utc {
 /// because it may contain many unknown fields (which are dropped during parsing).
 pub const MAX_ACCOUNT_DATA_SIZE_BYTES: usize = 10000; // 10kB
 
-/// Limit on the number of shard ids in a single [`SnapshotHostInfo`](state_sync::SnapshotHostInfo) message.
-/// The number of shards has to be limited, otherwise a malicious attack could fill the snapshot host cache
-/// with millions of shards.
-/// The assumption is that no single host is going to track state for more than 512 shards. Keeping state for
-/// a shard requires significant resources, so a single peer shouldn't be able to handle too many of them.
-/// If this assumption changes in the future, this limit will have to be revisited.
-///
-/// Warning: adjusting this constant directly will break upgradeability. A new versioned-node would not interop
-/// correctly with an old-versioned node; it could send an excessively large message to an old node.
-/// If we ever want to change it we will need to introduce separate send and receive limits,
-/// increase the receive limit in one release then increase the send limit in the next.
-pub const MAX_SHARDS_PER_SNAPSHOT_HOST_INFO: usize = 512;
-
-/// Limit on the number of shard ids in a peer's [`PeerChainInfoV2::tracked_shards`] sent during
-/// the handshake. Reached pre-authentication on raw TCP, so the cap is tight: mainnet has 9
-/// shards today; 128 leaves ~14x headroom for future resharding. Rejecting a handshake whose
-/// `tracked_shards` exceeds this cap prevents an unauthenticated peer from forcing
-/// multi-GB `Vec<ShardId>` allocations during handshake parsing.
-///
-/// Warning: this is a receive-side cap. It is safe to tighten unilaterally because honest
-/// peers send at most the network's actual shard count (today: 9). Loosening it later would
-/// require the same send/receive-skew handling described for `MAX_SHARDS_PER_SNAPSHOT_HOST_INFO`.
-pub const MAX_TRACKED_SHARDS_PER_PEER: usize = 128;
-
 impl VersionedAccountData {
     /// Serializes AccountData using `encoding` and signs it using `signer`.
     /// Panics if AccountData.account_id doesn't match signer.validator_id(),

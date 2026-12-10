@@ -1,9 +1,9 @@
-use super::MAX_SHARDS_PER_SNAPSHOT_HOST_INFO;
 use crate::network_protocol::Arc;
 use near_crypto::SecretKey;
 use near_crypto::Signature;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::state_part::StatePartIndex;
 use near_primitives::types::EpochHeight;
 use near_primitives::types::ShardId;
@@ -216,7 +216,7 @@ impl SnapshotHostInfo {
         // Number of shards must be limited, otherwise it'd be possible to create malicious
         // messages with millions of shard ids.
         let num_shards = self.shards().len();
-        if num_shards > MAX_SHARDS_PER_SNAPSHOT_HOST_INFO {
+        if num_shards > MAX_SUPPORTED_SHARDS {
             return Err(SnapshotHostInfoVerificationError::TooManyShards(num_shards));
         }
 
@@ -256,7 +256,7 @@ pub enum SnapshotHostInfoVerificationError {
     InvalidSignature,
     #[error(
         "SnapshotHostInfo contains more shards than allowed: \
-         {0} > {MAX_SHARDS_PER_SNAPSHOT_HOST_INFO} (MAX_SHARDS_PER_SNAPSHOT_HOST_INFO)"
+         {0} > {MAX_SUPPORTED_SHARDS} (MAX_SUPPORTED_SHARDS)"
     )]
     TooManyShards(usize),
 }
