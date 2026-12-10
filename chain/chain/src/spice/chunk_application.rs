@@ -11,7 +11,7 @@ use near_primitives::chunk_apply_stats::ChunkApplyStats;
 use near_primitives::congestion_info::{BlockCongestionInfo, ExtendedCongestionInfo};
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{
-    ProcessedReceipt, ProcessedReceiptMetadata, Receipt, ReceiptSource, ReceiptToTxInfo,
+    ProcessedReceipt, ProcessedReceiptMetadata, ReceiptSource, ReceiptToTxInfo,
 };
 use near_primitives::shard_layout::{ShardLayout, ShardUId};
 use near_primitives::transaction::ExecutionOutcomeWithProof;
@@ -115,13 +115,20 @@ pub fn apply_chunk_postprocessing(
     );
     write_processed_receipts(
         store_update,
-        block,
+        block_hash,
         shard_id,
         processed_receipts,
-        processed_incoming_receipts,
         &receipt_to_tx,
         config,
     );
+    // Outside spice, the chunks that carry incoming receipts already store their bodies.
+    if block.is_spice_block() {
+        store_update.chain_store_update().set_spice_incoming_receipts(
+            block_hash,
+            shard_id,
+            &processed_incoming_receipts,
+        );
+    }
 
     if config.save_tx_outcomes {
         let outcomes_with_proofs: Vec<_> = outcomes
@@ -210,26 +217,18 @@ fn write_trie_changes(
 }
 
 /// Build `ProcessedReceiptIds` metadata and the companion refcounted `Receipts`
-/// writes. Consumes `processed_receipts` and `incoming_receipts`, which are saved with the
-/// `Incoming` source for a spice block; borrows `receipt_to_tx`. Metadata derivation stays here (not in the
-/// adapter setter) so the `ReceiptToTxGc` markers remain a call-site decision.
+/// writes. Consumes `processed_receipts`; borrows `receipt_to_tx`. Metadata
+/// derivation stays here (not in the adapter setter) so the `ReceiptToTxGc`
+/// markers remain a call-site decision.
 fn write_processed_receipts(
     store_update: &mut StoreUpdate,
-    block: &Block,
+    block_hash: &CryptoHash,
     shard_id: ShardId,
     processed_receipts: Vec<ProcessedReceipt>,
-    incoming_receipts: Vec<Receipt>,
     receipt_to_tx: &[(CryptoHash, ReceiptToTxInfo)],
     config: &ChunkPersistenceConfig,
 ) {
-    // Outside spice, the chunks that carry incoming receipts already store their bodies.
-    let incoming_receipts = if block.is_spice_block() { incoming_receipts } else { Vec::new() };
-    let incoming_receipts = incoming_receipts
-        .into_iter()
-        .map(|receipt| ProcessedReceipt { receipt, source: ReceiptSource::Incoming });
-    let all_receipts: Vec<ProcessedReceipt> =
-        processed_receipts.into_iter().chain(incoming_receipts).collect();
-    let mut metadata: Vec<ProcessedReceiptMetadata> = all_receipts
+    let mut metadata: Vec<ProcessedReceiptMetadata> = processed_receipts
         .iter()
         .map(|pr| ProcessedReceiptMetadata::new(*pr.receipt.receipt_id(), pr.source.clone()))
         .collect();
@@ -238,13 +237,10 @@ fn write_processed_receipts(
             metadata.push(ProcessedReceiptMetadata::new(*id, ReceiptSource::ReceiptToTxGc));
         }
     }
-    let receipts: Vec<_> = all_receipts.into_iter().map(|pr| pr.receipt).collect();
-    store_update.chain_store_update().set_processed_receipt_ids(
-        block.hash(),
-        shard_id,
-        &metadata,
-        &receipts,
-    );
+    let receipts: Vec<_> = processed_receipts.into_iter().map(|pr| pr.receipt).collect();
+    store_update
+        .chain_store_update()
+        .set_processed_receipt_ids(block_hash, shard_id, &metadata, &receipts);
 }
 
 pub fn build_spice_apply_chunk_block_context(
