@@ -24,7 +24,7 @@ use near_parameters::RuntimeConfigStore;
 use near_parameters::cost::{universal_state_init_content_terms, universal_state_init_size_terms};
 use near_primitives::account::{AccessKey, AccountState};
 use near_primitives::action::{
-    Action, AddKeyAction, GlobalContractDeployMode, GlobalContractIdentifier, StakeAction,
+    Action, AddKeyAction, GlobalContractDeployMode, GlobalContractIdentifier,
     UniversalStateInitAction,
 };
 use near_primitives::errors::{
@@ -937,7 +937,7 @@ fn test_uninitialized_account_rejects_actions_needing_state() {
             public_key: public_key.clone(),
             access_key: AccessKey::full_access(),
         })),
-        Action::Stake(Box::new(StakeAction { stake: Balance::from_near(1), public_key })),
+        Action::stake(Balance::from_near(1), public_key),
         Action::DeployContract(DeployContractAction {
             code: near_test_contracts::trivial_contract().to_vec(),
         }),

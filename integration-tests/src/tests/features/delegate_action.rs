@@ -21,7 +21,7 @@ use near_primitives::test_utils::{
 };
 use near_primitives::transaction::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction,
-    DeployContractAction, StakeAction, TransferAction,
+    DeployContractAction, TransferAction,
 };
 use near_primitives::types::{AccountId, Gas};
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolVersion};
@@ -499,7 +499,7 @@ fn meta_tx_stake() {
 
     let tx_cost = fee_helper.stake_cost();
     let public_key = create_user_test_signer(&sender).public_key();
-    let actions = vec![Action::Stake(Box::new(StakeAction { public_key, stake: Balance::ZERO }))];
+    let actions = vec![Action::stake(Balance::ZERO, public_key)];
     check_meta_tx_no_fn_call(&node, actions, tx_cost, Balance::ZERO, sender, relayer, receiver);
 }
 

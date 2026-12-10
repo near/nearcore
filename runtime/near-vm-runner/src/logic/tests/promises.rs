@@ -365,6 +365,34 @@ fn test_promise_batch_action_stake() {
     );
 }
 
+/// The hybrid staking key (an Ed25519 key followed by a hash) is passed in the encoding of a
+/// SECP256K1 key, so that contracts that do not know about it can pass it on.
+#[test]
+fn test_promise_batch_action_stake_hybrid_key() {
+    let mut logic_builder = VMLogicBuilder::default();
+    let mut logic = logic_builder.build();
+    let index = promise_create(&mut logic, b"rick.test", 0, 0).expect("should create a promise");
+    let mut key = vec![1u8];
+    key.extend_from_slice(&[7; 32]);
+    key.extend_from_slice(&[8; 32]);
+
+    let key_mem = logic.internal_mem_write(&key);
+    let num_110u128 = logic.internal_mem_write(&110u128.to_le_bytes());
+    logic
+        .promise_batch_action_stake(index, num_110u128.ptr, key_mem.len, key_mem.ptr)
+        .expect("should add an action to stake");
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    assert_eq!(
+        actions,
+        &[MockAction::Stake {
+            receipt_index: 0,
+            stake: Balance::from_yoctonear(110),
+            public_key: borsh::from_slice(&key).unwrap(),
+        }]
+    );
+    assert!(matches!(borsh::from_slice::<PublicKey>(&key).unwrap(), PublicKey::SECP256K1(_)));
+}
+
 #[test]
 fn test_promise_batch_action_add_key_with_function_call() {
     let mut logic_builder = VMLogicBuilder::default();

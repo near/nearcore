@@ -13,7 +13,7 @@ use crate::utils::account::create_validator_ids;
 use near_chain_configs::test_genesis::ValidatorsSpec;
 use near_chain_configs::test_utils::{TESTING_INIT_BALANCE, TESTING_INIT_STAKE};
 use near_o11y::testonly::init_test_logger;
-use near_primitives::action::{Action, StakeAction};
+use near_primitives::action::Action;
 use near_primitives::num_rational::Rational32;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, AccountInfo, Balance, BlockHeight};
@@ -232,7 +232,7 @@ fn send_stakes(
     let mut tx_hashes = Vec::new();
     for (account, stake) in accounts.iter().zip(stakes) {
         let public_key = create_test_signer(account.as_str()).public_key();
-        let action = Action::Stake(Box::new(StakeAction { stake: *stake, public_key }));
+        let action = Action::stake(*stake, public_key);
         let tx = rpc.tx_from_actions(account, account, vec![action]);
         tx_hashes.push(rpc.submit_tx(tx));
     }

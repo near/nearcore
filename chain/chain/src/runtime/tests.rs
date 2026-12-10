@@ -43,8 +43,8 @@ use near_primitives::stateless_validation::chunk_endorsements_bitmap::ChunkEndor
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::transaction::{
     Action, DeleteAccountAction, DeployContractAction, ECC_METHOD_NAME, EccTransaction,
-    ExecutionStatus, SignedTransaction, StakeAction, Transaction, TransactionEnvelope,
-    TransactionNonce, TransactionV0, TransferAction, ValidatedEcc, ValidatedTransactionEnvelope,
+    ExecutionStatus, SignedTransaction, Transaction, TransactionEnvelope, TransactionNonce,
+    TransactionV0, TransferAction, ValidatedEcc, ValidatedTransactionEnvelope,
 };
 use near_primitives::trie_key::{GlobalContractCodeIdentifier, TrieKey};
 use near_primitives::types::Gas;
@@ -4607,7 +4607,7 @@ fn stake(
         sender.validator_id().clone(),
         sender.validator_id().clone(),
         &signer,
-        vec![Action::Stake(Box::new(StakeAction { stake, public_key: sender.public_key() }))],
+        vec![Action::stake(stake, sender.public_key())],
         // runtime does not validate block history
         CryptoHash::default(),
     )

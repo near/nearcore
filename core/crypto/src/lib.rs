@@ -9,6 +9,7 @@ pub use signature::{
     Secp256K1PublicKey, Secp256K1Signature, SecretKey, Signature, ml_dsa_65_from_seed,
 };
 pub use signer::{EmptySigner, InMemorySigner, Signer};
+pub use staking_key::StakingKey;
 
 #[macro_use]
 mod hash;
@@ -23,5 +24,6 @@ pub mod key_conversion;
 mod key_file;
 mod signature;
 mod signer;
+mod staking_key;
 mod test_utils;
 pub mod vrf;

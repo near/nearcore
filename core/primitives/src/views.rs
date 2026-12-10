@@ -40,7 +40,7 @@ use crate::transaction::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction,
     DeployContractAction, ECC_ESCAPE_BYTE, EccTransaction, ExecutionMetadata, ExecutionOutcome,
     ExecutionOutcomeWithIdAndProof, ExecutionStatus, NonceMode, PartialExecutionOutcome,
-    PartialExecutionStatus, SignedTransaction, StakeAction, TransactionEnvelope, TransferAction,
+    PartialExecutionStatus, SignedTransaction, TransactionEnvelope, TransferAction,
 };
 use crate::trie_key::TrieKey;
 use crate::trie_split::TrieSplit;
@@ -1624,7 +1624,7 @@ impl From<Action> for ActionView {
             },
             Action::Transfer(action) => ActionView::Transfer { deposit: action.deposit },
             Action::Stake(action) => {
-                ActionView::Stake { stake: action.stake, public_key: action.public_key }
+                ActionView::Stake { stake: action.stake, public_key: action.public_key.into() }
             }
             Action::AddKey(action) => ActionView::AddKey {
                 public_key: action.public_key,
@@ -1697,9 +1697,7 @@ impl TryFrom<ActionView> for Action {
                 Action::function_call_with_deposit(method_name, args, gas, deposit)
             }
             ActionView::Transfer { deposit } => Action::Transfer(TransferAction { deposit }),
-            ActionView::Stake { stake, public_key } => {
-                Action::Stake(Box::new(StakeAction { stake, public_key }))
-            }
+            ActionView::Stake { stake, public_key } => Action::stake(stake, public_key),
             ActionView::AddKey { public_key, access_key } => {
                 Action::AddKey(Box::new(AddKeyAction { public_key, access_key: access_key.into() }))
             }

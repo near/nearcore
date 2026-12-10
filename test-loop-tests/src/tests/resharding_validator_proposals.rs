@@ -10,7 +10,7 @@ use near_chain::ChainStoreAccess;
 use near_chain_configs::TrackedShardsConfig;
 use near_chain_configs::test_genesis::TestEpochConfigBuilder;
 use near_o11y::testonly::init_test_logger;
-use near_primitives::action::{Action, StakeAction};
+use near_primitives::action::Action;
 use near_primitives::epoch_manager::EpochConfigStore;
 use near_primitives::num_rational::Rational32;
 use near_primitives::shard_layout::ShardLayout;
@@ -108,7 +108,7 @@ fn slow_test_resharding_late_child_chunk_keeps_newer_stake() {
     let epoch_manager = env.rpc_node().client().epoch_manager.clone();
     let public_key = create_test_signer(staker.as_str()).public_key();
     let stake_tx = |env: &TestLoopEnv, stake| {
-        let action = Action::Stake(Box::new(StakeAction { stake, public_key: public_key.clone() }));
+        let action = Action::stake(stake, public_key.clone());
         env.rpc_node().tx_from_actions(&staker, &staker, vec![action])
     };
     let older_stake = env.rpc_node().view_account_query(&staker).unwrap().locked;
