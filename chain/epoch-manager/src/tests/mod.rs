@@ -10,7 +10,7 @@ use super::*;
 use crate::reward_calculator::NUM_NS_IN_SECOND;
 use crate::test_utils::{
     DEFAULT_TOTAL_SUPPLY, block_info, change_stake, default_reward_calculator, epoch_config,
-    epoch_info, epoch_info_with_num_seats, hash_range, record_block,
+    epoch_info, epoch_info_with_num_seats, hash_range, hybrid_stake, record_block,
     record_block_with_final_block_hash, record_block_with_version, record_blocks,
     record_with_block_info, reward, setup_default_epoch_manager, setup_epoch_manager, stake,
 };
@@ -1315,6 +1315,102 @@ fn test_epoch_info_aggregator_keeps_last_proposal_in_block() {
         Some(newer_stake),
         "wrong proposal kept"
     );
+}
+
+/// The latest proposal of the account in the epoch decides, whatever key it carries.
+#[test]
+fn test_stakes_with_hybrid_key_follows_the_latest_proposal() {
+    let stake_amount = Balance::from_yoctonear(1_000_000);
+    let validators = vec![("test0".parse().unwrap(), stake_amount)];
+    let mut em = setup_default_epoch_manager(validators, 100, 1, 1, 90, 60);
+    let account: AccountId = "test0".parse().unwrap();
+    let other: AccountId = "test1".parse().unwrap();
+
+    let h = hash_range(5);
+    record_block(&mut em, CryptoHash::default(), h[0], 0, vec![]);
+    assert!(!em.stakes_with_hybrid_key(&h[0], &account).unwrap());
+
+    record_block(&mut em, h[0], h[1], 1, vec![hybrid_stake(account.clone(), stake_amount)]);
+    assert!(em.stakes_with_hybrid_key(&h[1], &account).unwrap());
+    assert!(!em.stakes_with_hybrid_key(&h[1], &other).unwrap());
+
+    record_block(&mut em, h[1], h[2], 2, vec![stake(account.clone(), stake_amount)]);
+    assert!(!em.stakes_with_hybrid_key(&h[2], &account).unwrap());
+
+    record_block(&mut em, h[2], h[3], 3, vec![hybrid_stake(account.clone(), stake_amount)]);
+    assert!(em.stakes_with_hybrid_key(&h[3], &account).unwrap());
+
+    // A hybrid unstake is still a hybrid proposal until it takes effect.
+    record_block(&mut em, h[3], h[4], 4, vec![hybrid_stake(account.clone(), Balance::ZERO)]);
+    assert!(em.stakes_with_hybrid_key(&h[4], &account).unwrap());
+}
+
+/// Without a proposal in the epoch, the next epoch's validators decide, and the proposals of
+/// the finished epoch are not looked at when a chunk starts a new epoch.
+#[test]
+fn test_stakes_with_hybrid_key_falls_back_to_the_next_epoch() {
+    let stake_amount = Balance::from_yoctonear(1_000_000);
+    let validators =
+        vec![("test0".parse().unwrap(), stake_amount), ("test1".parse().unwrap(), stake_amount)];
+    // The first real block is h[1], and epochs are three blocks long: h[1]-h[3], h[4]-h[6],
+    // h[7]-h[9]. A chunk built on h[3] or h[6] starts an epoch.
+    let mut em = setup_default_epoch_manager(validators, 3, 1, 2, 90, 60);
+    let account: AccountId = "test0".parse().unwrap();
+    let other: AccountId = "test1".parse().unwrap();
+
+    let h = hash_range(7);
+    record_block(&mut em, CryptoHash::default(), h[0], 0, vec![]);
+    record_block(&mut em, h[0], h[1], 1, vec![hybrid_stake(account.clone(), stake_amount)]);
+    record_block(&mut em, h[1], h[2], 2, vec![]);
+    // Mid-epoch, the proposal of the epoch decides.
+    assert!(em.stakes_with_hybrid_key(&h[2], &account).unwrap());
+
+    record_block(&mut em, h[2], h[3], 3, vec![]);
+    // The chunk starts epoch 1. The hybrid proposal made in epoch 0 is already in the validators
+    // of epoch 2.
+    assert!(em.stakes_with_hybrid_key(&h[3], &account).unwrap());
+    assert!(!em.stakes_with_hybrid_key(&h[3], &other).unwrap());
+
+    // Epoch 1 has no proposal yet, so the validators of epoch 2 decide in the middle of it too.
+    record_block(&mut em, h[3], h[4], 4, vec![]);
+    assert!(em.stakes_with_hybrid_key(&h[4], &account).unwrap());
+    assert!(!em.stakes_with_hybrid_key(&h[4], &other).unwrap());
+
+    // A proposal of epoch 1 overrides the validators of epoch 2.
+    record_block(&mut em, h[4], h[5], 5, vec![stake(account.clone(), stake_amount)]);
+    assert!(!em.stakes_with_hybrid_key(&h[5], &account).unwrap());
+
+    // The last block of epoch 1 holds a hybrid unstake. The chunk after it starts epoch 2 and
+    // looks only at the validators of epoch 3, which no longer have the account. The proposals
+    // of epoch 1 would still say hybrid.
+    record_block(&mut em, h[5], h[6], 6, vec![hybrid_stake(account.clone(), Balance::ZERO)]);
+    assert!(!em.stakes_with_hybrid_key(&h[6], &account).unwrap());
+}
+
+/// A hybrid proposal that wins no seat counts until the epoch ends, and not after.
+#[test]
+fn test_stakes_with_hybrid_key_proposal_without_a_seat() {
+    let stake_amount = Balance::from_yoctonear(1_000_000);
+    let validators =
+        vec![("test0".parse().unwrap(), stake_amount), ("test1".parse().unwrap(), stake_amount)];
+    let mut em = setup_default_epoch_manager(validators, 3, 1, 2, 90, 60);
+    let account: AccountId = "test2".parse().unwrap();
+
+    let h = hash_range(4);
+    record_block(&mut em, CryptoHash::default(), h[0], 0, vec![]);
+    record_block(
+        &mut em,
+        h[0],
+        h[1],
+        1,
+        vec![hybrid_stake(account.clone(), Balance::from_yoctonear(1))],
+    );
+    record_block(&mut em, h[1], h[2], 2, vec![]);
+    assert!(em.stakes_with_hybrid_key(&h[2], &account).unwrap());
+
+    // The chunk after h[3] starts epoch 1, and the account is not a validator of epoch 2.
+    record_block(&mut em, h[2], h[3], 3, vec![]);
+    assert!(!em.stakes_with_hybrid_key(&h[3], &account).unwrap());
 }
 
 #[test]

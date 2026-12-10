@@ -5485,6 +5485,14 @@ fn apply_call_to_missing_global_contract_for_account(
             self.inner.minimum_stake(prev_block_hash)
         }
 
+        fn stakes_with_hybrid_key(
+            &self,
+            prev_block_hash: &CryptoHash,
+            account_id: &AccountId,
+        ) -> Result<bool, EpochError> {
+            self.inner.stakes_with_hybrid_key(prev_block_hash, account_id)
+        }
+
         fn chain_id(&self) -> String {
             self.chain_id.to_owned()
         }

@@ -16,6 +16,7 @@ use near_client::{GetStateChanges, GetValidatorInfo, Query};
 use near_crypto::{KeyType, MlDsa65PublicKeyHandle, PublicKey, StakingKey};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::action::Action;
+use near_primitives::errors::{ActionErrorKind, TxExecutionError};
 use near_primitives::gas::Gas;
 use near_primitives::num_rational::Rational32;
 use near_primitives::test_utils::{create_test_signer, create_user_test_signer};
@@ -26,8 +27,8 @@ use near_primitives::types::{
 };
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
-    ExecutionStatusView, FinalExecutionOutcomeView, QueryRequest, QueryResponseKind,
-    StateChangeCauseView, StateChangeValueView, StateChangesRequestView,
+    ExecutionStatusView, FinalExecutionOutcomeView, FinalExecutionStatus, QueryRequest,
+    QueryResponseKind, StateChangeCauseView, StateChangeValueView, StateChangesRequestView,
 };
 use primitive_types::U256;
 use rand::rngs::StdRng;
@@ -301,7 +302,8 @@ fn test_staking_join_and_leave_delayed_execution() {
 }
 
 /// A non-validator joins the validator set with a hybrid staking key: its Ed25519 key together
-/// with the hash of a post-quantum key. The Ed25519 key becomes the validator key.
+/// with the hash of a post-quantum key. The Ed25519 key becomes the validator key. The validator
+/// cannot switch back to a plain Ed25519 key until it has left the validators.
 #[test]
 fn test_staking_with_hybrid_key() {
     init_test_logger();
@@ -339,7 +341,7 @@ fn test_staking_with_hybrid_key() {
     let stake_tx = env.node(0).tx_from_actions(
         &accounts[2],
         &accounts[2],
-        vec![Action::stake(TESTING_INIT_STAKE, hybrid_key)],
+        vec![Action::stake(TESTING_INIT_STAKE, hybrid_key.clone())],
     );
     env.node_runner(0).run_tx(stake_tx, Duration::seconds(10));
 
@@ -368,12 +370,75 @@ fn test_staking_with_hybrid_key() {
     check_pq_key_hashes(&env.node(0));
 
     // The hash is carried over when the validator does not stake again.
-    let epoch_id = env.node(0).client().chain.head().unwrap().epoch_id;
-    env.node_runner(0).run_until(
-        |node| node.client().chain.head().unwrap().epoch_id != epoch_id,
-        Duration::seconds(30),
-    );
+    let wait_for_next_epoch = |env: &mut TestLoopEnv| {
+        let epoch_id = env.node(0).client().chain.head().unwrap().epoch_id;
+        env.node_runner(0).run_until(
+            |node| node.client().chain.head().unwrap().epoch_id != epoch_id,
+            Duration::seconds(30),
+        );
+    };
+    wait_for_next_epoch(&mut env);
     check_pq_key_hashes(&env.node(0));
+
+    // Staking, or unstaking, with the plain Ed25519 key is refused.
+    for stake in [TESTING_INIT_STAKE, Balance::ZERO] {
+        let tx = env.node(0).tx_from_actions(
+            &accounts[2],
+            &accounts[2],
+            vec![Action::stake(stake, validator_key.clone())],
+        );
+        let outcome = env.node_runner(0).execute_tx(tx, Duration::seconds(10)).unwrap();
+        let FinalExecutionStatus::Failure(TxExecutionError::ActionError(err)) = outcome.status
+        else {
+            panic!("expected an action error for stake {stake}, got {:?}", outcome.status);
+        };
+        let expected =
+            ActionErrorKind::HybridStakingKeyDowngrade { account_id: accounts[2].clone() };
+        assert_eq!(err.kind, expected, "stake {stake}");
+    }
+    assert_eq!(env.node(0).view_account_query(&accounts[2]).unwrap().locked, TESTING_INIT_STAKE);
+
+    // The refused actions proposed nothing, so the hash survives the epochs after which an
+    // applied Ed25519 stake would have dropped it.
+    (0..2).for_each(|_| {
+        wait_for_next_epoch(&mut env);
+        check_pq_key_hashes(&env.node(0));
+    });
+
+    // The same hybrid key can stake again.
+    let tx = env.node(0).tx_from_actions(
+        &accounts[2],
+        &accounts[2],
+        vec![Action::stake(TESTING_INIT_STAKE, hybrid_key.clone())],
+    );
+    env.node_runner(0).run_tx(tx, Duration::seconds(10));
+    wait_for_next_epoch(&mut env);
+    check_pq_key_hashes(&env.node(0));
+
+    // After a hybrid unstake the account is not among the next epoch's validators, which frees
+    // it to stake with an Ed25519 key. It rejoins without a hash.
+    let tx = env.node(0).tx_from_actions(
+        &accounts[2],
+        &accounts[2],
+        vec![Action::stake(Balance::ZERO, hybrid_key)],
+    );
+    env.node_runner(0).run_tx(tx, Duration::seconds(10));
+    wait_for_next_epoch(&mut env);
+    let tx = env.node(0).tx_from_actions(
+        &accounts[2],
+        &accounts[2],
+        vec![Action::stake(TESTING_INIT_STAKE, validator_key.clone())],
+    );
+    env.node_runner(0).run_tx(tx, Duration::seconds(10));
+    env.node_runner(0).run_until(
+        |node| {
+            let client = node.client();
+            let epoch_id = client.chain.head().unwrap().epoch_id;
+            let validators = client.epoch_manager.get_epoch_all_validators(&epoch_id).unwrap();
+            validators.iter().any(|v| v.account_id() == &accounts[2] && v.pq_key_hash().is_none())
+        },
+        Duration::seconds(60),
+    );
 }
 
 /// The case the hybrid key encoding is for: a staking pool, which cannot be upgraded, is

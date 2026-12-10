@@ -900,6 +900,7 @@ impl Runtime {
                     stake,
                     &apply_state.prev_block.hash,
                     epoch_info_provider,
+                    apply_state.current_protocol_version,
                 )?;
             }
             Action::AddKey(add_key) => {

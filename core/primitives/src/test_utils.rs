@@ -38,7 +38,7 @@ use near_primitives_core::account::AccountContract;
 use near_primitives_core::deterministic_account_id::DeterministicAccountStateInit;
 use near_primitives_core::types::{BlockHeight, MerkleHash, ProtocolVersion};
 use near_primitives_core::version::{PROTOCOL_VERSION, ProtocolFeature};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::io;
 #[cfg(feature = "clock")]
@@ -1399,6 +1399,10 @@ impl Block {
 pub struct MockEpochInfoProvider {
     pub shard_layout: ShardLayout,
     pub validators: HashMap<AccountId, Balance>,
+    /// Accounts that stake with a hybrid key.
+    pub hybrid_stakers: HashSet<AccountId>,
+    /// Makes `stakes_with_hybrid_key` fail.
+    pub fail_hybrid_key_lookup: bool,
 }
 
 impl Default for MockEpochInfoProvider {
@@ -1406,13 +1410,20 @@ impl Default for MockEpochInfoProvider {
         MockEpochInfoProvider {
             shard_layout: ShardLayout::single_shard(),
             validators: HashMap::new(),
+            hybrid_stakers: HashSet::new(),
+            fail_hybrid_key_lookup: false,
         }
     }
 }
 
 impl MockEpochInfoProvider {
     pub fn new(shard_layout: ShardLayout) -> Self {
-        MockEpochInfoProvider { shard_layout, validators: HashMap::new() }
+        MockEpochInfoProvider {
+            shard_layout,
+            validators: HashMap::new(),
+            hybrid_stakers: HashSet::new(),
+            fail_hybrid_key_lookup: false,
+        }
     }
 }
 
@@ -1434,6 +1445,17 @@ impl EpochInfoProvider for MockEpochInfoProvider {
 
     fn minimum_stake(&self, _prev_block_hash: &CryptoHash) -> Result<Balance, EpochError> {
         Ok(Balance::ZERO)
+    }
+
+    fn stakes_with_hybrid_key(
+        &self,
+        prev_block_hash: &CryptoHash,
+        account_id: &AccountId,
+    ) -> Result<bool, EpochError> {
+        if self.fail_hybrid_key_lookup {
+            return Err(EpochError::MissingBlock(*prev_block_hash));
+        }
+        Ok(self.hybrid_stakers.contains(account_id))
     }
 
     fn chain_id(&self) -> String {

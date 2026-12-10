@@ -203,6 +203,19 @@ pub fn stake(account_id: AccountId, amount: Balance) -> ValidatorStake {
     ValidatorStake::new(account_id, public_key, amount)
 }
 
+/// Like [`stake`], but with a hybrid key: a pq key hash derived from the account id.
+pub fn hybrid_stake(account_id: AccountId, amount: Balance) -> ValidatorStake {
+    let public_key = SecretKey::from_seed(KeyType::ED25519, account_id.as_ref()).public_key();
+    let mut pq_key_hash = [0; 32];
+    pq_key_hash.iter_mut().zip(account_id.as_bytes()).for_each(|(byte, id)| *byte = *id);
+    ValidatorStake::new_v2(
+        account_id,
+        public_key,
+        near_crypto::MlDsa65PublicKeyHandle(pq_key_hash),
+        amount,
+    )
+}
+
 /// No-op reward calculator. Will produce no reward
 pub fn default_reward_calculator() -> RewardCalculator {
     RewardCalculator {

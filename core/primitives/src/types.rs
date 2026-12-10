@@ -1473,6 +1473,17 @@ pub trait EpochInfoProvider: Send + Sync {
 
     fn minimum_stake(&self, prev_block_hash: &CryptoHash) -> Result<Balance, EpochError>;
 
+    /// Whether the account stakes with a hybrid key, as seen by a chunk built on top of
+    /// `prev_block_hash`. The latest proposal of the account in the current epoch decides.
+    /// Without one, the account's entry in the next epoch's validators does, and a chunk that
+    /// starts an epoch looks only at those validators. Only the proposals recorded in blocks up to
+    /// `prev_block_hash` are seen, so those of the preceding chunk are not.
+    fn stakes_with_hybrid_key(
+        &self,
+        prev_block_hash: &CryptoHash,
+        account_id: &AccountId,
+    ) -> Result<bool, EpochError>;
+
     /// Get the chain_id of the chain this epoch belongs to
     fn chain_id(&self) -> String;
 

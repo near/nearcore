@@ -272,7 +272,27 @@ staking key: the 32 bytes of the Ed25519 key, then the 32-byte hash
   changes for validators without a hash. Nothing signs with the hash yet.
 - The proposal goes through the chunk header, `BlockInfo` and `EpochInfo`
   unchanged, and a validator that does not stake again keeps its hash in the
-  next epoch. Staking again with an Ed25519 key drops it.
+  next epoch.
+- A validator cannot go back to an Ed25519 key by accident. `action_stake`
+  refuses a stake action with an Ed25519 key, whatever the amount, with
+  `HybridStakingKeyDowngrade` when `EpochInfoProvider::stakes_with_hybrid_key`
+  says the account stakes with a hybrid key (`EpochManager::stakes_with_hybrid_key`).
+  - A proposal of the account in the current epoch decides, and without one its
+    entry in the next epoch's validators does. A chunk that starts an epoch
+    looks only at those validators.
+  - Only the proposals recorded in blocks up to the parent block are seen, so
+    those of the preceding chunk are not. A validator that is in the next
+    epoch's validators with a hash is never missed.
+  - A hybrid proposal that wins no seat still counts until the epoch ends.
+  - The account can switch once it is not in the next epoch's validators: after
+    its unstake takes effect, or after a kickout. The unstake has to be a stake
+    action with a hybrid key, with any hash, because an Ed25519 one is refused.
+  - This is not a security boundary. A stake action needs an access key of the
+    account, not the staking key, and a hybrid key with another hash is
+    accepted. It protects against an accidental switch, for example by old
+    tooling. If the owner of a hybrid staking pool sets an Ed25519 staking key,
+    the pings of the pool fail, including its `stake(0, key)` fallback, until
+    the key is reset. No funds are lost.
 - `next_bp_hash` is computed from the borsh encoding of `ValidatorStake`, so it
   covers the hashes. That makes them part of the epoch sync proof.
   `ValidatorStakeView::V2` carries the hash, so a light client can still

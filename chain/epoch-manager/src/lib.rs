@@ -297,6 +297,15 @@ impl EpochInfoProvider for EpochManagerHandle {
         epoch_manager.minimum_stake(prev_block_hash)
     }
 
+    fn stakes_with_hybrid_key(
+        &self,
+        prev_block_hash: &CryptoHash,
+        account_id: &AccountId,
+    ) -> Result<bool, EpochError> {
+        let epoch_manager = self.read();
+        epoch_manager.stakes_with_hybrid_key(prev_block_hash, account_id)
+    }
+
     fn chain_id(&self) -> String {
         let epoch_manager = self.read();
         epoch_manager.config.chain_id().into()
@@ -1767,6 +1776,36 @@ impl EpochManager {
         let config = self.config.for_protocol_version(protocol_version);
         let stake_divisor = { config.minimum_stake_divisor };
         Ok(seat_price.checked_div(u128::from(stake_divisor)).unwrap())
+    }
+
+    /// Whether the account stakes with a hybrid key, as seen by a chunk built on top of
+    /// `prev_block_hash`.
+    ///
+    /// A proposal made in the current epoch overrides everything else, because it decides the
+    /// validators of the epoch after next. Without one, the account stays in the validators of the
+    /// next epoch with the key it staked with. When the chunk starts a new epoch, the proposals of
+    /// the previous one are already folded into the next epoch's validators, so only those are
+    /// read. That also avoids the stats row of the previous epoch's last block, which a node that
+    /// epoch synced does not have.
+    ///
+    /// Only the proposals recorded in blocks up to `prev_block_hash` are seen. A chunk's proposals
+    /// reach a block with the next chunk header, so those of the preceding chunk are still
+    /// missing. A validator that is in the next epoch's validators with a hash is never missed.
+    pub fn stakes_with_hybrid_key(
+        &self,
+        prev_block_hash: &CryptoHash,
+        account_id: &AccountId,
+    ) -> Result<bool, EpochError> {
+        if !self.is_next_block_epoch_start(prev_block_hash)? {
+            let aggregator = self.get_aggregated_epoch_stats(prev_block_hash)?;
+            if let Some(proposal) = aggregator.all_proposals().get(account_id) {
+                return Ok(proposal.pq_key_hash().is_some());
+            }
+        }
+        let next_epoch_id = self.get_next_epoch_id_from_prev_block(prev_block_hash)?;
+        let next_epoch_info = self.get_epoch_info(&next_epoch_id)?;
+        let validator = next_epoch_info.get_validator_by_account(account_id);
+        Ok(validator.is_some_and(|validator| validator.pq_key_hash().is_some()))
     }
 }
 

@@ -31,7 +31,7 @@ use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{
     AccountId, Balance, BlockHeight, EpochInfoProvider, NonceIndex, StorageUsage,
 };
-use near_primitives::version::ProtocolVersion;
+use near_primitives::version::{ProtocolFeature, ProtocolVersion};
 use near_primitives_core::account::id::AccountType;
 use near_store::{
     StorageError, TrieUpdate, compute_gas_key_balance_sum, get_access_key, get_gas_key_nonce,
@@ -62,6 +62,7 @@ pub(crate) fn action_stake(
     stake: &StakeAction,
     last_block_hash: &CryptoHash,
     epoch_info_provider: &dyn EpochInfoProvider,
+    current_protocol_version: ProtocolVersion,
 ) -> Result<(), RuntimeError> {
     let proposal = match &stake.public_key {
         StakingKey::Ed25519(ed25519) => ValidatorStake::new(
@@ -82,6 +83,18 @@ pub(crate) fn action_stake(
             )));
         }
     };
+    // A stake action replaces the account's proposal, so an Ed25519 key would drop the hash. An
+    // Ed25519 unstake is refused too, because it would replace the proposal with one without the
+    // hash, and a later Ed25519 stake would pass.
+    if proposal.pq_key_hash().is_none()
+        && ProtocolFeature::PostQuantumCheckpoints.enabled(current_protocol_version)
+        && epoch_info_provider.stakes_with_hybrid_key(last_block_hash, account_id)?
+    {
+        result.result =
+            Err(ActionErrorKind::HybridStakingKeyDowngrade { account_id: account_id.clone() }
+                .into());
+        return Ok(());
+    }
     let increment = stake.stake.saturating_sub(account.locked());
 
     if let Some(new_balance) = account.amount().checked_sub(increment) {
@@ -2618,23 +2631,51 @@ mod tests {
         }
     }
 
+    /// The first protocol version with hybrid staking keys.
+    fn hybrid_keys_version() -> ProtocolVersion {
+        ProtocolFeature::PostQuantumCheckpoints.protocol_version()
+    }
+
     fn run_action_stake(public_key: StakingKey) -> (Result<(), RuntimeError>, ActionResult) {
+        let epoch_info_provider = near_primitives::test_utils::MockEpochInfoProvider::default();
+        let (res, result, _) = run_action_stake_on(
+            Balance::from_near(1),
+            public_key,
+            &epoch_info_provider,
+            hybrid_keys_version(),
+        );
+        (res, result)
+    }
+
+    /// Runs a stake action of `alice.near`, who has 10 NEAR and nothing locked.
+    fn run_action_stake_on(
+        stake: Balance,
+        public_key: StakingKey,
+        epoch_info_provider: &dyn EpochInfoProvider,
+        protocol_version: ProtocolVersion,
+    ) -> (Result<(), RuntimeError>, ActionResult, Account) {
         let account_id: AccountId = "alice.near".parse().unwrap();
         let mut account = near_primitives::test_utils::account_new(
             Balance::from_near(10),
             near_primitives::hash::CryptoHash::default(),
         );
         let mut result = ActionResult::default();
-        let stake = StakeAction { stake: Balance::from_near(1), public_key };
         let res = action_stake(
             &mut account,
             &mut result,
             &account_id,
-            &stake,
+            &StakeAction { stake, public_key },
             &near_primitives::hash::CryptoHash::default(),
-            &near_primitives::test_utils::MockEpochInfoProvider::default(),
+            epoch_info_provider,
+            protocol_version,
         );
-        (res, result)
+        (res, result, account)
+    }
+
+    fn hybrid_stakers_provider() -> near_primitives::test_utils::MockEpochInfoProvider {
+        let mut provider = near_primitives::test_utils::MockEpochInfoProvider::default();
+        provider.hybrid_stakers.insert("alice.near".parse().unwrap());
+        provider
     }
 
     /// A hybrid key proposes its Ed25519 key together with the hash.
@@ -2680,5 +2721,66 @@ mod tests {
         let (res, result) = run_action_stake(StakingKey::from(key));
         assert!(matches!(res, Err(RuntimeError::ExecutionInvariantBroken(_))), "{res:?}");
         assert!(result.validator_proposals.is_empty());
+    }
+
+    /// An account that stakes with a hybrid key cannot stake, or unstake, with an Ed25519 key.
+    #[test]
+    fn test_action_stake_ed25519_key_downgrading_a_hybrid_staker_is_refused() {
+        let provider = hybrid_stakers_provider();
+        for stake in [Balance::from_near(1), Balance::ZERO] {
+            let key = StakingKey::Ed25519(stake_ed25519_key());
+            let (res, result, account) =
+                run_action_stake_on(stake, key, &provider, hybrid_keys_version());
+            res.unwrap();
+            let expected = ActionErrorKind::HybridStakingKeyDowngrade {
+                account_id: "alice.near".parse().unwrap(),
+            };
+            assert_eq!(result.result, Err(expected.into()), "stake {stake}");
+            assert!(result.validator_proposals.is_empty());
+            assert_eq!(account.locked(), Balance::ZERO);
+            assert_eq!(account.amount(), Balance::from_near(10));
+        }
+    }
+
+    /// A hybrid staker can stay on a hybrid key.
+    #[test]
+    fn test_action_stake_hybrid_key_by_a_hybrid_staker_is_accepted() {
+        let key = StakingKey::Hybrid {
+            ed25519: stake_ed25519_key(),
+            pq_hash: near_crypto::MlDsa65PublicKeyHandle([3; 32]),
+        };
+        let provider = hybrid_stakers_provider();
+        let (res, result, _) =
+            run_action_stake_on(Balance::from_near(1), key, &provider, hybrid_keys_version());
+        res.unwrap();
+        assert!(result.result.is_ok(), "{:?}", result.result);
+        assert_eq!(result.validator_proposals.len(), 1);
+    }
+
+    /// The check does not apply before hybrid keys are enabled.
+    #[test]
+    fn test_action_stake_ed25519_key_by_a_hybrid_staker_before_the_feature() {
+        let provider = hybrid_stakers_provider();
+        let key = StakingKey::Ed25519(stake_ed25519_key());
+        let (res, result, _) =
+            run_action_stake_on(Balance::from_near(1), key, &provider, hybrid_keys_version() - 1);
+        res.unwrap();
+        assert!(result.result.is_ok(), "{:?}", result.result);
+        assert_eq!(result.validator_proposals.len(), 1);
+    }
+
+    /// A failing lookup aborts the apply, as a failing `minimum_stake` does.
+    #[test]
+    fn test_action_stake_hybrid_key_lookup_error_is_a_runtime_error() {
+        let provider = near_primitives::test_utils::MockEpochInfoProvider {
+            fail_hybrid_key_lookup: true,
+            ..Default::default()
+        };
+        let key = StakingKey::Ed25519(stake_ed25519_key());
+        let (res, result, account) =
+            run_action_stake_on(Balance::from_near(1), key, &provider, hybrid_keys_version());
+        assert!(matches!(res, Err(RuntimeError::ValidatorError(_))), "{res:?}");
+        assert!(result.validator_proposals.is_empty());
+        assert_eq!(account.locked(), Balance::ZERO);
     }
 }

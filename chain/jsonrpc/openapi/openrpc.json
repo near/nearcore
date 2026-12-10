@@ -1361,6 +1361,28 @@
             ],
             "title": "TotalNumberOfGasKeyNoncesRemovedExceeded",
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The account stakes with a hybrid key, so a stake action cannot use a plain Ed25519 key,\nnot even to unstake.",
+            "properties": {
+              "HybridStakingKeyDowngrade": {
+                "properties": {
+                  "account_id": {
+                    "$ref": "#/components/schemas/AccountId"
+                  }
+                },
+                "required": [
+                  "account_id"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "HybridStakingKeyDowngrade"
+            ],
+            "title": "HybridStakingKeyDowngrade",
+            "type": "object"
           }
         ],
         "title": "ActionErrorKind"
