@@ -118,6 +118,40 @@ impl<'a> std::fmt::Display for AbbrBytes<Option<&'a [u8]>> {
     }
 }
 
+/// Maximum number of bytes of output produced by [`AbbrDebug`], not counting
+/// the trailing ellipsis.
+pub const ABBR_DEBUG_LIMIT: usize = 1000;
+
+/// A wrapper which formats a value using its `Debug` implementation,
+/// truncating the output if it’s too long.
+///
+/// Formatting stops once [`ABBR_DEBUG_LIMIT`] bytes have been written and an
+/// ellipsis is appended, so the full representation of a large value is never
+/// built.  Both `Debug` and `Display` produce the same output.
+///
+/// The intended usage is logging values whose `Debug` output can be very
+/// large, such as network messages carrying blocks or state parts.  For
+/// example:
+///
+/// ```ignore
+/// tracing::trace!(target: "network",
+///                 message = ?near_fmt::AbbrDebug(routed.body()),
+///                 "send routed message")
+/// ```
+pub struct AbbrDebug<T>(pub T);
+
+impl<T: std::fmt::Debug> std::fmt::Debug for AbbrDebug<T> {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        truncated_debug_format(&self.0, fmt, ABBR_DEBUG_LIMIT)
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Display for AbbrDebug<T> {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        truncated_debug_format(&self.0, fmt, ABBR_DEBUG_LIMIT)
+    }
+}
+
 /// A wrapper for bytes slice which tries to guess best way to format it.
 ///
 /// If the slice is exactly 32-byte long, it’s assumed to be a hash and is
@@ -238,7 +272,53 @@ fn truncated_bytes_format(bytes: &[u8], fmt: &mut std::fmt::Formatter<'_>) -> st
     }
 }
 
-// cspell:words Zółw Zvby Ffoo HTBBNBNCLX Ypei rabarbar
+/// Implementation of [`AbbrDebug`].
+///
+/// Writes the `Debug` output of `value` to `fmt`, stopping after `limit` bytes
+/// and appending an ellipsis if the output was cut short.
+fn truncated_debug_format(
+    value: &dyn std::fmt::Debug,
+    fmt: &mut std::fmt::Formatter<'_>,
+    limit: usize,
+) -> std::fmt::Result {
+    /// Forwards writes to the formatter until `remaining` bytes have been
+    /// written, then returns an error to stop the `Debug` implementation from
+    /// producing more output.
+    struct LimitedWriter<'a, 'b> {
+        fmt: &'a mut std::fmt::Formatter<'b>,
+        remaining: usize,
+        truncated: bool,
+    }
+
+    impl std::fmt::Write for LimitedWriter<'_, '_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            if s.len() <= self.remaining {
+                self.remaining -= s.len();
+                return self.fmt.write_str(s);
+            }
+            self.fmt.write_str(&s[..s.floor_char_boundary(self.remaining)])?;
+            self.remaining = 0;
+            self.truncated = true;
+            Err(std::fmt::Error)
+        }
+    }
+
+    let alternate = fmt.alternate();
+    let mut writer = LimitedWriter { fmt, remaining: limit, truncated: false };
+    let result = if alternate {
+        std::fmt::Write::write_fmt(&mut writer, format_args!("{value:#?}"))
+    } else {
+        std::fmt::Write::write_fmt(&mut writer, format_args!("{value:?}"))
+    };
+    match result {
+        // The error came from `LimitedWriter` cutting the output short, not
+        // from the underlying formatter.
+        Err(_) if writer.truncated => writer.fmt.write_str("…"),
+        result => result,
+    }
+}
+
+// cspell:words Zółw Zół Zvby Ffoo HTBBNBNCLX Ypei rabarbar
 #[cfg(test)]
 macro_rules! do_test_bytes_formatting {
     ($type:ident, $consider_hash:expr, $truncate:expr) => {{
@@ -300,6 +380,38 @@ fn test_bytes() {
 #[test]
 fn test_truncated_bytes() {
     do_test_bytes_formatting!(AbbrBytes, false, true);
+}
+
+#[test]
+fn test_truncated_debug() {
+    #[track_caller]
+    fn test(want: &str, value: &str, limit: usize) {
+        struct Wrapper<'a>(&'a str, usize);
+
+        impl std::fmt::Debug for Wrapper<'_> {
+            fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                truncated_debug_format(&self.0, fmt, self.1)
+            }
+        }
+
+        assert_eq!(want, format!("{:?}", Wrapper(value, limit)));
+    }
+
+    // Debug of a str adds quotes, so "foo" formats as 5 bytes.
+    test(r#""foo""#, "foo", 100);
+    test(r#""foo""#, "foo", 5);
+    test(r#""foo…"#, "foo", 4);
+    test("…", "foo", 0);
+    // Truncation never splits a multi-byte character: "ł" is 2 bytes.
+    test(r#""Zół…"#, "Zółw", 6);
+    test(r#""Zó…"#, "Zółw", 5);
+
+    let long = "x".repeat(2 * ABBR_DEBUG_LIMIT);
+    let formatted = AbbrDebug(&long).to_string();
+    assert_eq!(formatted, format!("\"{}…", &long[..ABBR_DEBUG_LIMIT - 1]));
+    assert_eq!(format!("{:?}", AbbrDebug(&long)), formatted);
+    assert_eq!(AbbrDebug(&[1, 2]).to_string(), "[1, 2]");
+    assert_eq!(format!("{:#?}", AbbrDebug(&[1, 2])), "[\n    1,\n    2,\n]");
 }
 
 #[test]

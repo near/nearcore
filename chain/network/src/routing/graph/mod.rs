@@ -295,7 +295,7 @@ impl Inner {
         let dropped_by_update = (pre_retain_count - valid_edges.len()) as u64;
 
         if dropped_by_pre_check + dropped_by_update > 0 {
-            tracing::info!(
+            tracing::debug!(
                 target: "network",
                 ?source,
                 dropped_by_pre_check,

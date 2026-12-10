@@ -670,7 +670,7 @@ impl PeerManagerActor {
                             .map_err(|err| anyhow::anyhow!("connect_to_peer: {err:?}"));
 
                         if let Err(ref err) = result {
-                            tracing::info!(target: "network", %err, %peer_info, "tier2 failed to connect");
+                            tracing::debug!(target: "network", %err, %peer_info, "tier2 failed to connect");
                         }
                         state.peer_store.peer_connection_attempt(&clock, &peer_info.id, result);
                     }.instrument(tracing::trace_span!(target: "network", "monitor_peers_trigger_connect"))
@@ -813,7 +813,7 @@ impl PeerManagerActor {
             && let Some(host_addr) =
                 self.state.snapshot_hosts.get_host_info(&host).and_then(|info| info.addr())
         {
-            tracing::debug!(
+            tracing::trace!(
                 target: "network",
                 %shard_id,
                 ?sync_hash,
@@ -860,7 +860,7 @@ impl PeerManagerActor {
             self.state.pending_tier3_requests.remove(&host);
             return NetworkResponses::RouteNotFound;
         }
-        tracing::debug!(
+        tracing::trace!(
             target: "network",
             %shard_id,
             ?sync_hash,
@@ -923,7 +923,7 @@ impl PeerManagerActor {
                     if transport.send_message(tcp::Tier::T3, host.clone(), Arc::new(msg)) {
                         continue;
                     }
-                    tracing::debug!(
+                    tracing::trace!(
                         target: "network",
                         %host,
                         "dropping state request, no tier3 connection to snapshot host"
@@ -1093,7 +1093,7 @@ impl PeerManagerActor {
                     return NetworkResponses::RouteNotFound;
                 }
 
-                tracing::debug!(target: "network", %shard_id, ?sync_hash, ?part_or_header, ?body, %peer_id, "ack state request from host");
+                tracing::trace!(target: "network", %shard_id, ?sync_hash, ?part_or_header, ?body, %peer_id, "ack state request from host");
                 NetworkResponses::NoResponse
             }
             NetworkRequests::SnapshotHostEvent(SnapshotHostEvent::ChainProgressed {
@@ -1109,7 +1109,7 @@ impl PeerManagerActor {
             }) => {
                 // Don't send out snapshot host info with empty shards - there's nothing useful to advertise.
                 if shards.is_empty() {
-                    tracing::trace!(
+                    tracing::debug!(
                         target: "network",
                         "skipping snapshot host info broadcast: no shards available"
                     );
@@ -1237,7 +1237,7 @@ impl PeerManagerActor {
                                 break;
                             }
                         } else {
-                            tracing::debug!(target: "network", chunk_hash=?request.chunk_hash, "failed to find any matching peer for chunk");
+                            tracing::trace!(target: "network", chunk_hash=?request.chunk_hash, "failed to find any matching peer for chunk");
                         }
                     }
                 }
@@ -1372,7 +1372,7 @@ impl PeerManagerActor {
                 chunk_validators,
                 versioned_witness,
             ) => {
-                let _span = tracing::debug_span!(target: "network",
+                let _span = tracing::trace_span!(target: "network",
                     "send partial_encoded_state_witness_forward",
                     height = versioned_witness.chunk_production_key().height_created,
                     shard_id = %versioned_witness.chunk_production_key().shard_id,
@@ -1643,7 +1643,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                 let (ack, maybe_tier3_response) = match request.body {
                     Tier3RequestBody::StateHeader(StateHeaderRequestBody { shard_id, sync_hash }) => {
                         let (ack, response) = if response_permit.is_none() {
-                            tracing::warn!(target: "network", ?request, "outgoing queue saturated; dropping state header response");
+                            tracing::debug!(target: "network", ?request, "outgoing queue saturated; dropping state header response");
                             metrics::MessageDropped::OutgoingQueueLimitExceeded
                                 .inc_msg_type("VersionedStateResponse");
                             (StateRequestAckBody::Busy, None)
@@ -1657,11 +1657,11 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                                     (StateRequestAckBody::Busy, None)
                                 }
                                 Ok(StateRequestResponse::Error) => {
-                                    tracing::debug!(target: "network", ?request, "client can't serve the request");
+                                    tracing::trace!(target: "network", ?request, "client can't serve the request");
                                     (StateRequestAckBody::Error, None)
                                 }
                                 Err(err) => {
-                                    tracing::error!(target: "network", ?request, ?err, "client failed to respond");
+                                    tracing::debug!(target: "network", ?request, ?err, "client failed to respond");
                                     (StateRequestAckBody::Error, None)
                                 }
                             }
@@ -1679,7 +1679,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                     }
                     Tier3RequestBody::StatePart(StatePartRequestBody { shard_id, sync_hash, part_idx }) => {
                         let (ack, response) = if response_permit.is_none() {
-                            tracing::warn!(target: "network", ?request, "outgoing queue saturated; dropping state part response");
+                            tracing::debug!(target: "network", ?request, "outgoing queue saturated; dropping state part response");
                             metrics::MessageDropped::OutgoingQueueLimitExceeded
                                 .inc_msg_type("VersionedStateResponse");
                             (StateRequestAckBody::Busy, None)
@@ -1693,11 +1693,11 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                                     (StateRequestAckBody::Busy, None)
                                 }
                                 Ok(StateRequestResponse::Error) => {
-                                    tracing::debug!(target: "network", ?request, "client can't serve the request");
+                                    tracing::trace!(target: "network", ?request, "client can't serve the request");
                                     (StateRequestAckBody::Error, None)
                                 }
                                 Err(err) => {
-                                    tracing::error!(target: "network", ?err, ?request, "client failed to respond");
+                                    tracing::debug!(target: "network", ?err, ?request, "client failed to respond");
                                     (StateRequestAckBody::Error, None)
                                 }
                             }
@@ -1718,10 +1718,10 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                 let sender: PeerId = request.peer_info.id.clone();
 
                 // Send an ack for the request
-                tracing::debug!(target: "network", ?ack, %sender, is_direct = request.is_direct, "ack state request from host");
+                tracing::trace!(target: "network", ?ack, %sender, is_direct = request.is_direct, "ack state request from host");
                 if request.is_direct {
                     if !transport.send_message(tcp::Tier::T3, sender.clone(), Arc::new(PeerMessage::StateRequestAck(ack))) {
-                        tracing::debug!(target: "network", sender = %sender, "failed to send ack, tier3 connection is closed");
+                        tracing::trace!(target: "network", sender = %sender, "failed to send ack, tier3 connection is closed");
                     }
                 } else {
                     let routed_message = state.sign_message(
@@ -1732,7 +1732,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                         },
                     );
                     if !state.send_message_to_peer(&clock, tcp::Tier::T2, routed_message, transport.as_ref()) {
-                        tracing::debug!(target: "network", sender = %sender, "failed to route ack");
+                        tracing::trace!(target: "network", sender = %sender, "failed to route ack");
                     }
                 }
 
