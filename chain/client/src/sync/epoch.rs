@@ -466,6 +466,11 @@ impl EpochSync {
         use_versioned_bp_hash_format: bool,
         prev_epoch_next_bp_hash: &CryptoHash,
     ) -> bool {
+        // The legacy format leaves out the post-quantum key hash, so any hash would pass.
+        let has_pq_key_hash = block_producers.iter().any(|bp| bp.pq_key_hash().is_some());
+        if !use_versioned_bp_hash_format && has_pq_key_hash {
+            return false;
+        }
         let bp_hash =
             compute_bp_hash_from_validator_stakes(block_producers, use_versioned_bp_hash_format);
         bp_hash == *prev_epoch_next_bp_hash
@@ -666,7 +671,11 @@ impl Handler<EpochSyncResponseMessage> for ClientActor {
 mod tests {
     use super::EpochSync;
     use near_chain::Error;
+    use near_crypto::{KeyType, MlDsa65PublicKeyHandle, PublicKey};
+    use near_primitives::block::compute_bp_hash_from_validator_stakes;
     use near_primitives::hash::CryptoHash;
+    use near_primitives::types::Balance;
+    use near_primitives::types::validator_stake::ValidatorStake;
 
     /// Regression test: an attacker-supplied epoch sync proof may carry a block header whose height
     /// is u64::MAX. `verify_block_endorsements` computes `block_height + 1`, which would overflow
@@ -681,5 +690,25 @@ mod tests {
             }
             _ => panic!("expected InvalidEpochSyncProof, got: {err}"),
         }
+    }
+
+    /// The legacy bp hash format leaves out the post-quantum key hash, so a proof must not get a
+    /// list with such hashes through by claiming that format.
+    #[test]
+    fn verify_block_producer_handoff_rejects_pq_key_hash_in_legacy_format() {
+        let account_id = "test".parse().unwrap();
+        let key = PublicKey::empty(KeyType::ED25519);
+        let stake = Balance::from_near(1);
+        let v1 = vec![ValidatorStake::new(account_id, key.clone(), stake)];
+        let hash = MlDsa65PublicKeyHandle([1; 32]);
+        let v2 = vec![ValidatorStake::new_v2("test".parse().unwrap(), key, hash, stake)];
+
+        let legacy_hash = compute_bp_hash_from_validator_stakes(&v1, false);
+        assert!(EpochSync::verify_block_producer_handoff(&v1, false, &legacy_hash));
+        // Same legacy hash, so only the explicit check can reject this.
+        assert!(!EpochSync::verify_block_producer_handoff(&v2, false, &legacy_hash));
+
+        let versioned_hash = compute_bp_hash_from_validator_stakes(&v2, true);
+        assert!(EpochSync::verify_block_producer_handoff(&v2, true, &versioned_hash));
     }
 }

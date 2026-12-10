@@ -1101,6 +1101,18 @@ block_schema = [
         }
     ],
     [
+        ValidatorStakeV2, {
+            'kind':
+                'struct',
+            'fields': [
+                ['account_id', 'string'],
+                ['public_key', PublicKey],
+                ['stake', 'u128'],
+                ['pq_key_hash', [32]],
+            ]
+        }
+    ],
+    [
         Approval, {
             'kind':
                 'struct',

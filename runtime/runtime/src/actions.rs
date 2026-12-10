@@ -8,7 +8,7 @@ use crate::deterministic_account_id::create_deterministic_account;
 use crate::receipt_runtime_configs::ReceiptRuntimeConfigs;
 use crate::wallet_contract::eth_wallet_global_contract_hash;
 use crate::{ActionResult, ApplyState};
-use near_crypto::PublicKey;
+use near_crypto::{PublicKey, StakingKey};
 use near_parameters::vm::Config as VmConfig;
 use near_parameters::{
     AccountCreationConfig, ActionCosts, ParameterCost, RuntimeConfig, RuntimeFeesConfig,
@@ -63,11 +63,24 @@ pub(crate) fn action_stake(
     last_block_hash: &CryptoHash,
     epoch_info_provider: &dyn EpochInfoProvider,
 ) -> Result<(), RuntimeError> {
-    // Action validation lets through only keys with an Ed25519 part.
-    let Some(ed25519) = stake.public_key.ed25519() else {
-        return Err(RuntimeError::ExecutionInvariantBroken(format!(
-            "stake action of {account_id} has a key that is not valid for staking"
-        )));
+    let proposal = match &stake.public_key {
+        StakingKey::Ed25519(ed25519) => ValidatorStake::new(
+            account_id.clone(),
+            PublicKey::ED25519(ed25519.clone()),
+            stake.stake,
+        ),
+        StakingKey::Hybrid { ed25519, pq_hash } => ValidatorStake::new_v2(
+            account_id.clone(),
+            PublicKey::ED25519(ed25519.clone()),
+            *pq_hash,
+            stake.stake,
+        ),
+        StakingKey::Unsupported(_) => {
+            // Action validation lets through only keys with an Ed25519 part.
+            return Err(RuntimeError::ExecutionInvariantBroken(format!(
+                "stake action of {account_id} has a key that is not valid for staking"
+            )));
+        }
     };
     let increment = stake.stake.saturating_sub(account.locked());
 
@@ -92,12 +105,7 @@ pub(crate) fn action_stake(
             }
         }
 
-        // TODO(post-quantum): store the hash of the post-quantum key (`stake.public_key.pq_hash()`).
-        result.validator_proposals.push(ValidatorStake::new(
-            account_id.clone(),
-            PublicKey::ED25519(ed25519.clone()),
-            stake.stake,
-        ));
+        result.validator_proposals.push(proposal);
         if stake.stake > account.locked() {
             // We've checked above `account.amount >= increment`
             account.set_amount(new_balance);
@@ -2636,31 +2644,32 @@ mod tests {
         (res, result)
     }
 
-    /// A hybrid key proposes its Ed25519 key. The hash is not stored yet.
+    /// A hybrid key proposes its Ed25519 key together with the hash.
     #[test]
-    fn test_action_stake_hybrid_key_proposes_ed25519_key() {
+    fn test_action_stake_hybrid_key_proposes_both_parts() {
         let ed25519 = stake_ed25519_key();
-        let hybrid = StakingKey::Hybrid {
-            ed25519: ed25519.clone(),
-            pq_hash: near_crypto::MlDsa65PublicKeyHandle([3; 32]),
-        };
+        let pq_key_hash = near_crypto::MlDsa65PublicKeyHandle([3; 32]);
+        let hybrid = StakingKey::Hybrid { ed25519: ed25519.clone(), pq_hash: pq_key_hash };
         let (res, result) = run_action_stake(hybrid);
         res.unwrap();
         assert_eq!(
             result.validator_proposals,
-            vec![ValidatorStake::new(
+            vec![ValidatorStake::new_v2(
                 "alice.near".parse().unwrap(),
                 PublicKey::ED25519(ed25519),
+                pq_key_hash,
                 Balance::from_near(1)
             )]
         );
     }
 
+    /// An Ed25519 key proposes a plain validator without a hash.
     #[test]
     fn test_action_stake_ed25519_key_proposes_the_key() {
         let ed25519 = stake_ed25519_key();
         let (res, result) = run_action_stake(StakingKey::Ed25519(ed25519.clone()));
         res.unwrap();
+        assert!(result.validator_proposals.iter().all(|p| p.pq_key_hash().is_none()));
         assert_eq!(
             result.validator_proposals,
             vec![ValidatorStake::new(

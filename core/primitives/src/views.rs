@@ -54,7 +54,7 @@ use crate::universal_state_init::RawStateInit;
 use crate::utils::create_ecc_outcome_id;
 use crate::version::{ProtocolVersion, Version};
 use borsh::{BorshDeserialize, BorshSerialize};
-use near_crypto::{PublicKey, PublicKeyHandle, Signature};
+use near_crypto::{MlDsa65PublicKeyHandle, PublicKey, PublicKeyHandle, Signature};
 use near_fmt::{AbbrBytes, Slice};
 use near_parameters::config::CongestionControlConfig;
 use near_parameters::view::CongestionControlConfigView;
@@ -2543,7 +2543,7 @@ pub struct FinalExecutionOutcomeWithReceiptView {
 }
 
 pub mod validator_stake_view {
-    pub use super::ValidatorStakeViewV1;
+    pub use super::{ValidatorStakeViewV1, ValidatorStakeViewV2};
     use crate::types::validator_stake::ValidatorStake;
     use borsh::{BorshDeserialize, BorshSerialize};
     use near_primitives_core::types::AccountId;
@@ -2556,6 +2556,7 @@ pub mod validator_stake_view {
     #[serde(tag = "validator_stake_struct_version")]
     pub enum ValidatorStakeView {
         V1(ValidatorStakeViewV1),
+        V2(ValidatorStakeViewV2),
     }
 
     impl ValidatorStakeView {
@@ -2567,6 +2568,7 @@ pub mod validator_stake_view {
         pub fn take_account_id(self) -> AccountId {
             match self {
                 Self::V1(v1) => v1.account_id,
+                Self::V2(v2) => v2.account_id,
             }
         }
 
@@ -2574,6 +2576,7 @@ pub mod validator_stake_view {
         pub fn account_id(&self) -> &AccountId {
             match self {
                 Self::V1(v1) => &v1.account_id,
+                Self::V2(v2) => &v2.account_id,
             }
         }
     }
@@ -2586,6 +2589,12 @@ pub mod validator_stake_view {
                     public_key: v1.public_key,
                     stake: v1.stake,
                 }),
+                ValidatorStake::V2(v2) => Self::V2(ValidatorStakeViewV2 {
+                    account_id: v2.account_id,
+                    public_key: v2.public_key,
+                    stake: v2.stake,
+                    pq_key_hash: v2.pq_key_hash,
+                }),
             }
         }
     }
@@ -2594,6 +2603,9 @@ pub mod validator_stake_view {
         fn from(view: ValidatorStakeView) -> Self {
             match view {
                 ValidatorStakeView::V1(v1) => Self::new_v1(v1.account_id, v1.public_key, v1.stake),
+                ValidatorStakeView::V2(v2) => {
+                    Self::new_v2(v2.account_id, v2.public_key, v2.pq_key_hash, v2.stake)
+                }
             }
         }
     }
@@ -2614,6 +2626,25 @@ pub struct ValidatorStakeViewV1 {
     pub account_id: AccountId,
     pub public_key: PublicKey,
     pub stake: Balance,
+}
+
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ValidatorStakeViewV2 {
+    pub account_id: AccountId,
+    pub public_key: PublicKey,
+    pub stake: Balance,
+    /// Hash of the validator's ML-DSA-65 public key.
+    pub pq_key_hash: MlDsa65PublicKeyHandle,
 }
 
 #[derive(
@@ -3554,6 +3585,7 @@ impl CongestionInfoView {
 #[cfg(test)]
 #[cfg(not(feature = "nightly"))]
 mod tests {
+    use super::validator_stake_view::ValidatorStakeView;
     use super::{
         ChunkHeaderView, ChunkTransactionView, EccTransactionView, ExecutionMetadataView,
         FinalExecutionOutcomeViewEnum, QueryRequest, ReceiptView, StateInitView,
@@ -3571,17 +3603,54 @@ mod tests {
         ECC_ESCAPE_BYTE, EccTransaction, ExecutionMetadata, SignedTransaction, TransactionEnvelope,
     };
     use crate::trie_split::TrieSplit;
+    use crate::types::validator_stake::ValidatorStake;
     use crate::universal_state_init::RawStateInit;
     use crate::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION};
     use crate::views::GlobalContractIdentifierView;
     use assert_matches::assert_matches;
     use borsh::BorshDeserialize;
-    use near_crypto::{InMemorySigner, KeyType, PublicKey};
+    use near_crypto::{
+        InMemorySigner, KeyType, MlDsa65PublicKeyHandle, PublicKey, PublicKeyHandle,
+    };
     use near_primitives_core::hash::CryptoHash;
     use near_primitives_core::serialize::to_base64;
     use near_primitives_core::types::Balance;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    /// The view of a validator with a post-quantum key round-trips and shows the hash.
+    #[test]
+    fn test_validator_stake_view_pq_key_hash() {
+        let pq_key_hash = MlDsa65PublicKeyHandle([9; 32]);
+        let hybrid = ValidatorStake::new_v2(
+            "alice.near".parse().unwrap(),
+            PublicKey::empty(KeyType::ED25519),
+            pq_key_hash,
+            Balance::from_near(1),
+        );
+        let view = ValidatorStakeView::from(hybrid.clone());
+        assert_eq!(ValidatorStake::from(view.clone()), hybrid);
+        assert_eq!(
+            borsh::from_slice::<ValidatorStakeView>(&borsh::to_vec(&view).unwrap()).unwrap(),
+            view
+        );
+        // Light clients hash the view's bytes in place of the validator's, so they must match.
+        assert_eq!(borsh::to_vec(&view).unwrap(), borsh::to_vec(&hybrid).unwrap());
+
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["validator_stake_struct_version"], "V2");
+        assert_eq!(json["pq_key_hash"], json!(PublicKeyHandle::MlDsa65(pq_key_hash).to_string()));
+        assert_eq!(serde_json::from_value::<ValidatorStakeView>(json).unwrap(), view);
+
+        let plain = ValidatorStake::new(
+            "bob.near".parse().unwrap(),
+            PublicKey::empty(KeyType::ED25519),
+            Balance::from_near(1),
+        );
+        let json = serde_json::to_value(ValidatorStakeView::from(plain)).unwrap();
+        assert_eq!(json["validator_stake_struct_version"], "V1");
+        assert!(json.get("pq_key_hash").is_none());
+    }
 
     /// Each `state_init` form's JSON round-trips, and an unset one is left out.
     #[test]

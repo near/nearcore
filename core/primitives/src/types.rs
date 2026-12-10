@@ -8,7 +8,7 @@ use crate::spice::chunk_endorsement::SpiceStoredVerifiedEndorsement;
 use crate::trie_key::TrieKey;
 use borsh::{BorshDeserialize, BorshSerialize};
 pub use chunk_validator_stats::ChunkStats;
-use near_crypto::{PublicKey, PublicKeyHandle};
+use near_crypto::{MlDsa65PublicKeyHandle, PublicKey, PublicKeyHandle};
 use near_primitives_core::hash::hash;
 /// Reexport primitive types
 pub use near_primitives_core::types::*;
@@ -585,10 +585,10 @@ pub struct ApprovalStake {
 }
 
 pub mod validator_stake {
-    pub use super::ValidatorStakeV1;
+    pub use super::{ValidatorStakeV1, ValidatorStakeV2};
     use crate::types::ApprovalStake;
     use borsh::{BorshDeserialize, BorshSerialize};
-    use near_crypto::{KeyType, PublicKey};
+    use near_crypto::{KeyType, MlDsa65PublicKeyHandle, PublicKey};
     use near_primitives_core::types::{AccountId, Balance};
     use serde::Serialize;
 
@@ -599,6 +599,8 @@ pub mod validator_stake {
     #[repr(u8)]
     pub enum ValidatorStake {
         V1(ValidatorStakeV1) = 0,
+        /// A validator that also has a post-quantum key.
+        V2(ValidatorStakeV2) = 1,
         // Warning: if you're adding a new version, make sure that the borsh encoding of
         // any `ValidatorStake` cannot be equal to the borsh encoding of any `ValidatorStakeV1`.
         // See `EpochSyncProofEpochData::use_versioned_bp_hash_format` for an explanation.
@@ -667,6 +669,17 @@ pub mod validator_stake {
             Self::V1(ValidatorStakeV1 { account_id, public_key, stake })
         }
 
+        /// Creates a validator that also has a post-quantum key.
+        pub fn new_v2(
+            account_id: AccountId,
+            public_key: PublicKey,
+            pq_key_hash: MlDsa65PublicKeyHandle,
+            stake: Balance,
+        ) -> Self {
+            Self::V2(ValidatorStakeV2 { account_id, public_key, stake, pq_key_hash })
+        }
+
+        /// Creates a validator with an Ed25519 key only.
         pub fn new(account_id: AccountId, public_key: PublicKey, stake: Balance) -> Self {
             Self::new_v1(account_id, public_key, stake)
         }
@@ -675,9 +688,17 @@ pub mod validator_stake {
             Self::new_v1(account_id, PublicKey::empty(KeyType::ED25519), Balance::ZERO)
         }
 
+        /// Drops the post-quantum key hash, if any.
+        ///
+        /// Only for the legacy formats, which predate it.
         pub fn into_v1(self) -> ValidatorStakeV1 {
             match self {
                 Self::V1(v1) => v1,
+                Self::V2(v2) => ValidatorStakeV1 {
+                    account_id: v2.account_id,
+                    public_key: v2.public_key,
+                    stake: v2.stake,
+                },
             }
         }
 
@@ -685,6 +706,7 @@ pub mod validator_stake {
         pub fn account_and_stake(self) -> (AccountId, Balance) {
             match self {
                 Self::V1(v1) => (v1.account_id, v1.stake),
+                Self::V2(v2) => (v2.account_id, v2.stake),
             }
         }
 
@@ -692,6 +714,7 @@ pub mod validator_stake {
         pub fn destructure(self) -> (AccountId, PublicKey, Balance) {
             match self {
                 Self::V1(v1) => (v1.account_id, v1.public_key, v1.stake),
+                Self::V2(v2) => (v2.account_id, v2.public_key, v2.stake),
             }
         }
 
@@ -699,6 +722,7 @@ pub mod validator_stake {
         pub fn take_account_id(self) -> AccountId {
             match self {
                 Self::V1(v1) => v1.account_id,
+                Self::V2(v2) => v2.account_id,
             }
         }
 
@@ -706,6 +730,7 @@ pub mod validator_stake {
         pub fn account_id(&self) -> &AccountId {
             match self {
                 Self::V1(v1) => &v1.account_id,
+                Self::V2(v2) => &v2.account_id,
             }
         }
 
@@ -713,6 +738,7 @@ pub mod validator_stake {
         pub fn take_public_key(self) -> PublicKey {
             match self {
                 Self::V1(v1) => v1.public_key,
+                Self::V2(v2) => v2.public_key,
             }
         }
 
@@ -720,6 +746,16 @@ pub mod validator_stake {
         pub fn public_key(&self) -> &PublicKey {
             match self {
                 Self::V1(v1) => &v1.public_key,
+                Self::V2(v2) => &v2.public_key,
+            }
+        }
+
+        /// Hash of the validator's post-quantum key, if it has one.
+        #[inline]
+        pub fn pq_key_hash(&self) -> Option<&MlDsa65PublicKeyHandle> {
+            match self {
+                Self::V1(_) => None,
+                Self::V2(v2) => Some(&v2.pq_key_hash),
             }
         }
 
@@ -727,6 +763,7 @@ pub mod validator_stake {
         pub fn stake(&self) -> Balance {
             match self {
                 Self::V1(v1) => v1.stake,
+                Self::V2(v2) => v2.stake,
             }
         }
 
@@ -734,6 +771,7 @@ pub mod validator_stake {
         pub fn stake_mut(&mut self) -> &mut Balance {
             match self {
                 Self::V1(v1) => &mut v1.stake,
+                Self::V2(v2) => &mut v2.stake,
             }
         }
 
@@ -801,6 +839,21 @@ pub struct ValidatorStakeV1 {
     pub public_key: PublicKey,
     /// Stake / weight of the validator.
     pub stake: Balance,
+}
+
+/// Stores validator, its stake and the hash of its post-quantum key.
+///
+/// Must begin with an `AccountId`, see the warning in [`validator_stake::ValidatorStake`].
+#[derive(BorshSerialize, BorshDeserialize, serde::Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct ValidatorStakeV2 {
+    /// Account that stakes money.
+    pub account_id: AccountId,
+    /// Ed25519 public key of the proposed validator.
+    pub public_key: PublicKey,
+    /// Stake / weight of the validator.
+    pub stake: Balance,
+    /// Hash of the validator's ML-DSA-65 public key.
+    pub pq_key_hash: MlDsa65PublicKeyHandle,
 }
 
 pub mod chunk_extra {
@@ -1552,10 +1605,11 @@ mod tests {
         compute_chunk_execution_root,
     };
     use crate::bandwidth_scheduler::BandwidthRequests;
+    use crate::block::compute_bp_hash_from_validator_stakes;
     use crate::congestion_info::CongestionInfo;
     use crate::hash::CryptoHash;
     use crate::merkle::merklize;
-    use near_crypto::{KeyType, PublicKey};
+    use near_crypto::{KeyType, MlDsa65PublicKeyHandle, PublicKey};
     use near_primitives_core::types::{Balance, Gas, ShardId};
 
     fn execution_result(
@@ -1639,6 +1693,56 @@ mod tests {
             new_validator_stake(Balance::from_yoctonear(12))
                 .num_mandates(Balance::from_yoctonear(5)),
             2
+        );
+    }
+
+    fn hybrid_validator_stake(pq_key_hash: u8) -> ValidatorStake {
+        ValidatorStake::new_v2(
+            "test_account".parse().unwrap(),
+            PublicKey::empty(KeyType::ED25519),
+            MlDsa65PublicKeyHandle([pq_key_hash; 32]),
+            Balance::from_near(1),
+        )
+    }
+
+    /// V1 keeps its encoding. V2 has the tag 1 and the hash after the V1 fields.
+    #[test]
+    fn test_validator_stake_borsh_layout() {
+        let v1 = new_validator_stake(Balance::from_near(1));
+        let v2 = hybrid_validator_stake(7);
+        let v1_bytes = borsh::to_vec(&v1).unwrap();
+        let v2_bytes = borsh::to_vec(&v2).unwrap();
+
+        assert_eq!(v1_bytes[0], 0);
+        assert_eq!(v2_bytes[0], 1);
+        assert_eq!(v2_bytes[1..v1_bytes.len()], v1_bytes[1..]);
+        assert_eq!(v2_bytes[v1_bytes.len()..], [7; 32]);
+        assert_eq!(borsh::from_slice::<ValidatorStake>(&v1_bytes).unwrap(), v1);
+        assert_eq!(borsh::from_slice::<ValidatorStake>(&v2_bytes).unwrap(), v2);
+    }
+
+    #[test]
+    fn test_validator_stake_pq_key_hash() {
+        assert_eq!(new_validator_stake(Balance::from_near(1)).pq_key_hash(), None);
+
+        let mut v2 = hybrid_validator_stake(7);
+        assert_eq!(v2.pq_key_hash(), Some(&MlDsa65PublicKeyHandle([7; 32])));
+        // The other accessors see through the version.
+        assert_eq!(v2.account_id().as_str(), "test_account");
+        assert_eq!(v2.public_key(), &PublicKey::empty(KeyType::ED25519));
+        *v2.stake_mut() = Balance::from_near(3);
+        assert_eq!(v2.stake(), Balance::from_near(3));
+        assert_eq!(v2.clone().into_v1().stake, Balance::from_near(3));
+    }
+
+    /// The hash of the block producers covers the post-quantum key hashes.
+    #[test]
+    fn test_bp_hash_commits_to_pq_key_hash() {
+        let bp_hash = |stake| compute_bp_hash_from_validator_stakes(&vec![stake], true);
+        assert_ne!(bp_hash(hybrid_validator_stake(1)), bp_hash(hybrid_validator_stake(2)));
+        assert_ne!(
+            bp_hash(hybrid_validator_stake(1)),
+            bp_hash(new_validator_stake(Balance::from_near(1)))
         );
     }
 
