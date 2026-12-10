@@ -8,6 +8,7 @@ pub enum Error {
     InvalidChunkPartSize,
     TooManyChunkParts,
     InvalidChunkShardId,
+    TooManyBandwidthRequests,
     InvalidMerkleProof,
     InvalidChunkSignature,
     InvalidChunkHeader,

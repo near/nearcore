@@ -113,6 +113,7 @@ use near_network::types::{
 };
 use near_network::types::{NetworkRequests, PeerManagerMessageRequest};
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
+use near_primitives::bandwidth_scheduler::BandwidthRequests;
 use near_primitives::block::Tip;
 use near_primitives::errors::EpochError;
 use near_primitives::hash::CryptoHash;
@@ -121,6 +122,7 @@ use near_primitives::receipt::Receipt;
 use near_primitives::reed_solomon::{
     reed_solomon_decode, reed_solomon_encode, reed_solomon_part_length,
 };
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::sharding::{
     ChunkHash, EncodedShardChunk, EncodedShardChunkBody, PartialEncodedChunk,
     PartialEncodedChunkPart, PartialEncodedChunkV2, ShardChunk, ShardChunkHeader,
@@ -1516,6 +1518,8 @@ impl ShardsManagerActor {
 
         self.verify_chunk_shard_id(header, epoch_id).map_err(err_mapper)?;
         self.verify_chunk_protocol_version(header, epoch_id).map_err(err_mapper)?;
+        // Does not depend on the epoch, so it is not mapped to a retry.
+        Self::verify_chunk_bandwidth_requests(header)?;
 
         let protocol_version = self
             .epoch_manager
@@ -1599,6 +1603,7 @@ impl ShardsManagerActor {
 
         self.verify_chunk_shard_id(header, epoch_id)?;
         self.verify_chunk_protocol_version(header, epoch_id)?;
+        Self::verify_chunk_bandwidth_requests(header)?;
 
         Ok(())
     }
@@ -1622,6 +1627,18 @@ impl ShardsManagerActor {
     ) -> Result<(), Error> {
         let protocol_version = self.epoch_manager.get_epoch_protocol_version(&epoch_id)?;
         header.validate_version(protocol_version).map_err(|_| Error::InvalidChunkHeader)
+    }
+
+    /// Rejects more requests than `MAX_SUPPORTED_SHARDS`, not the epoch's shard count:
+    /// missing chunks and resharding carry requests over from earlier layouts.
+    fn verify_chunk_bandwidth_requests(header: &ShardChunkHeader) -> Result<(), Error> {
+        let Some(BandwidthRequests::V1(bandwidth_requests)) = header.bandwidth_requests() else {
+            return Ok(());
+        };
+        if bandwidth_requests.requests.len() > MAX_SUPPORTED_SHARDS {
+            return Err(Error::TooManyBandwidthRequests);
+        }
+        Ok(())
     }
 
     /// Inserts the header if it is not already known, and process the forwarded chunk parts cached
