@@ -10,6 +10,10 @@ use std::println;
 use std::sync::Arc;
 use strum::IntoEnumIterator;
 
+/// All sizes reported by this command are logical bytes: the lengths of the
+/// raw keys and values returned by the RocksDB iterator. They are not on-disk
+/// bytes, so compression, SST and index overhead, the WAL and data not yet
+/// compacted away are not reflected.
 #[derive(Parser)]
 pub(crate) struct AnalyzeDataSizeDistributionCommand {
     /// If specified only this column will be analyzed
@@ -20,7 +24,8 @@ pub(crate) struct AnalyzeDataSizeDistributionCommand {
     #[arg(short, long, default_value_t = 100)]
     top_k: usize,
 
-    /// Emit a machine-readable JSON report instead of text.
+    /// Emit a machine-readable JSON report instead of text. `key_bytes` and
+    /// `value_bytes` are logical bytes, not on-disk bytes.
     #[arg(long)]
     json: bool,
 }
@@ -28,7 +33,9 @@ pub(crate) struct AnalyzeDataSizeDistributionCommand {
 #[derive(Clone)]
 struct ColumnFamilyCountAndSize {
     number_of_pairs: usize,
+    /// Sum of logical key lengths in bytes.
     size: usize,
+    /// Sum of logical value lengths in bytes.
     value_size: usize,
 }
 
@@ -62,19 +69,24 @@ impl DataSizeDistribution {
 
     fn json_report(&self, top_k: usize, selected_column: Option<&str>) -> serde_json::Value {
         let histogram = |sizes: &[(usize, usize)]| {
-            sizes.iter().take(top_k).map(|(size, count)| {
-                serde_json::json!({"size_bytes": size, "count": count})
-            }).collect::<Vec<_>>()
+            sizes
+                .iter()
+                .take(top_k)
+                .map(|(size, count)| serde_json::json!({"size_bytes": size, "count": count}))
+                .collect::<Vec<_>>()
         };
         let bytes = |sizes: &[(usize, usize)]| {
             sizes.iter().map(|(size, count)| size * count).sum::<usize>()
         };
         let mut columns = self.column_families_data.iter().collect::<Vec<_>>();
         columns.sort_by(|a, b| a.0.cmp(&b.0));
-        let columns = columns.into_iter().map(|(name, stats)| {
-            serde_json::json!({"column": name, "pairs": stats.number_of_pairs,
+        let columns = columns
+            .into_iter()
+            .map(|(name, stats)| {
+                serde_json::json!({"column": name, "pairs": stats.number_of_pairs,
                 "key_bytes": stats.size, "value_bytes": stats.value_size})
-        }).collect::<Vec<_>>();
+            })
+            .collect::<Vec<_>>();
         serde_json::json!({
             "schema_version": 1,
             "selected_column": selected_column,
@@ -220,7 +232,12 @@ impl AnalyzeDataSizeDistributionCommand {
         let column_families = get_column_families(&self.column)?;
         let results = read_all_pairs(&db, &column_families);
         if self.json {
-            println!("{}", serde_json::to_string_pretty(&results.json_report(self.top_k, self.column.as_deref()))?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &results.json_report(self.top_k, self.column.as_deref())
+                )?
+            );
         } else {
             results.print_results(self.top_k);
         }
@@ -250,12 +267,14 @@ mod json_tests {
             vec![(2, 2), (3, 1)],
             vec![(5, 2), (7, 1)],
             vec![
-                ("Zeta".to_string(), ColumnFamilyCountAndSize {
-                    number_of_pairs: 1, size: 3, value_size: 7,
-                }),
-                ("Alpha".to_string(), ColumnFamilyCountAndSize {
-                    number_of_pairs: 2, size: 4, value_size: 10,
-                }),
+                (
+                    "Zeta".to_string(),
+                    ColumnFamilyCountAndSize { number_of_pairs: 1, size: 3, value_size: 7 },
+                ),
+                (
+                    "Alpha".to_string(),
+                    ColumnFamilyCountAndSize { number_of_pairs: 2, size: 4, value_size: 10 },
+                ),
             ],
         );
         let report = distribution.json_report(1, None);

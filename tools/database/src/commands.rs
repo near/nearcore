@@ -29,7 +29,8 @@ pub struct DatabaseCommand {
 #[derive(Parser)]
 #[clap(subcommand_required = true, arg_required_else_help = true)]
 enum SubCommand {
-    /// Analyze data size distribution in RocksDB
+    /// Analyze the distribution of logical (uncompressed) key and value sizes
+    /// in RocksDB. Does not measure on-disk size.
     AnalyzeDataSizeDistribution(AnalyzeDataSizeDistributionCommand),
 
     /// Analyze gas usage in a chosen sequence of blocks
