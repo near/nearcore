@@ -60,7 +60,6 @@ fn test_hint_fallback_resolves_tx_origin() {
 /// Under spice the cross-shard tx outcome lands on a different block than the
 /// receipt's hint height, so the scan misses.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_height_only_resolves_all_shards() {
     init_test_logger();
     let sender_account = create_account_id("account0");
@@ -109,7 +108,6 @@ fn test_hint_height_only_resolves_all_shards() {
 /// standard model, so the computed hint coords don't match the outcome rows the
 /// scan inspects.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_fallback_resolves_through_refund_chain() {
     init_test_logger();
     let user_account = create_account_id("account0");
@@ -174,7 +172,6 @@ fn test_hint_fallback_resolves_through_refund_chain() {
 /// than the standard model, so the hint coords don't line up with the outcome
 /// rows the resolver scans.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_cross_shard_walk_resolves_via_predecessor_shard() {
     init_test_logger();
     let sender_account = create_account_id("account0");
@@ -553,7 +550,6 @@ fn test_hint_stale_then_column_miss_returns_unknown() {
 /// in same `apply()` call as emitting tx → both outcomes share a block.
 /// Locks anchor-inclusion invariant at integration layer.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_ancestor_includes_anchor() {
     init_test_logger();
     let user_account = create_account_id("account0");
@@ -728,7 +724,6 @@ fn test_hint_window_config_override() {
 /// producing tx, walk would terminate `UnknownReceipt`. Pins load-bearing
 /// claim so future restructure preserving same coverage keeps passing.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_ancestor_gap_band() {
     init_test_logger();
     let sender_account = create_account_id("account0");

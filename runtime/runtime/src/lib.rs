@@ -486,6 +486,9 @@ pub struct ApplyResult {
     pub state_changes: Vec<RawStateChangesWithTrieKey>,
     pub stats: ChunkApplyStatsV1,
     pub processed_receipts: Vec<ProcessedReceipt>,
+    /// The incoming receipts the chunk processed, in order. Incoming receipts it delayed are not
+    /// here; they appear in `processed_receipts` as `Delayed` once processed.
+    pub processed_incoming_receipts: Vec<Receipt>,
     pub processed_yield_timeouts: Vec<PromiseYieldTimeout>,
     pub proof: Option<PartialStorage>,
     pub delayed_receipts_count: u64,
@@ -3036,20 +3039,22 @@ impl Runtime {
                     }
                 }
 
-                if matches!(
-                    self.process_receipt_and_instant_receipts(
-                        receipt,
-                        &mut processing_state,
-                        receipt_sink,
-                        validator_proposals,
-                    )?,
-                    ProcessingResult::Deferred
-                ) {
-                    processing_state.delayed_receipts.push(
-                        &mut processing_state.state_update,
-                        receipt,
-                        &processing_state.apply_state,
-                    )?;
+                match self.process_receipt_and_instant_receipts(
+                    receipt,
+                    &mut processing_state,
+                    receipt_sink,
+                    validator_proposals,
+                )? {
+                    ProcessingResult::Processed(()) => {
+                        processing_state.processed_incoming_receipts.push(receipt.clone());
+                    }
+                    ProcessingResult::Deferred => {
+                        processing_state.delayed_receipts.push(
+                            &mut processing_state.state_update,
+                            receipt,
+                            &processing_state.apply_state,
+                        )?;
+                    }
                 }
             }
         }
@@ -3201,6 +3206,7 @@ impl Runtime {
             delayed_receipts: pending_delayed_receipts,
             prefetcher,
             processed_receipts,
+            processed_incoming_receipts,
             receipt_to_tx,
             external_calls,
             ..
@@ -3352,6 +3358,7 @@ impl Runtime {
             state_changes,
             stats,
             processed_receipts,
+            processed_incoming_receipts,
             processed_yield_timeouts,
             proof,
             delayed_receipts_count,
@@ -3626,6 +3633,7 @@ fn missing_chunk_apply_result(
         stats: processing_state.stats,
         cold_contract_bytes: 0,
         processed_receipts: vec![],
+        processed_incoming_receipts: vec![],
         processed_yield_timeouts: vec![],
         proof,
         delayed_receipts_count: delayed_receipts.upper_bound_len(),
@@ -3854,6 +3862,7 @@ impl<'a> ApplyProcessingState<'a> {
             incoming_receipts,
             delayed_receipts,
             processed_receipts: Vec::new(),
+            processed_incoming_receipts: Vec::new(),
             receipt_to_tx: Vec::new(),
             external_calls: Vec::new(),
             executed_receipt_ids: HashSet::new(),
@@ -3881,6 +3890,8 @@ struct ApplyProcessingReceiptState<'a> {
     delayed_receipts: DelayedReceiptQueueWrapper<'a>,
     pipeline_manager: pipelining::ReceiptPreparationPipeline,
     processed_receipts: Vec<ProcessedReceipt>,
+    /// The incoming receipts processed so far, see `ApplyResult::processed_incoming_receipts`.
+    processed_incoming_receipts: Vec<Receipt>,
     receipt_to_tx: Vec<(CryptoHash, ReceiptToTxInfo)>,
     /// Each external call that the chunk included.
     external_calls: Vec<ExternalCallInclusion>,

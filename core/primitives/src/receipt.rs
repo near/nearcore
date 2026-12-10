@@ -1556,6 +1556,8 @@ pub enum ReceiptSource {
     /// receipts, PromiseResume, cross-shard receipts on a source-only node,
     /// GlobalContractDistribution receipts).
     ReceiptToTxGc = 3,
+    /// A receipt from the chunk's incoming receipts. Recorded only for spice blocks.
+    Incoming = 4,
 }
 
 impl ReceiptSource {
@@ -1563,7 +1565,10 @@ impl ReceiptSource {
     /// rather than an index entry to garbage-collect.
     pub fn has_receipt_body(&self) -> bool {
         match self {
-            ReceiptSource::Local | ReceiptSource::Delayed | ReceiptSource::Instant => true,
+            ReceiptSource::Local
+            | ReceiptSource::Delayed
+            | ReceiptSource::Instant
+            | ReceiptSource::Incoming => true,
             ReceiptSource::ReceiptToTxGc => false,
         }
     }
