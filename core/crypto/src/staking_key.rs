@@ -216,6 +216,25 @@ mod tests {
         }
     }
 
+    /// A real SECP256K1 key is a point of the curve and is unsupported, a hybrid key is not.
+    #[test]
+    fn test_real_secp256k1_key_is_not_hybrid() {
+        for i in 0..50 {
+            let real = SecretKey::from_seed(KeyType::SECP256K1, &format!("real-{i}")).public_key();
+            let key = StakingKey::from(real.clone());
+            assert_eq!(key, StakingKey::Unsupported(real.clone()));
+            assert_eq!(PublicKey::from(key), real);
+
+            let PublicKey::ED25519(ed25519) =
+                SecretKey::from_seed(KeyType::ED25519, &format!("ed-{i}")).public_key()
+            else {
+                unreachable!()
+            };
+            let hybrid = StakingKey::Hybrid { ed25519, pq_hash: MlDsa65PublicKeyHandle([i; 32]) };
+            assert_eq!(StakingKey::from(hybrid.to_public_key()), hybrid);
+        }
+    }
+
     #[test]
     fn test_accessors() {
         assert_eq!(hybrid().ed25519(), Some(&ed25519()));

@@ -636,7 +636,8 @@ mod tests {
     use super::*;
     use itertools::Itertools;
     use near_crypto::{
-        KeyType, MlDsa65PublicKeyHandle, PublicKey, PublicKeyHandle, SecretKey, Signature,
+        ED25519PublicKey, KeyType, MlDsa65PublicKeyHandle, PublicKey, PublicKeyHandle, SecretKey,
+        Signature,
     };
     use near_parameters::RuntimeConfigStore;
     use near_primitives::account::{AccessKey, AccessKeyPermission, FunctionCallPermission};
@@ -1073,6 +1074,26 @@ mod tests {
         let key = hybrid_staking_key(valid_staking_key()).to_public_key();
         let enabled_from = ProtocolFeature::PostQuantumCheckpoints.protocol_version();
         validate_stake(key, enabled_from).expect("valid action");
+    }
+
+    /// About 1 in 16 real SECP256K1 keys have a first half that is a valid Ed25519 key, so only
+    /// the curve check keeps them from passing as hybrid keys.
+    #[test]
+    fn test_validate_action_stake_real_secp256k1_key_is_invalid() {
+        let enabled_from = ProtocolFeature::PostQuantumCheckpoints.protocol_version();
+        (0..)
+            .map(|i| SecretKey::from_seed(KeyType::SECP256K1, &format!("real-{i}")).public_key())
+            .filter(|key| {
+                let first_half = key.key_data()[..32].try_into().unwrap();
+                is_valid_ed25519_staking_key(&ED25519PublicKey(first_half))
+            })
+            .take(3)
+            .for_each(|key| {
+                assert_eq!(
+                    validate_stake(key.clone(), enabled_from).expect_err("Expected an error"),
+                    ActionsValidationError::UnsuitableStakingKey { public_key: key.into() },
+                );
+            });
     }
 
     #[test]
