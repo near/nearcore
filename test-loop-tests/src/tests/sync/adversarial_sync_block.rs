@@ -94,7 +94,7 @@ fn test_forged_sync_block_body_is_rejected() {
 
     let victim_handle = env.node_datas[victim_idx].client_sender.actor_handle();
     let callback_handle = victim_handle.clone();
-    env.test_loop.set_every_event_callback(move |data| {
+    env.test_loop.add_after_event_hook(move |data| {
         let client = &data.get(&callback_handle).client;
         if let SyncStatus::StateSync(status) = &client.sync_handler.sync_status {
             *sync_hash_cell.lock() = Some(status.sync_hash);

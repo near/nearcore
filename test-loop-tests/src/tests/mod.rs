@@ -6,6 +6,7 @@ mod block_challenges;
 #[cfg(feature = "test_features")]
 mod block_chunk_signature;
 mod block_header_v7_before_spice;
+mod block_observers;
 mod bug_repro;
 mod cache_warming;
 mod catching_up;

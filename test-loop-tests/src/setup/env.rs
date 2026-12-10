@@ -1,3 +1,4 @@
+use super::block_observer::{BlockObservers, BlockSource, ObservedBlock};
 use super::builder::NodeStateBuilder;
 use super::drop_condition::{AddedDropCondition, DropCondition};
 use super::network_rules::{RuleHandle, TestLoopNodeNetwork};
@@ -14,6 +15,7 @@ use near_store::adapter::StoreAdapter;
 use near_store::archive::cloud_storage::CloudStorage;
 use near_store::db::ColdDB;
 use near_store::test_utils::TestNodeStorage;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -21,6 +23,7 @@ pub struct TestLoopEnv {
     pub test_loop: TestLoopV2,
     pub node_datas: Vec<NodeExecutionData>,
     pub shared_state: SharedState,
+    pub(crate) block_observers: BlockObservers,
 }
 
 impl TestLoopEnv {
@@ -96,7 +99,7 @@ impl TestLoopEnv {
     /// manager actor of the stopped node but this would not be processed.
     pub fn kill_node(&self, identifier: &str) -> NodeSetupState {
         // Make test_loop ignore all events from this node.
-        self.test_loop.event_denylist().lock().push(identifier.to_string());
+        self.test_loop.data.denylist().lock().insert(identifier.to_string());
 
         // Build node_state
         let node_data = self
@@ -223,8 +226,8 @@ impl TestLoopEnv {
     pub fn live_nodes(&self) -> impl Iterator<Item = TestLoopNode<'_>> {
         self.node_datas
             .iter()
-            .filter(|node_data| !self.test_loop.is_denylisted(&node_data.identifier))
             .map(|node_data| TestLoopNode { data: &self.test_loop.data, node_data })
+            .filter(|node| node.is_live())
     }
 
     pub fn node_mut(&mut self, idx: usize) -> TestLoopNodeMut<'_> {
@@ -263,7 +266,28 @@ impl TestLoopEnv {
     }
 
     pub fn node_runner(&mut self, idx: usize) -> NodeRunner<'_> {
-        NodeRunner { test_loop: &mut self.test_loop, node_data: &self.node_datas[idx] }
+        NodeRunner {
+            test_loop: &mut self.test_loop,
+            node_data: &self.node_datas[idx],
+            node_datas: &self.node_datas,
+            block_observers: &mut self.block_observers,
+        }
+    }
+
+    /// Adds `observer`, called once per new head height of `source` while a `NodeRunner` runs the
+    /// test loop. Direct `test_loop.run_*` calls do not call observers.
+    pub fn on_each_block(
+        &mut self,
+        source: BlockSource,
+        observer: impl FnMut(&ObservedBlock<'_>) -> ControlFlow<()> + 'static,
+    ) {
+        if let BlockSource::Node(identifier) = &source {
+            assert!(
+                self.node_datas.iter().any(|node_data| &node_data.identifier == identifier),
+                "no node with identifier {identifier}"
+            );
+        }
+        self.block_observers.add(source, Box::new(observer));
     }
 
     pub fn runner_for_account(&mut self, account_id: &AccountId) -> NodeRunner<'_> {

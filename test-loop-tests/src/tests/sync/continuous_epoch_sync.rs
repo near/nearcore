@@ -1,3 +1,4 @@
+use super::util::track_sync_status;
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::utils::certification::assert_certification_kept_up;
@@ -13,8 +14,6 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::types::AccountId;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::epoch_store::EpochStoreAdapter;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 // Test that epoch sync proof is correctly updated after each epoch.
 // Validate the updated proof against derive_epoch_sync_proof_from_last_block.
@@ -165,27 +164,15 @@ fn test_epoch_sync_bootstrap_fresh_node() {
     let fresh_node_idx = env.add_node(identifier, node_state);
 
     // Track sync status transitions on the fresh node.
-    let new_node = env.node_datas[fresh_node_idx].client_sender.actor_handle();
-    let sync_status_history = Rc::new(RefCell::new(Vec::new()));
-    {
-        let sync_status_history = sync_status_history.clone();
-        env.test_loop.set_every_event_callback(move |test_loop_data| {
-            let client = &test_loop_data.get(&new_node).client;
-            let sync_status = client.sync_handler.sync_status.as_variant_name();
-            let mut history = sync_status_history.borrow_mut();
-            if history.last().map(|s| s as &str) != Some(sync_status) {
-                history.push(sync_status.to_string());
-            }
-        });
-    }
+    let sync_status_history =
+        track_sync_status(&mut env.test_loop, &env.node_datas, fresh_node_idx);
 
     // Run until the fresh node catches up to node 0's head height.
     env.node_runner(fresh_node_idx).run_until_head_height(target_height);
 
     // Run 2 more epochs to verify continued normal operation.
-    for _ in 0..2 {
-        env.node_runner(fresh_node_idx).run_until_new_epoch();
-    }
+    env.node_runner(fresh_node_idx).run_until_new_epoch();
+    env.node_runner(fresh_node_idx).run_until_new_epoch();
 
     assert_eq!(
         sync_status_history.borrow().as_slice(),
