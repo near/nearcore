@@ -235,7 +235,7 @@ if want_async:
 ```
 
 See
-[rpc_tx_forwarding.py](https://github.com/near/nearcore/blob/master/pytest/tests/sanity/rpc_tx_forwarding.py)
+[catchup_flat_storage_deletions.py](https://github.com/near/nearcore/blob/master/pytest/tests/sanity/catchup_flat_storage_deletions.py)
 for an example of signing and submitting a transaction.
 
 ## Adversarial behavior

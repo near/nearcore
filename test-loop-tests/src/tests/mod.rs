@@ -82,6 +82,7 @@ mod resharding_cold_storage;
 mod resharding_missing_chunks;
 mod resharding_v3;
 mod resharding_validator_proposals;
+mod rpc_tx;
 mod sha3;
 mod shadow_validator_tracking;
 mod sharded_rpc;
