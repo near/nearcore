@@ -6,6 +6,8 @@
 
 ### Non-protocol Changes
 
+* Fix the offline database size distribution command to handle empty columns and calculate the median over all size buckets, independently of the display limit. ([#17068](https://github.com/near/nearcore/issues/17068), [#17069](https://github.com/near/nearcore/issues/17069))
+
 * All state request server threads share one throttle window, which admits `state_requests_per_throttle_period` times `state_request_server_threads` requests (120 per 30 seconds by default).
 * Global contract code RPC queries now use the first shard for which the local node has state at the queried block, instead of always using the epoch's first shard, avoiding spurious `UNAVAILABLE_SHARD` errors on nodes that track only a subset of shards. ([#17051](https://github.com/near/nearcore/pull/17051))
 * Raised the minimum supported Rust version to 1.100.0. Building `nearcore` from source now requires a Rust 1.100.0 toolchain.
