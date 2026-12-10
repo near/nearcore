@@ -1,6 +1,6 @@
 name: CI
 
-#cspell:ignore choco endgroup etime ppid
+#cspell:ignore endgroup etime ppid
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -472,15 +472,10 @@ jobs:
         shell: bash
         run: |
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE:0:2}\\t" >> $GITHUB_ENV
-      # The windows-2025-vs2026 image from 2026-12-07 has no `unzip`, which
-      # install-action needs to extract `just` on Windows.
-      # TODO: remove once the image ships `unzip` or install-action stops needing it.
-      - if: steps.run-job.outcome == 'success' && runner.os == 'Windows'
-        run: choco install unzip --no-progress -y
-      - uses: taiki-e/install-action@e797ba6a25dbd8669057e123b02812e16138589e
+      # install-action needs `unzip` on Windows, which the windows-2025-vs2026 image
+      # from 2026-12-07 does not have. setup-just extracts the archive itself.
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
         if: steps.run-job.outcome == 'success'
-        with:
-          tool: just
       - if: steps.run-job.outcome == 'success'
         run: just check-publishable-separately
       - if: steps.run-job.outcome == 'success'
