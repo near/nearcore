@@ -7969,6 +7969,10 @@
         ],
         "title": "MissingTrieValueContext"
       },
+      "MlDsa65PublicKeyHandle": {
+        "title": "MlDsa65PublicKeyHandle",
+        "type": "string"
+      },
       "MutableConfigValue": {
         "title": "MutableConfigValue",
         "type": "string"
@@ -14261,6 +14265,24 @@
             ],
             "title": "V1",
             "type": "object"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ValidatorStakeViewV2"
+              }
+            ],
+            "properties": {
+              "validator_stake_struct_version": {
+                "const": "V2",
+                "type": "string"
+              }
+            },
+            "required": [
+              "validator_stake_struct_version"
+            ],
+            "title": "V2",
+            "type": "object"
           }
         ],
         "title": "ValidatorStakeView"
@@ -14283,6 +14305,35 @@
           "stake"
         ],
         "title": "ValidatorStakeViewV1",
+        "type": "object"
+      },
+      "ValidatorStakeViewV2": {
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/AccountId"
+          },
+          "pq_key_hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MlDsa65PublicKeyHandle"
+              }
+            ],
+            "description": "Hash of the validator's ML-DSA-65 public key."
+          },
+          "public_key": {
+            "$ref": "#/components/schemas/PublicKey"
+          },
+          "stake": {
+            "$ref": "#/components/schemas/NearToken"
+          }
+        },
+        "required": [
+          "account_id",
+          "public_key",
+          "stake",
+          "pq_key_hash"
+        ],
+        "title": "ValidatorStakeViewV2",
         "type": "object"
       },
       "ValidatorStakeViews": {

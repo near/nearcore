@@ -1,12 +1,15 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
-use crate::utils::account::create_account_id;
+use crate::utils::account::{create_account_id, create_validator_ids};
 use crate::utils::setups::derive_new_epoch_config_from_boundary;
 use near_async::messaging::Handler;
 use near_async::time::Duration;
-use near_chain_configs::test_genesis::TestEpochConfigBuilder;
+use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
+use near_chain_configs::test_utils::{TESTING_INIT_BALANCE, TESTING_INIT_STAKE};
 use near_client::{GetBlockProof, GetExecutionOutcome, GetNextLightClientBlock};
+use near_crypto::{KeyType, PublicKey, StakingKey};
 use near_o11y::testonly::init_test_logger;
+use near_primitives::action::Action;
 use near_primitives::block_header::{
     Approval, ApprovalInner, compute_bp_hash_from_validator_stakes,
 };
@@ -16,11 +19,14 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::{
     combine_hash, compute_root_from_path_and_item, verify_hash, verify_path,
 };
+use near_primitives::num_rational::Rational32;
 use near_primitives::shard_layout::ShardLayout;
+use near_primitives::test_utils::create_test_signer;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::validator_stake::ValidatorStake;
-use near_primitives::types::{AccountId, Balance, TransactionOrReceiptId};
-use near_primitives::version::PROTOCOL_VERSION;
+use near_primitives::types::{AccountId, AccountInfo, Balance, TransactionOrReceiptId};
+use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
+use near_primitives::views::validator_stake_view::ValidatorStakeView;
 use near_primitives::views::{LightClientBlockLiteView, LightClientBlockView};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -38,11 +44,13 @@ fn light_client_block_hash(block: &LightClientBlockView) -> CryptoHash {
 /// an external light client would: recompute the block hash, verify each approval signature against
 /// the block producers of the block's epoch, check the >2/3 stake threshold, and on an epoch change
 /// verify the next block producers hash. `block_producers` maps an epoch id to its ordered block
-/// producers and is updated as new epochs are encountered.
+/// producers and is updated as new epochs are encountered. `producers_may_change` says whether the
+/// block producer set can differ between epochs.
 fn validate_light_client_block(
     last_known_block: &LightClientBlockView,
     new_block: &LightClientBlockView,
     block_producers: &mut HashMap<CryptoHash, Vec<ValidatorStake>>,
+    producers_may_change: bool,
 ) {
     let new_block_hash = light_client_block_hash(new_block);
     let next_block_hash = combine_hash(&new_block.next_block_inner_hash, &new_block_hash);
@@ -54,7 +62,14 @@ fn validate_light_client_block(
     );
 
     let epoch_block_producers = &block_producers[&new_block.inner_lite.epoch_id];
-    assert_eq!(new_block.approvals_after_next.len(), epoch_block_producers.len());
+    let num_approvals = new_block.approvals_after_next.len();
+    if producers_may_change {
+        // Near the end of an epoch the approvers also include the next epoch's new block
+        // producers, listed after this epoch's ones.
+        assert!(num_approvals >= epoch_block_producers.len());
+    } else {
+        assert_eq!(num_approvals, epoch_block_producers.len());
+    }
 
     let approval_message = Approval::get_data_for_sig(
         &ApprovalInner::Endorsement(next_block_hash),
@@ -127,9 +142,12 @@ fn test_next_light_client_block() {
                 break;
             };
             match &last_known_block {
-                Some(last_known_block) => {
-                    validate_light_client_block(last_known_block, &block, &mut block_producers)
-                }
+                Some(last_known_block) => validate_light_client_block(
+                    last_known_block,
+                    &block,
+                    &mut block_producers,
+                    false,
+                ),
                 None => {
                     let next_bps = block.next_bps.clone().expect("first block must carry next_bps");
                     let next_stakes = next_bps.into_iter().map(Into::into).collect();
@@ -177,6 +195,91 @@ fn test_next_light_client_block() {
         "light client walk stopped {} blocks below the final head: {steps:?}",
         final_head_height - last_step_height,
     );
+}
+
+/// A validator that stakes a hybrid key becomes a block producer. A light client must still
+/// recompute `next_bp_hash` from `next_bps`, which now carry the hash of the post-quantum key.
+#[test]
+fn test_next_light_client_block_with_hybrid_block_producer() {
+    init_test_logger();
+    if !ProtocolFeature::PostQuantumCheckpoints.enabled(PROTOCOL_VERSION) {
+        tracing::info!("skipping the test, PostQuantumCheckpoints is not enabled in this build");
+        return;
+    }
+
+    let epoch_length = 5;
+    let accounts = create_validator_ids(4);
+    let staker = &accounts[3];
+    let PublicKey::ED25519(ed25519) = create_test_signer(staker.as_str()).public_key() else {
+        panic!("not an Ed25519 key")
+    };
+    let PublicKey::MLDSA65(pq_key) = PublicKey::from_seed(KeyType::MLDSA65, "pq-validator") else {
+        panic!("not an ML-DSA-65 key")
+    };
+    let hybrid_key = StakingKey::Hybrid { ed25519, pq_hash: pq_key.to_public_key_handle() };
+
+    let validators: Vec<AccountInfo> = accounts[..3]
+        .iter()
+        .map(|account| AccountInfo {
+            account_id: account.clone(),
+            public_key: create_test_signer(account.as_str()).public_key(),
+            amount: TESTING_INIT_STAKE,
+        })
+        .collect();
+    let mut env = TestLoopBuilder::new()
+        .validators_spec(ValidatorsSpec::raw(validators, 4, 4, 4))
+        .add_non_validator_client(staker)
+        .add_user_account(staker, TESTING_INIT_BALANCE)
+        .enable_rpc()
+        .epoch_length(epoch_length)
+        .gc_num_epochs_to_keep(100)
+        .max_inflation_rate(Rational32::new(0, 1))
+        .track_all_shards()
+        .build();
+
+    let start_hash = env.rpc_node().head().last_block_hash;
+    let stake_tx = env.node(0).tx_from_actions(
+        staker,
+        staker,
+        vec![Action::stake(TESTING_INIT_STAKE, hybrid_key)],
+    );
+    env.node_runner(0).run_tx(stake_tx, Duration::seconds(10));
+    env.rpc_runner().run_until_head_height(8 * epoch_length);
+
+    // Walk the light client blocks like in `test_next_light_client_block`.
+    let mut block_producers: HashMap<CryptoHash, Vec<ValidatorStake>> = HashMap::new();
+    let mut last_known_block: Option<LightClientBlockView> = None;
+    let mut last_block_hash = start_hash;
+    let mut validated_blocks = 0;
+    let mut hybrid_block_producers = 0;
+    let mut rpc = env.rpc_node_mut();
+    let view_client = rpc.view_client_actor();
+    while let Some(block) = view_client.handle(GetNextLightClientBlock { last_block_hash }).unwrap()
+    {
+        hybrid_block_producers += block
+            .next_bps
+            .iter()
+            .flatten()
+            .filter(|bp| matches!(bp, ValidatorStakeView::V2(_)))
+            .count();
+        match &last_known_block {
+            Some(last_known_block) => {
+                validate_light_client_block(last_known_block, &block, &mut block_producers, true);
+                validated_blocks += 1;
+            }
+            None => {
+                let next_bps = block.next_bps.clone().expect("first block must carry next_bps");
+                let next_stakes = next_bps.into_iter().map(Into::into).collect();
+                block_producers.insert(block.inner_lite.next_epoch_id, next_stakes);
+            }
+        }
+        last_block_hash = light_client_block_hash(&block);
+        last_known_block = Some(LightClientBlockView::clone(&block));
+        assert!(validated_blocks < 100, "light client walk did not terminate");
+    }
+
+    assert!(validated_blocks >= 3, "expected to cross several epochs, got {validated_blocks}");
+    assert!(hybrid_block_producers > 0, "no light client block listed the hybrid block producer");
 }
 
 /// The light client block tracks the last *final* block, so for a fixed last-known block it stays

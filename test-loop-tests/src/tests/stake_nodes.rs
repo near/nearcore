@@ -3,6 +3,7 @@ use crate::setup::env::TestLoopEnv;
 use crate::utils::account::{
     create_account_id, create_validator_ids, create_validators_spec, validators_spec_clients,
 };
+use crate::utils::node::TestLoopNode;
 use crate::utils::transactions::get_shared_block_hash;
 use crate::utils::validators::get_epoch_all_validators_sorted;
 use itertools::Itertools;
@@ -12,7 +13,7 @@ use near_chain_configs::TrackedShardsConfig;
 use near_chain_configs::test_genesis::ValidatorsSpec;
 use near_chain_configs::test_utils::{TESTING_INIT_BALANCE, TESTING_INIT_STAKE};
 use near_client::{GetStateChanges, GetValidatorInfo, Query};
-use near_crypto::{KeyType, PublicKey, StakingKey};
+use near_crypto::{KeyType, MlDsa65PublicKeyHandle, PublicKey, StakingKey};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::action::Action;
 use near_primitives::gas::Gas;
@@ -319,7 +320,8 @@ fn test_staking_with_hybrid_key() {
     let PublicKey::MLDSA65(pq_key) = PublicKey::from_seed(KeyType::MLDSA65, "pq-validator") else {
         panic!("not an ML-DSA-65 key")
     };
-    let hybrid_key = StakingKey::Hybrid { ed25519, pq_hash: pq_key.to_public_key_handle() };
+    let pq_key_hash = pq_key.to_public_key_handle();
+    let hybrid_key = StakingKey::Hybrid { ed25519, pq_hash: pq_key_hash };
 
     let validators: Vec<AccountInfo> = accounts[..2]
         .iter()
@@ -352,11 +354,30 @@ fn test_staking_with_hybrid_key() {
     );
     assert_eq!(env.node(0).view_account_query(&accounts[2]).unwrap().locked, TESTING_INIT_STAKE);
 
-    let client = env.node(0).client();
-    let epoch_id = client.chain.head().unwrap().epoch_id;
-    let validators = client.epoch_manager.get_epoch_all_validators(&epoch_id).unwrap();
-    let validator = validators.iter().find(|v| v.account_id() == &accounts[2]).unwrap();
-    assert_eq!(validator.public_key(), &validator_key);
+    // The new validator keeps its hash, the others have none.
+    let check_pq_key_hashes = |node: &TestLoopNode<'_>| {
+        let client = node.client();
+        let epoch_id = client.chain.head().unwrap().epoch_id;
+        let validators = client.epoch_manager.get_epoch_all_validators(&epoch_id).unwrap();
+        let hashes: HashMap<_, _> =
+            validators.iter().map(|v| (v.account_id().clone(), v.pq_key_hash())).collect();
+        let expected: HashMap<_, _> = accounts
+            .iter()
+            .map(|a| (a.clone(), (a == &accounts[2]).then_some(&pq_key_hash)))
+            .collect();
+        assert_eq!(hashes, expected);
+        let validator = validators.iter().find(|v| v.account_id() == &accounts[2]).unwrap();
+        assert_eq!(validator.public_key(), &validator_key);
+    };
+    check_pq_key_hashes(&env.node(0));
+
+    // The hash is carried over when the validator does not stake again.
+    let epoch_id = env.node(0).client().chain.head().unwrap().epoch_id;
+    env.node_runner(0).run_until(
+        |node| node.client().chain.head().unwrap().epoch_id != epoch_id,
+        Duration::seconds(30),
+    );
+    check_pq_key_hashes(&env.node(0));
 }
 
 /// The case the hybrid key encoding is for: a staking pool, which cannot be upgraded, is
@@ -378,7 +399,8 @@ fn test_staking_pool_with_hybrid_key() {
     let PublicKey::MLDSA65(pq_key) = PublicKey::from_seed(KeyType::MLDSA65, "pq-validator") else {
         panic!("not an ML-DSA-65 key")
     };
-    let hybrid_key = StakingKey::Hybrid { ed25519, pq_hash: pq_key.to_public_key_handle() };
+    let pq_key_hash = pq_key.to_public_key_handle();
+    let hybrid_key = StakingKey::Hybrid { ed25519, pq_hash: pq_key_hash };
 
     let validators: Vec<AccountInfo> = accounts[..2]
         .iter()
@@ -439,7 +461,7 @@ fn test_staking_pool_with_hybrid_key() {
         Duration::seconds(60),
     );
     assert!(env.node(0).view_account_query(pool).unwrap().locked > TESTING_INIT_STAKE);
-    assert_pool_validator_key(&env, pool, &validator_key);
+    assert_pool_validator(&env, pool, &validator_key, &pq_key_hash);
 
     // `ping` stakes again with the key stored in the pool. That is a proposal in a block, while a
     // validator that does not stake rolls over without one.
@@ -450,13 +472,16 @@ fn test_staking_pool_with_hybrid_key() {
     env.node_runner(0).run_for_number_of_blocks(5);
     let proposals = proposals_of(&env, pool, ping_height);
     assert!(!proposals.is_empty(), "ping did not stake");
-    proposals.iter().for_each(|proposal| assert_eq!(proposal.public_key(), &validator_key));
+    proposals.iter().for_each(|proposal| {
+        assert_eq!(proposal.public_key(), &validator_key);
+        assert_eq!(proposal.pq_key_hash(), Some(&pq_key_hash));
+    });
 
     // The proposal takes effect two epochs later.
     env.node_runner(0).run_until_new_epoch();
     env.node_runner(0).run_until_new_epoch();
     assert!(env.node(0).view_account_query(pool).unwrap().locked > TESTING_INIT_STAKE);
-    assert_pool_validator_key(&env, pool, &validator_key);
+    assert_pool_validator(&env, pool, &validator_key, &pq_key_hash);
 }
 
 /// The final status of a transaction does not show a failed receipt in its tree, such as a
@@ -490,12 +515,18 @@ fn proposals_of(
         .collect()
 }
 
-fn assert_pool_validator_key(env: &TestLoopEnv, pool: &AccountId, expected: &PublicKey) {
+fn assert_pool_validator(
+    env: &TestLoopEnv,
+    pool: &AccountId,
+    key: &PublicKey,
+    pq_key_hash: &MlDsa65PublicKeyHandle,
+) {
     let client = env.node(0).client();
     let epoch_id = client.chain.head().unwrap().epoch_id;
     let validators = client.epoch_manager.get_epoch_all_validators(&epoch_id).unwrap();
     let validator = validators.iter().find(|v| v.account_id() == pool).unwrap();
-    assert_eq!(validator.public_key(), expected);
+    assert_eq!(validator.public_key(), key);
+    assert_eq!(validator.pq_key_hash(), Some(pq_key_hash));
 }
 
 /// `execution_delay` is the number of blocks by which chunk endorsement propagation
