@@ -14,6 +14,10 @@ const SECP256K1_LENGTH: usize = 64;
 /// Ed25519 key followed by the ML-DSA-65 key hash. All encodings (borsh, serde, JSON schema) are
 /// the same as those of [`PublicKey`], and converting to and from it is lossless.
 ///
+/// A real SECP256K1 key has the same encoding and is still not a valid staking key. It is told
+/// from a hybrid key by the curve: its bytes are a point of secp256k1, and those of a hybrid key
+/// are not, except with probability about 2^-256. Such a key is [`StakingKey::Unsupported`].
+///
 /// Decoding never fails for anything a `PublicKey` decodes, so a stake action with a key that
 /// is not suitable for staking is rejected by action validation rather than by deserialization.
 #[derive(Clone, PartialEq, Eq, ProtocolSchema)]
@@ -23,7 +27,7 @@ pub enum StakingKey {
     /// Classic key together with the hash of the validator's post-quantum key.
     Hybrid { ed25519: ED25519PublicKey, pq_hash: MlDsa65PublicKeyHandle },
     /// Any other key. It is never valid for staking. Only [`StakingKey::from`] should build it,
-    /// so it never holds an Ed25519 or SECP256K1 key.
+    /// so it never holds an Ed25519 key or a hybrid key.
     Unsupported(PublicKey),
 }
 
@@ -60,10 +64,22 @@ impl StakingKey {
     }
 }
 
+/// Whether the 64 bytes of a SECP256K1 key form a point of the secp256k1 curve.
+fn is_secp256k1_point(bytes: &[u8]) -> bool {
+    // The SEC1 prefix of an uncompressed point, then the coordinates.
+    let mut point = [4u8; 1 + SECP256K1_LENGTH];
+    point[1..].copy_from_slice(bytes);
+    secp256k1::PublicKey::from_slice(&point).is_ok()
+}
+
 impl From<PublicKey> for StakingKey {
     fn from(public_key: PublicKey) -> Self {
         match public_key {
             PublicKey::ED25519(ed25519) => Self::Ed25519(ed25519),
+            // The bytes of a hybrid key are not a point of the curve, so this is a real key.
+            PublicKey::SECP256K1(secp256k1) if is_secp256k1_point(secp256k1.as_ref()) => {
+                Self::Unsupported(PublicKey::SECP256K1(secp256k1))
+            }
             PublicKey::SECP256K1(secp256k1) => {
                 let bytes: &[u8] = secp256k1.as_ref();
                 let (ed25519_bytes, pq_hash_bytes) = bytes.split_at(ED25519_LENGTH);
