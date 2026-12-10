@@ -5,6 +5,8 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
 use crate::setup::network_rules::{NetworkRequestsMatcher, NodeSender};
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::node::TestLoopNode;
 use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
@@ -143,6 +145,8 @@ fn slow_test_withheld_block_mid_epoch() {
         !epoch_manager.is_next_block_epoch_start(&parent).unwrap(),
         "the fork must be mid-epoch"
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 /// Both siblings open the next epoch, leaving the canonical basis in the previous epoch.
@@ -171,4 +175,6 @@ fn slow_test_withheld_block_at_epoch_boundary() {
         epoch_manager.is_next_block_epoch_start(&parent).unwrap(),
         "the withheld block must be the first of an epoch"
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }

@@ -350,6 +350,8 @@ mod cold_storage_tests {
 /// the chain, so reaching the target height at all is the liveness check.
 mod hot_gc_tests {
     use crate::setup::builder::TestLoopBuilder;
+    use crate::utils::certification::assert_certification_kept_up;
+    use crate::utils::execution::assert_execution_kept_up;
     use crate::utils::setups::derive_new_epoch_config_from_boundary;
     use near_async::time::Duration;
     use near_chain_configs::test_genesis::TestEpochConfigBuilder;
@@ -425,6 +427,8 @@ mod hot_gc_tests {
             epoch_manager.get_chunk_producer_info_from_prev_block(&child_hash, shard_id).is_ok(),
             "retained in-window anchor must still resolve"
         );
+        assert_execution_kept_up(&env);
+        assert_certification_kept_up(&env);
     }
 
     /// Hot GC deletes a reshard-boundary anchor's rows, keyed by the anchor's OWN
