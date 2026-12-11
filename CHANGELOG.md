@@ -17,6 +17,7 @@
 * **Important note for operators:** do not run `neard undo-block` with the previous release right before upgrading to this release. The migration does not write rows for the header-only blocks that `undo-block` leaves behind, and the node then cannot record their children. ([#16655](https://github.com/near/nearcore/pull/16655))
 * `MIN_SUPPORTED_DB_VERSION` is raised from 45 to 51, the database version of 2.14, and the migrations from older versions are removed. A node with a database at version 45 to 50, such as one from 2.13, must first run 2.14 or 2.15 once to migrate it. Older databases already needed an older release first.
 * A node reserves some of its inbound Tier 3 connection capacity for validators. `network.inbound_tier3_connections_reserved_for_validators` defaults to a quarter of `network.max_inbound_tier3_connections`.
+* `sandbox_fast_forward` now returns once the final block reaches the target height, not just the head, so `finality: final` queries made right after it see the fast-forwarded chain.
 
 ## [2.15.0]
 
