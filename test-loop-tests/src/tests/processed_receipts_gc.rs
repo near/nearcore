@@ -1,6 +1,8 @@
 use crate::setup;
 use crate::setup::builder::TestLoopBuilder;
 use crate::utils::account::create_account_id;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use assert_matches::assert_matches;
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
@@ -717,6 +719,8 @@ fn test_incoming_receipt_body_gc_on_receiver_only_node() {
     // Check: once the block is garbage collected, the body is gone.
     env.runner_for_account(&observer)
         .run_for_number_of_blocks(((GC_NUM_EPOCHS_TO_KEEP + 1) * EPOCH_LENGTH) as usize);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
     // TODO(#15356): assert this outside spice too. There the body comes with the sender shard's
     // partial chunk, and GC never removes partial chunks of shards the node does not track.
     if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
