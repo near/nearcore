@@ -428,7 +428,7 @@ impl PeerActor {
                 metrics::SYNC_SNAPSHOT_HOSTS.with_label_values(&["sent"]).inc()
             }
             PeerMessage::Routed(routed) => {
-                tracing::debug!(target: "network", source = ?routed.author(), target = ?routed.target(), message = ?routed.body(), "send routed message");
+                tracing::trace!(target: "network", source = ?routed.author(), target = ?routed.target(), message = ?near_fmt::AbbrDebug(routed.body()), "send routed message");
             }
             _ => (),
         };
@@ -479,7 +479,7 @@ impl PeerActor {
                 None => {
                     metrics::MessageDropped::OutgoingQueueLimitExceeded
                         .inc_msg_type(msg.msg_variant());
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "network",
                         msg_type = msg.msg_variant(),
                         bytes_len,
@@ -580,7 +580,7 @@ impl PeerActor {
     }
 
     fn process_handshake(&mut self, tier: tcp::Tier, handshake: Handshake) {
-        tracing::debug!(target: "network", my_node_id = ?self.my_node_info.id, ?handshake, "received handshake");
+        tracing::trace!(target: "network", my_node_id = ?self.my_node_info.id, ?handshake, "received handshake");
         let cs = match &self.peer_status {
             PeerStatus::Connecting(_, it) => it,
             _ => panic!("process_handshake called in non-connecting state"),
@@ -598,17 +598,17 @@ impl PeerActor {
         match cs {
             ConnectingStatus::Outbound { handshake_spec: spec, .. } => {
                 if handshake.protocol_version != spec.protocol_version {
-                    tracing::warn!(target: "network", peer_id = %handshake.sender_peer_id, "protocol version mismatch, disconnecting peer");
+                    tracing::debug!(target: "network", peer_id = %handshake.sender_peer_id, "protocol version mismatch, disconnecting peer");
                     self.stop(ClosingReason::HandshakeFailed);
                     return;
                 }
                 if handshake.sender_chain_info.genesis_id != self.network_state.genesis_id {
-                    tracing::warn!(target: "network", peer_id = %handshake.sender_peer_id, "genesis mismatch, disconnecting peer");
+                    tracing::debug!(target: "network", peer_id = %handshake.sender_peer_id, "genesis mismatch, disconnecting peer");
                     self.stop(ClosingReason::HandshakeFailed);
                     return;
                 }
                 if handshake.sender_peer_id != spec.peer_id {
-                    tracing::warn!(target: "network", peer_id = %handshake.sender_peer_id, "peer id mismatch, disconnecting peer");
+                    tracing::debug!(target: "network", peer_id = %handshake.sender_peer_id, "peer id mismatch, disconnecting peer");
                     self.stop(ClosingReason::HandshakeFailed);
                     return;
                 }
@@ -616,12 +616,12 @@ impl PeerActor {
                 // Outbound peer requests a connection of a given TIER, the inbound peer can just
                 // confirm the TIER or drop connection. TIER is not negotiable during handshake.
                 if tier != spec.tier {
-                    tracing::warn!(target: "network", peer_id = %handshake.sender_peer_id, "connection tier mismatch, disconnecting peer");
+                    tracing::debug!(target: "network", peer_id = %handshake.sender_peer_id, "connection tier mismatch, disconnecting peer");
                     self.stop(ClosingReason::HandshakeFailed);
                     return;
                 }
                 if handshake.partial_edge_info.nonce != spec.partial_edge_info.nonce {
-                    tracing::warn!(target: "network", peer_id = %handshake.sender_peer_id, "nonce mismatch, disconnecting peer");
+                    tracing::debug!(target: "network", peer_id = %handshake.sender_peer_id, "nonce mismatch, disconnecting peer");
                     self.stop(ClosingReason::HandshakeFailed);
                     return;
                 }
@@ -956,7 +956,7 @@ impl PeerActor {
                             }));
                         },
                         Err(err) => {
-                            tracing::info!(target: "network", my_node_id = ?act.my_node_id(), peer_id = ?conn.peer_info.id, ?err, "connection rejected by peer manager");
+                            tracing::debug!(target: "network", my_node_id = ?act.my_node_id(), peer_id = ?conn.peer_info.id, ?err, "connection rejected by peer manager");
                             act.stop(ClosingReason::RejectedByPeerManager(err));
                         }
                     }
@@ -999,7 +999,7 @@ impl PeerActor {
             ) => {
                 match reason {
                     HandshakeFailureReason::GenesisMismatch(genesis) => {
-                        tracing::warn!(target: "network", %peer_info, our_genesis = ?self.network_state.genesis_id, their_genesis = ?genesis, "attempting to connect to a node with a different genesis block");
+                        tracing::debug!(target: "network", %peer_info, our_genesis = ?self.network_state.genesis_id, their_genesis = ?genesis, "attempting to connect to a node with a different genesis block");
                         self.stop(ClosingReason::HandshakeFailed);
                     }
                     HandshakeFailureReason::ProtocolVersionMismatch {
@@ -1011,7 +1011,7 @@ impl PeerActor {
                         if common_version < oldest_supported_version
                             || common_version < MIN_SUPPORTED_PROTOCOL_VERSION
                         {
-                            tracing::warn!(target: "network",
+                            tracing::debug!(target: "network",
                             %peer_info,
                             our_version.current = PROTOCOL_VERSION,
                             our_version.min = MIN_SUPPORTED_PROTOCOL_VERSION,
@@ -1057,7 +1057,7 @@ impl PeerActor {
                     edge.verify();
                 // Disconnect if neighbor sent an invalid edge.
                 if !ok {
-                    tracing::info!(target: "network", my_node_id = ?self.my_node_id(), peer_addr = %self.peer_addr, "peer sent invalid edge, disconnecting");
+                    tracing::debug!(target: "network", my_node_id = ?self.my_node_id(), peer_addr = %self.peer_addr, "peer sent invalid edge, disconnecting");
                     self.stop(ClosingReason::HandshakeFailed);
                     return;
                 }
@@ -1085,7 +1085,7 @@ impl PeerActor {
                 // peer disconnected while connecting, ignore.
             }
             (_, msg) => {
-                tracing::warn!(target:"network",%msg,"unexpected message during handshake")
+                tracing::debug!(target:"network",%msg,"unexpected message during handshake")
             }
         }
     }
@@ -1175,7 +1175,7 @@ impl PeerActor {
 
         match peer_msg {
             PeerMessage::Disconnect(d) => {
-                tracing::debug!(target: "network", my_node_id = ?self.my_node_info.id, peer_id = ?self.other_peer_id(), remove_from_store = %d.remove_from_connection_store, "disconnect signal");
+                tracing::trace!(target: "network", my_node_id = ?self.my_node_info.id, peer_id = ?self.other_peer_id(), remove_from_store = %d.remove_from_connection_store, "disconnect signal");
 
                 if d.remove_from_connection_store {
                     self.network_state
@@ -1209,7 +1209,7 @@ impl PeerActor {
                 }
 
                 if !peers.is_empty() || !direct_peers.is_empty() {
-                    tracing::debug!(target: "network", peer_info = %self.peer_info, peers_count = %peers.len(), direct_peers_count = %direct_peers.len(), "peers request, sending peers and direct peers");
+                    tracing::trace!(target: "network", peer_info = %self.peer_info, peers_count = %peers.len(), direct_peers_count = %direct_peers.len(), "peers request, sending peers and direct peers");
                     self.send_message(&PeerMessage::PeersResponse(PeersResponse {
                         peers,
                         direct_peers,
@@ -1219,7 +1219,7 @@ impl PeerActor {
                 message_processed_event();
             }
             PeerMessage::PeersResponse(PeersResponse { peers, direct_peers }) => {
-                tracing::debug!(target: "network", peer_info = %self.peer_info, peers_count = %peers.len(), direct_peers_count = %direct_peers.len(), "received peers and direct peers");
+                tracing::trace!(target: "network", peer_info = %self.peer_info, peers_count = %peers.len(), direct_peers_count = %direct_peers.len(), "received peers and direct peers");
 
                 // Check for abusive behavior (sending too many peers)
                 if peers.len() > PEERS_RESPONSE_MAX_PEERS.try_into().unwrap() {
@@ -1442,7 +1442,7 @@ impl PeerActor {
                         metrics::MessageDropped::Duplicate.inc(msg.body());
                         #[cfg(test)]
                         self.network_state.config.event_sink.send(Event::RoutedMessageDropped);
-                        tracing::debug!(target: "network", author = ?msg.author(), target = ?msg.target(), "dropping duplicated message");
+                        tracing::trace!(target: "network", author = ?msg.author(), target = ?msg.target(), "dropping duplicated message");
                         return;
                     }
                 }
@@ -1548,7 +1548,7 @@ impl PeerActor {
         // Ingress cap: check BEFORE dedup/verification to avoid wasted work.
         let max_edges = network_state.config.routing_graph_max_edges_per_message;
         if rtu.edges.len() > max_edges {
-            tracing::warn!(
+            tracing::debug!(
                 target: "network",
                 peer_id = %conn.peer_info.id,
                 edges_count = rtu.edges.len(),
@@ -1572,7 +1572,7 @@ impl PeerActor {
 impl messaging::Actor for PeerActor {
     fn start_actor(&mut self, _ctx: &mut dyn DelayedActionRunner<Self>) {
         metrics::PEER_CONNECTIONS_TOTAL.inc();
-        tracing::debug!(target: "network", my_node_id = ?self.my_node_info.id, peer_addr = %self.peer_addr, peer_type = ?self.peer_type, "peer started");
+        tracing::trace!(target: "network", my_node_id = ?self.my_node_info.id, peer_addr = %self.peer_addr, peer_type = ?self.peer_type, "peer started");
         // Set Handshake timeout for stopping actor if peer is not ready after given period of time.
 
         self.handle.run_later("handshake_timeout",
@@ -1580,7 +1580,7 @@ impl messaging::Actor for PeerActor {
             move |act, _| {
                 act.delay_if_registering(|act| {
                     if let PeerStatus::Connecting { .. } = act.peer_status {
-                        tracing::info!(target: "network", peer_info = %act.peer_info, "handshake timeout expired");
+                        tracing::debug!(target: "network", peer_info = %act.peer_info, "handshake timeout expired");
                         act.stop(ClosingReason::HandshakeFailed);
                     }
                 })
@@ -1724,7 +1724,7 @@ fn check_header_matches_body(
 impl messaging::Handler<IncomingFrame> for PeerActor {
     fn handle(&mut self, IncomingFrame { message: msg, recv_permit }: IncomingFrame) {
         self.delay_if_registering(move |this| {
-            let _span = tracing::debug_span!(
+            let _span = tracing::trace_span!(
                 target: "network",
                 "handle",
                 handler = "bytes",
@@ -1734,7 +1734,7 @@ impl messaging::Handler<IncomingFrame> for PeerActor {
             .entered();
 
             if this.closing_reason.is_some() {
-                tracing::warn!(target: "network", peer_type = ?this.peer_type, "received message from closing connection, ignoring");
+                tracing::trace!(target: "network", peer_type = ?this.peer_type, "received message from closing connection, ignoring");
                 return;
             }
 
@@ -1767,7 +1767,7 @@ impl messaging::Handler<IncomingFrame> for PeerActor {
                 // The stream accepts messages only in the encoding of the first one, see
                 // `FramedStream::run_recv_loop`.
                 this.encoding = Some(msg.encoding);
-                tracing::debug!(target: "network", encoding = ?msg.encoding, peer_info = %this.peer_info, "negotiated encoding");
+                tracing::trace!(target: "network", encoding = ?msg.encoding, peer_info = %this.peer_info, "negotiated encoding");
             }
 
             // Enforce a per-message-type size limit.
@@ -1806,14 +1806,14 @@ impl messaging::Handler<IncomingFrame> for PeerActor {
                 PeerStatus::Connecting { .. } => this.handle_msg_connecting(peer_msg),
                 PeerStatus::Ready(conn) => {
                     if this.closing_reason.is_some() {
-                        tracing::warn!(target: "network", %peer_msg, peer_type = ?this.peer_type, "received message from closing connection, ignoring");
+                        tracing::trace!(target: "network", %peer_msg, peer_type = ?this.peer_type, "received message from closing connection, ignoring");
                         return;
                     }
                     conn.last_time_received_message.store(now);
                     // Check if the message type is allowed given the TIER of the connection:
                     // TIER1 connections are reserved exclusively for BFT consensus messages.
                     if !conn.tier.is_allowed_receive(&peer_msg) {
-                        tracing::warn!(target: "network", msg_variant = %peer_msg.msg_variant(), tier = ?conn.tier, "received message on connection, disconnecting");
+                        tracing::debug!(target: "network", msg_variant = %peer_msg.msg_variant(), tier = ?conn.tier, "received message on connection, disconnecting");
                         // TODO(gprusak): this is abusive behavior. Consider banning for it.
                         this.stop(ClosingReason::DisallowedMessage);
                         return;

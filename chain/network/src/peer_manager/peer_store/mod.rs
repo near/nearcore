@@ -254,7 +254,7 @@ impl Inner {
                 if now < ban_time + self.config.ban_window {
                     continue;
                 }
-                tracing::info!(target: "network", unbanned = ?peer_id, ?ban_time, "unbanning a peer");
+                tracing::debug!(target: "network", unbanned = ?peer_id, ?ban_time, "unbanning a peer");
                 to_unban.push(peer_id.clone());
             }
         }
@@ -414,7 +414,7 @@ impl PeerStore {
             if result.is_err() {
                 tracing::debug!(target: "network", %peer_id, "peer expired from store during failed connection attempt");
             } else {
-                tracing::error!(target: "network", %peer_id, "failed to store connection attempt");
+                tracing::debug!(target: "network", %peer_id, "failed to store connection attempt");
             }
             return;
         };
@@ -428,7 +428,7 @@ impl PeerStore {
     }
 
     pub fn peer_ban(&self, clock: &time::Clock, peer_id: &PeerId, ban_reason: ReasonForBan) {
-        tracing::warn!(target: "network", %peer_id, ?ban_reason, "banning peer");
+        tracing::debug!(target: "network", %peer_id, ?ban_reason, "banning peer");
         let mut inner = self.0.lock();
         // A peer that has connected only on TIER1 or TIER3 may be missing from the store.
         let peer_info = PeerInfo { id: peer_id.clone(), addr: None, account_id: None };
@@ -512,7 +512,7 @@ impl PeerStore {
             }
         }
         if blacklisted != 0 {
-            tracing::info!(target: "network", %blacklisted, %total,
+            tracing::trace!(target: "network", %blacklisted, %total,
                   "ignored blacklisted peers out of indirect peers");
         }
     }

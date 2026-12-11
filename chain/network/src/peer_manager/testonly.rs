@@ -303,7 +303,7 @@ impl ActorHandler {
         let stream_id = outbound_stream.id();
         let events = self.events.from_now();
         if let Err(err) = self.tcp.spawn_outbound_from_stream(outbound_stream) {
-            tracing::info!(target:"network", ?err, "start_outbound: spawn failed");
+            tracing::debug!(target:"network", ?err, "start_outbound: spawn failed");
         }
         let conn = RawConnection {
             events,

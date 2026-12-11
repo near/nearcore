@@ -128,7 +128,7 @@ impl TcpTransport {
         let Some(server_addr) = self.state.config.node_addr else {
             return;
         };
-        tracing::debug!(target: "network", at = ?server_addr, "starting public server");
+        tracing::info!(target: "network", at = ?server_addr, "starting public server");
         let listener = match server_addr.listener() {
             Ok(it) => it,
             Err(e) => panic!("failed to start listening on server_addr={server_addr:?} e={e:?}"),
@@ -151,7 +151,7 @@ impl TcpTransport {
                         // It is expected to be reasonably cheap: eventually, for TIER2 network
                         // we would like to exchange set of connected peers even without establishing
                         // a proper connection.
-                        tracing::debug!(target: "network", from = ?stream.peer_addr, "got new connection");
+                        tracing::trace!(target: "network", from = ?stream.peer_addr, "got new connection");
                         if let Err(err) = PeerActor::spawn(
                             this.clock.clone(),
                             this.actor_system.clone(),
@@ -159,7 +159,7 @@ impl TcpTransport {
                             this.state.clone(),
                             this.clone(),
                         ) {
-                            tracing::info!(target:"network", ?err, "peer actor spawn failed");
+                            tracing::debug!(target:"network", ?err, "peer actor spawn failed");
                         }
                     }
                 }
@@ -261,7 +261,7 @@ impl NetworkTransport for TcpTransport {
             }
             .await;
             let result = result.map_err(|err| {
-                tracing::info!(target: "network", %err, %peer_info, ?tier, "connect_to_peer failed");
+                tracing::debug!(target: "network", %err, %peer_info, ?tier, "connect_to_peer failed");
                 ConnectError::Failed
             });
             let _ = tx.send(result);

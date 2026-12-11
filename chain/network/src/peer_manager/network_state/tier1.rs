@@ -106,7 +106,7 @@ impl super::NetworkState {
                         match stun::query(&clock, &addr).await {
                             Ok(ip) => Some(ip),
                             Err(err) => {
-                                tracing::warn!(target: "network", %addr, %err, "stun lookup failed");
+                                tracing::debug!(target: "network", %addr, %err, "stun lookup failed");
                                 None
                             }
                         }
@@ -169,7 +169,7 @@ impl super::NetworkState {
                             connected_proxies.push(proxy.clone());
                         }
                         Some(s) => {
-                            tracing::info!(target: "network", peer_id = %s.peer_info.id, peer_addr = ?s.peer_info.addr, wanted_addr = %proxy.addr, "connected to peer, but got different addr")
+                            tracing::debug!(target: "network", peer_id = %s.peer_info.id, peer_addr = ?s.peer_info.addr, wanted_addr = %proxy.addr, "connected to peer, but got different addr")
                         }
                         _ => {}
                     }
@@ -364,14 +364,14 @@ impl super::NetworkState {
                     let node_id = self.config.node_id();
                     handles.push(async move {
                         if let Err(err) = handle.await {
-                            tracing::info!(target: "network", ?err, %node_id, peer_addr = %proxy.addr, "failed to establish a tier1 connection");
+                            tracing::debug!(target: "network", ?err, %node_id, peer_addr = %proxy.addr, "failed to establish a tier1 connection");
                         }
                     });
                 }
             }
-            tracing::debug!(target: "network", node_id = %self.config.node_id(), num_connections = handles.len(), "establishing new connections");
+            tracing::trace!(target: "network", node_id = %self.config.node_id(), num_connections = handles.len(), "establishing new connections");
             futures_util::future::join_all(handles).await;
-            tracing::debug!(target: "network", node_id = %self.config.node_id(), "done establishing new connections");
+            tracing::trace!(target: "network", node_id = %self.config.node_id(), "done establishing new connections");
         }
     }
 
