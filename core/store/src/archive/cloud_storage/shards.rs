@@ -55,6 +55,7 @@ pub struct NewChunkData {
     /// Read from `DBCol::IncomingReceipts`. `None` when no new chunk in
     /// the block produces a receipt targeting this shard.
     incoming_receipts: Option<Vec<ReceiptProof>>,
+    // TODO(spice): also upload the bodies that `DBCol::SpiceIncomingReceiptIds` names.
     /// Read from `DBCol::OutgoingReceipts`.
     outgoing_receipts: Vec<Receipt>,
     /// Read from `DBCol::ChunkExtra`.
@@ -72,7 +73,6 @@ pub struct NewChunkData {
     /// Read from `DBCol::ProcessedReceiptIds`.
     processed_receipts: Vec<ProcessedReceiptMetadata>,
     /// Bodies of the receipts `processed_receipts` names, read from `DBCol::Receipts`.
-    // TODO(spice): also upload the bodies that `DBCol::SpiceIncomingReceiptIds` names.
     processed_receipt_bodies: Vec<Receipt>,
     /// Earlier value of each key in `state_changes`. `None` if not computed.
     inverse_state_changes: Option<InverseStateChanges>,
