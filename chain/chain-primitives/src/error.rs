@@ -432,7 +432,13 @@ impl Error {
 
     pub fn is_error(&self) -> bool {
         match self {
-            Error::IOErr(_) | Error::Other(_) | Error::DBNotFoundErr(_) => true,
+            Error::IOErr(_)
+            | Error::Other(_)
+            | Error::DBNotFoundErr(_)
+            | Error::StorageError(_)
+            | Error::GCError(_)
+            | Error::ReshardingError(_)
+            | Error::ValidatorError(_) => true,
             _ => false,
         }
     }
@@ -607,4 +613,44 @@ pub enum BlockKnownError {
     KnownInProcessing,
     #[error("already known in invalid blocks")]
     KnownAsInvalid,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_error_classification() {
+        let local_errors = [
+            Error::IOErr(io::Error::other("io")),
+            Error::Other("other".to_string()),
+            Error::DBNotFoundErr("missing".to_string()),
+            Error::StorageError(StorageError::StorageInternalError),
+            Error::GCError("gc".to_string()),
+            Error::ReshardingError("resharding".to_string()),
+            Error::ValidatorError("validator".to_string()),
+            Error::from(EpochError::IOErr("epoch io".to_string())),
+            Error::from(EpochError::ShardingError("sharding".to_string())),
+            Error::from(EpochError::ThresholdError {
+                stake_sum: near_primitives::types::Balance::ZERO,
+                num_seats: 1,
+            }),
+        ];
+        for err in &local_errors {
+            assert!(err.is_error(), "expected is_error() == true for {err:?}");
+            assert!(!err.is_bad_data(), "expected is_bad_data() == false for {err:?}");
+        }
+
+        let non_internal_errors = [
+            Error::BlockKnown(BlockKnownError::KnownInHead),
+            Error::Orphan,
+            Error::ChunksMissing(vec![]),
+            Error::EpochOutOfBounds(EpochId::default()),
+            Error::InvalidBlockHeight(1),
+            Error::InvalidShardId(ShardId::new(0)),
+        ];
+        for err in &non_internal_errors {
+            assert!(!err.is_error(), "expected is_error() == false for {err:?}");
+        }
+    }
 }
