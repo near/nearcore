@@ -313,7 +313,9 @@ fn test_offline_validator_kicked_out() {
     env.rpc_runner().run_until_new_epoch();
     env.rpc_runner().run_until_new_epoch();
     let epoch_e1 = env.rpc_node().head().epoch_id;
-    env.rpc_runner().run_until_new_epoch();
+    // validator0 misses its heights. In SPICE an epoch ends only on the third of three
+    // consecutive heights, so E+1 can last longer than `run_until_new_epoch` waits.
+    env.rpc_runner().run_until(|node| node.head().epoch_id != epoch_e1, Duration::seconds(60));
     let epoch_e2 = env.rpc_node().head().epoch_id;
 
     // Check: validator0 is in the set for E+1, decided before E ended, and is

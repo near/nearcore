@@ -795,7 +795,10 @@ fn test_gc_with_epoch_length_common(epoch_length: NumBlocks) {
 
 #[test]
 fn test_gc_with_epoch_length() {
-    for i in 3..20 {
+    // In SPICE an epoch ends two blocks after the first block that records certification in
+    // it, so a shorter epoch lasts longer than `epoch_length`.
+    let min_epoch_length = if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { 5 } else { 3 };
+    for i in min_epoch_length..20 {
         test_gc_with_epoch_length_common(i);
     }
 }
