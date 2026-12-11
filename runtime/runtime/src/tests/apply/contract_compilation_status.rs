@@ -504,6 +504,57 @@ fn ecc_receipt_does_not_use_compilation_budget_of_later_eccs() {
     assert_eq!(f.compilation_status(&carol), None);
 }
 
+/// The lookup of an ECC's compilation status comes before the call's recording budget is set,
+/// so it is not counted against the budget, which a state init may have left almost none of.
+/// Counted, it would fail as a storage error that stops the chunk, rather than refuse the call.
+#[test]
+fn ecc_compilation_status_lookup_is_outside_the_recording_budget() {
+    let mut f = setup();
+    // Another code's status in the state, so the lookup reads trie nodes that nothing in the
+    // chunk recorded before it.
+    let other = budget_contracts()[0].clone();
+    f.apply(&[f.receipt(0, vec![deploy(&other)])]);
+    f.assert_cached(&other);
+    let code = ecc_contract("nop");
+    f.install_cold(&[f.receipt(1, vec![deploy(&code)])]);
+    // With no budget at all, only the lookup could go past it: a run of `nop` reads nothing.
+    Arc::make_mut(&mut f.state.config).external_calls_config.max_call_recorded_size = 0;
+
+    let eccs = vec![EccTransaction::new(bob_account(), vec![0])];
+    let pre_root = f.root;
+    let pre_congestion = f.state.congestion_info.clone();
+    let result = f.apply_with_eccs(&[], eccs.clone());
+    assert_eq!(result.outcomes.len(), 1);
+    assert_matches!(result.outcomes[0].outcome.status, ExecutionStatus::SuccessValue(_));
+    assert_eq!(result.cold_contract_bytes, code.len() as u64);
+
+    // The lookup is in the storage proof, so validators replay the chunk from it alone.
+    f.state.apply_reason = ApplyChunkReason::ValidateChunkStateWitness;
+    f.state.trie_access_tracker_state = Default::default();
+    let next_congestion = replace(&mut f.state.congestion_info, pre_congestion);
+    let replay = f
+        .runtime
+        .apply(
+            Trie::from_recorded_storage(result.proof.clone().unwrap(), pre_root)
+                .recording_reads_new_recorder(),
+            &None,
+            &f.state,
+            &[],
+            SignedValidPeriodTransactions::new(
+                eccs.into_iter().map(TransactionEnvelope::from).collect(),
+                vec![true],
+            ),
+            &f.epochs,
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(replay.state_root, result.state_root);
+    assert_eq!(replay.outcomes, result.outcomes);
+    f.state.apply_reason = ApplyChunkReason::UpdateTrackedShard;
+    f.state.congestion_info = next_congestion;
+    f.assert_cached(&code);
+}
+
 #[test]
 fn ecc_compilation_budget_is_protocol_gated() {
     let mut f = setup();

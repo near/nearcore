@@ -273,7 +273,8 @@ validators do on external calls, per call and per chunk. Besides
   crossing the limit fails the call with `RecordedStorageExceeded`, and a value
   whose length would cross it isn't read at all. The limit applies to the
   install of a state init and the run, not to reading the contract's account
-  before them.
+  before them, nor to looking up whether the contract's code is compiled
+  (described below).
 
   A contract's storage can sit deep in the trie. In the worst case, a
   64-character account, the path takes about 39 KB, which leaves a run about

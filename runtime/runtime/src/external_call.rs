@@ -733,6 +733,39 @@ pub(crate) fn run_external_call(
         AccessOptions::DEFAULT,
         apply_state.current_protocol_version,
     )?;
+    // Admission comes before the recording budget is set, like the reads of the contract's
+    // account and of its code's size: what it reads, the code's compilation status, is the
+    // protocol's bookkeeping and not up to the call, so it must not fail the read and stop the
+    // chunk when a state init left little of the budget.
+    if let ContractPreparation::Ready { contract: code_ext, code_len, .. } = &preparation {
+        if ProtocolFeature::ContractCompilationStatus.enabled(apply_state.current_protocol_version)
+        {
+            // The preparation always sizes an ECC's code, as ECCs exist only with
+            // `fix_contract_loading_cost` (`test_external_calls_have_contract_loading_cost_fix`).
+            let Some(code_len) = *code_len else {
+                return Err(RuntimeError::ExecutionInvariantBroken(
+                    "external call without the code size, which fix_contract_loading_cost provides"
+                        .to_string(),
+                ));
+            };
+            // A call whose contract refuses it keeps its admission, as its code is compiled
+            // either way, and nobody pays for it. Only a malicious chunk producer packs such
+            // calls: an honest one leaves out the calls that its dry runs refuse or that don't
+            // fit. That producer can still use up the budget with them, but a call that does
+            // not fit doesn't mark the budget as reached, as a receipt that does not fit
+            // would. So the chunk's receipts still run as long as their code is compiled or
+            // fits what is left, rather than all of them waiting for a later chunk.
+            if try_admit_external_call_compilation(
+                state_update,
+                apply_state,
+                code_ext.identifier.hash(),
+                code_len,
+            )? == ContractCompilationAdmission::Deferred
+            {
+                return Ok(ProcessingResult::Deferred);
+            }
+        }
+    }
     let context = external_call_context(apply_state, account, ecc, execution_mode);
 
     // A run may record only so much of the trie in the storage proof. A read past the cap fails
@@ -761,39 +794,8 @@ pub(crate) fn run_external_call(
         None,
     );
     let outcome = match preparation {
-        ContractPreparation::Ready { contract: code_ext, gas_counter, code_len } => {
+        ContractPreparation::Ready { contract: code_ext, gas_counter, .. } => {
             let contract_identifier = code_ext.identifier.clone();
-            if ProtocolFeature::ContractCompilationStatus
-                .enabled(apply_state.current_protocol_version)
-            {
-                // The size comes from the preparation above, which read it outside the recording
-                // budget. Reading it again here, inside the budget, could fail the read and stop
-                // the chunk instead of refusing the call. The preparation always sizes an ECC's
-                // code, as ECCs exist only with `fix_contract_loading_cost`
-                // (`test_external_calls_have_contract_loading_cost_fix`).
-                let Some(code_len) = code_len else {
-                    return Err(RuntimeError::ExecutionInvariantBroken(
-                        "external call without the code size, which fix_contract_loading_cost provides"
-                            .to_string(),
-                    ));
-                };
-                // A call whose contract refuses it keeps its admission, as its code is compiled
-                // either way, and nobody pays for it. Only a malicious chunk producer packs such
-                // calls: an honest one leaves out the calls that its dry runs refuse or that don't
-                // fit. That producer can still use up the budget with them, but a call that does
-                // not fit doesn't mark the budget as reached, as a receipt that does not fit
-                // would. So the chunk's receipts still run as long as their code is compiled or
-                // fits what is left, rather than all of them waiting for a later chunk.
-                if try_admit_external_call_compilation(
-                    runtime_ext.trie_update,
-                    apply_state,
-                    contract_identifier.hash(),
-                    code_len,
-                )? == ContractCompilationAdmission::Deferred
-                {
-                    return Ok(ProcessingResult::Deferred);
-                }
-            }
             record_contract_call(
                 runtime_ext.trie_update,
                 &contract_identifier,
