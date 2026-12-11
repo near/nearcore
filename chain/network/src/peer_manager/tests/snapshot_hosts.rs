@@ -1,5 +1,4 @@
 use crate::config::NetworkConfig;
-use crate::network_protocol::MAX_SHARDS_PER_SNAPSHOT_HOST_INFO;
 use crate::network_protocol::SnapshotHostInfo;
 use crate::network_protocol::SyncSnapshotHosts;
 use crate::peer_manager;
@@ -18,6 +17,7 @@ use near_crypto::SecretKey;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::types::EpochHeight;
 use near_primitives::types::ShardId;
 use peer_manager::testonly::FDS_PER_PEER;
@@ -265,7 +265,7 @@ async fn too_many_shards_not_broadcast() {
 
     tracing::info!(target:"test", "send an invalid sync snapshot hosts message from peer1, one of the host infos has more shard ids than allowed");
     let too_many_shards: Vec<ShardId> =
-        (0..(MAX_SHARDS_PER_SNAPSHOT_HOST_INFO as u64 + 1)).map(Into::into).collect();
+        (0..(MAX_SUPPORTED_SHARDS as u64 + 1)).map(Into::into).collect();
     let invalid_info = Arc::new(SnapshotHostInfo::new(
         peer1_config.node_id(),
         CryptoHash::hash_borsh(rng.r#gen::<u64>()),
@@ -422,7 +422,7 @@ async fn large_shard_id_in_cache() {
     pm.wait_for_snapshot_hosts(&want).await;
 }
 
-// When PeerManager receives a request to share SnapshotHostInfo with more than MAX_SHARDS_PER_SNAPSHOT_HOST_INFO
+// When PeerManager receives a request to share SnapshotHostInfo with more than MAX_SUPPORTED_SHARDS
 // shards it should truncate the list of shards to prevent being banned for abusive behavior by other peers.
 // Truncation is done by choosing a random subset from the original list of shards.
 #[tokio::test]
@@ -453,7 +453,7 @@ async fn too_many_shards_truncate() {
     tracing::info!(target:"test", "ask peer manager to send out an invalid sync snapshot hosts message, the info has more shard ids than allowed");
     // Create a list of shards with twice as many shard ids as is allowed
     let too_many_shards: Vec<ShardId> =
-        (0..(2 * MAX_SHARDS_PER_SNAPSHOT_HOST_INFO as u64)).map(Into::into).collect();
+        (0..(2 * MAX_SUPPORTED_SHARDS as u64)).map(Into::into).collect();
 
     let sync_hash = CryptoHash::hash_borsh(rng.r#gen::<u64>());
     let epoch_height: EpochHeight = rng.r#gen();
@@ -480,19 +480,19 @@ async fn too_many_shards_truncate() {
     assert_eq!(info.epoch_height(), epoch_height);
     assert_eq!(info.sync_hash(), sync_hash);
 
-    // The list of shards should contain MAX_SHARDS_PER_SNAPSHOT_HOST_INFO randomly sampled, unique shard ids taken from too_many_shards
-    assert_eq!(info.shards().len(), MAX_SHARDS_PER_SNAPSHOT_HOST_INFO);
+    // The list of shards should contain MAX_SUPPORTED_SHARDS randomly sampled, unique shard ids taken from too_many_shards
+    assert_eq!(info.shards().len(), MAX_SUPPORTED_SHARDS);
     for &shard_id in info.shards() {
         // Shard ids are taken from the original vector
         let shard_id: usize = shard_id.into();
-        assert!(shard_id < 2 * MAX_SHARDS_PER_SNAPSHOT_HOST_INFO);
+        assert!(shard_id < 2 * MAX_SUPPORTED_SHARDS);
     }
     // The shard_ids are sorted and unique (no two elements are equal, hence the < condition instead of <=)
     // cspell:ignore twoelems
     assert!(info.shards().windows(2).all(|twoelems| twoelems[0] < twoelems[1]));
     // The list isn't truncated by choosing the first half of the shards vec, it should be chosen randomly.
-    // MAX_SHARDS_PER_SNAPSHOT_HOST_INFO is at least 128, so the chance of this check failing due to randomness is extremely low.
-    assert_ne!(info.shards(), &too_many_shards[..MAX_SHARDS_PER_SNAPSHOT_HOST_INFO]);
+    // MAX_SUPPORTED_SHARDS is at least 128, so the chance of this check failing due to randomness is extremely low.
+    assert_ne!(info.shards(), &too_many_shards[..MAX_SUPPORTED_SHARDS]);
 }
 
 /// Test that a SnapshotHostInfo message with no shards isn't broadcast by PeerManager.

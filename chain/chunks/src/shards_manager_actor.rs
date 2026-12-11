@@ -113,6 +113,7 @@ use near_network::types::{
 };
 use near_network::types::{NetworkRequests, PeerManagerMessageRequest};
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
+use near_primitives::bandwidth_scheduler::BandwidthRequests;
 use near_primitives::block::Tip;
 use near_primitives::errors::EpochError;
 use near_primitives::hash::CryptoHash;
@@ -121,6 +122,7 @@ use near_primitives::receipt::Receipt;
 use near_primitives::reed_solomon::{
     reed_solomon_decode, reed_solomon_encode, reed_solomon_part_length,
 };
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::sharding::{
     ChunkHash, EncodedShardChunk, EncodedShardChunkBody, PartialEncodedChunk,
     PartialEncodedChunkPart, PartialEncodedChunkV2, ShardChunk, ShardChunkHeader,
@@ -1516,6 +1518,8 @@ impl ShardsManagerActor {
 
         self.verify_chunk_shard_id(header, epoch_id).map_err(err_mapper)?;
         self.verify_chunk_protocol_version(header, epoch_id).map_err(err_mapper)?;
+        // Does not depend on the epoch, so it is not mapped to a retry.
+        Self::verify_chunk_bandwidth_requests(header)?;
 
         let protocol_version = self
             .epoch_manager
@@ -1599,6 +1603,7 @@ impl ShardsManagerActor {
 
         self.verify_chunk_shard_id(header, epoch_id)?;
         self.verify_chunk_protocol_version(header, epoch_id)?;
+        Self::verify_chunk_bandwidth_requests(header)?;
 
         Ok(())
     }
@@ -1622,6 +1627,18 @@ impl ShardsManagerActor {
     ) -> Result<(), Error> {
         let protocol_version = self.epoch_manager.get_epoch_protocol_version(&epoch_id)?;
         header.validate_version(protocol_version).map_err(|_| Error::InvalidChunkHeader)
+    }
+
+    /// Rejects more requests than `MAX_SUPPORTED_SHARDS`, not the epoch's shard count:
+    /// missing chunks and resharding carry requests over from earlier layouts.
+    fn verify_chunk_bandwidth_requests(header: &ShardChunkHeader) -> Result<(), Error> {
+        let Some(BandwidthRequests::V1(bandwidth_requests)) = header.bandwidth_requests() else {
+            return Ok(());
+        };
+        if bandwidth_requests.requests.len() > MAX_SUPPORTED_SHARDS {
+            return Err(Error::TooManyBandwidthRequests);
+        }
+        Ok(())
     }
 
     /// Inserts the header if it is not already known, and process the forwarded chunk parts cached
@@ -2578,6 +2595,9 @@ mod test {
     use near_chain_configs::MutableConfigValue;
     use near_chain_configs::default_chunks_cache_height_horizon;
     use near_network::types::NetworkRequests;
+    use near_primitives::bandwidth_scheduler::{
+        BandwidthRequest, BandwidthRequestBitmap, BandwidthRequestsV1,
+    };
     use near_primitives::borsh::{self, BorshDeserialize};
     use near_primitives::hash::CryptoHash;
     use near_primitives::sharding::ShardChunkHeaderInner;
@@ -4015,6 +4035,86 @@ mod test {
             shards_manager.encoded_chunks.get(&chunk_hash).is_none(),
             "an invalid chunk must be evicted from the cache by full validation"
         );
+    }
+
+    /// `num_requests` requests to distinct shard ids, mostly outside the fixture's layout.
+    fn make_bandwidth_requests(num_requests: usize) -> BandwidthRequests {
+        let requests = (0..num_requests)
+            .map(|to_shard| {
+                let mut requested_values_bitmap = BandwidthRequestBitmap::new();
+                requested_values_bitmap.set_bit(0, true);
+                BandwidthRequest { to_shard: to_shard.try_into().unwrap(), requested_values_bitmap }
+            })
+            .collect();
+        BandwidthRequests::V1(BandwidthRequestsV1 { requests })
+    }
+
+    /// Processes a chunk with the mock parts and the header re-signed with `requests`.
+    fn process_chunk_with_bandwidth_requests(
+        fixture: &ChunkTestFixture,
+        shards_manager: &mut ShardsManagerActor,
+        requests: BandwidthRequests,
+    ) -> (ChunkHash, Result<ProcessPartialEncodedChunkResult, Error>) {
+        let header = fixture.make_chunk_header_with_bandwidth_requests(requests);
+        let chunk_hash = header.chunk_hash().clone();
+        let partial_encoded_chunk =
+            fixture.wrap_partial_encoded_chunk(header, fixture.mock_chunk_parts.clone(), vec![]);
+        let result = shards_manager.process_partial_encoded_chunk(
+            MaybeValidated::from(partial_encoded_chunk),
+            Some(&fixture.mock_shard_tracker),
+        );
+        (chunk_hash, result)
+    }
+
+    #[test]
+    fn test_chunk_with_too_many_bandwidth_requests_rejected_at_arrival() {
+        let fixture = early_kickout_fixture();
+        let mut shards_manager = make_shards_manager(&fixture);
+
+        let requests = make_bandwidth_requests(MAX_SUPPORTED_SHARDS + 1);
+        let (chunk_hash, result) =
+            process_chunk_with_bandwidth_requests(&fixture, &mut shards_manager, requests);
+
+        assert_matches!(result, Err(Error::TooManyBandwidthRequests));
+        assert!(
+            shards_manager.encoded_chunks.get(&chunk_hash).is_none(),
+            "a chunk with too many bandwidth requests must not be cached at arrival"
+        );
+    }
+
+    #[test]
+    fn test_chunk_with_too_many_bandwidth_requests_evicted_by_full_validation() {
+        let fixture = early_kickout_fixture();
+        let mut shards_manager = make_shards_manager(&fixture);
+
+        let requests = make_bandwidth_requests(MAX_SUPPORTED_SHARDS + 1);
+        let header = fixture.make_chunk_header_with_bandwidth_requests(requests);
+        let chunk_hash = header.chunk_hash().clone();
+
+        // Deposit the header directly into the cache, as a header taken from a block is.
+        shards_manager.encoded_chunks.get_or_insert_from_header(&header);
+
+        let result = shards_manager
+            .try_process_chunk_parts_and_receipts(&header, Some(&fixture.mock_shard_tracker));
+
+        assert_matches!(result, Err(Error::TooManyBandwidthRequests));
+        assert!(
+            shards_manager.encoded_chunks.get(&chunk_hash).is_none(),
+            "a chunk with too many bandwidth requests must be evicted by full validation"
+        );
+    }
+
+    /// More requests than the epoch has shards are accepted, e.g. a list made before a merge.
+    #[test]
+    fn test_chunk_with_bandwidth_requests_at_limit_accepted() {
+        let fixture = early_kickout_fixture();
+        let mut shards_manager = make_shards_manager(&fixture);
+
+        let requests = make_bandwidth_requests(MAX_SUPPORTED_SHARDS);
+        let (_, result) =
+            process_chunk_with_bandwidth_requests(&fixture, &mut shards_manager, requests);
+
+        assert_matches!(result, Ok(ProcessPartialEncodedChunkResult::HaveAllPartsAndReceipts));
     }
 
     #[test]

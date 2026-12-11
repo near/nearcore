@@ -20,12 +20,14 @@ use near_primitives::reed_solomon::{reed_solomon_encode, reed_solomon_part_lengt
 use near_primitives::sharding::{
     EncodedShardChunk, EncodedShardChunkBody, EncodedShardChunkV2, PartialEncodedChunk,
     PartialEncodedChunkPart, PartialEncodedChunkV2, PartialEncodedChunkV3, ReceiptProof,
-    ShardChunkHeader, ShardChunkHeaderV3, ShardChunkWithEncoding, TransactionReceipt,
+    ShardChunkHeader, ShardChunkHeaderInner, ShardChunkHeaderV3, ShardChunkWithEncoding,
+    TransactionReceipt,
 };
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::MerkleHash;
 use near_primitives::types::{AccountId, Balance, EpochId, Gas};
+use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature, ProtocolVersion};
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chunk_store::ChunkStoreAdapter;
@@ -260,17 +262,13 @@ impl ChunkTestFixture {
         }
     }
 
-    fn make_malicious_chunk_with_content(
-        &self,
-        content: EncodedShardChunkBody,
-        encoded_length: usize,
-        tx_root: CryptoHash,
-    ) -> (ShardChunkHeader, Vec<PartialEncodedChunkPart>) {
+    /// Signer of the producer of the mock chunk.
+    fn mock_chunk_producer_signer(&self) -> ValidatorSigner {
         let epoch_id = self
             .epoch_manager
             .get_epoch_id_from_prev_block(self.mock_chunk_header.prev_block_hash())
             .unwrap();
-        let signer = create_test_signer(
+        create_test_signer(
             self.epoch_manager
                 .get_chunk_producer_info(&ChunkProductionKey {
                     epoch_id,
@@ -280,7 +278,34 @@ impl ChunkTestFixture {
                 .unwrap()
                 .take_account_id()
                 .as_str(),
-        );
+        )
+    }
+
+    /// The mock chunk header with `bandwidth_requests`, re-signed. The mock parts still match it.
+    pub fn make_chunk_header_with_bandwidth_requests(
+        &self,
+        bandwidth_requests: BandwidthRequests,
+    ) -> ShardChunkHeader {
+        let ShardChunkHeader::V3(header) = &self.mock_chunk_header else {
+            panic!("fixture must produce a V3 chunk header");
+        };
+        let mut inner = header.inner.clone();
+        match &mut inner {
+            ShardChunkHeaderInner::V4(inner) => inner.bandwidth_requests = bandwidth_requests,
+            ShardChunkHeaderInner::V5(inner) => inner.bandwidth_requests = bandwidth_requests,
+            _ => panic!("fixture chunk header has no bandwidth requests"),
+        }
+        let header = ShardChunkHeaderV3::from_inner(inner, &self.mock_chunk_producer_signer());
+        ShardChunkHeader::V3(header)
+    }
+
+    fn make_malicious_chunk_with_content(
+        &self,
+        content: EncodedShardChunkBody,
+        encoded_length: usize,
+        tx_root: CryptoHash,
+    ) -> (ShardChunkHeader, Vec<PartialEncodedChunkPart>) {
+        let signer = self.mock_chunk_producer_signer();
         let (encoded_merkle_root, merkle_paths) = content.get_merkle_hash_and_paths();
         let header = ShardChunkHeader::V3(ShardChunkHeaderV3::new(
             *self.mock_chunk_header.prev_block_hash(),
