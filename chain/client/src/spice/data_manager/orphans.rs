@@ -452,11 +452,8 @@ impl SpiceDataManager {
                 }
             }
         }
-        let header = self.chain_store.get_block_header_if_exists(id.block_hash());
-        if header
-            .as_ref()
-            .is_some_and(|header| self.heights.expired(&DataId::Coded(id.clone()), header.height()))
-        {
+        let (header, at_height) = self.block_header_of(id.clone()).unzip();
+        if at_height.is_some_and(|id| self.heights.expired(&id)) {
             return Ok(PartsOutcome::NotWanted);
         }
         let block_epochs = match &header {

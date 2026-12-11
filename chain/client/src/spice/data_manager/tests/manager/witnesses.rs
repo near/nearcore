@@ -150,7 +150,7 @@ fn a_witness_is_settled_at_the_block_certifying_its_chunk_on_any_fork() {
 
     manager.track_block(&fork_certifier);
 
-    assert!(manager.manager.items.is_marked_done(&id));
+    assert!(manager.is_done(&id));
     assert!(!manager.is_pullable(&id));
     assert!(!manager.manager.pulls.holds_state_for(&id));
     let (commitment, parts) = encode_to_wire(&encoder(), &witness_data(&blocks[0], 0));
@@ -174,7 +174,7 @@ fn a_done_witness_holds_none_of_the_parts_it_collected() {
 
     manager.track_block(&fork_certifier);
 
-    assert!(manager.manager.items.is_marked_done(&id));
+    assert!(manager.is_done(&id));
     assert!(manager.coded_item(&id).commitments().is_none());
 }
 
@@ -195,7 +195,7 @@ fn a_done_witness_is_kept_past_the_final_head_until_it_expires() {
 
     manager.on_block_processed(&blocks[1]);
 
-    assert!(manager.manager.items.is_marked_done(&id));
+    assert!(manager.is_done(&id));
     // The canonical chain certifies the first block's chunks too, below the final head.
     let chunk_ids: Vec<SpiceChunkId> = manager
         .shard_ids

@@ -1,9 +1,10 @@
 use super::item::{AssembledDataError, SpiceData};
+use near_primitives::block_header::BlockHeader;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
-use near_primitives::types::{ShardId, SpiceChunkId};
+use near_primitives::types::{BlockHeight, ShardId, SpiceChunkId};
 use std::iter;
 
 /// Identity of one piece of distributed data the engine serves or tracks.
@@ -31,6 +32,65 @@ pub struct ReceiptProofId {
     pub source: SpiceChunkId,
     /// The destination shard of the receipts.
     pub to_shard: ShardId,
+}
+
+/// An id of data that belongs to one block, with that block's height read from the block's header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AtHeight<Id> {
+    id: Id,
+    height: BlockHeight,
+}
+
+/// An id of data that belongs to one block.
+pub(crate) trait InBlock {
+    /// Hash of the block the data belongs to.
+    fn block_hash(&self) -> &CryptoHash;
+}
+
+impl InBlock for CodedId {
+    fn block_hash(&self) -> &CryptoHash {
+        CodedId::block_hash(self)
+    }
+}
+
+impl InBlock for ReceiptProofId {
+    fn block_hash(&self) -> &CryptoHash {
+        &self.source.block_hash
+    }
+}
+
+impl<Id: InBlock> AtHeight<Id> {
+    /// `id` at the height of the block `header` heads; `None` if `id` belongs to another block.
+    pub(crate) fn new(header: &BlockHeader, id: Id) -> Option<Self> {
+        (id.block_hash() == header.hash()).then(|| Self { id, height: header.height() })
+    }
+}
+
+impl<Id> AtHeight<Id> {
+    /// `id` at `height`, taken on trust.
+    #[cfg(test)]
+    pub(crate) fn assumed(id: Id, height: BlockHeight) -> Self {
+        Self { id, height }
+    }
+
+    pub(crate) fn id(&self) -> &Id {
+        &self.id
+    }
+
+    /// Height of the block the data belongs to.
+    pub(crate) fn height(&self) -> BlockHeight {
+        self.height
+    }
+
+    pub(crate) fn into_id(self) -> Id {
+        self.id
+    }
+}
+
+impl From<AtHeight<ReceiptProofId>> for AtHeight<CodedId> {
+    fn from(proof: AtHeight<ReceiptProofId>) -> Self {
+        Self { id: CodedId::ReceiptProof(proof.id), height: proof.height }
+    }
 }
 
 /// Decoded data with the id it was checked against.

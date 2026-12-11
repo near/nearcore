@@ -159,7 +159,7 @@ fn producer(index: usize) -> AccountId {
 /// An item whose producers are `producer(0)` to `producer(count - 1)`.
 fn item_with_producers(count: usize) -> CodedItem {
     let producers = (0..count).map(producer).collect();
-    CodedItem::new(item_id(), 1, producers)
+    CodedItem::new(AtHeight::assumed(item_id(), 1), producers)
 }
 
 /// Inserts the first `DATA_PARTS` of `parts`, one from each of `senders`, and returns the

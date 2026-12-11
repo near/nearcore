@@ -1,6 +1,7 @@
 use super::code_chunks::CodeChunks;
+use super::heights::ChainHeights;
 use super::item::CodedItem;
-use super::{CodedId, DataId, remove_indexed};
+use super::{AtHeight, CodedId, DataId, ReceiptProofId, remove_indexed};
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -13,8 +14,6 @@ struct ItemMap {
     by_height: BTreeMap<BlockHeight, HashSet<DataId>>,
     /// The ids of the items that may be pulled, by height.
     pullable: BTreeMap<BlockHeight, HashSet<DataId>>,
-    /// The ids of the done items, by height.
-    done: BTreeMap<BlockHeight, HashSet<DataId>>,
 }
 
 impl ItemMap {
@@ -29,7 +28,6 @@ impl ItemMap {
         let item = self.items.remove(id)?;
         remove_indexed(&mut self.by_height, item.height, id);
         remove_indexed(&mut self.pullable, item.height, id);
-        remove_indexed(&mut self.done, item.height, id);
         Some(item)
     }
 
@@ -43,26 +41,6 @@ impl ItemMap {
         if let Some(item) = self.items.get(id) {
             remove_indexed(&mut self.pullable, item.height, id);
         }
-    }
-
-    fn mark_done(&mut self, id: &DataId) {
-        if let Some(item) = self.items.get_mut(id) {
-            item.mark_done();
-            self.done.entry(item.height).or_default().insert(id.clone());
-        }
-    }
-
-    fn is_marked_done(&self, id: &DataId) -> bool {
-        let Some(item) = self.items.get(id) else {
-            return false;
-        };
-        let indexed = self.done.get(&item.height).is_some_and(|ids| ids.contains(id));
-        debug_assert_eq!(indexed, item.is_done(), "the done index matches the item's state");
-        indexed
-    }
-
-    fn done_ids_in(&self, heights: impl RangeBounds<BlockHeight>) -> impl Iterator<Item = &DataId> {
-        self.done.range(heights).flat_map(|(_, ids)| ids)
     }
 
     /// The pullable ids at the `heights` lowest heights holding any.
@@ -89,6 +67,18 @@ impl ItemMap {
     }
 }
 
+/// Permission to track a pushed item: its id was untracked and not below its kind's lowest needed
+/// height when admitted.
+pub(super) struct PushAdmission {
+    id: AtHeight<CodedId>,
+}
+
+impl PushAdmission {
+    pub(super) fn id(&self) -> &CodedId {
+        self.id.id()
+    }
+}
+
 /// Every tracked item. An id is in one map, decided when it is first tracked by whether it is
 /// pushed to this node, and never moves.
 #[derive(Default)]
@@ -98,6 +88,8 @@ pub(super) struct Items {
     /// Items only pulled, by destination shard. The chunk executor declares and releases them.
     // TODO(spice-data-distribution): consider a fallback for a shard whose release never arrives.
     pull_only: HashMap<ShardId, ItemMap>,
+    /// The done receipt proofs of every map, by height.
+    done_receipt_proofs: BTreeMap<BlockHeight, HashSet<ReceiptProofId>>,
     /// The senders of each chunk's contract accesses. Pruned below the witness kind's lowest
     /// needed height.
     code_chunks: CodeChunks,
@@ -153,31 +145,57 @@ impl Items {
         self.map_of(id).is_some()
     }
 
-    /// Tracks the untracked `item`, pushed to this node.
-    pub(super) fn insert_push(&mut self, item: CodedItem) {
-        debug_assert!(!self.contains(&DataId::Coded(item.id.clone())), "an item is tracked once");
-        self.push.insert(item);
+    /// Admits the pushed item `id` unless it is tracked or below its kind's lowest needed height.
+    pub(super) fn admit_push(
+        &self,
+        heights: &ChainHeights,
+        id: AtHeight<CodedId>,
+    ) -> Option<PushAdmission> {
+        if heights.expired(&id) || self.contains(&DataId::Coded(id.id().clone())) {
+            return None;
+        }
+        Some(PushAdmission { id })
     }
 
-    /// Tracks the untracked receipt proof `item`, which is only pulled.
-    pub(super) fn insert_pull_only(&mut self, item: CodedItem) {
-        let id = DataId::Coded(item.id.clone());
-        debug_assert!(!self.contains(&id), "an item is tracked once");
-        let to_shard = to_shard(&id).expect("only receipt proofs are pulled only");
+    /// Tracks the pushed item `admission` admitted, produced by `producers`.
+    pub(super) fn insert_push(&mut self, admission: PushAdmission, producers: Vec<AccountId>) {
+        debug_assert!(
+            !self.contains(&DataId::Coded(admission.id().clone())),
+            "an item is tracked once"
+        );
+        self.push.insert(CodedItem::new(admission.id, producers));
+    }
+
+    /// Tracks the untracked receipt proof `proof`, produced by `producers`, which is only pulled.
+    pub(super) fn insert_pull_only(
+        &mut self,
+        proof: AtHeight<ReceiptProofId>,
+        producers: Vec<AccountId>,
+    ) {
+        let to_shard = proof.id().to_shard;
+        let id: AtHeight<CodedId> = proof.into();
+        debug_assert!(!self.contains(&DataId::Coded(id.id().clone())), "an item is tracked once");
+        let item = CodedItem::new(id, producers);
         self.pull_only.entry(to_shard).or_default().insert(item);
     }
 
     pub(super) fn remove(&mut self, id: &DataId) -> Option<CodedItem> {
-        if let Some(item) = self.push.remove(id) {
-            return Some(item);
+        let item = match self.push.remove(id) {
+            Some(item) => item,
+            None => {
+                let to_shard = to_shard(id)?;
+                let map = self.pull_only.get_mut(&to_shard)?;
+                let item = map.remove(id);
+                if map.items.is_empty() {
+                    self.pull_only.remove(&to_shard);
+                }
+                item?
+            }
+        };
+        if let DataId::Coded(CodedId::ReceiptProof(proof)) = id {
+            remove_indexed(&mut self.done_receipt_proofs, item.height, proof);
         }
-        let to_shard = to_shard(id)?;
-        let map = self.pull_only.get_mut(&to_shard)?;
-        let item = map.remove(id);
-        if map.items.is_empty() {
-            self.pull_only.remove(&to_shard);
-        }
-        item
+        Some(item)
     }
 
     /// Makes the tracked item `id` open to pulling; does nothing for an untracked one.
@@ -196,23 +214,27 @@ impl Items {
     /// Marks the tracked item `id` done and drops the parts it holds; does nothing for an untracked
     /// one.
     pub(super) fn mark_done(&mut self, id: &DataId) {
-        if let Some(map) = self.map_of_mut(id) {
-            map.mark_done(id);
+        let DataId::Coded(id) = id;
+        let Some(item) = self.coded_mut(id) else {
+            return;
+        };
+        item.mark_done();
+        let height = item.height;
+        if let CodedId::ReceiptProof(proof) = id {
+            self.done_receipt_proofs.entry(height).or_default().insert(proof.clone());
         }
     }
 
-    pub(super) fn is_marked_done(&self, id: &DataId) -> bool {
-        self.map_of(id).is_some_and(|map| map.is_marked_done(id))
+    pub(super) fn is_done(&self, id: &DataId) -> bool {
+        self.get(id).is_some_and(CodedItem::is_done)
     }
 
-    /// The done items of every map at `heights`.
-    pub(super) fn done_ids_in(
+    /// The done receipt proofs at `heights`.
+    pub(super) fn done_receipt_proofs_in(
         &self,
-        heights: impl RangeBounds<BlockHeight> + Clone,
-    ) -> impl Iterator<Item = &DataId> {
-        self.push
-            .done_ids_in(heights.clone())
-            .chain(self.pull_only.values().flat_map(move |map| map.done_ids_in(heights.clone())))
+        heights: impl RangeBounds<BlockHeight>,
+    ) -> impl Iterator<Item = &ReceiptProofId> {
+        self.done_receipt_proofs.range(heights).flat_map(|(_, ids)| ids)
     }
 
     /// The pullable pushed items at the `heights` lowest heights holding any.

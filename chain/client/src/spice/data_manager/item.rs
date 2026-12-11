@@ -1,4 +1,4 @@
-use super::{CodedId, Decoded};
+use super::{AtHeight, CodedId, Decoded};
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_primitives::hash::hash;
 use near_primitives::merkle::{MerklePath, verify_path_with_index};
@@ -53,12 +53,16 @@ enum FetchState {
 pub(super) enum CommitmentState {
     /// Collecting parts toward a decode.
     Tracking(CodedTracker),
-    /// Decoded, to data or to garbage. Nothing more can arrive under it.
-    Settled,
+    /// Decoded to the item's data. Nothing more can arrive under it.
+    Decoded,
+    /// Decoded to garbage. Nothing more can arrive under it.
+    Garbage,
 }
 
 impl CodedItem {
-    pub(crate) fn new(id: CodedId, height: BlockHeight, producers: Vec<AccountId>) -> Self {
+    pub(crate) fn new(id: AtHeight<CodedId>, producers: Vec<AccountId>) -> Self {
+        let height = id.height();
+        let id = id.into_id();
         let producers = producers
             .into_iter()
             .map(|account_id| ItemProducer { account_id, commitment: None })
@@ -66,7 +70,6 @@ impl CodedItem {
         Self { id, height, producers, state: FetchState::Fetching(HashMap::new()) }
     }
 
-    /// Drops the commitments; later parts are answered with `AlreadySettled`.
     pub(super) fn mark_done(&mut self) {
         self.state = FetchState::Done;
     }
@@ -89,7 +92,7 @@ impl CodedItem {
             CommitmentState::Tracking(tracker) => {
                 Some((self.contributors(commitment).into_iter().collect(), tracker))
             }
-            CommitmentState::Settled => None,
+            CommitmentState::Decoded | CommitmentState::Garbage => None,
         })
     }
 
@@ -137,7 +140,10 @@ impl CodedItem {
         }
         *bound = Some(commitment.clone());
 
-        if matches!(commitments.get(&commitment), Some(CommitmentState::Settled)) {
+        if matches!(
+            commitments.get(&commitment),
+            Some(CommitmentState::Decoded | CommitmentState::Garbage)
+        ) {
             return PartInsertResult::AlreadySettled;
         }
         let encoded_length =
@@ -157,8 +163,11 @@ impl CodedItem {
             tracker.insert_part(id, &commitment, ordinal, part)
         };
         match &result {
-            PartInsertResult::Decoded(_) | PartInsertResult::Garbage(_) => {
-                commitments.insert(commitment.clone(), CommitmentState::Settled);
+            PartInsertResult::Decoded(_) => {
+                commitments.insert(commitment.clone(), CommitmentState::Decoded);
+            }
+            PartInsertResult::Garbage(_) => {
+                commitments.insert(commitment.clone(), CommitmentState::Garbage);
             }
             PartInsertResult::Accepted
             | PartInsertResult::Duplicate

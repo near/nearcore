@@ -43,6 +43,19 @@ fn track_block_tracks_exactly_the_needed_items_once() {
 }
 
 #[spice_only_test]
+fn a_block_listing_an_id_twice_tracks_it_once() {
+    let (chain, blocks) = chain_with_blocks(5);
+    let block = &blocks[4];
+    let mut manager = TestManager::new(&chain);
+    let DataId::Coded(id) = receipt_id(block, 0, 1);
+
+    manager.manager.track_pushed(block.header(), vec![id.clone(), id]).unwrap();
+
+    assert!(manager.is_tracking(&receipt_id(block, 0, 1)));
+    assert_eq!(manager.manager.items.ids_in(..).count(), 1);
+}
+
+#[spice_only_test]
 fn track_block_skips_items_already_on_disk() {
     let (chain, blocks) = chain_with_blocks(1);
     let block = &blocks[0];
@@ -212,6 +225,19 @@ fn a_fork_block_at_or_below_the_final_head_is_not_tracked() {
 }
 
 #[spice_only_test]
+fn a_needed_receipt_proof_from_a_block_whose_header_is_not_stored_is_not_tracked() {
+    let (chain, _blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let source = SpiceChunkId { block_hash: hash(b"unknown block"), shard_id: ShardId::new(0) };
+
+    let requests = manager.need(1, slice::from_ref(&source));
+
+    assert!(requests.is_empty());
+    let id = DataId::receipt_proof(source.block_hash, source.shard_id, ShardId::new(1));
+    assert!(!manager.is_tracking(&id));
+}
+
+#[spice_only_test]
 fn a_certified_chunk_makes_its_own_items_pullable_and_not_a_fork_sibling_at_the_same_height() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let canonical_at_4 = process_block_at(&mut chain, &blocks[1], 4);
@@ -367,6 +393,66 @@ fn a_done_item_is_dropped_once_the_final_head_reaches_it() {
     manager.set_final_head(&blocks[2]);
     manager.on_block_processed(&blocks[5]);
     manager.assert_forgotten(&ids[0]);
+}
+
+/// One proof is done after the final head passed its height, the other before the head reaches it.
+#[spice_only_test]
+fn a_done_pull_only_proof_is_dropped_once_the_final_head_reaches_it() {
+    let (chain, blocks) = chain_with_blocks(6);
+    let mut manager = TestManager::pull_only(&chain, 1);
+    let sources = [manager.certified_chunk(&blocks[0], 0), manager.certified_chunk(&blocks[1], 0)];
+    let ids = [receipt_id(&blocks[0], 0, 1), receipt_id(&blocks[1], 0, 1)];
+    manager.need(1, &sources);
+    manager.set_final_head(&blocks[0]);
+    manager.on_block_processed(&blocks[2]);
+
+    let data = receipt_data(0, 1);
+    manager.deliver(&producers()[0], &ids[0], &data);
+    save_proof(&chain, &blocks[0], &data);
+    manager.deliver(&producers()[0], &ids[1], &data);
+    save_proof(&chain, &blocks[1], &data);
+    manager.on_block_processed(&blocks[3]);
+    assert!(manager.is_done(&ids[0]));
+    assert!(manager.is_done(&ids[1]));
+
+    manager.set_final_head(&blocks[1]);
+    manager.on_block_processed(&blocks[4]);
+    manager.assert_forgotten(&ids[0]);
+    manager.assert_forgotten(&ids[1]);
+}
+
+#[spice_only_test]
+fn a_done_pull_only_proof_released_before_the_final_head_reaches_it_is_forgotten() {
+    let (chain, blocks) = chain_with_blocks(3);
+    let mut manager = TestManager::pull_only(&chain, 1);
+    let source = manager.certified_chunk(&blocks[0], 0);
+    let id = receipt_id(&blocks[0], 0, 1);
+    manager.need(1, &[source]);
+    manager.deliver(&producers()[0], &id, &receipt_data(0, 1));
+    save_proof(&chain, &blocks[0], &receipt_data(0, 1));
+    manager.on_block_processed(&blocks[1]);
+    assert!(manager.is_done(&id));
+
+    manager.change_needs(1, NeedChange::NoLongerNeeded);
+    manager.assert_forgotten(&id);
+    manager.set_final_head(&blocks[1]);
+    manager.on_block_processed(&blocks[2]);
+    manager.assert_forgotten(&id);
+}
+
+#[spice_only_test]
+fn a_done_pushed_proof_expired_by_the_final_execution_head_is_forgotten() {
+    let (chain, blocks) = chain_with_blocks(3);
+    let mut manager = TestManager::new(&chain);
+    let id = manager.track_needed_proof(&blocks[0]);
+    manager.deliver(&producers()[0], &id, &receipt_data(0, 1));
+    save_proof(&chain, &blocks[0], &receipt_data(0, 1));
+    manager.on_block_processed(&blocks[1]);
+    assert!(manager.is_done(&id));
+
+    manager.set_final_execution_head(&blocks[1]);
+    manager.on_block_processed(&blocks[2]);
+    manager.assert_forgotten(&id);
 }
 
 #[spice_only_test]

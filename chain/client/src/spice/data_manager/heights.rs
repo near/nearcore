@@ -1,4 +1,4 @@
-use super::{CodedId, DataId};
+use super::{AtHeight, CodedId};
 use near_primitives::types::BlockHeight;
 use std::ops::{Bound, Range};
 
@@ -48,14 +48,14 @@ impl ChainHeights {
         Some(from)
     }
 
-    /// Whether `id` at `height` is below its kind's lowest needed height.
-    pub(super) fn expired(&self, id: &DataId, height: BlockHeight) -> bool {
+    /// Whether the pushed item `id` is below its kind's lowest needed height.
+    pub(super) fn expired(&self, id: &AtHeight<CodedId>) -> bool {
         self.lowest_needed.is_some_and(|lowest_needed| {
-            let lowest = match id {
-                DataId::Coded(CodedId::ReceiptProof(_)) => lowest_needed.receipt_proofs,
-                DataId::Coded(CodedId::Witness(_)) => lowest_needed.witnesses,
+            let lowest = match id.id() {
+                CodedId::ReceiptProof(_) => lowest_needed.receipt_proofs,
+                CodedId::Witness(_) => lowest_needed.witnesses,
             };
-            height < lowest
+            id.height() < lowest
         })
     }
 
