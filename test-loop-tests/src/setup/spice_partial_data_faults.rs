@@ -39,22 +39,21 @@ pub struct SpicePartialDataFaultState {
 /// takes effect on the next message.
 ///
 /// Keying by sender covers every way partial data leaves a node: the push, the all-stake fallback
-/// push, and the response to a data request. Contract accesses travel as their own message and
-/// are dropped separately by `drop_contract_accesses_from`; contract code is never faulted.
-// TODO(spice-data-distribution): fault contract code responses too, so a test can drop them or
-// answer with bytes that do not hash to the requested code.
+/// push, and the response to a data request, contract code included. Contract accesses travel as
+/// their own message and are dropped separately by `drop_contract_accesses_from`.
 #[derive(Default)]
 pub struct SpicePartialDataFaults {
     /// Partial data these accounts send never arrives.
     pub drop_from: HashSet<AccountId>,
     /// Partial data these accounts send arrives this much later than usual (test-loop time).
     pub delay_from: HashMap<AccountId, Duration>,
-    /// One byte of one part is flipped and the message re-signed, so the fault is attributable to
-    /// the sender rather than to a broken signature.
+    /// One byte of one part, or of the contract code, is flipped and the message re-signed, so the
+    /// fault is attributable to the sender rather than to a broken signature.
     pub corrupt_from: HashSet<AccountId>,
-    /// These accounts send their parts a second time under a conflicting commitment.
+    /// These accounts send their parts a second time under a conflicting commitment. Contract code
+    /// has no commitment and is left alone.
     pub equivocate_from: HashSet<AccountId>,
-    /// Limits every fault above to one kind of data. `None` faults both kinds.
+    /// Limits every fault above to one kind of data. `None` faults every kind.
     pub only_kind: Option<SpiceDataKind>,
     /// Contract accesses these accounts send never arrive. Partial data is unaffected.
     pub drop_contract_accesses_from: HashSet<AccountId>,
@@ -65,6 +64,7 @@ pub struct SpicePartialDataFaults {
 pub enum SpiceDataKind {
     Witness,
     ReceiptProof,
+    ContractCode,
 }
 
 impl SpiceDataKind {
@@ -74,6 +74,7 @@ impl SpiceDataKind {
             SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::ReceiptProof { .. }) => {
                 Self::ReceiptProof
             }
+            SpiceDataIdentifier::ContractCode { .. } => Self::ContractCode,
         }
     }
 }
@@ -202,7 +203,7 @@ fn install_spice_partial_data_fault_handler(
                 faults.drop_from.contains(&sender),
                 faults.delay_from.get(&sender).copied(),
                 faults.corrupt_from.contains(&sender),
-                faults.equivocate_from.contains(&sender),
+                faults.equivocate_from.contains(&sender) && kind != SpiceDataKind::ContractCode,
             )
         };
         if drop_it {
@@ -262,13 +263,21 @@ fn install_spice_partial_data_fault_handler(
 // TODO(spice-data-distribution): a pull response carries several parts, and how much of one the
 // receiver keeps depends on where the bad part sits. Corrupting a chosen ordinal is only worth
 // testing once the receiver verifies every part before inserting any.
+/// Contract code gets a flipped byte, so it no longer hashes to its code hash.
 fn with_corrupted_part(data: &SpicePartialData) -> SpicePartialData {
     let signer = create_test_signer(data.sender().as_str());
     let mut content = data.content().clone();
-    let SpiceDataContent::Coded { parts, .. } = &mut content;
-    let part = parts.first_mut().expect("pushed data carries a part");
-    let byte = part.part.first_mut().expect("part is not empty");
-    *byte ^= 1;
+    match &mut content {
+        SpiceDataContent::Coded { parts, .. } => {
+            let part = parts.first_mut().expect("pushed data carries a part");
+            let byte = part.part.first_mut().expect("part is not empty");
+            *byte ^= 1;
+        }
+        SpiceDataContent::ContractCode { bytes, .. } => {
+            let byte = bytes.first_mut().expect("contract code is not empty");
+            *byte ^= 1;
+        }
+    }
     SpicePartialData::new(content, &signer)
 }
 
@@ -277,7 +286,9 @@ fn with_corrupted_part(data: &SpicePartialData) -> SpicePartialData {
 /// the recipient tracks a second commitment for the item, holding parts under both.
 fn with_conflicting_commitment(data: &SpicePartialData) -> SpicePartialData {
     let signer = create_test_signer(data.sender().as_str());
-    let SpiceDataContent::Coded { id, commitment, parts } = data.content();
+    let SpiceDataContent::Coded { id, commitment, parts } = data.content() else {
+        panic!("only coded data has a second commitment");
+    };
     let mut part = parts.first().expect("partial data carries a part").clone();
     let byte = part.part.first_mut().expect("part is not empty");
     *byte ^= 1;

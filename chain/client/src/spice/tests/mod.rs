@@ -30,7 +30,7 @@ mod data_distributor_wire;
 
 /// The wire id of a witness or receipt proof.
 pub(crate) fn coded_wire_id(id: &DataId) -> SpiceDataIdentifier {
-    let DataId::Coded(id) = id;
+    let DataId::Coded(id) = id else { panic!("contract code has no wire id without a chunk") };
     SpiceDataIdentifier::Coded(id.into())
 }
 

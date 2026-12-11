@@ -140,9 +140,10 @@ fn a_single_honest_producer_whose_push_arrived_completes_at_the_next_block() {
     for fake in &liars.fakes {
         assert_matches!(
             manager.coded_item(&id).commitments().unwrap()[&fake.commitment],
-            CommitmentState::Settled
+            CommitmentState::Garbage
         );
     }
+    assert_eq!(manager.coded_item(&id).decoded_contributors(), HashSet::from([&honest.producer]));
 }
 
 #[test]

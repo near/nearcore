@@ -49,12 +49,13 @@ fn part_of_the_wrong_width_settles_its_commitment_and_binds_its_sender() {
 
     assert_matches!(in_range, PartInsertResult::Garbage(AssembledDataError::WrongTotalParts));
     assert_matches!(out_of_range, PartInsertResult::Garbage(AssembledDataError::WrongTotalParts));
-    assert_matches!(item.commitments().unwrap()[&in_range_commitment], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&in_range_commitment], CommitmentState::Garbage);
     assert_matches!(
         item.commitments().unwrap()[&out_of_range_commitment],
-        CommitmentState::Settled
+        CommitmentState::Garbage
     );
     assert!(tracked_commitments(&item).is_empty());
+    assert!(item.decoded_contributors().is_empty());
     // The claim bound its sender, so it may not back another commitment.
     let result = item.insert_part(&encoder, alice, second_parts.remove(0));
     assert_matches!(result, PartInsertResult::ConflictingCommitment);
@@ -88,7 +89,7 @@ fn part_of_the_wrong_length_settles_its_commitment_and_binds_its_sender() {
             commit_parts(bad_parts, encoded_length as u64, CryptoHash::default());
         let result = item.insert_part(&encoder, sender, bad_verified.remove(0));
         assert_matches!(result, PartInsertResult::Garbage(AssembledDataError::WrongPartLength));
-        assert_matches!(item.commitments().unwrap()[&bad], CommitmentState::Settled);
+        assert_matches!(item.commitments().unwrap()[&bad], CommitmentState::Garbage);
         assert_eq!(item.contributors(&bad), HashSet::from([&producer(sender)]));
     }
 
@@ -96,9 +97,10 @@ fn part_of_the_wrong_length_settles_its_commitment_and_binds_its_sender() {
     let (huge, mut huge_verified) = commit_parts(raw_parts, u64::MAX, CryptoHash::default());
     let result = item.insert_part(&encoder, carol, huge_verified.remove(0));
     assert_matches!(result, PartInsertResult::Garbage(AssembledDataError::WrongPartLength));
-    assert_matches!(item.commitments().unwrap()[&huge], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&huge], CommitmentState::Garbage);
 
     assert!(tracked_commitments(&item).is_empty());
+    assert!(item.decoded_contributors().is_empty());
     // Each claim bound its sender; an uninvolved sender may still open a commitment.
     let result = item.insert_part(&encoder, alice, second_parts.remove(0));
     assert_matches!(result, PartInsertResult::ConflictingCommitment);
@@ -166,9 +168,10 @@ fn decode_settles_the_commitment_and_refuses_later_parts_under_it() {
     let data = decode(&mut item, &encoder, parts, backers.clone());
 
     assert_matches!(data, Decoded::ReceiptProof(..));
-    assert_matches!(item.commitments().unwrap()[&commitment], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&commitment], CommitmentState::Decoded);
     assert!(tracked_commitments(&item).is_empty());
     assert_eq!(item.contributors(&commitment).len(), DATA_PARTS);
+    assert_eq!(item.decoded_contributors(), item.contributors(&commitment));
     // A re-sent part under the settled commitment is not needed, from anyone.
     for (part, sender) in late_parts.into_iter().zip([backers.start, fresh]) {
         let result = item.insert_part(&encoder, sender, part);
@@ -218,8 +221,9 @@ fn second_commitment_decodes_after_the_first_settled() {
 
     assert_eq!(first_decoded, decoded_data(&item_id().into(), first_data));
     assert_eq!(second_decoded, decoded_data(&item_id().into(), second_data));
-    assert_matches!(item.commitments().unwrap()[&first], CommitmentState::Settled);
-    assert_matches!(item.commitments().unwrap()[&second], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&first], CommitmentState::Decoded);
+    assert_matches!(item.commitments().unwrap()[&second], CommitmentState::Decoded);
+    assert_eq!(item.decoded_contributors().len(), 2 * DATA_PARTS);
 }
 
 #[test]
@@ -238,7 +242,8 @@ fn decoded_data_not_matching_the_committed_hash_is_garbage() {
     };
     assert_matches!(error, AssembledDataError::HashMismatch);
     assert_eq!(item.contributors(&lying).len(), DATA_PARTS);
-    assert_matches!(item.commitments().unwrap()[&lying], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&lying], CommitmentState::Garbage);
+    assert!(item.decoded_contributors().is_empty());
 }
 
 #[test]
@@ -255,7 +260,8 @@ fn decoded_data_not_matching_its_id_is_garbage() {
     };
     assert_matches!(error, AssembledDataError::InvalidToShardId);
     assert_eq!(item.contributors(&other).len(), DATA_PARTS);
-    assert_matches!(item.commitments().unwrap()[&other], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&other], CommitmentState::Garbage);
+    assert!(item.decoded_contributors().is_empty());
 }
 
 #[test]
@@ -271,7 +277,8 @@ fn decoded_data_from_another_source_shard_is_garbage() {
         panic!("mismatched commitment did not report garbage: {result:?}");
     };
     assert_matches!(error, AssembledDataError::InvalidFromShardId);
-    assert_matches!(item.commitments().unwrap()[&other], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&other], CommitmentState::Garbage);
+    assert!(item.decoded_contributors().is_empty());
 }
 
 #[test]
@@ -296,7 +303,8 @@ fn garbage_decode_settles_the_commitment_and_leaves_the_others_tracked() {
     };
     assert_matches!(error, AssembledDataError::Undecodable);
     assert_eq!(item.contributors(&garbage).len(), DATA_PARTS);
-    assert_matches!(item.commitments().unwrap()[&garbage], CommitmentState::Settled);
+    assert_matches!(item.commitments().unwrap()[&garbage], CommitmentState::Garbage);
+    assert!(item.decoded_contributors().is_empty());
     assert_eq!(tracked_commitments(&item), HashSet::from([&honest]));
     // A re-sent garbage part under the settled commitment is not needed.
     for (part, sender) in late_garbage_parts.into_iter().zip([liars.start, fresh]) {

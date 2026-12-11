@@ -176,9 +176,7 @@ impl Config {
         config.rate_limits.insert(ContractCodeRequest, contract_deploys_config.clone());
         config.rate_limits.insert(ContractCodeResponse, contract_deploys_config.clone());
         config.rate_limits.insert(PartialEncodedContractDeploys, contract_deploys_config.clone());
-        config.rate_limits.insert(SpiceChunkContractAccesses, contract_deploys_config.clone());
-        config.rate_limits.insert(SpiceContractCodeRequest, contract_deploys_config.clone());
-        config.rate_limits.insert(SpiceContractCodeResponse, contract_deploys_config);
+        config.rate_limits.insert(SpiceChunkContractAccesses, contract_deploys_config);
 
         let spice_partial_data_config = basic_config(1_000);
         config.rate_limits.insert(SpicePartialData, spice_partial_data_config.clone());
@@ -258,8 +256,6 @@ pub enum RateLimitedPeerMessageKey {
     SpiceChunkEndorsement,
     SpiceDataRequest,
     SpiceChunkContractAccesses,
-    SpiceContractCodeRequest,
-    SpiceContractCodeResponse,
     StatePartRequest,
     StateHeaderRequest,
     StateRequestAck,
@@ -304,6 +300,8 @@ fn get_key_and_token_cost(message: &PeerMessage) -> Option<(RateLimitedPeerMessa
                 T1MessageBody::ContractCodeRequest(_) => Some((ContractCodeRequest, 1)),
                 T1MessageBody::ContractCodeResponse(_) => Some((ContractCodeResponse, 1)),
                 T1MessageBody::VersionedChunkEndorsement(_) => Some((ChunkEndorsement, 1)),
+                // TODO(spice-data-distribution): give contract code content (up to 4 MiB) a key of
+                // its own, so code cannot use up the tokens witness parts need.
                 T1MessageBody::SpicePartialData(_) => Some((SpicePartialData, 1)),
                 T1MessageBody::SpiceChunkEndorsement(_) => Some((SpiceChunkEndorsement, 1)),
                 T1MessageBody::SpiceDataRequest(request) => {
@@ -312,8 +310,6 @@ fn get_key_and_token_cost(message: &PeerMessage) -> Option<(RateLimitedPeerMessa
                 T1MessageBody::SpiceChunkContractAccesses(_) => {
                     Some((SpiceChunkContractAccesses, 1))
                 }
-                T1MessageBody::SpiceContractCodeRequest(_) => Some((SpiceContractCodeRequest, 1)),
-                T1MessageBody::SpiceContractCodeResponse(_) => Some((SpiceContractCodeResponse, 1)),
                 T1MessageBody::VersionedPartialEncodedStateWitness(_) => {
                     Some((PartialEncodedStateWitness, 1))
                 }

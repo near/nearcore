@@ -163,7 +163,7 @@ fn parts_for_a_block_whose_epoch_data_is_not_stored_are_rejected() {
 
     let result = manager.verify_from(&producers()[0], &id, &commitment, parts);
 
-    assert_matches!(result, Err(WireError::Rejected(Rejected::UnknownEpoch)));
+    assert_matches!(result, Err(PartialDataError::Rejected(Rejected::UnknownEpoch)));
 }
 
 #[test]

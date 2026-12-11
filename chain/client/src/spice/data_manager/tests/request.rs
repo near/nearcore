@@ -1,6 +1,7 @@
 use super::*;
 use crate::spice::data_distributor_wire::CheckedDataRequest;
 use near_primitives::spice::data_request::SpiceDataRequest;
+use near_primitives::spice::partial_data::SpiceCodedDataIdentifier;
 use near_store::{DBCol, HEAD_KEY};
 
 fn test_checker(chain: &Chain) -> WireVerifier {
@@ -268,4 +269,41 @@ fn a_request_from_a_non_validator_is_accepted_unverified() {
 
     let (checked_requester, _items) = checked.unwrap().into_parts();
     assert_eq!(checked_requester, Requester::Unverified(outsider));
+}
+
+/// `count` distinct contract code entries, each asking for ordinal 0.
+fn code_wants(count: u8) -> BTreeMap<SpiceDataIdentifier, BTreeSet<u64>> {
+    (0..count)
+        .map(|index| {
+            let id = SpiceDataIdentifier::ContractCode {
+                block_hash: CryptoHash::default(),
+                shard_id: ShardId::new(0),
+                code_hash: CryptoHash::hash_bytes(&[index]).into(),
+            };
+            (id, ordinals(&[0]))
+        })
+        .collect()
+}
+
+#[test]
+fn a_request_with_more_code_entries_than_the_limit_is_refused() {
+    let request = check(code_wants(MAX_REQUESTED_CODES as u8 + 1));
+
+    assert_matches!(request, Err(WireError::Rejected(Rejected::TooManyCodes)));
+}
+
+#[test]
+fn a_request_with_the_most_code_entries_and_witnesses_is_accepted() {
+    let mut wants = code_wants(MAX_REQUESTED_CODES as u8);
+    for shard in 0..MAX_REQUESTED_WITNESSES as u64 {
+        let id = SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::Witness {
+            block_hash: CryptoHash::default(),
+            shard_id: ShardId::new(shard),
+        });
+        wants.insert(id, ordinals(&[0]));
+    }
+
+    let (_requester, items) = check(wants).unwrap().into_parts();
+
+    assert_eq!(items.len(), MAX_REQUESTED_CODES + MAX_REQUESTED_WITNESSES);
 }

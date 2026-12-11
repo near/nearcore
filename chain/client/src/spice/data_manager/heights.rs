@@ -1,4 +1,4 @@
-use super::{CodedId, DataId};
+use super::CodedId;
 use near_primitives::types::BlockHeight;
 use std::ops::{Bound, Range};
 
@@ -17,6 +17,8 @@ pub(super) struct ChainHeights {
     lowest_needed: Option<LowestNeededHeights>,
     /// Highest consensus final head.
     final_head: Option<BlockHeight>,
+    /// Highest processed block.
+    highest_processed: Option<BlockHeight>,
 }
 
 impl ChainHeights {
@@ -48,12 +50,22 @@ impl ChainHeights {
         Some(from)
     }
 
+    /// Raises the highest processed height to `height`.
+    pub(super) fn update_highest_processed(&mut self, height: BlockHeight) {
+        self.highest_processed = Some(self.highest_processed.map_or(height, |h| h.max(height)));
+    }
+
+    /// The highest processed height; `None` until a block is processed.
+    pub(super) fn highest_processed(&self) -> Option<BlockHeight> {
+        self.highest_processed
+    }
+
     /// Whether `id` at `height` is below its kind's lowest needed height.
-    pub(super) fn expired(&self, id: &DataId, height: BlockHeight) -> bool {
+    pub(super) fn expired(&self, id: &CodedId, height: BlockHeight) -> bool {
         self.lowest_needed.is_some_and(|lowest_needed| {
             let lowest = match id {
-                DataId::Coded(CodedId::ReceiptProof(_)) => lowest_needed.receipt_proofs,
-                DataId::Coded(CodedId::Witness(_)) => lowest_needed.witnesses,
+                CodedId::ReceiptProof(_) => lowest_needed.receipt_proofs,
+                CodedId::Witness(_) => lowest_needed.witnesses,
             };
             height < lowest
         })

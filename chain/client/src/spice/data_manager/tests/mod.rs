@@ -2,7 +2,9 @@ use super::item::{CodedItem, CodedTracker, CommitmentState, PartInsertResult};
 use super::request::Requester;
 use super::*;
 use crate::spice::chunk_executor_actor::{save_receipt_proof, save_witness_and_contract_accesses};
-use crate::spice::data_distributor_wire::{Authenticated, Rejected, WireError, WireVerifier};
+use crate::spice::data_distributor_wire::{
+    Authenticated, PartialDataError, Rejected, WireError, WireVerifier,
+};
 use crate::spice::tests::coded_wire_id;
 use assert_matches::assert_matches;
 use near_async::time::Clock;
@@ -37,12 +39,14 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod heights;
 mod item;
 mod manager;
 mod orphans;
 mod request;
 mod serve;
 mod serve_cap;
+mod serve_code;
 
 /// Data parts of the encoder every test here uses: `max((5 * DATA_PARTS_RATIO) as usize, 1)`.
 const DATA_PARTS: usize = 3;
@@ -67,9 +71,9 @@ fn item_id() -> CodedId {
     ))
 }
 
-/// The coded id `id` names.
+/// The coded id `id` names; panics for contract code.
 fn coded(id: &DataId) -> &CodedId {
-    let DataId::Coded(id) = id;
+    let DataId::Coded(id) = id else { panic!("expected a coded id, got {id:?}") };
     id
 }
 
@@ -310,7 +314,7 @@ fn signed_by(
     commitment: &SpiceDataCommitment,
     parts: Vec<SpiceDataPart>,
 ) -> SpicePartialData {
-    let DataId::Coded(id) = id;
+    let DataId::Coded(id) = id else { panic!("contract code is not sent as parts") };
     let content = SpiceDataContent::Coded { id: id.into(), commitment: commitment.clone(), parts };
     SpicePartialData::new(content, signer)
 }
@@ -425,9 +429,15 @@ fn test_server(chain: &Chain) -> SpiceDataServer {
     )
 }
 
+/// What the serve cap of the coded item `id` counts against.
+fn served_id(id: &DataId) -> ServedId {
+    let DataId::Coded(id) = id else { panic!("a contract code id names a chunk") };
+    ServedId::Coded(id.clone())
+}
+
 /// The item of a request for `ordinals` of `id`.
 fn requested_item(id: &DataId, ordinals: BTreeSet<u64>) -> RequestedItem {
-    let DataId::Coded(id) = id;
+    let DataId::Coded(id) = id else { panic!("a contract code request names a chunk") };
     RequestedItem::new(RequestedId::Coded(id.clone()), ordinals).unwrap()
 }
 
@@ -441,7 +451,10 @@ fn wire(
 
 impl SpiceDataManager {
     /// `data` checked by the wire module of this node.
-    fn verify(&self, data: SpicePartialData) -> Result<Authenticated<ReceivedData>, WireError> {
+    fn verify(
+        &self,
+        data: SpicePartialData,
+    ) -> Result<Authenticated<ReceivedData>, PartialDataError> {
         wire(&self.chain_store, &self.epoch_manager).verify_partial_data(data)
     }
 

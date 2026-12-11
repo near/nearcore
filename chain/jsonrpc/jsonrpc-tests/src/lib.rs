@@ -262,6 +262,8 @@ pub fn create_test_setup_with_accounts_and_validity(
             noop().into_multi_sender(),
             signer.clone(),
             spice_core_writer_adapter.as_sender(),
+            spice_data_distributor_adapter.as_sender(),
+            spice_chunk_validator_adapter.as_sender(),
             ApplyChunksSpawner::default(),
         );
         let spice_chunk_validator_addr =

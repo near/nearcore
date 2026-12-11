@@ -1,9 +1,11 @@
+use super::contract_code::ContractCodeServePolicy;
 use super::receipt_proof::ReceiptProofServePolicy;
 use super::witness::WitnessServePolicy;
 use crate::spice::data_manager::{CodedId, SpiceData};
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
-use near_primitives::types::AccountId;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
+use near_primitives::types::{AccountId, SpiceChunkId};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -13,6 +15,7 @@ use std::sync::Arc;
 pub(crate) struct ServePolicies {
     receipt_proofs: ReceiptProofServePolicy,
     witnesses: WitnessServePolicy,
+    contract_code: ContractCodeServePolicy,
 }
 
 impl ServePolicies {
@@ -25,7 +28,8 @@ impl ServePolicies {
                 chain_store.clone(),
                 epoch_manager.clone(),
             ),
-            witnesses: WitnessServePolicy::new(chain_store, epoch_manager),
+            witnesses: WitnessServePolicy::new(chain_store.clone(), epoch_manager.clone()),
+            contract_code: ContractCodeServePolicy::new(chain_store, epoch_manager),
         }
     }
 
@@ -48,5 +52,14 @@ impl ServePolicies {
                 .stored_data(id)
                 .map(|witness| SpiceData::StateWitness(Box::new(witness))),
         }
+    }
+
+    /// The code of `code_hash`, if `chunk` accessed it and this node has it.
+    pub(crate) fn stored_code(
+        &self,
+        chunk: &SpiceChunkId,
+        code_hash: &CodeHash,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.contract_code.stored_code(chunk, code_hash)
     }
 }

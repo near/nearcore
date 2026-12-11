@@ -35,7 +35,11 @@ fn an_encoded_length_over_its_kinds_cap_is_rejected_for_a_tracked_item_and_an_or
         for encoded_length in [cap + 1, u64::MAX] {
             let (commitment, parts) = claiming(encoded_length);
             let result = manager.manager.verify_from(&producers()[0], id, &commitment, parts);
-            assert_matches!(result, Err(WireError::Rejected(Rejected::SizeOutOfBounds)), "{id:?}");
+            assert_matches!(
+                result,
+                Err(PartialDataError::Rejected(Rejected::SizeOutOfBounds)),
+                "{id:?}"
+            );
         }
     }
 }
@@ -105,7 +109,11 @@ fn a_merkle_proof_taller_than_any_items_tree_is_rejected_for_a_tracked_item_and_
 
         let result = manager.manager.verify_from(&producers()[0], id, &commitment, parts);
 
-        assert_matches!(result, Err(WireError::Rejected(Rejected::SizeOutOfBounds)), "{id:?}");
+        assert_matches!(
+            result,
+            Err(PartialDataError::Rejected(Rejected::SizeOutOfBounds)),
+            "{id:?}"
+        );
     }
 }
 

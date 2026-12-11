@@ -498,6 +498,7 @@ pub fn setup_client(
         Some(snapshot_callbacks),
     );
 
+    let contract_code_needs_sender = spice_data_distributor_adapter.as_sender();
     let spice_data_distributor_sender = test_loop.data.register_actor(
         identifier,
         spice_data_distributor_actor,
@@ -514,6 +515,8 @@ pub fn setup_client(
         network_adapter.as_multi_sender(),
         validator_signer.clone(),
         spice_core_writer_adapter.as_sender(),
+        contract_code_needs_sender,
+        spice_chunk_validator_adapter.as_sender(),
         ApplyChunksSpawner::Custom(Arc::new(
             test_loop.async_computation_spawner(identifier, |_| Duration::milliseconds(80)),
         )),
