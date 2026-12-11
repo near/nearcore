@@ -18,12 +18,21 @@ The arguments are as follows:
  - `--home`: The path to the RocksDB directory.
  - `--column`: The specific column to inspect.
  - `--top_k`: The maximum number of counts to display (default is 100).
+ - `--json`: Print a machine-readable JSON report instead of text.
 
 The resulting output will show the following:
 
  - Total number of key-value pairs per column family
  - Sizes of each column family
  - Key and value size distribution
+
+All sizes are **logical bytes**: the lengths of the raw keys and values as returned by
+the RocksDB iterator. They are not on-disk bytes, so they do not account for compression,
+SST/index overhead, the WAL, or data that has not been compacted away yet. Use
+`du` on the database directory or RocksDB's own properties to measure disk usage.
+
+In the text output the per-column-family size is the sum of key lengths only. The JSON
+report gives `key_bytes` and `value_bytes` separately, both in total and per column.
 
 ### Tips for Handling Large Column Families
 As this script is designed to read as many column families as possible at the start,
