@@ -13,8 +13,7 @@ use near_client::spice::chunk_validator_actor::SpiceChunkStateWitnessMessage;
 use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
 use near_network::spice::data_distribution::{
-    SpiceChunkContractAccessesMessage, SpiceContractCodeRequestMessage,
-    SpiceContractCodeResponseMessage, SpiceDataRequestMessage, SpiceIncomingPartialData,
+    SpiceChunkContractAccessesMessage, SpiceDataRequestMessage, SpiceIncomingPartialData,
 };
 use near_network::types::NetworkRequests;
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt as _;
@@ -28,9 +27,7 @@ use near_primitives::spice::partial_data::{
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::state::PartialState;
-use near_primitives::stateless_validation::contract_distribution::{
-    SpiceChunkContractAccesses, SpiceContractCodeRequest, SpiceContractCodeResponse,
-};
+use near_primitives::stateless_validation::contract_distribution::SpiceChunkContractAccesses;
 use near_primitives::test_utils::{create_test_signer, pre_spice_protocol_version};
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{Balance, ChunkExecutionResult, SpiceChunkId};
@@ -102,9 +99,7 @@ fn is_spice_request(request: &NetworkRequests) -> bool {
         NetworkRequests::SpicePartialData { .. }
         | NetworkRequests::SpiceChunkEndorsement { .. }
         | NetworkRequests::SpiceDataRequest { .. }
-        | NetworkRequests::SpiceChunkContractAccesses { .. }
-        | NetworkRequests::SpiceContractCodeRequest { .. }
-        | NetworkRequests::SpiceContractCodeResponse { .. } => true,
+        | NetworkRequests::SpiceChunkContractAccesses { .. } => true,
         NetworkRequests::Block { .. }
         | NetworkRequests::OptimisticBlock { .. }
         | NetworkRequests::Approval { .. }
@@ -296,20 +291,10 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
         ),
         recv_permit: RecvMessagePermit::none(),
     });
-    node_data.spice_data_distributor_sender.send(SpiceContractCodeRequestMessage(
-        SpiceContractCodeRequest::new(chunk_id.clone(), HashSet::new(), &signer),
-        RecvMessagePermit::none(),
-    ));
 
     // Gated in the distributor before its signature is checked.
     node_data.spice_data_distributor_sender.send(SpiceChunkContractAccessesMessage(
         SpiceChunkContractAccesses::new(chunk_id.clone(), HashSet::new(), &signer),
-        RecvMessagePermit::none(),
-    ));
-    // The distributor forwards this to the validator, which is where it is gated, so it is
-    // counted once at the end of a two-hop route the test does not have to replay by hand.
-    node_data.spice_data_distributor_sender.send(SpiceContractCodeResponseMessage(
-        SpiceContractCodeResponse::encode(chunk_id.clone(), &vec![]).unwrap(),
         RecvMessagePermit::none(),
     ));
 
@@ -350,12 +335,9 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
             SpiceMessageKind::ChunkEndorsement => (core_writer.spice_dropped_count(kind), 2),
             SpiceMessageKind::PartialData
             | SpiceMessageKind::DataRequest
-            | SpiceMessageKind::ContractCodeRequest
             | SpiceMessageKind::ContractAccesses => (distributor.spice_dropped_count(kind), 1),
-            // Gated at the validator, at the far end of the distributor's forwarding hop.
-            SpiceMessageKind::ContractCodeResponse | SpiceMessageKind::StateWitness => {
-                (validator.spice_dropped_count(kind), 1)
-            }
+            // Gated at the validator.
+            SpiceMessageKind::StateWitness => (validator.spice_dropped_count(kind), 1),
         };
         assert_eq!(dropped, expected, "unexpected drop count for {} messages", kind.as_str());
     }

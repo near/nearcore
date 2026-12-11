@@ -21,8 +21,6 @@ use near_primitives::stateless_validation::contract_distribution::ContractCodeRe
 use near_primitives::stateless_validation::contract_distribution::ContractCodeResponse;
 use near_primitives::stateless_validation::contract_distribution::PartialEncodedContractDeploys;
 use near_primitives::stateless_validation::contract_distribution::SpiceChunkContractAccesses;
-use near_primitives::stateless_validation::contract_distribution::SpiceContractCodeRequest;
-use near_primitives::stateless_validation::contract_distribution::SpiceContractCodeResponse;
 use near_primitives::stateless_validation::partial_witness::{
     PartialEncodedStateWitness, VersionedPartialEncodedStateWitness,
 };
@@ -864,12 +862,6 @@ impl TieredMessageBody {
             RoutedMessageBody::SpiceChunkContractAccesses(accesses) => {
                 T1MessageBody::SpiceChunkContractAccesses(accesses).into()
             }
-            RoutedMessageBody::SpiceContractCodeRequest(request) => {
-                T1MessageBody::SpiceContractCodeRequest(request).into()
-            }
-            RoutedMessageBody::SpiceContractCodeResponse(response) => {
-                T1MessageBody::SpiceContractCodeResponse(response).into()
-            }
             RoutedMessageBody::VersionedPartialEncodedStateWitness(witness) => {
                 T1MessageBody::VersionedPartialEncodedStateWitness(witness).into()
             }
@@ -919,8 +911,6 @@ pub enum T1MessageBody {
     SpiceChunkEndorsement(SpiceChunkEndorsement) = 10,
     SpiceDataRequest(SpiceDataRequest) = 11,
     SpiceChunkContractAccesses(SpiceChunkContractAccesses) = 12,
-    SpiceContractCodeRequest(SpiceContractCodeRequest) = 13,
-    SpiceContractCodeResponse(SpiceContractCodeResponse) = 14,
     VersionedPartialEncodedStateWitness(VersionedPartialEncodedStateWitness) = 15,
     VersionedPartialEncodedStateWitnessForward(VersionedPartialEncodedStateWitness) = 16,
 }
@@ -1070,8 +1060,6 @@ pub enum RoutedMessageBody {
     SpiceChunkEndorsement(SpiceChunkEndorsement) = 35,
     SpiceDataRequest(SpiceDataRequest) = 36,
     SpiceChunkContractAccesses(SpiceChunkContractAccesses) = 37,
-    SpiceContractCodeRequest(SpiceContractCodeRequest) = 38,
-    SpiceContractCodeResponse(SpiceContractCodeResponse) = 39,
     VersionedPartialEncodedStateWitness(VersionedPartialEncodedStateWitness) = 40,
     VersionedPartialEncodedStateWitnessForward(VersionedPartialEncodedStateWitness) = 41,
 }
@@ -1193,12 +1181,6 @@ impl fmt::Debug for RoutedMessageBody {
             RoutedMessageBody::SpiceChunkContractAccesses(accesses) => {
                 write!(f, "SpiceChunkContractAccesses(code_hashes={:?})", accesses.contracts())
             }
-            RoutedMessageBody::SpiceContractCodeRequest(request) => {
-                write!(f, "SpiceContractCodeRequest(code_hashes={:?})", request.contracts())
-            }
-            RoutedMessageBody::SpiceContractCodeResponse(response) => {
-                write!(f, "SpiceContractCodeResponse(chunk_id={:?})", response.chunk_id())
-            }
             RoutedMessageBody::VersionedPartialEncodedStateWitness(_) => {
                 write!(f, "VersionedPartialEncodedStateWitness")
             }
@@ -1253,12 +1235,6 @@ impl From<TieredMessageBody> for RoutedMessageBody {
                 }
                 T1MessageBody::SpiceChunkContractAccesses(accesses) => {
                     RoutedMessageBody::SpiceChunkContractAccesses(accesses)
-                }
-                T1MessageBody::SpiceContractCodeRequest(request) => {
-                    RoutedMessageBody::SpiceContractCodeRequest(request)
-                }
-                T1MessageBody::SpiceContractCodeResponse(response) => {
-                    RoutedMessageBody::SpiceContractCodeResponse(response)
                 }
                 T1MessageBody::VersionedPartialEncodedStateWitness(witness) => {
                     RoutedMessageBody::VersionedPartialEncodedStateWitness(witness)

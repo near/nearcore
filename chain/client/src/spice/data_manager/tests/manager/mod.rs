@@ -65,7 +65,7 @@ impl SpiceDataManager {
         id: &DataId,
         commitment: &SpiceDataCommitment,
         parts: Vec<SpiceDataPart>,
-    ) -> Result<Authenticated<ReceivedData>, WireError> {
+    ) -> Result<Authenticated<ReceivedData>, PartialDataError> {
         let signer = create_test_signer(sender.as_str());
         self.verify(signed_by(&signer, id, commitment, parts))
     }
@@ -356,7 +356,7 @@ impl TestManager {
     }
 
     fn coded_item(&self, id: &DataId) -> &CodedItem {
-        let DataId::Coded(coded_id) = id;
+        let DataId::Coded(coded_id) = id else { panic!("{id:?} is not a coded id") };
         self.manager.items.coded(coded_id).unwrap_or_else(|| panic!("no item for {id:?}"))
     }
 

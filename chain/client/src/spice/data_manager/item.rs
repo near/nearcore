@@ -1,4 +1,4 @@
-use super::{CodedId, Decoded};
+use super::{CodedId, DataId, Decoded};
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_primitives::hash::hash;
 use near_primitives::merkle::{MerklePath, verify_path_with_index};
@@ -9,7 +9,8 @@ use near_primitives::reed_solomon::{
 use near_primitives::sharding::ReceiptProof;
 use near_primitives::spice::partial_data::SpiceDataCommitment;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
-use near_primitives::types::{AccountId, BlockHeight};
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
+use near_primitives::types::{AccountId, BlockHeight, SpiceChunkId};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -31,12 +32,17 @@ pub(super) struct ItemProducer {
     pub(super) commitment: Option<SpiceDataCommitment>,
 }
 
-/// A witness or a receipt proof produced by others and fetched by us, collected from
-/// erasure-coded parts, one ordinal per producer.
+/// An item produced by others and fetched by us, of the same kind as its id.
+pub(crate) enum FetchItem {
+    Coded(CodedItem),
+    Code(CodeItem),
+}
+
+/// A witness or a receipt proof, collected from erasure-coded parts, one ordinal per producer.
 pub(crate) struct CodedItem {
     pub(super) id: CodedId,
     /// Height of the item's block.
-    pub(crate) height: BlockHeight,
+    pub(super) height: BlockHeight,
     /// The item's producers, in the parts' encoding order.
     pub(super) producers: Vec<ItemProducer>,
     state: FetchState,
@@ -49,12 +55,76 @@ enum FetchState {
     Done,
 }
 
+impl FetchState {
+    /// The commitments that decoded; none once done.
+    fn decoded_commitments(&self) -> impl Iterator<Item = &SpiceDataCommitment> {
+        let commitments = match self {
+            FetchState::Fetching(commitments) => Some(commitments),
+            FetchState::Done => None,
+        };
+        commitments.into_iter().flatten().filter_map(|(commitment, state)| {
+            matches!(state, CommitmentState::Decoded).then_some(commitment)
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum CommitmentState {
     /// Collecting parts toward a decode.
     Tracking(CodedTracker),
-    /// Decoded, to data or to garbage. Nothing more can arrive under it.
-    Settled,
+    /// Decoded to the item's data. Nothing more can arrive under it.
+    Decoded,
+    /// Decoded to garbage. Nothing more can arrive under it.
+    Garbage,
+}
+
+/// Contract code one chunk misses, fetched whole from a holder of any chunk missing it.
+pub(crate) struct CodeItem {
+    pub(super) chunk: SpiceChunkId,
+    /// Height of the chunk's block.
+    pub(super) height: BlockHeight,
+    pub(super) code_hash: CodeHash,
+}
+
+impl FetchItem {
+    pub(super) fn id(&self) -> DataId {
+        match self {
+            FetchItem::Coded(item) => DataId::Coded(item.id.clone()),
+            FetchItem::Code(item) => DataId::ContractCode {
+                chunk: item.chunk.clone(),
+                code_hash: item.code_hash.clone(),
+            },
+        }
+    }
+
+    /// Height of the item's block.
+    pub(super) fn height(&self) -> BlockHeight {
+        match self {
+            FetchItem::Coded(item) => item.height,
+            FetchItem::Code(item) => item.height,
+        }
+    }
+
+    /// The chunk the item belongs to: a coded item's producing chunk, or the chunk missing the
+    /// code.
+    pub(super) fn chunk(&self) -> &SpiceChunkId {
+        match self {
+            FetchItem::Coded(item) => item.id.producing_chunk(),
+            FetchItem::Code(item) => &item.chunk,
+        }
+    }
+
+    /// Drops the commitments; later parts are answered with `AlreadySettled`. A code item is never
+    /// done: it goes when its chunk stops missing the code.
+    pub(super) fn mark_done(&mut self) {
+        if let FetchItem::Coded(item) = self {
+            item.mark_done();
+        }
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        matches!(self, FetchItem::Coded(item) if item.is_done())
+    }
 }
 
 impl CodedItem {
@@ -66,13 +136,20 @@ impl CodedItem {
         Self { id, height, producers, state: FetchState::Fetching(HashMap::new()) }
     }
 
-    /// Drops the commitments; later parts are answered with `AlreadySettled`.
     pub(super) fn mark_done(&mut self) {
         self.state = FetchState::Done;
     }
 
-    pub(super) fn is_done(&self) -> bool {
+    fn is_done(&self) -> bool {
         matches!(self.state, FetchState::Done)
+    }
+
+    /// The producers bound to any commitment that decoded.
+    pub(super) fn decoded_contributors(&self) -> HashSet<&AccountId> {
+        self.state
+            .decoded_commitments()
+            .flat_map(|commitment| self.contributors(commitment))
+            .collect()
     }
 
     /// Each commitment seen, with its state; `None` once the item is done.
@@ -89,7 +166,7 @@ impl CodedItem {
             CommitmentState::Tracking(tracker) => {
                 Some((self.contributors(commitment).into_iter().collect(), tracker))
             }
-            CommitmentState::Settled => None,
+            CommitmentState::Decoded | CommitmentState::Garbage => None,
         })
     }
 
@@ -137,7 +214,10 @@ impl CodedItem {
         }
         *bound = Some(commitment.clone());
 
-        if matches!(commitments.get(&commitment), Some(CommitmentState::Settled)) {
+        if matches!(
+            commitments.get(&commitment),
+            Some(CommitmentState::Decoded | CommitmentState::Garbage)
+        ) {
             return PartInsertResult::AlreadySettled;
         }
         let encoded_length =
@@ -157,8 +237,11 @@ impl CodedItem {
             tracker.insert_part(id, &commitment, ordinal, part)
         };
         match &result {
-            PartInsertResult::Decoded(_) | PartInsertResult::Garbage(_) => {
-                commitments.insert(commitment.clone(), CommitmentState::Settled);
+            PartInsertResult::Decoded(_) => {
+                commitments.insert(commitment.clone(), CommitmentState::Decoded);
+            }
+            PartInsertResult::Garbage(_) => {
+                commitments.insert(commitment.clone(), CommitmentState::Garbage);
             }
             PartInsertResult::Accepted
             | PartInsertResult::Duplicate
@@ -170,6 +253,12 @@ impl CodedItem {
             tracing::debug!(target: "spice_data_distribution", ?id, ?error, ?contributors, "commitment settled as garbage");
         }
         result
+    }
+}
+
+impl CodeItem {
+    pub(super) fn new(chunk: SpiceChunkId, height: BlockHeight, code_hash: CodeHash) -> Self {
+        Self { chunk, height, code_hash }
     }
 }
 

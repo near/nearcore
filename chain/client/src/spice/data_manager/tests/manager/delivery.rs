@@ -28,7 +28,7 @@ fn parts_with_a_bad_signature_are_rejected_before_the_manager_and_change_nothing
 
     let result = manager.verify(signed_by(&signer, &id, &commitment, parts.clone()));
 
-    assert_matches!(result, Err(WireError::Rejected(Rejected::InvalidSignature)));
+    assert_matches!(result, Err(PartialDataError::Rejected(Rejected::InvalidSignature)));
     let result = manager.receive_from(&producers()[0], &id, &commitment, parts);
     assert_matches!(result, Ok(PartsOutcome::Decoded(data)) if data == decoded_data(&id, receipt_data(0, 1)));
 }
@@ -209,7 +209,7 @@ fn an_empty_message_is_rejected_whether_or_not_the_id_is_tracked() {
     let signer = create_test_signer(producer.as_str());
     for id in [&tracked, &untracked] {
         let result = manager.manager.verify(signed_by(&signer, id, &commitment, vec![]));
-        assert_matches!(result, Err(WireError::Rejected(Rejected::SizeOutOfBounds)));
+        assert_matches!(result, Err(PartialDataError::Rejected(Rejected::SizeOutOfBounds)));
     }
     assert!(manager.coded_item(&tracked).commitments().unwrap().is_empty());
     assert!(manager.bound_commitment(&tracked, &producer).is_none());
@@ -230,7 +230,7 @@ fn a_message_over_the_per_message_cap_is_rejected_and_changes_nothing() {
 
     for id in [&tracked, &untracked] {
         let result = manager.manager.verify_from(&producer, id, &commitment, message.clone());
-        assert_matches!(result, Err(WireError::Rejected(Rejected::SizeOutOfBounds)));
+        assert_matches!(result, Err(PartialDataError::Rejected(Rejected::SizeOutOfBounds)));
     }
     assert!(manager.coded_item(&tracked).commitments().unwrap().is_empty());
     assert!(manager.bound_commitment(&tracked, &producer).is_none());

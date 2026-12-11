@@ -9,6 +9,8 @@ use strum::IntoStaticStr;
 pub enum RequesterFault {
     #[error("ordinal outside the producer set")]
     OrdinalOutsideProducerSet,
+    #[error("contract code entry asks for an ordinal set other than {{0}}")]
+    BlobOrdinalNotZero,
     #[error("shard id outside the shard layout")]
     UnknownShard,
     #[error("asked a node that does not produce the data")]
@@ -65,20 +67,27 @@ impl RequestedItem {
         &self.ordinals
     }
 
-    /// The requested ordinals, checked against an item with `producers` parts.
+    /// The requested ordinals, checked against an item with `producers` parts. Contract code is
+    /// one whole blob, ordinal 0.
     pub(crate) fn parts_in_range(&self, producers: u64) -> Result<PartsInRange, RequesterFault> {
+        if matches!(self.id, RequestedId::ContractCode { .. }) {
+            if self.ordinals != BTreeSet::from([0]) {
+                return Err(RequesterFault::BlobOrdinalNotZero);
+            }
+            return Ok(PartsInRange { parts: 1, codeword_parts: 1 });
+        }
         if self.ordinals.last().is_some_and(|highest| *highest >= producers) {
             return Err(RequesterFault::OrdinalOutsideProducerSet);
         }
-        Ok(PartsInRange { parts: self.ordinals.len() as u64, producers })
+        Ok(PartsInRange { parts: self.ordinals.len() as u64, codeword_parts: producers })
     }
 }
 
-/// The number of distinct ordinals a request asks for, each inside the producer set.
+/// The number of distinct parts a request asks for, each inside the item's codeword.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PartsInRange {
     parts: u64,
-    producers: u64,
+    codeword_parts: u64,
 }
 
 impl PartsInRange {
@@ -86,7 +95,8 @@ impl PartsInRange {
         self.parts
     }
 
-    pub(crate) fn producers(&self) -> u64 {
-        self.producers
+    /// The parts the item is encoded into: one per producer, or 1 for a blob.
+    pub(crate) fn codeword_parts(&self) -> u64 {
+        self.codeword_parts
     }
 }

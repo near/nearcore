@@ -339,6 +339,8 @@ fn spawn_spice_actors(
         network_adapter,
         validator_signer,
         spice_core_writer_adapter.as_sender(),
+        spice_data_distributor_adapter.as_sender(),
+        spice_chunk_validator_adapter.as_sender(),
         ApplyChunksSpawner::default(),
     );
     let spice_chunk_validator_addr = actor_system.spawn_tokio_actor(spice_chunk_validator_actor);

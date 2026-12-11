@@ -1,7 +1,9 @@
 use super::item::{AssembledDataError, SpiceData};
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
+use near_primitives::spice::partial_data::CodeBlob;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{ShardId, SpiceChunkId};
 use std::iter;
 
@@ -11,6 +13,8 @@ use std::iter;
 pub enum DataId {
     /// Data erasure coded by the producers of the chunk that produces it.
     Coded(CodedId),
+    /// Contract code one chunk misses. Served by the producers of any chunk that accessed it.
+    ContractCode { chunk: SpiceChunkId, code_hash: CodeHash },
 }
 
 /// Identity of data produced by one chunk's producers and erasure coded among them.
@@ -37,21 +41,12 @@ pub struct ReceiptProofId {
 pub(crate) enum Decoded {
     ReceiptProof(ReceiptProofId, ReceiptProof),
     Witness(Box<SpiceChunkStateWitness>),
+    ContractCode(CodeBlob),
 }
 
 impl ReceiptProofId {
     pub fn new(block_hash: CryptoHash, from_shard_id: ShardId, to_shard_id: ShardId) -> Self {
         Self { source: SpiceChunkId { block_hash, shard_id: from_shard_id }, to_shard: to_shard_id }
-    }
-}
-
-impl DataId {
-    /// The kind of data, as a metric label.
-    pub(crate) fn kind(&self) -> &'static str {
-        match self {
-            DataId::Coded(CodedId::ReceiptProof(_)) => "receipt_proof",
-            DataId::Coded(CodedId::Witness(_)) => "witness",
-        }
     }
 }
 
@@ -101,23 +96,59 @@ impl CodedId {
     }
 }
 
-/// What one pull asks one producer for.
+/// What one pull asks one producer for: the item, and for contract code the chunk the producer
+/// is asked about.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum RequestedId {
     Coded(CodedId),
+    ContractCode { code_hash: CodeHash, chunk: SpiceChunkId },
+}
+
+/// Identity of served data, which a requester's serve cap counts against. Contract code is the
+/// same data whichever chunk a request names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ServedId {
+    Coded(CodedId),
+    ContractCode(CodeHash),
+}
+
+impl ServedId {
+    /// The kind of data, as a metric label.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            ServedId::Coded(CodedId::ReceiptProof(_)) => "receipt_proof",
+            ServedId::Coded(CodedId::Witness(_)) => "witness",
+            ServedId::ContractCode(_) => "contract_code",
+        }
+    }
 }
 
 impl RequestedId {
+    /// The id of an item the request may be for: for contract code, the code missing at the chunk
+    /// the request names.
+    #[cfg(test)]
     pub(crate) fn data_id(&self) -> DataId {
         match self {
             Self::Coded(id) => DataId::Coded(id.clone()),
+            Self::ContractCode { code_hash, chunk } => {
+                DataId::ContractCode { chunk: chunk.clone(), code_hash: code_hash.clone() }
+            }
         }
     }
 
-    /// The chunk whose producers serve the item: the coded data's producing chunk.
+    pub(crate) fn served_id(&self) -> ServedId {
+        match self {
+            Self::Coded(id) => ServedId::Coded(id.clone()),
+            Self::ContractCode { code_hash, .. } => ServedId::ContractCode(code_hash.clone()),
+        }
+    }
+
+    /// The chunk whose producers serve the item: the coded data's producing chunk, or the chunk a
+    /// contract code request claims.
     pub(crate) fn producing_chunk(&self) -> &SpiceChunkId {
         match self {
             Self::Coded(id) => id.producing_chunk(),
+            Self::ContractCode { chunk, .. } => chunk,
         }
     }
 
@@ -125,7 +156,7 @@ impl RequestedId {
     pub(crate) fn shard_ids(&self) -> impl Iterator<Item = ShardId> {
         let to_shard = match self {
             Self::Coded(CodedId::ReceiptProof(id)) => Some(id.to_shard),
-            Self::Coded(CodedId::Witness(_)) => None,
+            Self::Coded(CodedId::Witness(_)) | Self::ContractCode { .. } => None,
         };
         iter::once(self.producing_chunk().shard_id).chain(to_shard)
     }

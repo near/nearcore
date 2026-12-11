@@ -118,7 +118,7 @@ fn a_request_holds_at_most_the_witness_limit_of_witnesses() {
     for id in &witnesses {
         let producers = (0..TOTAL_PARTS).map(producer).collect();
         let item = CodedItem::new(id.clone(), 1, producers);
-        items.insert_push(item);
+        items.insert_push(FetchItem::Coded(item));
         items.mark_pullable(&DataId::Coded(id.clone()));
     }
     let mut pulls = Pulls::new(PullConfig::default());
