@@ -1211,6 +1211,7 @@ impl SpiceChunkContractAccesses {
 struct SpiceChunkContractAccessesInner {
     chunk_id: SpiceChunkId,
     contracts: BTreeSet<CodeHash>,
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     sender: AccountId,
     signature_differentiator: SignatureDifferentiator,
 }
