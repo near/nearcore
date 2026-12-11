@@ -145,7 +145,6 @@ impl SnapshotHostInfo {
         addr: SocketAddr,
         secret_key: &SecretKey,
     ) -> Self {
-        #[cfg(not(test))]
         assert_eq!(&secret_key.public_key(), peer_id.public_key());
         let hash = SnapshotHostInfoV2::build_hash(&sync_hash, &epoch_height, &shards, &addr);
         let legacy_hash = SnapshotHostInfoV1::build_hash(&sync_hash, &epoch_height, &shards);
@@ -158,6 +157,16 @@ impl SnapshotHostInfo {
             signature: secret_key.sign(hash.as_ref()),
             legacy_signature: Some(secret_key.sign(legacy_hash.as_ref())),
         })
+    }
+
+    /// Replaces the peer id but keeps the signature, which then no longer verifies.
+    #[cfg(test)]
+    pub(crate) fn with_peer_id_unchecked(mut self, peer_id: PeerId) -> Self {
+        match &mut self {
+            Self::V1(info) => info.peer_id = peer_id,
+            Self::V2(info) => info.peer_id = peer_id,
+        }
+        self
     }
 
     pub fn peer_id(&self) -> &PeerId {

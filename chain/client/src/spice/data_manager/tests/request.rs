@@ -1,9 +1,10 @@
 use super::*;
+use crate::spice::data_distributor_wire::CheckedDataRequest;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_store::{DBCol, HEAD_KEY};
 
-fn test_checker(chain: &Chain) -> DataRequestChecker {
-    DataRequestChecker::new(chain.chain_store.store().chain_store(), chain.epoch_manager.clone())
+fn test_checker(chain: &Chain) -> WireVerifier {
+    wire(&chain.chain_store.store().chain_store(), &chain.epoch_manager)
 }
 
 /// A request for `ordinals` of each of `count` distinct receipt proofs.
@@ -12,7 +13,7 @@ fn wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceDataIdentifier, BTreeSet
         .map(|shard| {
             let id =
                 DataId::receipt_proof(CryptoHash::default(), ShardId::new(shard), ShardId::new(0));
-            (SpiceDataIdentifier::from(&id), self::ordinals(ordinals))
+            (wire_id(&id), self::ordinals(ordinals))
         })
         .collect()
 }
@@ -21,11 +22,11 @@ fn wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceDataIdentifier, BTreeSet
 /// genesis.
 fn check(
     wants: BTreeMap<SpiceDataIdentifier, BTreeSet<u64>>,
-) -> Result<CheckedDataRequest, CheckRequestError> {
+) -> Result<CheckedDataRequest, WireError> {
     let (chain, _blocks) = chain_with_blocks(1);
     let me = &producers()[0];
     let request = SpiceDataRequest::new(wants, me, &create_test_signer(producers()[1].as_str()));
-    test_checker(&chain).check(me, request)
+    test_checker(&chain).check_request(me, request)
 }
 
 #[test]
@@ -45,14 +46,14 @@ fn a_request_at_the_limits_is_accepted_with_every_item() {
 fn a_request_without_items_is_refused() {
     let request = check(BTreeMap::new());
 
-    assert_matches!(request, Err(CheckRequestError::Requester(RequesterFault::NoEntries)));
+    assert_matches!(request, Err(WireError::Rejected(Rejected::NoEntries)));
 }
 
 #[test]
 fn a_request_with_more_items_than_the_limit_is_refused() {
     let request = check(wants(MAX_REQUESTED_DATA_IDS as u64 + 1, &[0]));
 
-    assert_matches!(request, Err(CheckRequestError::Requester(RequesterFault::TooManyEntries)));
+    assert_matches!(request, Err(WireError::Rejected(Rejected::TooManyEntries)));
 }
 
 #[test]
@@ -62,10 +63,7 @@ fn a_request_with_an_item_without_ordinals_is_refused() {
 
     let request = check(wants);
 
-    assert_matches!(
-        request,
-        Err(CheckRequestError::Requester(RequesterFault::EntryWithoutOrdinals))
-    );
+    assert_matches!(request, Err(WireError::Rejected(Rejected::EntryWithoutOrdinals)));
 }
 
 #[test]
@@ -74,19 +72,19 @@ fn a_request_with_more_ordinals_than_the_limit_is_refused() {
 
     let request = check(wants(2, &item_ordinals));
 
-    assert_matches!(request, Err(CheckRequestError::Requester(RequesterFault::TooManyOrdinals)));
+    assert_matches!(request, Err(WireError::Rejected(Rejected::TooManyOrdinals)));
 }
 
 #[test]
-fn a_request_over_the_limits_is_refused_for_its_limits_before_its_signature_is_checked() {
+fn a_request_over_the_limits_is_rejected_for_its_limits_before_its_signature_is_checked() {
     let (chain, _blocks) = chain_with_blocks(1);
     let me = &producers()[0];
     let wants = wants(MAX_REQUESTED_DATA_IDS as u64 + 1, &[0]);
     let request = SpiceDataRequest::new(wants, me, &other_key_signer(&producers()[1]));
 
-    let checked = test_checker(&chain).check(me, request);
+    let checked = test_checker(&chain).check_request(me, request);
 
-    assert_matches!(checked, Err(CheckRequestError::Requester(RequesterFault::TooManyEntries)));
+    assert_matches!(checked, Err(WireError::Rejected(Rejected::TooManyEntries)));
 }
 
 /// A request for `ordinals` of each of `count` distinct witnesses.
@@ -97,7 +95,7 @@ fn witness_wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceDataIdentifier, 
                 block_hash: CryptoHash::default(),
                 shard_id: ShardId::new(shard),
             });
-            (SpiceDataIdentifier::from(&id), self::ordinals(ordinals))
+            (wire_id(&id), self::ordinals(ordinals))
         })
         .collect()
 }
@@ -116,7 +114,7 @@ fn a_request_at_the_witness_limit_is_accepted_with_every_item() {
 fn a_request_with_more_witnesses_than_the_limit_is_refused() {
     let request = check(witness_wants(MAX_REQUESTED_WITNESSES as u64 + 1, &[0]));
 
-    assert_matches!(request, Err(CheckRequestError::Requester(RequesterFault::TooManyWitnesses)));
+    assert_matches!(request, Err(WireError::Rejected(Rejected::TooManyWitnesses)));
 }
 
 /// Moves the stored processed head into `epoch_id`, followed by `next_epoch_id`.
@@ -136,11 +134,7 @@ fn proof_request(
     signer: &ValidatorSigner,
 ) -> SpiceDataRequest {
     let id = receipt_id(&blocks[0], 0, 1);
-    SpiceDataRequest::new(
-        [(SpiceDataIdentifier::from(&id), ordinals(&[0]))].into(),
-        producer,
-        signer,
-    )
+    SpiceDataRequest::new([(wire_id(&id), ordinals(&[0]))].into(), producer, signer)
 }
 
 #[test]
@@ -150,7 +144,7 @@ fn a_request_signed_by_a_validator_of_the_head_epoch_carries_its_requester() {
     let requester = &producers()[1];
     let request = proof_request(&blocks, me, &create_test_signer(requester.as_str()));
 
-    let checked = test_checker(&chain).check(me, request).unwrap();
+    let checked = test_checker(&chain).check_request(me, request).unwrap();
 
     let (checked_requester, items) = checked.into_parts();
     assert_eq!(checked_requester, Requester::Verified(requester.clone()));
@@ -171,21 +165,41 @@ fn a_request_from_a_validator_of_the_next_epoch_only_is_accepted() {
     move_head_to_epochs(&chain, without_requester, with_requester);
     let request = proof_request(&blocks, me, &create_test_signer(requester.as_str()));
 
-    let checked = test_checker(&chain).check(me, request);
+    let checked = test_checker(&chain).check_request(me, request);
 
     let (checked_requester, _items) = checked.unwrap().into_parts();
     assert_eq!(checked_requester, Requester::Verified(requester.clone()));
 }
 
 #[test]
-fn a_request_signed_with_another_key_is_rejected_as_an_invalid_signature() {
+fn a_request_from_a_validator_of_the_head_epoch_only_is_accepted() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let me = &producers()[0];
+    let requester = &producers()[1];
+    let with_requester = EpochId(hash(b"with the requester"));
+    store_epoch(&chain, &with_requester, |_| {});
+    let without_requester = EpochId(hash(b"without the requester"));
+    store_epoch(&chain, &without_requester, |info| {
+        info.validator_to_index.remove(requester);
+    });
+    move_head_to_epochs(&chain, with_requester, without_requester);
+    let request = proof_request(&blocks, me, &create_test_signer(requester.as_str()));
+
+    let checked = test_checker(&chain).check_request(me, request);
+
+    let (checked_requester, _items) = checked.unwrap().into_parts();
+    assert_eq!(checked_requester, Requester::Verified(requester.clone()));
+}
+
+#[test]
+fn a_request_signed_with_another_key_is_rejected_and_blames_no_requester() {
     let (chain, blocks) = chain_with_blocks(1);
     let me = &producers()[0];
     let request = proof_request(&blocks, me, &other_key_signer(&producers()[1]));
 
-    let checked = test_checker(&chain).check(me, request);
+    let checked = test_checker(&chain).check_request(me, request);
 
-    assert_matches!(checked, Err(CheckRequestError::Requester(RequesterFault::InvalidSignature)));
+    assert_matches!(checked, Err(WireError::Rejected(Rejected::InvalidSignature)));
 }
 
 /// The requester joined in the head's epoch, after the requested block's epoch, so only the
@@ -208,9 +222,9 @@ fn a_forged_request_for_a_block_from_before_the_requester_joined_is_rejected() {
     move_head_to_epochs(&chain, joined, joined);
     let request = proof_request(&blocks, me, &other_key_signer(&newcomer));
 
-    let checked = test_checker(&chain).check(me, request);
+    let checked = test_checker(&chain).check_request(me, request);
 
-    assert_matches!(checked, Err(CheckRequestError::Requester(RequesterFault::InvalidSignature)));
+    assert_matches!(checked, Err(WireError::Rejected(Rejected::InvalidSignature)));
 }
 
 #[test]
@@ -224,7 +238,7 @@ fn a_rotated_in_key_is_accepted_for_a_block_from_before_the_rotation() {
     move_head_to_epochs(&chain, rotated, rotated);
     let request = proof_request(&blocks, me, &rotated_in);
 
-    let checked = test_checker(&chain).check(me, request);
+    let checked = test_checker(&chain).check_request(me, request);
 
     let (checked_requester, _items) = checked.unwrap().into_parts();
     assert_eq!(checked_requester, Requester::Verified(requester.clone()));
@@ -238,9 +252,9 @@ fn a_request_signed_for_another_producer_is_rejected() {
     let request =
         proof_request(&blocks, other_producer, &create_test_signer(producers()[1].as_str()));
 
-    let checked = test_checker(&chain).check(me, request);
+    let checked = test_checker(&chain).check_request(me, request);
 
-    assert_matches!(checked, Err(CheckRequestError::Requester(RequesterFault::InvalidSignature)));
+    assert_matches!(checked, Err(WireError::Rejected(Rejected::InvalidSignature)));
 }
 
 #[test]
@@ -250,7 +264,7 @@ fn a_request_from_a_non_validator_is_accepted_unverified() {
     let outsider = account("outsider.near");
     let request = proof_request(&blocks, me, &create_test_signer(outsider.as_str()));
 
-    let checked = test_checker(&chain).check(me, request);
+    let checked = test_checker(&chain).check_request(me, request);
 
     let (checked_requester, _items) = checked.unwrap().into_parts();
     assert_eq!(checked_requester, Requester::Unverified(outsider));

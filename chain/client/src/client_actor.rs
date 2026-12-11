@@ -79,7 +79,6 @@ use near_primitives::unwrap_or_return;
 use near_primitives::utils::MaybeValidated;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature, get_protocol_upgrade_schedule};
 use near_primitives::views::{DetailedDebugStatus, ValidatorInfo};
-use near_store::DBCol;
 use near_store::adapter::StoreAdapter as _;
 use near_telemetry::TelemetryEvent;
 use parking_lot::Mutex;
@@ -514,8 +513,6 @@ pub enum NetworkAdversarialMessage {
     AdvProduceMaxGasChunkHeader(bool),
     AdvSwitchToHeight(u64),
     AdvDisableHeaderSync,
-    AdvDisableDoomslug,
-    AdvGetSavedBlocks,
     AdvCheckStorageConsistency,
 }
 
@@ -528,12 +525,6 @@ impl Handler<NetworkAdversarialMessage> for ClientActor {
 impl Handler<NetworkAdversarialMessage, Option<u64>> for ClientActor {
     fn handle(&mut self, msg: NetworkAdversarialMessage) -> Option<u64> {
         match msg {
-            NetworkAdversarialMessage::AdvDisableDoomslug => {
-                tracing::info!(target: "adversary", "turning doomslug off");
-                self.client.doomslug.adv_disable();
-                self.client.chain.adv_disable_doomslug();
-                None
-            }
             NetworkAdversarialMessage::AdvDisableHeaderSync => {
                 tracing::info!(target: "adversary", "blocking header sync");
                 self.adv.set_disable_header_sync(true);
@@ -559,15 +550,6 @@ impl Handler<NetworkAdversarialMessage, Option<u64>> for ClientActor {
                 // The node produces blocks at the same heights again.
                 self.client.block_production_info = crate::debug::BlockProductionTracker::new();
                 None
-            }
-            NetworkAdversarialMessage::AdvGetSavedBlocks => {
-                tracing::info!(target: "adversary", "requested number of saved blocks");
-                let store = self.client.chain.chain_store().store();
-                let mut num_blocks = 0;
-                for _ in store.iter(DBCol::Block) {
-                    num_blocks += 1;
-                }
-                Some(num_blocks)
             }
             NetworkAdversarialMessage::AdvCheckStorageConsistency => {
                 // timeout is set to 1.5 seconds to give some room as we wait in Nightly for 2 seconds
@@ -1064,9 +1046,9 @@ enum StateSyncBlockVerdict {
 /// hash block is stored differently from the rest.
 #[derive(Debug)]
 enum StateSyncBlockDestination {
-    /// The sync hash block waits in the orphan pool, to be processed once state sync has
+    /// The sync hash block is kept in memory by the chain, to be processed once state sync has
     /// completed.
-    OrphanPool,
+    Memory,
     /// The block before the sync hash block. It does not need to be processed and goes straight to
     /// storage.
     Storage,
@@ -2147,7 +2129,7 @@ impl ClientActor {
         // as it would be outside of state sync, so there is nothing to verify it against.
         let destination = if block_hash == sync_hash {
             // The sync hash block.
-            StateSyncBlockDestination::OrphanPool
+            StateSyncBlockDestination::Memory
         } else if &block_hash == header.prev_hash() {
             // The block before the sync hash block.
             StateSyncBlockDestination::Storage
@@ -2167,8 +2149,8 @@ impl ClientActor {
 
         tracing::debug!(target: "sync", ?block_hash, ?destination, "maybe_receive_state_sync_blocks - save block");
         match destination {
-            StateSyncBlockDestination::OrphanPool => {
-                self.client.chain.save_orphan(block, Provenance::NONE, false);
+            StateSyncBlockDestination::Memory => {
+                self.client.chain.save_state_sync_block(block);
             }
             StateSyncBlockDestination::Storage => {
                 self.client.chain.save_block(block);

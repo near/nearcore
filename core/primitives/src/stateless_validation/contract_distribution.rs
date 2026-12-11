@@ -673,8 +673,7 @@ impl ContractCodeResponseV2Inner {
 
 /// Represents max allowed size of the raw (not compressed) contract code response,
 /// corresponds to the size of borsh-serialized ContractCodeResponse.
-pub const MAX_UNCOMPRESSED_CONTRACT_CODE_RESPONSE_SIZE: u64 =
-    ByteSize::mib(if cfg!(feature = "test_features") { 512 } else { 64 }).0;
+pub const MAX_UNCOMPRESSED_CONTRACT_CODE_RESPONSE_SIZE: u64 = ByteSize::mib(64).0;
 /// Maximum total uncompressed contract code one request may cover, across all the responses that
 /// answer it. Bounds the memory a requester commits to assembling an answer and the traffic a
 /// producer sends for one request: a producer does not serve a set past this, and a requester that
@@ -1171,13 +1170,22 @@ impl SpiceChunkContractAccesses {
         contracts: HashSet<CodeHash>,
         signer: &ValidatorSigner,
     ) -> Self {
-        let inner = SpiceChunkContractAccessesInner::new(chunk_id, contracts.into_iter().collect());
+        let inner = SpiceChunkContractAccessesInner::new(
+            chunk_id,
+            contracts.into_iter().collect(),
+            signer.validator_id().clone(),
+        );
         let signature = signer.sign_bytes(&borsh::to_vec(&inner).unwrap());
         Self { inner, signature }
     }
 
     pub fn chunk_id(&self) -> &SpiceChunkId {
         &self.inner.chunk_id
+    }
+
+    /// The account that claims to have signed the message.
+    pub fn sender(&self) -> &AccountId {
+        &self.inner.sender
     }
 
     pub fn contracts(&self) -> &BTreeSet<CodeHash> {
@@ -1203,14 +1211,20 @@ impl SpiceChunkContractAccesses {
 struct SpiceChunkContractAccessesInner {
     chunk_id: SpiceChunkId,
     contracts: BTreeSet<CodeHash>,
+    sender: AccountId,
     signature_differentiator: SignatureDifferentiator,
 }
 
 impl SpiceChunkContractAccessesInner {
     const DIFFERENTIATOR: &'static str = "SpiceChunkContractAccessesInner";
 
-    fn new(chunk_id: SpiceChunkId, contracts: BTreeSet<CodeHash>) -> Self {
-        Self { chunk_id, contracts, signature_differentiator: Self::DIFFERENTIATOR.to_owned() }
+    fn new(chunk_id: SpiceChunkId, contracts: BTreeSet<CodeHash>, sender: AccountId) -> Self {
+        Self {
+            chunk_id,
+            contracts,
+            sender,
+            signature_differentiator: Self::DIFFERENTIATOR.to_owned(),
+        }
     }
 }
 

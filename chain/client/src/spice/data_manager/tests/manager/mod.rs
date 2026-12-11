@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
 mod batching;
+mod code;
 mod delivery;
 mod encoded_length;
 mod lifecycle;
@@ -54,7 +55,19 @@ impl SpiceDataManager {
         parts: Vec<SpiceDataPart>,
     ) -> Result<PartsOutcome, SenderFault> {
         let signer = create_test_signer(sender.as_str());
-        self.on_parts_received(signed_by(&signer, id, commitment, parts))
+        self.receive(signed_by(&signer, id, commitment, parts))
+    }
+
+    /// `parts` for `id`, signed by `sender`'s test signer, as the wire module checks them.
+    fn verify_from(
+        &self,
+        sender: &AccountId,
+        id: &DataId,
+        commitment: &SpiceDataCommitment,
+        parts: Vec<SpiceDataPart>,
+    ) -> Result<Authenticated<ReceivedData>, WireError> {
+        let signer = create_test_signer(sender.as_str());
+        self.verify(signed_by(&signer, id, commitment, parts))
     }
 }
 
@@ -391,4 +404,28 @@ fn needed_receipt_ids(
     .unwrap()
     .into_iter()
     .collect()
+}
+
+/// Moves the stored header head into a new epoch in which `producer` also produces shard 0.
+fn move_header_head_to_epoch_where_producing_shard_0(chain: &Chain, producer: &AccountId) {
+    let epoch_id = EpochId(hash(b"reassigned"));
+    let shard_index = info_shard_index(chain, 0);
+    store_epoch(chain, &epoch_id, |info| {
+        let index = info.validator_to_index[producer];
+        info.chunk_producers_settlement[shard_index].push(index);
+    });
+    let mut header_head = Tip::from_header(
+        &chain.get_block_header(&chain.header_head().unwrap().last_block_hash).unwrap(),
+    );
+    header_head.epoch_id = epoch_id;
+    header_head.next_epoch_id = epoch_id;
+    let mut store_update = chain.chain_store.store().store_update();
+    store_update.chain_store_update().set_header_head(&header_head);
+    store_update.commit();
+}
+
+/// The index of `shard` in the test chains' layout.
+fn info_shard_index(chain: &Chain, shard: u64) -> usize {
+    let shard_layout = chain.epoch_manager.get_shard_layout(&EpochId::default()).unwrap();
+    shard_layout.get_shard_index(ShardId::new(shard)).unwrap()
 }

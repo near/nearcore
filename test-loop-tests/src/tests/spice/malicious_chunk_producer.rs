@@ -20,7 +20,6 @@ use near_store::db::{COLD_HEAD_KEY, Database};
 /// Test that a malicious chunk producer sending chunks with corrupted tx_root
 /// triggers the invalid chunk path, and under SPICE the chain still progresses
 /// using empty chunks.
-#[cfg(feature = "test_features")]
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_chain_with_malicious_chunk_producer() {
@@ -80,7 +79,6 @@ fn test_spice_chain_with_malicious_chunk_producer() {
 /// detect the malicious chunks (via validate_chunk_proofs failure) and
 /// replace them with empty chunks, which requires that peers have the
 /// malicious parts persisted in DBCol::PartialChunks.
-#[cfg(feature = "test_features")]
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_block_sync_with_malicious_chunks() {
@@ -142,7 +140,6 @@ fn test_spice_block_sync_with_malicious_chunks() {
 /// Test that validators endorse chunks containing a `proof_of_invalid_chunk`
 /// (witness produced when a malicious chunk producer sends a corrupted chunk
 /// body). Verifies the full end-to-end flow by checking persisted endorsements.
-#[cfg(feature = "test_features")]
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_witness_validation_with_invalid_chunk() {
@@ -204,7 +201,6 @@ fn test_spice_witness_validation_with_invalid_chunk() {
 
 /// A malicious chunk's encoded body is the only record of what the producer sent: it gets no
 /// `DBCol::Chunks` row, and `DBCol::PartialChunks` is not archived. Cold storage must keep it.
-#[cfg(feature = "test_features")]
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_invalid_chunk_copied_to_cold_storage() {
@@ -253,12 +249,10 @@ fn test_spice_invalid_chunk_copied_to_cold_storage() {
     }
 }
 
-#[cfg(feature = "test_features")]
 fn stored_invalid_chunk_keys(node: &TestLoopNode) -> Vec<Box<[u8]>> {
     node.store().iter(DBCol::spice_invalid_chunks()).map(|(key, _)| key).collect()
 }
 
-#[cfg(feature = "test_features")]
 fn cold_head_height(node: &TestLoopNode) -> BlockHeight {
     node.store().get_ser::<Tip>(DBCol::BlockMisc, COLD_HEAD_KEY).map_or(0, |tip| tip.height)
 }

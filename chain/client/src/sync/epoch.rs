@@ -122,7 +122,7 @@ impl EpochSync {
             tracing::warn!(target: "sync", %source_peer, expected_peer = %source_peer_id, "ignoring epoch sync proof from unexpected peer");
             return Ok(false);
         }
-        if Self::min_peer_height_for_proof(chain, proof) >= *source_peer_height {
+        if Self::min_peer_height_for_proof(chain, proof) > *source_peer_height {
             tracing::error!(
                 target: "sync",
                 %source_peer,

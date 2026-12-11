@@ -394,7 +394,6 @@ fn test_gas_key_refund() {
 /// charged from the gas key. We bypass RPC validation and chunk preparation by inserting the
 /// tx directly into the pool and using ProduceWithoutTxVerification mode.
 #[test]
-#[cfg(feature = "test_features")]
 fn test_gas_key_deposit_failed() {
     use near_client::NetworkAdversarialMessage;
     use near_client::client_actor::AdvProduceChunksMode;

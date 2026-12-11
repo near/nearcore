@@ -1,5 +1,6 @@
 //! Fetch engine and serve side for SPICE data distribution.
 
+mod code_chunks;
 mod data_id;
 mod encode;
 mod heights;
@@ -8,11 +9,13 @@ mod items;
 mod orphans;
 mod policy;
 mod pull;
+mod received;
 mod request;
-mod sender;
 mod serve;
 mod serve_cap;
 
+use crate::spice::data_distributor_wire::Authenticated;
+use crate::spice::produces_shard_in;
 pub(crate) use data_id::Decoded;
 pub use data_id::{DataId, ReceiptProofId};
 pub(crate) use encode::{EncodedData, EncodedLengthTooLarge, encode};
@@ -24,7 +27,6 @@ use items::Items;
 use near_async::time::Instant;
 use near_chain::{Block, Error};
 use near_chain_configs::MutableValidatorSigner;
-use near_crypto::PublicKey;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_epoch_manager::{EpochManagerAdapter, epoch_chunk_producers_for_shard};
 use near_primitives::block::Tip;
@@ -33,9 +35,7 @@ use near_primitives::epoch_info::EpochInfo;
 use near_primitives::hash::CryptoHash;
 use near_primitives::reed_solomon::ReedSolomonEncoderCache;
 use near_primitives::shard_layout::ShardLayout;
-use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataPart, SpicePartialData, SpiceVerifiedPartialData,
-};
+use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use near_primitives::utils::get_execution_results_key;
 use near_store::DBCol;
@@ -46,9 +46,9 @@ pub(crate) use policy::ServePolicies;
 use policy::{receipt_proof, witness};
 pub(crate) use pull::{Config as PullConfig, PullRequest};
 use pull::{Deliveries, Pulls};
+pub(crate) use received::{ContractAccesses, ReceivedData};
 pub use request::RequesterFault;
-pub(crate) use request::{CheckRequestError, DataRequestChecker, RequestedItem, Requester};
-use sender::AuthenticatedSender;
+pub(crate) use request::{RequestedItem, Requester};
 pub(crate) use serve::{Push, PushError, ServeError, ServeOutcome, SpiceDataServer};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
@@ -76,11 +76,10 @@ pub(crate) const MAX_REQUESTED_WITNESSES: usize = 2;
 #[cfg(test)]
 mod tests;
 
-/// What the message got wrong.
-#[derive(Debug, thiserror::Error)]
+/// What a message from an authenticated sender got wrong.
+#[derive(Debug, strum::IntoStaticStr, thiserror::Error)]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum SenderFault {
-    #[error("message carries no parts")]
-    EmptyMessage,
     #[error("message carries more parts than allowed")]
     TooManyParts,
     #[error("message carries the same part ordinal twice")]
@@ -93,12 +92,12 @@ pub(crate) enum SenderFault {
     ConflictingCommitment,
     #[error("sender is not a producer of the item")]
     NotAProducer,
-    #[error("message is not signed with a key the sender may use for the item")]
-    InvalidSignature,
-    #[error("commitment claims an encoded length over its kind's cap")]
-    EncodedLengthTooLarge,
-    #[error("part merkle proof is longer than any item's tree is tall")]
-    MerkleProofTooLong,
+}
+
+impl SenderFault {
+    pub(crate) fn as_str(&self) -> &'static str {
+        self.into()
+    }
 }
 
 /// Outcome of accepting parts for an item.
@@ -112,7 +111,23 @@ pub(crate) enum PartsOutcome {
     /// The item is done, or the commitment was already settled, to data or to garbage; The parts
     /// were probably OK, but we don't need them any more.
     AlreadySettled,
-    /// The part that we do not need. Too old or shouldn't ended up here at all.
+    /// Parts this node does not take: too old, or never needed here.
+    NotWanted,
+}
+
+/// Outcome of accepting contract accesses from an authenticated sender.
+#[must_use]
+#[derive(Debug)]
+pub(crate) enum ContractAccessesOutcome {
+    /// The block is known, the sender produces the chunk, and it sent the chunk's accesses for
+    /// the first time.
+    FromProducer(Authenticated<ContractAccesses>),
+    /// The block is not known yet; the accesses are kept until it is processed.
+    Parked,
+    /// Accesses this node does not keep: a repeat from a sender already recorded or parked for
+    /// the chunk; for a chunk below the witness kind's lowest needed height; for a block not known
+    /// yet, from a sender producing the chunk's shard in neither epoch of the header head or over
+    /// its parking budget; or the chain could not be read.
     NotWanted,
 }
 
@@ -127,21 +142,58 @@ fn producers_in_epoch(
 }
 
 /// The largest encoded length a commitment for `id` may claim.
-fn max_encoded_length(id: &DataId) -> u64 {
+pub(crate) fn max_encoded_length(id: &DataId) -> u64 {
     match id {
         DataId::ReceiptProof(_) => receipt_proof::MAX_ENCODED_LENGTH,
         DataId::Witness(_) => witness::MAX_ENCODED_LENGTH,
     }
 }
 
-/// What a processed block yields.
+/// The result of handling a processed block.
 #[must_use]
 #[derive(Debug, Default)]
 pub(crate) struct ProcessedBlockOutput {
     /// Requests for the pullable items, grouped by producer.
     pub(crate) pull_requests: Vec<PullRequest>,
+    /// The block's parked messages handed over.
+    pub(crate) handed_over: ParkedOutput,
+}
+
+/// A message parked while its block was unknown: its kind and what it was for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParkedMessage {
+    Parts(DataId),
+    ContractAccesses(SpiceChunkId),
+}
+
+/// A fault found when a message parked while its block was unknown is handed over.
+#[derive(Debug)]
+pub(crate) struct ParkedSenderFault {
+    /// The parked message's kind and the item or chunk it is for.
+    pub(crate) message: ParkedMessage,
+    /// The authenticated sender of the message.
+    pub(crate) sender: AccountId,
+    pub(crate) fault: SenderFault,
+}
+
+/// The result of handing over the messages parked for a block.
+#[derive(Debug, Default)]
+pub(crate) struct ParkedOutput {
     /// Data decoded from parked parts.
     pub(crate) decoded: Vec<Decoded>,
+    /// Parked contract accesses, each from a producer of its chunk sending them for the first
+    /// time.
+    pub(crate) producer_accesses: Vec<Authenticated<ContractAccesses>>,
+    /// Faults of the senders of parked messages.
+    pub(crate) sender_faults: Vec<ParkedSenderFault>,
+}
+
+impl ParkedOutput {
+    fn extend(&mut self, other: ParkedOutput) {
+        self.decoded.extend(other.decoded);
+        self.producer_accesses.extend(other.producer_accesses);
+        self.sender_faults.extend(other.sender_faults);
+    }
 }
 
 /// A change in which receipt proofs into one shard the chunk executor needs.
@@ -172,9 +224,10 @@ pub(crate) struct SpiceDataManager {
     pulls: Pulls,
     /// Tracks the heights observed.
     heights: ChainHeights,
-    /// Parts for untracked items that may still be needed. Handed to an item when it is tracked,
-    /// dropped when their block's trigger or a certification shows they are not, and by age as the
-    /// final head advances.
+    /// Parts for untracked items that may still be needed, and contract accesses for chunks of
+    /// blocks not known yet. Parts are handed to an item when it is tracked, accesses once their
+    /// block is processed; parts are dropped when their block's trigger or a certification shows
+    /// they are not needed, and both by age as the final head advances.
     orphans: OrphanPool,
     /// Processed blocks at or above the lowest needed height of any kind, with their heights.
     processed_blocks: HashMap<CryptoHash, BlockHeight>,
@@ -251,26 +304,6 @@ impl SpiceDataManager {
         }
     }
 
-    /// The keys the producer `account_id` of `item` may sign its parts with.
-    fn signing_keys(&self, item: &FetchItem, account_id: &AccountId) -> Vec<PublicKey> {
-        self.epoch_manager
-            .get_validator_signing_keys(&item.epoch_id, &item.next_epoch_id, account_id)
-            .expect("a producer of a tracked item should be a validator in its block's epoch")
-    }
-
-    /// Index of the producer of `item` that `sender` is, if it signed with one of its keys.
-    fn producer_signed_by(
-        &self,
-        item: &FetchItem,
-        sender: &AuthenticatedSender,
-    ) -> Result<usize, SenderFault> {
-        let index = item.producer_index(sender.account_id()).ok_or(SenderFault::NotAProducer)?;
-        if !self.signing_keys(item, sender.account_id()).contains(sender.key()) {
-            return Err(SenderFault::InvalidSignature);
-        }
-        Ok(index)
-    }
-
     /// Whether an item for `id` exists, in any state.
     #[cfg(test)]
     pub(crate) fn is_tracking(&self, id: &DataId) -> bool {
@@ -278,18 +311,17 @@ impl SpiceDataManager {
     }
 
     /// Tracks the items a processed block needs or makes pullable, marks done the witnesses of
-    /// the chunks it certifies, and settles the parts parked for its items. Returns the data
-    /// decoded from parked parts. Idempotent. Fails only on a read of the block's stored chain or
-    /// epoch data.
-    fn track_block(&mut self, block: &Block) -> Result<Vec<Decoded>, Error> {
+    /// the chunks it certifies, and settles what was parked for it. Idempotent. Fails only on a
+    /// read of the block's stored chain or epoch data.
+    fn track_block(&mut self, block: &Block) -> Result<ParkedOutput, Error> {
         let ids = self.needed_items(block.header())?;
         self.track_pushed(block.header(), ids)?;
         let opened = self.apply_core_statements(block)?;
-        let mut decoded = self.release_parked(block.header())?;
+        let mut handed_over = self.release_parked(block.header())?;
         for id in opened {
-            decoded.extend(self.hand_over_parked(&id));
+            handed_over.extend(self.hand_over_parked(&id));
         }
-        Ok(decoded)
+        Ok(handed_over)
     }
 
     /// Opens the items `block` makes pullable, tracking the witnesses this node may still track,
@@ -336,7 +368,7 @@ impl SpiceDataManager {
         let epoch_info = self.epoch_manager.get_epoch_info(block.epoch_id())?;
         let shard_layout = self.epoch_manager.get_shard_layout(block.epoch_id())?;
         let producers = producers_in_epoch(&epoch_info, &shard_layout, id)?;
-        Ok(FetchItem::new(block.height(), *block.epoch_id(), *block.next_epoch_id(), producers))
+        Ok(FetchItem::new(block.height(), producers))
     }
 
     /// Applies a change in the receipt proofs into `to_shard` the chunk executor needs, and stops
@@ -369,6 +401,39 @@ impl SpiceDataManager {
         }
         self.handle_done_items();
         self.pulls.receipt_proofs_to_issue(now, &self.items, &mut self.delivered_items)
+    }
+
+    /// Accepts contract accesses. Accesses for a block not known yet are kept until it is
+    /// processed. A sender that does not produce the chunk of a known block is at fault.
+    pub(crate) fn on_contract_accesses(
+        &mut self,
+        accesses: Authenticated<ContractAccesses>,
+    ) -> Result<ContractAccessesOutcome, SenderFault> {
+        let chunk = &accesses.payload().chunk;
+        let Some(header) = self.chain_store.get_block_header_if_exists(&chunk.block_hash) else {
+            return Ok(self.park_contract_accesses(accesses));
+        };
+        let sender = accesses.sender();
+        match produces_shard_in(
+            self.epoch_manager.as_ref(),
+            header.epoch_id(),
+            chunk.shard_id,
+            sender,
+        ) {
+            Ok(true) => {
+                if self.items.add_code_holder(chunk, header.height(), sender.clone()) {
+                    Ok(ContractAccessesOutcome::FromProducer(accesses))
+                } else {
+                    Ok(ContractAccessesOutcome::NotWanted)
+                }
+            }
+            Ok(false) => Err(SenderFault::NotAProducer),
+            // The block's epoch data may not be stored yet, as during epoch sync.
+            Err(err) => {
+                tracing::debug!(target: "spice_data_distribution", ?err, ?chunk, ?sender, "epoch data of a block is unreadable; dropping contract accesses");
+                Ok(ContractAccessesOutcome::NotWanted)
+            }
+        }
     }
 
     /// Tracks `id`, which the chunk executor misses, unless it is tracked or done, and makes it
@@ -432,8 +497,8 @@ impl SpiceDataManager {
         Ok(opened)
     }
 
-    /// Handles a processed block. Returns the pull requests to send now and the data decoded
-    /// from parts that waited for the block.
+    /// Handles a processed block. Returns the pull requests to send now and the result of handing
+    /// over the messages parked for the block.
     pub(crate) fn on_block_processed(
         &mut self,
         block_hash: &CryptoHash,
@@ -455,13 +520,13 @@ impl SpiceDataManager {
                 None
             }
         };
-        let decoded = match self.chain_store.get_block(block_hash) {
+        let handed_over = match self.chain_store.get_block(block_hash) {
             Ok(block) => self
                 .track_block(&block)
                 .expect("chain and epoch data of a processed block should be readable"),
             Err(err) => {
                 tracing::error!(target: "spice_data_distribution", ?err, ?block_hash, "failed to read the block");
-                Vec::new()
+                ParkedOutput::default()
             }
         };
         // After the hand-over, so parked parts never age out on the trigger that takes them.
@@ -471,7 +536,7 @@ impl SpiceDataManager {
         self.handle_done_items();
         ProcessedBlockOutput {
             pull_requests: self.pulls.to_issue(now, &self.items, &mut self.delivered_items),
-            decoded,
+            handed_over,
         }
     }
 
@@ -514,34 +579,19 @@ impl SpiceDataManager {
         Ok(cutoff)
     }
 
-    /// Handles a signed message of parts. Parts for a block not processed yet wait for it.
-    /// Otherwise the whole message is checked before any part is inserted, so a bad message
+    /// Handles parts from an authenticated sender. Parts for a block not processed yet wait for
+    /// it. Otherwise the whole message is checked before any part is inserted, so a bad message
     /// leaves the item untouched. A checked message counts as the sender's answer to its pending
     /// request. Decoded data is checked against the commitment and the id before it is returned.
     pub(crate) fn on_parts_received(
         &mut self,
-        data: SpicePartialData,
+        data: Authenticated<ReceivedData>,
     ) -> Result<PartsOutcome, SenderFault> {
-        if data.num_parts() == 0 {
-            return Err(SenderFault::EmptyMessage);
-        }
-        if data.num_parts() > MAX_REQUESTED_PARTS {
-            return Err(SenderFault::TooManyParts);
-        }
-        if data.parts().iter().any(|part| part.merkle_proof.len() > MAX_MERKLE_PROOF_ITEMS) {
-            return Err(SenderFault::MerkleProofTooLong);
-        }
-        let id = DataId::from(data.id());
-        if data.commitment().encoded_length > max_encoded_length(&id) {
-            return Err(SenderFault::EncodedLengthTooLarge);
-        }
+        let (sender, ReceivedData { id, commitment, parts }) = data.into_parts();
         let Some(item) = self.items.get(&id) else {
-            return self.handle_untracked_item(id, data);
+            return self.handle_untracked_item(id, sender, commitment, parts);
         };
-        let producer_index = item.producer_index(data.sender()).ok_or(SenderFault::NotAProducer)?;
-        let keys = self.signing_keys(item, data.sender());
-        let (_, SpiceVerifiedPartialData { commitment, parts, .. }) =
-            AuthenticatedSender::verify(data, &keys).ok_or(SenderFault::InvalidSignature)?;
+        let producer_index = item.producer_index(&sender).ok_or(SenderFault::NotAProducer)?;
         self.add_parts(&id, producer_index, &commitment, parts)
     }
 
@@ -604,11 +654,14 @@ impl SpiceDataManager {
         let expired_receipt_proofs = receipt_proofs.into_iter().flat_map(|heights| {
             self.items.push_ids_in(heights).filter(|id| matches!(id, DataId::ReceiptProof(_)))
         });
-        let expired_witnesses = witnesses.into_iter().flat_map(|heights| {
+        let expired_witnesses = witnesses.clone().into_iter().flat_map(|heights| {
             self.items.push_ids_in(heights).filter(|id| matches!(id, DataId::Witness(_)))
         });
         let expired: Vec<DataId> =
             expired_receipt_proofs.chain(expired_witnesses).cloned().collect();
+        if let Some(heights) = witnesses {
+            self.items.prune_code_below(heights.end);
+        }
         for id in expired {
             self.remove_item(&id);
         }

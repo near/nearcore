@@ -713,6 +713,21 @@ impl BlockHeader {
         }
     }
 
+    pub fn set_random_value(&mut self, value: CryptoHash) {
+        match self {
+            BlockHeader::BlockHeaderV1(_)
+            | BlockHeader::BlockHeaderV2(_)
+            | BlockHeader::BlockHeaderV3(_) => {
+                unreachable!("old header should not appear in tests")
+            }
+            BlockHeader::BlockHeaderV4(header) => header.inner_rest.random_value = value,
+            BlockHeader::BlockHeaderV5(header) => header.inner_rest.random_value = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.random_value = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.random_value = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.random_value = value,
+        }
+    }
+
     pub fn set_chunk_tx_root(&mut self, value: MerkleHash) {
         match self {
             BlockHeader::BlockHeaderV1(_)

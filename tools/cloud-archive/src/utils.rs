@@ -6,6 +6,7 @@ use near_chain::types::RuntimeAdapter;
 use near_chain::{Chain, ChainGenesis};
 use near_chain_configs::{AdversarialMode, ClientConfig, GenesisValidationMode};
 use near_client::adversarial::Controls;
+use near_client::archive::cloud_reader_status::CloudReaderStatusReporter;
 use near_client::{NetworkAdversarialMessage, ViewClientActor};
 use near_client_primitives::debug::{DebugStatus, DebugStatusResponse};
 use near_client_primitives::types::{
@@ -22,7 +23,7 @@ use near_network::client::{ProcessTxRequest, ProcessTxResponse};
 use near_o11y::span_wrapped_msg::SpanWrapped;
 use near_primitives::block::Tip;
 use near_primitives::hash::CryptoHash;
-use near_primitives::version::PROTOCOL_VERSION;
+use near_primitives::version::{PROTOCOL_VERSION, Version};
 use near_primitives::views::{StatusResponse, StatusSyncInfo};
 use near_store::adapter::StoreAdapter;
 use near_store::archive::cloud_storage::CloudStorage;
@@ -105,14 +106,16 @@ impl ServeCmd {
         self,
         home_dir: &Path,
         genesis_validation: GenesisValidationMode,
+        version: Version,
     ) -> anyhow::Result<()> {
         // Serving reaches no bucket, so this opens the store alone rather than through
         // `ReaderHandles`, and without a cloud storage context, which only builds a client
         // the serve path never calls and refuses a location it cannot support. The view
         // client writes the genesis congestion infos as it starts, and the write lock
         // keeps a second process off the store.
-        let near_config =
+        let mut near_config =
             load_config(home_dir, genesis_validation).context("failed to load config")?;
+        near_config.client_config.version = version;
         let runtime = Runtime::new().expect("failed to create the tokio runtime");
         let storage = {
             let _runtime_guard = runtime.enter();
@@ -126,6 +129,7 @@ impl ServeCmd {
             .context("failed to open storage")?
         };
         let store = storage.get_hot_store();
+        spawn_status_reporter(&runtime, &near_config, store.clone(), None);
         serve_store_while(home_dir, &near_config, store, &runtime, || {
             runtime.block_on(async { ctrl_c().await.ok() });
             Ok(())
@@ -252,8 +256,7 @@ impl Handler<ProcessTxRequest> for ReaderNodeActor {
     fn handle(&mut self, _msg: ProcessTxRequest) {}
 }
 
-/// Answers read-only JSON-RPC from `store`, then runs `block_until_done` on the caller's
-/// thread, because `neard` installs a subcommand's log subscriber thread-locally.
+/// Answers read-only JSON-RPC from `store` while `block_until_done` runs.
 pub(crate) fn serve_store_while(
     home_dir: &Path,
     near_config: &NearConfig,
@@ -335,7 +338,28 @@ pub(crate) fn serve_store_while(
     });
     tracing::info!(target: "cloud_archival", "serving the cloud archive");
 
-    block_until_done()
+    let result = block_until_done();
+    // Stops the RPC server while the runtime it runs on is still up, which otherwise logs
+    // an accept error as the runtime shuts down.
+    actor_system.stop();
+    result
+}
+
+/// Reports the reader's version, progress and resource use in the metrics and the `stats`
+/// log line a node reports. `cloud_storage` is the bucket the reader follows, if any.
+pub(crate) fn spawn_status_reporter(
+    runtime: &Runtime,
+    near_config: &NearConfig,
+    store: Store,
+    cloud_storage: Option<Arc<CloudStorage>>,
+) {
+    let reporter = CloudReaderStatusReporter::new(
+        Clock::real(),
+        store,
+        cloud_storage,
+        &near_config.client_config,
+    );
+    runtime.spawn(reporter.run());
 }
 
 /// Logs the heads the store answers a query at, so an operator sees them before the first

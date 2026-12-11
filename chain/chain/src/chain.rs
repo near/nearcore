@@ -278,6 +278,8 @@ pub struct Chain {
     pub runtime_adapter: Arc<dyn RuntimeAdapter>,
     pub state_sync_adapter: ChainStateSyncAdapter,
     pub(crate) orphans: OrphanBlockPool,
+    /// The sync hash block, kept while state sync runs. See `save_state_sync_block`.
+    state_sync_block: Option<MaybeValidated<Arc<Block>>>,
     pub blocks_with_missing_chunks: MissingChunksPool<Orphan>,
     pub optimistic_block_chunks: OptimisticBlockChunksPool,
     pub blocks_pending_execution: PendingBlocksPool<Orphan>,
@@ -447,6 +449,7 @@ impl Chain {
             runtime_adapter,
             state_sync_adapter,
             orphans: OrphanBlockPool::new(),
+            state_sync_block: None,
             blocks_with_missing_chunks: MissingChunksPool::new(),
             optimistic_block_chunks: OptimisticBlockChunksPool::new(),
             blocks_pending_execution: PendingBlocksPool::new(),
@@ -636,6 +639,7 @@ impl Chain {
             runtime_adapter,
             state_sync_adapter,
             orphans: OrphanBlockPool::new(),
+            state_sync_block: None,
             blocks_with_missing_chunks: MissingChunksPool::new(),
             optimistic_block_chunks: OptimisticBlockChunksPool::new(),
             blocks_pending_execution: PendingBlocksPool::new(),
@@ -669,10 +673,6 @@ impl Chain {
             #[cfg(feature = "test_features")]
             adv_corrupt_state_sync_chunk_extra: false,
         })
-    }
-
-    pub fn adv_disable_doomslug(&mut self) {
-        self.doomslug_threshold_mode = DoomslugThresholdMode::NoApprovals
     }
 
     pub fn compute_bp_hash(
@@ -735,6 +735,21 @@ impl Chain {
         // because this is the block before State Sync.
 
         chain_store_update.commit();
+    }
+
+    /// Keeps the sync hash block until state sync is done: it cannot be processed
+    /// before its parent's state is there. Replaces a block kept for an earlier
+    /// sync hash.
+    pub fn save_state_sync_block(&mut self, block: MaybeValidated<Arc<Block>>) {
+        self.state_sync_block = Some(block);
+    }
+
+    /// The block kept by `save_state_sync_block`, if it is the block of `sync_hash`.
+    pub fn state_sync_block(&self, sync_hash: &CryptoHash) -> Option<&Arc<Block>> {
+        self.state_sync_block
+            .as_ref()
+            .map(|block| block.get_inner())
+            .filter(|block| block.hash() == sync_hash)
     }
 
     fn save_block_hash_processed(&mut self, block_hash: CryptoHash) {
@@ -1561,8 +1576,21 @@ impl Chain {
             return Ok(());
         }
 
+        let final_height = self
+            .header_head()
+            .and_then(|head| self.get_block_header(&head.last_block_hash))
+            .and_then(|head_header| {
+                self.chain_store.get_block_height(head_header.last_final_block())
+            })
+            .unwrap_or(0);
+
         // Validate header and then add to the chain.
         for header in &headers {
+            // Ignore headers below the final height, they can never become final anyway, it would
+            // be wasted effort to process them.
+            if header.height() <= final_height {
+                continue;
+            }
             match self.check_block_header_known(header) {
                 BlockKnowledge::Unknown => {}
                 BlockKnowledge::Known(_) => continue,
@@ -1617,7 +1645,7 @@ impl Chain {
     }
 
     /// Set the new head after state sync was completed.
-    /// Check for potentially unlocked orphans after this update.
+    /// Start processing the sync block and the orphans unlocked by this update.
     #[instrument(
         level = "debug",
         target = "sync",
@@ -1710,9 +1738,22 @@ impl Chain {
         // separately. Otherwise its window stays where the head was before the sync.
         self.blocks_delay_tracker.update_head(tip.height);
 
-        // Check if there are any orphans unlocked by this state sync.
         // We can't fail beyond this point because the caller will not process accepted blocks
         //    and the blocks with missing chunks if this method fails
+        let state_sync_block =
+            self.state_sync_block.take().filter(|block| block.hash() == &sync_hash);
+        if let Some(block) = state_sync_block {
+            let res = self.start_process_block_async(
+                block,
+                Provenance::NONE,
+                block_processing_artifacts,
+                apply_chunks_done_sender.clone(),
+            );
+            if let Err(err) = res {
+                tracing::debug!(target: "sync", ?sync_hash, ?err, "failed to start processing the sync block");
+            }
+        }
+        // Check if there are any orphans unlocked by this state sync.
         self.check_orphans(prev_hash, block_processing_artifacts, apply_chunks_done_sender);
         Ok(())
     }
@@ -2887,12 +2928,12 @@ impl Chain {
         let sync_block = match self.get_block(&sync_hash) {
             Ok(block) => block,
             Err(err @ Error::DBNotFoundErr(_)) => {
-                // The sync block is held in the orphan pool until every shard finishes, so it is
-                // not in the store yet when finalization runs.
-                let Some(orphan) = self.orphans.get(&sync_hash) else {
+                // The sync block is kept in memory until every shard finishes, so it is not in
+                // the store yet when finalization runs.
+                let Some(block) = self.state_sync_block(&sync_hash) else {
                     return Err(err);
                 };
-                Arc::clone(orphan.block.get_inner())
+                Arc::clone(block)
             }
             Err(err) => return Err(err),
         };

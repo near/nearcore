@@ -113,7 +113,16 @@ impl TestEnv {
         self.clients[id]
             .process_block_test(MaybeValidated::from(block.clone()), provenance)
             .unwrap();
-        // runs gc
+        self.process_shards_manager_responses(id);
+        self.propagate_chunk_state_witnesses_and_endorsements(false);
+        let protocol_version = self.clients[id]
+            .epoch_manager
+            .get_epoch_protocol_version(block.header().epoch_id())
+            .unwrap();
+        if ProtocolFeature::Spice.enabled(protocol_version) {
+            self.spice_execute_block(id, *block.hash());
+        }
+        // Runs gc after spice execution, as GC does not pass the blocks a node has not executed.
         let runtime_adapter = self.clients[id].chain.runtime_adapter.clone();
         let epoch_manager = self.clients[id].chain.epoch_manager.clone();
         let shard_tracker = self.clients[id].chain.shard_tracker.clone();
@@ -149,15 +158,6 @@ impl TestEnv {
                     .clear_archive_data(gc_config.gc_blocks_limit, runtime_adapter)
                     .unwrap();
             }
-        }
-        self.process_shards_manager_responses(id);
-        self.propagate_chunk_state_witnesses_and_endorsements(false);
-        let protocol_version = self.clients[id]
-            .epoch_manager
-            .get_epoch_protocol_version(block.header().epoch_id())
-            .unwrap();
-        if ProtocolFeature::Spice.enabled(protocol_version) {
-            self.spice_execute_block(id, *block.hash());
         }
     }
 
