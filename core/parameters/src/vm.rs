@@ -1,5 +1,6 @@
 use crate::cost::{ExtCostsConfig, ParameterCost};
 use borsh::BorshSerialize;
+use near_primitives_core::hash::CryptoHash;
 use near_primitives_core::types::Gas;
 use near_primitives_core::universal_state_init::DecodeMode;
 use near_schema_checker_lib::ProtocolSchema;
@@ -297,6 +298,157 @@ impl Config {
         s.finish()
     }
 
+    /// Computes a deterministic hash of only the configuration parameters that affect
+    /// contract preparation or compiled machine code.
+    ///
+    /// Runtime-only fields (`ext_costs`, runtime feature flags, runtime limits) are excluded so
+    /// adding or changing them never invalidates the compiled-contract cache.
+    ///
+    /// Optional (`Option<_>`) and feature-gated (`bool`) compile-time fields are hashed with a
+    /// field-name tag *only* when active (`Some(_)` / `true`), and skipped when `None` / `false`.
+    /// This keeps the hash stable across binary upgrades that introduce new disabled
+    /// compile-time options. Preserve existing tags and encodings when adding new fields.
+    pub fn compilation_hash(&self) -> u64 {
+        fn push_tag(buf: &mut Vec<u8>, tag: &str) {
+            buf.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+            buf.extend_from_slice(tag.as_bytes());
+        }
+        fn push_u32(buf: &mut Vec<u8>, tag: &str, value: u32) {
+            push_tag(buf, tag);
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        fn push_u64(buf: &mut Vec<u8>, tag: &str, value: u64) {
+            push_tag(buf, tag);
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        fn push_opt_u32(buf: &mut Vec<u8>, tag: &str, value: Option<u32>) {
+            if let Some(v) = value {
+                push_u32(buf, tag, v);
+            }
+        }
+        fn push_opt_u64(buf: &mut Vec<u8>, tag: &str, value: Option<u64>) {
+            if let Some(v) = value {
+                push_u64(buf, tag, v);
+            }
+        }
+
+        // Exhaustive destructuring ensures every new field is explicitly classified as either
+        // runtime-only (ignored) or compile-time (hashed below).
+        let Self {
+            // Runtime-only / link-time-only fields (do not affect compiled WASM artifacts):
+            ext_costs: _,
+            grow_mem_cost: _,
+            fix_contract_loading_cost: _,
+            fix_contract_loading_error: _,
+            universal_accounts: _,
+            canonical_universal_state_init: _,
+            fix_ml_dsa_cost_charging: _,
+            fix_register_input_charging: _,
+            ml_dsa_verify_host_fn: _,
+            sha3_host_fns: _,
+            bls12381_not_in_group_fix: _,
+            // Compile-time fields:
+            regular_op_cost,
+            linear_op_base_cost,
+            linear_op_unit_cost,
+            vm_kind,
+            limit_config,
+        } = self;
+
+        let LimitConfig {
+            // Runtime-only limits (do not affect compiled WASM artifacts):
+            max_gas_burnt: _,
+            max_gas_burnt_external: _,
+            registers_memory_limit: _,
+            max_register_size: _,
+            max_number_registers: _,
+            max_number_logs: _,
+            max_total_log_length: _,
+            max_total_prepaid_gas: _,
+            max_actions_per_receipt: _,
+            max_deploy_actions_per_receipt: _,
+            max_number_bytes_method_names: _,
+            max_length_method_name: _,
+            max_arguments_length: _,
+            max_length_returned_data: _,
+            max_contract_size: _,
+            max_transaction_size: _,
+            max_receipt_size: _,
+            max_length_storage_key: _,
+            max_length_storage_value: _,
+            max_promises_per_function_call_action: _,
+            max_number_input_data_dependencies: _,
+            max_receipt_total_input_size: _,
+            max_universal_state_init_keys: _,
+            max_state_init_entries: _,
+            max_gas_key_nonces_added_per_receipt: _,
+            max_gas_key_nonces_removed_per_receipt: _,
+            yield_timeout_length_in_blocks: _,
+            max_yield_payload_size: _,
+            per_receipt_storage_proof_size_limit: _,
+            // Always-active compile-time limits:
+            max_stack_height,
+            initial_memory_pages,
+            max_memory_pages,
+            // Optional compile-time limits (skipped when `None` for forward compatibility):
+            max_functions_number_per_contract,
+            max_locals_per_contract,
+            min_contract_size_per_local,
+            max_params_per_contract,
+            max_params_per_function,
+            max_operand_stack_bytes_per_function,
+            max_tables_per_contract,
+            max_elements_per_contract_table,
+            max_function_body_size,
+            max_instrumented_code_size,
+            max_blocks_per_function,
+            max_blocks_per_contract,
+            max_types_per_contract,
+            max_globals_per_contract,
+        } = limit_config;
+
+        let mut buf = Vec::with_capacity(512);
+        push_tag(&mut buf, "vm_kind");
+        vm_kind.serialize(&mut buf).expect("VMKind serialization into Vec cannot fail");
+        push_u32(&mut buf, "regular_op_cost", *regular_op_cost);
+        push_u64(&mut buf, "linear_op_base_cost", *linear_op_base_cost);
+        push_u64(&mut buf, "linear_op_unit_cost", *linear_op_unit_cost);
+        push_u32(&mut buf, "max_stack_height", *max_stack_height);
+        push_u32(&mut buf, "initial_memory_pages", *initial_memory_pages);
+        push_u32(&mut buf, "max_memory_pages", *max_memory_pages);
+
+        push_opt_u64(
+            &mut buf,
+            "max_functions_number_per_contract",
+            *max_functions_number_per_contract,
+        );
+        push_opt_u64(&mut buf, "max_locals_per_contract", *max_locals_per_contract);
+        push_opt_u64(&mut buf, "min_contract_size_per_local", *min_contract_size_per_local);
+        push_opt_u64(&mut buf, "max_params_per_contract", *max_params_per_contract);
+        push_opt_u64(&mut buf, "max_params_per_function", *max_params_per_function);
+        push_opt_u64(
+            &mut buf,
+            "max_operand_stack_bytes_per_function",
+            *max_operand_stack_bytes_per_function,
+        );
+        push_opt_u32(&mut buf, "max_tables_per_contract", *max_tables_per_contract);
+        push_opt_u64(
+            &mut buf,
+            "max_elements_per_contract_table",
+            max_elements_per_contract_table
+                .map(|v| u64::try_from(v).expect("max_elements_per_contract_table fits u64")),
+        );
+        push_opt_u64(&mut buf, "max_function_body_size", *max_function_body_size);
+        push_opt_u64(&mut buf, "max_instrumented_code_size", *max_instrumented_code_size);
+        push_opt_u64(&mut buf, "max_blocks_per_function", *max_blocks_per_function);
+        push_opt_u64(&mut buf, "max_blocks_per_contract", *max_blocks_per_contract);
+        push_opt_u64(&mut buf, "max_types_per_contract", *max_types_per_contract);
+        push_opt_u64(&mut buf, "max_globals_per_contract", *max_globals_per_contract);
+
+        let digest = CryptoHash::hash_bytes(&buf);
+        u64::from_le_bytes(digest.0[..8].try_into().expect("8-byte prefix"))
+    }
+
     /// How the host function `universal_state_init_to_account_id` checks its bytes: `Strict`
     /// once `canonical_universal_state_init` is on, and `Lenient` before.
     pub fn state_init_decode_mode(&self) -> DecodeMode {
@@ -363,5 +515,94 @@ pub enum ContractPrepareVersion {
 impl ContractPrepareVersion {
     pub fn v0() -> ContractPrepareVersion {
         ContractPrepareVersion::V0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+    use crate::config::RuntimeConfig;
+
+    #[test]
+    fn compilation_hash_ignores_runtime_only_fields() {
+        let base = Config::clone(&RuntimeConfig::test().wasm_config);
+        let baseline = base.compilation_hash();
+
+        let mut modified = base.clone();
+        modified.make_free();
+        // `make_free` zeroes `regular_op_cost`/`linear_op_*`, so restore compile-time gas costs
+        // and verify `ext_costs`, `grow_mem_cost`, and `max_gas_burnt*` do not change the hash.
+        modified.regular_op_cost = base.regular_op_cost;
+        modified.linear_op_base_cost = base.linear_op_base_cost;
+        modified.linear_op_unit_cost = base.linear_op_unit_cost;
+        modified.enable_all_features();
+        modified.fix_contract_loading_cost = !base.fix_contract_loading_cost;
+        modified.fix_contract_loading_error = !base.fix_contract_loading_error;
+        modified.limit_config.max_total_log_length += 1;
+        modified.limit_config.max_contract_size += 1;
+        modified.limit_config.per_receipt_storage_proof_size_limit += 1;
+
+        assert_eq!(modified.compilation_hash(), baseline);
+        assert_ne!(modified.non_crypto_hash(), base.non_crypto_hash());
+    }
+
+    #[test]
+    fn compilation_hash_changes_on_compile_time_fields() {
+        let base = Config::clone(&RuntimeConfig::test().wasm_config);
+        let baseline = base.compilation_hash();
+
+        let mut mod_op_cost = base.clone();
+        mod_op_cost.regular_op_cost += 1;
+        assert_ne!(mod_op_cost.compilation_hash(), baseline);
+
+        let mut mod_stack = base.clone();
+        mod_stack.limit_config.max_stack_height += 1;
+        assert_ne!(mod_stack.compilation_hash(), baseline);
+
+        let mut mod_globals = base;
+        mod_globals.limit_config.max_globals_per_contract =
+            Some(mod_globals.limit_config.max_globals_per_contract.unwrap_or(0) + 1);
+        assert_ne!(mod_globals.compilation_hash(), baseline);
+    }
+
+    #[test]
+    fn compilation_hash_skips_none_optional_limits() {
+        let mut config = Config::clone(&RuntimeConfig::test().wasm_config);
+        config.limit_config.max_globals_per_contract = None;
+        let without_globals = config.compilation_hash();
+
+        config.limit_config.max_globals_per_contract = Some(65_536);
+        let with_globals = config.compilation_hash();
+
+        assert_ne!(without_globals, with_globals);
+    }
+
+    #[test]
+    fn compilation_hash_matches_pinned_golden_value() {
+        let mut config = Config::clone(&RuntimeConfig::test().wasm_config);
+        config.vm_kind = super::VMKind::Wasmtime;
+        config.regular_op_cost = 822_756;
+        config.linear_op_base_cost = 648;
+        config.linear_op_unit_cost = 64;
+        config.limit_config.max_stack_height = 16_384;
+        config.limit_config.initial_memory_pages = 1024;
+        config.limit_config.max_memory_pages = 2048;
+        config.limit_config.max_functions_number_per_contract = Some(10_000);
+        config.limit_config.max_locals_per_contract = Some(1_000_000);
+        config.limit_config.min_contract_size_per_local = None;
+        config.limit_config.max_params_per_contract = None;
+        config.limit_config.max_params_per_function = Some(256);
+        config.limit_config.max_operand_stack_bytes_per_function = None;
+        config.limit_config.max_tables_per_contract = Some(1);
+        config.limit_config.max_elements_per_contract_table = Some(10_000);
+        config.limit_config.max_function_body_size = Some(4_194_304);
+        config.limit_config.max_instrumented_code_size = Some(6_291_456);
+        config.limit_config.max_blocks_per_function = None;
+        config.limit_config.max_blocks_per_contract = None;
+        config.limit_config.max_types_per_contract = Some(16_384);
+        config.limit_config.max_globals_per_contract = None;
+
+        // Pinned digest guards against accidental tag, field-order, or encoding drift.
+        assert_eq!(config.compilation_hash(), 1_396_867_495_547_672_563);
     }
 }
