@@ -1,4 +1,6 @@
+use crate::metrics;
 use lru::LruCache;
+use near_o11y::metrics::IntCounter;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
 use near_primitives::types::BlockHeight;
@@ -21,6 +23,7 @@ pub struct VerifiedPeerHeights {
     /// Headers whose approvals already verified; bounds the signature checks
     /// to one pass per distinct header, however many peers relay or replay it.
     verified_header_hashes: LruCache<CryptoHash, ()>,
+    evicted: IntCounter,
 }
 
 impl Default for VerifiedPeerHeights {
@@ -29,6 +32,7 @@ impl Default for VerifiedPeerHeights {
             by_peer: LruCache::new(MAX_VERIFIED_PEERS),
             highest: None,
             verified_header_hashes: LruCache::new(MAX_VERIFIED_HEADERS),
+            evicted: metrics::VERIFIED_PEER_HEIGHTS_EVICTED_TOTAL.clone(),
         }
     }
 }
@@ -53,7 +57,11 @@ impl VerifiedPeerHeights {
             }
             self.verified_header_hashes.put(*header_hash, ());
         }
-        self.by_peer.put(peer_id.clone(), height);
+        // `push` also returns the old entry when `peer_id` was already present.
+        let replaced = self.by_peer.push(peer_id.clone(), height);
+        if replaced.is_some_and(|(replaced_peer, _)| replaced_peer != *peer_id) {
+            self.evicted.inc();
+        }
         self.highest = self.highest.max(Some(height));
     }
 
@@ -90,7 +98,7 @@ impl VerifiedPeerHeights {
         let to_remove: Vec<PeerId> = self
             .by_peer
             .iter()
-            .filter(|(peer_id, recorded)| remove(peer_id, **recorded))
+            .filter(|&(peer_id, &recorded)| remove(peer_id, recorded))
             .map(|(peer_id, _)| peer_id.clone())
             .collect();
         for peer_id in to_remove {
@@ -185,6 +193,12 @@ mod tests {
         (0..count).map(|i| peer(&format!("{prefix}{i}"))).collect()
     }
 
+    /// Counts evictions apart from the global metric, which other tests also bump.
+    fn with_local_eviction_counter() -> (VerifiedPeerHeights, IntCounter) {
+        let evicted = IntCounter::new("test_evicted", "test").unwrap();
+        (VerifiedPeerHeights { evicted: evicted.clone(), ..Default::default() }, evicted)
+    }
+
     /// The first returned peer is the least recently used.
     fn fill_to_capacity(heights: &mut VerifiedPeerHeights, height: BlockHeight) -> Vec<PeerId> {
         let filler = peers("filler", heights.capacity());
@@ -198,7 +212,7 @@ mod tests {
 
     #[test]
     fn map_is_bounded_by_capacity() {
-        let mut heights = VerifiedPeerHeights::default();
+        let (mut heights, evicted) = with_local_eviction_counter();
         let relayers = peers("relayer", 4 * heights.capacity());
         let hash = header_hash(b"h10");
         let verifications = Cell::new(0);
@@ -210,6 +224,7 @@ mod tests {
         }
         assert_eq!(verifications.get(), 1);
         assert_eq!(heights.num_peers(), heights.capacity());
+        assert_eq!(evicted.get() as usize, relayers.len() - heights.capacity());
         assert_eq!(heights.max_height_across_peers(), Some(10));
         assert_eq!(heights.get(relayers.last().unwrap()), Some(10));
         assert_eq!(heights.get(&relayers[0]), None);
@@ -258,11 +273,13 @@ mod tests {
 
     #[test]
     fn higher_record_marks_peer_recently_used() {
-        let mut heights = VerifiedPeerHeights::default();
+        let (mut heights, evicted) = with_local_eviction_counter();
         let filler = fill_to_capacity(&mut heights, 10);
         heights.record_if_verified(&filler[0], &header_hash(b"h11"), 11, || true);
         assert_eq!(heights.max_height_across_peers(), Some(11));
+        assert_eq!(evicted.get(), 0, "raising a present peer's height evicts nobody");
         heights.record_if_verified(&peer("newcomer"), &header_hash(b"h11"), 11, || true);
+        assert_eq!(evicted.get(), 1);
         assert_eq!(heights.get(&filler[0]), Some(11));
         assert_eq!(heights.get(&filler[1]), None);
     }

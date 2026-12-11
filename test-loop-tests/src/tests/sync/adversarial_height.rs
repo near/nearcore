@@ -25,6 +25,7 @@ use near_client::BlockResponse;
 use near_client::SyncStatus;
 use near_client::sync::state::sync_hash_stale_above_height;
 use near_crypto::{KeyType, SecretKey};
+use near_network::test_utils::peer_id_from_seed;
 use near_network::types::NetworkRequests;
 use near_network::types::PeerInfo;
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
@@ -313,8 +314,7 @@ fn relay_block_from_peer(node: &NodeExecutionData, peer: &PeerInfo, block: Arc<B
     deliver_unrequested_block(node, peer.id.clone(), block);
 }
 
-/// [`relay_block_from_peer`] without the announcement, so the network never lists
-/// `peer_id` as connected.
+/// [`relay_block_from_peer`] without the announcement.
 fn deliver_unrequested_block(node: &NodeExecutionData, peer_id: PeerId, block: Arc<Block>) {
     let client_sender: ClientSenderForTestLoopNetwork = node.into();
     drop(
@@ -338,7 +338,9 @@ const STALE_SYNC_HASH_THRESHOLD: BlockHeightDelta = 5;
 
 /// Adds a fresh node "victim" whose state part requests are dropped, so it stays in
 /// state sync with its head frozen. Returns the victim's index and sync hash.
-fn setup_victim_held_in_state_sync(epoch_length: BlockHeight) -> (TestLoopEnv, usize, CryptoHash) {
+fn setup_victim_held_in_state_sync(
+    epoch_length: BlockHeightDelta,
+) -> (TestLoopEnv, usize, CryptoHash) {
     let accounts = make_accounts(100);
     let mut env = TestLoopBuilder::new()
         .validators(4, 0)
@@ -381,13 +383,13 @@ fn setup_victim_held_in_state_sync(epoch_length: BlockHeight) -> (TestLoopEnv, u
 }
 
 /// The honest chain must stay at or below the stale threshold: above it the honest
-/// chain itself would ask for a reset, and the caller's assertions would prove
-/// nothing.
+/// chain itself would ask for a reset, and the assertions here and in the caller
+/// would prove nothing.
 fn assert_victim_held_in_state_sync(
     env: &TestLoopEnv,
     victim_idx: usize,
     sync_hash: CryptoHash,
-    epoch_length: BlockHeight,
+    epoch_length: BlockHeightDelta,
 ) {
     let sync_hash_height =
         env.node(0).client().chain.get_block_header(&sync_hash).unwrap().height();
@@ -426,8 +428,15 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
     let sync_hash_height =
         env.node(0).client().chain.get_block_header(&victim_sync_hash).unwrap().height();
 
+    let claimed_height = sync_hash_height + 10 * epoch_length;
+    let stale_threshold =
+        sync_hash_stale_above_height(sync_hash_height, epoch_length, STALE_SYNC_HASH_THRESHOLD);
+    assert!(
+        claimed_height > stale_threshold,
+        "claim {claimed_height} must be above the stale height {stale_threshold}",
+    );
     let head_block = env.node(0).head_block();
-    let fake_block = block_with_raised_height(&head_block, sync_hash_height + 10 * epoch_length);
+    let fake_block = block_with_raised_height(&head_block, claimed_height);
     let attacker = PeerInfo {
         id: PeerId::new(SecretKey::from_seed(KeyType::ED25519, "attacker").public_key()),
         addr: None,
@@ -485,23 +494,15 @@ fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
 
     // Listed as connected before its block arrives, so no earlier push can drop its
     // proof. Unresponsive, so the victim's requests to it go nowhere.
-    let connected = PeerInfo {
-        id: PeerId::new(SecretKey::from_seed(KeyType::ED25519, "connected").public_key()),
-        addr: None,
-        account_id: None,
-    };
+    let connected = PeerInfo { id: peer_id_from_seed("connected"), addr: None, account_id: None };
     env.shared_state.network_shared_state.mark_unresponsive(&connected.id);
     Sender::<TestLoopNetworkBlockInfo>::from(&env.node_datas[victim_idx]).send(
         TestLoopNetworkBlockInfo { peer: connected.clone(), block_header: block.header().clone() },
     );
     env.test_loop.run_for(Duration::milliseconds(300));
 
-    let relayers: Vec<PeerId> = (0..RELAYING_PEERS)
-        .map(|i| {
-            let seed = format!("relayer{i}");
-            PeerId::new(SecretKey::from_seed(KeyType::ED25519, &seed).public_key())
-        })
-        .collect();
+    let relayers: Vec<PeerId> =
+        (0..RELAYING_PEERS).map(|i| peer_id_from_seed(&format!("relayer{i}"))).collect();
     for peer_id in &relayers {
         deliver_unrequested_block(&env.node_datas[victim_idx], peer_id.clone(), block.clone());
     }

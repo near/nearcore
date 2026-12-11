@@ -555,6 +555,14 @@ pub(crate) static STATE_SYNC_REQUESTS_THROTTLED_TOTAL: LazyLock<IntCounter> = La
     .unwrap()
 });
 
+pub(crate) static VERIFIED_PEER_HEIGHTS_EVICTED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_verified_peer_heights_evicted_total",
+        "Number of verified peer heights evicted to make room for another peer",
+    )
+    .unwrap()
+});
+
 pub(crate) static PRODUCE_AND_DISTRIBUTE_CHUNK_TIME: LazyLock<HistogramVec> = LazyLock::new(|| {
     try_create_histogram_vec(
         "near_produce_and_distribute_chunk_time",

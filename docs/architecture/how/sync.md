@@ -40,9 +40,9 @@ when the claim could change the decision:
 - Each distinct header is checked once, whether it passes or fails, however
   many peers relay it.
 
-Proved heights are kept only for connected peers, up to 256 of them. The
-highest proved height is kept separately, so it outlives the peer that proved
-it until the head reaches it.
+Proved heights are kept only for connected peers, with a backstop cap of 256
+entries. The highest proved height is kept separately, so it outlives the peer
+that proved it until the head reaches it.
 
 A peer with no proved height reads as level with our head, so it stays a
 candidate to download from but never sets the target. Once the head has not
