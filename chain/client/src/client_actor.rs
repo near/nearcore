@@ -83,6 +83,7 @@ use near_store::adapter::StoreAdapter as _;
 use near_telemetry::TelemetryEvent;
 use parking_lot::Mutex;
 use rand::Rng;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -721,7 +722,15 @@ impl Handler<SpanWrapped<SetNetworkInfo>> for ClientActor {
     fn handle(&mut self, msg: SpanWrapped<SetNetworkInfo>) {
         let msg = msg.span_unwrap();
         // SetNetworkInfo is a large message. Avoid printing it at the `debug` verbosity.
-        self.network_info = msg.0;
+        let network_info = msg.0;
+        // Proved heights are read only for connected peers, so drop the rest.
+        let connected: HashSet<&PeerId> = network_info
+            .connected_peers
+            .iter()
+            .map(|peer| &peer.full_peer_info.peer_info.id)
+            .collect();
+        self.client.verified_peer_heights.retain_peers(|peer_id| connected.contains(peer_id));
+        self.network_info = network_info;
     }
 }
 
