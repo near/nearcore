@@ -1164,6 +1164,20 @@ impl EpochManager {
                     *block_info.epoch_id_mut() = *prev_block_info.epoch_id();
                     *block_info.epoch_first_block_mut() = *prev_block_info.epoch_first_block();
                 }
+                if block_info.last_certified_block_epoch().is_some() {
+                    // A block either finalizes its grandparent or keeps its parent's last
+                    // final block.
+                    let last_final_block_certified_epoch =
+                        if block_info.last_finalized_height() + 2 == block_info.height() {
+                            self.get_block_info(block_info.last_final_block_hash())?
+                                .last_certified_block_epoch()
+                                .copied()
+                        } else {
+                            prev_block_info.last_final_block_certified_epoch().copied()
+                        };
+                    block_info
+                        .set_last_final_block_certified_epoch(last_final_block_certified_epoch);
+                }
 
                 let block_info = Arc::new(block_info);
                 // Save current block info.
@@ -1812,8 +1826,7 @@ impl EpochManager {
             if block_info.last_finalized_height() + 2 != block_info.height() {
                 return Ok(false);
             }
-            let last_final_info = self.get_block_info(block_info.last_final_block_hash())?;
-            if last_final_info.last_certified_block_epoch() != Some(block_info.epoch_id()) {
+            if block_info.last_final_block_certified_epoch() != Some(block_info.epoch_id()) {
                 return Ok(false);
             }
         }

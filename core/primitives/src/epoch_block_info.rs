@@ -85,6 +85,7 @@ impl BlockInfo {
                 chunk_endorsements: chunk_endorsements_from_header(header),
                 shard_split: header.shard_split().cloned(),
                 last_certified_block_epoch,
+                last_final_block_certified_epoch: None,
                 spice_chunk_endorsement_stats: header
                     .spice_chunk_endorsement_stats()
                     .expect("spice block header must carry spice_chunk_endorsement_stats")
@@ -299,6 +300,25 @@ impl BlockInfo {
         }
     }
 
+    /// `last_certified_block_epoch` of this block's last final block. None on non-spice
+    /// chains, and when the last final block is not a spice block.
+    #[inline]
+    pub fn last_final_block_certified_epoch(&self) -> Option<&EpochId> {
+        match self {
+            Self::V1(_) | Self::V2(_) | Self::V3(_) | Self::V4(_) => None,
+            Self::V5(info) => info.last_final_block_certified_epoch.as_ref(),
+        }
+    }
+
+    /// Does nothing on non-spice chains.
+    #[inline]
+    pub fn set_last_final_block_certified_epoch(&mut self, epoch_id: Option<EpochId>) {
+        match self {
+            Self::V1(_) | Self::V2(_) | Self::V3(_) | Self::V4(_) => {}
+            Self::V5(info) => info.last_final_block_certified_epoch = epoch_id,
+        }
+    }
+
     /// Accumulated per-validator endorsement stats, populated only on spice
     /// chains and non-empty only on the epoch's last block.
     /// See `SpiceChunkEndorsementStats`.
@@ -355,6 +375,11 @@ pub struct BlockInfoV5 {
     pub shard_split: Option<(ShardId, AccountId)>,
     /// Epoch id of the last block whose chunk execution results are certified.
     pub last_certified_block_epoch: EpochId,
+    /// `last_certified_block_epoch` of this block's last final block. Like
+    /// `epoch_first_block`, `from_header` leaves it unset and `record_block_info` fills it.
+    /// The epoch end rule reads it here, so it does not need the last final block's
+    /// `BlockInfo`, which a node does not have after epoch sync.
+    pub last_final_block_certified_epoch: Option<EpochId>,
     /// Mirrors the header field; the epoch info aggregator reads it from the
     /// epoch's last block to drive spice reward and kickout.
     pub spice_chunk_endorsement_stats: Vec<SpiceChunkEndorsementStats>,
