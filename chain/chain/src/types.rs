@@ -125,8 +125,6 @@ pub struct ApplyChunkResult {
     pub total_balance_burnt: Balance,
     pub proof: Option<PartialStorage>,
     pub processed_receipts: Vec<ProcessedReceipt>,
-    /// See `ApplyResult::processed_incoming_receipts`.
-    pub processed_incoming_receipts: Vec<Receipt>,
     pub processed_yield_timeouts: Vec<PromiseYieldTimeout>,
     /// Hash of Vec<Receipt> which were applied in a chunk, later used for
     /// chunk validation with state witness.

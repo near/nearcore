@@ -45,7 +45,7 @@ use near_primitives::validator_signer::ValidatorSigner;
 use near_runtime::SignedValidPeriodTransactions;
 use near_store::DBCol;
 use near_store::ShardUId;
-use near_store::adapter::StoreAdapter;
+use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -680,6 +680,21 @@ impl PerShardChunkExecutor {
             new_chunk_result,
             &self.config,
         )?;
+        // Chunks carry no receipts, so save the bodies of the incoming receipts here. This shares
+        // `store_update` with the `ChunkExtra` write, so a replay does not count them twice.
+        let prev_hash = block.header().prev_hash();
+        let prev_shard_layout =
+            self.epoch_manager.get_shard_layout(&self.epoch_manager.get_epoch_id(prev_hash)?)?;
+        let incoming_receipts = collect_receipts(&self.get_receipt_proofs_for_shard(
+            prev_hash,
+            &prev_shard_layout,
+            shard_id,
+        ));
+        store_update.chain_store_update().set_spice_incoming_receipts(
+            &block_hash,
+            shard_id,
+            &incoming_receipts,
+        );
         store_update.commit();
         let final_execution_head =
             self.advance_final_execution_head(&block_hash).unwrap_or_else(|err| {

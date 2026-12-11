@@ -282,8 +282,8 @@ impl ChainStoreAdapter {
         )
     }
 
-    /// For spice, the ids of the incoming receipts the chunk of `shard_id` in `block_hash`
-    /// processed, or `None` if the row does not exist.
+    /// For spice, the ids of the incoming receipts of the chunk of `shard_id` in `block_hash`,
+    /// or `None` if the row does not exist.
     pub fn get_spice_incoming_receipt_ids(
         &self,
         block_hash: &CryptoHash,
@@ -676,7 +676,7 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
         }
     }
 
-    /// For spice, writes the ids of the incoming receipts the chunk processed and increments the
+    /// For spice, writes the ids of the incoming receipts of the chunk and increments the
     /// refcount of each one's body in `DBCol::Receipts`.
     pub fn set_spice_incoming_receipts(
         &mut self,
