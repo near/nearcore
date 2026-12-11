@@ -1164,6 +1164,20 @@ impl EpochManager {
                     *block_info.epoch_id_mut() = *prev_block_info.epoch_id();
                     *block_info.epoch_first_block_mut() = *prev_block_info.epoch_first_block();
                 }
+                if block_info.last_certified_block_epoch().is_some() {
+                    // A block either finalizes its grandparent or keeps its parent's last
+                    // final block.
+                    let last_final_block_certified_epoch =
+                        if block_info.last_finalized_height() + 2 == block_info.height() {
+                            self.get_block_info(block_info.last_final_block_hash())?
+                                .last_certified_block_epoch()
+                                .copied()
+                        } else {
+                            prev_block_info.last_final_block_certified_epoch().copied()
+                        };
+                    block_info
+                        .set_last_final_block_certified_epoch(last_final_block_certified_epoch);
+                }
 
                 let block_info = Arc::new(block_info);
                 // Save current block info.
@@ -1801,11 +1815,18 @@ impl EpochManager {
         if block_info.is_genesis() {
             return Ok(true);
         }
-        // In SPICE, do not transition to the next epoch if the last certified
-        // block's epoch is different from the current block epoch. This
-        // prevents execution from lagging more than one epoch behind.
-        if let Some(last_certified_block_epoch) = block_info.last_certified_block_epoch() {
-            if last_certified_block_epoch != block_info.epoch_id() {
+        // In SPICE, the epoch stays open until certification reaches it. This prevents
+        // execution from lagging more than one epoch behind. Finality safety across the
+        // switch (see "Epoch switches" in the consensus spec) needs the epoch to end on a
+        // block that finalizes its grandparent, with every block after that final block
+        // approved by the next epoch's block producers. So the epoch ends on a block that
+        // finalizes its grandparent, and only once that final block saw certification reach
+        // the epoch: from it on, `next_block_need_approvals_from_next_epoch` holds.
+        if block_info.last_certified_block_epoch().is_some() {
+            if block_info.last_finalized_height() + 2 != block_info.height() {
+                return Ok(false);
+            }
+            if block_info.last_final_block_certified_epoch() != Some(block_info.epoch_id()) {
                 return Ok(false);
             }
         }
@@ -1834,6 +1855,14 @@ impl EpochManager {
         if self.is_next_block_in_next_epoch(block_info)? {
             return Ok(false);
         }
+        // In SPICE, the epoch can stay open long past its estimated end while certification
+        // lags. The next epoch's block producers approve only once certification reached the
+        // epoch, when the switch is a few blocks away.
+        if let Some(last_certified_block_epoch) = block_info.last_certified_block_epoch() {
+            if last_certified_block_epoch != block_info.epoch_id() {
+                return Ok(false);
+            }
+        }
         let epoch_length = {
             let protocol_version =
                 self.get_epoch_info_from_hash(block_info.hash())?.protocol_version();
@@ -1842,8 +1871,7 @@ impl EpochManager {
         };
         let estimated_next_epoch_start =
             self.get_block_info(block_info.epoch_first_block())?.height() + epoch_length;
-        Ok(block_info.last_finalized_height() + 3 < estimated_next_epoch_start
-            && block_info.height() + 3 >= estimated_next_epoch_start)
+        Ok(block_info.height() + 3 >= estimated_next_epoch_start)
     }
 
     /// Returns epoch id for the next epoch (T+1), given an block info in current epoch (T).

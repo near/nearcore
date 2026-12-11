@@ -3792,7 +3792,10 @@ fn test_is_next_block_in_next_epoch_spice_gate() {
         "anchor must sit on the finality-predicate epoch boundary",
     );
 
-    let make_v5 = |last_certified_block_epoch: EpochId| {
+    // `anchor_info` with the given certification epochs: the one the anchor saw, and the
+    // one its last final block saw.
+    let anchor = |last_certified_block_epoch: EpochId,
+                  last_final_block_certified_epoch: EpochId| {
         BlockInfo::V5(BlockInfoV5 {
             hash: *anchor_info.hash(),
             height: anchor_info.height(),
@@ -3800,7 +3803,7 @@ fn test_is_next_block_in_next_epoch_spice_gate() {
             last_final_block_hash: *anchor_info.last_final_block_hash(),
             prev_hash: *anchor_info.prev_hash(),
             epoch_first_block: *anchor_info.epoch_first_block(),
-            epoch_id: block_epoch,
+            epoch_id: *anchor_info.epoch_id(),
             proposals: vec![],
             chunk_mask: anchor_info.chunk_mask().to_vec(),
             latest_protocol_version: *anchor_info.latest_protocol_version(),
@@ -3809,19 +3812,25 @@ fn test_is_next_block_in_next_epoch_spice_gate() {
             chunk_endorsements: anchor_info.chunk_endorsements().cloned().unwrap_or_default(),
             shard_split: None,
             last_certified_block_epoch,
+            last_final_block_certified_epoch: Some(last_final_block_certified_epoch),
             spice_chunk_endorsement_stats: vec![],
         })
     };
-
-    let v5_matching = make_v5(block_epoch);
     assert!(
-        epoch_manager.is_next_block_in_next_epoch(&v5_matching).unwrap(),
+        epoch_manager.is_next_block_in_next_epoch(&anchor(block_epoch, block_epoch)).unwrap(),
         "epoch should advance when last_certified_block_epoch matches block epoch"
     );
-    let v5_lagging = make_v5(EpochId::default());
     assert!(
-        !epoch_manager.is_next_block_in_next_epoch(&v5_lagging).unwrap(),
+        !epoch_manager
+            .is_next_block_in_next_epoch(&anchor(EpochId::default(), EpochId::default()))
+            .unwrap(),
         "epoch should not advance when last_certified_block_epoch is behind block epoch"
+    );
+    assert!(
+        !epoch_manager
+            .is_next_block_in_next_epoch(&anchor(block_epoch, EpochId::default()))
+            .unwrap(),
+        "epoch should not advance when the last final block saw certification behind block epoch"
     );
 }
 

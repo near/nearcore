@@ -236,8 +236,9 @@ impl EpochSync {
         // and header of the first block of current epoch.
         // At least the third last block of last past epoch is final.
         // It means that store contains header of last final block of the first block of current epoch.
-        let last_header_last_finalized_height =
-            store.chain_store().get_block_header(last_header.last_final_block())?.height();
+        let last_header_last_final_header =
+            store.chain_store().get_block_header(last_header.last_final_block())?;
+        let last_header_last_finalized_height = last_header_last_final_header.height();
         let current_protocol_version = current_epoch_info.protocol_version();
         let mut first_block_info_in_epoch = BlockInfo::from_header(
             &last_header,
@@ -247,6 +248,9 @@ impl EpochSync {
         // We need to populate fields below manually, as they are set to defaults by `BlockInfo::from_header`.
         *first_block_info_in_epoch.epoch_first_block_mut() = *last_header.hash();
         *first_block_info_in_epoch.epoch_id_mut() = *last_header.epoch_id();
+        first_block_info_in_epoch.set_last_final_block_certified_epoch(
+            last_header_last_final_header.prev_last_certified_block_epoch_id().copied(),
+        );
 
         store_update.epoch_store_update().set_block_info(&first_block_info_in_epoch);
         // The epoch-sync first block bypasses `record_block_info`, so write its
