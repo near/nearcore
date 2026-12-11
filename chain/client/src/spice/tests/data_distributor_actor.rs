@@ -1715,7 +1715,7 @@ fn witnesses_tracked_on_start(
 
 /// With a pre-spice head on startup, the node tracks the boundary witnesses of every
 /// last pre-spice block past the final head, not only the head's. Here the head is a
-/// height-skipping sibling of another last pre-spice block.
+/// sibling of another last pre-spice block, at the same height.
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_tracking_boundary_witnesses_from_forks_on_start() {
@@ -1731,12 +1731,9 @@ fn test_tracking_boundary_witnesses_from_forks_on_start() {
     let mut chain = get_chain_with_genesis(Clock::real(), genesis);
     let last_pre_spice = build_to_last_pre_spice_block(&mut chain, &signer);
     let fork_point = chain.get_block(last_pre_spice.header().prev_hash()).unwrap();
-    let sibling = build_pre_spice_block(
-        &mut chain,
-        &fork_point,
-        last_pre_spice.header().height() + 1,
-        &signer,
-    );
+    let sibling =
+        build_pre_spice_block(&mut chain, &fork_point, last_pre_spice.header().height(), &signer);
+    assert_ne!(sibling.hash(), last_pre_spice.hash());
     assert!(is_last_pre_spice_block(chain.epoch_manager.as_ref(), sibling.hash()).unwrap());
     save_heads(&mut chain, &sibling, &fork_point);
 
@@ -1763,22 +1760,24 @@ fn test_tracking_boundary_witnesses_skips_a_block_it_cannot_read_on_start() {
     let mut chain = get_chain_with_genesis(Clock::real(), genesis);
     let last_pre_spice = build_to_last_pre_spice_block(&mut chain, &signer);
     let fork_point = chain.get_block(last_pre_spice.header().prev_hash()).unwrap();
-    let sibling = build_pre_spice_block(
-        &mut chain,
-        &fork_point,
-        last_pre_spice.header().height().checked_add(1).unwrap(),
-        &signer,
-    );
+    let sibling =
+        build_pre_spice_block(&mut chain, &fork_point, last_pre_spice.header().height(), &signer);
+    assert_ne!(sibling.hash(), last_pre_spice.hash());
     save_heads(&mut chain, &sibling, &fork_point);
-    // The walk reaches the lower last pre-spice block first; drop its body, keeping its
-    // header, so that waiting on its data fails.
+    // The walk takes blocks at one height in hash order. Drop the body of the first one,
+    // keeping its header, so that waiting on its data fails.
+    let (unreadable, readable) = if last_pre_spice.hash() < sibling.hash() {
+        (&last_pre_spice, &sibling)
+    } else {
+        (&sibling, &last_pre_spice)
+    };
     let mut store_update = chain.chain_store().store().store_update();
-    store_update.delete(DBCol::Block, last_pre_spice.hash().as_ref());
+    store_update.delete(DBCol::Block, unreadable.hash().as_ref());
     store_update.commit();
-    assert!(chain.get_block(last_pre_spice.hash()).is_err());
+    assert!(chain.get_block(unreadable.hash()).is_err());
 
     assert_eq!(
-        witnesses_tracked_on_start(&chain, &validator, &[&last_pre_spice, &sibling]),
+        witnesses_tracked_on_start(&chain, &validator, &[unreadable, readable]),
         vec![false, true]
     );
 }

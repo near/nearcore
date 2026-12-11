@@ -754,13 +754,10 @@ fn add_block(
         .height_to_hashes
         .insert(height, Some(*block.header().hash()));
     store_update.save_next_block_hash(prev_block.hash(), *block.hash());
+    let final_height = store_update.get_block_height(block.header().last_final_block()).unwrap();
     let epoch_manager_update = epoch_manager
         .record_block_info(
-            BlockInfo::from_header(
-                block.header(),
-                block.header().height().saturating_sub(2),
-                PROTOCOL_VERSION,
-            ),
+            BlockInfo::from_header(block.header(), final_height, PROTOCOL_VERSION),
             *block.header().random_value(),
         )
         .unwrap();
