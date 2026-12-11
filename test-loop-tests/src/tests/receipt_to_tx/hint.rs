@@ -56,9 +56,6 @@ fn test_hint_fallback_resolves_tx_origin() {
 /// `save_receipt_to_tx=false`, height-only hint, 2-shard setup. Handler
 /// doesn't know creating shard → hop 1 enumerates all shards at hint
 /// height + finds tx outcome.
-///
-/// Under spice the cross-shard tx outcome lands on a different block than the
-/// receipt's hint height, so the scan misses.
 #[test]
 fn test_hint_height_only_resolves_all_shards() {
     init_test_logger();
@@ -103,10 +100,6 @@ fn test_hint_height_only_resolves_all_shards() {
 /// `save_receipt_to_tx=false`, contract refund chain (depth 2). Hint at
 /// action receipt's execution height. Handler walks both hops server-side
 /// via repeated hint scans.
-///
-/// Under spice the refund + action receipts land on different blocks than the
-/// standard model, so the computed hint coords don't match the outcome rows the
-/// scan inspects.
 #[test]
 fn test_hint_fallback_resolves_through_refund_chain() {
     init_test_logger();
@@ -167,10 +160,6 @@ fn test_hint_fallback_resolves_through_refund_chain() {
 /// receipt's `parent_predecessor_id` → sender shard (plus ancestors it split
 /// out of), so the scan targets that small lineage and finds the originating
 /// tx without enumerating all shards.
-///
-/// Under spice the cross-shard refund / action receipts land on different blocks
-/// than the standard model, so the hint coords don't line up with the outcome
-/// rows the resolver scans.
 #[test]
 fn test_hint_cross_shard_walk_resolves_via_predecessor_shard() {
     init_test_logger();

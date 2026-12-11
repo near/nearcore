@@ -664,8 +664,6 @@ fn test_cross_shard_receipt_to_tx_gc_on_source_only_node() {
     );
 }
 
-/// Under spice, a node stores the bodies of the incoming receipts it applies and later collects
-/// them.
 #[test]
 fn test_incoming_receipt_body_gc_on_receiver_only_node() {
     init_test_logger();
