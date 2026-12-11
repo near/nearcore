@@ -333,11 +333,11 @@ fn block_with_raised_height(block: &Block, height: BlockHeight) -> Arc<Block> {
     Arc::new(raised)
 }
 
-/// Reachable within one epoch of `epoch_length = 10`; the default 100 is not.
+/// The default of 100 would put the stale height above the first test's claim.
 const STALE_SYNC_HASH_THRESHOLD: BlockHeightDelta = 5;
 
-/// Adds a fresh node "victim" whose state part requests are dropped, so it stays in
-/// state sync with its head frozen. Returns the victim's index and sync hash.
+/// Adds a fresh node "victim" held in state sync with its head frozen. Returns the
+/// victim's index and its sync hash.
 fn setup_victim_held_in_state_sync(
     epoch_length: BlockHeightDelta,
 ) -> (TestLoopEnv, usize, CryptoHash) {
@@ -382,9 +382,9 @@ fn setup_victim_held_in_state_sync(
     (env, victim_idx, victim_sync_hash)
 }
 
-/// The honest chain must stay at or below the stale threshold: above it the honest
-/// chain itself would ask for a reset, and the assertions here and in the caller
-/// would prove nothing.
+/// The honest chain must stay at or below the stale height. Above it, the honest
+/// chain itself would ask for a reset, and the checks here and in the caller would
+/// prove nothing.
 fn assert_victim_held_in_state_sync(
     env: &TestLoopEnv,
     victim_idx: usize,
@@ -453,17 +453,16 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
 }
 
 // Scenario: a node in state sync keeps its head frozen, so pruning verified peer
-// heights at the head removes nothing. Each peer id that relays one valid
-// unrequested block above the head must not grow the map without bound. Peers
-// that are not connected must lose their entries, while connected peers keep
-// theirs and the highest proved height stays as evidence of chain progress.
+// heights at the head removes nothing. Many peer ids relay a valid block above
+// the head. Ids that are not connected must lose their entries. A connected peer
+// keeps its entry, and the highest proved height is kept.
 //
 // Setup:
 //   - Same as the test above: a fresh node held in StateSync
-//   - Deliver one real block above the frozen head from RELAYING_PEERS fresh peer
-//     ids that never connect, then from one peer the network lists as connected
-//   - Keep the honest chain below the stale threshold, so the victim stays in
-//     StateSync and the head stays frozen. The run spans many network info pushes.
+//   - RELAYING_PEERS fresh peer ids that never connect deliver one real block
+//     above the frozen head, then one connected peer delivers it
+//   - Keep the honest chain below the stale threshold, so the head stays frozen
+//     across many network info pushes
 #[test]
 fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
     const RELAYING_PEERS: usize = 300;
@@ -506,8 +505,8 @@ fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
     for peer_id in &relayers {
         deliver_unrequested_block(&env.node_datas[victim_idx], peer_id.clone(), block.clone());
     }
-    // Last, so the relayers cannot evict it. In production only connected peers
-    // deliver blocks, so more ids than the cap cannot record between two pushes.
+    // Last, so the relayers cannot evict it from the LRU. In production only
+    // connected peers deliver blocks, so this many ids never arrive between pushes.
     deliver_unrequested_block(&env.node_datas[victim_idx], connected.id.clone(), block.clone());
 
     env.node_runner(0).run_for_number_of_blocks(3);
@@ -520,8 +519,8 @@ fn test_verified_peer_heights_bounded_while_state_sync_holds_head() {
         verified_peer_heights.max_height_across_peers() >= Some(prev_height),
         "the victim must keep a verified height at or above the relayed block's prev_height",
     );
-    // Also shows that the relayed block was recorded, so the relayers' missing
-    // entries were dropped rather than never added.
+    // This also shows the block was recorded, so the relayers' entries below were
+    // dropped, not skipped.
     assert_eq!(
         verified_peer_heights.get_above(&connected.id, head_before),
         Some(block.header().height()),

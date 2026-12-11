@@ -6,9 +6,9 @@ use near_primitives::network::PeerId;
 use near_primitives::types::BlockHeight;
 use std::num::NonZeroUsize;
 
-/// Memory budget, about 512 KB with ML-DSA peer ids. `retain_peers` keeps the map
-/// to connected peers, so it fills only if more ids than this record between two
-/// network info pushes.
+/// Memory cap, about 512 KB with ML-DSA peer ids. `retain_peers` already limits
+/// the map to connected peers, so the cap only matters if more peers than this
+/// relay blocks between two network info pushes.
 const MAX_VERIFIED_PEERS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const MAX_VERIFIED_HEADERS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
@@ -193,7 +193,7 @@ mod tests {
         (0..count).map(|i| peer(&format!("{prefix}{i}"))).collect()
     }
 
-    /// Counts evictions apart from the global metric, which other tests also bump.
+    /// Uses its own counter, since tests running in parallel bump the global one.
     fn with_local_eviction_counter() -> (VerifiedPeerHeights, IntCounter) {
         let evicted = IntCounter::new("test_evicted", "test").unwrap();
         (VerifiedPeerHeights { evicted: evicted.clone(), ..Default::default() }, evicted)
@@ -259,7 +259,7 @@ mod tests {
         let (p1, p2) = (peer("a"), peer("b"));
         heights.record_if_verified(&p1, &header_hash(b"h20"), 20, || true);
         heights.record_if_verified(&p2, &header_hash(b"h15"), 15, || true);
-        // `highest` is cleared by the head, not by the entry that set it leaving.
+        // Dropping the peer that set `highest` must not clear it. Only the head does.
         heights.retain_peers(|p| *p == p2);
         heights.prune_at_or_below(19);
         assert_eq!(heights.max_height_across_peers(), Some(20));
@@ -305,10 +305,10 @@ mod tests {
         assert_eq!(heights.get(&filler[1]), Some(10));
     }
 
-    /// The highest height must not depend on `retain_peers` or eviction: after
-    /// each step of a pseudo-random sequence it equals the maximum of a map that
-    /// never drops a peer. Each header hash has one height and one verification
-    /// result, as on chain.
+    /// `highest` must not depend on `retain_peers` or eviction. After every step of
+    /// a pseudo-random sequence it must equal the maximum of a model map that never
+    /// drops a peer. As on chain, each header hash has one height and one
+    /// verification result.
     #[test]
     fn max_matches_unbounded_model() {
         const STEPS: usize = 20_000;
@@ -341,7 +341,7 @@ mod tests {
                     }
                 }
                 900..998 => {
-                    // An occasional jump past every recorded height clears the highest.
+                    // Now and then jump past every recorded height, so `highest` is cleared.
                     head += if next(100) == 0 { HEIGHT_SPREAD } else { next(4) };
                     let had_highest = heights.max_height_across_peers().is_some();
                     heights.prune_at_or_below(head);
