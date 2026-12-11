@@ -54,6 +54,25 @@ pub(crate) fn try_admit_contract_compilation(
     }
 }
 
+/// Like [`try_admit_contract_compilation`], for the code of an external call: the same budget,
+/// with no overrun, and a call that does not fit leaves the chunk's receipts going on.
+pub(crate) fn try_admit_external_call_compilation(
+    state_update: &mut TrieUpdate,
+    apply_state: &ApplyState,
+    code_hash: CryptoHash,
+    code_len: u64,
+) -> Result<ContractCompilationAdmission, RuntimeError> {
+    if contract_compilation_is_admitted(state_update, apply_state, code_hash)? {
+        Ok(ContractCompilationAdmission::Admitted)
+    } else {
+        Ok(state_update.try_admit_external_call_compilation(
+            code_hash,
+            code_len,
+            apply_state.config.max_cold_contract_bytes_per_chunk,
+        ))
+    }
+}
+
 /// Persist compilation status without further status reads and return the total cold bytes.
 pub(crate) fn update_contract_compilation_status(
     state_update: &mut TrieUpdate,
