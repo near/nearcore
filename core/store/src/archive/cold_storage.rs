@@ -574,33 +574,28 @@ fn get_keys_from_store(
                 DBKeyType::ReceiptHash => {
                     let mut receipt_ids = vec![];
                     for chunk in &chunks {
-                        let processed_receipts_metadata: Vec<ProcessedReceiptMetadata> = store
-                            .get_ser(
-                                DBCol::ProcessedReceiptIds,
-                                &join_two_keys(&block_hash_key, &chunk.shard_id().to_le_bytes()),
-                            )
-                            .unwrap_or_default();
                         receipt_ids.extend(
                             chunk
                                 .prev_outgoing_receipts()
                                 .iter()
-                                .map(|r| r.get_hash().as_bytes().to_vec())
-                                .chain(
-                                    processed_receipts_metadata
-                                        .iter()
-                                        .map(|m| m.receipt_id().as_bytes().to_vec()),
-                                ),
+                                .map(|r| r.get_hash().as_bytes().to_vec()),
+                        );
+                    }
+                    // Read by shard id, not by stored chunk: spice applies a shard whose chunk
+                    // is invalid and has no stored body.
+                    for shard_id in shard_layout.shard_ids() {
+                        let key = join_two_keys(&block_hash_key, &shard_id.to_le_bytes());
+                        let processed_receipts_metadata: Vec<ProcessedReceiptMetadata> =
+                            store.get_ser(DBCol::ProcessedReceiptIds, &key).unwrap_or_default();
+                        receipt_ids.extend(
+                            processed_receipts_metadata
+                                .iter()
+                                .map(|m| m.receipt_id().as_bytes().to_vec()),
                         );
                         // Spice chunks carry no receipts: their incoming receipts are listed here.
                         if cfg!(feature = "protocol_feature_spice") {
                             let incoming_receipt_ids: Vec<CryptoHash> = store
-                                .get_ser(
-                                    DBCol::spice_incoming_receipt_ids(),
-                                    &join_two_keys(
-                                        &block_hash_key,
-                                        &chunk.shard_id().to_le_bytes(),
-                                    ),
-                                )
+                                .get_ser(DBCol::spice_incoming_receipt_ids(), &key)
                                 .unwrap_or_default();
                             receipt_ids.extend(
                                 incoming_receipt_ids.iter().map(|id| id.as_bytes().to_vec()),
