@@ -233,14 +233,21 @@ fn extra_sync_block_hashes_walks_back_to_min_height_included() {
     let (mut chain, _, _, signer) = setup(Clock::real());
     let blocks = process_blocks(&mut chain, signer, 4);
     let sync_prev_block = &blocks[4];
-    let min_height_included = sync_prev_block.chunks().min_height_included().unwrap();
 
-    let expected: Vec<CryptoHash> = blocks[..4]
-        .iter()
-        .rev()
-        .filter(|block| block.header().height() >= min_height_included)
-        .map(|block| *block.hash())
-        .collect();
+    let expected: Vec<CryptoHash> = if sync_prev_block.header().is_spice() {
+        // With spice the extra blocks are the certification window, which
+        // stops before genesis. These blocks certify no chunks, so the window
+        // reaches back to the block after genesis.
+        blocks[1..4].iter().rev().map(|block| *block.hash()).collect()
+    } else {
+        let min_height_included = sync_prev_block.chunks().min_height_included().unwrap();
+        blocks[..4]
+            .iter()
+            .rev()
+            .filter(|block| block.header().height() >= min_height_included)
+            .map(|block| *block.hash())
+            .collect()
+    };
     assert!(!expected.is_empty());
     assert_eq!(chain.get_extra_sync_block_hashes(sync_prev_block.hash()).unwrap(), expected);
 }
