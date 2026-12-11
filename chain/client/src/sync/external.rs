@@ -78,7 +78,7 @@ impl StateSyncConnection {
                     .inc_by(bytes.len() as u64);
             }
             Err(error) => {
-                tracing::trace!(target: "sync", %shard_id, location, ?error, storage = self.connection.name(), "request failed");
+                tracing::debug!(target: "sync", %shard_id, location, ?error, storage = self.connection.name(), "request failed");
             }
         }
         result

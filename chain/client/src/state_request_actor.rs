@@ -190,7 +190,7 @@ impl StateRequestActor {
                 return SyncHashValidationResult::Rejected;
             }
             Err(err) => {
-                tracing::debug!(target: "sync", ?err, "failed to check sync_hash epoch");
+                tracing::error!(target: "sync", ?err, "failed to check sync_hash epoch");
                 return SyncHashValidationResult::Rejected;
             }
         }
@@ -208,7 +208,7 @@ impl StateRequestActor {
         } else {
             tracing::debug!(
                 target: "sync",
-                "sync_hash didn't pass validation; possible divergence in sync hash computation"
+                "sync_hash is not the sync block of its epoch"
             );
             SyncHashValidationResult::Rejected
         }
@@ -261,7 +261,7 @@ impl Handler<StateRequestHeader, StateRequestResponse> for StateRequestActor {
 
         let header = self.state_sync_adapter.get_state_response_header(shard_id, sync_hash);
         let Ok(header) = header else {
-            tracing::debug!(target: "sync", "cannot build state sync header");
+            tracing::debug!(target: "sync", ?shard_id, ?sync_hash, "cannot build state sync header");
             metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL
                 .with_label_values(&["header", "failed"])
                 .inc();
@@ -296,7 +296,7 @@ impl Handler<StateRequestPart, StateRequestResponse> for StateRequestActor {
         tracing::trace!(target: "sync", "computing state request part");
         let part = self.state_sync_adapter.get_state_response_part(shard_id, part_idx, sync_hash);
         let Ok(part) = part else {
-            tracing::debug!(target: "sync", ?part, "cannot build state part");
+            tracing::debug!(target: "sync", ?shard_id, ?sync_hash, part_idx, ?part, "cannot build state part");
             metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL.with_label_values(&["part", "failed"]).inc();
             return StateRequestResponse::Error;
         };

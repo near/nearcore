@@ -472,7 +472,7 @@ impl Chain {
         loop {
             let next_header = self.get_block_header(&next_hash);
             let Ok(next_header) = next_header else {
-                tracing::debug!(target: "sync", hash=?next_hash, "cannot get block header to sync");
+                tracing::error!(target: "sync", hash=?next_hash, "cannot get block header to sync");
                 break;
             };
 
