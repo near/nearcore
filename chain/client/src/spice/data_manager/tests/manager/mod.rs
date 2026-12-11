@@ -307,6 +307,10 @@ impl TestManager {
         self.manager.items.is_pullable(id)
     }
 
+    fn is_done(&self, id: &DataId) -> bool {
+        self.manager.items.is_done(id)
+    }
+
     /// Asserts no item and no index entry is left for `id`.
     fn assert_forgotten(&self, id: &DataId) {
         assert!(!self.is_tracking(id));
@@ -314,7 +318,13 @@ impl TestManager {
         assert!(!self.is_pullable(id));
         assert!(!self.manager.pulls.holds_state_for(id));
         assert!(!self.manager.delivered_items.contains_key(id));
-        assert!(!self.manager.items.done_ids_in(..).any(|indexed| indexed == id));
+        assert!(
+            !self
+                .manager
+                .items
+                .done_receipt_proofs_in(..)
+                .any(|indexed| DataId::Coded(CodedId::ReceiptProof(indexed.clone())) == *id)
+        );
     }
 
     /// Tracks `block` and returns the id of the one proof the policy needs from it.

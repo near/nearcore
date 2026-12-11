@@ -313,23 +313,15 @@ impl ItemRequests<'_> {
         self.requests.entry(self.id.clone()).or_default().insert(producer, request);
     }
 
-    /// Picks the member of `pool` to request from and records the request.
-    /// Returns `None` for an empty pool or while any member has an outstanding request.
-    /// Prefers a member never requested from, then the one requested from longest ago.
-    /// Breaks ties at random, so requesters spread over the pool.
+    /// Picks the member of `pool` to request from and records the request: the one asked
+    /// longest ago. Returns `None` for an empty pool or while any member has an outstanding
+    /// request.
     fn select_source(&mut self, pool: &[&AccountId]) -> Option<AccountId> {
         if pool.iter().any(|member| self.is_outstanding(member)) {
             return None;
         }
-        let last_created = |member: &AccountId| self.last_request(member).map(|r| r.created_at);
-        let oldest = pool.iter().map(|member| last_created(member)).min()?;
-        let candidates: Vec<&AccountId> =
-            pool.iter().copied().filter(|member| last_created(member) == oldest).collect();
-        let source = candidates
-            .choose(&mut thread_rng())
-            .copied()
-            .expect("the oldest creation time comes from a member of the pool")
-            .clone();
+        let source = least_recently_asked(self.requests.get(self.id), pool, |member| *member)?;
+        let source = (*source).clone();
         self.record(source.clone());
         Some(source)
     }
@@ -342,4 +334,24 @@ impl ItemRequests<'_> {
         self.record(producer.clone());
         true
     }
+}
+
+/// The member of `pool` asked longest ago according to `requests`, preferring one never asked.
+/// Breaks ties at random, so requesters spread over the pool. `None` for an empty pool.
+fn least_recently_asked<'a, T>(
+    requests: Option<&HashMap<AccountId, Request>>,
+    pool: &'a [T],
+    account: impl Fn(&T) -> &AccountId,
+) -> Option<&'a T> {
+    let last_created = |member: &T| {
+        requests.and_then(|requests| requests.get(account(member))).map(|r| r.created_at)
+    };
+    let oldest = pool.iter().map(|member| last_created(member)).min()?;
+    let candidates: Vec<&T> = pool.iter().filter(|member| last_created(member) == oldest).collect();
+    Some(
+        candidates
+            .choose(&mut thread_rng())
+            .copied()
+            .expect("the oldest creation time comes from a member of the pool"),
+    )
 }

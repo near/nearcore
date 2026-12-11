@@ -535,10 +535,10 @@ impl SpiceDataDistributorActor {
         let Some(signer) = self.validator_signer.get() else {
             return;
         };
-        for PullRequest { producer, wants } in requests {
-            let wants = wants.into_iter().map(|(id, ordinals)| (wire_id(&id), ordinals));
-            let request =
-                SpiceDataRequest::new(wants.collect(), BTreeSet::new(), &producer, signer.as_ref());
+        for request in requests {
+            let PullRequest { producer, wants } = request;
+            let wants = wants.into_iter().map(|(id, ordinals)| (wire_id(&id), ordinals)).collect();
+            let request = SpiceDataRequest::new(wants, BTreeSet::new(), &producer, signer.as_ref());
             self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
                 NetworkRequests::SpiceDataRequest { request, producer },
             ));
