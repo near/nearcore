@@ -697,7 +697,7 @@ impl Handler<SpanWrapped<StateRequestUpdateMessage>> for ClientActor {
                 if let Err(err) =
                     self.client.sync_handler.state_sync.apply_peer_message(peer_id, update)
                 {
-                    tracing::error!(target: "sync", ?err, "error applying state sync response");
+                    tracing::debug!(target: "sync", ?err, "error applying state sync response");
                 }
                 return;
             }
@@ -708,7 +708,7 @@ impl Handler<SpanWrapped<StateRequestUpdateMessage>> for ClientActor {
             self.client.catchup_state_syncs.get_mut(&hash)
         {
             if let Err(err) = state_sync.apply_peer_message(peer_id, update) {
-                tracing::error!(target: "sync", ?err, "error applying catchup state sync response");
+                tracing::debug!(target: "sync", ?err, "error applying catchup state sync response");
             }
             return;
         }
@@ -2147,7 +2147,7 @@ impl ClientActor {
             return true;
         }
 
-        tracing::debug!(target: "sync", ?block_hash, ?destination, "maybe_receive_state_sync_blocks - save block");
+        tracing::trace!(target: "sync", ?block_hash, ?destination, "maybe_receive_state_sync_blocks - save block");
         match destination {
             StateSyncBlockDestination::OrphanPool => {
                 self.client.chain.save_orphan(block, Provenance::NONE, false);

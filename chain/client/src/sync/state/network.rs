@@ -122,7 +122,7 @@ impl StateSyncDownloadSourcePeerSharedState {
         request.peer_id = Some(peer_id);
         for (sender, msg) in mem::take(&mut request.early_messages) {
             if let Err(err) = self.handle_peer_message(key, sender, msg) {
-                tracing::error!(target: "sync", ?err, "error applying state sync response");
+                tracing::debug!(target: "sync", ?err, "error applying state sync response");
             }
         }
     }
@@ -280,7 +280,7 @@ impl StateSyncDownloadSourcePeer {
             }
         };
 
-        tracing::debug!(target: "sync", ?key, ?request_sent_to_peer, "p2p request sent");
+        tracing::trace!(target: "sync", ?key, ?request_sent_to_peer, "p2p request sent");
 
         state.lock().set_peer(&key, request_sent_to_peer.clone());
 
@@ -298,7 +298,7 @@ impl StateSyncDownloadSourcePeer {
             result = receiver => {
                 match result {
                     Ok(result) => {
-                        tracing::debug!(target: "sync", ?key, ?request_sent_to_peer, "p2p request succeeded");
+                        tracing::trace!(target: "sync", ?key, ?request_sent_to_peer, "p2p request succeeded");
                         increment_download_count(key.shard_id, typ, "network", "success");
                         Ok(result)
                     }

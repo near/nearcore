@@ -72,13 +72,13 @@ impl StateSyncConnection {
         let result = self.connection.get(location).await;
         match &result {
             Ok(bytes) => {
-                tracing::debug!(target: "sync", %shard_id, location, num_bytes = bytes.len(), storage = self.connection.name(), "request finished");
+                tracing::trace!(target: "sync", %shard_id, location, num_bytes = bytes.len(), storage = self.connection.name(), "request finished");
                 metrics::STATE_SYNC_EXTERNAL_PARTS_SIZE_DOWNLOADED
                     .with_label_values(&[&shard_id.to_string(), &file_type.to_string()])
                     .inc_by(bytes.len() as u64);
             }
             Err(error) => {
-                tracing::debug!(target: "sync", %shard_id, location, ?error, storage = self.connection.name(), "request failed");
+                tracing::trace!(target: "sync", %shard_id, location, ?error, storage = self.connection.name(), "request failed");
             }
         }
         result
