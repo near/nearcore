@@ -188,11 +188,10 @@ impl BorshSerialize for Receipt {
 
 impl BorshDeserialize for Receipt {
     fn deserialize_reader<R: Read>(reader: &mut R) -> std::io::Result<Self> {
-        Ok(Receipt::V0(ReceiptV0::deserialize_reader(reader)?))
+        borsh_bounded::deserialize_unbounded(reader)
     }
 }
 
-/// Kept in sync with the plain impl by `test_receipt_bounded_decode_and_charge`.
 impl BorshDeserializeBounded for Receipt {
     fn deserialize_bounded_alloc<R: Read>(
         reader: &mut R,
@@ -1378,9 +1377,7 @@ pub type ReceiptResult = HashMap<ShardId, Vec<Receipt>>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{
-        assert_bounded_charge, assert_bounded_decode_matches_plain_on_corruptions,
-    };
+    use crate::test_utils::assert_bounded_charge;
 
     fn get_receipt_v0() -> Receipt {
         let receipt_v0 = Receipt::V0(ReceiptV0 {
@@ -1575,7 +1572,7 @@ mod tests {
     }
 
     #[test]
-    fn test_receipt_bounded_decode_and_charge() {
+    fn test_receipt_bounded_charge() {
         let receipt = Receipt::V0(ReceiptV0 {
             predecessor_id: "alice.near".parse().unwrap(),
             receiver_id: "bob.near".parse().unwrap(),
@@ -1588,9 +1585,6 @@ mod tests {
         let bytes = borsh::to_vec(&receipt).unwrap();
         let expected = size_of::<Receipt>() + "alice.near".len() + "bob.near".len() + 3;
         assert_eq!(assert_bounded_charge::<Receipt>(&bytes, expected), receipt);
-        assert_bounded_decode_matches_plain_on_corruptions::<Receipt>(&bytes);
-        let bytes = borsh::to_vec(&get_receipt_v0()).unwrap();
-        assert_bounded_decode_matches_plain_on_corruptions::<Receipt>(&bytes);
     }
 }
 

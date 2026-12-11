@@ -89,9 +89,9 @@ def main() -> int:
     for error in errors:
         print(
             f"{error}: derives BorshDeserializeBounded but not BorshDeserialize. "
-            "If the type has a custom BorshDeserialize, write its "
-            "BorshDeserializeBounded by hand next to it instead of deriving it."
-        )
+            "If the type has a custom BorshDeserialize, write the decoder by hand "
+            "as BorshDeserializeBounded instead of deriving it, and implement "
+            "BorshDeserialize with borsh_bounded::deserialize_unbounded.")
     return 1 if errors else 0
 
 

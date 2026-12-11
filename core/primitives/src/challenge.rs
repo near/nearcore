@@ -166,26 +166,14 @@ impl Challenge {
     }
 }
 
-/// Refuses a challenge holding an ECC or an `ActionReceiptV3`, which the previous release cannot
-/// decode, so both releases drop a block carrying one without a protocol version check.
 impl BorshDeserialize for Challenge {
     fn deserialize_reader<R: Read>(reader: &mut R) -> std::io::Result<Self> {
-        let body = ChallengeBody::deserialize_reader(reader)?;
-        if body.holds_ecc_or_receipt_v3() {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "challenge holds an ECC or a V3 receipt",
-            ));
-        }
-        let account_id = AccountId::deserialize_reader(reader)?;
-        let signature = Signature::deserialize_reader(reader)?;
-        let mut challenge = Self { body, account_id, signature, hash: CryptoHash::default() };
-        challenge.init();
-        Ok(challenge)
+        borsh_bounded::deserialize_unbounded(reader)
     }
 }
 
-/// Kept in sync with the plain impl by `test_challenge_bounded_decode_matches_plain`.
+/// Refuses a challenge holding an ECC or an `ActionReceiptV3`, which the previous release cannot
+/// decode, so both releases drop a block carrying one without a protocol version check.
 impl BorshDeserializeBounded for Challenge {
     fn deserialize_bounded_alloc<R: Read>(
         reader: &mut R,
@@ -232,10 +220,7 @@ mod tests {
         ActionReceiptV3, AuthorizationContext, CreationProtocolVersion, ReceiptV0,
     };
     use crate::sharding::ShardChunkHeader;
-    use crate::test_utils::{
-        assert_bounded_charge, assert_bounded_decode_matches_plain,
-        assert_bounded_decode_matches_plain_on_corruptions,
-    };
+    use crate::test_utils::assert_bounded_charge;
     use crate::transaction::{EccTransaction, SignedTransaction, TransactionEnvelope};
     use crate::version::{PROTOCOL_VERSION, ProtocolFeature};
     use near_crypto::{KeyType, ML_DSA_65_SIGNATURE_LENGTH};
@@ -386,22 +371,6 @@ mod tests {
     #[test]
     fn test_block_double_sign_decodes() {
         assert_decodes(&block_double_sign());
-    }
-
-    #[test]
-    fn test_challenge_bounded_decode_matches_plain() {
-        for refused in [chunk_proofs(chunk_with(ecc_txs())), chunk_state(receipt_v3_chunk())] {
-            let bytes = borsh::to_vec(&refused).unwrap();
-            assert!(assert_bounded_decode_matches_plain::<Challenge>(&bytes).is_err());
-        }
-        for accepted in [chunk_state(chunk_with(signed_txs())), block_double_sign()] {
-            let bytes = borsh::to_vec(&accepted).unwrap();
-            let decoded = assert_bounded_decode_matches_plain::<Challenge>(&bytes).unwrap();
-            assert_eq!(decoded, accepted);
-            assert_eq!(decoded.hash, CryptoHash::hash_borsh(&accepted.body));
-        }
-        let bytes = borsh::to_vec(&block_double_sign()).unwrap();
-        assert_bounded_decode_matches_plain_on_corruptions::<Challenge>(&bytes);
     }
 
     #[test]

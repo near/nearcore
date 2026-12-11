@@ -2065,17 +2065,10 @@ impl BorshSerialize for TransactionEnvelopeView {
 
 impl BorshDeserialize for TransactionEnvelopeView {
     fn deserialize_reader<R: Read>(reader: &mut R) -> Result<Self, IoError> {
-        let prefix = [u8::deserialize_reader(reader)?];
-        if prefix[0] == ECC_ESCAPE_BYTE {
-            return Ok(Self::Unsigned(EccTransactionView::deserialize_reader(reader)?));
-        }
-        let mut reader = prefix.chain(reader);
-        Ok(Self::Signed(SignedTransactionView::deserialize_reader(&mut reader)?))
+        borsh_bounded::deserialize_unbounded(reader)
     }
 }
 
-/// Kept in sync with the plain impl by
-/// `test_transaction_envelope_view_bounded_decode_matches_plain`.
 impl BorshDeserializeBounded for TransactionEnvelopeView {
     fn deserialize_bounded_alloc<R: Read>(
         reader: &mut R,
@@ -3619,10 +3612,7 @@ impl CongestionInfoView {
 #[cfg(test)]
 mod envelope_view_tests {
     use super::{ActionView, EccTransactionView, TransactionEnvelopeView};
-    use crate::test_utils::{
-        assert_bounded_charge, assert_bounded_decode_matches_plain,
-        assert_bounded_decode_matches_plain_on_corruptions,
-    };
+    use crate::test_utils::assert_bounded_charge;
     use crate::transaction::{EccTransaction, SignedTransaction};
     use near_crypto::InMemorySigner;
     use near_primitives_core::hash::CryptoHash;
@@ -3647,16 +3637,6 @@ mod envelope_view_tests {
             ecc,
             CryptoHash::hash_bytes(b"id"),
         ))
-    }
-
-    #[test]
-    fn test_transaction_envelope_view_bounded_decode_matches_plain() {
-        for view in [signed_transaction_view(), external_call_view()] {
-            let bytes = borsh::to_vec(&view).unwrap();
-            let decoded = assert_bounded_decode_matches_plain::<TransactionEnvelopeView>(&bytes);
-            assert_eq!(decoded.unwrap(), view);
-            assert_bounded_decode_matches_plain_on_corruptions::<TransactionEnvelopeView>(&bytes);
-        }
     }
 
     #[test]
