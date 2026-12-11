@@ -632,7 +632,7 @@ impl TestEnvBuilder {
             .collect();
 
         TestEnv {
-            home_dir_guards: self.home_dir_guards,
+            _home_dir_guards: self.home_dir_guards,
             clock,
             actor_system,
             chain_genesis,
@@ -696,7 +696,7 @@ mod tests {
     /// A builder dropped without `build()` must also remove the home
     /// directories it created for `real_stores()`.
     #[test]
-    fn unbuilt_builder_removes_home_dirs_on_drop() {
+    fn dropped_builder_removes_home_dirs() {
         let builder = TestEnv::default_builder().real_stores();
         let home_dirs = builder.home_dirs.clone().unwrap();
         assert!(home_dirs.iter().all(|dir| dir.exists()));
@@ -706,7 +706,7 @@ mod tests {
         let leftovers: Vec<_> = home_dirs.iter().filter(|dir| dir.exists()).collect();
         assert!(
             leftovers.is_empty(),
-            "unbuilt builder left home directories behind: {leftovers:?}"
+            "builder dropped without build() left home directories behind: {leftovers:?}"
         );
     }
 }

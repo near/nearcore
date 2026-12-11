@@ -84,7 +84,7 @@ pub struct TestEnv {
     pub(crate) protocol_version_check: ProtocolVersionCheckConfig,
     // Must stay the last field: the home directories are removed after the
     // clients and stores that use them are dropped.
-    pub(crate) home_dir_guards: Vec<tempfile::TempDir>,
+    pub(crate) _home_dir_guards: Vec<tempfile::TempDir>,
 }
 
 pub struct StateWitnessPropagationOutput {
