@@ -53,7 +53,7 @@ fn all_ordinals() -> BTreeSet<u64> {
 
 fn served_parts(outcome: Result<ServeOutcome, ServeError>) -> usize {
     match outcome {
-        Ok(ServeOutcome::Served(SpiceDataBody::Coded { parts, .. })) => parts.len(),
+        Ok(ServeOutcome::Served { parts, .. }) => parts.len(),
         other => panic!("expected parts, got {other:?}"),
     }
 }
@@ -79,7 +79,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_proof_under_the_pushed_co
     assert_eq!(pushed.commitment, commitment);
     assert_matches!(
         served,
-        ServeOutcome::Served(SpiceDataBody::Coded { commitment: served_commitment, parts: served_parts })
+        ServeOutcome::Served { commitment: served_commitment, parts: served_parts }
             if served_commitment == commitment
                 && served_parts == parts_with_ordinals(&parts, &requested)
     );
@@ -157,7 +157,7 @@ fn a_proof_below_the_final_execution_head_is_still_served() {
         .requested_parts(&producers()[0], &unverified(), &requested_item(&id, ordinals(&[0])))
         .unwrap();
 
-    assert_matches!(served, ServeOutcome::Served(SpiceDataBody::Coded { .. }));
+    assert_matches!(served, ServeOutcome::Served { .. });
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_
     assert_eq!(pushed.part, parts[0]);
     assert_matches!(
         served,
-        ServeOutcome::Served(SpiceDataBody::Coded { commitment: served_commitment, parts: served_parts })
+        ServeOutcome::Served { commitment: served_commitment, parts: served_parts }
             if served_commitment == commitment
                 && served_parts == parts_with_ordinals(&parts, &requested)
     );
@@ -375,7 +375,7 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
             server.requested_parts(&producer, &unverified(), &requested_item(&id, ordinals(&[0])));
         assert_matches!(
             served,
-            Ok(ServeOutcome::Served(SpiceDataBody::Coded { .. })),
+            Ok(ServeOutcome::Served { .. }),
             "not served with head at {}",
             block.header().height()
         );

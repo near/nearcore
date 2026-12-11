@@ -8,7 +8,7 @@ use itertools::Itertools as _;
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::reed_solomon::ReedSolomonEncoderCache;
-use near_primitives::spice::partial_data::{SpiceDataBody, SpiceDataCommitment, SpiceDataPart};
+use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
 use near_primitives::types::AccountId;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::HashSet;
@@ -27,8 +27,8 @@ pub(crate) struct Push {
 #[must_use]
 #[derive(Debug)]
 pub(crate) enum ServeOutcome {
-    /// The requested parts.
-    Served(SpiceDataBody),
+    /// The requested parts, encoded under `commitment`.
+    Served { commitment: SpiceDataCommitment, parts: Vec<SpiceDataPart> },
     /// This node has not stored the item's data.
     NotStored,
 }
@@ -178,7 +178,7 @@ impl SpiceDataServer {
                 lowest_uncertified,
             );
         }
-        Ok(ServeOutcome::Served(SpiceDataBody::Coded { commitment, parts }))
+        Ok(ServeOutcome::Served { commitment, parts })
     }
 
     #[cfg(test)]

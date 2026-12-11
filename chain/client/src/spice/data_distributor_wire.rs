@@ -13,8 +13,8 @@ use near_primitives::errors::EpochError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
-    SpiceCodedDataIdentifier, SpiceDataBody, SpiceDataIdentifier, SpicePartialData,
-    SpiceVerifiedPartialData, VerifyPartialDataError,
+    SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent, SpiceDataIdentifier,
+    SpiceDataPart, SpicePartialData, SpiceVerifiedPartialData, VerifyPartialDataError,
 };
 use near_primitives::stateless_validation::contract_distribution::{
     MAX_CONTRACTS_PER_REQUEST, SpiceChunkContractAccesses,
@@ -159,7 +159,7 @@ impl WireVerifier {
         if !within_size_bounds(&data) {
             return Err(Rejected::SizeOutOfBounds.into());
         }
-        let keys = self.block_keys(data.id().block_hash(), data.sender())?;
+        let keys = self.block_keys(data.block_hash(), data.sender())?;
         if keys.is_empty() {
             return Err(Rejected::UnknownSender.into());
         }
@@ -231,8 +231,7 @@ impl WireVerifier {
 /// [`MAX_REQUESTED_PARTS`], proofs no taller than [`MAX_MERKLE_PROOF_ITEMS`], and an encoded
 /// length within the kind's cap.
 fn within_size_bounds(data: &SpicePartialData) -> bool {
-    let (SpiceDataIdentifier::Coded(id), SpiceDataBody::Coded { commitment, parts }) =
-        (data.id(), data.body());
+    let SpiceDataContent::Coded { id, commitment, parts } = data.content();
     let max_length = max_coded_length(&CodedId::from(id));
     !parts.is_empty()
         && parts.len() <= MAX_REQUESTED_PARTS
@@ -269,6 +268,17 @@ fn check_limits(wants: &BTreeMap<SpiceDataIdentifier, BTreeSet<u64>>) -> Result<
 pub(crate) fn wire_id(id: &RequestedId) -> SpiceDataIdentifier {
     match id {
         RequestedId::Coded(id) => SpiceDataIdentifier::Coded(id.into()),
+    }
+}
+
+/// The wire content of the parts of `id` served under `commitment`.
+pub(crate) fn wire_content(
+    id: &RequestedId,
+    commitment: SpiceDataCommitment,
+    parts: Vec<SpiceDataPart>,
+) -> SpiceDataContent {
+    match id {
+        RequestedId::Coded(id) => SpiceDataContent::Coded { id: id.into(), commitment, parts },
     }
 }
 

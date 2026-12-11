@@ -71,7 +71,7 @@ use near_primitives::spice::chunk_endorsement::{
 };
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
-    SpiceCodedDataIdentifier, SpiceDataBody, SpiceDataCommitment, SpiceDataIdentifier,
+    SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent, SpiceDataIdentifier,
     SpiceDataPart, SpicePartialData, SpiceVerifiedPartialData, testonly_create_spice_partial_data,
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
@@ -518,13 +518,18 @@ impl SpicePartialDataBuilder {
     }
 
     fn build(self) -> SpicePartialData {
-        let body = SpiceDataBody::Coded { commitment: self.commitment, parts: self.parts };
-        SpicePartialData::new(self.id, body, &create_test_signer(self.sender.as_str()))
+        let signer = create_test_signer(self.sender.as_str());
+        let SpiceDataIdentifier::Coded(id) = self.id;
+        let content =
+            SpiceDataContent::Coded { id, commitment: self.commitment, parts: self.parts };
+        SpicePartialData::new(content, &signer)
     }
 
     fn build_with_signature(self, signature: Signature) -> SpicePartialData {
-        let body = SpiceDataBody::Coded { commitment: self.commitment, parts: self.parts };
-        testonly_create_spice_partial_data(self.id, body, signature, self.sender)
+        let SpiceDataIdentifier::Coded(id) = self.id;
+        let content =
+            SpiceDataContent::Coded { id, commitment: self.commitment, parts: self.parts };
+        testonly_create_spice_partial_data(content, signature, self.sender)
     }
 }
 
@@ -2515,11 +2520,7 @@ fn reconstructs_pending_witness_across_key_rotation(sign_with_new_key: bool) -> 
         let data = if sign_with_new_key {
             let SpiceVerifiedPartialData::Coded(verified) = data.into_verified(&old_keys).unwrap();
             let (id, commitment, parts, _) = verified.into_parts();
-            SpicePartialData::new(
-                id.into(),
-                SpiceDataBody::Coded { commitment, parts },
-                &new_signer,
-            )
+            SpicePartialData::new(SpiceDataContent::Coded { id, commitment, parts }, &new_signer)
         } else {
             data
         };

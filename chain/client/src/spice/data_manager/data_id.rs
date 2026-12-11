@@ -108,7 +108,6 @@ pub(crate) enum RequestedId {
 }
 
 impl RequestedId {
-    /// The id of the item requested.
     pub(crate) fn data_id(&self) -> DataId {
         match self {
             Self::Coded(id) => DataId::Coded(id.clone()),

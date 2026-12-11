@@ -20,7 +20,7 @@ use near_primitives::reed_solomon::{ReedSolomonEncoder, reed_solomon_part_length
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::{ReceiptProof, ShardProof};
 use near_primitives::spice::partial_data::{
-    SpiceDataBody, SpiceDataCommitment, SpiceDataIdentifier, SpicePartialData,
+    SpiceDataCommitment, SpiceDataContent, SpiceDataIdentifier, SpicePartialData,
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::state::PartialState;
@@ -310,8 +310,9 @@ fn signed_by(
     commitment: &SpiceDataCommitment,
     parts: Vec<SpiceDataPart>,
 ) -> SpicePartialData {
-    let body = SpiceDataBody::Coded { commitment: commitment.clone(), parts };
-    SpicePartialData::new(coded_wire_id(&id), body, signer)
+    let DataId::Coded(id) = id;
+    let content = SpiceDataContent::Coded { id: id.into(), commitment: commitment.clone(), parts };
+    SpicePartialData::new(content, signer)
 }
 
 /// A signer for `account` with a key other than its test signer's.

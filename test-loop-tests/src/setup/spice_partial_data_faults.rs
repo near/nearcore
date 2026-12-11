@@ -15,7 +15,7 @@ use near_network::types::{NetworkRequests, NetworkResponses};
 use near_primitives::hash::hash;
 use near_primitives::merkle::compute_root_from_path_and_item;
 use near_primitives::spice::partial_data::{
-    SpiceCodedDataIdentifier, SpiceDataBody, SpiceDataCommitment, SpiceDataIdentifier,
+    SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent, SpiceDataIdentifier,
     SpicePartialData,
 };
 use near_primitives::test_utils::create_test_signer;
@@ -192,7 +192,7 @@ fn install_spice_partial_data_fault_handler(
             return HandlerResult::Unhandled(request);
         };
         let sender = partial_data.sender().clone();
-        let kind = SpiceDataKind::of(partial_data.id());
+        let kind = SpiceDataKind::of(&partial_data.id());
         let (drop_it, delay, corrupt, equivocate) = {
             let faults = state.faults.lock();
             if faults.only_kind.is_some_and(|only| only != kind) {
@@ -264,11 +264,12 @@ fn install_spice_partial_data_fault_handler(
 // testing once the receiver verifies every part before inserting any.
 fn with_corrupted_part(data: &SpicePartialData) -> SpicePartialData {
     let signer = create_test_signer(data.sender().as_str());
-    let SpiceDataBody::Coded { commitment, mut parts } = data.body().clone();
+    let mut content = data.content().clone();
+    let SpiceDataContent::Coded { parts, .. } = &mut content;
     let part = parts.first_mut().expect("pushed data carries a part");
     let byte = part.part.first_mut().expect("part is not empty");
     *byte ^= 1;
-    SpicePartialData::new(data.id().clone(), SpiceDataBody::Coded { commitment, parts }, &signer)
+    SpicePartialData::new(content, &signer)
 }
 
 /// Builds a second `SpicePartialData` carrying the sender's first part with a flipped byte, under a
@@ -276,7 +277,7 @@ fn with_corrupted_part(data: &SpicePartialData) -> SpicePartialData {
 /// the recipient tracks a second commitment for the item, holding parts under both.
 fn with_conflicting_commitment(data: &SpicePartialData) -> SpicePartialData {
     let signer = create_test_signer(data.sender().as_str());
-    let SpiceDataBody::Coded { commitment, parts } = data.body();
+    let SpiceDataContent::Coded { id, commitment, parts } = data.content();
     let mut part = parts.first().expect("partial data carries a part").clone();
     let byte = part.part.first_mut().expect("part is not empty");
     *byte ^= 1;
@@ -286,8 +287,7 @@ fn with_conflicting_commitment(data: &SpicePartialData) -> SpicePartialData {
         encoded_length: commitment.encoded_length,
     };
     SpicePartialData::new(
-        data.id().clone(),
-        SpiceDataBody::Coded { commitment, parts: vec![part] },
+        SpiceDataContent::Coded { id: id.clone(), commitment, parts: vec![part] },
         &signer,
     )
 }

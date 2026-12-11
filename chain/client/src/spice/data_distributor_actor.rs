@@ -5,7 +5,9 @@ use crate::spice::chunk_executor_actor::get_witness;
 use crate::spice::chunk_validator_actor::{
     SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived, send_spice_chunk_endorsement,
 };
-use crate::spice::data_distributor_wire::{Rejected, WireError, WireVerifier, wire_id};
+use crate::spice::data_distributor_wire::{
+    Rejected, WireError, WireVerifier, wire_content, wire_id,
+};
 use crate::spice::data_manager::{
     CodedId, ContractAccessesOutcome, DATA_PARTS_RATIO, Decoded, EncodedData,
     EncodedLengthTooLarge, ParkedMessage, ParkedOutput, ParkedSenderFault, PartsOutcome,
@@ -54,8 +56,7 @@ use near_primitives::sharding::ReceiptProof;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::SpiceCodedDataIdentifier;
-use near_primitives::spice::partial_data::SpiceDataBody;
-use near_primitives::spice::partial_data::SpiceDataIdentifier;
+use near_primitives::spice::partial_data::SpiceDataContent;
 use near_primitives::spice::partial_data::SpicePartialData;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::{
@@ -285,7 +286,7 @@ impl Handler<SpiceIncomingPartialData> for SpiceDataDistributorActor {
             return;
         }
         let sender = data.sender().clone();
-        let data_id = data.id().clone();
+        let data_id = data.id();
         let Err(inner) = self.receive_data(data) else {
             return;
         };
@@ -563,8 +564,7 @@ impl SpiceDataDistributorActor {
         self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
             NetworkRequests::SpicePartialData {
                 partial_data: SpicePartialData::new(
-                    SpiceDataIdentifier::Coded(data_id.into()),
-                    SpiceDataBody::Coded { commitment, parts: vec![part] },
+                    SpiceDataContent::Coded { id: data_id.into(), commitment, parts: vec![part] },
                     &signer,
                 ),
                 recipients,
@@ -600,7 +600,7 @@ impl SpiceDataDistributorActor {
 
     /// Checks partial data, hands it to the data manager and delivers the data it decodes.
     pub(crate) fn receive_data(&mut self, data: SpicePartialData) -> Result<(), ReceiveError> {
-        let id = data.id().clone();
+        let id = data.id();
         let sender = data.sender().clone();
         let data = self.wire.verify_partial_data(data)?;
         match self.data_manager.on_parts_received(data) {
@@ -712,10 +712,10 @@ impl SpiceDataDistributorActor {
             )? {
                 continue;
             }
-            let data_id = SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::Witness {
+            let data_id = SpiceCodedDataIdentifier::Witness {
                 block_hash: chunk_id.block_hash,
                 shard_id: chunk_id.shard_id,
-            });
+            };
             // The designated recipients of the initial distribution are not needed here:
             // fallback_endorsers already excludes every designated validator.
             let (_, producers) =
@@ -783,8 +783,8 @@ impl SpiceDataDistributorActor {
             self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
                 NetworkRequests::SpicePartialData {
                     partial_data: SpicePartialData::new(
-                        data_id,
-                        SpiceDataBody::Coded {
+                        SpiceDataContent::Coded {
+                            id: data_id,
                             commitment: distribution_data.commitment,
                             parts: vec![my_part],
                         },
@@ -879,8 +879,12 @@ impl SpiceDataDistributorActor {
         requester: &Requester,
     ) -> Result<(), Error> {
         let id = item.id();
-        let body = match self.data_server.requested_parts(signer.validator_id(), requester, item) {
-            Ok(ServeOutcome::Served(body)) => body,
+        let (commitment, parts) = match self.data_server.requested_parts(
+            signer.validator_id(),
+            requester,
+            item,
+        ) {
+            Ok(ServeOutcome::Served { commitment, parts }) => (commitment, parts),
             Ok(ServeOutcome::NotStored) => {
                 // TODO(spice): Make sure we send requests for data only after we know it may be
                 // available and make this into error.
@@ -898,7 +902,6 @@ impl SpiceDataDistributorActor {
         // lower-priority way for other nodes that aren't validators (e.g. rpc nodes) to get
         // data they require.
         // TODO(spice-data-distribution): Answer requesters without validator keys by route-back.
-        let SpiceDataBody::Coded { parts, .. } = &body;
         debug_assert_eq!(parts.len(), item.ordinals().len());
         if let RequestedId::Coded(CodedId::Witness(chunk_id)) = id {
             // The requester then asks this node for missing contract code rather than the shard's
@@ -924,7 +927,7 @@ impl SpiceDataDistributorActor {
         }
         self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
             NetworkRequests::SpicePartialData {
-                partial_data: SpicePartialData::new(wire_id(item.id()), body, signer),
+                partial_data: SpicePartialData::new(wire_content(id, commitment, parts), signer),
                 recipients: HashSet::from([requester.account_id().clone()]),
             },
         ));
