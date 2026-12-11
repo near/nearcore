@@ -1,7 +1,7 @@
 use near_async::time::Clock;
-use near_chain::Chain;
 use near_chain::spice::boundary::is_last_pre_spice_block;
 use near_chain::test_utils::get_fake_next_block_chunk_headers;
+use near_chain::{Chain, ChainStoreAccess};
 use near_chain_configs::Genesis;
 use near_chain_configs::test_genesis::{TestGenesisBuilder, ValidatorsSpec};
 use near_primitives::bandwidth_scheduler::BandwidthRequests;
@@ -33,17 +33,15 @@ mod data_distributor_wire;
 pub(crate) fn save_and_record_block(chain: &mut Chain, block: &Arc<Block>) {
     let protocol_version =
         chain.epoch_manager.get_epoch_protocol_version(block.header().epoch_id()).unwrap();
+    let final_height =
+        chain.chain_store.get_block_height(block.header().last_final_block()).unwrap();
     let mut store_update = chain.chain_store.store_update();
     store_update.save_block(block.clone());
     store_update.save_block_header(block.header().clone()).unwrap();
     for chunk_header in block.chunks().iter_raw() {
         store_update.save_chunk(ShardChunk::new(chunk_header.clone(), vec![], vec![]));
     }
-    let block_info = BlockInfo::from_header(
-        block.header(),
-        block.header().height().saturating_sub(2),
-        protocol_version,
-    );
+    let block_info = BlockInfo::from_header(block.header(), final_height, protocol_version);
     let epoch_manager_update =
         chain.epoch_manager.record_block_info(block_info, *block.header().random_value()).unwrap();
     store_update.merge(epoch_manager_update.store_update.into());

@@ -2308,8 +2308,8 @@ fn test_boundary_bootstrap_reruns_on_startup_from_head() {
 }
 
 /// With a pre-spice head on startup, the bootstrap re-runs for every last pre-spice block
-/// past the final head, not only the head's. Here the head is a height-skipping sibling of
-/// another last pre-spice block.
+/// past the final head, not only the head's. Here the head is a sibling of another last
+/// pre-spice block, at the same height.
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_boundary_bootstrap_reruns_on_startup_from_forks() {
@@ -2320,9 +2320,10 @@ fn test_boundary_bootstrap_reruns_on_startup_from_forks() {
     let sibling = build_pre_spice_block(
         chain,
         &fork_point,
-        boundary.last_pre_spice.header().height().checked_add(1).unwrap(),
+        boundary.last_pre_spice.header().height(),
         &boundary.signer,
     );
+    assert_ne!(sibling.hash(), boundary.last_pre_spice.hash());
     assert!(is_last_pre_spice_block(chain.epoch_manager.as_ref(), sibling.hash()).unwrap());
     let mut store_update = chain.chain_store.store_update();
     store_update.save_head(&Tip::from_header(sibling.header())).unwrap();
