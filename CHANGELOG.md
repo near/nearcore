@@ -19,6 +19,7 @@
 * A node reserves some of its inbound Tier 3 connection capacity for validators. `network.inbound_tier3_connections_reserved_for_validators` defaults to a quarter of `network.max_inbound_tier3_connections`.
 * `view_state dump_tx` now also dumps external contract calls (ECCs), as base64 of their borsh encoding like signed transactions. `view_state apply_tx` accepts the outcome id of an included ECC, and `view_state apply_range --only-contracts` counts an ECC as a contract transaction.
 * The `view_access_key`, `view_gas_key_nonces` and `single_access_key_changes` requests also accept a key handle (`ml-dsa-65-hash:...`) as `public_key`. In the Rust API these `public_key` fields, and the ones in the unknown access key and gas key errors, are now a `PublicKeyOrHandle` instead of a `PublicKey`.
+* `sandbox_fast_forward` now returns once the final block reaches the target height, not just the head, so `finality: final` queries made right after it see the fast-forwarded chain.
 
 ## [2.15.0]
 
