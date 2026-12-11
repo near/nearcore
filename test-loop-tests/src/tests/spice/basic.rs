@@ -357,7 +357,7 @@ fn test_spice_epoch_gated_by_certification_ends_on_final_block() {
         let last = chain_store.get_block_header(child.prev_hash()).unwrap();
         if last.epoch_id() != child.epoch_id() && last.height() > genesis_height {
             epoch_ends += 1;
-            latest_epoch_last_block.get_or_insert(*last.hash());
+            latest_epoch_last_block.get_or_insert_with(|| *last.hash());
             let second_last = chain_store.get_block_header(last.prev_hash()).unwrap();
             assert_eq!(
                 last.last_final_block(),

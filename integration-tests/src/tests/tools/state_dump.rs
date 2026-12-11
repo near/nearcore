@@ -16,7 +16,7 @@ use near_primitives::types::{
     Balance, BlockHeight, BlockHeightDelta, NumBlocks, ProtocolVersion, StateRoot,
 };
 use near_primitives::validator_signer::InMemoryValidatorSigner;
-use near_primitives::version::PROTOCOL_VERSION;
+use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives_core::account::AccountState;
 use near_primitives_core::account::id::{AccountIdRef, AccountType};
 use near_state_viewer::state_dump;
@@ -74,6 +74,12 @@ fn setup(
     (store, genesis, env, near_config)
 }
 
+// In SPICE the second epoch is one block longer: it ends two blocks after the first block
+// that records certification in it.
+fn spice_extra_blocks() -> u64 {
+    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { 1 } else { 0 }
+}
+
 /// Produces blocks, avoiding the potential failure where the client is not the
 /// block producer for each subsequent height (this can happen when a new validator
 /// is staked since they will also have heights where they should produce the block instead).
@@ -119,7 +125,7 @@ fn test_dump_state_preserve_validators() {
     );
     assert_eq!(env.rpc_handlers[0].process_tx(tx, false, false), ProcessTxResponse::ValidTx);
 
-    safe_produce_blocks(&mut env, 1, epoch_length * 2 + 1);
+    safe_produce_blocks(&mut env, 1, epoch_length * 2 + 1 + spice_extra_blocks());
 
     let head = env.clients[0].chain.head().unwrap();
     let cur_epoch_id = head.epoch_id;
@@ -190,7 +196,7 @@ fn test_dump_state_respect_select_account_ids() {
     );
     assert_eq!(env.rpc_handlers[0].process_tx(tx1, false, false), ProcessTxResponse::ValidTx);
 
-    safe_produce_blocks(&mut env, 1, epoch_length * 2 + 1);
+    safe_produce_blocks(&mut env, 1, epoch_length * 2 + 1 + spice_extra_blocks());
 
     let head = env.clients[0].chain.head().unwrap();
     let cur_epoch_id = head.epoch_id;
@@ -248,7 +254,7 @@ fn test_dump_state_preserve_validators_in_memory() {
     );
     assert_eq!(env.rpc_handlers[0].process_tx(tx, false, false), ProcessTxResponse::ValidTx);
 
-    safe_produce_blocks(&mut env, 1, epoch_length * 2 + 1);
+    safe_produce_blocks(&mut env, 1, epoch_length * 2 + 1 + spice_extra_blocks());
 
     let head = env.clients[0].chain.head().unwrap();
     let cur_epoch_id = head.epoch_id;
@@ -450,7 +456,7 @@ fn test_dump_state_with_delayed_receipt() {
     );
     assert_eq!(env.rpc_handlers[0].process_tx(tx, false, false), ProcessTxResponse::ValidTx);
 
-    safe_produce_blocks(&mut env, 1, epoch_length * 2 + 1);
+    safe_produce_blocks(&mut env, 1, epoch_length * 2 + 1 + spice_extra_blocks());
 
     let near_config = NearConfig::new(
         Config::default(),
@@ -516,7 +522,7 @@ fn test_dump_state_respect_select_whitelist_validators() {
     );
     assert_eq!(env.rpc_handlers[0].process_tx(tx, false, false), ProcessTxResponse::ValidTx);
 
-    safe_produce_blocks(&mut env, 1, epoch_length * 2 + 1);
+    safe_produce_blocks(&mut env, 1, epoch_length * 2 + 1 + spice_extra_blocks());
 
     let head = env.clients[0].chain.head().unwrap();
     let cur_epoch_id = head.epoch_id;
