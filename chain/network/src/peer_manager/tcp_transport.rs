@@ -128,7 +128,7 @@ impl TcpTransport {
         let Some(server_addr) = self.state.config.node_addr else {
             return;
         };
-        tracing::debug!(target: "network", at = ?server_addr, "starting public server");
+        tracing::info!(target: "network", at = ?server_addr, "starting public server");
         let listener = match server_addr.listener() {
             Ok(it) => it,
             Err(e) => panic!("failed to start listening on server_addr={server_addr:?} e={e:?}"),
