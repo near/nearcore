@@ -719,8 +719,8 @@ fn test_incoming_receipt_body_gc_on_receiver_only_node() {
     // Check: once the block is garbage collected, the body is gone.
     env.runner_for_account(&observer)
         .run_for_number_of_blocks(((GC_NUM_EPOCHS_TO_KEEP + 1) * EPOCH_LENGTH) as usize);
-    // TODO(#15356): check this outside spice too. There the node saves the body with the sender
-    // shard's partial chunk, and GC never collects partial chunks of untracked shards.
+    // TODO(#15356): assert this outside spice too. There the body comes with the sender shard's
+    // partial chunk, and GC never removes partial chunks of shards the node does not track.
     if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
         assert!(observer_store.get(DBCol::Receipts, receipt_id.as_ref()).is_none());
     }
