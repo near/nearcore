@@ -56,12 +56,6 @@ fn test_hint_fallback_resolves_tx_origin() {
 /// `save_receipt_to_tx=false`, height-only hint, 2-shard setup. Handler
 /// doesn't know creating shard → hop 1 enumerates all shards at hint
 /// height + finds tx outcome.
-///
-/// Under spice the cross-shard tx outcome lands on a different block than the
-/// receipt's hint height, so the scan misses.
-#[ignore_spice(
-    "TODO(spice-test): spice does not store the bodies of incoming receipts, see #17045."
-)]
 #[test]
 fn test_hint_height_only_resolves_all_shards() {
     init_test_logger();
@@ -106,13 +100,6 @@ fn test_hint_height_only_resolves_all_shards() {
 /// `save_receipt_to_tx=false`, contract refund chain (depth 2). Hint at
 /// action receipt's execution height. Handler walks both hops server-side
 /// via repeated hint scans.
-///
-/// Under spice the refund + action receipts land on different blocks than the
-/// standard model, so the computed hint coords don't match the outcome rows the
-/// scan inspects.
-#[ignore_spice(
-    "TODO(spice-test): spice does not store the bodies of incoming receipts, see #17045."
-)]
 #[test]
 fn test_hint_fallback_resolves_through_refund_chain() {
     init_test_logger();
@@ -173,13 +160,6 @@ fn test_hint_fallback_resolves_through_refund_chain() {
 /// receipt's `parent_predecessor_id` → sender shard (plus ancestors it split
 /// out of), so the scan targets that small lineage and finds the originating
 /// tx without enumerating all shards.
-///
-/// Under spice the cross-shard refund / action receipts land on different blocks
-/// than the standard model, so the hint coords don't line up with the outcome
-/// rows the resolver scans.
-#[ignore_spice(
-    "TODO(spice-test): spice does not store the bodies of incoming receipts, see #17045."
-)]
 #[test]
 fn test_hint_cross_shard_walk_resolves_via_predecessor_shard() {
     init_test_logger();
@@ -558,9 +538,6 @@ fn test_hint_stale_then_column_miss_returns_unknown() {
 /// same-account self-call, `process_local_receipts` runs action receipt
 /// in same `apply()` call as emitting tx → both outcomes share a block.
 /// Locks anchor-inclusion invariant at integration layer.
-#[ignore_spice(
-    "TODO(spice-test): spice does not store the bodies of incoming receipts, see #17045."
-)]
 #[test]
 fn test_hint_ancestor_includes_anchor() {
     init_test_logger();
@@ -624,10 +601,8 @@ fn test_hint_ancestor_includes_anchor() {
 /// block. Walk surfaces `UnknownReceipt`. Documents fail-fast: ancestor
 /// misses when configured distance is too tight for actual emit-to-execute
 /// delay.
-#[ignore_spice(
-    "TODO(spice-test): the miss does not depend on the hop distance, in either build: it also misses with a larger distance. Fix the test before enabling it."
-)]
 #[test]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_ancestor_distance_misses_when_delay_exceeds_config() {
     init_test_logger();
     let sender_account = create_account_id("account0");
@@ -737,9 +712,6 @@ fn test_hint_window_config_override() {
 /// (`max_hop_distance = 20`) covering gap between action receipt and its
 /// producing tx, walk would terminate `UnknownReceipt`. Pins load-bearing
 /// claim so future restructure preserving same coverage keeps passing.
-#[ignore_spice(
-    "TODO(spice-test): spice does not store the bodies of incoming receipts, see #17045."
-)]
 #[test]
 fn test_hint_ancestor_gap_band() {
     init_test_logger();
@@ -1101,8 +1073,8 @@ fn assert_single_hop_resolves_across_reshard(
 
 /// Single-hop across a STATIC V2 reshard — the version the fix is most often
 /// exercised against.
-#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_resolves_across_resharding() {
     init_test_logger();
     let boundary_account: AccountId = "boundary".parse().unwrap();
@@ -1115,8 +1087,8 @@ fn test_hint_resolves_across_resharding() {
 /// Single-hop across a DYNAMIC V3 reshard — the only test asserting the live
 /// dynamic mode (the rest drive static V2). Split point is trie-derived, so
 /// `setup_reshard_boundary` seeds splittable state + reads the child id at runtime.
-#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_hint_resolves_across_dynamic_resharding() {
     init_test_logger();
     let boundary_account: AccountId = "boundary".parse().unwrap();
@@ -1146,8 +1118,8 @@ fn slow_test_hint_resolves_across_dynamic_resharding() {
 ///
 /// `derive_new_epoch_config_from_boundary` derives a STATIC (V2) layout → proves
 /// the static half; V3 rides the same code, not asserted here.
-#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_multi_hop_resolves_across_resharding() {
     init_test_logger();
 
@@ -1287,8 +1259,8 @@ fn test_hint_multi_hop_resolves_across_resharding() {
 ///
 /// Regression guard: revert the `parent == id` break → this test hangs (the
 /// test-loop has no wall-clock escape from a synchronous CPU loop).
-#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_self_parenting_shard_does_not_loop() {
     init_test_logger();
 
@@ -1320,8 +1292,8 @@ fn test_hint_self_parenting_shard_does_not_loop() {
 /// UP, never DOWN, so the parent hint misses the child; the no-hint `Enumerate` seed
 /// covers it (unions every layout's `shard_ids`). Tx-origin injected on the CHILD at
 /// `h_anchor`, query anchored at `h_anchor - 1` so `CenterOut`'s `+window` reaches it.
-#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_forward_gap() {
     init_test_logger();
 

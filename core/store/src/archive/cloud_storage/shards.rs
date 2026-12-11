@@ -72,6 +72,7 @@ pub struct NewChunkData {
     /// Read from `DBCol::ProcessedReceiptIds`.
     processed_receipts: Vec<ProcessedReceiptMetadata>,
     /// Bodies of the receipts `processed_receipts` names, read from `DBCol::Receipts`.
+    // TODO(spice): also upload the bodies that `DBCol::SpiceIncomingReceiptIds` names.
     processed_receipt_bodies: Vec<Receipt>,
     /// Earlier value of each key in `state_changes`. `None` if not computed.
     inverse_state_changes: Option<InverseStateChanges>,
