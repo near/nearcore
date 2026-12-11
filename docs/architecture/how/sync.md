@@ -269,6 +269,9 @@ cannot have gaps.
 State sync also downloads the sync hash block, its previous block, and extra
 blocks for incoming receipts. The node validates each block before it saves it.
 If the block hash or signature is invalid, the node bans the peer that sent it.
+The previous and extra blocks go to storage. The sync hash block stays in memory
+(`Chain::save_state_sync_block`) until state sync completes, and then the node
+processes it.
 
 State parts are limited in size and entry count. The chunk headers in the state
 header must be at the requested shard's index in their block. Receipt proofs in

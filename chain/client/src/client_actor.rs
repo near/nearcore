@@ -1046,9 +1046,9 @@ enum StateSyncBlockVerdict {
 /// hash block is stored differently from the rest.
 #[derive(Debug)]
 enum StateSyncBlockDestination {
-    /// The sync hash block waits in the orphan pool, to be processed once state sync has
+    /// The sync hash block is kept in memory by the chain, to be processed once state sync has
     /// completed.
-    OrphanPool,
+    Memory,
     /// The block before the sync hash block. It does not need to be processed and goes straight to
     /// storage.
     Storage,
@@ -2129,7 +2129,7 @@ impl ClientActor {
         // as it would be outside of state sync, so there is nothing to verify it against.
         let destination = if block_hash == sync_hash {
             // The sync hash block.
-            StateSyncBlockDestination::OrphanPool
+            StateSyncBlockDestination::Memory
         } else if &block_hash == header.prev_hash() {
             // The block before the sync hash block.
             StateSyncBlockDestination::Storage
@@ -2149,8 +2149,8 @@ impl ClientActor {
 
         tracing::debug!(target: "sync", ?block_hash, ?destination, "maybe_receive_state_sync_blocks - save block");
         match destination {
-            StateSyncBlockDestination::OrphanPool => {
-                self.client.chain.save_orphan(block, Provenance::NONE, false);
+            StateSyncBlockDestination::Memory => {
+                self.client.chain.save_state_sync_block(block);
             }
             StateSyncBlockDestination::Storage => {
                 self.client.chain.save_block(block);
