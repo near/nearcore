@@ -4,6 +4,8 @@
 
 ### Protocol Changes
 
+* Upgraded the contract runtime to Wasmtime 48.0.5.
+
 ### Non-protocol Changes
 
 * Removed the unused `resharding_config` options `retry_delay`, `initial_delay` and `max_poll_time`. Nodes ignore them and log a warning about unrecognized fields; they can be deleted from `config.json`.
