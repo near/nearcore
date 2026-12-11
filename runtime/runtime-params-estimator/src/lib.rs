@@ -104,7 +104,7 @@ use near_parameters::{ExtCosts, RuntimeConfigStore, RuntimeFeesConfig};
 use near_primitives::account::{AccessKey, AccessKeyPermission, FunctionCallPermission};
 use near_primitives::transaction::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction,
-    DeployContractAction, SignedTransaction, StakeAction, TransferAction,
+    DeployContractAction, SignedTransaction, TransferAction,
 };
 use near_primitives::types::{AccountId, Balance, Gas};
 use near_primitives::version::PROTOCOL_VERSION;
@@ -641,10 +641,12 @@ fn action_stake(ctx: &mut EstimatorContext) -> GasCost {
             let sender = tb.random_unused_account();
             let receiver = sender.clone();
 
-            let actions = vec![Action::Stake(Box::new(StakeAction {
-                stake: Balance::from_yoctonear(1),
-                public_key: "22skMptHjFWNyuEWY22ftn2AbLPSYpmYwGJRGwpNHbTV".parse().unwrap(),
-            }))];
+            let actions = vec![Action::stake(
+                Balance::from_yoctonear(1),
+                "22skMptHjFWNyuEWY22ftn2AbLPSYpmYwGJRGwpNHbTV"
+                    .parse::<near_crypto::PublicKey>()
+                    .unwrap(),
+            )];
             tb.transaction_from_actions(sender, receiver, actions)
         };
         transaction_cost(ctx, &mut make_transaction)

@@ -16,7 +16,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{Receipt, VersionedReceiptEnum};
 use near_primitives::transaction::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction, NonceMode,
-    SignedTransaction, StakeAction, Transaction, TransactionNonce, TransactionV1,
+    SignedTransaction, Transaction, TransactionNonce, TransactionV1,
 };
 use near_primitives::types::{
     AccountId, Balance, BlockHeight, BlockReference, Finality, TransactionOrReceiptId,
@@ -1995,7 +1995,7 @@ impl<T: ChainAccess> TxMirror<T> {
                 &mut txs,
                 predecessor_id,
                 receiver_id.clone(),
-                &[Action::Stake(Box::new(StakeAction { public_key, stake: Balance::ZERO }))],
+                &[Action::stake(Balance::ZERO, public_key)],
                 MappedTxProvenance::Unstake(*target_hash),
                 None,
             )

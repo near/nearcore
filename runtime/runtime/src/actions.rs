@@ -63,6 +63,12 @@ pub(crate) fn action_stake(
     last_block_hash: &CryptoHash,
     epoch_info_provider: &dyn EpochInfoProvider,
 ) -> Result<(), RuntimeError> {
+    // Action validation lets through only keys with an Ed25519 part.
+    let Some(ed25519) = stake.public_key.ed25519() else {
+        return Err(RuntimeError::ExecutionInvariantBroken(format!(
+            "stake action of {account_id} has a key that is not valid for staking"
+        )));
+    };
     let increment = stake.stake.saturating_sub(account.locked());
 
     if let Some(new_balance) = account.amount().checked_sub(increment) {
@@ -86,9 +92,10 @@ pub(crate) fn action_stake(
             }
         }
 
+        // TODO(post-quantum): store the hash of the post-quantum key (`stake.public_key.pq_hash()`).
         result.validator_proposals.push(ValidatorStake::new(
             account_id.clone(),
-            stake.public_key.clone(),
+            PublicKey::ED25519(ed25519.clone()),
             stake.stake,
         ));
         if stake.stake > account.locked() {
@@ -926,7 +933,7 @@ mod tests {
     use crate::tests::set_config;
     use crate::universal_account_id::action_universal_state_init;
     use crate::{StorageStakingError, check_storage_stake};
-    use near_crypto::{KeyType, Signature};
+    use near_crypto::{KeyType, Signature, StakingKey};
     use near_parameters::RuntimeConfigStore;
     use near_primitives::account::FunctionCallPermission;
     use near_primitives::action::delegate::{
@@ -2242,10 +2249,7 @@ mod tests {
         vec![
             Action::DeployContract(DeployContractAction { code: vec![] }),
             Action::function_call("foo", vec![], Gas::from_teragas(1)),
-            Action::Stake(Box::new(StakeAction {
-                stake: Balance::from_yoctonear(1),
-                public_key: public_key(),
-            })),
+            Action::stake(Balance::from_yoctonear(1), public_key()),
             Action::AddKey(Box::new(AddKeyAction {
                 public_key: public_key(),
                 access_key: AccessKey::full_access(),
@@ -2604,5 +2608,75 @@ mod tests {
         // A `0u` id commits to its own state init, so a batch cannot take it over.
         assert!(implicit_creation_allowed(AccountType::UniversalAccount, alone));
         assert!(implicit_creation_allowed(AccountType::UniversalAccount, batched));
+    }
+
+    fn stake_ed25519_key() -> near_crypto::ED25519PublicKey {
+        match PublicKey::from_seed(KeyType::ED25519, "stake") {
+            PublicKey::ED25519(key) => key,
+            _ => unreachable!(),
+        }
+    }
+
+    fn run_action_stake(public_key: StakingKey) -> (Result<(), RuntimeError>, ActionResult) {
+        let account_id: AccountId = "alice.near".parse().unwrap();
+        let mut account = near_primitives::test_utils::account_new(
+            Balance::from_near(10),
+            near_primitives::hash::CryptoHash::default(),
+        );
+        let mut result = ActionResult::default();
+        let stake = StakeAction { stake: Balance::from_near(1), public_key };
+        let res = action_stake(
+            &mut account,
+            &mut result,
+            &account_id,
+            &stake,
+            &near_primitives::hash::CryptoHash::default(),
+            &near_primitives::test_utils::MockEpochInfoProvider::default(),
+        );
+        (res, result)
+    }
+
+    /// A hybrid key proposes its Ed25519 key. The hash is not stored yet.
+    #[test]
+    fn test_action_stake_hybrid_key_proposes_ed25519_key() {
+        let ed25519 = stake_ed25519_key();
+        let hybrid = StakingKey::Hybrid {
+            ed25519: ed25519.clone(),
+            pq_hash: near_crypto::MlDsa65PublicKeyHandle([3; 32]),
+        };
+        let (res, result) = run_action_stake(hybrid);
+        res.unwrap();
+        assert_eq!(
+            result.validator_proposals,
+            vec![ValidatorStake::new(
+                "alice.near".parse().unwrap(),
+                PublicKey::ED25519(ed25519),
+                Balance::from_near(1)
+            )]
+        );
+    }
+
+    #[test]
+    fn test_action_stake_ed25519_key_proposes_the_key() {
+        let ed25519 = stake_ed25519_key();
+        let (res, result) = run_action_stake(StakingKey::Ed25519(ed25519.clone()));
+        res.unwrap();
+        assert_eq!(
+            result.validator_proposals,
+            vec![ValidatorStake::new(
+                "alice.near".parse().unwrap(),
+                PublicKey::ED25519(ed25519),
+                Balance::from_near(1)
+            )]
+        );
+    }
+
+    /// Action validation lets no such key through, so this is a broken invariant.
+    #[test]
+    fn test_action_stake_unsupported_key_is_an_error() {
+        let key = PublicKey::from_seed(KeyType::MLDSA65, "stake");
+        let (res, result) = run_action_stake(StakingKey::from(key));
+        assert!(matches!(res, Err(RuntimeError::ExecutionInvariantBroken(_))), "{res:?}");
+        assert!(result.validator_proposals.is_empty());
     }
 }

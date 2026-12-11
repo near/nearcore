@@ -10,15 +10,16 @@ use near_chain_configs::TrackedShardsConfig;
 use near_chain_configs::test_genesis::ValidatorsSpec;
 use near_chain_configs::test_utils::{TESTING_INIT_BALANCE, TESTING_INIT_STAKE};
 use near_client::{GetStateChanges, GetValidatorInfo, Query};
+use near_crypto::{KeyType, PublicKey, StakingKey};
 use near_o11y::testonly::init_test_logger;
-use near_primitives::action::{Action, StakeAction};
+use near_primitives::action::Action;
 use near_primitives::num_rational::Rational32;
 use near_primitives::test_utils::{create_test_signer, create_user_test_signer};
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{
     AccountId, AccountInfo, Balance, BlockId, BlockReference, EpochReference, ShardId,
 };
-use near_primitives::version::PROTOCOL_VERSION;
+use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
     QueryRequest, QueryResponseKind, StateChangeCauseView, StateChangeValueView,
     StateChangesRequestView,
@@ -298,6 +299,62 @@ fn test_staking_join_and_leave_delayed_execution() {
     test_staking_join_and_leave_impl(4);
 }
 
+/// A non-validator joins the validator set with a hybrid staking key: its Ed25519 key together
+/// with the hash of a post-quantum key. The Ed25519 key becomes the validator key.
+#[test]
+fn test_staking_with_hybrid_key() {
+    init_test_logger();
+    if !ProtocolFeature::PostQuantumCheckpoints.enabled(PROTOCOL_VERSION) {
+        tracing::info!("skipping the test, PostQuantumCheckpoints is not enabled in this build");
+        return;
+    }
+
+    let accounts = create_validator_ids(3);
+    let validator_key = create_test_signer(accounts[2].as_str()).public_key();
+    let PublicKey::ED25519(ed25519) = validator_key.clone() else { panic!("not an Ed25519 key") };
+    let PublicKey::MLDSA65(pq_key) = PublicKey::from_seed(KeyType::MLDSA65, "pq-validator") else {
+        panic!("not an ML-DSA-65 key")
+    };
+    let hybrid_key = StakingKey::Hybrid { ed25519, pq_hash: pq_key.to_public_key_handle() };
+
+    let validators: Vec<AccountInfo> = accounts[..2]
+        .iter()
+        .map(|account| AccountInfo {
+            account_id: account.clone(),
+            public_key: create_test_signer(account.as_str()).public_key(),
+            amount: TESTING_INIT_STAKE,
+        })
+        .collect();
+    let mut env = TestLoopBuilder::new()
+        .validators_spec(ValidatorsSpec::raw(validators, 2, 2, 2))
+        .add_non_validator_client(&accounts[2])
+        .add_user_account(&accounts[2], TESTING_INIT_BALANCE)
+        .epoch_length(10)
+        .max_inflation_rate(Rational32::new(0, 1))
+        .track_all_shards()
+        .build();
+
+    let stake_tx = env.node(0).tx_from_actions(
+        &accounts[2],
+        &accounts[2],
+        vec![Action::stake(TESTING_INIT_STAKE, hybrid_key)],
+    );
+    env.node_runner(0).run_tx(stake_tx, Duration::seconds(10));
+
+    let all_validators: Vec<String> = accounts.iter().map(|a| a.to_string()).collect();
+    env.node_runner(0).run_until(
+        |node| get_epoch_all_validators_sorted(node.client()) == all_validators,
+        Duration::seconds(30),
+    );
+    assert_eq!(env.node(0).view_account_query(&accounts[2]).unwrap().locked, TESTING_INIT_STAKE);
+
+    let client = env.node(0).client();
+    let epoch_id = client.chain.head().unwrap().epoch_id;
+    let validators = client.epoch_manager.get_epoch_all_validators(&epoch_id).unwrap();
+    let validator = validators.iter().find(|v| v.account_id() == &accounts[2]).unwrap();
+    assert_eq!(validator.public_key(), &validator_key);
+}
+
 /// `execution_delay` is the number of blocks by which chunk endorsement propagation
 /// is delayed; 0 means normal execution, >0 triggers delayed (spice) execution.
 fn test_staking_join_and_leave_impl(execution_delay: u64) {
@@ -336,10 +393,7 @@ fn test_staking_join_and_leave_impl(execution_delay: u64) {
     let stake_tx = env.node(0).tx_from_actions(
         &accounts[2],
         &accounts[2],
-        vec![Action::Stake(Box::new(StakeAction {
-            stake: TESTING_INIT_STAKE,
-            public_key: validator_key.clone(),
-        }))],
+        vec![Action::stake(TESTING_INIT_STAKE, validator_key.clone())],
     );
     env.node_runner(0).run_tx(stake_tx, Duration::seconds(10));
 
@@ -368,10 +422,7 @@ fn test_staking_join_and_leave_impl(execution_delay: u64) {
     let unstake_tx = env.node(0).tx_from_actions(
         &accounts[2],
         &accounts[2],
-        vec![Action::Stake(Box::new(StakeAction {
-            stake: Balance::ZERO,
-            public_key: validator_key,
-        }))],
+        vec![Action::stake(Balance::ZERO, validator_key)],
     );
     env.node_runner(0).run_tx(unstake_tx, Duration::seconds(10));
 
@@ -443,10 +494,7 @@ fn test_spice_uncertified_restake_prevents_stake_return() {
     let unstake_tx = env.node(unstaker_idx).tx_from_actions(
         &unstaker,
         &unstaker,
-        vec![Action::Stake(Box::new(StakeAction {
-            stake: Balance::ZERO,
-            public_key: unstaker_key.clone(),
-        }))],
+        vec![Action::stake(Balance::ZERO, unstaker_key.clone())],
     );
     env.node_runner(unstaker_idx).run_tx(unstake_tx, Duration::seconds(30));
 
@@ -466,10 +514,7 @@ fn test_spice_uncertified_restake_prevents_stake_return() {
     let restake_tx = env.node(unstaker_idx).tx_from_actions(
         &unstaker,
         &unstaker,
-        vec![Action::Stake(Box::new(StakeAction {
-            stake: initial_stake,
-            public_key: unstaker_key,
-        }))],
+        vec![Action::stake(initial_stake, unstaker_key)],
     );
     env.node(unstaker_idx).submit_tx(restake_tx);
 
