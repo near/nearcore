@@ -57,3 +57,58 @@ validator, you can enable TIER1 connections by setting the following fields in t
   * disable `tier1_enable_inbound` if you are not a validator AND you don't want your
     node to act as a proxy for validators.
   * `true` by default
+
+### Decode memory limits
+
+A node decodes the body of each borsh-encoded message with a memory limit. The
+kind of the message, sent in a header before the body, picks one of three
+limits:
+
+* `low_bytes` (4 MiB by default) for small kinds, such as handshakes, pings,
+  block approvals, chunk endorsements and requests for blocks, headers or state.
+* `medium_bytes` (256 MiB by default) for medium kinds, such as blocks, block
+  headers, transactions, chunk parts and routing table updates.
+* `high_bytes` (1 GiB by default) for large and huge kinds, such as state
+  responses, state witnesses, contract code responses and epoch sync responses.
+
+Set them in the "network" section of "config.json". A limit that is not set
+uses its default, and the defaults are not written to the file:
+
+```
+{
+  "network": {
+    "decode_memory_limits": {
+      "low_bytes": 4194304,
+      "medium_bytes": 268435456,
+      "high_bytes": 1073741824
+    }
+  }
+}
+```
+
+The node fails to start if the limits are not in order,
+`low_bytes <= medium_bytes <= high_bytes`, or if `low_bytes` is less than the
+in-memory size of the `PeerMessage` type. The error for a too small `low_bytes`
+prints that size. Below that size, every message of a small kind would be over
+its limit. A `low_bytes` just above it can still reject handshakes, and then the
+node can't connect to peers.
+
+The decoder charges the size of the decoded message and of the allocations it
+keeps. Temporary allocations made while decoding are not charged, so peak memory
+can be higher than the charges.
+
+Each limit applies to one decode. Messages from different peers can be decoded at
+the same time, and each decode has its own limit. The kind in the header is
+compared with the decoded body only after decoding, so any message can be
+charged up to `high_bytes`.
+
+A message over its limit is dropped, and the connection stays open. Dropped
+messages are counted in `near_dropped_message_by_type_and_reason_count` with the
+reason `DecodeMemoryLimitExceeded`. A body whose declared lengths need more than
+the limit is counted too, even if the body is cut short. The histogram
+`near_peer_message_decode_charged_bytes` shows the bytes charged for each
+decoded borsh-encoded message, by message type, which helps to pick the limits.
+Messages over their limit are not in the histogram.
+
+Only borsh-encoded messages are limited. Messages on connections that use
+protobuf are decoded without a limit.

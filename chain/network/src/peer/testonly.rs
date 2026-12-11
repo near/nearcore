@@ -2,15 +2,18 @@ use crate::auto_stop::AutoStopActor;
 use crate::broadcast;
 use crate::config::NetworkConfig;
 use crate::network_protocol::{
-    Edge, PartialEdgeInfo, PeerIdOrHash, PeerMessage, RawRoutedMessage, TieredMessageBody,
+    Edge, PartialEdgeInfo, PeerIdOrHash, PeerMessage, PeerMessageFrames, RawRoutedMessage,
+    TieredMessageBody,
 };
 use crate::network_protocol::{RoutedMessage, testonly as data};
 use crate::peer::peer_actor::PeerActor;
+use crate::peer::stream::IncomingFrame;
 use crate::peer_manager::network_state::NetworkState;
 use crate::peer_manager::peer_manager_actor::Event;
 use crate::peer_manager::peer_store;
 use crate::peer_manager::tcp_transport::TcpTransport;
 use crate::private_messages::SendMessage;
+use crate::recv_permit::RecvMessagePermit;
 use crate::store;
 use crate::tcp;
 use near_async::messaging::{CanSendAsync, IntoMultiSender, IntoSender, Sender, noop};
@@ -50,6 +53,13 @@ impl PeerHandle {
             )
             .await
             .unwrap();
+    }
+
+    /// Hands `message` to the actor as if its stream had received it, bypassing the checks of
+    /// the stream.
+    pub async fn receive_frames(&self, message: PeerMessageFrames) {
+        let frame = IncomingFrame { message, recv_permit: RecvMessagePermit::none() };
+        self.actor.send_async(frame).await.unwrap();
     }
 
     pub async fn complete_handshake(&mut self) {

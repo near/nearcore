@@ -4,6 +4,7 @@ use crate::config_json::{DecodeMemoryLimitsConfig, Tier1Config};
 use crate::network_protocol::Encoding;
 use crate::network_protocol::PeerAddr;
 use crate::network_protocol::PeerInfo;
+use crate::network_protocol::PeerMessage;
 use crate::peer_manager::peer_store;
 use crate::rate_limits::messages_limits;
 use crate::snapshot_hosts;
@@ -243,8 +244,16 @@ impl Default for NetworkTransitionConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeMemoryTier {
+    Low,
+    Medium,
+    High,
+}
+
 /// Per-decode limits on what bounded borsh charges: the decoded value's size and its allocations.
 /// `low`, `medium` and `high` apply to small, medium, and large or huge message kinds.
+/// Only borsh-encoded message bodies are limited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeMemoryLimits {
     pub low_bytes: usize,
@@ -274,8 +283,21 @@ impl DecodeMemoryLimits {
         }
     }
 
+    pub fn limit_bytes(&self, tier: DecodeMemoryTier) -> usize {
+        match tier {
+            DecodeMemoryTier::Low => self.low_bytes,
+            DecodeMemoryTier::Medium => self.medium_bytes,
+            DecodeMemoryTier::High => self.high_bytes,
+        }
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.low_bytes > 0, "low_bytes({}) must be > 0", self.low_bytes);
+        let min = size_of::<PeerMessage>();
+        anyhow::ensure!(
+            self.low_bytes >= min,
+            "low_bytes({}) must be >= the size of PeerMessage({min})",
+            self.low_bytes
+        );
         anyhow::ensure!(
             self.low_bytes <= self.medium_bytes,
             "low_bytes({}) must be <= medium_bytes({})",
@@ -846,12 +868,16 @@ impl std::ops::Deref for VerifiedConfig {
 mod test {
     use super::UPDATE_INTERVAL_LAST_TIME_RECEIVED_MESSAGE;
     use crate::config;
-    use crate::config::{ConnectionEncoding, DecodeMemoryLimits, SignedStructFormat};
+    use crate::config::{
+        ConnectionEncoding, DecodeMemoryLimits, DecodeMemoryTier, SignedStructFormat,
+    };
     use crate::config_json;
     use crate::config_json::{DecodeMemoryLimitsConfig, NetworkConfigOverrides};
     use crate::network_protocol;
     use crate::network_protocol::testonly as data;
-    use crate::network_protocol::{AccountData, Encoding, VersionedAccountData, to_unix_nanos};
+    use crate::network_protocol::{
+        AccountData, Encoding, PeerMessage, VersionedAccountData, to_unix_nanos,
+    };
     use crate::rate_limits::messages_limits::{
         RateLimitedPeerMessageKey::BlockHeaders, SingleMessageConfig,
     };
@@ -1178,6 +1204,14 @@ mod test {
     }
 
     #[test]
+    fn decode_memory_limits_limit_bytes() {
+        let limits = decode_memory_limits(1, 2, 3);
+        assert_eq!(limits.limit_bytes(DecodeMemoryTier::Low), 1);
+        assert_eq!(limits.limit_bytes(DecodeMemoryTier::Medium), 2);
+        assert_eq!(limits.limit_bytes(DecodeMemoryTier::High), 3);
+    }
+
+    #[test]
     fn decode_memory_limits_partial_config() {
         let medium = 512 * MIB as usize;
         let limits = DecodeMemoryLimitsConfig { medium_bytes: Some(medium), ..Default::default() };
@@ -1188,15 +1222,35 @@ mod test {
         );
     }
 
+    /// The smallest valid `low_bytes`, because every bounded decode charges the decoded value.
+    const FLOOR: usize = size_of::<PeerMessage>();
+
+    fn below_floor_error() -> String {
+        format!("low_bytes({}) must be >= the size of PeerMessage({FLOOR})", FLOOR - 1)
+    }
+
     #[test]
     fn decode_memory_limits_validate() {
-        for limits in [decode_memory_limits(1, 1, 1), decode_memory_limits(1, 2, usize::MAX)] {
+        for limits in [
+            decode_memory_limits(FLOOR, FLOOR, FLOOR),
+            decode_memory_limits(FLOOR, FLOOR + 1, usize::MAX),
+        ] {
             limits.validate().unwrap();
         }
         let rejected = [
-            (decode_memory_limits(0, 1, 1), "low_bytes(0) must be > 0"),
-            (decode_memory_limits(3, 2, 1), "low_bytes(3) must be <= medium_bytes(2)"),
-            (decode_memory_limits(1, 3, 2), "medium_bytes(3) must be <= high_bytes(2)"),
+            (decode_memory_limits(FLOOR - 1, FLOOR, FLOOR), below_floor_error()),
+            (
+                decode_memory_limits(FLOOR + 2, FLOOR + 1, FLOOR),
+                format!("low_bytes({}) must be <= medium_bytes({})", FLOOR + 2, FLOOR + 1),
+            ),
+            (
+                decode_memory_limits(FLOOR + 1, FLOOR, FLOOR + 2),
+                format!("low_bytes({}) must be <= medium_bytes({})", FLOOR + 1, FLOOR),
+            ),
+            (
+                decode_memory_limits(FLOOR, FLOOR + 2, FLOOR + 1),
+                format!("medium_bytes({}) must be <= high_bytes({})", FLOOR + 2, FLOOR + 1),
+            ),
         ];
         for (limits, expected) in rejected {
             assert_eq!(limits.validate().unwrap_err().to_string(), expected);
@@ -1206,17 +1260,17 @@ mod test {
     /// `new` is the path of config loading and `neard validate-config`.
     #[test]
     fn decode_memory_limits_new_rejects_invalid() {
-        let limits = DecodeMemoryLimitsConfig { low_bytes: Some(0), ..Default::default() };
+        let limits = DecodeMemoryLimitsConfig { low_bytes: Some(FLOOR - 1), ..Default::default() };
         let err = new_network_config(limits).err().expect("invalid limits must be rejected");
-        assert_eq!(format!("{err:#}"), "decode_memory_limits: low_bytes(0) must be > 0");
+        assert_eq!(format!("{err:#}"), format!("decode_memory_limits: {}", below_floor_error()));
     }
 
     #[test]
     fn decode_memory_limits_verify_rejects_invalid() {
         let mut nc = config::NetworkConfig::from_seed("123", tcp::ListenerAddr::reserve_for_test());
-        nc.decode_memory_limits.low_bytes = 0;
+        nc.decode_memory_limits.low_bytes = FLOOR - 1;
         let err = nc.verify().err().expect("invalid limits must be rejected");
-        assert_eq!(format!("{err:#}"), "decode_memory_limits: low_bytes(0) must be > 0");
+        assert_eq!(format!("{err:#}"), format!("decode_memory_limits: {}", below_floor_error()));
     }
 
     #[test]

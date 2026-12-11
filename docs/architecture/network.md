@@ -485,6 +485,18 @@ case. We should be careful when making changes to messages. Only messages
 implementing `BorshSerialize`, `BorshDeserialize` can be sent. We also use
 `borsh` for database storage.
 
+A node decodes the body of a borsh-encoded message with a memory limit. The kind
+in the header picks the limit from `DecodeMemoryLimits`: `low_bytes` for small
+kinds, `medium_bytes` for medium kinds and `high_bytes` for large and huge
+kinds. The node compares the header kind with the body kind only after decoding,
+so the most one body can be charged is `high_bytes`, whatever its kind. A body
+that decodes within its limit but has a different kind from its header closes
+the connection. A body over its limit is dropped and the connection stays open,
+whatever its kind. Protobuf-encoded bodies are not limited, so the limits cover
+all messages only once the network accepts only borsh. Some messages carry
+encoded payloads in their fields, and those payloads are parsed later, outside
+the limit.
+
 ## 10.3 Messages sent/received through `chain/jsonrpc`
 
 Near runs a `json REST server` using the axum framework. All messages sent
