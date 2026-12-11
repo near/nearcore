@@ -1,4 +1,4 @@
-use super::{DataId, Decoded};
+use super::{CodedId, Decoded};
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_primitives::hash::hash;
 use near_primitives::merkle::{MerklePath, verify_path_with_index};
@@ -31,8 +31,10 @@ pub(super) struct ItemProducer {
     pub(super) commitment: Option<SpiceDataCommitment>,
 }
 
-/// An item produced by others and fetched by us.
-pub(crate) struct FetchItem {
+/// A witness or a receipt proof produced by others and fetched by us, collected from
+/// erasure-coded parts, one ordinal per producer.
+pub(crate) struct CodedItem {
+    pub(super) id: CodedId,
     /// Height of the item's block.
     pub(crate) height: BlockHeight,
     /// The item's producers, in the parts' encoding order.
@@ -55,13 +57,13 @@ pub(super) enum CommitmentState {
     Settled,
 }
 
-impl FetchItem {
-    pub(crate) fn new(height: BlockHeight, producers: Vec<AccountId>) -> Self {
+impl CodedItem {
+    pub(crate) fn new(id: CodedId, height: BlockHeight, producers: Vec<AccountId>) -> Self {
         let producers = producers
             .into_iter()
             .map(|account_id| ItemProducer { account_id, commitment: None })
             .collect();
-        Self { height, producers, state: FetchState::Fetching(HashMap::new()) }
+        Self { id, height, producers, state: FetchState::Fetching(HashMap::new()) }
     }
 
     /// Drops the commitments; later parts are answered with `AlreadySettled`.
@@ -121,11 +123,11 @@ impl FetchItem {
     pub(crate) fn insert_part(
         &mut self,
         encoder: &Arc<ReedSolomonEncoder>,
-        id: &DataId,
         producer_index: usize,
         verified: VerifiedCodedPart,
     ) -> PartInsertResult {
         let VerifiedCodedPart { commitment, total_parts, ordinal, part } = verified;
+        let id = &self.id;
         let FetchState::Fetching(commitments) = &mut self.state else {
             return PartInsertResult::AlreadySettled;
         };
@@ -237,7 +239,7 @@ impl CodedTracker {
     /// and `id`.
     fn insert_part(
         &mut self,
-        id: &DataId,
+        id: &CodedId,
         commitment: &SpiceDataCommitment,
         ordinal: usize,
         part: Box<[u8]>,

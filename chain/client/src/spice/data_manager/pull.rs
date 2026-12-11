@@ -1,6 +1,9 @@
-use super::item::FetchItem;
+use super::item::CodedItem;
 use super::items::Items;
-use super::{DataId, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES};
+use super::{
+    CodedId, DataId, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES,
+    RequestedId,
+};
 use near_async::time::{Duration, Instant};
 use near_primitives::types::AccountId;
 use rand::seq::SliceRandom;
@@ -16,7 +19,7 @@ use time::ext::InstantExt as _;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PullRequest {
     pub(crate) producer: AccountId,
-    pub(crate) wants: BTreeMap<DataId, BTreeSet<u64>>,
+    pub(crate) wants: BTreeMap<RequestedId, BTreeSet<u64>>,
 }
 
 /// Pacing and size limits of pulling.
@@ -112,7 +115,9 @@ impl Pulls {
         items: &Items,
         deliveries: &mut Deliveries,
     ) -> Vec<PullRequest> {
-        self.issue(now, items, deliveries, |id| matches!(id, DataId::ReceiptProof(_)))
+        self.issue(now, items, deliveries, |id| {
+            matches!(id, DataId::Coded(CodedId::ReceiptProof(_)))
+        })
     }
 
     fn issue(
@@ -149,20 +154,16 @@ impl Pulls {
     /// may span requests.
     // TODO(spice-data-distribution): a request the server's rate limit drops takes the receipt
     // proofs packed with a witness with it, until the timeout retries them.
-    fn pack_requests(
-        &self,
-        producer: AccountId,
-        wants: BTreeMap<DataId, BTreeSet<u64>>,
-    ) -> Vec<PullRequest> {
+    fn pack_requests(&self, producer: AccountId, wants: ProducerWants) -> Vec<PullRequest> {
         let max_ids_per_request = self.config.max_ids_per_request.get();
         let max_witnesses_per_request = self.config.max_witnesses_per_request.get();
         let max_parts_per_request = self.config.max_parts_per_request.get();
         let mut requests = Vec::new();
-        let mut current: BTreeMap<DataId, BTreeSet<u64>> = BTreeMap::new();
+        let mut current: ProducerWants = BTreeMap::new();
         let mut current_parts = 0;
         let mut current_witnesses = 0;
         for (id, ordinals) in wants {
-            let is_witness = matches!(id, DataId::Witness(_));
+            let is_witness = matches!(id, RequestedId::Coded(CodedId::Witness(_)));
             for ordinal in ordinals {
                 let new_id = !current.contains_key(&id);
                 let full = current_parts == max_parts_per_request
@@ -210,6 +211,9 @@ impl Pulls {
     }
 }
 
+/// The ordinals wanted from one producer for each item.
+type ProducerWants = BTreeMap<RequestedId, BTreeSet<u64>>;
+
 /// The ordinals to request for `ids`, looked up in `items`, grouped by producer.
 fn wants_by_producer<'a>(
     ids: impl Iterator<Item = &'a DataId>,
@@ -217,10 +221,10 @@ fn wants_by_producer<'a>(
     requests: &mut HashMap<DataId, HashMap<AccountId, Request>>,
     deliveries: &Deliveries,
     trigger: &Trigger,
-) -> BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>> {
-    let mut wants_by_producer: BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>> =
-        BTreeMap::new();
+) -> BTreeMap<AccountId, ProducerWants> {
+    let mut wants_by_producer: BTreeMap<AccountId, ProducerWants> = BTreeMap::new();
     for id in ids {
+        let DataId::Coded(coded_id) = id;
         let item = items.get(id).expect("pullable id names a tracked item");
         let recently_delivered = deliveries
             .get(id)
@@ -229,7 +233,8 @@ fn wants_by_producer<'a>(
             .is_some_and(|delivered_at| delivered_at > trigger.stale_cutoff);
         let item_requests = ItemRequests { id, requests, trigger, recently_delivered };
         for (producer, ordinals) in item_requests.ordinals_to_request(item) {
-            wants_by_producer.entry(producer).or_default().insert(id.clone(), ordinals);
+            let requested_id = RequestedId::Coded(coded_id.clone());
+            wants_by_producer.entry(producer).or_default().insert(requested_id, ordinals);
         }
     }
     wants_by_producer
@@ -274,7 +279,7 @@ impl ItemRequests<'_> {
     /// Each live commitment's pool gets one request at a time, made to its least recently
     /// requested member; each unbound producer is requested only its own ordinal, and not while
     /// the item was recently delivered.
-    fn ordinals_to_request(mut self, item: &FetchItem) -> BTreeMap<AccountId, BTreeSet<u64>> {
+    fn ordinals_to_request(mut self, item: &CodedItem) -> BTreeMap<AccountId, BTreeSet<u64>> {
         let mut wants: BTreeMap<AccountId, BTreeSet<u64>> = BTreeMap::new();
         for (pool, tracker) in item.live_pools() {
             let Some(source) = self.select_source(&pool) else {

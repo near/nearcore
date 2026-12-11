@@ -1,4 +1,4 @@
-use crate::spice::data_manager::DataId;
+use crate::spice::data_manager::CodedId;
 use near_chain::spice::all_stake_fallback::{fallback_eligible, is_fallback_only_chunk};
 use near_chain::spice::chunk_application::shards_applied_itself;
 use near_chain::spice::core::{get_last_certified_block_header, get_uncertified_chunks};
@@ -22,7 +22,7 @@ pub(crate) fn needed_items(
     shard_tracker: &ShardTracker,
     me: Option<&AccountId>,
     block: &BlockHeader,
-) -> Result<Vec<DataId>, Error> {
+) -> Result<Vec<CodedId>, Error> {
     let Some(me) = me else {
         return Ok(Vec::new());
     };
@@ -40,7 +40,7 @@ pub(crate) fn needed_items(
             .get_chunk_validator_assignments(block.epoch_id(), shard_id, block.height())?
             .contains(me);
         if designated || is_fallback_only_chunk(epoch_manager, block, shard_id)? {
-            ids.push(DataId::Witness(SpiceChunkId { block_hash: *block.hash(), shard_id }));
+            ids.push(CodedId::Witness(SpiceChunkId { block_hash: *block.hash(), shard_id }));
         }
     }
     Ok(ids)
@@ -134,7 +134,7 @@ pub(crate) fn made_pullable_by(
     epoch_manager: &dyn EpochManagerAdapter,
     me: &AccountId,
     block: &Block,
-) -> Result<Vec<DataId>, Error> {
+) -> Result<Vec<CodedId>, Error> {
     let parent = chain_store.get_block_header(block.header().prev_hash())?;
     let mut ids = Vec::new();
     for chunk_info in get_uncertified_chunks(chain_store, parent.hash())? {
@@ -153,17 +153,17 @@ pub(crate) fn made_pullable_by(
         if designated
             || fallback_eligible(epoch_manager, &header, &chunk_info, parent.height() + 1)?
         {
-            ids.push(DataId::Witness(chunk_info.chunk_id));
+            ids.push(CodedId::Witness(chunk_info.chunk_id));
         }
     }
     Ok(ids)
 }
 
 /// The witnesses whose chunks `block` certifies.
-pub(crate) fn certified_by(block: &Block) -> Vec<DataId> {
+pub(crate) fn certified_by(block: &Block) -> Vec<CodedId> {
     block
         .spice_core_statements()
         .iter_execution_results()
-        .map(|(chunk_id, _)| DataId::Witness(chunk_id.clone()))
+        .map(|(chunk_id, _)| CodedId::Witness(chunk_id.clone()))
         .collect()
 }
