@@ -5,10 +5,7 @@ is identified by a unique (within the account) public key. Access keys are store
 
 ```rust
 pub struct AccessKey {
-    /// Nonce for this access key, used for tx nonce generation. When access key is created, nonce
-    /// is set to `block_height * 1e6 - 1` (`(block_height - 1) * 1e6` before protocol version 89)
-    /// to avoid tx hash collision on access key re-creation.
-    /// See <https://github.com/near/nearcore/issues/3779> for more details.
+    /// The nonce for this access key.
     pub nonce: Nonce,
     /// Defines permissions for this access key.
     pub permission: AccessKeyPermission,
