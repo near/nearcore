@@ -1179,8 +1179,12 @@ impl ClientActor {
     fn post_block_production(&mut self) {
         #[cfg(feature = "sandbox")]
         if let Some(target) = self.fastforward_target_height {
-            if let Ok(head) = self.client.chain.head() {
-                if head.height >= target {
+            // Wait for the final head, not just the head. The final head trails the head by two
+            // blocks, and the block before a jump never becomes final because its child is not at
+            // its height + 1. Until the first block after the jump is final, `finality: final`
+            // still points at a block from before the fast forward.
+            if let Ok(final_head) = self.client.chain.final_head() {
+                if final_head.height >= target {
                     self.fastforward_target_height = None;
                 }
             }
