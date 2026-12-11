@@ -2,7 +2,7 @@ use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
 use crate::setup::peer_manager_actor::HandlerResult;
 use crate::utils::account::{create_account_id, create_validator_id};
-use crate::utils::sharded_rpc::{assert_rpc_error, rpc_error_info};
+use crate::utils::sharded_rpc::assert_rpc_error;
 use assert_matches::assert_matches;
 use axum::http::StatusCode;
 use futures::FutureExt;
@@ -11,7 +11,6 @@ use near_jsonrpc::client::JSONRPC_RESPONSE_LIMIT;
 use near_jsonrpc_primitives::errors::ServerError;
 use near_jsonrpc_primitives::message::Message;
 use near_jsonrpc_primitives::types::config::RpcProtocolConfigRequest;
-use near_jsonrpc_primitives::types::receipts::{ReceiptReference, RpcReceiptRequest};
 use near_jsonrpc_primitives::types::transactions::{RpcTransactionStatusRequest, TransactionInfo};
 use near_network::types::{NetworkRequests, ReasonForBan};
 use near_o11y::testonly::init_test_logger;
@@ -21,12 +20,13 @@ use near_primitives::errors::{InvalidTxError, TxExecutionError};
 use near_primitives::fees::tx_cost;
 use near_primitives::hash::CryptoHash;
 use near_primitives::serialize::to_base64;
+use near_primitives::shard_layout::ShardLayout;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{
     AccountId, Balance, BlockId, BlockReference, EpochReference, Finality,
 };
 use near_primitives::version::PROTOCOL_VERSION;
-use near_primitives::views::TxExecutionStatus;
+use near_primitives::views::{FinalExecutionOutcomeViewEnum, TxExecutionStatus};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::HashSet;
@@ -262,31 +262,6 @@ fn test_rpc_adv_switch_to_height() {
         chain_store.get_block_hash_by_height(switch_height).unwrap()
     );
     assert!(chain_store.get_block(&replaced_block).is_ok());
-}
-
-/// `EXPERIMENTAL_receipt` with an id no node has returns `UNKNOWN_RECEIPT` naming that id.
-// TODO(spice-test): remove once test_rpc_receipt_forwarding runs under SPICE, see #17045.
-#[test]
-fn test_rpc_receipt_unknown_receipt_error() {
-    init_test_logger();
-
-    let mut env = TestLoopBuilder::new().enable_rpc().build();
-
-    let bogus_receipt_id = CryptoHash::hash_bytes(b"bogus receipt id");
-    let err = env
-        .rpc_runner()
-        .run_with_jsonrpc_client(
-            |client| {
-                client.EXPERIMENTAL_receipt(RpcReceiptRequest {
-                    receipt_reference: ReceiptReference { receipt_id: bogus_receipt_id },
-                })
-            },
-            Duration::seconds(5),
-        )
-        .unwrap_err();
-
-    assert_rpc_error(&err, "UNKNOWN_RECEIPT");
-    assert_eq!(rpc_error_info(&err)["receipt_id"], bogus_receipt_id.to_string());
 }
 
 #[test]
@@ -529,4 +504,62 @@ fn test_rpc_header_view_gives_back_block_hash() {
         assert_eq!(*BlockHeader::from(header).hash(), block_hash, "at height {height}");
         block_hash = prev_hash;
     }
+}
+
+#[test]
+fn test_tx_status_lists_receipts_of_cross_shard_transfer() {
+    init_test_logger();
+
+    // Setup: two shards, with the sender and the receiver on different ones, and an RPC node that
+    // tracks both.
+    let sender = create_account_id("account0");
+    let receiver = create_account_id("account9");
+    let shard_layout = ShardLayout::multi_shard_custom(vec![create_account_id("account5")], 1);
+    assert_ne!(
+        shard_layout.account_id_to_shard_id(&sender),
+        shard_layout.account_id_to_shard_id(&receiver)
+    );
+    let mut env = TestLoopBuilder::new()
+        .shard_layout(shard_layout)
+        .enable_rpc()
+        .add_user_account(&sender, Balance::from_near(10))
+        .add_user_account(&receiver, Balance::from_near(10))
+        .build();
+
+    // Apply: transfer between the shards and wait until it is executed.
+    let tx = env.rpc_node().tx_send_money(&sender, &receiver, Balance::from_near(1));
+    let tx_hash = tx.get_hash();
+    env.rpc_runner().run_tx(tx, Duration::seconds(10));
+
+    // Check: `tx_status` returns the body of every receipt the transfer led to, including the ones
+    // each shard received from the other.
+    let response = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| {
+                client.tx_status(RpcTransactionStatusRequest {
+                    transaction_info: TransactionInfo::TransactionId {
+                        tx_hash,
+                        sender_account_id: sender,
+                    },
+                    wait_until: TxExecutionStatus::Final,
+                })
+            },
+            Duration::seconds(10),
+        )
+        .unwrap();
+    let Some(FinalExecutionOutcomeViewEnum::FinalExecutionOutcomeWithReceipt(outcome)) =
+        response.final_execution_outcome
+    else {
+        panic!("tx_status returned no outcome with receipts");
+    };
+    let outcome_receipt_ids: HashSet<_> = outcome
+        .final_outcome
+        .receipts_outcome
+        .iter()
+        .map(|receipt_outcome| receipt_outcome.id)
+        .collect();
+    let receipt_ids: HashSet<_> =
+        outcome.receipts.iter().map(|receipt| receipt.receipt_id).collect();
+    assert_eq!(receipt_ids, outcome_receipt_ids);
 }
