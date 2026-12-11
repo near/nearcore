@@ -76,7 +76,6 @@ pub fn apply_chunk_postprocessing(
         outcomes,
         outgoing_receipts,
         processed_receipts,
-        processed_incoming_receipts,
         receipt_to_tx,
         external_calls,
         stats,
@@ -121,14 +120,6 @@ pub fn apply_chunk_postprocessing(
         &receipt_to_tx,
         config,
     );
-    // Outside spice, the chunks that carry incoming receipts already store their bodies.
-    if block.is_spice_block() {
-        store_update.chain_store_update().set_spice_incoming_receipts(
-            block_hash,
-            shard_id,
-            &processed_incoming_receipts,
-        );
-    }
 
     if config.save_tx_outcomes {
         let outcomes_with_proofs: Vec<_> = outcomes

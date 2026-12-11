@@ -411,7 +411,7 @@ pub enum DBCol {
     /// - *Content type*: [near_primitives::sharding::EncodedShardChunk]
     #[cfg(feature = "protocol_feature_spice")]
     SpiceInvalidChunks,
-    /// For spice, the ids of the incoming receipts a chunk processed. The chunk saved their bodies
+    /// For spice, the ids of the incoming receipts of a chunk. The executor saved their bodies
     /// in [`DBCol::Receipts`]; garbage collection reads this row to remove them.
     /// - *Rows*: (BlockHash || ShardId)
     /// - *Content type*: `Vec<CryptoHash>`
