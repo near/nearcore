@@ -30,7 +30,9 @@ fn make_snapshot_host_info(
 ) -> SnapshotHostInfo {
     let sync_hash = CryptoHash::hash_borsh(epoch_height);
     let addr = "192.0.2.1:24567".parse().unwrap();
-    SnapshotHostInfo::new(peer_id.clone(), sync_hash, epoch_height, shards, addr, secret_key)
+    let signer = PeerId::new(secret_key.public_key());
+    SnapshotHostInfo::new(signer, sync_hash, epoch_height, shards, addr, secret_key)
+        .with_peer_id_unchecked(peer_id.clone())
 }
 
 fn unwrap<'a, T: std::hash::Hash + std::cmp::Eq, E: std::fmt::Debug>(
