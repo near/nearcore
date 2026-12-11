@@ -1,6 +1,6 @@
 use bitvec::order::Lsb0;
 use bitvec::slice::BitSlice;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_parameters::RuntimeConfig;
 use near_primitives_core::hash::CryptoHash;
 use near_primitives_core::types::ShardId;
@@ -17,6 +17,7 @@ pub type Bandwidth = u64;
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     Debug,
@@ -42,6 +43,7 @@ impl BandwidthRequests {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     Default,
@@ -62,6 +64,7 @@ pub struct BandwidthRequestsV1 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     Debug,
@@ -172,6 +175,7 @@ impl BandwidthRequestValues {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     Clone,

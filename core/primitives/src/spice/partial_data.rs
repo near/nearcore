@@ -1,3 +1,4 @@
+use crate::borsh_bounded;
 use crate::merkle::MerklePath;
 use crate::types::StaticSignatureDifferentiator;
 use crate::validator_signer::ValidatorSigner;
@@ -9,6 +10,7 @@ use near_schema_checker_lib::ProtocolSchema;
 #[derive(
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     Debug,
     Clone,
     PartialEq,
@@ -35,6 +37,7 @@ impl SpiceDataIdentifier {
 #[derive(
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     Debug,
     Clone,
     PartialEq,
@@ -49,7 +52,14 @@ pub struct SpiceDataCommitment {
 }
 
 #[derive(
-    borsh::BorshSerialize, borsh::BorshDeserialize, Debug, Clone, PartialEq, Eq, ProtocolSchema,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    ProtocolSchema,
 )]
 pub struct SpiceDataPart {
     pub part_ord: u64,
@@ -59,7 +69,14 @@ pub struct SpiceDataPart {
 
 /// Partial data with unverified signature.
 #[derive(
-    borsh::BorshSerialize, borsh::BorshDeserialize, Debug, Clone, PartialEq, Eq, ProtocolSchema,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    ProtocolSchema,
 )]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
@@ -68,10 +85,18 @@ pub enum SpicePartialData {
 }
 
 #[derive(
-    borsh::BorshSerialize, borsh::BorshDeserialize, Debug, Clone, PartialEq, Eq, ProtocolSchema,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    ProtocolSchema,
 )]
 pub struct SpicePartialDataV1 {
     inner: SpicePartialDataInner,
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     sender: AccountId,
     signature: Signature,
 }
@@ -132,7 +157,14 @@ impl SpicePartialData {
 }
 
 #[derive(
-    borsh::BorshSerialize, borsh::BorshDeserialize, Debug, Clone, PartialEq, Eq, ProtocolSchema,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    ProtocolSchema,
 )]
 struct SpicePartialDataInner {
     // We include id to allow finding recipients and producers when receiving the data.

@@ -116,7 +116,15 @@ macro_rules! eq {
 
 macro_rules! value_type {
     ($vis:vis, $ty:ident, $l:literal, $what:literal) => {
-        #[derive(Copy, Clone, Eq, PartialEq, borsh::BorshDeserialize, borsh::BorshSerialize)]
+        #[derive(
+            Copy,
+            Clone,
+            Eq,
+            PartialEq,
+            borsh::BorshDeserialize,
+            borsh::BorshDeserializeBounded,
+            borsh::BorshSerialize,
+        )]
         $vis struct $ty(pub [u8; $l]);
 
         impl AsMut<[u8; $l]> for $ty {

@@ -1,8 +1,9 @@
 use super::ChunkProductionKey;
+use crate::borsh_bounded;
 use crate::sharding::{ChunkHash, ShardChunkHeader};
 use crate::types::{EpochId, SignatureDifferentiator};
 use crate::validator_signer::ValidatorSigner;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_crypto::{PublicKey, Signature};
 use near_primitives_core::types::{AccountId, BlockHeight, ShardId};
 use near_schema_checker_lib::ProtocolSchema;
@@ -11,7 +12,16 @@ use std::fmt::Debug;
 /// The endorsement of a chunk by a chunk validator. By providing this, a
 /// chunk validator has verified that the chunk state witness is correct.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum ChunkEndorsement {
@@ -111,7 +121,16 @@ impl ChunkEndorsement {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ChunkEndorsementV2 {
     // This is the part of the chunk endorsement that signed and included in the block header
     inner: ChunkEndorsementInnerV1,
@@ -161,8 +180,18 @@ fn signed_metadata(
     (metadata, metadata_signature)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ChunkEndorsementMetadata {
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     account_id: AccountId,
     shard_id: ShardId,
     epoch_id: EpochId,
@@ -170,7 +199,16 @@ pub struct ChunkEndorsementMetadata {
 }
 
 /// This is the part of the chunk endorsement that is actually being signed.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 struct ChunkEndorsementInnerV1 {
     chunk_hash: ChunkHash,
     /// Kept on the wire for borsh compatibility, but never read back from it: every signature

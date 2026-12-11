@@ -3,14 +3,15 @@ pub use crate::action::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction,
     DeployContractAction, FunctionCallAction, StakeAction, TransferAction,
 };
+use crate::borsh_bounded;
 use crate::errors::{InvalidTxError, TxExecutionError};
 use crate::hash::{CryptoHash, hash};
 use crate::merkle::MerklePath;
 use crate::profile_data_v3::ProfileDataV3;
 use crate::types::{AccountId, Balance, Gas, Nonce};
 use crate::universal_state_init::{RawStateInit, UniversalStateInit};
-use crate::utils::derive_universal_account_id;
-use borsh::{BorshDeserialize, BorshSerialize};
+use crate::utils::{derive_universal_account_id, impl_init_bounded};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
 use near_crypto::{PublicKey, PublicKeyHandle, Signature};
 use near_fmt::{AbbrBytes, Slice};
 use near_parameters::RuntimeConfig;
@@ -32,10 +33,19 @@ use std::io::{Error, ErrorKind, Read, Write};
 pub type LogEntry = String;
 
 #[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, PartialEq, Eq, Debug, Clone, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    PartialEq,
+    Eq,
+    Debug,
+    Clone,
+    ProtocolSchema,
 )]
 pub struct TransactionV0 {
     /// An account on which behalf transaction is signed
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub signer_id: AccountId,
     /// A public key of the access key which was used to sign an account.
     /// Access key holds permissions for calling certain kinds of actions.
@@ -44,6 +54,7 @@ pub struct TransactionV0 {
     /// It increments for a combination of `signer_id` and `public_key`
     pub nonce: Nonce,
     /// Receiver account for this transaction
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub receiver_id: AccountId,
     /// The hash of the block in the blockchain on top of which the given transaction is valid
     pub block_hash: CryptoHash,
@@ -54,6 +65,7 @@ pub struct TransactionV0 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     PartialEq,
@@ -99,6 +111,7 @@ impl TransactionNonce {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Clone,
     Copy,
     Debug,
@@ -119,9 +132,19 @@ pub enum NonceMode {
     Strict,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, PartialEq, Eq, Debug, Clone, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Debug,
+    Clone,
+    ProtocolSchema,
+)]
 pub struct TransactionV1 {
     /// An account on which behalf transaction is signed
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub signer_id: AccountId,
     /// A public key of the access key which was used to sign an account.
     /// Access key holds permissions for calling certain kinds of actions.
@@ -131,6 +154,7 @@ pub struct TransactionV1 {
     /// and for gas key it also includes a `nonce_index`.
     pub nonce: TransactionNonce,
     /// Receiver account for this transaction
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub receiver_id: AccountId,
     /// The hash of the block in the blockchain on top of which the given transaction is valid
     pub block_hash: CryptoHash,
@@ -280,10 +304,19 @@ impl BorshSerialize for Transaction {
 }
 
 impl BorshDeserialize for Transaction {
+    fn deserialize_reader<R: Read>(reader: &mut R) -> std::io::Result<Self> {
+        borsh_bounded::deserialize_unbounded(reader)
+    }
+}
+
+impl BorshDeserializeBounded for Transaction {
     /// Deserialize based on the first and second bytes of the stream. For V0, we do backward
     /// compatible deserialization by deserializing the entire stream into V0. For V1, we consume
     /// the first byte and then deserialize the rest.
-    fn deserialize_reader<R: Read>(reader: &mut R) -> std::io::Result<Self> {
+    fn deserialize_bounded_alloc<R: Read>(
+        reader: &mut R,
+        budget: &mut Budget,
+    ) -> std::io::Result<Self> {
         // Read the first two bytes in order to discriminate between V0 and V1.
         //
         // The first field in `TransactionV0` is an `AccountId` whose borsh encoding starts with
@@ -295,14 +328,14 @@ impl BorshDeserialize for Transaction {
         // making the second byte nonzero.
         //
         // Therefore u2 == 0 implies V0 and u1 == 1 with u2 != 0 implies V1.
-        let u1 = u8::deserialize_reader(reader)?;
-        let u2 = u8::deserialize_reader(reader)?;
+        let u1 = u8::deserialize_bounded_alloc(reader, budget)?;
+        let u2 = u8::deserialize_bounded_alloc(reader, budget)?;
 
         if u2 == 0 {
             // V0: put both bytes back and deserialize TransactionV0.
             let prefix = [u1, u2];
             let mut reader = prefix.chain(reader);
-            let tx = TransactionV0::deserialize_reader(&mut reader)?;
+            let tx = TransactionV0::deserialize_bounded_alloc(&mut reader, budget)?;
             return Ok(Transaction::V0(tx));
         }
 
@@ -311,7 +344,7 @@ impl BorshDeserialize for Transaction {
             // Put u2 back and deserialize TransactionV1.
             let prefix = [u2];
             let mut reader = prefix.chain(reader);
-            let tx = TransactionV1::deserialize_reader(&mut reader)?;
+            let tx = TransactionV1::deserialize_bounded_alloc(&mut reader, budget)?;
             return Ok(Transaction::V1(tx));
         }
 
@@ -408,8 +441,10 @@ impl ValidatedTransaction {
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Eq, Debug, Clone, ProtocolSchema)]
-#[borsh(init=init)]
+#[derive(
+    BorshSerialize, BorshDeserialize, BorshDeserializeBounded, Eq, Debug, Clone, ProtocolSchema,
+)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct SignedTransaction {
     pub transaction: Transaction,
     pub signature: Signature,
@@ -418,6 +453,8 @@ pub struct SignedTransaction {
     #[borsh(skip)]
     size: u64,
 }
+
+impl_init_bounded!(SignedTransaction);
 
 impl SignedTransaction {
     pub fn new(signature: Signature, transaction: Transaction) -> Self {
@@ -830,23 +867,34 @@ impl BorshSerialize for EccTransaction {
 
 impl BorshDeserialize for EccTransaction {
     fn deserialize_reader<R: Read>(reader: &mut R) -> std::io::Result<Self> {
-        let escape_byte = u8::deserialize_reader(reader)?;
+        borsh_bounded::deserialize_unbounded(reader)
+    }
+}
+
+/// The buffers `new_with_state_init` hashes are not charged. Charges count only the memory the
+/// decoded value keeps, not peak memory, and those buffers are dropped before it returns.
+impl BorshDeserializeBounded for EccTransaction {
+    fn deserialize_bounded_alloc<R: Read>(
+        reader: &mut R,
+        budget: &mut Budget,
+    ) -> std::io::Result<Self> {
+        let escape_byte = u8::deserialize_bounded_alloc(reader, budget)?;
         if escape_byte != ECC_ESCAPE_BYTE {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 format!("invalid ECC escape byte: {escape_byte}"),
             ));
         }
-        let version = u8::deserialize_reader(reader)?;
+        let version = u8::deserialize_bounded_alloc(reader, budget)?;
         if version != ECC_VERSION {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 format!("unsupported ECC version: {version}"),
             ));
         }
-        let contract_id = AccountId::deserialize_reader(reader)?;
-        let payload = Vec::<u8>::deserialize_reader(reader)?;
-        let state_init = Option::<RawStateInit>::deserialize_reader(reader)?;
+        let contract_id = borsh_bounded::account_id(reader, budget)?;
+        let payload = Vec::<u8>::deserialize_bounded_alloc(reader, budget)?;
+        let state_init = Option::<RawStateInit>::deserialize_bounded_alloc(reader, budget)?;
         Ok(Self::new_with_state_init(contract_id, payload, state_init))
     }
 }
@@ -1056,15 +1104,27 @@ impl BorshSerialize for TransactionEnvelope {
 }
 
 impl BorshDeserialize for TransactionEnvelope {
-    /// Peeks at the first byte: the escape byte means an [`EccTransaction`], anything else is
-    /// handed to [`SignedTransaction`], which tells V0 from V1.
     fn deserialize_reader<R: Read>(reader: &mut R) -> std::io::Result<Self> {
-        let prefix = [u8::deserialize_reader(reader)?];
+        borsh_bounded::deserialize_unbounded(reader)
+    }
+}
+
+/// Peeks at the first byte: the escape byte means an [`EccTransaction`], anything else is
+/// handed to [`SignedTransaction`], which tells V0 from V1.
+impl BorshDeserializeBounded for TransactionEnvelope {
+    fn deserialize_bounded_alloc<R: Read>(
+        reader: &mut R,
+        budget: &mut Budget,
+    ) -> std::io::Result<Self> {
+        let prefix = [u8::deserialize_bounded_alloc(reader, budget)?];
         let mut reader = prefix.chain(reader);
         if prefix[0] == ECC_ESCAPE_BYTE {
-            return Ok(Self::Unsigned(EccTransaction::deserialize_reader(&mut reader)?));
+            return Ok(Self::Unsigned(EccTransaction::deserialize_bounded_alloc(
+                &mut reader,
+                budget,
+            )?));
         }
-        Ok(Self::Signed(SignedTransaction::deserialize_reader(&mut reader)?))
+        Ok(Self::Signed(SignedTransaction::deserialize_bounded_alloc(&mut reader, budget)?))
     }
 }
 
@@ -1492,11 +1552,14 @@ mod tests {
     use super::*;
     use crate::account::{AccessKey, AccessKeyPermission, FunctionCallPermission};
     use crate::merkle::merklize;
+    use crate::test_utils::assert_bounded_charge;
     use crate::universal_state_init::UniversalStateInitV1;
     use assert_matches::assert_matches;
     use borsh::BorshDeserialize;
-    use near_crypto::SecretKey;
-    use near_crypto::{InMemorySigner, KeyType, Signature, Signer};
+    use near_crypto::{
+        InMemorySigner, KeyType, ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH,
+        SecretKey, Signature, Signer,
+    };
     use near_primitives::types::Gas;
     use near_primitives_core::version::PROTOCOL_VERSION;
     use std::collections::{BTreeMap, BTreeSet};
@@ -2439,5 +2502,101 @@ mod tests {
         });
 
         assert!(!tx.is_state_init_bootstrap());
+    }
+
+    /// A zero second byte means V0, even after the V1 tag: the bytes are the signer id's length.
+    #[test]
+    fn test_deserialize_zero_second_byte_as_v0() {
+        for (bytes, signer_id) in [(vec![0, 0, 0, 0], ""), (vec![1, 0, 0, 0, b'a'], "a")] {
+            let err = Transaction::try_from_slice(&bytes).unwrap_err();
+            let expected = format!("invalid value: \"{signer_id}\", the Account ID is too short");
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+
+    /// The ED25519 key and signature are inline, so only the ids and the action are on the heap.
+    fn send_money_charge<T>() -> usize {
+        size_of::<T>() + "alice.near".len() + "bob.near".len() + size_of::<Action>()
+    }
+
+    #[test]
+    fn test_signed_transaction_bounded_charge() {
+        for tx in test_signed_txs() {
+            let bytes = borsh::to_vec(&tx).unwrap();
+            let decoded = assert_bounded_charge::<SignedTransaction>(
+                &bytes,
+                send_money_charge::<SignedTransaction>(),
+            );
+            assert_eq!(decoded, tx);
+            assert_eq!(decoded.get_size(), tx.get_size());
+        }
+    }
+
+    #[test]
+    fn test_ml_dsa_signed_transaction_bounded_charge() {
+        let signer =
+            InMemorySigner::from_seed("alice.near".parse().unwrap(), KeyType::MLDSA65, "alice");
+        let tx = SignedTransaction::send_money(
+            1,
+            "alice.near".parse().unwrap(),
+            "bob.near".parse().unwrap(),
+            &signer,
+            Balance::from_yoctonear(1),
+            CryptoHash::default(),
+        );
+        let bytes = borsh::to_vec(&tx).unwrap();
+        let expected = send_money_charge::<SignedTransaction>()
+            + ML_DSA_65_PUBLIC_KEY_LENGTH
+            + ML_DSA_65_SIGNATURE_LENGTH;
+        let decoded = assert_bounded_charge::<SignedTransaction>(&bytes, expected);
+        assert_eq!(decoded, tx);
+    }
+
+    #[test]
+    fn test_ecc_deserialize_invalid_prefix() {
+        let mut bytes = borsh::to_vec(&test_ecc()).unwrap();
+        bytes[0] = 0;
+        let err = EccTransaction::try_from_slice(&bytes).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "invalid ECC escape byte: 0");
+        bytes[0] = ECC_ESCAPE_BYTE;
+        bytes[1] = ECC_VERSION + 1;
+        let err = EccTransaction::try_from_slice(&bytes).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), format!("unsupported ECC version: {}", ECC_VERSION + 1));
+    }
+
+    fn ecc_charge<T>(ecc: &EccTransaction) -> usize {
+        let state_init_len = ecc.state_init().map_or(0, |state_init| state_init.0.len());
+        size_of::<T>() + ecc.contract_id().len() + ecc.payload().len() + state_init_len
+    }
+
+    #[test]
+    fn test_ecc_bounded_charges_kept_parts() {
+        for ecc in [test_ecc(), test_ecc_with_state_init()] {
+            let bytes = borsh::to_vec(&ecc).unwrap();
+            let decoded =
+                assert_bounded_charge::<EccTransaction>(&bytes, ecc_charge::<EccTransaction>(&ecc));
+            assert_eq!(decoded.contract_id(), ecc.contract_id());
+            assert_eq!(decoded.payload(), ecc.payload());
+            assert_eq!(decoded.state_init(), ecc.state_init());
+            assert_eq!(decoded.get_size(), ecc.get_size());
+            assert_eq!(decoded.hash(), ecc.hash());
+            assert_eq!(decoded.hash_without_state_init(), ecc.hash_without_state_init());
+        }
+    }
+
+    #[test]
+    fn test_envelope_bounded_charge() {
+        let mut envelopes: Vec<(TransactionEnvelope, usize)> = test_signed_txs()
+            .into_iter()
+            .map(|tx| (tx.into(), send_money_charge::<TransactionEnvelope>()))
+            .collect();
+        let ecc = test_ecc();
+        envelopes.push((ecc.clone().into(), ecc_charge::<TransactionEnvelope>(&ecc)));
+        for (envelope, charge) in envelopes {
+            let bytes = borsh::to_vec(&envelope).unwrap();
+            assert_eq!(assert_bounded_charge::<TransactionEnvelope>(&bytes, charge), envelope);
+        }
     }
 }

@@ -3,6 +3,7 @@
 /// All changes to this file should be reviewed.
 ///
 /// TODO: - document all types in this file
+use near_primitives::borsh_bounded;
 use near_primitives::genesis::GenesisId;
 use near_primitives::network::PeerId;
 use near_primitives::types::{AccountId, BlockHeight, ShardId};
@@ -15,6 +16,7 @@ use std::str::FromStr;
 #[derive(
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     Clone,
     Debug,
     Eq,
@@ -27,6 +29,7 @@ use std::str::FromStr;
 pub struct PeerInfo {
     pub id: PeerId,
     pub addr: Option<SocketAddr>,
+    #[borsh(deserialize_with_bounded = "borsh_bounded::option_account_id")]
     pub account_id: Option<AccountId>,
 }
 
@@ -109,6 +112,7 @@ impl FromStr for PeerInfo {
 #[derive(
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     Clone,
     Debug,
     Eq,

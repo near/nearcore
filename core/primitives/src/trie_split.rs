@@ -1,5 +1,6 @@
+use crate::borsh_bounded;
 use crate::types::AccountId;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 
 /// The result of splitting a memtrie into two possibly even parts, according to `memory_usage`
 /// stored in the trie nodes.
@@ -15,10 +16,12 @@ use borsh::{BorshDeserialize, BorshSerialize};
     serde::Deserialize,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TrieSplit {
     /// Account ID representing the split path
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub boundary_account: AccountId,
     /// Total `memory_usage` of the left part (excluding the split path)
     pub left_memory: u64,

@@ -1,3 +1,4 @@
+use crate::borsh_bounded;
 use crate::errors::IntegerOverflowError;
 use near_gas::NearGas;
 
@@ -11,6 +12,7 @@ use near_gas::NearGas;
 /// strings, so we don't need to redefine deserialization behavior here.
 #[derive(
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     borsh::BorshSerialize,
     derive_more::Display,
     derive_more::FromStr,
@@ -25,7 +27,7 @@ use near_gas::NearGas;
     Hash,
 )]
 #[repr(transparent)]
-pub struct Gas(NearGas);
+pub struct Gas(#[borsh(deserialize_with_bounded = "borsh_bounded::gas")] NearGas);
 
 impl Gas {
     /// Maximum value for Gas (u64::MAX)

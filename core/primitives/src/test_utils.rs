@@ -29,6 +29,8 @@ use crate::universal_state_init::UniversalStateInit;
 use crate::utils::derive_universal_account_id;
 use crate::validator_signer::ValidatorSigner;
 use crate::views::{ExecutionStatusView, FinalExecutionOutcomeView, FinalExecutionStatus};
+use borsh::error::LimitExceeded;
+use borsh::{BorshDeserialize, BorshDeserializeBounded, Budget};
 use itertools::Itertools;
 use near_crypto::vrf::Value;
 use near_crypto::{EmptySigner, PublicKey, SecretKey, Signature, Signer};
@@ -37,6 +39,8 @@ use near_primitives_core::deterministic_account_id::DeterministicAccountStateIni
 use near_primitives_core::types::{BlockHeight, MerkleHash, ProtocolVersion};
 use near_primitives_core::version::{PROTOCOL_VERSION, ProtocolFeature};
 use std::collections::HashMap;
+use std::fmt::Debug;
+use std::io;
 #[cfg(feature = "clock")]
 use std::sync::Arc;
 
@@ -1559,4 +1563,71 @@ impl FinalExecutionOutcomeView {
             }))
             .unwrap()
     }
+}
+
+/// Decodes `bytes` with the plain decoder and with an unlimited bounded decoder, and checks that
+/// both give the same value, or errors of the same kind and message. Returns the plain result.
+#[track_caller]
+pub fn assert_bounded_decode_matches_plain<T>(bytes: &[u8]) -> io::Result<T>
+where
+    T: BorshDeserialize + BorshDeserializeBounded + PartialEq + Debug,
+{
+    let plain = T::try_from_slice(bytes);
+    let bounded = T::try_from_slice_bounded(bytes, &mut Budget::from_bytes(usize::MAX));
+    match (&plain, &bounded) {
+        (Ok(plain), Ok(bounded)) => assert_eq!(plain, bounded, "bytes: {bytes:?}"),
+        (Err(plain), Err(bounded)) => {
+            assert_eq!(plain.kind(), bounded.kind(), "bytes: {bytes:?}");
+            assert_eq!(plain.to_string(), bounded.to_string(), "bytes: {bytes:?}");
+        }
+        _ => panic!("plain {plain:?} and bounded {bounded:?} differ on bytes {bytes:?}"),
+    }
+    plain
+}
+
+/// Runs `assert_bounded_decode_matches_plain` on every strict prefix of `bytes`.
+#[track_caller]
+pub fn assert_bounded_decode_matches_plain_on_truncations<T>(bytes: &[u8])
+where
+    T: BorshDeserialize + BorshDeserializeBounded + PartialEq + Debug,
+{
+    for len in 0..bytes.len() {
+        let _ = assert_bounded_decode_matches_plain::<T>(&bytes[..len]);
+    }
+}
+
+/// Runs `assert_bounded_decode_matches_plain` on `bytes`, on every strict prefix of it, on it with
+/// one extra byte, and on it with each single byte inverted.
+#[track_caller]
+pub fn assert_bounded_decode_matches_plain_on_corruptions<T>(bytes: &[u8])
+where
+    T: BorshDeserialize + BorshDeserializeBounded + PartialEq + Debug,
+{
+    let _ = assert_bounded_decode_matches_plain::<T>(bytes);
+    assert_bounded_decode_matches_plain_on_truncations::<T>(bytes);
+    let mut extended = bytes.to_vec();
+    extended.push(0);
+    let _ = assert_bounded_decode_matches_plain::<T>(&extended);
+    for (i, byte) in bytes.iter().enumerate() {
+        let mut corrupted = bytes.to_vec();
+        corrupted[i] = byte ^ 0xFF;
+        let _ = assert_bounded_decode_matches_plain::<T>(&corrupted);
+    }
+}
+
+/// Checks that a bounded decode of `bytes` charges exactly `expected` bytes, the root
+/// `size_of::<T>()` included, and that every lower limit fails with `LimitExceeded`.
+#[track_caller]
+pub fn assert_bounded_charge<T: BorshDeserializeBounded + Debug>(
+    bytes: &[u8],
+    expected: usize,
+) -> T {
+    let mut budget = Budget::from_bytes(usize::MAX);
+    let value = T::try_from_slice_bounded(bytes, &mut budget).unwrap();
+    assert_eq!(budget.used_bytes(), expected);
+    for limit in 0..expected {
+        let err = T::try_from_slice_bounded(bytes, &mut Budget::from_bytes(limit)).unwrap_err();
+        assert!(LimitExceeded::from_io_error(&err).is_some(), "limit {limit}: {err}");
+    }
+    value
 }
