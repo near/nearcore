@@ -151,8 +151,8 @@ bn = { package = "zeropool-bn", version = "0.5.11", default-features = false }
 bolero = { version = "0.10.0", git = "https://github.com/near/bolero", rev = "c37993bd70dcf5b1778b03daf29f686225e9a504", features = [
     "arbitrary",
 ] }
-# `unstable__bounded` is outside semver. Re-audit bounded charges on any borsh bump.
-borsh = { version = "~1.9.0", features = ["derive", "rc", "unstable__bounded"] }
+# `unstable__bounded` is outside semver. Re-audit bounded charges when Cargo.lock bumps borsh.
+borsh = { version = "1.9", features = ["derive", "rc", "unstable__bounded"] }
 bs58 = "0.4"
 bytes = "1"
 bytesize = { version = "1.1", features = ["serde"] }

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Checks that every derive list with `BorshDeserializeBounded` also has `BorshDeserialize`.
+"""Checks derive lists that have `BorshDeserializeBounded` but not `BorshDeserialize`.
 
-A derived bounded decoder follows the derived plain decoder. It does not follow a hand-written
-plain decoder, so it can accept bytes the plain decoder rejects or decode them differently. A type
-with a hand-written `BorshDeserialize` needs a hand-written `BorshDeserializeBounded` next to it.
+Such a list usually means the type has a custom `impl BorshDeserialize` elsewhere, often with extra
+checks. The derived `BorshDeserializeBounded` decodes the fields directly and skips those checks, so
+it can accept bytes the custom impl rejects. Such a type needs a custom `BorshDeserializeBounded`
+next to its custom `BorshDeserialize`.
 """
 
 import pathlib
@@ -87,9 +88,10 @@ def main() -> int:
         errors.extend(f"{path}:{line}" for line in violations(text))
     for error in errors:
         print(
-            f"{error}: derives BorshDeserializeBounded without BorshDeserialize "
-            "in the same list. If the type has a hand-written BorshDeserialize, "
-            "write its BorshDeserializeBounded by hand next to it.")
+            f"{error}: derives BorshDeserializeBounded but not BorshDeserialize. "
+            "If the type has a custom BorshDeserialize, write its "
+            "BorshDeserializeBounded by hand next to it instead of deriving it."
+        )
     return 1 if errors else 0
 
 
