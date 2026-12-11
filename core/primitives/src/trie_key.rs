@@ -1,8 +1,14 @@
 use crate::types::AccountId;
-use crate::{action::GlobalContractIdentifier, hash::CryptoHash};
+use crate::{
+    action::GlobalContractIdentifier,
+    hash::{CryptoHash, YieldId},
+};
 use borsh::{BorshDeserialize, BorshSerialize};
+#[cfg(test)]
 use near_crypto::PublicKey;
-use near_primitives_core::types::ShardId;
+use near_crypto::PublicKeyHandle;
+use near_primitives_core::trie_key::access_key_key_len;
+use near_primitives_core::types::{NonceIndex, ShardId};
 use near_schema_checker_lib::ProtocolSchema;
 use std::mem::size_of;
 
@@ -65,10 +71,24 @@ pub mod col {
     /// Global contract code instance. Values are contract blobs,
     /// the same as for `CONTRACT_CODE`.
     pub const GLOBAL_CONTRACT_CODE: u8 = 18;
+    /// Global contract deployment nonce. Values are u64.
+    pub const GLOBAL_CONTRACT_NONCE: u8 = 19;
+    /// Status of a yielded receipt. Values are of type `PromiseYieldStatus`.
+    pub const PROMISE_YIELD_STATUS: u8 = 20;
+    // Reserved: byte 21 is the `TrieKey::GasKeyNonce` enum discriminant.
+    // GasKeyNonce rows live on disk under `ACCESS_KEY` (extending the access-key
+    // trie key with a `NonceIndex` suffix), so no `col` constant exists for byte
+    // 21. Do not introduce one without coordinating with the `TrieKey` repr.
+    /// Mapping from user-provided yield ID to runtime data ID.
+    pub const YIELD_ID_TO_DATA_ID: u8 = 22;
+    /// Reverse mapping from runtime data ID to user-provided yield ID.
+    pub const DATA_ID_TO_YIELD_ID: u8 = 23;
+    /// Compilation status for a code hash.
+    pub const CONTRACT_COMPILATION_STATUS: u8 = 24;
 
     /// All columns except those used for the delayed receipts queue, the yielded promises
     /// queue, and the outgoing receipts buffer, which are global state for the shard.
-    pub const COLUMNS_WITH_ACCOUNT_ID_IN_KEY: [(u8, &str); 9] = [
+    pub const COLUMNS_WITH_ACCOUNT_ID_IN_KEY: [(u8, &str); 12] = [
         (ACCOUNT, "Account"),
         (CONTRACT_CODE, "ContractCode"),
         (ACCESS_KEY, "AccessKey"),
@@ -78,9 +98,12 @@ pub mod col {
         (POSTPONED_RECEIPT, "PostponedReceipt"),
         (CONTRACT_DATA, "ContractData"),
         (PROMISE_YIELD_RECEIPT, "PromiseYieldReceipt"),
+        (PROMISE_YIELD_STATUS, "PromiseYieldStatus"),
+        (YIELD_ID_TO_DATA_ID, "YieldIdToDataId"),
+        (DATA_ID_TO_YIELD_ID, "DataIdToYieldId"),
     ];
 
-    pub const ALL_COLUMNS_WITH_NAMES: [(u8, &'static str); 18] = [
+    pub const ALL_COLUMNS_WITH_NAMES: [(u8, &'static str); 23] = [
         (ACCOUNT, "Account"),
         (CONTRACT_CODE, "ContractCode"),
         (ACCESS_KEY, "AccessKey"),
@@ -99,10 +122,17 @@ pub mod col {
         (BUFFERED_RECEIPT_GROUPS_QUEUE_DATA, "BufferedReceiptGroupsQueueData"),
         (BUFFERED_RECEIPT_GROUPS_QUEUE_ITEM, "BufferedReceiptGroupsQueueItem"),
         (GLOBAL_CONTRACT_CODE, "GlobalContractCode"),
+        (GLOBAL_CONTRACT_NONCE, "GlobalContractNonce"),
+        (PROMISE_YIELD_STATUS, "PromiseYieldStatus"),
+        (YIELD_ID_TO_DATA_ID, "YieldIdToDataId"),
+        (DATA_ID_TO_YIELD_ID, "DataIdToYieldId"),
+        (CONTRACT_COMPILATION_STATUS, "ContractCompilationStatus"),
     ];
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshDeserialize, BorshSerialize, ProtocolSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, BorshDeserialize, BorshSerialize, ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum GlobalContractCodeIdentifier {
@@ -140,7 +170,9 @@ impl From<GlobalContractIdentifier> for GlobalContractCodeIdentifier {
 }
 
 /// Describes the key of a specific key-value record in a state trie.
-#[derive(Debug, Clone, PartialEq, Eq, BorshDeserialize, BorshSerialize, ProtocolSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, BorshDeserialize, BorshSerialize, ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum TrieKey {
@@ -153,10 +185,12 @@ pub enum TrieKey {
         account_id: AccountId,
     } = col::CONTRACT_CODE,
     /// Used to store `primitives::account::AccessKey` struct for a given `AccountId` and
-    /// a given `public_key` of the `AccessKey`.
+    /// a given key handle (the on-trie identifier of the access key - for
+    /// ed25519/secp256k1 this is the full public key; for ML-DSA-65 it is
+    /// a SHA3-256 hash of the public key).
     AccessKey {
         account_id: AccountId,
-        public_key: PublicKey,
+        key_handle: PublicKeyHandle,
     } = col::ACCESS_KEY,
     /// Used to store `primitives::receipt::ReceivedData` struct for a given receiver's `AccountId`
     /// of `DataReceipt` and a given `data_id` (the unique identifier for the data).
@@ -186,7 +220,7 @@ pub enum TrieKey {
         receiver_id: AccountId,
         receipt_id: CryptoHash,
     } = col::POSTPONED_RECEIPT,
-    /// Used to store indices of the delayed receipts queue (`node-runtime::DelayedReceiptIndices`).
+    /// Used to store indices of the delayed receipts queue (`near-runtime::DelayedReceiptIndices`).
     /// NOTE: It is a singleton per shard.
     DelayedReceiptIndices = col::DELAYED_RECEIPT_OR_INDICES,
     /// Used to store a delayed receipt `primitives::receipt::Receipt` for a given index `u64`
@@ -239,6 +273,40 @@ pub enum TrieKey {
     GlobalContractCode {
         identifier: GlobalContractCodeIdentifier,
     } = col::GLOBAL_CONTRACT_CODE,
+    /// Global contract deployment nonce. Stores the nonce of the last
+    /// deployment for nonce-based idempotency during distribution.
+    GlobalContractNonce {
+        identifier: GlobalContractCodeIdentifier,
+    } = col::GLOBAL_CONTRACT_NONCE,
+    PromiseYieldStatus {
+        receiver_id: AccountId,
+        data_id: CryptoHash,
+    } = col::PROMISE_YIELD_STATUS,
+    /// Mapping from user-provided yield ID to runtime-generated data ID.
+    /// Used by `promise_yield_create_with_id` for duplicate detection.
+    YieldIdToDataId {
+        receiver_id: AccountId,
+        yield_id: YieldId,
+    } = col::YIELD_ID_TO_DATA_ID,
+    /// Reverse mapping from runtime-generated data ID to user-provided yield ID.
+    /// Used to clean up `YieldIdToDataId` when a yield is resumed or times out.
+    DataIdToYieldId {
+        receiver_id: AccountId,
+        data_id: CryptoHash,
+    } = col::DATA_ID_TO_YIELD_ID,
+    /// Represents a single nonce for a gas key. Stored under `col::ACCESS_KEY`
+    /// with a special key format: If an access key is used as a gas key, the
+    /// keys used to store its nonces extend the access key trie key with a
+    /// `NonceIndex` suffix.
+    GasKeyNonce {
+        account_id: AccountId,
+        key_handle: PublicKeyHandle,
+        index: NonceIndex,
+    } = 21,
+    /// Stores a `ContractCompilationStatus` per contract code hash.
+    ContractCompilationStatus {
+        code_hash: CryptoHash,
+    } = col::CONTRACT_COMPILATION_STATUS,
 }
 
 /// Provides `len` function.
@@ -259,13 +327,49 @@ impl Byte for u8 {
 /// Convenience common alias for storage of encoded `TrieKey`s in `SmallVec`s.
 pub type SmallKeyVec = smallvec::SmallVec<[u8; 64]>;
 
+/// Returns the length of the trie key for a gas key nonce.
+pub fn gas_key_nonce_key_len(account_id: &AccountId, key_handle: &PublicKeyHandle) -> usize {
+    access_key_key_len(account_id.len(), key_handle.trie_id_len()) + size_of::<NonceIndex>()
+}
+
+/// Append the on-trie identifier of `key_handle` into the given buffer.
+/// The on-trie bytes are exactly `PublicKeyHandle`'s borsh encoding, so we
+/// delegate to `BorshSerialize` rather than duplicating the layout here.
+/// For ed25519 / secp256k1 the identifier is the full `PublicKey`; for
+/// ML-DSA-65 it is `[tag=3] || sha3_256(domain || raw_pubkey)` - the
+/// full ML-DSA-65 pubkey never enters the trie.
+fn append_key_handle_trie_id(
+    buf: &mut impl trie_key_buffer::TrieKeyBuffer,
+    key_handle: &PublicKeyHandle,
+) {
+    borsh::to_writer(buf.borsh_writer(), key_handle).unwrap()
+}
+
 impl TrieKey {
+    /// Constructor for [`TrieKey::AccessKey`] that accepts anything
+    /// convertible into [`PublicKeyHandle`] (notably a `PublicKey` or `&PublicKey`).
+    /// Encapsulates the pubkey → trie-storage-handle conversion so call
+    /// sites don't have to remember the `.into()`.
+    pub fn access_key(account_id: AccountId, key_handle: impl Into<PublicKeyHandle>) -> Self {
+        Self::AccessKey { account_id, key_handle: key_handle.into() }
+    }
+
+    /// Constructor for [`TrieKey::GasKeyNonce`] that accepts anything
+    /// convertible into [`PublicKeyHandle`].
+    pub fn gas_key_nonce(
+        account_id: AccountId,
+        key_handle: impl Into<PublicKeyHandle>,
+        index: NonceIndex,
+    ) -> Self {
+        Self::GasKeyNonce { account_id, key_handle: key_handle.into(), index }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             TrieKey::Account { account_id } => col::ACCOUNT.len() + account_id.len(),
             TrieKey::ContractCode { account_id } => col::CONTRACT_CODE.len() + account_id.len(),
-            TrieKey::AccessKey { account_id, public_key } => {
-                col::ACCESS_KEY.len() * 2 + account_id.len() + public_key.len()
+            TrieKey::AccessKey { account_id, key_handle } => {
+                access_key_key_len(account_id.len(), key_handle.trie_id_len())
             }
             TrieKey::ReceivedData { receiver_id, data_id } => {
                 col::RECEIVED_DATA.len()
@@ -329,6 +433,33 @@ impl TrieKey {
             TrieKey::GlobalContractCode { identifier } => {
                 col::GLOBAL_CONTRACT_CODE.len() + identifier.len()
             }
+            TrieKey::GasKeyNonce { account_id, key_handle, index: _index } => {
+                gas_key_nonce_key_len(account_id, key_handle)
+            }
+            TrieKey::GlobalContractNonce { identifier } => {
+                col::GLOBAL_CONTRACT_NONCE.len() + identifier.len()
+            }
+            TrieKey::ContractCompilationStatus { code_hash } => {
+                col::CONTRACT_COMPILATION_STATUS.len() + code_hash.as_ref().len()
+            }
+            TrieKey::PromiseYieldStatus { receiver_id, data_id } => {
+                col::PROMISE_YIELD_STATUS.len()
+                    + receiver_id.len()
+                    + ACCOUNT_DATA_SEPARATOR.len()
+                    + data_id.as_ref().len()
+            }
+            TrieKey::YieldIdToDataId { receiver_id, yield_id } => {
+                col::YIELD_ID_TO_DATA_ID.len()
+                    + receiver_id.len()
+                    + ACCOUNT_DATA_SEPARATOR.len()
+                    + yield_id.as_ref().len()
+            }
+            TrieKey::DataIdToYieldId { receiver_id, data_id } => {
+                col::DATA_ID_TO_YIELD_ID.len()
+                    + receiver_id.len()
+                    + ACCOUNT_DATA_SEPARATOR.len()
+                    + data_id.as_ref().len()
+            }
         }
     }
 
@@ -345,11 +476,11 @@ impl TrieKey {
                 buf.push(col::CONTRACT_CODE);
                 buf.extend(account_id.as_bytes());
             }
-            TrieKey::AccessKey { account_id, public_key } => {
+            TrieKey::AccessKey { account_id, key_handle } => {
                 buf.push(col::ACCESS_KEY);
                 buf.extend(account_id.as_bytes());
                 buf.push(ACCESS_KEY_SEPARATOR);
-                borsh::to_writer(buf.borsh_writer(), &public_key).unwrap();
+                append_key_handle_trie_id(buf, key_handle);
             }
             TrieKey::ReceivedData { receiver_id, data_id } => {
                 buf.push(col::RECEIVED_DATA);
@@ -426,6 +557,39 @@ impl TrieKey {
                 buf.push(col::GLOBAL_CONTRACT_CODE);
                 identifier.append_into(buf);
             }
+            TrieKey::GasKeyNonce { account_id, key_handle, index: nonce_index } => {
+                buf.push(col::ACCESS_KEY);
+                buf.extend(account_id.as_bytes());
+                buf.push(ACCESS_KEY_SEPARATOR);
+                append_key_handle_trie_id(buf, key_handle);
+                buf.extend(&nonce_index.to_le_bytes());
+            }
+            TrieKey::GlobalContractNonce { identifier } => {
+                buf.push(col::GLOBAL_CONTRACT_NONCE);
+                identifier.append_into(buf);
+            }
+            TrieKey::ContractCompilationStatus { code_hash } => {
+                buf.push(col::CONTRACT_COMPILATION_STATUS);
+                buf.extend(code_hash.as_ref());
+            }
+            TrieKey::PromiseYieldStatus { receiver_id, data_id } => {
+                buf.push(col::PROMISE_YIELD_STATUS);
+                buf.extend(receiver_id.as_bytes());
+                buf.push(ACCOUNT_DATA_SEPARATOR);
+                buf.extend(data_id.as_ref());
+            }
+            TrieKey::YieldIdToDataId { receiver_id, yield_id } => {
+                buf.push(col::YIELD_ID_TO_DATA_ID);
+                buf.extend(receiver_id.as_bytes());
+                buf.push(ACCOUNT_DATA_SEPARATOR);
+                buf.extend(yield_id.as_ref());
+            }
+            TrieKey::DataIdToYieldId { receiver_id, data_id } => {
+                buf.push(col::DATA_ID_TO_YIELD_ID);
+                buf.extend(receiver_id.as_bytes());
+                buf.push(ACCOUNT_DATA_SEPARATOR);
+                buf.extend(data_id.as_ref());
+            }
         };
         debug_assert_eq!(expected_len, buf.len() - start_len);
     }
@@ -442,6 +606,7 @@ impl TrieKey {
             TrieKey::Account { account_id, .. } => Some(account_id.clone()),
             TrieKey::ContractCode { account_id, .. } => Some(account_id.clone()),
             TrieKey::AccessKey { account_id, .. } => Some(account_id.clone()),
+            TrieKey::GasKeyNonce { account_id, .. } => Some(account_id.clone()),
             TrieKey::ReceivedData { receiver_id, .. } => Some(receiver_id.clone()),
             TrieKey::PostponedReceiptId { receiver_id, .. } => Some(receiver_id.clone()),
             TrieKey::PendingDataCount { receiver_id, .. } => Some(receiver_id.clone()),
@@ -460,6 +625,11 @@ impl TrieKey {
             // Even though global contract code might be deployed under account id, it doesn't
             // correspond to the data stored for that account id, so always returning None here.
             TrieKey::GlobalContractCode { .. } => None,
+            TrieKey::GlobalContractNonce { .. } => None,
+            TrieKey::ContractCompilationStatus { .. } => None,
+            TrieKey::PromiseYieldStatus { receiver_id, .. } => Some(receiver_id.clone()),
+            TrieKey::YieldIdToDataId { receiver_id, .. } => Some(receiver_id.clone()),
+            TrieKey::DataIdToYieldId { receiver_id, .. } => Some(receiver_id.clone()),
         }
     }
 }
@@ -524,10 +694,15 @@ mod trie_key_buffer {
 pub mod trie_key_parsers {
     use super::*;
 
-    pub fn parse_public_key_from_access_key_key(
+    /// Parse the on-trie identifier of an access-key entry out of the raw
+    /// key bytes. Returns the same `PublicKeyHandle` shape that `append_into`
+    /// wrote: `PublicKeyHandle::ED25519(..)` / `PublicKeyHandle::SECP256K1(..)` for
+    /// classical entries, and `PublicKeyHandle::MlDsa65(..)` for ML-DSA-65
+    /// entries.
+    pub fn parse_key_handle_from_access_key_key(
         raw_key: &[u8],
         account_id: &AccountId,
-    ) -> Result<PublicKey, std::io::Error> {
+    ) -> Result<PublicKeyHandle, std::io::Error> {
         let prefix_len = col::ACCESS_KEY.len() * 2 + account_id.len();
         if raw_key.len() < prefix_len {
             return Err(std::io::Error::new(
@@ -535,7 +710,30 @@ pub mod trie_key_parsers {
                 "raw key is too short for TrieKey::AccessKey",
             ));
         }
-        PublicKey::try_from_slice(&raw_key[prefix_len..])
+        // `PublicKeyHandle`'s borsh tag layout (0 / 1 / 3) matches the on-trie
+        // encoding produced by `append_key_handle_trie_id`, so we can
+        // delegate to its borsh deserializer.
+        let mut buf = &raw_key[prefix_len..];
+        PublicKeyHandle::deserialize(&mut buf)
+    }
+
+    /// Parses the nonce index from a gas key raw key. Note that each nonce gas key
+    /// extends the corresponding access key trie key with a `NonceIndex` suffix.
+    pub fn parse_nonce_index_from_gas_key_key(
+        raw_key: &[u8],
+        account_id: &AccountId,
+        key_handle: &PublicKeyHandle,
+    ) -> Result<Option<NonceIndex>, std::io::Error> {
+        let prefix_len = access_key_key_len(account_id.len(), key_handle.trie_id_len());
+        if raw_key.len() < prefix_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "raw key is too short for TrieKey::GasKeyNonce",
+            ));
+        } else if raw_key.len() == prefix_len {
+            return Ok(None);
+        }
+        NonceIndex::try_from_slice(&raw_key[prefix_len..]).map(Some)
     }
 
     pub fn parse_data_key_from_contract_data_key<'a>(
@@ -652,14 +850,6 @@ pub mod trie_key_parsers {
         parse_account_id_from_slice(account_id, "ContractCode")
     }
 
-    pub fn parse_trie_key_access_key_from_raw_key(
-        raw_key: &[u8],
-    ) -> Result<TrieKey, std::io::Error> {
-        let account_id = parse_account_id_from_access_key_key(raw_key)?;
-        let public_key = parse_public_key_from_access_key_key(raw_key, &account_id)?;
-        Ok(TrieKey::AccessKey { account_id, public_key })
-    }
-
     pub fn parse_account_id_from_raw_key(
         raw_key: &[u8],
     ) -> Result<Option<AccountId>, std::io::Error> {
@@ -744,9 +934,9 @@ pub mod trie_key_parsers {
 
 #[cfg(test)]
 mod tests {
-    use near_crypto::KeyType;
-
     use super::*;
+    use borsh::{from_slice, to_vec};
+    use near_crypto::KeyType;
 
     // cspell:ignore cheapaccounts lols skidanov
     const OK_ACCOUNT_IDS: &[&str] = &[
@@ -797,31 +987,64 @@ mod tests {
     #[test]
     fn test_key_for_access_key_consistency() {
         let public_key = PublicKey::empty(KeyType::ED25519);
+        let key_handle: PublicKeyHandle = (&public_key).into();
         for account_id in OK_ACCOUNT_IDS.iter().map(|x| x.parse::<AccountId>().unwrap()) {
-            let key = TrieKey::AccessKey {
-                account_id: account_id.clone(),
-                public_key: public_key.clone(),
-            };
+            let key = TrieKey::access_key(account_id.clone(), key_handle.clone());
             let raw_key = key.to_vec();
             assert_eq!(raw_key.len(), key.len());
-            assert_eq!(
-                trie_key_parsers::parse_trie_key_access_key_from_raw_key(&raw_key).unwrap(),
-                key
-            );
             assert_eq!(
                 trie_key_parsers::parse_account_id_from_access_key_key(&raw_key).unwrap(),
                 account_id
             );
             assert_eq!(
-                trie_key_parsers::parse_public_key_from_access_key_key(&raw_key, &account_id)
+                trie_key_parsers::parse_key_handle_from_access_key_key(&raw_key, &account_id)
                     .unwrap(),
-                public_key
+                key_handle
             );
             assert_eq!(
                 trie_key_parsers::parse_account_id_from_raw_key(&raw_key).unwrap().unwrap(),
                 account_id
             );
         }
+    }
+
+    /// Encoding an `AccessKey` trie key with a full `MLDSA65` pubkey must
+    /// write the SHA3-256 hash form, not the 1953-byte raw bytes. Parsing
+    /// the resulting raw key returns `PublicKeyHandle::MlDsa65` carrying the
+    /// matching hash.
+    #[cfg(feature = "rand")]
+    #[test]
+    fn test_key_for_access_key_ml_dsa_65_hashes() {
+        use near_crypto::{ML_DSA_65_HASH_LENGTH, SecretKey};
+        let sk = SecretKey::from_seed(KeyType::MLDSA65, "trie-roundtrip");
+        let full_pk = sk.public_key();
+        let expected_hash = match &full_pk {
+            PublicKey::MLDSA65(k) => k.to_public_key_handle(),
+            _ => unreachable!(),
+        };
+
+        let account_id: AccountId = "alice.near".parse().unwrap();
+        let key = TrieKey::access_key(account_id.clone(), &full_pk);
+        let raw_key = key.to_vec();
+
+        // Length matches the *hash* form, not the full-pubkey form.
+        assert_eq!(raw_key.len(), key.len());
+        assert_eq!(
+            raw_key.len(),
+            col::ACCESS_KEY.len() * 2 + account_id.len() + 1 + ML_DSA_65_HASH_LENGTH,
+        );
+
+        // Tag byte after the prefix is 3 (hashed ML-DSA-65).
+        let prefix_len = col::ACCESS_KEY.len() * 2 + account_id.len();
+        assert_eq!(raw_key[prefix_len], 3u8);
+
+        // Bytes after the tag match the expected hash.
+        assert_eq!(&raw_key[prefix_len + 1..], expected_hash.as_ref());
+
+        // Parsing yields `PublicKeyHandle::MlDsa65`, NOT a full pubkey.
+        let parsed =
+            trie_key_parsers::parse_key_handle_from_access_key_key(&raw_key, &account_id).unwrap();
+        assert_eq!(parsed, PublicKeyHandle::MlDsa65(expected_hash));
     }
 
     #[test]
@@ -985,11 +1208,8 @@ mod tests {
                 Some(account_id.clone())
             );
             assert_eq!(
-                TrieKey::AccessKey {
-                    account_id: account_id.clone(),
-                    public_key: PublicKey::empty(KeyType::ED25519)
-                }
-                .get_account_id(),
+                TrieKey::access_key(account_id.clone(), &PublicKey::empty(KeyType::ED25519))
+                    .get_account_id(),
                 Some(account_id.clone())
             );
             assert_eq!(
@@ -1048,6 +1268,102 @@ mod tests {
                 Some(account_id)
             );
         }
+    }
+
+    #[test]
+    fn test_key_for_gas_key_nonce_consistency() {
+        let public_key = PublicKey::empty(KeyType::ED25519);
+        let key_handle: PublicKeyHandle = (&public_key).into();
+        let nonce_index: NonceIndex = 2; // Arbitrary nonce index for testing.
+        for account_id in OK_ACCOUNT_IDS.iter().map(|x| x.parse::<AccountId>().unwrap()) {
+            let access_key = TrieKey::access_key(account_id.clone(), key_handle.clone());
+            let gas_key_nonce =
+                TrieKey::gas_key_nonce(account_id.clone(), key_handle.clone(), nonce_index);
+            let raw_key = gas_key_nonce.to_vec();
+            assert_eq!(raw_key.len(), gas_key_nonce.len());
+
+            // Gas key nonce raw key extends access key raw key with a NonceIndex suffix.
+            let access_key_raw = access_key.to_vec();
+            assert!(raw_key.starts_with(&access_key_raw));
+            assert_eq!(raw_key.len(), access_key_raw.len() + size_of::<NonceIndex>());
+
+            // Parsing the account id from a gas key nonce raw key should work.
+            assert_eq!(
+                trie_key_parsers::parse_account_id_from_access_key_key(&raw_key).unwrap(),
+                account_id
+            );
+
+            // Parsing the key handle from a gas key nonce raw key should work.
+            // This is important: the raw key has extra bytes (the nonce index)
+            // after the key handle.
+            assert_eq!(
+                trie_key_parsers::parse_key_handle_from_access_key_key(&raw_key, &account_id)
+                    .unwrap(),
+                key_handle
+            );
+
+            // Parsing the nonce index from a gas key nonce raw key should work.
+            assert_eq!(
+                trie_key_parsers::parse_nonce_index_from_gas_key_key(
+                    &raw_key,
+                    &account_id,
+                    &key_handle
+                )
+                .unwrap(),
+                Some(nonce_index)
+            );
+
+            // Parsing nonce index from an access key raw key should return None.
+            assert_eq!(
+                trie_key_parsers::parse_nonce_index_from_gas_key_key(
+                    &access_key_raw,
+                    &account_id,
+                    &key_handle
+                )
+                .unwrap(),
+                None
+            );
+
+            // GasKeyNonce should return the account id.
+            assert_eq!(gas_key_nonce.get_account_id(), Some(account_id));
+        }
+    }
+
+    /// Verifies that `near_primitives_core::trie_key::access_key_key_len` matches
+    /// the actual serialized `TrieKey::AccessKey` length. This guards against the
+    /// primitives-core function getting out of sync with the trie key format.
+    #[test]
+    fn test_access_key_key_len_matches_trie_key() {
+        for key_type in [KeyType::ED25519, KeyType::SECP256K1] {
+            let public_key = PublicKey::empty(key_type);
+            let key_handle: PublicKeyHandle = (&public_key).into();
+            for account_id in OK_ACCOUNT_IDS.iter().map(|x| x.parse::<AccountId>().unwrap()) {
+                let key = TrieKey::access_key(account_id.clone(), key_handle.clone());
+                let raw_key = key.to_vec();
+                assert_eq!(
+                    raw_key.len(),
+                    access_key_key_len(account_id.len(), key_handle.trie_id_len()),
+                    "access_key_key_len mismatch for account_id={account_id}, key_type={key_type:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_contract_compilation_status_key() {
+        let code_hash = CryptoHash::hash_bytes(b"contract");
+        let key = TrieKey::ContractCompilationStatus { code_hash };
+        let bytes = key.to_vec();
+        assert_eq!(bytes.len(), 33);
+        assert_eq!(bytes.len(), key.len());
+        assert_eq!(bytes[0], col::CONTRACT_COMPILATION_STATUS);
+        assert_eq!(&bytes[1..], code_hash.as_ref());
+        assert_eq!(key.get_account_id(), None);
+        assert_eq!(from_slice::<TrieKey>(&to_vec(&key).unwrap()).unwrap(), key);
+        let other = TrieKey::ContractCompilationStatus {
+            code_hash: CryptoHash::hash_bytes(b"other contract"),
+        };
+        assert_ne!(key.to_vec(), other.to_vec());
     }
 
     #[test]

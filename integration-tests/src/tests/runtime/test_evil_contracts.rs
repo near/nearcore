@@ -1,10 +1,14 @@
 use crate::node::{Node, RuntimeNode};
+use assert_matches::assert_matches;
 use near_primitives::errors::{ActionError, ActionErrorKind, FunctionCallError};
 use near_primitives::types::{Balance, Gas};
 use near_primitives::views::FinalExecutionStatus;
 use std::mem::size_of;
 
-use assert_matches::assert_matches;
+// AccountCostIncrease adds a refund for the purchase/burn price difference.
+const fn extra_refund_outcomes() -> usize {
+    1
+}
 
 /// Initial balance used in tests.
 pub const TESTING_INIT_BALANCE: Balance = Balance::from_near(1_000_000_000);
@@ -25,13 +29,13 @@ fn setup_test_contract(wasm_binary: &[u8]) -> RuntimeNode {
         )
         .unwrap();
     assert_eq!(transaction_result.status, FinalExecutionStatus::SuccessValue(Vec::new()));
-    assert_eq!(transaction_result.receipts_outcome.len(), 1);
+    assert_eq!(transaction_result.receipts_outcome.len(), 1 + extra_refund_outcomes());
 
     let transaction_result = node_user
         .deploy_contract("test_contract.alice.near".parse().unwrap(), wasm_binary.to_vec())
         .unwrap();
     assert_eq!(transaction_result.status, FinalExecutionStatus::SuccessValue(Vec::new()));
-    assert_eq!(transaction_result.receipts_outcome.len(), 1);
+    assert_eq!(transaction_result.receipts_outcome.len(), 1 + extra_refund_outcomes());
 
     node
 }

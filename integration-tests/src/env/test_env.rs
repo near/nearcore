@@ -1,31 +1,36 @@
+use super::setup::{TEST_SEED, setup_client_with_runtime};
+use super::test_env_builder::TestEnvBuilder;
+use crate::utils::mock_partial_witness_adapter::MockPartialWitnessAdapter;
+use near_async::ActorSystem;
 use near_async::messaging::{CanSend, IntoMultiSender};
 use near_async::time::Clock;
 use near_async::time::{Duration, Instant};
+use near_chain::chain::ChunkStateWitnessMessage;
 use near_chain::near_chain_primitives::error::QueryError;
-use near_chain::spice_core_writer_actor::ProcessedBlock;
+use near_chain::spice::core_writer_actor::ProcessedBlock;
 use near_chain::stateless_validation::processing_tracker::{
     ProcessingDoneTracker, ProcessingDoneWaiter,
 };
 use near_chain::types::Tip;
-use near_chain::{ChainGenesis, ChainStoreAccess, Provenance};
+use near_chain::{ChainGenesis, ChainStoreAccess, Error, Provenance};
 use near_chain_configs::{Genesis, GenesisConfig, ProtocolVersionCheckConfig};
 use near_chunks::client::ShardsManagerResponse;
 use near_chunks::test_utils::{MockClientAdapterForShardsManager, SynchronousShardsManagerAdapter};
-use near_client::chunk_executor_actor::testonly::TestonlySyncChunkExecutorActor;
-use near_client::chunk_executor_actor::{
-    ExecutorIncomingUnverifiedReceipts, TryApplyChunksOutcome,
-};
-use near_client::spice_data_distributor_actor::SpiceDistributorOutgoingReceipts;
+use near_client::ChunkValidationActor;
+use near_client::spice::chunk_executor_actor::ExecutorIncomingUnverifiedReceipts;
+use near_client::spice::chunk_executor_actor::testonly::TestonlySyncChunkExecutorActor;
+use near_client::spice::data_distributor_actor::SpiceDistributorOutgoingReceipts;
+use near_client::spice::data_manager::ReceiptProofId;
 use near_client::{Client, DistributeStateWitnessRequest, RpcHandlerActor};
 use near_crypto::{InMemorySigner, Signer};
 use near_epoch_manager::shard_assignment::{account_id_to_shard_id, shard_id_to_uid};
-use near_network::client::ProcessTxResponse;
+use near_network::client::{ProcessTxResponse, SpiceChunkEndorsementMessage};
+use near_network::recv_permit::RecvMessagePermit;
 use near_network::shards_manager::ShardsManagerRequestFromNetwork;
 use near_network::test_utils::MockPeerManagerAdapter;
 use near_network::types::NetworkRequests;
 use near_network::types::PeerManagerMessageRequest;
 use near_network::types::{PartialEncodedChunkRequestMsg, PartialEncodedChunkResponseMsg};
-use near_o11y::testonly::TracingCapture;
 use near_parameters::RuntimeConfig;
 use near_primitives::action::delegate::{DelegateAction, NonDelegateAction, SignedDelegateAction};
 use near_primitives::block::Block;
@@ -36,8 +41,10 @@ use near_primitives::sharding::{ChunkHash, PartialEncodedChunk};
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::state_witness::ChunkStateWitness;
 use near_primitives::test_utils::create_test_signer;
-use near_primitives::transaction::{Action, FunctionCallAction, SignedTransaction};
-use near_primitives::types::{AccountId, Balance, BlockHeight, EpochId, Gas, NumSeats, ShardId};
+use near_primitives::transaction::{Action, ExecutionOutcomeWithIdAndProof, SignedTransaction};
+use near_primitives::types::{
+    AccountId, Balance, BlockHeight, EpochId, Gas, NumSeats, ShardId, StateRoot,
+};
 use near_primitives::utils::MaybeValidated;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
@@ -47,19 +54,9 @@ use near_primitives::views::{
 use near_store::ShardUId;
 use near_store::db::metadata::DbKind;
 use near_vm_runner::logic::ProtocolVersion;
-use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use time::ext::InstantExt as _;
-
-use crate::utils::mock_partial_witness_adapter::MockPartialWitnessAdapter;
-
-use near_chain::chain::ChunkStateWitnessMessage;
-use near_client::ChunkValidationActor;
-
-use super::setup::{TEST_SEED, setup_client_with_runtime};
-use super::test_env_builder::TestEnvBuilder;
-use near_async::ActorSystem;
 
 /// Timeout used in tests that wait for a specific chunk endorsement to appear
 const CHUNK_ENDORSEMENTS_TIMEOUT: Duration = Duration::seconds(10);
@@ -80,12 +77,12 @@ pub struct TestEnv {
     pub rpc_handlers: Vec<RpcHandlerActor>,
     pub spice_chunk_executors: Vec<TestonlySyncChunkExecutorActor>,
     pub(crate) account_indices: AccountIndices,
-    pub(crate) paused_blocks: Arc<Mutex<HashMap<CryptoHash, Arc<OnceLock<()>>>>>,
     // random seed to be inject in each client according to AccountId
     // if not set, a default constant TEST_SEED will be injected
     pub(crate) seeds: HashMap<AccountId, RngSeed>,
     pub(crate) enable_split_store: bool,
     pub(crate) save_tx_outcomes: bool,
+    pub(crate) save_receipt_to_tx: bool,
     pub(crate) protocol_version_check: ProtocolVersionCheckConfig,
 }
 
@@ -116,7 +113,16 @@ impl TestEnv {
         self.clients[id]
             .process_block_test(MaybeValidated::from(block.clone()), provenance)
             .unwrap();
-        // runs gc
+        self.process_shards_manager_responses(id);
+        self.propagate_chunk_state_witnesses_and_endorsements(false);
+        let protocol_version = self.clients[id]
+            .epoch_manager
+            .get_epoch_protocol_version(block.header().epoch_id())
+            .unwrap();
+        if ProtocolFeature::Spice.enabled(protocol_version) {
+            self.spice_execute_block(id, *block.hash());
+        }
+        // Runs gc after spice execution, as GC does not pass the blocks a node has not executed.
         let runtime_adapter = self.clients[id].chain.runtime_adapter.clone();
         let epoch_manager = self.clients[id].chain.epoch_manager.clone();
         let shard_tracker = self.clients[id].chain.shard_tracker.clone();
@@ -136,7 +142,7 @@ impl TestEnv {
             // *and* that the migration to split storage is finished we can check
             // the store kind. It's only set to hot after the migration is finished.
             let store = self.clients[0].chain.chain_store().store();
-            let kind = store.get_db_kind().unwrap();
+            let kind = store.get_db_kind();
             if kind == Some(DbKind::Hot) {
                 self.clients[id]
                     .chain
@@ -152,15 +158,6 @@ impl TestEnv {
                     .clear_archive_data(gc_config.gc_blocks_limit, runtime_adapter)
                     .unwrap();
             }
-        }
-        self.process_shards_manager_responses(id);
-        self.propagate_chunk_state_witnesses_and_endorsements(false);
-        let protocol_version = self.clients[id]
-            .epoch_manager
-            .get_epoch_protocol_version(block.header().epoch_id())
-            .unwrap();
-        if ProtocolFeature::Spice.enabled(protocol_version) {
-            self.spice_execute_block(id, *block.hash());
         }
     }
 
@@ -193,42 +190,6 @@ impl TestEnv {
         panic!("No client found for block producer {}", block_producer);
     }
 
-    /// Pause processing of the given block, which means that the background
-    /// thread which applies the chunks on the block will get blocked until
-    /// `resume_block_processing` is called.
-    ///
-    /// Note that you must call `resume_block_processing` at some later point to
-    /// unstuck the block.
-    ///
-    /// Implementation is rather crude and just hijacks our logging
-    /// infrastructure. Hopefully this is good enough, but, if it isn't, we can
-    /// add something more robust.
-    pub fn pause_block_processing(&mut self, capture: &mut TracingCapture, block: &CryptoHash) {
-        let paused_blocks = Arc::clone(&self.paused_blocks);
-        paused_blocks.lock().insert(*block, Arc::new(OnceLock::new()));
-        capture.set_callback(move |msg| {
-            if msg.starts_with("do_apply_chunks") {
-                let cell = paused_blocks.lock().iter().find_map(|(block_hash, cell)| {
-                    if msg.contains(&format!("block=Normal({block_hash})")) {
-                        Some(Arc::clone(cell))
-                    } else {
-                        None
-                    }
-                });
-                if let Some(cell) = cell {
-                    cell.wait();
-                }
-            }
-        });
-    }
-
-    /// See `pause_block_processing`.
-    pub fn resume_block_processing(&mut self, block: &CryptoHash) {
-        let mut paused_blocks = self.paused_blocks.lock();
-        let cell = paused_blocks.remove(block).unwrap();
-        let _ = cell.set(());
-    }
-
     pub fn contains_client(&self, account_id: &AccountId) -> bool {
         self.account_indices.contains(account_id)
     }
@@ -251,7 +212,6 @@ impl TestEnv {
         let mut keep_going = true;
         while keep_going {
             keep_going = false;
-            // for network_adapter in network_adapters.iter() {
             for i in 0..network_adapters.len() {
                 let network_adapter = network_adapters.get(i).unwrap();
                 let _span =
@@ -274,6 +234,7 @@ impl TestEnv {
                             PartialEncodedChunk::from(partial_encoded_chunk);
                         let message = ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunk(
                             partial_encoded_chunk,
+                            RecvMessagePermit::none(),
                         );
                         self.shards_manager(&account_id).send(message);
                         None
@@ -284,6 +245,7 @@ impl TestEnv {
                         let message =
                             ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkForward(
                                 forward,
+                                RecvMessagePermit::none(),
                             );
                         self.shards_manager(&account_id).send(message);
                         None
@@ -320,6 +282,7 @@ impl TestEnv {
                     ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkResponse {
                         partial_encoded_chunk_response: response,
                         received_time: Instant::now(),
+                        recv_permit: RecvMessagePermit::none(),
                     },
                 );
             }
@@ -337,6 +300,7 @@ impl TestEnv {
             ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkRequest {
                 partial_encoded_chunk_request: request.clone(),
                 route_back: CryptoHash::default(),
+                recv_permit: RecvMessagePermit::none(),
             },
         );
         let response = self.network_adapters[id].pop_most_recent();
@@ -360,11 +324,8 @@ impl TestEnv {
         let mut any_processed = false;
         while let Some(msg) = self.client_adapters[id].pop() {
             match msg.span_unwrap() {
-                ShardsManagerResponse::ChunkCompleted { partial_chunk, shard_chunk } => {
-                    self.clients[id].on_chunk_completed(partial_chunk, shard_chunk, None);
-                }
-                ShardsManagerResponse::InvalidChunk(encoded_chunk) => {
-                    self.clients[id].on_invalid_chunk(encoded_chunk);
+                ShardsManagerResponse::ChunkCompleted { partial_chunk, decoded_chunk } => {
+                    self.clients[id].on_chunk_completed(partial_chunk, decoded_chunk).unwrap();
                 }
                 ShardsManagerResponse::ChunkHeaderReadyForInclusion {
                     chunk_header,
@@ -486,7 +447,7 @@ impl TestEnv {
                         tracing::warn!(target: "test", %account_id, "client not found for account_id");
                         return None;
                     }
-                    let processing_result = self.client(&account_id).chunk_endorsement_tracker.process_chunk_endorsement(endorsement);
+                    let processing_result = self.client(&account_id).chunk_endorsement_tracker.process_chunk_endorsement(&endorsement);
                     if !allow_errors {
                         processing_result.unwrap();
                     }
@@ -591,6 +552,20 @@ impl TestEnv {
         self.clients[0].epoch_manager.get_epoch_protocol_version(&tip.epoch_id).unwrap()
     }
 
+    pub fn get_final_transaction_result(
+        &self,
+        tx_hash: &CryptoHash,
+    ) -> Result<FinalExecutionOutcomeView, Error> {
+        self.clients[0].chain.chain_store().get_final_transaction_result(tx_hash)
+    }
+
+    pub fn get_execution_outcome(
+        &self,
+        id: &CryptoHash,
+    ) -> Result<ExecutionOutcomeWithIdAndProof, Error> {
+        self.clients[0].chain.chain_store().get_execution_outcome(id)
+    }
+
     pub fn query_account(&mut self, account_id: AccountId) -> AccountView {
         let client = &self.clients[0];
         let head = client.chain.head().unwrap();
@@ -598,11 +573,8 @@ impl TestEnv {
         let shard_id =
             account_id_to_shard_id(client.epoch_manager.as_ref(), &account_id, &head.epoch_id)
                 .unwrap();
-        let shard_layout = client.epoch_manager.get_shard_layout(&head.epoch_id).unwrap();
-        let shard_index = shard_layout.get_shard_index(shard_id).unwrap();
         let shard_uid =
             shard_id_to_uid(client.epoch_manager.as_ref(), shard_id, &head.epoch_id).unwrap();
-        let last_chunk_header = &last_block.chunks()[shard_index];
 
         for i in 0..self.clients.len() {
             let tracks_shard = self.clients[i]
@@ -614,11 +586,12 @@ impl TestEnv {
                 )
                 .unwrap();
             if tracks_shard {
+                let state_root = state_root_at(&self.clients[i], &last_block, shard_uid);
                 let response = self.clients[i]
                     .runtime_adapter
                     .query(
                         shard_uid,
-                        &last_chunk_header.prev_state_root(),
+                        &state_root,
                         last_block.header().height(),
                         last_block.header().raw_timestamp(),
                         last_block.header().prev_hash(),
@@ -677,6 +650,8 @@ impl TestEnv {
                 &QueryRequest::ViewState {
                     account_id,
                     prefix: vec![].into(),
+                    after_key: None,
+                    limit: None,
                     include_proof: false,
                 },
             )
@@ -714,7 +689,9 @@ impl TestEnv {
             rng_seed,
             self.enable_split_store,
             self.save_tx_outcomes,
+            self.save_receipt_to_tx,
             self.protocol_version_check,
+            None,
             None,
             self.clients[idx].partial_witness_adapter.clone(),
             self.clients[idx].validator_signer.clone(),
@@ -793,7 +770,6 @@ impl TestEnv {
             &signer,
             actions,
             tip.last_block_hash,
-            0,
         )
     }
 
@@ -830,7 +806,6 @@ impl TestEnv {
             &relayer_signer,
             vec![Action::Delegate(Box::new(signed_delegate_action))],
             tip.last_block_hash,
-            0,
         )
     }
 
@@ -843,17 +818,18 @@ impl TestEnv {
         let response = self.rpc_handlers[0].process_tx(tx, false, false);
         // Check if the transaction got rejected
         match response {
-            ProcessTxResponse::NoResponse
+            ProcessTxResponse::Dropped
             | ProcessTxResponse::RequestRouted
             | ProcessTxResponse::ValidTx => (),
             ProcessTxResponse::InvalidTx(e) => return Err(e),
             ProcessTxResponse::DoesNotTrackShard => panic!("test setup is buggy"),
+            ProcessTxResponse::InternalError(err) => panic!("process_tx failed: {err}"),
         }
         let max_iters = 100;
         let tip = self.clients[0].chain.head().unwrap();
         for i in 0..max_iters {
             self.produce_block_simple(tip.height + i + 1);
-            if let Ok(outcome) = self.clients[0].chain.get_final_transaction_result(&tx_hash) {
+            if let Ok(outcome) = self.get_final_transaction_result(&tx_hash) {
                 return Ok(outcome);
             }
         }
@@ -867,12 +843,7 @@ impl TestEnv {
     /// deployed already.
     pub fn call_main(&mut self, account: &AccountId) -> FinalExecutionOutcomeView {
         let signer = InMemorySigner::test_signer(&account);
-        let actions = vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "main".to_string(),
-            args: vec![],
-            gas: Gas::from_teragas(300),
-            deposit: Balance::ZERO,
-        }))];
+        let actions = vec![Action::function_call("main", vec![], Gas::from_teragas(300))];
         let tx = self.tx_from_actions(actions, &signer, signer.get_account_id());
         self.execute_tx(tx).unwrap()
     }
@@ -916,17 +887,17 @@ impl TestEnv {
             return;
         }
 
-        assert_matches::assert_matches!(
-            self.spice_chunk_executors[id].handle_processed_block(ProcessedBlock { block_hash }),
-            TryApplyChunksOutcome::Scheduled
-        );
+        self.spice_chunk_executors[id].handle_processed_block(ProcessedBlock { block_hash });
         // This allows us in tests to pretend that all nodes get all endorsements as soon as they
         // are available (as long as least one chunk producer for shard is validator). Even though
         // in a real system endorsements to some nodes may arrive only with later blocks.
         while let Some(endorsement) = self.spice_chunk_executors[id].pop_endorsement() {
-            let endorsements = std::iter::repeat_n(endorsement, self.spice_chunk_executors.len());
-            for (executor, endorsement) in self.spice_chunk_executors.iter_mut().zip(endorsements) {
-                executor.record_endorsement(endorsement);
+            let inner = endorsement.0;
+            for executor in &mut self.spice_chunk_executors {
+                executor.record_endorsement(SpiceChunkEndorsementMessage(
+                    inner.clone(),
+                    RecvMessagePermit::none(),
+                ));
             }
         }
         while let Some(SpiceDistributorOutgoingReceipts { block_hash, receipt_proofs }) =
@@ -937,8 +908,13 @@ impl TestEnv {
                     if id == executor_id {
                         continue;
                     }
-                    executor.handle_incoming_receipts(ExecutorIncomingUnverifiedReceipts {
+                    let id = ReceiptProofId::new(
                         block_hash,
+                        receipt_proof.1.from_shard_id,
+                        receipt_proof.1.to_shard_id,
+                    );
+                    executor.handle_incoming_receipts(ExecutorIncomingUnverifiedReceipts {
+                        id,
                         receipt_proof: receipt_proof.clone(),
                     })
                 }
@@ -947,14 +923,34 @@ impl TestEnv {
     }
 }
 
+/// The state root of `shard_uid` at `block`:
+/// - without spice, the one the block's chunk applies onto, from the chunk header;
+/// - under spice, where a chunk header carries none, the one the block's execution left behind,
+///   so `block` must already be executed.
+pub(crate) fn state_root_at(client: &Client, block: &Block, shard_uid: ShardUId) -> StateRoot {
+    if block.header().is_spice() {
+        *client.chain.get_chunk_extra(block.hash(), &shard_uid).unwrap().state_root()
+    } else {
+        block
+            .chunks()
+            .iter()
+            .find(|chunk| chunk.shard_id() == shard_uid.shard_id())
+            .unwrap()
+            .prev_state_root()
+    }
+}
+
 impl Drop for TestEnv {
     fn drop(&mut self) {
-        let paused_blocks = self.paused_blocks.lock();
-        for cell in paused_blocks.values() {
-            let _ = cell.set(());
-        }
-        if !paused_blocks.is_empty() && !std::thread::panicking() {
-            panic!("some blocks are still paused, did you call `resume_block_processing`?")
+        #[cfg(feature = "test_features")]
+        {
+            let mut had_paused = false;
+            for client in &mut self.clients {
+                had_paused |= client.chain.test_paused_blocks.resume_all();
+            }
+            if had_paused && !std::thread::panicking() {
+                panic!("some blocks are still paused, did you call `test_paused_blocks.resume`?");
+            }
         }
     }
 }

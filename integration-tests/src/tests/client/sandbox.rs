@@ -1,17 +1,14 @@
+use crate::env::nightshade_setup::TestEnvNightshadeSetupExt;
+use crate::env::test_env::TestEnv;
 use near_chain::Provenance;
 use near_chain_configs::Genesis;
 use near_client::ProcessTxResponse;
 use near_crypto::{InMemorySigner, Signer};
-use near_primitives::account::Account;
+use near_primitives::account::{Account, AccountContract};
 use near_primitives::sandbox::state_patch::SandboxStatePatch;
 use near_primitives::state_record::StateRecord;
-use near_primitives::transaction::{
-    Action, DeployContractAction, FunctionCallAction, SignedTransaction,
-};
+use near_primitives::transaction::{Action, DeployContractAction, SignedTransaction};
 use near_primitives::types::{AccountId, Balance, BlockHeight, Gas, Nonce};
-
-use crate::env::nightshade_setup::TestEnvNightshadeSetupExt;
-use crate::env::test_env::TestEnv;
 
 fn test_setup() -> (TestEnv, Signer) {
     let epoch_length = 5;
@@ -42,12 +39,7 @@ fn test_setup() -> (TestEnv, Signer) {
             "test0".parse().unwrap(),
             "test0".parse().unwrap(),
             &signer,
-            vec![Action::FunctionCall(Box::new(FunctionCallAction {
-                method_name: "write_random_value".to_string(),
-                args: vec![],
-                gas: Gas::from_teragas(100),
-                deposit: Balance::ZERO,
-            }))],
+            vec![Action::function_call("write_random_value", vec![], Gas::from_teragas(100))],
         ),
         ProcessTxResponse::ValidTx
     );
@@ -58,7 +50,7 @@ fn test_setup() -> (TestEnv, Signer) {
 fn do_blocks(env: &mut TestEnv, start: BlockHeight, end: BlockHeight) {
     for i in start..end {
         let last_block = env.clients[0].produce_block(i).unwrap().unwrap();
-        env.process_block(0, last_block.clone(), Provenance::PRODUCED);
+        env.process_block(0, last_block, Provenance::PRODUCED);
     }
 }
 
@@ -71,8 +63,7 @@ fn send_tx(
     actions: Vec<Action>,
 ) -> ProcessTxResponse {
     let hash = env.clients[0].chain.head().unwrap().last_block_hash;
-    let tx =
-        SignedTransaction::from_actions(nonce, signer_id, receiver_id, signer, actions, hash, 0);
+    let tx = SignedTransaction::from_actions(nonce, signer_id, receiver_id, signer, actions, hash);
     env.rpc_handlers[0].process_tx(tx, false, false)
 }
 
@@ -96,8 +87,13 @@ fn test_patch_state() {
 #[test]
 fn test_patch_account() {
     let (mut env, _signer) = test_setup();
-    let mut test1: Account = env.query_account("test1".parse().unwrap()).into();
-    test1.set_amount(Balance::from_yoctonear(10));
+    let view = env.query_account("test1".parse().unwrap());
+    let test1 = Account::new(
+        Balance::from_yoctonear(10),
+        view.locked,
+        AccountContract::from_local_code_hash(view.code_hash),
+        view.storage_usage,
+    );
 
     env.clients[0].chain.patch_state(SandboxStatePatch::new(vec![StateRecord::Account {
         account_id: "test1".parse().unwrap(),

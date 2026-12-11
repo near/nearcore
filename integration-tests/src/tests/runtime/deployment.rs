@@ -6,12 +6,17 @@ use near_primitives::types::{AccountId, Balance};
 use near_primitives::version::PROTOCOL_VERSION;
 use near_primitives::views::FinalExecutionStatus;
 
+// AccountCostIncrease adds a refund for the purchase/burn price difference.
+const fn extra_refund_outcomes() -> usize {
+    1
+}
+
 /// Tests if the maximum allowed contract can be deployed with current gas limits
 #[test]
 fn test_deploy_max_size_contract() {
     let account_id: AccountId = "alice.near".parse().unwrap();
     let test_contract_id: AccountId = "test_contract.alice.near".parse().unwrap();
-    let runtime_config_store = RuntimeConfigStore::new(None);
+    let runtime_config_store = RuntimeConfigStore::new();
     let config = runtime_config_store.get_config(PROTOCOL_VERSION);
 
     let genesis = Genesis::test(vec![account_id.clone()], 1);
@@ -28,9 +33,11 @@ fn test_deploy_max_size_contract() {
         &*node_user.signer(),
         vec![Action::DeployContract(DeployContractAction { code: vec![0u8] })],
         block_hash,
-        0,
     );
-    let tx_overhead = signed_transaction.get_size();
+    // Size the contract against the same measure the `max_transaction_size`
+    // gate enforces: the full wire size (signature included), so the overhead
+    // must account for it too.
+    let tx_overhead = signed_transaction.size_for_limits();
 
     // Testable max contract size is limited by both `max_contract_size` and by `max_transaction_size`
     let max_contract_size = config.wasm_config.limit_config.max_contract_size;
@@ -54,7 +61,7 @@ fn test_deploy_max_size_contract() {
         )
         .unwrap();
     assert_eq!(transaction_result.status, FinalExecutionStatus::SuccessValue(Vec::new()));
-    assert_eq!(transaction_result.receipts_outcome.len(), 1);
+    assert_eq!(transaction_result.receipts_outcome.len(), 1 + extra_refund_outcomes());
 
     // Deploy contract
     let wasm_binary = near_test_contracts::sized_contract(contract_size as usize);
@@ -68,7 +75,7 @@ fn test_deploy_max_size_contract() {
     let transaction_result =
         node_user.deploy_contract(test_contract_id, wasm_binary.to_vec()).unwrap();
     assert_eq!(transaction_result.status, FinalExecutionStatus::SuccessValue(Vec::new()));
-    assert_eq!(transaction_result.receipts_outcome.len(), 1);
+    assert_eq!(transaction_result.receipts_outcome.len(), 1 + extra_refund_outcomes());
 
     // Check total TX gas is in limit
     let tx_conversion_gas_burnt = transaction_result.transaction_outcome.outcome.gas_burnt;

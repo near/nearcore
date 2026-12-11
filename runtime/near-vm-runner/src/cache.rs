@@ -1,27 +1,28 @@
-// cspell:ignore NOENT, RDONLY, RGRP, RUSR, TRUNC, WGRP, WRONLY, WUSR
-// cspell:ignore mikan, fstat, openat, renameat, unlinkat
+// cspell:ignore mikan
 
 use crate::ContractCode;
+use crate::compile_priority::CompilePriority;
 use crate::errors::ContractPrecompilatonResult;
 use crate::logic::Config;
-use crate::logic::errors::{CacheError, CompilationError};
+use crate::logic::errors::{CompilationError, VMRunnerError};
 use crate::runner::VMKindExt;
 use borsh::{BorshDeserialize, BorshSerialize};
+use near_cache::LruWeightedCache;
+pub use near_cache::noop_background_spawner;
+#[cfg(not(windows))]
+use near_cache::{BackgroundJobSpawner, LruFileCache};
 use near_primitives_core::hash::CryptoHash;
+use near_primitives_core::types::ProtocolVersion;
 use parking_lot::Mutex;
-
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
+#[cfg(not(windows))]
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-#[cfg(not(windows))]
-use rand::Rng as _;
-#[cfg(not(windows))]
-use std::io::{Read, Write};
-
-#[cfg(any(feature = "wasmtime_vm", all(feature = "near_vm", target_arch = "x86_64")))]
+#[cfg(feature = "wasmtime_vm")]
 // FIXME(ProtocolSchema): this isn't really part of the protocol schema??
 #[derive(Debug, Clone, BorshSerialize, near_schema_checker_lib::ProtocolSchema)]
 enum ContractCacheKey {
@@ -37,7 +38,7 @@ enum ContractCacheKey {
     },
 }
 
-#[cfg(any(feature = "wasmtime_vm", all(feature = "near_vm", target_arch = "x86_64")))]
+#[cfg(feature = "wasmtime_vm")]
 pub(crate) fn get_contract_cache_key(
     code_hash: CryptoHash,
     config: &Config,
@@ -50,6 +51,23 @@ pub(crate) fn get_contract_cache_key(
         vm_hash,
     };
     CryptoHash::hash_borsh(key)
+}
+
+/// Cache-key signature for `config`, independent of any specific contract.
+/// Hashes the same inputs as [`get_contract_cache_key`] minus `code_hash`,
+/// so two signatures compare equal iff any given contract would land under
+/// the same on-disk cache key under either config.
+///
+/// Use this to compare two configs without enumerating cache-key inputs by
+/// hand — adding a new field to [`ContractCacheKey`] flows through here
+/// automatically.
+#[cfg(feature = "wasmtime_vm")]
+pub fn config_cache_key_signature(config: Arc<Config>) -> CryptoHash {
+    let vm_kind = config.vm_kind;
+    let runtime = vm_kind
+        .runtime(Arc::clone(&config))
+        .unwrap_or_else(|| panic!("the {vm_kind:?} runtime has not been enabled at compile time"));
+    get_contract_cache_key(CryptoHash::default(), &config, runtime.vm_hash())
 }
 
 #[derive(Debug, Clone, PartialEq, BorshDeserialize, BorshSerialize)]
@@ -72,10 +90,30 @@ impl CompiledContract {
     }
 }
 
+/// Contains result of contract compilation with auxiliary data
 #[derive(Debug, Clone, PartialEq, BorshDeserialize, BorshSerialize)]
 pub struct CompiledContractInfo {
     pub wasm_bytes: u64,
     pub compiled: CompiledContract,
+}
+
+impl CompiledContractInfo {
+    /// size [bytes] of the source wasm module
+    pub fn wasm_size(&self) -> u64 {
+        self.wasm_bytes
+    }
+
+    /// Size [bytes] of the compiled module.
+    ///
+    /// In case of compilation error, returns a heuristic minimum weight for the
+    /// error entry in the cache, rather than the raw `CompilationError` struct
+    /// size, which would underestimate heap allocations (e.g. error messages).
+    pub fn compiled_size(&self) -> u64 {
+        match &self.compiled {
+            CompiledContract::CompileModuleError(err) => err.size_bytes_approximate() as u64,
+            CompiledContract::Code(code) => code.len() as u64,
+        }
+    }
 }
 
 /// Cache for compiled modules
@@ -84,7 +122,7 @@ pub trait ContractRuntimeCache: Send + Sync {
     fn memory_cache(&self) -> &AnyCache {
         // This method returns a reference, so we need to store an instance somewhere.
         static ZERO_ANY_CACHE: std::sync::LazyLock<AnyCache> =
-            std::sync::LazyLock::new(|| AnyCache::new(0));
+            std::sync::LazyLock::new(|| AnyCache::new(0, 0));
         &ZERO_ANY_CACHE
     }
     fn put(&self, key: &CryptoHash, value: CompiledContractInfo) -> std::io::Result<()>;
@@ -92,6 +130,13 @@ pub trait ContractRuntimeCache: Send + Sync {
     fn has(&self, key: &CryptoHash) -> std::io::Result<bool> {
         self.get(key).map(|entry| entry.is_some())
     }
+
+    /// Things to be performed on protocol version change. The default is a no-op.
+    fn on_protocol_version_update(&self, _new_protocol_version: ProtocolVersion) {}
+
+    /// Notify the cache that `key` has been touched. The default is a no-op.
+    fn touch(&self, _key: &CryptoHash) {}
+
     /// TESTING ONLY: Clears the cache including in-memory and persistent data (if any).
     ///
     /// This should be used only for testing, since the implementations may not provide
@@ -127,6 +172,14 @@ impl ContractRuntimeCache for Box<dyn ContractRuntimeCache> {
     fn has(&self, key: &CryptoHash) -> std::io::Result<bool> {
         <dyn ContractRuntimeCache>::has(&**self, key)
     }
+
+    fn on_protocol_version_update(&self, new_protocol_version: ProtocolVersion) {
+        <dyn ContractRuntimeCache>::on_protocol_version_update(&**self, new_protocol_version)
+    }
+
+    fn touch(&self, key: &CryptoHash) {
+        <dyn ContractRuntimeCache>::touch(&**self, key)
+    }
 }
 
 impl<C: ContractRuntimeCache> ContractRuntimeCache for &C {
@@ -144,6 +197,14 @@ impl<C: ContractRuntimeCache> ContractRuntimeCache for &C {
 
     fn has(&self, key: &CryptoHash) -> std::io::Result<bool> {
         <C as ContractRuntimeCache>::has(self, key)
+    }
+
+    fn on_protocol_version_update(&self, new_protocol_version: ProtocolVersion) {
+        <C as ContractRuntimeCache>::on_protocol_version_update(self, new_protocol_version)
+    }
+
+    fn touch(&self, key: &CryptoHash) {
+        <C as ContractRuntimeCache>::touch(self, key)
     }
 }
 
@@ -167,16 +228,22 @@ impl ContractRuntimeCache for NoContractRuntimeCache {
 #[derive(Default, Clone)]
 pub struct MockContractRuntimeCache {
     store: Arc<Mutex<HashMap<CryptoHash, CompiledContractInfo>>>,
+    put_count: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl MockContractRuntimeCache {
     pub fn len(&self) -> usize {
         self.store.lock().len()
     }
+
+    pub fn put_count(&self) -> u32 {
+        self.put_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl ContractRuntimeCache for MockContractRuntimeCache {
     fn put(&self, key: &CryptoHash, value: CompiledContractInfo) -> std::io::Result<()> {
+        self.put_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.store.lock().insert(*key, value);
         Ok(())
     }
@@ -206,9 +273,9 @@ impl fmt::Debug for MockContractRuntimeCache {
 /// Clones of this type share the same underlying state and information. The cache is thread safe
 /// and atomic.
 ///
-/// This cache however does not implement any clean-up policies. While it is possible to truncate
-/// a file that has been written to the cache before (`put` an empty buffer), the file will remain
-/// in place until an operator (or somebody else) removes files at their own discretion.
+/// This cache implements a size-bounded, best-effort on-disk eviction policy.
+/// Files are tracked by key and on-disk byte size; LRU victims are unlinked on `put`.
+/// (The in-memory cache is separate and VM-specific.)
 #[cfg(not(windows))]
 #[derive(Clone)]
 pub struct FilesystemContractRuntimeCache {
@@ -217,23 +284,37 @@ pub struct FilesystemContractRuntimeCache {
 
 #[cfg(not(windows))]
 struct FilesystemContractRuntimeCacheState {
-    dir: rustix::fd::OwnedFd,
+    /// The compiled contract files in the cache directory.
+    files: LruFileCache<CryptoHash>,
     any_cache: AnyCache,
     test_temp_dir: Option<tempfile::TempDir>,
 }
 
 #[cfg(not(windows))]
 impl FilesystemContractRuntimeCache {
+    /// Largest accepted value for the on-disk cache size limit
+    pub const MAX_DISK_CACHE_BYTES: u64 = LruFileCache::<CryptoHash>::MAX_BYTES;
+
+    /// `max_disk_cache_bytes` is the maximum total size of compiled-contract files kept on disk
     pub fn new<StorePath, ContractCachePath>(
         home_dir: &std::path::Path,
         store_path: Option<&StorePath>,
         contract_cache_path: &ContractCachePath,
+        max_disk_cache_bytes: u64,
     ) -> std::io::Result<Self>
     where
         StorePath: AsRef<std::path::Path> + ?Sized,
         ContractCachePath: AsRef<std::path::Path> + ?Sized,
     {
-        Self::with_memory_cache(home_dir, store_path, contract_cache_path, 0)
+        Self::with_memory_cache(
+            home_dir,
+            store_path,
+            contract_cache_path,
+            0,
+            None,
+            max_disk_cache_bytes,
+            noop_background_spawner(),
+        )
     }
 
     /// When setting up a cache of compiled contracts, also set-up a `size` element in-memory
@@ -244,16 +325,30 @@ impl FilesystemContractRuntimeCache {
     ///
     /// Note though, that this memory cache is *not* used to additionally cache files from the
     /// filesystem – OS page cache already does that for us transparently.
+    ///
+    /// `max_disk_cache_bytes` maximum total size of compiled-contract files kept on disk
     pub fn with_memory_cache<StorePath, ContractCachePath>(
         home_dir: &std::path::Path,
         store_path: Option<&StorePath>,
         contract_cache_path: &ContractCachePath,
-        memory_cache_size: usize,
+        memcache_expected_item_count: usize,
+        memcache_metrics_identifier: Option<String>,
+        max_disk_cache_bytes: u64,
+        bg_spawner: BackgroundJobSpawner,
     ) -> std::io::Result<Self>
     where
         StorePath: AsRef<std::path::Path> + ?Sized,
         ContractCachePath: AsRef<std::path::Path> + ?Sized,
     {
+        if max_disk_cache_bytes > Self::MAX_DISK_CACHE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "contract_cache_max_size must be at most {} bytes",
+                    Self::MAX_DISK_CACHE_BYTES
+                ),
+            ));
+        }
         let store_path = store_path.map(AsRef::as_ref).unwrap_or_else(|| "data".as_ref());
         let legacy_path: std::path::PathBuf =
             [home_dir, store_path, "contracts".as_ref()].into_iter().collect();
@@ -271,26 +366,60 @@ impl FilesystemContractRuntimeCache {
                 message = "the legacy compiled contract cache path still exists after migration; consider removing it"
             );
         }
-        std::fs::create_dir_all(&path)?;
-        let dir =
-            rustix::fs::open(&path, rustix::fs::OFlags::DIRECTORY, rustix::fs::Mode::empty())?;
+        let files =
+            LruFileCache::open("compiled_contracts", &path, max_disk_cache_bytes, bg_spawner)?;
         tracing::debug!(
             target: "vm",
             path = %path.display(),
             message = "opened a contract executable cache directory"
         );
+
+        // Contract weight multiplier to map the user-provided max items cap to the memory
+        // requirements. Estimated from looking at `data/contract_cache` directory. Results in a
+        // reasonable 4GB max cache memory footprint for the default value of 256 items cap.
+        const AVG_COMPILED_CONTRACT_WEIGHT: u64 = 16 * 1024 * 1024; // 16 MiB
+        // x4 to accommodate for a long tail of smaller contracts / compilation errors and not hit
+        // items cap too often as it is cache memory footprint which is really important to limit.
+        // The constant is chosen somewhat arbitrarily.
+        let expected_cache_item_count = memcache_expected_item_count * 4;
+
+        let any_cache = AnyCache::new(
+            expected_cache_item_count,
+            memcache_expected_item_count as u64 * AVG_COMPILED_CONTRACT_WEIGHT,
+        );
+        #[cfg(feature = "metrics")]
+        let any_cache = if let Some(id) = memcache_metrics_identifier {
+            any_cache.with_metrics_identifier(id)
+        } else {
+            any_cache
+        };
+        #[cfg(not(feature = "metrics"))]
+        debug_assert!(
+            memcache_metrics_identifier.is_none(),
+            "memcache_metrics_identifier is only supported with the `metrics` feature"
+        );
+
         Ok(Self {
             state: Arc::new(FilesystemContractRuntimeCacheState {
-                dir,
-                any_cache: AnyCache::new(memory_cache_size),
+                files,
+                any_cache,
                 test_temp_dir: None,
             }),
         })
     }
 
     pub fn test() -> std::io::Result<Self> {
+        // Tests that don't exercise eviction want no effective limit.
+        Self::test_with_disk_cache_bytes(Self::MAX_DISK_CACHE_BYTES)
+    }
+
+    /// Like [`Self::test`], but with the on-disk eviction limit set explicitly.
+    /// Tests for the eviction feature use this; everything else stays on
+    /// [`Self::test`].
+    pub fn test_with_disk_cache_bytes(max_disk_cache_bytes: u64) -> std::io::Result<Self> {
         let tempdir = tempfile::TempDir::new()?;
-        let mut cache = Self::new(tempdir.path(), None::<&str>, "contract.cache")?;
+        let mut cache =
+            Self::new(tempdir.path(), None::<&str>, "contract.cache", max_disk_cache_bytes)?;
         Arc::get_mut(&mut cache.state).unwrap().test_temp_dir = Some(tempdir);
         Ok(cache)
     }
@@ -307,6 +436,23 @@ const ERROR_TAG: u8 = 0b00001010;
 /// [`ERROR_TAG`].
 #[cfg(not(windows))]
 const CODE_TAG: u8 = 0b10010101;
+
+/// Total bytes [`FilesystemContractRuntimeCache::put`] writes for `value`,
+/// including the trailing tag and the `wasm_bytes` length suffix. Used to
+/// weight the on-disk LRU index.
+#[cfg(not(windows))]
+fn entry_disk_size(value: &CompiledContractInfo) -> u64 {
+    // Trailer `put` appends after the payload: one tag byte ([`CODE_TAG`] or
+    // [`ERROR_TAG`]) plus 8 bytes of little-endian `wasm_bytes`.
+    const PUT_TRAILER_BYTES: u64 = 1 + 8;
+    let payload_bytes = match &value.compiled {
+        CompiledContract::Code(code) => code.len() as u64,
+        CompiledContract::CompileModuleError(err) => borsh::object_length(err)
+            .expect("CompilationError serialization length should be infallible")
+            as u64,
+    };
+    payload_bytes + PUT_TRAILER_BYTES
+}
 
 /// Cache for compiled contracts code in plain filesystem.
 #[cfg(not(windows))]
@@ -327,27 +473,8 @@ impl ContractRuntimeCache for FilesystemContractRuntimeCache {
         fields(key = key.to_string(), value.len = value.compiled.debug_len()),
     )]
     fn put(&self, key: &CryptoHash, value: CompiledContractInfo) -> std::io::Result<()> {
-        const MAX_ATTEMPTS: u32 = 5;
-        use rustix::fs::{Mode, OFlags};
-        let final_filename = key.to_string();
-        let mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP;
-        let flags = OFlags::CREATE | OFlags::TRUNC | OFlags::WRONLY;
-        let mut attempt = 0;
-        let (temp_filename, mut file) = loop {
-            attempt += 1;
-            let mut temporary_filename = final_filename.clone();
-            temporary_filename.push('.');
-            for b in rand::thread_rng().sample_iter(rand::distributions::Alphanumeric).take(8) {
-                temporary_filename.push(b as char);
-            }
-            temporary_filename.push_str(".temp");
-            match rustix::fs::openat(&self.state.dir, &temporary_filename, flags, mode) {
-                Ok(f) => break (temporary_filename, std::fs::File::from(f)),
-                Err(e) if attempt > MAX_ATTEMPTS => return Err(e.into()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        };
+        let weight = entry_disk_size(&value);
+        let mut file = self.state.files.create_file(key)?;
 
         // This section manually "serializes" the data. The cache is quite sensitive to
         // unnecessary overheads and in order to enable things like mmap-based file access, we want
@@ -365,18 +492,7 @@ impl ContractRuntimeCache for FilesystemContractRuntimeCache {
             }
         }
         file.write_all(&value.wasm_bytes.to_le_bytes())?;
-        file.sync_data()?;
-        drop(file);
-        // This is atomic, so there wouldn't be instances where getters see an intermediate state.
-        rustix::fs::renameat(&self.state.dir, temp_filename, &self.state.dir, final_filename)?;
-
-        // NOTE: we do not remove the temporary file in case of failure in many of the
-        // intermediate steps above. This is not considered to be a significant risk: any failure
-        // here will result in the node terminating anyway, so the operator will have to fix the
-        // issue(s) before too many temporary files gather up in the cache.
-        //
-        // (Operators are also somewhat encouraged to occasionally clear up their cache.)
-        Ok(())
+        self.state.files.commit_file(file, weight)
     }
 
     #[tracing::instrument(
@@ -387,23 +503,9 @@ impl ContractRuntimeCache for FilesystemContractRuntimeCache {
         fields(key = key.to_string()),
     )]
     fn get(&self, key: &CryptoHash) -> std::io::Result<Option<CompiledContractInfo>> {
-        use rustix::fs::{Mode, OFlags};
-        let filename = key.to_string();
-        let mode = Mode::empty();
-        let flags = OFlags::RDONLY;
-        let file = rustix::fs::openat(&self.state.dir, &filename, flags, mode);
-        let file = match file {
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(e) => return Err(e.into()),
-            Ok(file) => file,
+        let Some(mut buffer) = self.state.files.read(key)? else {
+            return Ok(None);
         };
-        let stat = rustix::fs::fstat(&file)?;
-        // TODO: explore mmap-ing the file and lending the map to the caller via a closure callback.
-        // This would require some additional refactor work, but would likely help us to reduce the
-        // system call overhead in this area.
-        let mut buffer = Vec::with_capacity(stat.st_size.try_into().unwrap());
-        let mut file = std::fs::File::from(file);
-        file.read_to_end(&mut buffer)?;
         if buffer.len() < 9 {
             // The file turns out to be empty/truncated? Treat as if there's no cached file.
             return Ok(None);
@@ -411,14 +513,14 @@ impl ContractRuntimeCache for FilesystemContractRuntimeCache {
         let wasm_bytes = u64::from_le_bytes(buffer[buffer.len() - 8..].try_into().unwrap());
         let tag = buffer[buffer.len() - 9];
         buffer.truncate(buffer.len() - 9);
-        Ok(match tag {
+        let value = match tag {
             CODE_TAG => {
-                Some(CompiledContractInfo { wasm_bytes, compiled: CompiledContract::Code(buffer) })
+                CompiledContractInfo { wasm_bytes, compiled: CompiledContract::Code(buffer) }
             }
-            ERROR_TAG => Some(CompiledContractInfo {
+            ERROR_TAG => CompiledContractInfo {
                 wasm_bytes,
                 compiled: CompiledContract::CompileModuleError(borsh::from_slice(&buffer)?),
-            }),
+            },
             // File is malformed? For this code, since we're talking about a cache lets just treat
             // it as if there is no cached file as well. The cached file may eventually be
             // overwritten with a valid copy. And since we can compile a new copy, there doesn't
@@ -429,45 +531,33 @@ impl ContractRuntimeCache for FilesystemContractRuntimeCache {
                     message = "cached contract executable was found to be malformed",
                     key = %key
                 );
-                None
+                return Ok(None);
             }
-        })
+        };
+        // Real cache hit: refresh recency so eviction doesn't drop it next.
+        self.touch(key);
+        Ok(Some(value))
     }
 
-    /// Clears the in-memory cache and files in the cache directory.
+    fn has(&self, key: &CryptoHash) -> std::io::Result<bool> {
+        self.state.files.has(key)
+    }
+
+    fn touch(&self, key: &CryptoHash) {
+        self.state.files.touch(key);
+    }
+
+    /// Clears the in-memory cache, the on-disk LRU index, and the files in the
+    /// cache directory.
     ///
     /// The cache must be created using `test` method, otherwise this method will panic.
     #[cfg(feature = "test_features")]
     fn test_only_clear(&self) -> std::io::Result<()> {
-        use rustix::fs::AtFlags;
         let Some(_temp_dir) = &self.state.test_temp_dir else {
             panic!("must be called for testing only");
         };
         self.memory_cache().clear();
-        for entry in rustix::fs::Dir::read_from(&self.state.dir).unwrap() {
-            if let Ok(entry) = entry {
-                let filename_bytes = entry.file_name().to_bytes();
-                if filename_bytes == b"." || filename_bytes == b".." {
-                    continue;
-                } else if !entry.file_type().is_file() {
-                    debug_assert!(
-                        false,
-                        "contract code cache should only contain file items, but found {:?}",
-                        entry.file_name()
-                    );
-                } else {
-                    if let Err(err) =
-                        rustix::fs::unlinkat(&self.state.dir, entry.file_name(), AtFlags::empty())
-                    {
-                        tracing::error!(
-                            file_name = ?entry.file_name(),
-                            err = &err as &dyn std::error::Error,
-                            "failed to remove contract cache file",
-                        );
-                    }
-                }
-            }
-        }
+        self.state.files.clear();
         Ok(())
     }
 }
@@ -478,23 +568,41 @@ type AnyCacheValue = dyn Any + Send;
 ///
 /// Used primarily for storage of artifacts on a per-VM basis.
 pub struct AnyCache {
-    cache: Option<Mutex<lru::LruCache<CryptoHash, Box<AnyCacheValue>>>>,
+    cache: Option<Mutex<LruWeightedCache<CryptoHash, Box<AnyCacheValue>>>>,
+    /// Optional identifier for this cache instance, used as a label when reporting metrics.
+    /// Metrics are only reported when this is set.
+    #[cfg(feature = "metrics")]
+    identifier: Option<String>,
 }
 
 impl AnyCache {
-    fn new(size: usize) -> Self {
+    fn new(max_item_count: usize, max_cache_weight: u64) -> Self {
         Self {
-            cache: if let Some(size) = NonZeroUsize::new(size) {
-                Some(Mutex::new(lru::LruCache::new(size.into())))
+            cache: if let Some(max_item_count) = NonZeroUsize::new(max_item_count) {
+                Some(Mutex::new(LruWeightedCache::new(max_item_count, max_cache_weight)))
             } else {
                 None
             },
+            #[cfg(feature = "metrics")]
+            identifier: None,
         }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[cfg_attr(windows, allow(dead_code))]
+    fn with_metrics_identifier(mut self, identifier: String) -> Self {
+        self.identifier = Some(identifier);
+        self
     }
 
     pub fn clear(&self) {
         if let Some(cache) = &self.cache {
-            cache.lock().clear();
+            let mut cache_guard = cache.lock();
+            cache_guard.clear();
+            #[cfg(feature = "metrics")]
+            if let Some(id) = &self.identifier {
+                crate::metrics::set_compiled_contract_cache_metrics(id, 0, 0);
+            }
         }
     }
 
@@ -522,7 +630,7 @@ impl AnyCache {
     ///     // system.
     ///     match std::fs::read("/this/path/does/not/exist/") {
     ///         Err(e) => Err(e),
-    ///         Ok(bytes) => Ok(Box::new(bytes)) // : Result<Box<dyn Any...>, std::io::Error>
+    ///         Ok(bytes) => Ok((bytes.len() as u64, Box::new(bytes))) // : Result<(u64, Box<dyn std::any::Any + Send>), std::io::Error>
     ///     }
     ///     // If the function above succeeds (returns `Ok`), `Vec<u8>` will end up being stored in
     ///     // the cache.
@@ -543,28 +651,33 @@ impl AnyCache {
     pub fn try_lookup<E, R>(
         &self,
         key: CryptoHash,
-        generate: impl FnOnce() -> Result<Box<AnyCacheValue>, E>,
+        generate: impl FnOnce() -> Result<(u64, Box<AnyCacheValue>), E>,
         with: impl FnOnce(&AnyCacheValue) -> R,
     ) -> Result<R, E> {
         let Some(cache) = &self.cache else {
-            let v = generate()?;
+            let (_, v) = generate()?;
             // NB: The stars and ampersands here are semantics-affecting. e.g. if the star is
             // missing, we end up making an object out of `Box<dyn ...>` rather than using `dyn
             // Any` within the box which is obviously quite wrong.
             return Ok(with(&*v));
         };
         {
-            let mut guard = cache.lock();
-            if let Some(cached_value) = guard.get(&key) {
+            if let Some((_weight, cached_value)) = cache.lock().get(&key) {
                 // Same here.
                 return Ok(with(&**cached_value));
             }
         }
-        let generated = generate()?;
+        let (weight, generated) = generate()?;
         let result = with(&*generated);
-        {
-            let mut guard = cache.lock();
-            guard.put(key, generated);
+        let mut locked = cache.lock();
+        locked.put(key, weight, generated);
+        #[cfg(feature = "metrics")]
+        if let Some(id) = &self.identifier {
+            crate::metrics::set_compiled_contract_cache_metrics(
+                id,
+                locked.len(),
+                locked.current_weight(),
+            );
         }
         Ok(result)
     }
@@ -572,8 +685,7 @@ impl AnyCache {
     /// Checks if the cache contains the key without modifying the cache.
     pub fn contains(&self, key: CryptoHash) -> bool {
         let Some(cache) = &self.cache else { return false };
-        let guard = cache.lock();
-        guard.contains(&key)
+        cache.lock().contains(&key)
     }
 }
 
@@ -584,17 +696,67 @@ pub fn precompile_contract(
     code: &ContractCode,
     config: Arc<Config>,
     cache: Option<&dyn ContractRuntimeCache>,
-) -> Result<Result<ContractPrecompilatonResult, CompilationError>, CacheError> {
+) -> Result<Result<ContractPrecompilatonResult, CompilationError>, VMRunnerError> {
+    precompile_contract_with_priority(code, config, cache, CompilePriority::default())
+}
+
+/// Like [`precompile_contract`], but tags the compilation with the given
+/// [`CompilePriority`] for the out-of-process compiler daemon's worker pool.
+/// [`precompile_contract`] defaults to [`CompilePriority::Critical`].
+pub fn precompile_contract_with_priority(
+    code: &ContractCode,
+    config: Arc<Config>,
+    cache: Option<&dyn ContractRuntimeCache>,
+    priority: CompilePriority,
+) -> Result<Result<ContractPrecompilatonResult, CompilationError>, VMRunnerError> {
     let _span = tracing::debug_span!(target: "vm", "precompile_contract").entered();
     let vm_kind = config.vm_kind;
-    let runtime = vm_kind
+    let mut runtime = vm_kind
         .runtime(Arc::clone(&config))
         .unwrap_or_else(|| panic!("the {vm_kind:?} runtime has not been enabled at compile time"));
+    runtime.set_compile_priority(priority);
     let cache = match cache {
         Some(it) => it,
         None => return Ok(Ok(ContractPrecompilatonResult::CacheNotAvailable)),
     };
     runtime.precompile(code, cache)
+}
+
+/// Like [`precompile_contract`], but returns immediately if another thread is
+/// already compiling the same contract. Intended for opportunistic background
+/// warming on a low-priority pool: if a higher-priority worker (or any other
+/// caller) is already running `compile_and_cache` for this contract's cache
+/// key, this call reports `ContractAlreadyInCache` and lets the in-flight
+/// compiler populate the cache, instead of blocking a warming worker thread
+/// on the per-key compilation lock.
+pub fn try_precompile_contract(
+    code: &ContractCode,
+    config: Arc<Config>,
+    cache: Option<&dyn ContractRuntimeCache>,
+) -> Result<Result<ContractPrecompilatonResult, CompilationError>, VMRunnerError> {
+    try_precompile_contract_with_priority(code, config, cache, CompilePriority::default())
+}
+
+/// Like [`try_precompile_contract`], but tags the compilation with the given
+/// [`CompilePriority`] for the out-of-process compiler daemon's worker pool.
+/// [`try_precompile_contract`] defaults to [`CompilePriority::Critical`].
+pub fn try_precompile_contract_with_priority(
+    code: &ContractCode,
+    config: Arc<Config>,
+    cache: Option<&dyn ContractRuntimeCache>,
+    priority: CompilePriority,
+) -> Result<Result<ContractPrecompilatonResult, CompilationError>, VMRunnerError> {
+    let _span = tracing::debug_span!(target: "vm", "try_precompile_contract").entered();
+    let vm_kind = config.vm_kind;
+    let mut runtime = vm_kind
+        .runtime(Arc::clone(&config))
+        .unwrap_or_else(|| panic!("the {vm_kind:?} runtime has not been enabled at compile time"));
+    runtime.set_compile_priority(priority);
+    let cache = match cache {
+        Some(it) => it,
+        None => return Ok(Ok(ContractPrecompilatonResult::CacheNotAvailable)),
+    };
+    runtime.try_precompile(code, cache)
 }
 
 #[cfg(test)]
@@ -603,7 +765,7 @@ mod tests {
     #[test]
     fn any_cache_empty() {
         struct TestType;
-        let empty = AnyCache::new(0);
+        let empty = AnyCache::new(0, 0);
         let key = CryptoHash::hash_bytes(b"empty");
         cov_mark::check!(any_cache_empty_generate);
         cov_mark::check!(any_cache_empty_with);
@@ -611,7 +773,7 @@ mod tests {
             key,
             || {
                 cov_mark::hit!(any_cache_empty_generate);
-                Ok::<_, ()>(Box::new(TestType))
+                Ok::<_, ()>((0_u64, Box::new(TestType)))
             },
             |v| {
                 cov_mark::hit!(any_cache_empty_with);
@@ -624,8 +786,9 @@ mod tests {
 
     #[test]
     fn any_cache_sized() {
+        const CACHE_ITEM_WEIGHT: u64 = 1;
         struct TestType;
-        let empty = AnyCache::new(1);
+        let empty = AnyCache::new(1, 2 * CACHE_ITEM_WEIGHT);
         let key = CryptoHash::hash_bytes(b"sized");
         cov_mark::check!(any_cache_sized_generate);
         cov_mark::check!(any_cache_sized_with);
@@ -633,7 +796,7 @@ mod tests {
             key,
             || {
                 cov_mark::hit!(any_cache_sized_generate);
-                Ok::<_, ()>(Box::new(TestType))
+                Ok::<_, ()>((CACHE_ITEM_WEIGHT, Box::new(TestType)))
             },
             |v| {
                 cov_mark::hit!(any_cache_sized_with);
@@ -657,8 +820,98 @@ mod tests {
     }
 
     #[test]
+    fn any_cache_item_cap_eviction() {
+        struct TestType(u32);
+        let cache = AnyCache::new(2, 100);
+        let key1 = CryptoHash::hash_bytes(b"item1");
+        let key2 = CryptoHash::hash_bytes(b"item2");
+        let key3 = CryptoHash::hash_bytes(b"item3");
+
+        // Insert first item
+        let result1 = cache.try_lookup(
+            key1,
+            || Ok::<_, ()>((0, Box::new(TestType(1)))),
+            |v| v.downcast_ref::<TestType>().unwrap().0,
+        );
+        assert_eq!(result1.unwrap(), 1);
+        assert!(cache.contains(key1));
+
+        // Insert second item
+        let result2 = cache.try_lookup(
+            key2,
+            || Ok::<_, ()>((0, Box::new(TestType(2)))),
+            |v| v.downcast_ref::<TestType>().unwrap().0,
+        );
+        assert_eq!(result2.unwrap(), 2);
+        assert!(cache.contains(key1));
+        assert!(cache.contains(key2));
+
+        // Insert third item - this should trigger eviction of the least recently used item (key1)
+        let result3 = cache.try_lookup(
+            key3,
+            || Ok::<_, ()>((0, Box::new(TestType(3)))),
+            |v| v.downcast_ref::<TestType>().unwrap().0,
+        );
+        assert_eq!(result3.unwrap(), 3);
+        assert!(!cache.contains(key1), "Least recently used item should have been evicted");
+        assert!(cache.contains(key2));
+        assert!(cache.contains(key3));
+    }
+
+    #[test]
+    fn any_cache_weight_eviction() {
+        const ITEM_WEIGHT: u64 = 100;
+        const MAX_CACHE_WEIGHT: u64 = 250; // Can fit 2 items comfortably
+
+        struct TestType(u32);
+
+        // Create cache that can hold ~2 items based on weight
+        let cache = AnyCache::new(10, MAX_CACHE_WEIGHT);
+
+        let key1 = CryptoHash::hash_bytes(b"item1");
+        let key2 = CryptoHash::hash_bytes(b"item2");
+        let key3 = CryptoHash::hash_bytes(b"item3");
+
+        // Insert first item
+        let result1 = cache.try_lookup(
+            key1,
+            || Ok::<_, ()>((ITEM_WEIGHT, Box::new(TestType(1)))),
+            |v| v.downcast_ref::<TestType>().unwrap().0,
+        );
+        assert_eq!(result1.unwrap(), 1);
+        assert!(cache.contains(key1));
+
+        // Insert second item
+        let result2 = cache.try_lookup(
+            key2,
+            || Ok::<_, ()>((ITEM_WEIGHT, Box::new(TestType(2)))),
+            |v| v.downcast_ref::<TestType>().unwrap().0,
+        );
+        assert_eq!(result2.unwrap(), 2);
+        assert!(cache.contains(key1));
+        assert!(cache.contains(key2));
+
+        // Insert third item - this should trigger eviction of older items
+        // since 3 * ITEM_WEIGHT (300) > MAX_CACHE_WEIGHT (250)
+        let result3 = cache.try_lookup(
+            key3,
+            || Ok::<_, ()>((ITEM_WEIGHT, Box::new(TestType(3)))),
+            |v| v.downcast_ref::<TestType>().unwrap().0,
+        );
+        assert_eq!(result3.unwrap(), 3);
+        assert!(cache.contains(key3));
+
+        // Verify that at least one of the earlier items was evicted
+        let some_evicted = !cache.contains(key1) || !cache.contains(key2);
+        assert!(
+            some_evicted,
+            "Cache should have evicted at least one item when exceeding weight limit"
+        );
+    }
+
+    #[test]
     fn any_cache_errors() {
-        let empty = AnyCache::new(0);
+        let empty = AnyCache::new(0, 0);
         let key = CryptoHash::hash_bytes(b"errors");
         cov_mark::check!(any_cache_errors_generate);
         let result = empty.try_lookup(
@@ -681,6 +934,73 @@ mod tests {
             |_| unreachable!(),
         );
         assert!(matches!(result, Err("mikan")));
+    }
+
+    // example of why we might want to use the weight-aware eviction
+    #[test]
+    fn any_cache_weight_based_eviction() {
+        const MAX_CACHE_WEIGHT: u64 = 19;
+
+        struct TestType(u32);
+
+        let cache = AnyCache::new(10, MAX_CACHE_WEIGHT);
+
+        let key1 = CryptoHash::hash_bytes(b"weight1");
+        let key2 = CryptoHash::hash_bytes(b"weight3");
+        let key3 = CryptoHash::hash_bytes(b"weight5");
+        let key4 = CryptoHash::hash_bytes(b"weight10a");
+        let key5 = CryptoHash::hash_bytes(b"weight10b");
+
+        // Insert item with weight 1
+        cache
+            .try_lookup(
+                key1,
+                || Ok::<_, ()>((1, Box::new(TestType(1)))),
+                |v| v.downcast_ref::<TestType>().unwrap().0,
+            )
+            .unwrap();
+
+        // Insert item with weight 3
+        cache
+            .try_lookup(
+                key2,
+                || Ok::<_, ()>((3, Box::new(TestType(2)))),
+                |v| v.downcast_ref::<TestType>().unwrap().0,
+            )
+            .unwrap();
+
+        // Insert item with weight 5
+        cache
+            .try_lookup(
+                key3,
+                || Ok::<_, ()>((5, Box::new(TestType(3)))),
+                |v| v.downcast_ref::<TestType>().unwrap().0,
+            )
+            .unwrap();
+
+        // Insert item with weight 10 (total would be 19)
+        cache
+            .try_lookup(
+                key4,
+                || Ok::<_, ()>((10, Box::new(TestType(4)))),
+                |v| v.downcast_ref::<TestType>().unwrap().0,
+            )
+            .unwrap();
+
+        cache
+            .try_lookup(
+                key5,
+                || Ok::<_, ()>((10, Box::new(TestType(5)))),
+                |v| v.downcast_ref::<TestType>().unwrap().0,
+            )
+            .unwrap();
+
+        // Only the last inserted item should remain in cache
+        assert!(!cache.contains(key1), "Item 1 should have been evicted");
+        assert!(!cache.contains(key2), "Item 2 should have been evicted");
+        assert!(!cache.contains(key3), "Item 3 should have been evicted");
+        assert!(!cache.contains(key4), "Item 4 should have been evicted");
+        assert!(cache.contains(key5), "Item 5 should be in cache");
     }
 
     #[cfg(feature = "test_features")]
@@ -721,5 +1041,228 @@ mod tests {
 
         // Insert the keys again and assert that the cache can be updated after clear.
         insert_and_assert_keys_exist();
+    }
+
+    // ----- on-disk eviction feature tests -----
+    #[cfg(not(windows))]
+    mod eviction {
+        use super::*;
+
+        const TEST_PAYLOAD_LEN: usize = 100;
+
+        fn make_test_entry(filler: u8) -> CompiledContractInfo {
+            CompiledContractInfo {
+                wasm_bytes: TEST_PAYLOAD_LEN as u64,
+                compiled: CompiledContract::Code(vec![filler; TEST_PAYLOAD_LEN]),
+            }
+        }
+
+        /// Bytes a single test entry occupies in the on-disk index — exactly what
+        /// `put` writes for a `Code(vec![..; TEST_PAYLOAD_LEN])` entry.
+        fn test_entry_weight() -> u64 {
+            entry_disk_size(&make_test_entry(0))
+        }
+
+        fn cache_dir_path(cache: &FilesystemContractRuntimeCache) -> std::path::PathBuf {
+            cache.state.test_temp_dir.as_ref().unwrap().path().join("contract.cache")
+        }
+
+        #[test]
+        fn touch_keeps_hot_key_from_eviction() {
+            // Limit holds exactly 5 entries; the 6th `put` must evict the LRU.
+            let cache =
+                FilesystemContractRuntimeCache::test_with_disk_cache_bytes(5 * test_entry_weight())
+                    .unwrap();
+
+            let target = CryptoHash::hash_bytes(b"target");
+            cache.put(&target, make_test_entry(0xAA)).unwrap();
+
+            // `touch` before each cold put keeps the target MRU, so the LRU drop
+            // falls on the oldest cold key.
+            for i in 0..5 {
+                cache.touch(&target);
+                let cold = CryptoHash::hash_bytes(format!("cold{i}").as_bytes());
+                cache.put(&cold, make_test_entry(0xBB)).unwrap();
+            }
+
+            assert!(cache.has(&target).unwrap(), "target should survive — touch kept it MRU");
+            assert!(
+                !cache.has(&CryptoHash::hash_bytes(b"cold0")).unwrap(),
+                "cold0 (the LRU after the promotions) should have been evicted"
+            );
+        }
+
+        #[test]
+        fn without_touch_oldest_is_evicted() {
+            // Sanity: same workload, no `touch` — the target (oldest) goes.
+            let cache =
+                FilesystemContractRuntimeCache::test_with_disk_cache_bytes(5 * test_entry_weight())
+                    .unwrap();
+
+            let target = CryptoHash::hash_bytes(b"target");
+            cache.put(&target, make_test_entry(0xAA)).unwrap();
+
+            for i in 0..5 {
+                let cold = CryptoHash::hash_bytes(format!("cold{i}").as_bytes());
+                cache.put(&cold, make_test_entry(0xBB)).unwrap();
+            }
+
+            assert!(
+                !cache.has(&target).unwrap(),
+                "target should be evicted: it was LRU without touch protection"
+            );
+            // The most-recent cold survives.
+            assert!(cache.has(&CryptoHash::hash_bytes(b"cold4")).unwrap());
+        }
+
+        #[test]
+        fn eviction_unlinks_file_from_disk() {
+            // Holds exactly 2 entries; the 3rd `put` must unlink the LRU's file.
+            let cache =
+                FilesystemContractRuntimeCache::test_with_disk_cache_bytes(2 * test_entry_weight())
+                    .unwrap();
+            let dir = cache_dir_path(&cache);
+
+            let k1 = CryptoHash::hash_bytes(b"k1");
+            let k2 = CryptoHash::hash_bytes(b"k2");
+            let k3 = CryptoHash::hash_bytes(b"k3");
+            cache.put(&k1, make_test_entry(0x11)).unwrap();
+            cache.put(&k2, make_test_entry(0x22)).unwrap();
+            cache.put(&k3, make_test_entry(0x33)).unwrap();
+
+            assert!(!dir.join(k1.to_string()).exists(), "k1 file must be unlinked");
+            assert!(dir.join(k2.to_string()).exists());
+            assert!(dir.join(k3.to_string()).exists());
+        }
+
+        #[test]
+        fn oversized_replacement_of_tracked_key_is_evicted() {
+            // Budget holds exactly one normal entry, so a larger payload for the
+            // same key is oversized: the entry must be dropped and its file
+            // unlinked, not retained under the stale weight.
+            let cache =
+                FilesystemContractRuntimeCache::test_with_disk_cache_bytes(test_entry_weight())
+                    .unwrap();
+            let dir = cache_dir_path(&cache);
+            let k = CryptoHash::hash_bytes(b"k");
+
+            cache.put(&k, make_test_entry(0x11)).unwrap();
+            assert!(cache.has(&k).unwrap(), "first (fitting) put should be tracked");
+
+            let oversized = CompiledContractInfo {
+                wasm_bytes: 2 * TEST_PAYLOAD_LEN as u64,
+                compiled: CompiledContract::Code(vec![0x22; 2 * TEST_PAYLOAD_LEN]),
+            };
+            cache.put(&k, oversized).unwrap();
+
+            assert!(
+                !dir.join(k.to_string()).exists(),
+                "oversized replacement file must be unlinked, not retained over budget"
+            );
+            assert!(!cache.has(&k).unwrap(), "oversized replacement must not stay tracked");
+        }
+
+        #[test]
+        fn disk_limit_at_or_above_cap_is_a_clean_error() {
+            // A limit the LRU index can't represent must surface as an `Err`, not a
+            // panic, so a bad config doesn't crash the node at startup.
+            let too_big = FilesystemContractRuntimeCache::MAX_DISK_CACHE_BYTES + 1;
+            match FilesystemContractRuntimeCache::test_with_disk_cache_bytes(too_big) {
+                Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput),
+                Ok(_) => panic!("limit above the cap must be rejected"),
+            }
+        }
+
+        #[test]
+        fn oversized_artifact_is_not_left_on_disk() {
+            // A disk budget smaller than a single entry makes every `put`
+            // oversized: `insert` refuses to track it, so `put` must unlink the
+            // file it just wrote rather than leave an untracked artifact on disk,
+            // permanently over the configured bound.
+            let cache = FilesystemContractRuntimeCache::test_with_disk_cache_bytes(1).unwrap();
+            let dir = cache_dir_path(&cache);
+
+            let k = CryptoHash::hash_bytes(b"too_big");
+            cache.put(&k, make_test_entry(0x55)).unwrap();
+
+            assert!(
+                !dir.join(k.to_string()).exists(),
+                "oversized artifact's file must be unlinked, not left on disk"
+            );
+            assert!(!cache.has(&k).unwrap(), "oversized artifact must not be reported as cached");
+        }
+
+        #[test]
+        fn startup_scan_trims_over_limit_oldest_first() {
+            let tempdir = tempfile::TempDir::new().unwrap();
+            let cache_dir = tempdir.path().join("contract.cache");
+            std::fs::create_dir_all(&cache_dir).unwrap();
+
+            // Three equally-sized files; explicit atimes (via `set_times`) make
+            // the test deterministic regardless of the mount's atime mode.
+            let payload = vec![0u8; TEST_PAYLOAD_LEN];
+            let k_old = CryptoHash::hash_bytes(b"old");
+            let k_mid = CryptoHash::hash_bytes(b"mid");
+            let k_new = CryptoHash::hash_bytes(b"new");
+            for k in [&k_old, &k_mid, &k_new] {
+                std::fs::write(cache_dir.join(k.to_string()), &payload).unwrap();
+            }
+            let set_atime = |k: &CryptoHash, secs: u64| {
+                use std::time::{Duration, UNIX_EPOCH};
+                let t = UNIX_EPOCH + Duration::from_secs(secs);
+                let times = std::fs::FileTimes::new().set_accessed(t).set_modified(t);
+                let f = std::fs::File::open(cache_dir.join(k.to_string())).unwrap();
+                f.set_times(times).unwrap();
+            };
+            set_atime(&k_old, 1_000);
+            set_atime(&k_mid, 2_000);
+            set_atime(&k_new, 3_000);
+
+            // Cap holds 2 of these 100-byte files; the oldest must be trimmed.
+            let cache = FilesystemContractRuntimeCache::with_memory_cache(
+                tempdir.path(),
+                None::<&str>,
+                "contract.cache",
+                0,
+                None,
+                2 * TEST_PAYLOAD_LEN as u64,
+                noop_background_spawner(),
+            )
+            .unwrap();
+
+            assert!(!cache_dir.join(k_old.to_string()).exists(), "oldest atime should be trimmed");
+            assert!(cache_dir.join(k_mid.to_string()).exists());
+            assert!(cache_dir.join(k_new.to_string()).exists());
+            // And the survivors should be visible through the cache API.
+            assert!(!cache.has(&k_old).unwrap());
+            assert!(cache.has(&k_mid).unwrap());
+            assert!(cache.has(&k_new).unwrap());
+        }
+
+        #[test]
+        fn self_heals_when_file_externally_removed() {
+            let cache =
+                FilesystemContractRuntimeCache::test_with_disk_cache_bytes(1 << 20).unwrap();
+            let dir = cache_dir_path(&cache);
+
+            let k = CryptoHash::hash_bytes(b"foo");
+            cache.put(&k, make_test_entry(0xAB)).unwrap();
+            assert!(cache.has(&k).unwrap());
+
+            // Operator (or anything else) removes the file out from under us.
+            std::fs::remove_file(dir.join(k.to_string())).unwrap();
+            assert!(cache.get(&k).unwrap().is_none(), "missing file must surface as a miss");
+            assert!(!cache.has(&k).unwrap());
+
+            // Re-`put` rebuilds the file (and refreshes the index).
+            cache.put(&k, make_test_entry(0xCD)).unwrap();
+            let value = cache.get(&k).unwrap().expect("entry must be back");
+            match value.compiled {
+                CompiledContract::Code(bytes) => {
+                    assert_eq!(bytes, vec![0xCD; TEST_PAYLOAD_LEN], "should be the re-put content")
+                }
+                _ => panic!("expected Code"),
+            }
+        }
     }
 }

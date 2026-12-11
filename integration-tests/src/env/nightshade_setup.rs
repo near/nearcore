@@ -1,14 +1,13 @@
+use super::test_env_builder::TestEnvBuilder;
 use near_chain_configs::{DEFAULT_GC_NUM_EPOCHS_TO_KEEP, Genesis};
 use near_epoch_manager::EpochManagerHandle;
 use near_parameters::RuntimeConfigStore;
 use near_store::genesis::initialize_genesis_state;
-use near_store::{Store, TrieConfig};
+use near_store::{StateSnapshotConfig, Store, TrieConfig};
 use near_vm_runner::ContractRuntimeCache;
 use nearcore::NightshadeRuntime;
 use std::path::PathBuf;
 use std::sync::Arc;
-
-use super::test_env_builder::TestEnvBuilder;
 
 pub trait TestEnvNightshadeSetupExt {
     fn nightshade_runtimes(self, genesis: &Genesis) -> Self;
@@ -86,15 +85,17 @@ impl TestEnvNightshadeSetupExt for TestEnvBuilder {
                 let home_dir = home_dir.as_path();
                 initialize_genesis_state(store.clone(), genesis, Some(home_dir));
                 NightshadeRuntime::test_with_trie_config(
-                    home_dir,
                     store,
                     contract_cache,
                     &genesis.config,
                     epoch_manager,
                     Some(runtime_config_store),
                     trie_config,
+                    StateSnapshotConfig::enabled(home_dir.join("data")),
                     DEFAULT_GC_NUM_EPOCHS_TO_KEEP,
                     false,
+                    true,
+                    None,
                 )
             };
         let dummy_runtime_configs =

@@ -1,3 +1,6 @@
+use crate::env::nightshade_setup::TestEnvNightshadeSetupExt;
+use crate::env::test_env::TestEnv;
+use crate::utils::process_blocks::produce_blocks_from_height;
 use assert_matches::assert_matches;
 use aurora_engine_transactions::EthTransactionKind;
 use aurora_engine_transactions::eip_2930::Transaction2930;
@@ -8,28 +11,23 @@ use near_client::ProcessTxResponse;
 use near_crypto::{InMemorySigner, KeyType, PublicKey, SecretKey, Signer};
 use near_primitives::account::id::AccountIdRef;
 use near_primitives::account::{AccessKeyPermission, FunctionCallPermission};
+use near_primitives::action::GlobalContractDeployMode;
 use near_primitives::errors::{InvalidAccessKeyError, InvalidTxError};
 use near_primitives::test_utils::{create_user_test_signer, eth_implicit_test_account};
 use near_primitives::transaction::{
-    Action, AddKeyAction, DeployContractAction, FunctionCallAction, SignedTransaction,
-    TransferAction,
+    Action, AddKeyAction, DeployContractAction, SignedTransaction, TransferAction,
 };
 use near_primitives::types::{Balance, Gas};
 use near_primitives::utils::derive_eth_implicit_account_id;
 use near_primitives::views::{
     FinalExecutionStatus, QueryRequest, QueryResponse, QueryResponseKind,
 };
-use near_primitives_core::{account::AccessKey, types::BlockHeight};
+use near_primitives_core::{account::AccessKey, hash::hash, types::BlockHeight};
+use near_runtime::ZERO_BALANCE_ACCOUNT_STORAGE_LIMIT;
+use near_runtime::config::total_prepaid_gas;
 use near_store::ShardUId;
-use near_vm_runner::ContractCode;
-use near_wallet_contract::{wallet_contract, wallet_contract_magic_bytes};
-use node_runtime::ZERO_BALANCE_ACCOUNT_STORAGE_LIMIT;
-use node_runtime::config::total_prepaid_gas;
+use near_test_contracts::wallet_contract::legacy_localnet;
 use testlib::runtime_utils::{alice_account, bob_account};
-
-use crate::env::nightshade_setup::TestEnvNightshadeSetupExt;
-use crate::env::test_env::TestEnv;
-use crate::utils::process_blocks::produce_blocks_from_height;
 
 /// Try to process tx in the next blocks, check that tx and all generated receipts succeed.
 /// Return height of the next block.
@@ -42,7 +40,7 @@ fn check_tx_processing(
     let tx_hash = tx.get_hash();
     assert_eq!(env.rpc_handlers[0].process_tx(tx, false, false), ProcessTxResponse::ValidTx);
     let next_height = produce_blocks_from_height(env, blocks_number, height);
-    let final_outcome = env.clients[0].chain.get_final_transaction_result(&tx_hash).unwrap();
+    let final_outcome = env.get_final_transaction_result(&tx_hash).unwrap();
     println!("{final_outcome:?}");
     assert_matches!(final_outcome.status, FinalExecutionStatus::SuccessValue(_));
     next_height
@@ -92,7 +90,6 @@ fn test_eth_implicit_account_creation() {
     let genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     let mut env = TestEnv::builder(&genesis.config).nightshade_runtimes(&genesis).build();
     let genesis_block = env.clients[0].chain.get_block_by_height(0).unwrap();
-    let chain_id = &genesis.config.chain_id;
 
     let signer = InMemorySigner::test_signer(&"test0".parse().unwrap());
     let eth_implicit_account_id = eth_implicit_test_account();
@@ -114,41 +111,24 @@ fn test_eth_implicit_account_creation() {
         env.produce_block(0, i);
     }
 
-    let magic_bytes = wallet_contract_magic_bytes(chain_id);
-
     // Verify the ETH-implicit account has zero balance and appropriate code hash.
     // Check that the account storage fits within zero balance account limit.
-    let request = QueryRequest::ViewAccount { account_id: eth_implicit_account_id.clone() };
+    let request = QueryRequest::ViewAccount { account_id: eth_implicit_account_id };
     match view_request(&env, request).kind {
         QueryResponseKind::ViewAccount(view) => {
             assert!(view.amount.is_zero());
-            assert_eq!(view.code_hash, *magic_bytes.hash());
+            assert_eq!(view.global_contract_hash, Some(hash(legacy_localnet())));
             assert!(view.storage_usage <= ZERO_BALANCE_ACCOUNT_STORAGE_LIMIT)
-        }
-        _ => panic!("wrong query response"),
-    }
-
-    // Verify that contract code deployed to the ETH-implicit account is near[wallet contract hash].
-    let request = QueryRequest::ViewCode { account_id: eth_implicit_account_id };
-    match view_request(&env, request).kind {
-        QueryResponseKind::ViewCode(view) => {
-            let contract_code = ContractCode::new(view.code, None);
-            assert_eq!(contract_code.hash(), magic_bytes.hash());
-            assert_eq!(contract_code.code(), magic_bytes.code());
         }
         _ => panic!("wrong query response"),
     }
 }
 
-/// Test that transactions from ETH-implicit accounts are rejected.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_transaction_from_eth_implicit_account_fail() {
     let genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     let mut env = TestEnv::builder(&genesis.config).nightshade_runtimes(&genesis).build();
     let genesis_block = env.clients[0].chain.get_block_by_height(0).unwrap();
-    let chain_id = &genesis.config.chain_id;
     let deposit_for_account_creation = Balance::from_near(1);
     let mut height = 1;
     let blocks_number = 5;
@@ -174,7 +154,7 @@ fn test_transaction_from_eth_implicit_account_fail() {
     let block = env.clients[0].chain.get_block_by_height(height - 1).unwrap();
 
     // Try to send money from ETH-implicit account using `(block_height - 1) * 1e6` as a nonce.
-    // That would be a good nonce for any access key, but the transaction should fail nonetheless because there is no access key.
+    // That nonce is above the nonce of any access key created below `block_height`, but the transaction should fail nonetheless because there is no access key.
     let nonce = (height - 1) * AccessKey::ACCESS_KEY_NONCE_RANGE_MULTIPLIER;
     let send_money_from_eth_implicit_account_tx = SignedTransaction::send_money(
         nonce,
@@ -217,15 +197,13 @@ fn test_transaction_from_eth_implicit_account_fail() {
             access_key: AccessKey::full_access(),
         }))],
         *block.hash(),
-        0,
     );
     let response =
         env.rpc_handlers[0].process_tx(add_access_key_to_eth_implicit_account_tx, false, false);
     assert_eq!(response, expected_tx_error);
 
     // Try to deploy the Wallet Contract again to the ETH-implicit account. Should fail because there is no access key.
-    let magic_bytes = wallet_contract_magic_bytes(&chain_id);
-    let wallet_contract_code = wallet_contract(*magic_bytes.hash()).unwrap().code().to_vec();
+    let wallet_contract_code = legacy_localnet().to_vec();
     let add_access_key_to_eth_implicit_account_tx = SignedTransaction::from_actions(
         nonce,
         eth_implicit_account_id.clone(),
@@ -233,7 +211,6 @@ fn test_transaction_from_eth_implicit_account_fail() {
         &eth_implicit_account_signer,
         vec![Action::DeployContract(DeployContractAction { code: wallet_contract_code })],
         *block.hash(),
-        0,
     );
     let response =
         env.rpc_handlers[0].process_tx(add_access_key_to_eth_implicit_account_tx, false, false);
@@ -257,6 +234,18 @@ fn test_wallet_contract_interaction() {
     // Bob will receive a $NEAR transfer from the eth implicit account
     let receiver = bob_account();
 
+    // Deploy the wallet contract as a global contract for ETH implicit accounts.
+    let wallet_code = legacy_localnet();
+    let deploy_tx = SignedTransaction::deploy_global_contract(
+        1,
+        relayer.clone(),
+        wallet_code.to_vec(),
+        &relayer_signer.signer,
+        *genesis_block.hash(),
+        GlobalContractDeployMode::CodeHash,
+    );
+    height = check_tx_processing(&mut env, deploy_tx, height, blocks_number);
+
     // Generate an eth implicit account for the user
     let secret_key = SecretKey::from_seed(KeyType::SECP256K1, "test");
     let public_key = secret_key.public_key();
@@ -268,14 +257,14 @@ fn test_wallet_contract_interaction() {
     let deposit_for_account_creation = Balance::from_near(1);
     let actions = vec![Action::Transfer(TransferAction { deposit: deposit_for_account_creation })];
     let block_hash = *genesis_block.hash();
+    let nonce = 2;
     let signed_transaction = SignedTransaction::from_actions(
-        1,
+        nonce,
         relayer.clone(),
         eth_implicit_account.clone(),
         &relayer_signer.signer.clone().into(),
         actions,
         block_hash,
-        0,
     );
     height = check_tx_processing(&mut env, signed_transaction, height, blocks_number);
 
@@ -397,12 +386,7 @@ pub fn create_rlp_execute_tx(
     .into_bytes();
 
     // Construct Near transaction to `rlp_execute` method
-    let actions = vec![Action::FunctionCall(Box::new(FunctionCallAction {
-        method_name: "rlp_execute".into(),
-        args,
-        gas: Gas::from_teragas(300),
-        deposit: Balance::ZERO,
-    }))];
+    let actions = vec![Action::function_call("rlp_execute", args, Gas::from_teragas(300))];
     let nonce = view_nonce(env, near_signer.account_id, near_signer.signer.public_key()) + 1;
     let block_hash = *env.clients[0].chain.get_head_block().unwrap().hash();
     SignedTransaction::from_actions(
@@ -412,7 +396,6 @@ pub fn create_rlp_execute_tx(
         &near_signer.signer.clone(),
         actions,
         block_hash,
-        0,
     )
 }
 
@@ -432,6 +415,11 @@ fn abi_encode(target: String, action: Action) -> Vec<u8> {
             let (public_key_kind, public_key) = match add_key.public_key {
                 PublicKey::ED25519(key) => (0, key.as_ref().to_vec()),
                 PublicKey::SECP256K1(key) => (1, key.as_ref().to_vec()),
+                // ETH-style wallet contracts cover ed25519/secp256k1 only;
+                // ML-DSA-65 access keys do not flow through this path.
+                PublicKey::MLDSA65(_) => {
+                    panic!("test fed an ML-DSA-65 pubkey into the ETH wallet contract ABI path")
+                }
             };
             let nonce = add_key.access_key.nonce;
             let (is_full_access, is_limited_allowance, allowance, receiver_id, method_names) =
@@ -446,6 +434,9 @@ fn abi_encode(target: String, action: Action) -> Vec<u8> {
                         permission.receiver_id,
                         permission.method_names,
                     ),
+                    // TODO(gas-keys): do we need to support GasKey permissions here?
+                    AccessKeyPermission::GasKeyFullAccess(_) => unimplemented!(),
+                    AccessKeyPermission::GasKeyFunctionCall(_, _) => unimplemented!(),
                 };
             // cspell:ignore ethabi
             let tokens = &[

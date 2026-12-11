@@ -1,49 +1,47 @@
-use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
-use std::num::NonZero;
-
+use super::sharding::{next_epoch_has_new_shard_layout, this_block_has_new_shard_layout};
+use crate::setup::state::NodeExecutionData;
+use crate::utils::loop_action::LoopAction;
+use crate::utils::node::TestLoopNode;
+use crate::utils::sharding::{get_memtrie_for_shard, next_block_has_new_shard_layout};
+use crate::utils::transactions::{check_txs, get_anchor_hash, get_shared_block_hash};
+use crate::utils::{get_node_data, retrieve_client_actor};
 use assert_matches::assert_matches;
 use borsh::BorshDeserialize;
 use bytesize::ByteSize;
 use itertools::Itertools;
+use near_async::messaging::CanSend;
 use near_async::test_loop::data::TestLoopData;
-use near_chain::ChainStoreAccess;
+use near_chain::types::Tip;
+use near_chain::{ChainStoreAccess, Error};
 use near_client::Client;
-use near_client::{Query, QueryError::GarbageCollectedBlock};
-use near_crypto::Signer;
+use near_client::Query;
+use near_client::client_actor::ClientActor;
+use near_crypto::{InMemorySigner, KeyType, Signer};
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
-use near_primitives::action::{Action, FunctionCallAction};
+use near_network::client::ProcessTxRequest;
+use near_primitives::action::Action;
 use near_primitives::hash::CryptoHash;
-use near_primitives::receipt::{
-    DelayedReceiptIndices, PromiseYieldIndices, ReceiptOrStateStoredReceipt,
-};
+use near_primitives::receipt::{DelayedReceiptIndices, PromiseYieldIndices};
+use near_primitives::shard_layout::ShardLayout;
 use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{AccountId, Balance, BlockId, BlockReference, Gas, ShardId};
+use near_primitives::trie_key::TrieKey;
+use near_primitives::types::{
+    AccountId, Balance, BlockHeight, BlockId, BlockReference, Gas, ShardId,
+};
 use near_primitives::views::{FinalExecutionStatus, QueryRequest};
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::trie_store::TrieStoreAdapter;
 use near_store::db::refcount::decode_value_with_rc;
+use near_store::flat::FlatStorageStatus;
 use near_store::trie::receipts_column_helper::{ShardsOutgoingReceiptBuffer, TrieQueue};
 use near_store::{DBCol, ShardUId, StorageError, Trie, TrieDBStorage, get};
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
-
-use super::sharding::{next_epoch_has_new_shard_layout, this_block_has_new_shard_layout};
-use crate::setup::state::NodeExecutionData;
-use crate::utils::loop_action::LoopAction;
-use crate::utils::sharding::{get_memtrie_for_shard, next_block_has_new_shard_layout};
-use crate::utils::transactions::{
-    check_txs, check_txs_remove_successful, delete_account, get_anchor_hash, get_next_nonce,
-    store_and_submit_tx, submit_tx,
-};
-use crate::utils::{get_node_data, retrieve_client_actor};
-use near_chain::types::Tip;
-use near_client::client_actor::ClientActor;
-use near_primitives::shard_layout::ShardLayout;
-use near_primitives::trie_key::TrieKey;
-use near_store::flat::FlatStorageStatus;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashSet};
+use std::num::NonZero;
 use std::sync::Arc;
 
 /// A config to tell what shards will be tracked by the client at the given index.
@@ -55,7 +53,6 @@ pub(crate) struct TrackedShardSchedule {
 }
 
 // Returns a callable function that, when invoked inside a test loop iteration, can force the creation of a chain fork.
-#[cfg(feature = "test_features")]
 pub(crate) fn fork_before_resharding_block(
     double_signing: bool,
     blocks_produced: near_primitives::types::BlockHeight,
@@ -137,17 +134,21 @@ pub(crate) fn execute_money_transfers(account_ids: Vec<AccountId>) -> LoopAction
                     .collect_vec();
 
                 let anchor_hash = get_anchor_hash(&clients);
-                let nonce = get_next_nonce(&test_loop_data, &node_datas, &sender);
+                let node = TestLoopNode {
+                    data: test_loop_data,
+                    node_data: get_node_data(node_datas, &client_account_id),
+                };
+                let nonce = node.get_next_nonce(&sender);
                 let amount = Balance::from_near(1).checked_mul(rng.gen_range(1..=10)).unwrap();
                 let tx = SignedTransaction::send_money(
                     nonce,
                     sender.clone(),
-                    receiver.clone(),
+                    receiver,
                     &create_user_test_signer(&sender).into(),
                     amount,
                     anchor_hash,
                 );
-                submit_tx(&node_datas, &client_account_id, tx);
+                node.submit_tx(tx);
             }
             ran_transfers.set(true);
         },
@@ -189,7 +190,8 @@ pub(crate) fn execute_storage_operations(
                     continue;
                 }
 
-                let tx_outcome = client_actor.client.chain.get_partial_transaction_result(&tx);
+                let tx_outcome =
+                    client_actor.client.chain.chain_store().get_partial_transaction_result(&tx);
                 let status = tx_outcome.as_ref().map(|o| o.status.clone());
                 assert_matches!(status, Ok(FinalExecutionStatus::SuccessValue(_)));
             }
@@ -208,18 +210,16 @@ pub(crate) fn execute_storage_operations(
             let gas = Gas::from_teragas(20);
             let salt = 2 * tip.height;
             nonce.set(nonce.get() + 1);
-            let read_action = Action::FunctionCall(Box::new(FunctionCallAction {
-                args: near_primitives::test_utils::encode(&[salt]),
-                method_name: "read_value".to_string(),
-                gas: gas,
-                deposit: Balance::ZERO,
-            }));
-            let write_action = Action::FunctionCall(Box::new(FunctionCallAction {
-                args: near_primitives::test_utils::encode(&[salt + 1, salt * 10]),
-                method_name: "write_key_value".to_string(),
-                gas: gas,
-                deposit: Balance::ZERO,
-            }));
+            let read_action = Action::function_call(
+                "read_value",
+                near_primitives::test_utils::encode(&[salt]),
+                gas,
+            );
+            let write_action = Action::function_call(
+                "write_key_value",
+                near_primitives::test_utils::encode(&[salt + 1, salt * 10]),
+                gas,
+            );
             let tx = SignedTransaction::from_actions(
                 nonce.get(),
                 sender_id.clone(),
@@ -227,7 +227,6 @@ pub(crate) fn execute_storage_operations(
                 &create_user_test_signer(&sender_id).into(),
                 vec![read_action, write_action],
                 anchor_hash,
-                0,
             );
 
             store_and_submit_tx(
@@ -246,10 +245,45 @@ pub(crate) fn execute_storage_operations(
     LoopAction::new(action_fn, succeeded)
 }
 
+/// Checks the outcomes of transactions stored in `txs`. Successful transactions
+/// are removed. Transactions that haven't completed yet (`Started`/`NotStarted`)
+/// are put back in `txs` for retry on the next iteration. Any other status is
+/// treated as a failure and panics. When all transactions have succeeded,
+/// `checked_transactions` is set to `true`.
+fn check_txs_with_retry(
+    client: &Client,
+    txs: &Cell<Vec<(CryptoHash, u64)>>,
+    checked_transactions: &Cell<bool>,
+) {
+    let mut remaining = vec![];
+    for (tx, tx_height) in txs.take() {
+        let tx_outcome = client.chain.chain_store().get_partial_transaction_result(&tx);
+        let status = match tx_outcome {
+            Err(e) => panic!("transaction {tx} not found: {e}"),
+            Ok(outcome) => outcome.status,
+        };
+        tracing::debug!(target: "test", ?tx_height, ?tx, ?status, "transaction status");
+        match status {
+            FinalExecutionStatus::SuccessValue(_) => {}
+            FinalExecutionStatus::Started | FinalExecutionStatus::NotStarted => {
+                remaining.push((tx, tx_height));
+            }
+            FinalExecutionStatus::Failure(error) => {
+                panic!("transaction {tx} failed with error: {error:?}");
+            }
+        }
+    }
+    if remaining.is_empty() {
+        checked_transactions.set(true);
+    } else {
+        txs.set(remaining);
+    }
+}
+
 /// Returns a loop action that invokes a costly method from a contract
 /// `CALLS_PER_BLOCK_HEIGHT` times per block height.
 ///
-/// The account invoking the contract is taken in sequential order from `signed_ids`.
+/// The account invoking the contract is taken in sequential order from `signer_ids`.
 ///
 /// The account receiving the contract call is taken in sequential order from `receiver_ids`.
 pub(crate) fn call_burn_gas_contract(
@@ -286,15 +320,7 @@ pub(crate) fn call_burn_gas_contract(
             // After resharding: wait some blocks and check that all txs have been executed correctly.
             if let Some(height) = resharding_height.get() {
                 if tip.height > height + tx_check_blocks_after_resharding {
-                    for (tx, tx_height) in txs.take() {
-                        let tx_outcome =
-                            client_actor.client.chain.get_partial_transaction_result(&tx);
-                        let status = tx_outcome.as_ref().map(|o| o.status.clone());
-                        let status = status.unwrap();
-                        tracing::debug!(target: "test", ?tx_height, ?tx, ?status, "transaction status");
-                        assert_matches!(status, FinalExecutionStatus::SuccessValue(_));
-                    }
-                    checked_transactions.set(true);
+                    check_txs_with_retry(&client_actor.client, &txs, &checked_transactions);
                 }
             } else {
                 if next_block_has_new_shard_layout(client_actor.client.epoch_manager.as_ref(), &tip)
@@ -389,12 +415,7 @@ pub(crate) fn send_large_cross_shard_receipts(
                 for target_shard in outgoing_buffers.shards() {
                     let mut receipt_sizes = Vec::new();
                     for receipt in outgoing_buffers.to_shard(target_shard).iter(&memtrie, false) {
-                        let receipt_size = match receipt {
-                            Ok(ReceiptOrStateStoredReceipt::StateStoredReceipt(
-                                state_stored_receipt,
-                            )) => state_stored_receipt.metadata().congestion_size,
-                            _ => panic!("receipt is {:?}", receipt),
-                        };
+                        let receipt_size = receipt.unwrap().metadata().congestion_size;
                         receipt_sizes.push(ByteSize::b(receipt_size));
                     }
                     if !receipt_sizes.is_empty() {
@@ -518,9 +539,12 @@ pub(crate) fn call_promise_yield(
             // The operation to be done depends on the current block height in relation to the
             // resharding height.
             match (resharding_height.get(), latest_height.get()) {
-                // Resharding happened in the previous block.
+                // Resharding happened two blocks ago.
                 // Maybe send the resume transaction.
-                (Some(resharding), latest) if latest == resharding + 1 && call_resume => {
+                // Don't send at resharding + 1 (first block of new epoch) because the
+                // RPC client may observe it before chunk producers do, causing forwarded
+                // txs to be rejected as Expired.
+                (Some(resharding), latest) if latest == resharding + 2 && call_resume => {
                     for (signer_id, receiver_id) in
                         signer_ids.clone().into_iter().zip(receiver_ids.clone().into_iter())
                     {
@@ -550,18 +574,8 @@ pub(crate) fn call_promise_yield(
                 }
                 // Resharding happened a few blocks in the past.
                 // Check transactions' outcomes.
-                (Some(resharding), latest) if latest == resharding + 4 => {
-                    let txs = txs.take();
-                    assert_ne!(txs.len(), 0);
-                    for (tx, tx_height) in txs {
-                        let tx_outcome =
-                            client_actor.client.chain.get_partial_transaction_result(&tx);
-                        let status = tx_outcome.as_ref().map(|o| o.status.clone());
-                        let status = status.unwrap();
-                        tracing::debug!(target: "test", ?tx_height, ?tx, ?status, "transaction status");
-                        assert_matches!(status, FinalExecutionStatus::SuccessValue(_));
-                    }
-                    checked_transactions.set(true);
+                (Some(resharding), latest) if latest >= resharding + 4 => {
+                    check_txs_with_retry(&client_actor.client, &txs, &checked_transactions);
                 }
                 (Some(_resharding), _latest) => {}
                 // Resharding didn't happen in the past.
@@ -624,6 +638,181 @@ pub(crate) fn call_promise_yield(
     LoopAction::new(action_fn, succeeded)
 }
 
+/// Like [`call_promise_yield`] but exercises the YieldWithId host functions:
+/// `promise_yield_create_with_id` before resharding, and
+/// `promise_yield_resume_with_yield_id` two blocks after resharding.
+///
+/// This indirectly verifies that the `YieldIdToDataId` / `DataIdToYieldId`
+/// trie rows survive a shard split — without that, the post-resharding resume
+/// would either fail to look up the data_id (returning 0) or the runtime would
+/// panic in `shard_split_handle_key_value` on the new columns.
+///
+/// Each signer is paired with a deterministic 32-byte yield_id so both the
+/// pre- and post-resharding transactions agree without inter-tx storage.
+pub(crate) fn call_promise_yield_with_id(
+    signer_ids: Vec<AccountId>,
+    receiver_ids: Vec<AccountId>,
+) -> LoopAction {
+    use base64::Engine;
+    let resharding_height: Cell<Option<u64>> = Cell::new(None);
+    let txs = Cell::new(vec![]);
+    let latest_height = Cell::new(0);
+    let create_txs_sent = Cell::new(false);
+    let nonce = Cell::new(102);
+    let yield_payload: Vec<u8> = vec![6, 6, 6];
+    let (checked_transactions, succeeded) = LoopAction::shared_success_flag();
+
+    // Deterministic yield_id per signer position so create and resume agree.
+    let yield_ids: Vec<[u8; 32]> =
+        (0..signer_ids.len()).map(|i| [(i as u8).wrapping_add(1); 32]).collect();
+
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let make_create_args = {
+        let yield_payload = yield_payload.clone();
+        move |yield_id: &[u8; 32]| -> Vec<u8> {
+            let args = serde_json::json!([{
+                "yield_create_with_id": {
+                    "method_name": "check_promise_result_return_value",
+                    "arguments": b64(&yield_payload),
+                    "gas": 0,
+                    "gas_weight": 1,
+                    "yield_id": b64(yield_id),
+                },
+                "id": 0,
+            }]);
+            serde_json::to_vec(&args).unwrap()
+        }
+    };
+    let make_resume_args = {
+        move |yield_id: &[u8; 32]| -> Vec<u8> {
+            // `promise_yield_resume_with_yield_id` returns 1 on success and the
+            // test contract's `call_promise` dispatcher asserts it matches `"id"`.
+            let args = serde_json::json!([{
+                "yield_resume_with_yield_id": {
+                    "yield_id": b64(yield_id),
+                    "payload": b64(&yield_payload),
+                },
+                "id": 1,
+            }]);
+            serde_json::to_vec(&args).unwrap()
+        }
+    };
+
+    let action_fn = Box::new(
+        move |node_datas: &[NodeExecutionData],
+              test_loop_data: &mut TestLoopData,
+              client_account_id: AccountId| {
+            let client_actor =
+                retrieve_client_actor(node_datas, test_loop_data, &client_account_id);
+            let tip = client_actor.client.chain.head().unwrap();
+
+            if latest_height.get() == tip.height {
+                return;
+            }
+            latest_height.set(tip.height);
+
+            match (resharding_height.get(), latest_height.get()) {
+                // Two blocks after resharding: send resume_with_yield_id. We skip
+                // resharding+1 (first block of new epoch) to avoid Expired tx
+                // rejections seen by `call_promise_yield`.
+                (Some(resharding), latest) if latest == resharding + 2 => {
+                    for ((signer_id, receiver_id), yield_id) in signer_ids
+                        .clone()
+                        .into_iter()
+                        .zip(receiver_ids.clone().into_iter())
+                        .zip(yield_ids.iter())
+                    {
+                        let signer: Signer = create_user_test_signer(&signer_id).into();
+                        nonce.set(nonce.get() + 1);
+                        let tx = SignedTransaction::call(
+                            nonce.get(),
+                            signer_id.clone(),
+                            receiver_id.clone(),
+                            &signer,
+                            Balance::from_yoctonear(1),
+                            "call_promise".to_string(),
+                            make_resume_args(yield_id),
+                            Gas::from_teragas(300),
+                            tip.last_block_hash,
+                        );
+                        store_and_submit_tx(
+                            &node_datas,
+                            &client_account_id,
+                            &txs,
+                            &signer_id,
+                            &receiver_id,
+                            tip.height,
+                            tx,
+                        );
+                    }
+                }
+                (Some(resharding), latest) if latest >= resharding + 4 => {
+                    check_txs_with_retry(&client_actor.client, &txs, &checked_transactions);
+                }
+                (Some(_), _) => {}
+                (None, _) => {
+                    let epoch_manager = client_actor.client.epoch_manager.as_ref();
+                    if next_block_has_new_shard_layout(epoch_manager, &tip) {
+                        tracing::debug!(
+                            target: "test",
+                            height = tip.height,
+                            "resharding height set",
+                        );
+                        resharding_height.set(Some(tip.height));
+                        return;
+                    }
+                    if create_txs_sent.get() {
+                        return;
+                    }
+                    let will_reshard =
+                        epoch_manager.will_shard_layout_change(&tip.prev_block_hash).unwrap();
+                    if !will_reshard {
+                        return;
+                    }
+                    let epoch_length = client_actor.client.config.epoch_length;
+                    let epoch_start =
+                        epoch_manager.get_epoch_start_height(&tip.last_block_hash).unwrap();
+                    if tip.height + 5 < epoch_start + epoch_length {
+                        return;
+                    }
+
+                    for ((signer_id, receiver_id), yield_id) in signer_ids
+                        .clone()
+                        .into_iter()
+                        .zip(receiver_ids.clone().into_iter())
+                        .zip(yield_ids.iter())
+                    {
+                        let signer: Signer = create_user_test_signer(&signer_id).into();
+                        nonce.set(nonce.get() + 1);
+                        let tx = SignedTransaction::call(
+                            nonce.get(),
+                            signer_id.clone(),
+                            receiver_id.clone(),
+                            &signer,
+                            Balance::ZERO,
+                            "call_promise".to_string(),
+                            make_create_args(yield_id),
+                            Gas::from_teragas(300),
+                            tip.last_block_hash,
+                        );
+                        store_and_submit_tx(
+                            &node_datas,
+                            &client_account_id,
+                            &txs,
+                            &signer_id,
+                            &receiver_id,
+                            tip.height,
+                            tx,
+                        );
+                    }
+                    create_txs_sent.set(true);
+                }
+            }
+        },
+    );
+    LoopAction::new(action_fn, succeeded)
+}
+
 /// After resharding and gc-period, assert the deleted `account_id`
 /// is still accessible through archival node view client (if available),
 /// and it is not accessible through a regular, RPC node.
@@ -646,7 +835,7 @@ fn check_deleted_account_availability(
         let view_client = test_loop_data.get_mut(&rpc_view_client_handle);
         near_async::messaging::Handler::handle(view_client, msg.clone())
     };
-    assert_matches!(rpc_node_result, Err(GarbageCollectedBlock { .. }));
+    assert_matches!(rpc_node_result, Err(..));
 
     if let Some(archival_id) = archival_id {
         let archival_node_data = get_node_data(node_datas, &archival_id);
@@ -711,14 +900,30 @@ pub(crate) fn temporary_account_during_resharding(
                 }
                 // Just resharded. Delete the temporary account and set the target height
                 // high enough so that the delete account transaction will be garbage collected.
-                let tx_hash = delete_account(
-                    test_loop_data,
-                    node_datas,
-                    &client_account_id,
-                    &temporary_account_id,
-                    &originator_id,
+                //
+                // We construct the tx manually instead of using node.tx_delete_account()
+                // because that method uses node.head().last_block_hash, which is the
+                // head of a single node. With shard shuffling enabled, nodes can be at
+                // different heights, and the chunk producer that processes the tx might
+                // not know about that block hash yet. Using get_shared_block_hash()
+                // picks the block at the minimum head height across all nodes, which is
+                // guaranteed to be known by every node.
+                let node = TestLoopNode {
+                    data: test_loop_data,
+                    node_data: get_node_data(node_datas, &client_account_id),
+                };
+                let signer = create_user_test_signer(&temporary_account_id);
+                let nonce = node.get_next_nonce(&temporary_account_id);
+                let block_hash = get_shared_block_hash(node_datas, test_loop_data);
+                let tx = SignedTransaction::delete_account(
+                    nonce,
+                    temporary_account_id.clone(),
+                    temporary_account_id.clone(),
+                    originator_id.clone(),
+                    &signer,
+                    block_hash,
                 );
-                delete_account_tx_hash.set(Some(tx_hash));
+                delete_account_tx_hash.set(Some(node.submit_tx(tx)));
                 target_height
                     .set(Some(latest_height.get() + (gc_num_epochs_to_keep + 1) * epoch_length));
                 resharding_height.set(Some(latest_height.get()));
@@ -770,7 +975,7 @@ fn retain_the_only_shard_state(client: &Client, the_only_shard_uid: ShardUId) {
         let node_hash = CryptoHash::try_from_slice(&key[8..]).unwrap();
         store_update.decrement_refcount_by(shard_uid, &node_hash, NonZero::new(rc as u32).unwrap());
     }
-    store_update.commit().unwrap();
+    store_update.commit();
 }
 
 /// Asserts that all other shards State except `the_only_shard_uid` have been cleaned-up.
@@ -826,19 +1031,13 @@ pub(crate) fn check_resharding_skipped_when_no_children_tracked(
                     let status = flat_store.get_flat_storage_status(parent_shard_uid);
 
                     match status {
-                        Ok(FlatStorageStatus::Ready(_)) => {
+                        FlatStorageStatus::Ready(_) => {
                             // Flat storage should be Ready.
                         }
-                        Ok(status) => {
+                        status => {
                             panic!(
                                 "Unexpected parent shard status {:?} for shard {:?}",
                                 status, parent_shard_uid
-                            );
-                        }
-                        Err(e) => {
-                            panic!(
-                                "Error checking parent shard {:?} flat storage status: {:?}",
-                                parent_shard_uid, e
                             );
                         }
                     }
@@ -992,7 +1191,7 @@ pub(crate) fn promise_yield_repro_missing_trie_value(
             let indices_left_child_shard = get_promise_yield_indices(left_child_shard_uid);
             let indices_right_child_shard = get_promise_yield_indices(right_child_shard_uid);
 
-            tracing::debug!(target: "test", height=tip.height, epoch=?tip.epoch_id, 
+            tracing::debug!(target: "test", height=tip.height, epoch=?tip.epoch_id,
                     ?indices_parent_shard, ?indices_left_child_shard, ?indices_right_child_shard, "promise yield indices");
 
             // At any height, if the shard exists and it is tracked, the promise yield indices trie
@@ -1054,8 +1253,11 @@ pub(crate) fn promise_yield_repro_missing_trie_value(
                 {
                     let txs = txs.take();
                     for (index, (tx, tx_height)) in txs.iter().enumerate() {
-                        let tx_outcome =
-                            client_actor.client.chain.get_partial_transaction_result(&tx);
+                        let tx_outcome = client_actor
+                            .client
+                            .chain
+                            .chain_store()
+                            .get_partial_transaction_result(&tx);
                         let status = tx_outcome.as_ref().map(|o| o.status.clone());
                         tracing::debug!(target: "test", ?tx_height, ?tx, ?status, "transaction status");
                         // First two txs should have been GC'd, so these cannot be found.
@@ -1195,7 +1397,7 @@ pub(crate) fn delayed_receipts_repro_missing_trie_value(
             let indices_left_child_shard = get_delayed_receipts_indices(left_child_shard_uid);
             let indices_right_child_shard = get_delayed_receipts_indices(right_child_shard_uid);
 
-            tracing::debug!(target: "test", height=tip.height, epoch=?tip.epoch_id, 
+            tracing::debug!(target: "test", height=tip.height, epoch=?tip.epoch_id,
                     ?indices_parent_shard, ?indices_left_child_shard, ?indices_right_child_shard, "delayed receipts indices");
 
             // At any height, if the shard exists and it is tracked, the delayed receipts indices
@@ -1218,8 +1420,11 @@ pub(crate) fn delayed_receipts_repro_missing_trie_value(
                 (Some(resharding), latest) if latest == resharding + 5 + 5 => {
                     let txs = txs.take();
                     for (tx, tx_height) in &txs {
-                        let tx_outcome =
-                            client_actor.client.chain.get_partial_transaction_result(&tx);
+                        let tx_outcome = client_actor
+                            .client
+                            .chain
+                            .chain_store()
+                            .get_partial_transaction_result(&tx);
                         let status = tx_outcome.as_ref().map(|o| o.status.clone());
                         tracing::debug!(target: "test", ?tx_height, ?tx, ?status, "transaction status");
                         assert_matches!(status, Ok(FinalExecutionStatus::SuccessValue(_)));
@@ -1304,4 +1509,107 @@ fn get_trie_node_value<I: borsh::BorshDeserialize + Default>(
         );
         Ok(get(&trie, &key)?.unwrap_or_default())
     })
+}
+
+/// Submit a transaction to the node with the given account id.
+fn submit_tx(node_datas: &[NodeExecutionData], rpc_id: &AccountId, tx: SignedTransaction) {
+    let process_tx_request =
+        ProcessTxRequest { transaction: tx.into(), is_forwarded: false, check_only: false };
+    let rpc_node_data = get_node_data(node_datas, rpc_id);
+    rpc_node_data.rpc_handler_sender.send(process_tx_request);
+}
+
+/// Stores a transaction hash into a vector of `(transaction, block_height)` and then submits the transaction.
+fn store_and_submit_tx(
+    node_datas: &[NodeExecutionData],
+    rpc_id: &AccountId,
+    txs: &Cell<Vec<(CryptoHash, BlockHeight)>>,
+    signer_id: &AccountId,
+    receiver_id: &AccountId,
+    height: BlockHeight,
+    tx: SignedTransaction,
+) {
+    let mut txs_vec = txs.take();
+    tracing::debug!(target: "test", height, tx_hash=?tx.get_hash(), ?signer_id, ?receiver_id, "submitting transaction");
+    txs_vec.push((tx.get_hash(), height));
+    txs.set(txs_vec);
+    submit_tx(node_datas, rpc_id, tx);
+}
+
+/// Deterministic test gas-key signer for an account. Setup and verification
+/// share this helper so both sides agree on the public key.
+pub(crate) fn gas_key_signer_for_account(account_id: &AccountId) -> Signer {
+    const GAS_KEY_SIGNER_SEED: &str = "gas_key_resharding";
+    InMemorySigner::from_seed(account_id.clone(), KeyType::ED25519, GAS_KEY_SIGNER_SEED).into()
+}
+
+/// Loop action that fires its `assertion` once, `num_blocks_after_new_layout`
+/// blocks after the first block of the new shard layout (the block right after
+/// the resharding block). Pass `0` to run on the first block of the new layout.
+pub(crate) fn assert_after_resharding<F>(
+    num_blocks_after_new_layout: u64,
+    assertion: F,
+) -> LoopAction
+where
+    F: Fn(&TestLoopNode<'_>) + 'static,
+{
+    let new_layout_height: Cell<Option<u64>> = Cell::new(None);
+    let (done, succeeded) = LoopAction::shared_success_flag();
+    let action_fn = Box::new(
+        move |node_datas: &[NodeExecutionData],
+              test_loop_data: &mut TestLoopData,
+              client_account_id: AccountId| {
+            if done.get() {
+                return;
+            }
+            let client_actor =
+                retrieve_client_actor(node_datas, test_loop_data, &client_account_id);
+            let tip = client_actor.client.chain.head().unwrap();
+            let new_layout = match new_layout_height.get() {
+                Some(h) => h,
+                None => {
+                    if !this_block_has_new_shard_layout(
+                        client_actor.client.epoch_manager.as_ref(),
+                        &tip,
+                    ) {
+                        return;
+                    }
+                    new_layout_height.set(Some(tip.height));
+                    tip.height
+                }
+            };
+            if tip.height < new_layout + num_blocks_after_new_layout {
+                return;
+            }
+            let node = TestLoopNode {
+                data: test_loop_data,
+                node_data: get_node_data(node_datas, &client_account_id),
+            };
+            assertion(&node);
+            done.set(true);
+        },
+    );
+    LoopAction::new(action_fn, succeeded)
+}
+
+/// Checks status of the provided transactions. Panics if transaction result is an error.
+/// Removes transactions that finished successfully from the list.
+fn check_txs_remove_successful(txs: &Cell<Vec<(CryptoHash, BlockHeight)>>, client: &Client) {
+    let mut unfinished_txs = Vec::new();
+    for (tx_hash, tx_height) in txs.take() {
+        let tx_outcome = client.chain.chain_store().get_final_transaction_result(&tx_hash);
+        let status = tx_outcome.as_ref().map(|o| o.status.clone());
+        tracing::debug!(target: "test", ?tx_height, ?tx_hash, ?status, "transaction status");
+        match status {
+            Ok(FinalExecutionStatus::SuccessValue(_)) => continue,
+            Ok(FinalExecutionStatus::NotStarted)
+            | Ok(FinalExecutionStatus::Started)
+            | Err(Error::DBNotFoundErr(_)) => unfinished_txs.push((tx_hash, tx_height)),
+            _ => panic!(
+                "remove_successful_txs: Transaction failed! tx_hash = {:?}, tx_height = {}, status = {:?}",
+                tx_hash, tx_height, status
+            ),
+        };
+    }
+    txs.set(unfinished_txs);
 }

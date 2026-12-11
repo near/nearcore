@@ -1,8 +1,8 @@
+use crate::shutdown::SignalHandler;
 use anyhow::Context;
-use std::path::PathBuf;
-
 use near_primitives::types::BlockHeight;
 use near_primitives::views::AccessKeyPermissionView;
+use std::path::PathBuf;
 
 #[derive(clap::Parser)]
 pub struct MirrorCommand {
@@ -44,6 +44,13 @@ struct RunCmd {
     /// whatever's currently stored in --source-home
     #[clap(long)]
     online_source: bool,
+    /// Stream the source chain out of a cloud archive bucket. --source-home is then a
+    /// cloud archive reader home (a config.json with cloud_archival.location and
+    /// cloud_archival.reader), whose store the mirror fills from the bucket when it is
+    /// empty and keeps extending while it runs. No state is copied, so the access key
+    /// lookups for extra transactions fall back to the default extra key
+    #[clap(long, conflicts_with = "online_source")]
+    source_cloud_archive: bool,
     /// If provided, we will stop after sending transactions coming from
     /// this height in the source chain
     #[clap(long)]
@@ -72,15 +79,25 @@ impl RunCmd {
             None
         };
 
-        run_async(crate::run(
+        let signal_handler = SignalHandler::install();
+        let result = run_async(crate::run(
             self.source_home,
             self.target_home,
             self.mirror_db_path,
             secret,
             self.stop_height,
             self.online_source,
+            self.source_cloud_archive,
             self.config_path,
-        ))
+            signal_handler.shutdown_token(),
+        ));
+        signal_handler.mark_run_finished();
+        // run() aborts spawned tasks, awaits them, and calls actor_system.stop(). By the time we
+        // get here the tokio runtime is dropped and all Arc<DB> refs should be gone. Wait for RocksDB
+        // background threads to finish flushing; signal_handler makes sure the
+        // process still responds to SIGTERM if this ever hangs.
+        near_store::db::RocksDB::block_until_all_instances_are_dropped();
+        result
     }
 }
 
@@ -231,12 +248,12 @@ impl ShowKeysCmd {
             }
         };
         for key in &keys {
-            if let Some(k) = &key.original_key {
-                println!("original pub key: {}", k);
+            if let Some(k) = &key.original_handle {
+                println!("original handle: {}", k);
             }
             println!(
                 "mapped secret key: {}\nmapped public key: {}",
-                &key.mapped_key,
+                key.mapped_key,
                 key.mapped_key.public_key()
             );
             if let Some(a) = &key.permission {
@@ -249,7 +266,7 @@ impl ShowKeysCmd {
             println!(
                 "{} account probably has an extra full access key added:\nmapped secret key: {}\npublic key: {}",
                 if keys.is_empty() { "If it exists, this" } else { "This" },
-                &extra_key,
+                extra_key,
                 extra_key.public_key(),
             );
         }

@@ -1,32 +1,29 @@
 #[cfg(unix)]
 use anyhow::Context;
-use near_amend_genesis::AmendGenesisCommand;
 use near_async::ActorSystem;
 use near_chain_configs::{GenesisValidationMode, TrackedShardsConfig};
 use near_client::ConfigUpdater;
+use near_client::client_actor::ShutdownReason;
+use near_cloud_archive_tool::CloudArchiveCommand;
 use near_cold_store_tool::ColdStoreCommand;
 use near_config_utils::DownloadConfigType;
 use near_database_tool::commands::DatabaseCommand;
-use near_dump_test_contract::DumpTestContractCommand;
 use near_dyn_configs::{UpdatableConfigLoader, UpdatableConfigLoaderError, UpdatableConfigs};
 use near_flat_storage::commands::FlatStorageCommand;
 use near_fork_network::cli::ForkNetworkCommand;
 use near_jsonrpc_primitives::types::light_client::RpcLightClientExecutionProofResponse;
 use near_mirror::MirrorCommand;
-use near_network::tcp;
 use near_o11y::tracing_subscriber::EnvFilter;
 use near_o11y::{
     BuildEnvFilterError, EnvFilterBuilder, default_subscriber,
     default_subscriber_with_opentelemetry,
 };
 use near_ping::PingCommand;
-use near_primitives::epoch_manager::EpochConfigStore;
 use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::compute_root_from_path;
 use near_primitives::types::{Gas, NumSeats, NumShards, ProtocolVersion, ShardId};
 use near_replay_archive_tool::ReplayArchiveCommand;
-use near_state_parts::cli::StatePartsCommand;
-use near_state_parts_dump_check::cli::StatePartsDumpCheckCommand;
+use near_replay_tool::ReplayCommand;
 use near_state_viewer::StateViewerSubCommand;
 use near_store::db::RocksDB;
 use near_store::{Mode, ShardUId};
@@ -36,10 +33,27 @@ use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::Receiver;
+#[cfg(feature = "dump-test-contract")]
+use {
+    near_dump_test_contract::DumpTestContractCommand, near_network::tcp,
+    near_primitives::epoch_manager::EpochConfigStore,
+};
+
+/// Marker file written inside the hot store directory to signal that the data
+/// directory should be wiped on the next startup for epoch sync re-bootstrap.
+const EPOCH_SYNC_DATA_RESET_MARKER_FILE_NAME: &str = ".EPOCH_SYNC_DATA_RESET";
+
+/// Signal received by the shutdown handler.
+#[derive(Debug)]
+enum ShutdownSignal {
+    OsSignal(String),
+    ClientShutdown(ShutdownReason),
+}
 
 /// NEAR Protocol Node
 #[derive(clap::Parser)]
@@ -56,12 +70,18 @@ impl NeardCmd {
     pub(super) fn parse_and_run() -> anyhow::Result<()> {
         let neard_cmd: Self = clap::Parser::parse();
 
-        // Enable logging of the current thread.
-        let _subscriber_guard = default_subscriber(
+        let subscriber = default_subscriber(
             make_env_filter(neard_cmd.opts.verbose_target())?,
             &neard_cmd.opts.o11y,
-        )
-        .local();
+        );
+        // Most commands log from this thread alone, and `run` and `fork-network` install a
+        // global subscriber of their own, which a global one here would make panic. The
+        // cloud archive reader logs from its actor, RPC and read-ahead threads too.
+        let _subscriber_guard = if matches!(neard_cmd.subcmd, NeardSubCommand::CloudArchive(_)) {
+            subscriber.global()
+        } else {
+            subscriber.local()
+        };
 
         tracing::info!(
             target: "neard",
@@ -70,20 +90,6 @@ impl NeardCmd {
             commit = crate::NEARD_COMMIT,
             latest_protocol = near_primitives::version::PROTOCOL_VERSION
         );
-
-        #[cfg(feature = "test_features")]
-        {
-            tracing::error!(
-                "this is a node compiled with adversarial behaviors, do not use in production"
-            );
-            if std::env::var("ADVERSARY_CONSENT").unwrap_or_default() != "1" {
-                tracing::error!(
-                    "to run a node with adversarial behavior enabled give your consent by setting an environment variable:"
-                );
-                tracing::error!("ADVERSARY_CONSENT=1");
-                std::process::exit(1);
-            }
-        }
 
         let home_dir = neard_cmd.opts.home.clone();
         let genesis_validation = if neard_cmd.opts.unsafe_fast_startup {
@@ -116,14 +122,11 @@ impl NeardCmd {
             NeardSubCommand::Mirror(cmd) => {
                 cmd.run()?;
             }
-            NeardSubCommand::AmendGenesis(cmd) => {
-                cmd.run()?;
+            NeardSubCommand::CloudArchive(cmd) => {
+                cmd.run(&home_dir, genesis_validation, crate::neard_version())?;
             }
             NeardSubCommand::ColdStore(cmd) => {
                 cmd.run(&home_dir, genesis_validation)?;
-            }
-            NeardSubCommand::StateParts(cmd) => {
-                cmd.run()?;
             }
             NeardSubCommand::FlatStorage(cmd) => {
                 cmd.run(&home_dir, genesis_validation)?;
@@ -145,15 +148,17 @@ impl NeardCmd {
                     &neard_cmd.opts.o11y,
                 )?;
             }
-            NeardSubCommand::StatePartsDumpCheck(cmd) => {
-                cmd.run()?;
-            }
             NeardSubCommand::ReplayArchive(cmd) => {
                 cmd.run(&home_dir, genesis_validation)?;
             }
+            NeardSubCommand::Replay(cmd) => {
+                cmd.run(&home_dir, genesis_validation)?;
+            }
+            #[cfg(feature = "dump-test-contract")]
             NeardSubCommand::DumpTestContracts(cmd) => {
                 cmd.run()?;
             }
+            #[cfg(feature = "dump-test-contract")]
             NeardSubCommand::DumpEpochConfigs(cmd) => {
                 cmd.run(&home_dir)?;
             }
@@ -226,22 +231,20 @@ pub(super) enum NeardSubCommand {
     #[clap(alias = "verify_proof")]
     VerifyProof(VerifyProofSubCommand),
 
-    /// Connects to a NEAR node and sends ping messages to the accounts it sends
-    /// us after the handshake is completed, printing stats to stdout.
+    /// Connects to a NEAR node and sends ping messages to it, printing stats to
+    /// stdout.
     Ping(PingCommand),
 
     /// Mirror transactions from a source chain to a test chain with state forked
     /// from it, reproducing traffic and state as closely as possible.
     Mirror(MirrorCommand),
 
-    /// Amend a genesis/records file created by `dump-state`.
-    AmendGenesis(AmendGenesisCommand),
+    /// Cloud archive reader tools.
+    #[clap(name = "cloud-archive")]
+    CloudArchive(CloudArchiveCommand),
 
     /// Testing tool for cold storage
     ColdStore(ColdStoreCommand),
-
-    /// Connects to a NEAR node and sends state parts requests after the handshake is completed.
-    StateParts(StatePartsCommand),
 
     /// Flat storage related tooling.
     FlatStorage(FlatStorageCommand),
@@ -258,15 +261,17 @@ pub(super) enum NeardSubCommand {
     /// Resets the network into a forked network at the given block height and state.
     ForkNetwork(ForkNetworkCommand),
 
-    /// Check completeness of dumped state parts of an epoch
-    StatePartsDumpCheck(StatePartsDumpCheckCommand),
-
     /// Replays the blocks in the chain from an archival node.
     ReplayArchive(ReplayArchiveCommand),
 
+    /// Replay chunks from a database snapshot and verify results.
+    Replay(ReplayCommand),
+
+    #[cfg(feature = "dump-test-contract")]
     /// Placeholder for test contracts subcommand
     DumpTestContracts(DumpTestContractCommand),
 
+    #[cfg(feature = "dump-test-contract")]
     /// Dump hard-coded epoch configs into JSON files
     DumpEpochConfigs(DumpEpochConfigsCommand),
 }
@@ -337,22 +342,15 @@ pub(super) struct InitCmd {
     /// from genesis configuration will be taken.
     #[clap(long)]
     max_gas_burnt_view: Option<Gas>,
-    /// Specify the cloud bucket to use for state sync.
-    #[clap(long)]
-    state_sync_bucket: Option<String>,
 }
 
 /// Warns if unsupported build of the executable is used on mainnet or testnet.
 ///
-/// Verifies that when running on mainnet or testnet chain a neard binary built
-/// with `make release` command is used.  That Makefile targets enable
-/// optimization options which aren’t enabled when building with different
-/// methods and is the only officially supported method of building the binary
-/// to run in production.
+/// Warns when running a debug or nightly build on mainnet or testnet.
 ///
 /// The detection is done by checking that `NEAR_RELEASE_BUILD` environment
-/// variable was set to `release` during compilation (which is what Makefile
-/// sets) and that the `nightly` feature is not enabled.
+/// variable was set to `release` during compilation (set by build.rs for
+/// release profile builds) and that the `nightly` feature is not enabled.
 fn check_release_build(chain: &str) {
     let is_release_build =
         option_env!("NEAR_RELEASE_BUILD") == Some("release") && !cfg!(feature = "nightly");
@@ -362,16 +360,31 @@ fn check_release_build(chain: &str) {
         tracing::warn!(
             target: "neard",
             %chain,
-            "running a neard executable which wasn't built with `make release` command isn't supported"
+            concat!(
+                "running a debug or nightly neard build on this chain is not recommended, ",
+                "consider recompiling with `cargo build -p neard --release`",
+            ),
         );
-        tracing::warn!(
-            target: "neard",
-            %chain,
-            "note that `cargo build --release` builds lack optimizations which may be needed to run properly"
+    }
+}
+
+/// Panics when attempting to run a mainnet or testnet validator on an
+/// unsupported CPU architecture.
+///
+/// x86_64 is currently the only supported platform for mainnet or testnet
+/// validators. Running a validator on any other architecture (e.g. aarch64/ARM)
+/// risks diverging from the rest of the network, so we refuse to start rather
+/// than risk producing invalid blocks.
+fn check_validator_arch(chain: &str, is_validator: bool) {
+    if !cfg!(target_arch = "x86_64")
+        && is_validator
+        && [near_primitives::chains::MAINNET, near_primitives::chains::TESTNET].contains(&chain)
+    {
+        panic!(
+            "running a {chain} validator on the {} architecture is not supported; \
+             validators must run on x86_64",
+            std::env::consts::ARCH
         );
-        tracing::warn!(
-            target: "neard",
-            "consider recompiling the binary using `make release` command");
     }
 }
 
@@ -408,7 +421,6 @@ impl InitCmd {
             self.download_config_url.as_deref(),
             self.boot_nodes.as_deref(),
             self.max_gas_burnt_view,
-            self.state_sync_bucket.as_deref(),
         )
         .context("Failed to initialize configs")
     }
@@ -475,6 +487,10 @@ impl RunCmd {
             .unwrap_or_else(|e| panic!("Error loading config: {:#}", e));
 
         check_release_build(&near_config.client_config.chain_id);
+        check_validator_arch(
+            &near_config.client_config.chain_id,
+            near_config.validator_signer.get().is_some(),
+        );
         check_kernel_params();
 
         // Set current version in client config.
@@ -509,11 +525,11 @@ impl RunCmd {
             near_config.rpc_config = None;
         } else {
             if let Some(rpc_addr) = self.rpc_addr {
-                near_config.rpc_config.get_or_insert(Default::default()).addr =
+                near_config.rpc_config.get_or_insert_with(Default::default).addr =
                     tcp::ListenerAddr::new(rpc_addr.parse().unwrap());
             }
             if let Some(rpc_prometheus_addr) = self.rpc_prometheus_addr {
-                near_config.rpc_config.get_or_insert(Default::default()).prometheus_addr =
+                near_config.rpc_config.get_or_insert_with(Default::default).prometheus_addr =
                     Some(rpc_prometheus_addr);
             }
         }
@@ -541,7 +557,14 @@ impl RunCmd {
             }
         }
 
-        let (tx_crash, mut rx_crash) = broadcast::channel::<()>(16);
+        // Resolve the hot store path from config (before config is moved).
+        let hot_store_path = home_dir
+            .join(near_config.config.store.path.as_deref().unwrap_or_else(|| Path::new("data")));
+
+        // Check for epoch sync data reset marker from a previous run.
+        check_epoch_sync_data_reset_marker(&hot_store_path, near_config.client_config.archive);
+
+        let (tx_crash, mut rx_crash) = broadcast::channel::<ShutdownReason>(16);
         let (tx_config_update, rx_config_update) =
             broadcast::channel::<Result<UpdatableConfigs, Arc<UpdatableConfigLoaderError>>>(16);
         let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
@@ -568,60 +591,152 @@ impl RunCmd {
                 UpdatableConfigLoader::new(updatable_configs.clone(), tx_config_update);
             let config_updater = ConfigUpdater::new(rx_config_update);
 
+            let actor_system = ActorSystem::new();
+            let start_result = nearcore::start_with_config_and_synchronization(
+                home_dir,
+                near_config,
+                actor_system.clone(),
+                Some(tx_crash),
+                Some(config_updater),
+            )
+            .await;
+            if let Err(err) = &start_result {
+                if err.is::<nearcore::MissingAdversaryConsentError>() {
+                    tracing::error!(target: "neard", %err, "refusing to start the node");
+                    process::exit(1);
+                }
+            }
             let nearcore::NearNode { cold_store_loop_handle, resharding_handle, .. } =
-                nearcore::start_with_config_and_synchronization(
-                    home_dir,
-                    near_config,
-                    ActorSystem::new(),
-                    Some(tx_crash),
-                    Some(config_updater),
-                )
-                .await
-                .expect("start_with_config");
+                start_result.expect("start_with_config");
 
             let sig = loop {
                 let sig = wait_for_interrupt_signal(home_dir, &mut rx_crash).await;
-                if sig == "SIGHUP" {
-                    let maybe_updatable_configs =
-                        nearcore::dyn_config::read_updatable_configs(home_dir);
-                    updatable_config_loader.reload(maybe_updatable_configs);
-                } else {
-                    break sig;
+                match &sig {
+                    ShutdownSignal::OsSignal(s) if s == "SIGHUP" => {
+                        let maybe_updatable_configs =
+                            nearcore::dyn_config::read_updatable_configs(home_dir);
+                        updatable_config_loader.reload(maybe_updatable_configs);
+                    }
+                    _ => break sig,
                 }
             };
-            tracing::warn!(target: "neard", %sig, "stopping, this may take a few minutes");
+
+            // Write marker if this is an epoch sync data reset shutdown.
+            let needs_restart =
+                matches!(&sig, ShutdownSignal::ClientShutdown(ShutdownReason::EpochSyncDataReset));
+            if needs_restart {
+                write_epoch_sync_data_reset_marker(&hot_store_path);
+            }
+
+            tracing::warn!(target: "neard", ?sig, "stopping, this may take a few minutes");
             if let Some(handle) = cold_store_loop_handle {
                 handle.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             resharding_handle.0.stop();
-            near_async::shutdown_all_actors();
+            actor_system.stop();
             // Disable the subscriber to properly shutdown the tracer.
             near_o11y::reload(Some("error"), None, Some("off"), None).unwrap();
+
+            // Re-exec after shutting down actors. We skip RocksDB shutdown since
+            // the data directory will be wiped on the next startup anyway.
+            if needs_restart {
+                exec_restart();
+            }
         });
         tracing::info!(target: "neard", "waiting for rocksdb to gracefully shutdown");
         RocksDB::block_until_all_instances_are_dropped();
     }
 }
 
+/// Checks for the epoch sync data reset marker and deletes the data directory if found.
+/// Archival nodes skip deletion to prevent accidental data loss.
+fn check_epoch_sync_data_reset_marker(hot_store_path: &Path, is_archival: bool) {
+    let marker_path = hot_store_path.join(EPOCH_SYNC_DATA_RESET_MARKER_FILE_NAME);
+    if !marker_path.exists() {
+        return;
+    }
+    if is_archival {
+        tracing::warn!(target: "neard", "epoch sync data reset marker found but node is archival, ignoring");
+    } else {
+        tracing::info!(target: "neard", ?hot_store_path, "epoch sync data reset marker found, deleting data directory");
+        std::fs::remove_dir_all(hot_store_path)
+            .expect("failed to delete data directory for epoch sync reset");
+    }
+}
+
+/// Writes the epoch sync data reset marker file inside the hot store directory.
+/// On next startup, this marker signals that the data directory should be wiped.
+fn write_epoch_sync_data_reset_marker(hot_store_path: &Path) {
+    let marker_path = hot_store_path.join(EPOCH_SYNC_DATA_RESET_MARKER_FILE_NAME);
+    // Ensure the data directory exists (it should, since we're running).
+    std::fs::create_dir_all(hot_store_path)
+        .expect("failed to create data directory for reset marker");
+    std::fs::write(&marker_path, b"").expect("failed to write epoch sync reset marker");
+    // Fsync the marker file and the parent directory to ensure the directory
+    // entry is durably persisted (fsync on the file alone is not sufficient
+    // on all filesystems).
+    std::fs::File::open(&marker_path)
+        .and_then(|f| f.sync_all())
+        .expect("failed to fsync reset marker file");
+    std::fs::File::open(hot_store_path)
+        .and_then(|d| d.sync_all())
+        .expect("failed to fsync hot store directory");
+    tracing::info!(target: "neard", ?marker_path, "epoch sync data reset marker written");
+}
+
+/// On non-unix platforms, exec is not available.
 #[cfg(not(unix))]
-async fn wait_for_interrupt_signal(_home_dir: &Path, mut _rx_crash: &Receiver<()>) -> &str {
+fn exec_restart() {
+    tracing::warn!(
+        target: "neard",
+        "automatic restart after epoch sync data reset is not supported on this platform, \
+         please restart manually"
+    );
+}
+
+/// Re-execs the current process with the same arguments.
+/// On success, this function never returns (the process image is replaced).
+#[cfg(unix)]
+fn exec_restart() {
+    use std::env::{args_os, current_exe};
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    let binary = current_exe().expect("failed to determine current executable path");
+    let args: Vec<_> = args_os().skip(1).collect();
+
+    tracing::info!(target: "neard", ?binary, ?args, "restarting process after epoch sync data reset");
+
+    // exec() replaces the process image. If it returns, it failed.
+    let err = Command::new(&binary).args(&args).exec();
+    panic!("failed to exec {:?}: {}", binary, err);
+}
+
+#[cfg(not(unix))]
+async fn wait_for_interrupt_signal(
+    _home_dir: &Path,
+    mut _rx_crash: &Receiver<ShutdownReason>,
+) -> ShutdownSignal {
     // TODO(#6372): Support graceful shutdown on windows.
     tokio::signal::ctrl_c().await.unwrap();
-    "Ctrl+C"
+    ShutdownSignal::OsSignal("Ctrl+C".to_string())
 }
 
 #[cfg(unix)]
-async fn wait_for_interrupt_signal(_home_dir: &Path, rx_crash: &mut Receiver<()>) -> &'static str {
+async fn wait_for_interrupt_signal(
+    _home_dir: &Path,
+    rx_crash: &mut Receiver<ShutdownReason>,
+) -> ShutdownSignal {
     use tokio::signal::unix::{SignalKind, signal};
     let mut sigint = signal(SignalKind::interrupt()).unwrap();
     let mut sigterm = signal(SignalKind::terminate()).unwrap();
     let mut sighup = signal(SignalKind::hangup()).unwrap();
 
     tokio::select! {
-         _ = sigint.recv()  => "SIGINT",
-         _ = sigterm.recv() => "SIGTERM",
-         _ = sighup.recv() => "SIGHUP",
-         _ = rx_crash.recv() => "ClientActor died",
+         _ = sigint.recv()  => ShutdownSignal::OsSignal("SIGINT".to_string()),
+         _ = sigterm.recv() => ShutdownSignal::OsSignal("SIGTERM".to_string()),
+         _ = sighup.recv() => ShutdownSignal::OsSignal("SIGHUP".to_string()),
+         Ok(reason) = rx_crash.recv() => ShutdownSignal::ClientShutdown(reason),
     }
 }
 
@@ -836,6 +951,7 @@ pub(super) struct DumpEpochConfigsCommand {
     output_dir: Option<PathBuf>,
 }
 
+#[cfg(feature = "dump-test-contract")]
 impl DumpEpochConfigsCommand {
     pub fn run(self, home_dir: &Path) -> anyhow::Result<()> {
         let output_dir = self.output_dir.unwrap_or_else(|| home_dir.join("epoch_configs"));
@@ -878,8 +994,8 @@ fn normalize_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Checks the provided kernel parameter  from /proc/sys
-/// and prints an error if it is not set to the expected value.
+/// Checks the provided kernel parameter from /proc/sys
+/// and prints a warning if it is not set to the expected value.
 #[cfg(target_os = "linux")]
 fn check_kernel_param(param_name: &str, expected_value: &str) {
     // Convert the dotted param_name into a path under /proc/sys
@@ -896,14 +1012,12 @@ fn check_kernel_param(param_name: &str, expected_value: &str) {
             let expected_normalized = normalize_whitespace(expected_value);
 
             if actual_normalized != expected_normalized {
-                tracing::error!(
+                tracing::warn!(
                     %param_name,
                     %actual_normalized,
                     %expected_normalized,
                     "parameter is set to incorrect value, please run `scripts/set_kernel_params.sh`"
                 );
-            } else {
-                tracing::info!(%param_name, %expected_normalized, "parameter is set to expected value");
             }
         }
         Err(e) => {

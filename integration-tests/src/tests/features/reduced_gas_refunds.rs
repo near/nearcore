@@ -20,7 +20,8 @@ fn test_burn_all_gas() {
 
     let refunds = generated_refunds_after_fn_call(attached_gas, burn_gas, deposit);
 
-    assert_eq!(refunds, vec![], "no refunds");
+    // AccountCostIncrease adds a refund for the purchase/burn price difference.
+    assert_eq!(refunds.len(), 1, "no unused-gas refund, only price_surplus");
 }
 
 #[test]
@@ -31,7 +32,8 @@ fn test_deposit_refund() {
 
     let refunds = generated_refunds_after_fn_call(attached_gas, burn_gas, deposit);
 
-    assert_eq!(refunds.len(), 1, "only refund deposit");
+    // AccountCostIncrease adds a refund for the purchase/burn price difference.
+    assert_eq!(refunds.len(), 2, "deposit refund");
 }
 
 #[test]
@@ -155,7 +157,7 @@ fn setup_env(contract_load_gas: Gas) -> (RuntimeNode, FeeHelper) {
 }
 
 fn runtime_config_with_contract_load_cost(contract_load_gas: Gas) -> RuntimeConfig {
-    let runtime_config_store = RuntimeConfigStore::new(None);
+    let runtime_config_store = RuntimeConfigStore::new();
     let mut runtime_config =
         RuntimeConfig::clone(runtime_config_store.get_config(PROTOCOL_VERSION));
 

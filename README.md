@@ -11,7 +11,7 @@
 
 ## Reference implementation of NEAR Protocol
 
-[![Build][build-badge]][build-url]
+[![CI][ci-badge]][ci-url]
 ![Stable Status][stable-release]
 ![Prerelease Status][prerelease]
 [![codecov][codecov-badge]][codecov-url]
@@ -19,12 +19,10 @@
 [![Twitter][twitter-badge]][twitter-url]
 [![Telegram Group][telegram-badge]][telegram-url]
 
-[build-badge]: https://github.com/near/nearcore/actions/workflows/ci.yml/badge.svg?branch=master
-[build-url]: https://github.com/near/nearcore/actions
+[ci-badge]: https://img.shields.io/github/check-runs/near/nearcore/master?label=CI
+[ci-url]: https://github.com/near/nearcore/actions
 [stable-release]: https://img.shields.io/github/v/release/nearprotocol/nearcore?label=stable
 [prerelease]: https://img.shields.io/github/v/release/nearprotocol/nearcore?include_prereleases&label=prerelease
-[ci-badge-master]: https://badge.buildkite.com/a81147cb62c585cc434459eedd1d25e521453120ead9ee6c64.svg?branch=master
-[ci-url]: https://buildkite.com/nearprotocol/nearcore
 [codecov-badge]: https://codecov.io/gh/near/nearcore/branch/master/graph/badge.svg
 [codecov-url]: https://codecov.io/gh/near/nearcore
 [discord-badge]: https://img.shields.io/discord/490367152054992913.svg
@@ -57,24 +55,11 @@ Overall, *NEAR* provides a wide range of tools for developers to easily build ap
 [js-sdk]: https://github.com/near/near-sdk-js
 [examples-url]: https://github.com/near-examples
 [docs-url]: https://docs.near.org
-[tutorials-url]: https://docs.near.org/tutorials/welcome
+[tutorials-url]: https://docs.near.org/smart-contracts/quickstart
 [api-docs-url]: https://docs.near.org/api/rpc/introduction
 [nomicon-io]: https://nomicon.io
 
 ## Join the Network
-
-The easiest way to join the network, is by using the `nearup` command, which you can install as follows:
-
-```bash
-pip3 install --user nearup
-```
-
-You can join all the active networks:
-* mainnet: `nearup run mainnet`
-* testnet: `nearup run testnet`
-* betanet: `nearup run betanet`
-
-Check the `nearup` repository for [more details](https://github.com/near/nearup) on how to run with or without docker.
 
 To learn how to become a validator, checkout [documentation](https://near-nodes.io/validator/staking-and-delegation).
 

@@ -1,10 +1,8 @@
-use std::cell::Cell;
-use std::rc::Rc;
-
+use crate::setup::state::NodeExecutionData;
 use near_async::test_loop::data::TestLoopData;
 use near_primitives::types::AccountId;
-
-use crate::setup::state::NodeExecutionData;
+use std::cell::Cell;
+use std::rc::Rc;
 
 /// Signature of functions callable from inside the inner loop of a testloop test.
 pub(crate) type LoopActionFn = Box<dyn Fn(&[NodeExecutionData], &mut TestLoopData, AccountId)>;
@@ -31,7 +29,6 @@ impl LoopAction {
     }
 }
 
-/// Current status for a `LoopAction`.
 #[derive(Debug)]
 pub enum LoopActionStatus {
     /// The action has never been called.
@@ -59,7 +56,6 @@ impl LoopAction {
         (self.action_fn)(node_datas, test_loop_data, account_id)
     }
 
-    /// Return the current status of the loop action.
     pub fn get_status(&self) -> LoopActionStatus {
         if self.succeeded.get() {
             return LoopActionStatus::Succeeded;

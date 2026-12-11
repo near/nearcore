@@ -3,21 +3,24 @@ pub mod test_utils;
 
 use crate::db::{GENESIS_CONGESTION_INFO_KEY, GENESIS_HEIGHT_KEY};
 use crate::trie::AccessOptions;
-use crate::{DBCol, GENESIS_STATE_ROOTS_KEY, Store, StoreUpdate, TrieAccess, TrieUpdate};
+use crate::{
+    DBCol, GENESIS_STATE_ROOTS_KEY, KeyLookupMode, Store, StoreUpdate, TrieAccess, TrieUpdate,
+};
 use borsh::{BorshDeserialize, BorshSerialize};
-use near_crypto::PublicKey;
+use near_crypto::{PublicKey, PublicKeyHandle};
 use near_primitives::account::{AccessKey, Account};
 use near_primitives::bandwidth_scheduler::BandwidthSchedulerState;
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::errors::StorageError;
-use near_primitives::hash::CryptoHash;
+use near_primitives::hash::{CryptoHash, YieldId};
 use near_primitives::receipt::{
     BufferedReceiptIndices, DelayedReceiptIndices, PromiseYieldIndices, PromiseYieldTimeout,
-    Receipt, ReceivedData, VersionedReceiptEnum,
+    Receipt, ReceivedData, StateStoredReceipt, VersionedReceiptEnum,
 };
 use near_primitives::trie_key::{TrieKey, trie_key_parsers};
-use near_primitives::types::{AccountId, BlockHeight, StateRoot};
-use std::io;
+use near_primitives::types::{
+    AccountId, Balance, BlockHeight, Nonce, NonceIndex, PromiseYieldStatus, StateRoot,
+};
 
 /// Reads an object from Trie.
 /// # Errors
@@ -87,6 +90,22 @@ pub fn get_received_data(
     get(trie, &TrieKey::ReceivedData { receiver_id: receiver_id.clone(), data_id })
 }
 
+/// Returns the size (in bytes) of the trie value holding the `ReceivedData`
+/// for `data_id`, without loading — and therefore without recording into the
+/// state witness — the value itself. Returns `None` if there is no such entry.
+pub fn get_received_data_size(
+    state_update: &TrieUpdate,
+    receiver_id: &AccountId,
+    data_id: CryptoHash,
+) -> Result<Option<u32>, StorageError> {
+    let value_ptr = state_update.get_ref(
+        &TrieKey::ReceivedData { receiver_id: receiver_id.clone(), data_id },
+        KeyLookupMode::MemOrFlatOrTrie,
+        AccessOptions::DEFAULT,
+    )?;
+    Ok(value_ptr.map(|ptr| ptr.len()))
+}
+
 pub fn has_received_data(
     trie: &dyn TrieAccess,
     receiver_id: &AccountId,
@@ -133,7 +152,7 @@ pub fn get_delayed_receipt_indices(
 pub fn set_delayed_receipt(
     state_update: &mut TrieUpdate,
     delayed_receipts_indices: &mut DelayedReceiptIndices,
-    receipt: &Receipt,
+    receipt: &StateStoredReceipt,
 ) {
     set(
         state_update,
@@ -178,18 +197,15 @@ pub fn enqueue_promise_yield_timeout(
         .expect("Next available index for PromiseYield timeout queue exceeded the integer limit");
 }
 
-pub fn set_promise_yield_receipt(state_update: &mut TrieUpdate, receipt: &Receipt) {
-    match receipt.versioned_receipt() {
-        VersionedReceiptEnum::PromiseYield(action_receipt) => {
-            assert!(action_receipt.input_data_ids().len() == 1);
-            let key = TrieKey::PromiseYieldReceipt {
-                receiver_id: receipt.receiver_id().clone(),
-                data_id: action_receipt.input_data_ids()[0],
-            };
-            set(state_update, key, receipt);
-        }
-        _ => unreachable!("Expected PromiseYield receipt"),
-    }
+/// Stores a `PromiseYield` receipt until it is resumed. `data_id` is the only input data id of
+/// the receipt.
+pub fn set_promise_yield_receipt(
+    state_update: &mut TrieUpdate,
+    receipt: &Receipt,
+    data_id: CryptoHash,
+) {
+    let key = TrieKey::PromiseYieldReceipt { receiver_id: receipt.receiver_id().clone(), data_id };
+    set(state_update, key, receipt);
 }
 
 pub fn remove_promise_yield_receipt(
@@ -219,6 +235,101 @@ pub fn has_promise_yield_receipt(
     )
 }
 
+pub fn get_promise_yield_status(
+    trie: &dyn TrieAccess,
+    receiver_id: &AccountId,
+    data_id: CryptoHash,
+) -> Result<Option<PromiseYieldStatus>, StorageError> {
+    get(trie, &TrieKey::PromiseYieldStatus { receiver_id: receiver_id.clone(), data_id })
+}
+
+pub fn has_promise_yield_status(
+    trie: &dyn TrieAccess,
+    receiver_id: &AccountId,
+    data_id: CryptoHash,
+) -> Result<bool, StorageError> {
+    trie.contains_key(
+        &TrieKey::PromiseYieldStatus { receiver_id: receiver_id.clone(), data_id },
+        AccessOptions::DEFAULT,
+    )
+}
+
+pub fn set_promise_yield_status(
+    state_update: &mut TrieUpdate,
+    receiver_id: &AccountId,
+    data_id: CryptoHash,
+    status: PromiseYieldStatus,
+) {
+    set(
+        state_update,
+        TrieKey::PromiseYieldStatus { receiver_id: receiver_id.clone(), data_id },
+        &status,
+    );
+}
+
+pub fn remove_promise_yield_status(
+    state_update: &mut TrieUpdate,
+    receiver_id: &AccountId,
+    data_id: CryptoHash,
+) {
+    state_update.remove(TrieKey::PromiseYieldStatus { receiver_id: receiver_id.clone(), data_id });
+}
+
+pub fn set_yield_id_mapping(
+    state_update: &mut TrieUpdate,
+    receiver_id: &AccountId,
+    yield_id: YieldId,
+    data_id: CryptoHash,
+) {
+    set(
+        state_update,
+        TrieKey::YieldIdToDataId { receiver_id: receiver_id.clone(), yield_id },
+        &data_id,
+    );
+    set(
+        state_update,
+        TrieKey::DataIdToYieldId { receiver_id: receiver_id.clone(), data_id },
+        &yield_id,
+    );
+}
+
+pub fn get_data_id_for_yield_id(
+    trie: &dyn TrieAccess,
+    receiver_id: &AccountId,
+    yield_id: YieldId,
+) -> Result<Option<CryptoHash>, StorageError> {
+    get(trie, &TrieKey::YieldIdToDataId { receiver_id: receiver_id.clone(), yield_id })
+}
+
+pub fn get_yield_id_for_data_id(
+    trie: &dyn TrieAccess,
+    receiver_id: &AccountId,
+    data_id: CryptoHash,
+) -> Result<Option<YieldId>, StorageError> {
+    get(trie, &TrieKey::DataIdToYieldId { receiver_id: receiver_id.clone(), data_id })
+}
+
+pub fn has_yield_id_mapping(
+    trie: &dyn TrieAccess,
+    receiver_id: &AccountId,
+    yield_id: YieldId,
+) -> Result<bool, StorageError> {
+    trie.contains_key(
+        &TrieKey::YieldIdToDataId { receiver_id: receiver_id.clone(), yield_id },
+        AccessOptions::DEFAULT,
+    )
+}
+
+pub fn remove_yield_id_mappings(
+    state_update: &mut TrieUpdate,
+    receiver_id: &AccountId,
+    yield_id: YieldId,
+    data_id: CryptoHash,
+) {
+    state_update.remove(TrieKey::YieldIdToDataId { receiver_id: receiver_id.clone(), yield_id });
+    state_update.remove(TrieKey::DataIdToYieldId { receiver_id: receiver_id.clone(), data_id });
+}
+
 pub fn get_buffered_receipt_indices(
     trie: &dyn TrieAccess,
 ) -> Result<BufferedReceiptIndices, StorageError> {
@@ -244,7 +355,55 @@ pub fn set_access_key(
     public_key: PublicKey,
     access_key: &AccessKey,
 ) {
-    set(state_update, TrieKey::AccessKey { account_id, public_key }, access_key);
+    set_access_key_by_handle(
+        state_update,
+        account_id,
+        PublicKeyHandle::from(public_key),
+        access_key,
+    );
+}
+
+/// Variant of [`set_access_key`] used by genesis state application and
+/// iteration paths that already hold a `PublicKeyHandle` (e.g. when reading
+/// from a `StateRecord` or replaying state changes).
+pub fn set_access_key_by_handle(
+    state_update: &mut TrieUpdate,
+    account_id: AccountId,
+    key_handle: PublicKeyHandle,
+    access_key: &AccessKey,
+) {
+    debug_assert!(
+        access_key.gas_key_info().is_none() || access_key.nonce == 0,
+        "gas key access key must have nonce 0, got {}",
+        access_key.nonce
+    );
+    set(state_update, TrieKey::access_key(account_id, key_handle), access_key);
+}
+
+pub fn set_gas_key_nonce(
+    state_update: &mut TrieUpdate,
+    account_id: AccountId,
+    public_key: PublicKey,
+    index: NonceIndex,
+    nonce: Nonce,
+) {
+    set_gas_key_nonce_by_handle(
+        state_update,
+        account_id,
+        PublicKeyHandle::from(public_key),
+        index,
+        nonce,
+    );
+}
+
+pub fn set_gas_key_nonce_by_handle(
+    state_update: &mut TrieUpdate,
+    account_id: AccountId,
+    key_handle: PublicKeyHandle,
+    index: NonceIndex,
+    nonce: Nonce,
+) {
+    set(state_update, TrieKey::gas_key_nonce(account_id, key_handle, index), &nonce);
 }
 
 pub fn remove_access_key(
@@ -252,7 +411,16 @@ pub fn remove_access_key(
     account_id: AccountId,
     public_key: PublicKey,
 ) {
-    state_update.remove(TrieKey::AccessKey { account_id, public_key });
+    state_update.remove(TrieKey::access_key(account_id, public_key));
+}
+
+pub fn remove_gas_key_nonce(
+    state_update: &mut TrieUpdate,
+    account_id: AccountId,
+    public_key: PublicKey,
+    nonce_index: NonceIndex,
+) {
+    state_update.remove(TrieKey::gas_key_nonce(account_id, public_key, nonce_index));
 }
 
 pub fn get_access_key(
@@ -260,49 +428,121 @@ pub fn get_access_key(
     account_id: &AccountId,
     public_key: &PublicKey,
 ) -> Result<Option<AccessKey>, StorageError> {
-    get(
-        trie,
-        &TrieKey::AccessKey { account_id: account_id.clone(), public_key: public_key.clone() },
-    )
+    get_access_key_by_handle(trie, account_id, &public_key.into())
 }
 
-pub fn get_access_key_raw(
+/// Variant of [`get_access_key`] used by the trie-iteration paths
+/// (`compute_gas_key_balance_sum`, `remove_account`, view RPC) that
+/// already hold a `PublicKeyHandle` produced by the parse function.
+pub fn get_access_key_by_handle(
     trie: &dyn TrieAccess,
-    raw_key: &[u8],
+    account_id: &AccountId,
+    key_handle: &PublicKeyHandle,
 ) -> Result<Option<AccessKey>, StorageError> {
-    get(
-        trie,
-        &trie_key_parsers::parse_trie_key_access_key_from_raw_key(raw_key)
-            .expect("access key in the state should be correct"),
-    )
+    get(trie, &TrieKey::access_key(account_id.clone(), key_handle.clone()))
+}
+
+pub fn get_gas_key_nonce(
+    trie: &dyn TrieAccess,
+    account_id: &AccountId,
+    public_key: &PublicKey,
+    index: NonceIndex,
+) -> Result<Option<Nonce>, StorageError> {
+    get(trie, &TrieKey::gas_key_nonce(account_id.clone(), public_key, index))
+}
+
+/// Computes the total balance across all gas keys for a given account.
+pub fn compute_gas_key_balance_sum(
+    state_update: &TrieUpdate,
+    account_id: &AccountId,
+) -> Result<Balance, StorageError> {
+    let mut total = Balance::ZERO;
+    let lock = state_update.trie().lock_for_iter();
+    for raw_key in state_update
+        .locked_iter(&trie_key_parsers::get_raw_prefix_for_access_keys(account_id), &lock)?
+    {
+        let raw_key = raw_key?;
+        let key_handle = trie_key_parsers::parse_key_handle_from_access_key_key(
+            &raw_key, account_id,
+        )
+        .map_err(|_e| {
+            StorageError::StorageInconsistentState(
+                "Can't parse key handle from raw key for AccessKey".to_string(),
+            )
+        })?;
+        let nonce_index =
+            trie_key_parsers::parse_nonce_index_from_gas_key_key(&raw_key, account_id, &key_handle)
+                .map_err(|_e| {
+                    StorageError::StorageInconsistentState(
+                        "Can't parse nonce index from raw key for AccessKey".to_string(),
+                    )
+                })?;
+        if nonce_index.is_some() {
+            continue;
+        }
+        if let Some(balance) = get_access_key_by_handle(state_update, account_id, &key_handle)?
+            .as_ref()
+            .and_then(|access_key| access_key.gas_key_info())
+            .map(|gas_key_info| gas_key_info.balance)
+        {
+            total = total.checked_add(balance).ok_or_else(|| {
+                StorageError::StorageInconsistentState("gas key balance overflow".to_string())
+            })?;
+        }
+    }
+    Ok(total)
+}
+
+pub struct RemoveAccountResult {
+    pub gas_key_nonce_count: usize,
+    pub gas_key_nonce_total_key_bytes: usize, // used to calculate compute cost
 }
 
 /// Removes account, code and all access keys and gas keys associated to it.
 pub fn remove_account(
     state_update: &mut TrieUpdate,
     account_id: &AccountId,
-) -> Result<(), StorageError> {
+) -> Result<RemoveAccountResult, StorageError> {
     state_update.remove(TrieKey::Account { account_id: account_id.clone() });
     state_update.remove(TrieKey::ContractCode { account_id: account_id.clone() });
 
-    // Removing access keys
+    let mut gas_key_nonce_count: usize = 0;
+    let mut gas_key_nonce_total_key_bytes: usize = 0;
+
+    // Removing access keys and gas key nonces
     let lock = state_update.trie().lock_for_iter();
-    let public_keys = state_update
+    let mut keys_to_remove: Vec<TrieKey> = Vec::new();
+    for raw_key in state_update
         .locked_iter(&trie_key_parsers::get_raw_prefix_for_access_keys(account_id), &lock)?
-        .map(|raw_key| {
-            trie_key_parsers::parse_public_key_from_access_key_key(&raw_key?, account_id).map_err(
-                |_e| {
-                    StorageError::StorageInconsistentState(
-                        "Can't parse public key from raw key for AccessKey".to_string(),
-                    )
-                },
+    {
+        let raw_key = raw_key?;
+        let key_handle = trie_key_parsers::parse_key_handle_from_access_key_key(
+            &raw_key, account_id,
+        )
+        .map_err(|_e| {
+            StorageError::StorageInconsistentState(
+                "Can't parse key handle from raw key for AccessKey".to_string(),
             )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        })?;
+        let nonce_index =
+            trie_key_parsers::parse_nonce_index_from_gas_key_key(&raw_key, account_id, &key_handle)
+                .map_err(|_e| {
+                    StorageError::StorageInconsistentState(
+                        "Can't parse nonce index from raw key for AccessKey".to_string(),
+                    )
+                })?;
+        if let Some(index) = nonce_index {
+            gas_key_nonce_count += 1;
+            gas_key_nonce_total_key_bytes += raw_key.len();
+            keys_to_remove.push(TrieKey::gas_key_nonce(account_id.clone(), key_handle, index));
+        } else {
+            keys_to_remove.push(TrieKey::access_key(account_id.clone(), key_handle));
+        }
+    }
     drop(lock);
 
-    for public_key in public_keys {
-        state_update.remove(TrieKey::AccessKey { account_id: account_id.clone(), public_key });
+    for trie_key in keys_to_remove {
+        state_update.remove(trie_key);
     }
 
     // Removing contract data
@@ -324,38 +564,32 @@ pub fn remove_account(
     for key in data_keys {
         state_update.remove(TrieKey::ContractData { account_id: account_id.clone(), key });
     }
-    Ok(())
+    Ok(RemoveAccountResult { gas_key_nonce_count, gas_key_nonce_total_key_bytes })
 }
 
-pub fn get_genesis_state_roots(store: &Store) -> io::Result<Option<Vec<StateRoot>>> {
+pub fn get_genesis_state_roots(store: &Store) -> Option<Vec<StateRoot>> {
     store.get_ser::<Vec<StateRoot>>(DBCol::BlockMisc, GENESIS_STATE_ROOTS_KEY)
 }
 
-pub fn get_genesis_congestion_infos(store: &Store) -> io::Result<Option<Vec<CongestionInfo>>> {
+pub fn get_genesis_congestion_infos(store: &Store) -> Option<Vec<CongestionInfo>> {
     store.get_ser::<Vec<CongestionInfo>>(DBCol::BlockMisc, GENESIS_CONGESTION_INFO_KEY)
 }
 
 pub fn set_genesis_state_roots(store_update: &mut StoreUpdate, genesis_roots: &[StateRoot]) {
-    store_update
-        .set_ser(DBCol::BlockMisc, GENESIS_STATE_ROOTS_KEY, genesis_roots)
-        .expect("Borsh cannot fail");
+    store_update.set_ser(DBCol::BlockMisc, GENESIS_STATE_ROOTS_KEY, genesis_roots);
 }
 
 pub fn set_genesis_congestion_infos(
     store_update: &mut StoreUpdate,
     congestion_infos: &[CongestionInfo],
 ) {
-    store_update
-        .set_ser(DBCol::BlockMisc, GENESIS_CONGESTION_INFO_KEY, &congestion_infos)
-        .expect("Borsh cannot fail");
+    store_update.set_ser(DBCol::BlockMisc, GENESIS_CONGESTION_INFO_KEY, &congestion_infos);
 }
 
-pub fn get_genesis_height(store: &Store) -> io::Result<Option<BlockHeight>> {
+pub fn get_genesis_height(store: &Store) -> Option<BlockHeight> {
     store.get_ser::<BlockHeight>(DBCol::BlockMisc, GENESIS_HEIGHT_KEY)
 }
 
 pub fn set_genesis_height(store_update: &mut StoreUpdate, genesis_height: &BlockHeight) {
-    store_update
-        .set_ser::<BlockHeight>(DBCol::BlockMisc, GENESIS_HEIGHT_KEY, genesis_height)
-        .expect("Borsh cannot fail");
+    store_update.set_ser::<BlockHeight>(DBCol::BlockMisc, GENESIS_HEIGHT_KEY, genesis_height);
 }

@@ -1,21 +1,10 @@
 #![doc = include_str!("../README.md")]
 
-use std::convert::AsRef;
-use std::sync::Arc;
-use std::time::Duration;
-
 use axum::Router;
 use axum::extract::{Json, State};
 use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderValue, Method};
 use axum::routing::post;
-use strum::IntoEnumIterator;
-use tower_http::cors::CorsLayer;
-use tower_http::limit::RequestBodyLimitLayer;
-use tower_http::trace::TraceLayer;
-use utoipa::OpenApi;
-use utoipa_swagger_ui::SwaggerUi;
-
 pub use config::RosettaRpcConfig;
 use near_async::futures::{FutureSpawner, FutureSpawnerExt};
 use near_async::messaging::CanSendAsync;
@@ -26,16 +15,25 @@ use near_client::client_actor::ClientActor;
 use near_client::{RpcHandlerActor, ViewClientActor};
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
 use near_primitives::{borsh::BorshDeserialize, types::Balance};
+use std::convert::AsRef;
+use std::sync::Arc;
+use std::time::Duration;
+use strum::IntoEnumIterator;
+use tower_http::cors::CorsLayer;
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::trace::TraceLayer;
+use utoipa::OpenApi;
+use utoipa_swagger_ui::SwaggerUi;
 
 mod adapters;
 mod config;
 mod errors;
+mod gas_key_utils;
 mod models;
 pub mod test;
 mod types;
 mod utils;
 
-pub const BASE_PATH: &str = "";
 pub const API_VERSION: &str = "1.4.4";
 pub const BLOCKCHAIN: &str = "nearprotocol";
 
@@ -435,13 +433,21 @@ async fn account_balance(
         };
 
     let account_balances =
-        crate::utils::RosettaAccountBalances::from_account(account_info, &runtime_config);
+        crate::utils::RosettaAccountBalances::from_account(&account_info, &runtime_config);
 
     let balance = if let Some(sub_account) = &account_identifier.sub_account {
         match sub_account.address {
             crate::models::SubAccount::Locked => account_balances.locked,
             crate::models::SubAccount::LiquidBalanceForStorage => {
                 account_balances.liquid_for_storage
+            }
+            crate::models::SubAccount::GasKey => {
+                crate::gas_key_utils::query_gas_key_balance(
+                    near_primitives::types::BlockId::Hash(block_hash).into(),
+                    account_identifier.address.clone().into(),
+                    &state.view_client_addr,
+                )
+                .await?
             }
         }
     } else {
@@ -767,7 +773,7 @@ async fn construction_payloads(
         unsigned_transaction: unsigned_transaction.into(),
         payloads: vec![models::SigningPayload {
             account_identifier: signer_account_id.into(),
-            signature_type: Some(signer_public_access_key.key_type().into()),
+            signature_type: Some(signer_public_access_key.key_type().try_into()?),
             hex_bytes: transaction_hash.as_ref().to_vec().into(),
         }],
     }))
@@ -928,7 +934,7 @@ async fn construction_submit(
     let transaction_submission = state
         .tx_handler_addr
         .send_async(near_client::ProcessTxRequest {
-            transaction: signed_transaction.into_inner(),
+            transaction: signed_transaction.into_inner().into(),
             is_forwarded: false,
             check_only: false,
         })
@@ -952,104 +958,116 @@ async fn construction_submit(
     }
 }
 
-#[derive(OpenApi)]
-#[openapi(
-    paths(),
-    components(
-        schemas(
-            models::AccountBalanceRequest,
-            models::AccountBalanceResponse,
-            models::AccountBalanceResponseMetadata,
-            models::AccountIdentifier,
-            models::AccountIdentifierMetadata,
-            models::Allow,
-            models::Amount,
-            models::Block,
-            models::BlockIdentifier,
-            models::BlockRequest,
-            models::BlockResponse,
-            models::BlockTransactionRequest,
-            models::BlockTransactionResponse,
-            models::ConstructionCombineRequest,
-            models::ConstructionCombineResponse,
-            models::ConstructionDeriveRequest,
-            models::ConstructionDeriveResponse,
-            models::ConstructionHashRequest,
-            models::ConstructionMetadata,
-            models::ConstructionMetadataOptions,
-            models::ConstructionMetadataRequest,
-            models::ConstructionMetadataResponse,
-            models::ConstructionParseRequest,
-            models::ConstructionParseResponse,
-            models::ConstructionPayloadsRequest,
-            models::ConstructionPayloadsResponse,
-            models::ConstructionPreprocessRequest,
-            models::ConstructionPreprocessResponse,
-            models::ConstructionSubmitRequest,
-            models::Currency,
-            models::CurrencyMetadata,
-            models::CurveType,
-            models::Error,
-            models::MempoolResponse,
-            models::MempoolTransactionRequest,
-            models::MempoolTransactionResponse,
-            models::MetadataRequest,
-            models::NetworkIdentifier,
-            models::NetworkListResponse,
-            models::NetworkOptionsResponse,
-            models::NetworkRequest,
-            models::NetworkStatusResponse,
-            models::Operation,
-            models::OperationIdentifier,
-            models::OperationMetadata,
-            models::OperationMetadataTransferFeeType,
-            models::OperationStatus,
-            models::OperationStatusKind,
-            models::OperationType,
-            models::PartialBlockIdentifier,
-            models::Peer,
-            models::PublicKey,
-            models::RelatedTransaction,
-            models::RelatedTransactionDirection,
-            models::Signature,
-            models::SignatureType,
-            models::SigningPayload,
-            models::SubAccount,
-            models::SubAccountIdentifier,
-            models::SubNetworkIdentifier,
-            models::SyncStage,
-            models::SyncStatus,
-            models::Transaction,
-            models::TransactionIdentifier,
-            models::TransactionIdentifierResponse,
-            models::TransactionMetadata,
-            models::TransactionType,
-            models::Version,
+// The `OpenApi::openapi()` function generated by utoipa builds the whole spec
+// in a single stack frame, which is large with this many schemas. It runs
+// once at startup. The lint has to be allowed on an enclosing module, as an
+// attribute on the struct does not apply to the derived impl.
+#[allow(clippy::large_stack_frames)]
+mod openapi {
+    use super::*;
+
+    #[derive(OpenApi)]
+    #[openapi(
+        paths(),
+        components(
+            schemas(
+                models::AccountBalanceRequest,
+                models::AccountBalanceResponse,
+                models::AccountBalanceResponseMetadata,
+                models::AccountIdentifier,
+                models::AccountIdentifierMetadata,
+                models::Allow,
+                models::Amount,
+                models::Block,
+                models::BlockIdentifier,
+                models::BlockRequest,
+                models::BlockResponse,
+                models::BlockTransactionRequest,
+                models::BlockTransactionResponse,
+                models::ConstructionCombineRequest,
+                models::ConstructionCombineResponse,
+                models::ConstructionDeriveRequest,
+                models::ConstructionDeriveResponse,
+                models::ConstructionHashRequest,
+                models::ConstructionMetadata,
+                models::ConstructionMetadataOptions,
+                models::ConstructionMetadataRequest,
+                models::ConstructionMetadataResponse,
+                models::ConstructionParseRequest,
+                models::ConstructionParseResponse,
+                models::ConstructionPayloadsRequest,
+                models::ConstructionPayloadsResponse,
+                models::ConstructionPreprocessRequest,
+                models::ConstructionPreprocessResponse,
+                models::ConstructionSubmitRequest,
+                models::Currency,
+                models::CurrencyMetadata,
+                models::CurveType,
+                models::Error,
+                models::MempoolResponse,
+                models::MempoolTransactionRequest,
+                models::MempoolTransactionResponse,
+                models::MetadataRequest,
+                models::NetworkIdentifier,
+                models::NetworkListResponse,
+                models::NetworkOptionsResponse,
+                models::NetworkRequest,
+                models::NetworkStatusResponse,
+                models::Operation,
+                models::OperationIdentifier,
+                models::OperationMetadata,
+                models::OperationMetadataTransferFeeType,
+                models::OperationStatus,
+                models::OperationStatusKind,
+                models::OperationType,
+                models::PartialBlockIdentifier,
+                models::Peer,
+                models::PublicKey,
+                models::RelatedTransaction,
+                models::RelatedTransactionDirection,
+                models::Signature,
+                models::SignatureType,
+                models::SigningPayload,
+                models::SubAccount,
+                models::SubAccountIdentifier,
+                models::SubNetworkIdentifier,
+                models::SyncStage,
+                models::SyncStatus,
+                models::Transaction,
+                models::TransactionIdentifier,
+                models::TransactionIdentifierResponse,
+                models::TransactionMetadata,
+                models::TransactionType,
+                models::ExecutionStatus,
+                models::Version,
+            )
+        ),
+        paths(
+            network_list,
+            network_status,
+            network_options,
+            block_details,
+            block_transaction_details,
+            account_balance,
+            mempool,
+            mempool_transaction,
+            construction_derive,
+            construction_preprocess,
+            construction_metadata,
+            construction_payloads,
+            construction_combine,
+            construction_parse,
+            construction_hash,
+            construction_submit,
+        ),
+        tags(
+            (name = "rosetta", description = "NEAR Protocol Rosetta API")
         )
-    ),
-    paths(
-        network_list,
-        network_status,
-        network_options,
-        block_details,
-        block_transaction_details,
-        account_balance,
-        mempool,
-        mempool_transaction,
-        construction_derive,
-        construction_preprocess,
-        construction_metadata,
-        construction_payloads,
-        construction_combine,
-        construction_parse,
-        construction_hash,
-        construction_submit,
-    ),
-    tags(
-        (name = "rosetta", description = "NEAR Protocol Rosetta API")
-    )
-)]
-struct RosettaOpenApi;
+    )]
+    pub(super) struct RosettaOpenApi;
+}
+
+use openapi::RosettaOpenApi;
 
 fn get_cors(cors_allowed_origins: &[String]) -> CorsLayer {
     if cors_allowed_origins == ["*".to_string()] {
@@ -1061,7 +1079,7 @@ fn get_cors(cors_allowed_origins: &[String]) -> CorsLayer {
     }
     cors.allow_methods([Method::GET, Method::POST])
         .allow_headers([AUTHORIZATION, ACCEPT, CONTENT_TYPE])
-        .max_age(Duration::from_secs(3600))
+        .max_age(Duration::from_hours(1))
 }
 
 pub fn start_rosetta_rpc(

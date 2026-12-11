@@ -2,42 +2,12 @@
 ignore = [
     # DO NOT ADD ANYTHING TO THIS LIST WITHOUT CAREFUL CONSIDERATION!
 
-    # dotenv being unmaintained is ignored because it is an indirect dependency of cloud-storage, which would be hard to replace.
-    # In addition, it is most likely not ever going to be on a security-critical path, considering it only parses trusted .env files.
-    # However, we should probably replace cloud-storage with tame-gcs as soon as possible to remove this ignore.
-    "RUSTSEC-2021-0141",
-
-    # mach is unmaintained, but seems to be required by wasmtime at its latest version, which we currently cannot do without.
-    # We should replace it with mach2 in our personal code, but will need to keep it there until wasmtime switches to it.
-    # Anyway, it cannot be a security liability in production, considering it is bindings to the OS X kernel.
-    "RUSTSEC-2020-0168",
-
-    # memmap is unmaintained, but is used by wasmer0, which we need to keep alive for replayability reasons.
-    # We should remove wasmer0 and this ignore as soon as we get limited replayability.
-    "RUSTSEC-2020-0077",
-
-    # parity-wasm is deprecated, but is used by our runtimes before near-vm, which we need to keep alive for replayability reasons.
-    # We should remove them all, as well as this ignore, as soon as we get limited replayability.
-    "RUSTSEC-2022-0061",
-
-    # borsh is vulnerable, but is used by wasmer0, which we need to keep alive for replayability reasons.
-    # We should remove it, as well as this ignore, as soon as we get limited replayability.
-    "RUSTSEC-2023-0033",
-
-    # older versions of parking-lot are vulnerable, but used by wasmer0, which we need to keep alive for replayability reasons.
-    # We should remove it, as well as this ignore, as soon as we get limited replayability.
-    "RUSTSEC-2020-0070",
-
-    # proc-macro-error is unmaintained, but hard to replace right now.
-    # Follow https://github.com/Kyuuhachi/syn_derive/issues/4
-    "RUSTSEC-2024-0370",
-
     # The instant package is unmaintained, but hard to replace right now because
-    # parking_lot depends on it.
+    # parking_lot 0.11 depends on it (via reed-solomon-erasure).
     "RUSTSEC-2024-0384",
 
     # The derivative package is unmaintained, but hard to replace right now
-    # because ark-poly depends on it.
+    # because ark-ec depends on it.
     "RUSTSEC-2024-0388",
 
     # burntsushi says the crate is feature complete and needs no maintenance, nagisa also doesn't
@@ -45,8 +15,157 @@ ignore = [
     # of existence naturally.
     "RUSTSEC-2024-0436",
 
-    # rustls-pemfile is no longer maintained, but it's indirectly required by rust-s3,
-    # which cannot be updated without moving to Rust 1.88
-    # TODO(#14768): Remove this and updated necessary crates to get rid of rustls-pemfile
-    "RUSTSEC-2025-0134",
+    # libsecp256k1 is unmaintained, but every version of aurora-engine-transactions pulls it in
+    # (via aurora-engine-precompiles in 1.1, or aurora-engine-sdk in 1.2+). In the main workspace
+    # it's only a dev-dependency (test-loop-tests, integration-tests).
+    "RUSTSEC-2025-0161",
+
+    # RUSTSEC-2026-0097: rand unsoundness only triggers when rand's `log` feature is on and a
+    # custom `log::Log` logger calls `rand::rng()` on reseed. Neither applies here: the `log`
+    # feature is not enabled (check with `cargo tree -e features --workspace | grep 'rand feature'`)
+    # and nearcore has no custom `log::Log` impl (logging goes through tracing).
+    # Fixed in rand >= 0.8.6 / >= 0.9.3 / >= 0.10.1; our 0.8.5 is workspace-bumpable, but 0.9.0
+    # is transitive (object_store/opentelemetry) and can't be forced. Non-triggering either way.
+    "RUSTSEC-2026-0097",
+
+    # RUSTSEC-2026-0194 / RUSTSEC-2026-0195: quick-xml DoS (quadratic parsing) fixed in >=0.41.0.
+    # Only reachable transitively via rust-s3 / aws-creds / object_store, none of which have
+    # released a version that uses quick-xml 0.41 yet. quick-xml here only parses trusted
+    # S3/cloud-storage XML responses, not untrusted input. Remove once the upstream S3 crates upgrade.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+
+    # RUSTSEC-2026-0253: lru `pop()` leaves dangling list pointers if the key's
+    # `Drop` panics, fixed in >= 0.18.2. The workspace dependency is bumped. The
+    # copy left is lru 0.7.8 under reed-solomon-erasure, which requires `^0.7.8`
+    # in its latest release, 6.0.0 (2022-09-23). Not triggerable there anyway:
+    # the bug needs unwinding plus a key with a panicking `Drop`, and that cache
+    # is keyed by `Vec<usize>` (reed-solomon-erasure `src/core.rs:349`).
+    "RUSTSEC-2026-0253",
+
+    # Wasmtime advisories.
+    #
+    # Nearcore is pinned to wasmtime 45.0.0 (see root Cargo.toml) with only the
+    # `cranelift` and `winch` features. Clearing these advisories requires a
+    # major wasmtime bump (fixes land in 48.x / 49.x), which is a protocol
+    # change for us: the compiled contract artifacts and gas accounting depend
+    # on the embedded wasmtime version, so the upgrade needs a dedicated
+    # migration effort. Until that happens we ignore each advisory individually
+    # after confirming the vulnerable code path is not reachable from how
+    # nearcore embeds wasmtime.
+    #
+    # RUSTSEC-2026-0222: only affects embedders that mix objects from one
+    # Engine into a Store belonging to another Engine. Nearcore never mixes
+    # Engine-owned objects.
+    "RUSTSEC-2026-0222",
+    # RUSTSEC-2026-0269: sandbox escape in Wasmtime's WASI filesystem
+    # implementation. Nearcore uses Wasmtime to execute contracts with its own
+    # host functions and does not enable or link Wasmtime's WASI support.
+    "RUSTSEC-2026-0269",
+    # RUSTSEC-2026-0316: Nearcore doesn't use fuel limits, this doesn't affect us.
+    "RUSTSEC-2026-0316",
+    # RUSTSEC-2026-0327: Nearcore doesn't use component-model-async, this doesn't affect us.
+    "RUSTSEC-2026-0327",
+    # RUSTSEC-2026-0359: stack overflow in Wasmtime's type-registry drop path,
+    # triggered by a long chain of recursively-referencing types. Only reachable
+    # with the GC or function-references proposals (or component types); nearcore
+    # disables both (`GC = false`, `FUNCTION_REFERENCES = false` in
+    # `runtime/near-vm-runner/src/features.rs`) and does not use the component
+    # model, so registered core-wasm func types are flat.
+    "RUSTSEC-2026-0359",
+    # RUSTSEC-2026-0362: async-entrypoint enforcement bug. The advisory
+    # explicitly states embedders that don't use async at all are unaffected;
+    # nearcore uses only sync Wasmtime APIs.
+    "RUSTSEC-2026-0362",
+    # RUSTSEC-2026-0363: unbounded per-instance component-model handle table.
+    # Nearcore builds Wasmtime without the component model, so the handle-table
+    # code path isn't compiled in.
+    "RUSTSEC-2026-0363",
+    # RUSTSEC-2026-0424: unchecked memory use when borrowed resources move
+    # between components. Nearcore builds Wasmtime without the component model.
+    "RUSTSEC-2026-0424",
+    # RUSTSEC-2026-0379: Bug in cranelift backend on aarch64, we only use this
+    # for development, never on real nodes.
+    "RUSTSEC-2026-0379",
+    # RUSTSEC-2026-0566: unbounded host memory growth in wasmtime-wasi's
+    # `AsyncWriteStream`. Nearcore does not enable or link Wasmtime's WASI
+    # support.
+    "RUSTSEC-2026-0566",
+    # RUSTSEC-2026-0571: unbounded heap usage in wasmtime-wasi-http. Nearcore
+    # does not enable or link Wasmtime's WASI support.
+    "RUSTSEC-2026-0571",
+    # RUSTSEC-2026-0567: process abort on `memory.atomic.*` instructions in
+    # builds without the `threads` cargo feature. It needs the embedder to turn
+    # the threads proposal back on through `Config::wasm_features`. Nearcore
+    # builds without the `threads` feature but uses `Config::default()` (see
+    # `runtime/near-vm-runner/src/features.rs`), which leaves threads disabled,
+    # and contract validation rejects the threads proposal (`THREADS = false`).
+    "RUSTSEC-2026-0567",
+    # RUSTSEC-2026-0569: `Caller::get_module_export` panics when the host
+    # function was called by the embedder instead of by wasm, e.g. a contract
+    # method that is a re-export of an imported host function. Nearcore does
+    # call `Caller::get_module_export` (`get_memory` in
+    # `runtime/near-vm-runner/src/wasmtime_runner/mod.rs`), but only while the
+    # memory export is still unresolved, and it is resolved on the real instance
+    # right after instantiation, before any contract method is called. The
+    # preparation step guarantees that the `memory` export is a memory. Covered
+    # by `test_panic_re_export` and `test_trampoline_only_*`.
+    "RUSTSEC-2026-0569",
+    # RUSTSEC-2026-0646, RUSTSEC-2026-0633, RUSTSEC-2026-0648: component-model
+    # bugs. Nearcore builds Wasmtime without the component model.
+    "RUSTSEC-2026-0646",
+    "RUSTSEC-2026-0633",
+    "RUSTSEC-2026-0648",
+    # RUSTSEC-2026-0640: wrong roots from struct/array downcasts in the host GC
+    # API. Nearcore builds Wasmtime without the `gc` feature and does not use
+    # this API. Guest code cannot trigger it.
+    "RUSTSEC-2026-0640",
+    # RUSTSEC-2026-0638: Nearcore doesn't use fuel limits, this doesn't affect us.
+    "RUSTSEC-2026-0638",
+    # RUSTSEC-2026-0642: needs a host function that calls back into wasm on a
+    # different native stack. Nearcore host functions never call into wasm.
+    "RUSTSEC-2026-0642",
+    # RUSTSEC-2026-0639: Spectre leak through `memory.copy` / `memory.fill`. It
+    # needs a high-precision timer in the guest. Contracts have no clock and no
+    # threads.
+    "RUSTSEC-2026-0639",
+    # RUSTSEC-2026-0634: Cranelift register allocation wraps the spill slot
+    # index in a function with more than 2^24 spill slots. On x86_64, Winch
+    # compiles contract code with its own register allocation. Cranelift
+    # compiles only trampolines there, and a function signature has at most
+    # 1000 params and 1000 returns. Cranelift compiles contract code only on
+    # other targets, which we use for development, never on real nodes.
+    "RUSTSEC-2026-0634",
+    # RUSTSEC-2026-0637: jump offsets wrap when a function or module text is
+    # close to 2 GiB. Contracts are limited to 4 MiB of wasm
+    # (`max_contract_size`). A contract that expands to that much machine code
+    # is unknown to us at this time.
+    "RUSTSEC-2026-0637",
+
+    # RUSTSEC-2024-0449: unsafe-libyaml is unmaintained. Reached only through
+    # serde_yaml (itself marked deprecated upstream; latest is 0.9.34+deprecated),
+    # used by near-parameters to parse trusted in-tree runtime parameter files, not
+    # untrusted input. Remove once near-parameters moves off serde_yaml (#16566).
+    "RUSTSEC-2024-0449",
+
+    # RUSTSEC-2026-0543: chrono is unmaintained (soft-deprecated upstream in
+    # favor of jiff, see chronotope/chrono#1768). No patched version exists.
+    # It is used directly by many workspace crates and transitively by
+    # object_store and axum-test, so it can't be dropped quickly.
+    # TODO: remove once the workspace has migrated off chrono and the
+    # transitive users have done the same.
+    "RUSTSEC-2026-0543",
+    # RUSTSEC-2026-0542: humantime is unmaintained, no patched version exists.
+    # Pulled in only by object_store (near-external-storage); the latest
+    # object_store (0.14.2) still depends on it. Remove once object_store
+    # drops it.
+    "RUSTSEC-2026-0542",
+
+    # RUSTSEC-2026-0441: pin-utils is unmaintained. Reached only through
+    # nix 0.26 <- webrtc-util <- stun/turn (near-network STUN client and test
+    # server).
+    # TODO: remove this entry after removing nix 0.26. The latest webrtc-util
+    # (0.17.3) still depends on it, so either wait for a stun/turn release
+    # that drops it, or replace stun/turn in near-network.
+    "RUSTSEC-2026-0441",
 ]

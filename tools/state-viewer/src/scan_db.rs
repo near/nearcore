@@ -1,10 +1,9 @@
 use borsh::BorshDeserialize;
 use near_chain::types::LatestKnown;
-use near_epoch_manager::epoch_info_aggregator::EpochInfoAggregator;
+use near_epoch_manager::aggregated_epoch_stats::AggregatedEpochStats;
 use near_primitives::block::{Block, BlockHeader, Tip};
 use near_primitives::epoch_block_info::BlockInfo;
 use near_primitives::epoch_info::EpochInfo;
-use near_primitives::epoch_manager::AGGREGATOR_KEY;
 use near_primitives::receipt::Receipt;
 use near_primitives::shard_layout::{ShardUId, get_block_shard_uid_rev};
 use near_primitives::sharding::{ChunkHash, ReceiptProof, ShardChunk, StateSyncInfo};
@@ -12,7 +11,7 @@ use near_primitives::state::FlatStateValue;
 use near_primitives::state_sync::{
     ShardStateSyncResponseHeader, StateHeaderKey, StatePartKey, StateSyncDumpProgress,
 };
-use near_primitives::transaction::{ExecutionOutcomeWithProof, SignedTransaction};
+use near_primitives::transaction::{ExecutionOutcomeWithProof, TransactionEnvelope};
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{EpochId, StateRoot};
 use near_primitives::utils::{get_block_shard_id_rev, get_outcome_id_block_hash_rev};
@@ -114,26 +113,21 @@ fn format_key_and_value<'a>(
             Box::new(String::from_utf8_lossy(key).to_string()),
             Box::new(String::from_utf8_lossy(value).to_string()),
         ),
-        DBCol::EpochInfo => {
-            if key != AGGREGATOR_KEY {
-                (
-                    Box::new(EpochId::try_from_slice(key).unwrap()),
-                    Box::new(EpochInfo::try_from_slice(value).unwrap()),
-                )
-            } else {
-                (
-                    Box::new(String::from_utf8_lossy(key).to_string()),
-                    Box::new(EpochInfoAggregator::try_from_slice(value).unwrap()),
-                )
-            }
-        }
+        DBCol::EpochInfo => (
+            Box::new(EpochId::try_from_slice(key).unwrap()),
+            Box::new(EpochInfo::try_from_slice(value).unwrap()),
+        ),
+        DBCol::AggregatedEpochStats => (
+            Box::new(CryptoHash::try_from(key).unwrap()),
+            Box::new(AggregatedEpochStats::try_from_slice(value).unwrap()),
+        ),
         DBCol::EpochStart => (
             // TODO: Fix
             Box::new(EpochId::try_from_slice(key).unwrap()),
             Box::new(BlockHeight::try_from_slice(value).unwrap()),
         ),
         DBCol::FlatState => {
-            let (shard_uid, key) = decode_flat_state_db_key(key).unwrap();
+            let (shard_uid, key) = decode_flat_state_db_key(key);
             (Box::new((shard_uid, key)), Box::new(FlatStateValue::try_from_slice(value).unwrap()))
         }
         DBCol::FlatStateChanges => (
@@ -210,7 +204,7 @@ fn format_key_and_value<'a>(
             let value = store.get(db_col, key).unwrap();
             (
                 Box::new(CryptoHash::try_from(key).unwrap()),
-                Box::new(SignedTransaction::try_from_slice(&value).unwrap()),
+                Box::new(TransactionEnvelope::try_from_slice(&value).unwrap()),
             )
         }
         DBCol::TrieChanges => (

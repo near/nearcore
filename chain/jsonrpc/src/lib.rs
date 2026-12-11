@@ -11,15 +11,23 @@ use axum::routing::{get, post};
 use near_async::futures::{FutureSpawner, FutureSpawnerExt};
 use near_async::instrumentation::all_actor_instrumentations_view;
 use near_async::messaging::{AsyncSendError, AsyncSender, CanSend, CanSendAsync, Sender};
-use near_async::time::Clock;
-use near_chain_configs::{ClientConfig, GenesisConfig, ProtocolConfigView};
+use near_async::time::{Clock, Duration};
+use near_chain_configs::{AdversarialMode, ClientConfig, GenesisConfig, ProtocolConfigView};
 use near_client::{
-    DebugStatus, GetBlock, GetBlockProof, GetBlockProofResponse, GetChunk, GetClientConfig,
-    GetExecutionOutcome, GetExecutionOutcomeResponse, GetGasPrice, GetMaintenanceWindows,
-    GetNetworkInfo, GetNextLightClientBlock, GetProtocolConfig, GetReceipt, GetStateChanges,
-    GetStateChangesInBlock, GetValidatorInfo, GetValidatorOrdered, ProcessTxRequest,
-    ProcessTxResponse, Query as ClientQuery, QueryError, Status, StatusResponse, TxStatus,
-    TxStatusError,
+    DebugStatus, GetBlock, GetBlockProof, GetBlockProofResponse, GetChunk, GetChunkExtraExists,
+    GetClientConfig, GetExecutionOutcome, GetExecutionOutcomeResponse,
+    GetExecutionOutcomesForBlock, GetGasPrice, GetMaintenanceWindows, GetNetworkInfo,
+    GetNextLightClientBlock, GetProcessedReceiptIds, GetProtocolConfig, GetReceipt, GetReceiptToTx,
+    GetReceiptToTxResponse, GetStateChanges, GetStateChangesInBlock,
+    GetStateChangesWithCauseInBlockForTrackedShards, GetValidatorInfo, GetValidatorOrdered,
+    ProcessTxRequest, ProcessTxResponse, Query as ClientQuery, QueryError, Status, StatusResponse,
+    TxStatus, TxStatusError, TxStatusOutcome,
+};
+#[cfg(feature = "protocol_feature_spice")]
+use near_client::{
+    GetLightClientChunkExecutionProof, GetLightClientExecutionOutcomeProof,
+    GetLightClientExecutionOutcomeProofResponse, GetLightClientProofError,
+    GetLightClientStateProof, GetLightClientStateProofResponse,
 };
 use near_client_primitives::debug::{
     DebugBlockStatusQuery, DebugBlocksStartingMode, DebugStatusResponse,
@@ -27,11 +35,12 @@ use near_client_primitives::debug::{
 use near_client_primitives::types::{
     BlockNotificationMessage, GetBlockError, GetBlockProofError, GetChunkError,
     GetClientConfigError, GetExecutionOutcomeError, GetGasPriceError, GetMaintenanceWindowsError,
-    GetNextLightClientBlockError, GetProtocolConfigError, GetReceiptError, GetSplitStorageInfo,
-    GetSplitStorageInfoError, GetStateChangesError, GetValidatorInfoError, NetworkInfoResponse,
-    StatusError,
+    GetNextLightClientBlockError, GetProcessedReceiptIdsError, GetProtocolConfigError,
+    GetReceiptError, GetReceiptToTxError, GetSplitStorageInfo, GetSplitStorageInfoError,
+    GetStateChangesError, GetValidatorInfoError, NetworkInfoResponse, StatusError,
 };
 pub use near_jsonrpc_client_internal as client;
+use near_jsonrpc_client_internal::SHARDED_RPC_COORDINATOR_HEADER;
 pub use near_jsonrpc_primitives as primitives;
 use near_jsonrpc_primitives::errors::{RpcError, RpcErrorKind};
 use near_jsonrpc_primitives::message::{Message, Request};
@@ -39,14 +48,25 @@ use near_jsonrpc_primitives::types::blocks::RpcBlockRequest;
 use near_jsonrpc_primitives::types::call_function::{
     RpcCallFunctionError, RpcCallFunctionRequest, RpcCallFunctionResponse,
 };
+use near_jsonrpc_primitives::types::changes::{
+    RpcStateChangesError, RpcStateChangesInBlockByTypeRequest,
+    RpcStateChangesInBlockByTypeResponse, RpcStateChangesInBlockRequest,
+    RpcStateChangesInBlockResponse,
+};
+use near_jsonrpc_primitives::types::chunks::ChunkReference;
 use near_jsonrpc_primitives::types::config::{RpcProtocolConfigError, RpcProtocolConfigResponse};
 use near_jsonrpc_primitives::types::entity_debug::{EntityDebugHandler, EntityQueryWithParams};
 use near_jsonrpc_primitives::types::query::{RpcQueryError, RpcQueryRequest};
+use near_jsonrpc_primitives::types::receipts::{
+    RpcReceiptError, RpcReceiptRequest, RpcReceiptResponse, RpcReceiptToTxError,
+    RpcReceiptToTxRequest, RpcReceiptToTxResponse,
+};
 use near_jsonrpc_primitives::types::split_storage::{
     RpcSplitStorageInfoRequest, RpcSplitStorageInfoResponse,
 };
 use near_jsonrpc_primitives::types::transactions::{
-    RpcSendTransactionRequest, RpcTransactionError, RpcTransactionResponse,
+    RpcSendTransactionEnvelopeRequest, RpcTransactionError, RpcTransactionResponse,
+    TimeoutErrorCause, TransactionInfo,
 };
 use near_jsonrpc_primitives::types::view_access_key::{
     RpcViewAccessKeyError, RpcViewAccessKeyRequest, RpcViewAccessKeyResponse,
@@ -60,6 +80,9 @@ use near_jsonrpc_primitives::types::view_account::{
 use near_jsonrpc_primitives::types::view_code::{
     RpcViewCodeError, RpcViewCodeRequest, RpcViewCodeResponse,
 };
+use near_jsonrpc_primitives::types::view_gas_key_nonces::{
+    RpcViewGasKeyNoncesError, RpcViewGasKeyNoncesRequest, RpcViewGasKeyNoncesResponse,
+};
 use near_jsonrpc_primitives::types::view_state::{
     RpcViewStateError, RpcViewStateRequest, RpcViewStateResponse,
 };
@@ -67,42 +90,60 @@ use near_network::debug::GetDebugStatus;
 use near_network::tcp::{self, ListenerAddr};
 use near_o11y::metrics::{Encoder, TextEncoder, prometheus};
 use near_o11y::span_wrapped_msg::{SpanWrapped, SpanWrappedMessageExt};
+use near_primitives::errors::InvalidTxError;
 use near_primitives::hash::CryptoHash;
-use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{AccountId, BlockId, BlockReference};
+use near_primitives::receipt::ProcessedReceiptMetadata;
+use near_primitives::shard_layout::{ShardLayout, ShardUId};
+use near_primitives::sharding::ChunkHash;
+use near_primitives::transaction::TransactionEnvelope;
+use near_primitives::types::{
+    AccountId, BlockHeight, BlockId, BlockReference, EpochId, ShardId, TransactionOrReceiptId,
+};
+#[cfg(feature = "protocol_feature_spice")]
+use near_primitives::views::ChunkExecutionProofView;
 use near_primitives::views::validator_stake_view::ValidatorStakeView;
 use near_primitives::views::{
-    BlockView, ChunkView, EpochValidatorInfo, GasPriceView, LightClientBlockView,
-    MaintenanceWindowsView, QueryRequest, QueryResponse, ReceiptView, SplitStorageInfoView,
-    StateChangesKindsView, StateChangesView, TxExecutionStatus, TxStatusView,
+    BlockView, ChunkView, EpochValidatorInfo, ExecutionOutcomeWithIdView, GasPriceView,
+    LightClientBlockView, MaintenanceWindowsView, QueryRequest, QueryResponse, ReceiptView,
+    SplitStorageInfoView, StateChangeKindView, StateChangesKindsView, StateChangesRequestView,
+    StateChangesView, TxExecutionStatus,
 };
+use parking_lot::RwLock;
 use serde_json::{Value, json};
+use sharded_rpc::{
+    BlockHint, CoordinatorRequestStrategy, NodeRequestAssignment, RequestSource, RpcNodeHandle,
+    ShardHint, ShardedRpcPool,
+};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-#[cfg(feature = "sandbox")]
-use tokio::time::sleep;
-use tokio::time::timeout;
+use std::time::Instant;
+use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 
 mod api;
+mod indexer;
 mod metrics;
+pub mod sharded_rpc;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 pub struct RpcPollingConfig {
+    #[serde(with = "near_async::time::serde_duration_as_std")]
     pub polling_interval: Duration,
+    #[serde(with = "near_async::time::serde_duration_as_std")]
     pub polling_timeout: Duration,
 }
 
 impl Default for RpcPollingConfig {
     fn default() -> Self {
         Self {
-            polling_interval: Duration::from_millis(200),
-            polling_timeout: Duration::from_secs(10),
+            polling_interval: Duration::milliseconds(200),
+            polling_timeout: Duration::seconds(10),
         }
     }
 }
@@ -123,6 +164,25 @@ fn default_enable_debug_rpc() -> bool {
     false
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+pub struct ShardedRpcConfig {
+    /// All nodes in a sharded rpc pool, might include information about this node as well.
+    pub nodes: Vec<ShardedRpcNodeConfig>,
+}
+
+/// Information about a single node in a sharded rpc pool
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct ShardedRpcNodeConfig {
+    /// The jsonrpc address (e.g "http://127.0.0.1:3030")
+    pub address: String,
+    /// Shards that this node tracks (static configuration for now)
+    pub tracked_shards: Vec<ShardId>,
+}
+
+fn default_indexer_max_concurrent_requests() -> usize {
+    1
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct RpcConfig {
     pub addr: tcp::ListenerAddr,
@@ -136,10 +196,18 @@ pub struct RpcConfig {
     // We disable it by default, as some of those endpoints might be quite CPU heavy.
     #[serde(default = "default_enable_debug_rpc")]
     pub enable_debug_rpc: bool,
+    /// Enables the experimental indexer block endpoint.
+    #[serde(default)]
+    pub enable_indexer_rpc: bool,
+    /// Maximum concurrent indexer block requests.
+    #[serde(default = "default_indexer_max_concurrent_requests")]
+    pub indexer_max_concurrent_requests: usize,
     // For node developers only: if specified, the HTML files used to serve the debug pages will
     // be read from this directory, instead of the contents compiled into the binary. This allows
     // for quick iterative development.
     pub experimental_debug_pages_src_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharded_rpc: Option<ShardedRpcConfig>,
 }
 
 impl Default for RpcConfig {
@@ -151,7 +219,10 @@ impl Default for RpcConfig {
             polling_config: Default::default(),
             limits_config: Default::default(),
             enable_debug_rpc: false,
+            enable_indexer_rpc: false,
+            indexer_max_concurrent_requests: default_indexer_max_concurrent_requests(),
             experimental_debug_pages_src_path: None,
+            sharded_rpc: None,
         }
     }
 }
@@ -168,6 +239,82 @@ impl RpcConfig {
 #[allow(clippy::result_large_err)]
 fn serialize_response(value: impl serde::ser::Serialize) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(|err| RpcError::serialization_error(err.to_string()))
+}
+
+/// Filters a `StateChangesRequestView` to only the accounts belonging to the
+/// given shard group, returning a new sub-request for just those accounts.
+fn filter_request_to_shard_group(
+    request: &StateChangesRequestView,
+    shard_group: &[ShardId],
+    shard_layout: &ShardLayout,
+) -> StateChangesRequestView {
+    let shard_set: HashSet<&ShardId> = shard_group.iter().collect();
+    let filter_accounts = |account_ids: &[AccountId]| -> Vec<AccountId> {
+        account_ids
+            .iter()
+            .filter(|id| shard_set.contains(&shard_layout.account_id_to_shard_id(id)))
+            .cloned()
+            .collect()
+    };
+
+    match request {
+        StateChangesRequestView::AccountChanges { account_ids } => {
+            StateChangesRequestView::AccountChanges { account_ids: filter_accounts(account_ids) }
+        }
+        StateChangesRequestView::SingleAccessKeyChanges { keys } => {
+            let filtered: Vec<_> = keys
+                .iter()
+                .filter(|k| shard_set.contains(&shard_layout.account_id_to_shard_id(&k.account_id)))
+                .cloned()
+                .collect();
+            StateChangesRequestView::SingleAccessKeyChanges { keys: filtered }
+        }
+        StateChangesRequestView::AllAccessKeyChanges { account_ids } => {
+            StateChangesRequestView::AllAccessKeyChanges {
+                account_ids: filter_accounts(account_ids),
+            }
+        }
+        StateChangesRequestView::ContractCodeChanges { account_ids } => {
+            StateChangesRequestView::ContractCodeChanges {
+                account_ids: filter_accounts(account_ids),
+            }
+        }
+        StateChangesRequestView::DataChanges { account_ids, key_prefix } => {
+            StateChangesRequestView::DataChanges {
+                account_ids: filter_accounts(account_ids),
+                key_prefix: key_prefix.clone(),
+            }
+        }
+    }
+}
+
+/// Convert a low-level `RpcError` (from shard-layout lookups and similar)
+/// into `RpcStateChangesError::InternalError` so it can propagate out of the
+/// local `changes_*` handlers.
+fn to_state_changes_internal(err: RpcError) -> RpcStateChangesError {
+    RpcStateChangesError::InternalError { error_message: err.to_string() }
+}
+
+/// Extracts the set of target shards from a `StateChangesRequestView`.
+/// Returns the unique shards the request's accounts/keys belong to. Returns
+/// an empty set if the request has no accounts or keys.
+fn extract_target_shards(
+    request: &StateChangesRequestView,
+    shard_layout: &ShardLayout,
+) -> HashSet<ShardId> {
+    let account_ids: &[AccountId] = match request {
+        StateChangesRequestView::AccountChanges { account_ids } => account_ids,
+        StateChangesRequestView::SingleAccessKeyChanges { keys } => {
+            return keys
+                .iter()
+                .map(|k| shard_layout.account_id_to_shard_id(&k.account_id))
+                .collect();
+        }
+        StateChangesRequestView::AllAccessKeyChanges { account_ids } => account_ids,
+        StateChangesRequestView::ContractCodeChanges { account_ids } => account_ids,
+        StateChangesRequestView::DataChanges { account_ids, .. } => account_ids,
+    };
+    account_ids.iter().map(|id| shard_layout.account_id_to_shard_id(id)).collect()
 }
 
 /// Processes a specific method call.
@@ -189,16 +336,45 @@ where
     Box::pin(async move { serialize_response(callback(R::parse(request.params)?).await?) })
 }
 
+/// Like `process_method_call`, but dispatches between a sharded handler (for
+/// user requests) and a local handler (for coordinator-forwarded requests).
+async fn process_sharded_method_call<'a, R, FSharded, FLocal, E, V>(
+    request: Request,
+    source: RequestSource,
+    sharded_handler: impl FnOnce(R) -> FSharded + 'a,
+    local_handler: impl FnOnce(R) -> FLocal + 'a,
+) -> Result<Value, RpcError>
+where
+    R: RpcRequest + Send,
+    FSharded: Future<Output = Result<Value, RpcError>>,
+    FLocal: Future<Output = Result<V, E>> + Send,
+    V: serde::ser::Serialize,
+    RpcError: From<E>,
+{
+    let request = R::parse(request.params)?;
+    match source {
+        RequestSource::User => sharded_handler(request).await,
+        RequestSource::Coordinator => serialize_response(local_handler(request).await?),
+    }
+}
+
 #[easy_ext::ext(FromNetworkClientResponses)]
 impl near_jsonrpc_primitives::types::transactions::RpcTransactionError {
     pub fn from_network_client_responses(resp: ProcessTxResponse) -> Self {
         match resp {
             ProcessTxResponse::InvalidTx(context) => Self::InvalidTransaction { context },
-            ProcessTxResponse::NoResponse => Self::TimeoutError,
-            ProcessTxResponse::DoesNotTrackShard | ProcessTxResponse::RequestRouted => {
-                Self::DoesNotTrackShard
+            ProcessTxResponse::InternalError(debug_info) => Self::InternalError { debug_info },
+            ProcessTxResponse::Dropped => Self::InternalError {
+                debug_info: "the node dropped the transaction without a response".to_string(),
+            },
+            ProcessTxResponse::DoesNotTrackShard => Self::DoesNotTrackShard,
+            // ValidTx / RequestRouted are successes so this path should not be
+            // reachable. Return internal error to avoid panicking.
+            response @ (ProcessTxResponse::ValidTx | ProcessTxResponse::RequestRouted) => {
+                Self::InternalError {
+                    debug_info: format!("unexpected success response: {response:?}"),
+                }
             }
-            internal_error => Self::InternalError { debug_info: format!("{:?}", internal_error) },
         }
     }
 }
@@ -278,8 +454,7 @@ pub struct ClientSenderForRpc(
     AsyncSender<SpanWrapped<GetClientConfig>, Result<ClientConfig, GetClientConfigError>>,
     AsyncSender<SpanWrapped<GetNetworkInfo>, Result<NetworkInfoResponse, String>>,
     AsyncSender<SpanWrapped<Status>, Result<StatusResponse, StatusError>>,
-    #[cfg(feature = "test_features")] Sender<near_client::NetworkAdversarialMessage>,
-    #[cfg(feature = "test_features")]
+    Sender<near_client::NetworkAdversarialMessage>,
     AsyncSender<near_client::NetworkAdversarialMessage, Option<u64>>,
     #[cfg(feature = "sandbox")]
     AsyncSender<
@@ -293,6 +468,21 @@ pub struct ViewClientSenderForRpc(
     AsyncSender<GetBlock, Result<BlockView, GetBlockError>>,
     AsyncSender<GetBlockProof, Result<GetBlockProofResponse, GetBlockProofError>>,
     AsyncSender<GetChunk, Result<ChunkView, GetChunkError>>,
+    #[cfg(feature = "protocol_feature_spice")]
+    AsyncSender<
+        GetLightClientChunkExecutionProof,
+        Result<ChunkExecutionProofView, GetLightClientProofError>,
+    >,
+    #[cfg(feature = "protocol_feature_spice")]
+    AsyncSender<
+        GetLightClientExecutionOutcomeProof,
+        Result<GetLightClientExecutionOutcomeProofResponse, GetLightClientProofError>,
+    >,
+    #[cfg(feature = "protocol_feature_spice")]
+    AsyncSender<
+        GetLightClientStateProof,
+        Result<GetLightClientStateProofResponse, GetLightClientProofError>,
+    >,
     AsyncSender<GetExecutionOutcome, Result<GetExecutionOutcomeResponse, GetExecutionOutcomeError>>,
     AsyncSender<GetGasPrice, Result<GasPriceView, GetGasPriceError>>,
     AsyncSender<GetMaintenanceWindows, Result<MaintenanceWindowsView, GetMaintenanceWindowsError>>,
@@ -301,44 +491,83 @@ pub struct ViewClientSenderForRpc(
         Result<Option<Arc<LightClientBlockView>>, GetNextLightClientBlockError>,
     >,
     AsyncSender<GetProtocolConfig, Result<ProtocolConfigView, GetProtocolConfigError>>,
+    AsyncSender<
+        GetExecutionOutcomesForBlock,
+        Result<HashMap<ShardId, Vec<ExecutionOutcomeWithIdView>>, String>,
+    >,
+    AsyncSender<
+        GetProcessedReceiptIds,
+        Result<Vec<ProcessedReceiptMetadata>, GetProcessedReceiptIdsError>,
+    >,
+    AsyncSender<
+        GetStateChangesWithCauseInBlockForTrackedShards,
+        Result<HashMap<ShardId, StateChangesView>, GetStateChangesError>,
+    >,
     AsyncSender<GetReceipt, Result<Option<ReceiptView>, GetReceiptError>>,
+    AsyncSender<GetReceiptToTx, Result<GetReceiptToTxResponse, GetReceiptToTxError>>,
     AsyncSender<GetSplitStorageInfo, Result<SplitStorageInfoView, GetSplitStorageInfoError>>,
+    AsyncSender<GetChunkExtraExists, Result<bool, GetStateChangesError>>,
     AsyncSender<GetStateChanges, Result<StateChangesView, GetStateChangesError>>,
     AsyncSender<GetStateChangesInBlock, Result<StateChangesKindsView, GetStateChangesError>>,
     AsyncSender<GetValidatorInfo, Result<EpochValidatorInfo, GetValidatorInfoError>>,
     AsyncSender<GetValidatorOrdered, Result<Vec<ValidatorStakeView>, GetValidatorInfoError>>,
     AsyncSender<ClientQuery, Result<QueryResponse, QueryError>>,
-    AsyncSender<TxStatus, Result<TxStatusView, TxStatusError>>,
-    #[cfg(feature = "test_features")] Sender<near_client::NetworkAdversarialMessage>,
+    AsyncSender<TxStatus, Result<TxStatusOutcome, TxStatusError>>,
+    Sender<near_client::NetworkAdversarialMessage>,
 );
 
-#[cfg(feature = "test_features")]
 #[derive(Clone, near_async::MultiSend, near_async::MultiSenderFrom)]
 pub struct GCSenderForRpc(AsyncSender<near_client::gc_actor::NetworkAdversarialMessage, ()>);
 
 #[derive(Clone, near_async::MultiSend, near_async::MultiSenderFrom)]
 pub struct PeerManagerSenderForRpc(AsyncSender<GetDebugStatus, near_network::debug::DebugStatus>);
 
+/// The transaction `tx_status_fetch` waits for.
+enum TransactionToWaitFor {
+    /// A transaction or an inclusion of an external call, known by its id.
+    Known(Box<TransactionInfo>),
+    /// An external call known by its hash without its state init, sent when the head was at
+    /// `sent_at`. It is waited on this way until an inclusion of it is found.
+    ExternalCall { call: Box<TransactionInfo>, sent_at: BlockHeight },
+}
+
+/// The inclusion of the external call that `status` reports, asked about by its hash as `asked`.
+fn reported_inclusion(asked: &TransactionInfo, status: &RpcTransactionResponse) -> TransactionInfo {
+    let (_, sender_account_id) = asked.to_tx_hash_and_account();
+    // Only `send_tx` waits on an external call by its hash, and it asks for no receipts.
+    let Some(outcome) = status.final_execution_outcome.clone() else {
+        return asked.clone();
+    };
+    let tx_hash = outcome.into_outcome().transaction_outcome.id;
+    TransactionInfo::TransactionId { tx_hash, sender_account_id: sender_account_id.clone() }
+}
+
 struct JsonRpcHandler {
+    indexer_requests: Semaphore,
+    clock: Clock,
     client_sender: ClientSenderForRpc,
     view_client_sender: ViewClientSenderForRpc,
     process_tx_sender: ProcessTxSenderForRpc,
     peer_manager_sender: PeerManagerSenderForRpc,
-    #[cfg(feature = "test_features")]
     gc_sender: GCSenderForRpc,
+    adversarial_mode: AdversarialMode,
     polling_config: RpcPollingConfig,
     genesis_config: GenesisConfig,
     enable_debug_rpc: bool,
+    enable_indexer_rpc: bool,
     debug_pages_src_path: Option<PathBuf>,
     entity_debug_handler: Arc<dyn EntityDebugHandler>,
     block_notification_watcher: tokio::sync::watch::Receiver<Option<BlockNotificationMessage>>,
+    pool: Arc<RwLock<ShardedRpcPool>>,
 }
 
 impl JsonRpcHandler {
-    async fn process(&self, message: Message) -> Message {
+    async fn process(&self, message: Message, source: RequestSource) -> Message {
         let id = message.id();
         match message {
-            Message::Request(request) => Message::response(id, self.process_request(request).await),
+            Message::Request(request) => {
+                Message::response(id, self.process_request(request, source).await)
+            }
             _ => Message::error(RpcError::parse_error(
                 "JSON RPC Request format was expected".to_owned(),
             )),
@@ -347,9 +576,13 @@ impl JsonRpcHandler {
 
     // `process_request` increments affected metrics but the request processing is done by
     // `process_request_internal`.
-    async fn process_request(&self, request: Request) -> Result<Value, RpcError> {
+    async fn process_request(
+        &self,
+        request: Request,
+        source: RequestSource,
+    ) -> Result<Value, RpcError> {
         let timer = Instant::now();
-        let (metrics_name, response) = self.process_request_internal(request).await;
+        let (metrics_name, response) = self.process_request_internal(request, source).await;
 
         metrics::HTTP_RPC_REQUEST_COUNT.with_label_values(&[&metrics_name]).inc();
         metrics::RPC_PROCESSING_TIME
@@ -371,6 +604,7 @@ impl JsonRpcHandler {
     async fn process_request_internal(
         &self,
         request: Request,
+        source: RequestSource,
     ) -> (String, Result<Value, RpcError>) {
         let method_name = request.method.to_string();
         let request = match self.process_adversarial_request_internal(request).await {
@@ -378,7 +612,7 @@ impl JsonRpcHandler {
             Err(request) => request,
         };
 
-        let request = match self.process_basic_requests_internal(request).await {
+        let request = match self.process_basic_requests_internal(request, source).await {
             Ok(response) => return (method_name, response),
             Err(request) => request,
         };
@@ -389,11 +623,11 @@ impl JsonRpcHandler {
                     Ok(params) => params,
                     Err(err) => return (method_name, Err(RpcError::from(err))),
                 };
-                let metrics_name = match params.request {
+                let metrics_name = match &params.request {
                     QueryRequest::ViewAccount { .. } => "query_view_account",
                     QueryRequest::ViewCode { .. } => "query_view_code",
                     QueryRequest::ViewState { include_proof, .. } => {
-                        if include_proof {
+                        if *include_proof {
                             "query_view_state_with_proof"
                         } else {
                             "query_view_state"
@@ -401,6 +635,7 @@ impl JsonRpcHandler {
                     }
                     QueryRequest::ViewAccessKey { .. } => "query_view_access_key",
                     QueryRequest::ViewAccessKeyList { .. } => "query_view_access_key_list",
+                    QueryRequest::ViewGasKeyNonces { .. } => "query_view_gas_key_nonces",
                     QueryRequest::CallFunction { .. } => "query_call_function",
                     QueryRequest::ViewGlobalContractCode { .. } => {
                         "query_view_global_contract_code"
@@ -409,7 +644,11 @@ impl JsonRpcHandler {
                         "query_view_global_contract_code_by_account_id"
                     }
                 };
-                (metrics_name.to_string(), process_query_response(self.query(params).await))
+                let result = match source {
+                    RequestSource::User => self.query_sharded(params).await,
+                    RequestSource::Coordinator => process_query_response(self.query(params).await),
+                };
+                (metrics_name.to_string(), result)
             }
             _ => {
                 ("UNSUPPORTED_METHOD".to_string(), Err(RpcError::method_not_found(request.method)))
@@ -417,19 +656,29 @@ impl JsonRpcHandler {
         }
     }
 
+    // The `Err` variant hands the unrecognized request back to the caller.
+    #[allow(clippy::result_large_err)]
     async fn process_basic_requests_internal(
         &self,
         request: Request,
+        source: RequestSource,
     ) -> Result<Result<Value, RpcError>, Request> {
         Ok(match request.method.as_ref() {
             // Handlers ordered alphabetically
             "block" => process_method_call(request, |params| self.block(params)).await,
             "block_effects" | "EXPERIMENTAL_changes_in_block" => {
-                process_method_call(request, |params| self.changes_in_block(params)).await
+                let method = request.method.clone();
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.changes_in_block_sharded(&method, params),
+                    |params| self.changes_in_block(params, RequestSource::Coordinator),
+                )
+                .await
             }
             "broadcast_tx_async" => {
                 process_method_call(request, |params| async {
-                    let tx = self.send_tx_async(params).to_string();
+                    let tx = self.send_tx_async(params).map(|id| id.to_string());
                     Result::<_, std::convert::Infallible>::Ok(tx)
                 })
                 .await
@@ -438,9 +687,24 @@ impl JsonRpcHandler {
                 process_method_call(request, |params| self.send_tx_commit(params)).await
             }
             "changes" | "EXPERIMENTAL_changes" => {
-                process_method_call(request, |params| self.changes_in_block_by_type(params)).await
+                let method = request.method.clone();
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.changes_in_block_by_type_sharded(&method, params),
+                    |params| self.changes_in_block_by_type(params, RequestSource::Coordinator),
+                )
+                .await
             }
-            "chunk" => process_method_call(request, |params| self.chunk(params)).await,
+            "chunk" => {
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.chunk_sharded(params),
+                    |params| self.chunk_local(params),
+                )
+                .await
+            }
             "gas_price" => process_method_call(request, |params| self.gas_price(params)).await,
 
             "genesis_config" | "EXPERIMENTAL_genesis_config" => {
@@ -451,9 +715,12 @@ impl JsonRpcHandler {
             }
             "health" => process_method_call(request, |_params: ()| self.health()).await,
             "light_client_proof" => {
-                process_method_call(request, |params| {
-                    self.light_client_execution_outcome_proof(params)
-                })
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.light_client_proof_sharded("light_client_proof", params),
+                    |params| self.light_client_proof_local(params),
+                )
                 .await
             }
             "maintenance_windows" | "EXPERIMENTAL_maintenance_windows" => {
@@ -466,50 +733,149 @@ impl JsonRpcHandler {
             "send_tx" => process_method_call(request, |params| self.send_tx(params)).await,
             "status" => process_method_call(request, |_params: ()| self.status()).await,
             "tx" => {
-                process_method_call(request, |params| self.tx_status_common(params, false)).await
+                process_method_call(request, |params| self.tx_status_common(params, false, "tx"))
+                    .await
+            }
+            "tx_status" => {
+                process_method_call(request, |params| {
+                    self.tx_status_common(params, true, "tx_status")
+                })
+                .await
             }
             "validators" => process_method_call(request, |params| self.validators(params)).await,
             "client_config" => {
                 process_method_call(request, |_params: ()| self.client_config()).await
             }
             "EXPERIMENTAL_view_account" => {
-                process_method_call(request, |params| self.view_account(params)).await
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.view_account_sharded(params),
+                    |params| self.view_account_local(params),
+                )
+                .await
             }
             "EXPERIMENTAL_view_code" => {
-                process_method_call(request, |params| self.view_code(params)).await
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.view_code_sharded(params),
+                    |params| self.view_code_local(params),
+                )
+                .await
             }
             "EXPERIMENTAL_view_state" => {
-                process_method_call(request, |params| self.view_state(params)).await
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.view_state_sharded(params),
+                    |params| self.view_state_local(params),
+                )
+                .await
             }
             "EXPERIMENTAL_view_access_key" => {
-                process_method_call(request, |params| self.view_access_key(params)).await
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.view_access_key_sharded(params),
+                    |params| self.view_access_key_local(params),
+                )
+                .await
             }
             "EXPERIMENTAL_view_access_key_list" => {
-                process_method_call(request, |params| self.view_access_key_list(params)).await
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.view_access_key_list_sharded(params),
+                    |params| self.view_access_key_list_local(params),
+                )
+                .await
+            }
+            "EXPERIMENTAL_view_gas_key_nonces" => {
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.view_gas_key_nonces_sharded(params),
+                    |params| self.view_gas_key_nonces_local(params),
+                )
+                .await
             }
             "EXPERIMENTAL_call_function" => {
-                process_method_call(request, |params| self.call_function(params)).await
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.call_function_sharded(params),
+                    |params| self.call_function_local(params),
+                )
+                .await
             }
             "EXPERIMENTAL_congestion_level" => {
-                process_method_call(request, |params| self.congestion_level(params)).await
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.congestion_level_sharded(params),
+                    |params| self.congestion_level_local(params),
+                )
+                .await
             }
             "EXPERIMENTAL_light_client_proof" => {
-                process_method_call(request, |params| {
-                    self.light_client_execution_outcome_proof(params)
-                })
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| {
+                        self.light_client_proof_sharded("EXPERIMENTAL_light_client_proof", params)
+                    },
+                    |params| self.light_client_proof_local(params),
+                )
                 .await
             }
             "EXPERIMENTAL_light_client_block_proof" => {
                 process_method_call(request, |params| self.light_client_block_proof(params)).await
             }
+            // Spice-only: these read spice DB columns, which panic without the feature.
+            #[cfg(feature = "protocol_feature_spice")]
+            "EXPERIMENTAL_light_client_chunk_execution_proof" => {
+                process_method_call(request, |params| {
+                    self.light_client_chunk_execution_proof(params)
+                })
+                .await
+            }
+            // Spice-only: these read spice DB columns, which panic without the feature.
+            #[cfg(feature = "protocol_feature_spice")]
+            "EXPERIMENTAL_light_client_execution_outcome_proof" => {
+                process_method_call(request, |params| {
+                    self.light_client_execution_outcome_proof(params)
+                })
+                .await
+            }
+            // Spice-only: these read spice DB columns, which panic without the feature.
+            #[cfg(feature = "protocol_feature_spice")]
+            "EXPERIMENTAL_light_client_state_proof" => {
+                process_method_call(request, |params| self.light_client_state_proof(params)).await
+            }
             "EXPERIMENTAL_protocol_config" => {
                 process_method_call(request, |params| self.protocol_config(params)).await
             }
+            "EXPERIMENTAL_indexer_block" if self.enable_indexer_rpc => {
+                process_method_call(request, |params| self.indexer_block(params)).await
+            }
             "EXPERIMENTAL_receipt" => {
-                process_method_call(request, |params| self.receipt(params)).await
+                process_sharded_method_call(
+                    request,
+                    source,
+                    |params| self.receipt_sharded(params),
+                    |params| self.receipt_local(params),
+                )
+                .await
+            }
+            "EXPERIMENTAL_receipt_to_tx" => {
+                process_method_call(request, |params| self.receipt_to_tx(params)).await
             }
             "EXPERIMENTAL_tx_status" => {
-                process_method_call(request, |params| self.tx_status_common(params, true)).await
+                process_method_call(request, |params| {
+                    self.tx_status_common(params, true, "EXPERIMENTAL_tx_status")
+                })
+                .await
             }
             "EXPERIMENTAL_validators_ordered" => {
                 process_method_call(request, |params| self.validators_ordered(params)).await
@@ -531,32 +897,24 @@ impl JsonRpcHandler {
 
     /// Handles adversarial requests if they are enabled.
     ///
-    /// Adversarial requests are only enabled when `test_features` Cargo feature
-    /// is turned on.  If the request has not been recognized as an adversarial
-    /// request, returns `Err(request)` so that caller can continue handling the
-    /// request.  Otherwise returns `Ok(response)` where `response` is the
+    /// Returns `Err(request)` when `adversarial_mode` is not `Rpc` or the
+    /// method is not an `adv_*` method, so that caller can continue handling
+    /// the request.  Otherwise returns `Ok(response)` where `response` is the
     /// result of handling the request.
-    #[cfg(not(feature = "test_features"))]
-    #[allow(clippy::unused_async)]
+    // The `Err` variant hands the unrecognized request back to the caller.
+    #[allow(clippy::result_large_err)]
     async fn process_adversarial_request_internal(
         &self,
         request: Request,
     ) -> Result<Result<Value, RpcError>, Request> {
-        Err(request)
-    }
-
-    #[cfg(feature = "test_features")]
-    async fn process_adversarial_request_internal(
-        &self,
-        request: Request,
-    ) -> Result<Result<Value, RpcError>, Request> {
+        if self.adversarial_mode != AdversarialMode::Rpc {
+            return Err(request);
+        }
         Ok(match request.method.as_ref() {
             "adv_disable_header_sync" => self.adv_disable_header_sync(request.params),
-            "adv_disable_doomslug" => self.adv_disable_doomslug(request.params),
             "adv_produce_blocks" => self.adv_produce_blocks(request.params),
             "adv_produce_chunks" => self.adv_produce_chunks(request.params),
             "adv_switch_to_height" => self.adv_switch_to_height(request.params),
-            "adv_get_saved_blocks" => self.adv_get_saved_blocks(request.params).await,
             "adv_check_store" => self.adv_check_store(request.params).await,
             _ => return Err(request),
         })
@@ -599,15 +957,15 @@ impl JsonRpcHandler {
         self.peer_manager_sender.send_async(msg).await.map_err(RpcFrom::rpc_from)
     }
 
-    fn send_tx_async(&self, request_data: RpcSendTransactionRequest) -> CryptoHash {
-        let tx = request_data.signed_transaction;
-        let hash = tx.get_hash();
+    fn send_tx_async(&self, request_data: RpcSendTransactionEnvelopeRequest) -> Option<CryptoHash> {
+        let tx = request_data.transaction;
+        let id = tx.outcome_id_before_inclusion();
         self.process_tx_sender.send(ProcessTxRequest {
             transaction: tx,
             is_forwarded: false,
             check_only: false, // if we set true here it will not actually send the transaction
         });
-        hash
+        id
     }
 
     async fn tx_exists(
@@ -615,48 +973,60 @@ impl JsonRpcHandler {
         tx_hash: CryptoHash,
         signer_account_id: &AccountId,
     ) -> Result<bool, near_jsonrpc_primitives::types::transactions::RpcTransactionError> {
-        timeout(self.polling_config.polling_timeout, async {
-            // Create a new watch::Receiver to watch for new blocks. Mark the current block as seen.
-            let mut new_block_watcher = self.block_notification_watcher.clone();
-            new_block_watcher.mark_unchanged();
+        let mut last_error: Option<RpcTransactionError> = None;
+        self.clock
+            .timeout(self.polling_config.polling_timeout, async {
+                // Create a new watch::Receiver to watch for new blocks. Mark the current block as seen.
+                let mut new_block_watcher = self.block_notification_watcher.clone();
+                new_block_watcher.mark_unchanged();
 
-            loop {
-                // TODO(optimization): Introduce a view_client method to only get transaction
-                // status without the information about execution outcomes.
-                match self.view_client_send(
-                    TxStatus {
+                loop {
+                    // TODO(optimization): Introduce a view_client method to only get transaction
+                    // status without the information about execution outcomes.
+                    let signer_account_id = signer_account_id.clone();
+                    let request = TxStatus {
                         tx_hash,
-                        signer_account_id: signer_account_id.clone(),
+                        signer_account_id,
                         fetch_receipt: false,
-                    })
-                    .await
-                {
-                    Ok(status) => {
-                        if let Some(_) = status.execution_outcome {
+                        external_call_sent_at: None,
+                    };
+                    let tx_status = self.view_client_send(request).await;
+                    match tx_status {
+                        // Observed with an execution outcome: the transaction exists.
+                        Ok(TxStatusOutcome::Observed(view)) if view.execution_outcome.is_some() => {
                             return Ok(true);
                         }
+                        // Observed but no outcome yet: keep polling.
+                        Ok(TxStatusOutcome::Observed(_)) => {}
+                        // Shard not tracked; the query was forwarded: keep polling.
+                        Ok(TxStatusOutcome::DoesNotTrackShard { .. }) => {}
+                        // Tracked shard, transaction not found: it does not exist.
+                        Ok(TxStatusOutcome::NotObserved) => return Ok(false),
+                        Err(err) => last_error = Some(err),
                     }
-                    Err(near_jsonrpc_primitives::types::transactions::RpcTransactionError::UnknownTransaction {
-                        ..
-                    }) => {
-                        return Ok(false);
-                    }
-                    _ => {}
+                    new_block_watcher.changed().await.map_err(|_| {
+                        RpcTransactionError::InternalError {
+                            debug_info: "block notification channel closed".to_string(),
+                        }
+                    })?;
                 }
-                new_block_watcher.changed().await.map_err(|_| RpcTransactionError::InternalError { debug_info: "Block notification channel closed".to_string() })?;
-            }
-        })
-        .await
-        .map_err(|_| {
-            metrics::RPC_TIMEOUT_TOTAL.inc();
-            tracing::warn!(
-                target: "jsonrpc",
-                ?tx_hash,
-                ?signer_account_id,
-                "timeout: tx_exists method"
-            );
-            near_jsonrpc_primitives::types::transactions::RpcTransactionError::TimeoutError
-        })?
+            })
+            .await
+            .map_err(|_| {
+                metrics::RPC_TIMEOUT_TOTAL.inc();
+                tracing::warn!(
+                    target: "jsonrpc",
+                    ?tx_hash,
+                    ?signer_account_id,
+                    ?last_error,
+                    "timeout: tx_exists method"
+                );
+                let debug_info = format!("tx_exists timeout, last error: {:?}", last_error);
+                let cause = TimeoutErrorCause::Error { debug_info };
+                near_jsonrpc_primitives::types::transactions::RpcTransactionError::TimeoutError(
+                    Some(cause),
+                )
+            })?
     }
 
     /// Return status of the given transaction
@@ -664,84 +1034,194 @@ impl JsonRpcHandler {
     /// `finality` forces the execution to wait until the desired finality level is reached
     async fn tx_status_fetch(
         &self,
-        tx_info: near_jsonrpc_primitives::types::transactions::TransactionInfo,
+        mut transaction: TransactionToWaitFor,
         finality: near_primitives::views::TxExecutionStatus,
         fetch_receipt: bool,
     ) -> Result<
         near_jsonrpc_primitives::types::transactions::RpcTransactionResponse,
         near_jsonrpc_primitives::types::transactions::RpcTransactionError,
     > {
-        let (tx_hash, account_id) = tx_info.to_tx_hash_and_account();
-        let mut tx_status_result =
-            Err(near_jsonrpc_primitives::types::transactions::RpcTransactionError::TimeoutError);
-        timeout(self.polling_config.polling_timeout, async {
+        // If the request times out before any poll completes we report that we never got a
+        // usable status; each poll that keeps us waiting replaces this with a better cause.
+        let mut timeout_error_cause = TimeoutErrorCause::default();
+        // The transaction the last poll checked, reported on timeout.
+        let mut tx_info = match &transaction {
+            TransactionToWaitFor::Known(tx_info)
+            | TransactionToWaitFor::ExternalCall { call: tx_info, .. } => {
+                TransactionInfo::clone(tx_info)
+            }
+        };
+
+        let poll_tx_status = async {
             // Create a new watch::Receiver to watch for new blocks. Mark the current block as seen.
             let mut new_block_watcher = self.block_notification_watcher.clone();
             new_block_watcher.mark_unchanged();
 
             loop {
-                tx_status_result = self.view_client_send( TxStatus {
-                    tx_hash,
-                    signer_account_id: account_id.clone(),
-                    fetch_receipt,
-                })
-                .await;
-                match tx_status_result.clone() {
-                    Ok(result) => {
-                        if tx_execution_status_meets_expectations(&finality, &result.status) {
-                            break Ok(result.into())
-                        }
-                        // else: No such transaction recorded on chain yet
-                    },
-                    Err(err @ near_jsonrpc_primitives::types::transactions::RpcTransactionError::UnknownTransaction {
-                        ..
-                    }) => {
-                        if let Some(tx) = tx_info.to_signed_tx() {
-                            if let Ok(ProcessTxResponse::InvalidTx(context)) =
-                                self.send_tx_internal(tx.clone(), true).await
-                            {
-                                break Err(
-                                    near_jsonrpc_primitives::types::transactions::RpcTransactionError::InvalidTransaction {
-                                        context
-                                    }
-                                );
-                            }
-                        }
-                        if finality == TxExecutionStatus::None {
-                            break Err(err);
-                        }
-                    }
-                    Err(err) => break Err(err),
+                let external_call_sent_at = match &transaction {
+                    TransactionToWaitFor::ExternalCall { sent_at, .. } => Some(*sent_at),
+                    TransactionToWaitFor::Known(_) => None,
+                };
+                match self
+                    .tx_status_fetch_single(
+                        &tx_info,
+                        &finality,
+                        fetch_receipt,
+                        external_call_sent_at,
+                    )
+                    .await
+                {
+                    ControlFlow::Break(outcome) => return outcome,
+                    ControlFlow::Continue(cause) => timeout_error_cause = cause,
                 }
-                new_block_watcher.changed().await.map_err(|_| RpcTransactionError::InternalError { debug_info: "Block notification channel closed".to_string() })?;
+                // Once an inclusion of an external call is found, wait on it by its id.
+                if let (Some(_), TimeoutErrorCause::Pending { status }) =
+                    (external_call_sent_at, &timeout_error_cause)
+                {
+                    tx_info = reported_inclusion(&tx_info, status);
+                    transaction = TransactionToWaitFor::Known(Box::new(tx_info.clone()));
+                }
+                // A node without the shard cannot find the call's inclusion, so waiting could only
+                // time out. TODO(ecc): ask a node that tracks the shard.
+                if external_call_sent_at.is_some()
+                    && matches!(timeout_error_cause, TimeoutErrorCause::DoesNotTrackShard { .. })
+                {
+                    let cause = std::mem::take(&mut timeout_error_cause);
+                    return self.tx_status_on_timeout(&tx_info, fetch_receipt, cause);
+                }
+                new_block_watcher.changed().await.map_err(|_| {
+                    RpcTransactionError::InternalError {
+                        debug_info: "block notification channel closed".to_string(),
+                    }
+                })?;
             }
-        })
-        .await
-        .map_err(|_| {
-            metrics::RPC_TIMEOUT_TOTAL.inc();
-            tracing::warn!(
-                target: "jsonrpc",
-                ?tx_info,
-                ?fetch_receipt,
-                ?tx_status_result,
-                timeout = ?self.polling_config.polling_timeout,
-                "timeout: tx_status_fetch method"
-            );
-            near_jsonrpc_primitives::types::transactions::RpcTransactionError::TimeoutError
-        })?
+        };
+
+        // The polling loop returns on its own once it reaches the requested finality or hits a
+        // definitive error; only a timeout falls through to `unwrap_or_else`.
+        self.clock
+            .timeout(self.polling_config.polling_timeout, poll_tx_status)
+            .await
+            .unwrap_or_else(|_| {
+                self.tx_status_on_timeout(&tx_info, fetch_receipt, timeout_error_cause)
+            })
+    }
+
+    /// The height of this node's chain head.
+    async fn chain_head_height(&self) -> Result<BlockHeight, RpcTransactionError> {
+        let internal_error =
+            |error: String| RpcTransactionError::InternalError { debug_info: error };
+        let block = self
+            .view_client_sender
+            .send_async(GetBlock(BlockReference::latest()))
+            .await
+            .map_err(|error| internal_error(error.to_string()))?
+            .map_err(|error| internal_error(error.to_string()))?;
+        Ok(block.header.height)
+    }
+
+    /// Runs a single `TxStatus` check for the `poll_tx_status` loop.
+    ///
+    /// Returns `ControlFlow::Break` with the final response/error once the
+    /// transaction reaches the requested `finality` or hits a definitive error.
+    ///
+    /// Returns `ControlFlow::Continue` with the cause to report if the request
+    /// ultimately times out.
+    async fn tx_status_fetch_single(
+        &self,
+        tx_info: &TransactionInfo,
+        finality: &TxExecutionStatus,
+        fetch_receipt: bool,
+        external_call_sent_at: Option<BlockHeight>,
+    ) -> ControlFlow<Result<RpcTransactionResponse, RpcTransactionError>, TimeoutErrorCause> {
+        let (tx_hash, account_id) = tx_info.to_tx_hash_and_account();
+        let signer_account_id = account_id.clone();
+        let request = TxStatus { tx_hash, signer_account_id, fetch_receipt, external_call_sent_at };
+        match self.view_client_send(request).await {
+            // The node tracks the shard and observed the transaction. Stop once it reaches
+            // the requested finality; otherwise keep polling, remembering how far it got.
+            Ok(TxStatusOutcome::Observed(view)) => {
+                if tx_execution_status_meets_expectations(finality, &view.status) {
+                    ControlFlow::Break(Ok((*view).into()))
+                } else {
+                    ControlFlow::Continue(TimeoutErrorCause::Pending {
+                        status: Box::new((*view).into()),
+                    })
+                }
+            }
+            // Tracked shard, transaction not on chain. Fail fast if we can prove it invalid;
+            // `wait_until: NONE` reports it unknown immediately, otherwise we keep waiting.
+            Ok(TxStatusOutcome::NotObserved) => {
+                if let Err(context) = self.detect_invalid_tx(tx_info).await {
+                    return ControlFlow::Break(Err(RpcTransactionError::InvalidTransaction {
+                        context,
+                    }));
+                }
+                if *finality == TxExecutionStatus::None {
+                    ControlFlow::Break(Err(RpcTransactionError::UnknownTransaction {
+                        requested_transaction_hash: tx_hash,
+                    }))
+                } else {
+                    ControlFlow::Continue(TimeoutErrorCause::NotObserved)
+                }
+            }
+            // We don't track the shard; the view client forwarded the query. `wait_until:
+            // NONE` says so immediately; otherwise wait for the forwarded answer and, if it
+            // never arrives, time out with the shard recorded.
+            Ok(TxStatusOutcome::DoesNotTrackShard { shard_id }) => {
+                if *finality == TxExecutionStatus::None {
+                    ControlFlow::Break(Err(RpcTransactionError::DoesNotTrackShard))
+                } else {
+                    ControlFlow::Continue(TimeoutErrorCause::DoesNotTrackShard { shard_id })
+                }
+            }
+            // Any other error is terminal; surface it directly rather than waiting.
+            Err(err) => ControlFlow::Break(Err(err)),
+        }
+    }
+
+    fn tx_status_on_timeout(
+        &self,
+        tx_info: &TransactionInfo,
+        fetch_receipt: bool,
+        cause: TimeoutErrorCause,
+    ) -> Result<RpcTransactionResponse, RpcTransactionError> {
+        metrics::RPC_TIMEOUT_TOTAL.inc();
+        tracing::warn!(
+            target: "jsonrpc",
+            ?tx_info,
+            ?fetch_receipt,
+            ?cause,
+            timeout = ?self.polling_config.polling_timeout,
+            "timeout: tx_status_fetch method"
+        );
+        Err(RpcTransactionError::TimeoutError(Some(cause)))
+    }
+
+    /// Detects an invalid transaction when we were handed the full signed transaction (rather
+    /// than just its hash), so the caller can fail fast instead of polling for one that will
+    /// never appear on chain. Returns `Err(context)` when the transaction is known to be
+    /// invalid, or `Ok(())` when it is valid or we cannot check it (we only have its hash).
+    async fn detect_invalid_tx(&self, tx_info: &TransactionInfo) -> Result<(), InvalidTxError> {
+        let Some(tx) = tx_info.to_signed_tx() else { return Ok(()) };
+        match self.send_tx_internal(tx.clone().into(), true).await {
+            Ok(ProcessTxResponse::InvalidTx(context)) => Err(context),
+            _ => Ok(()),
+        }
     }
 
     /// Send a transaction idempotently (subsequent send of the same transaction will not cause
     /// any new side-effects and the result will be the same unless we garbage collected it
-    /// already).
+    /// already). An ECC has no nonce to tell a repeat by, so only the pool of a chunk producer
+    /// for the contract's shard drops a copy of it, for as long as the first one is still pooled.
+    /// Any other node forwards every repeat.
     async fn send_tx_internal(
         &self,
-        tx: SignedTransaction,
+        tx: TransactionEnvelope,
         check_only: bool,
-    ) -> Result<ProcessTxResponse, near_jsonrpc_primitives::types::transactions::RpcTransactionError>
-    {
+    ) -> Result<ProcessTxResponse, RpcTransactionError> {
         let tx_hash = tx.get_hash();
-        let signer_account_id = tx.transaction.signer_id().clone();
+        let signer_account_id = tx.as_signed().map(|tx| tx.transaction.signer_id().clone());
         let response = self
             .process_tx_sender
             .send_async(ProcessTxRequest { transaction: tx, is_forwarded: false, check_only })
@@ -750,12 +1230,11 @@ impl JsonRpcHandler {
 
         // If we receive InvalidNonce error, it might be the case that the transaction was
         // resubmitted, and we should check if that is the case and return ValidTx response to
-        // maintain idempotence of the send_tx method.
-        if let ProcessTxResponse::InvalidTx(
-            near_primitives::errors::InvalidTxError::InvalidNonce { .. },
-        ) = response
+        // maintain idempotence of the send_tx method. An ECC has no nonce.
+        if let ProcessTxResponse::InvalidTx(InvalidTxError::InvalidNonce { .. }) = response
+            && let Some(signer_account_id) = &signer_account_id
         {
-            if self.tx_exists(tx_hash, &signer_account_id).await? {
+            if self.tx_exists(tx_hash, signer_account_id).await? {
                 return Ok(ProcessTxResponse::ValidTx);
             }
         }
@@ -765,11 +1244,8 @@ impl JsonRpcHandler {
 
     async fn send_tx(
         &self,
-        request_data: near_jsonrpc_primitives::types::transactions::RpcSendTransactionRequest,
-    ) -> Result<
-        near_jsonrpc_primitives::types::transactions::RpcTransactionResponse,
-        near_jsonrpc_primitives::types::transactions::RpcTransactionError,
-    > {
+        request_data: RpcSendTransactionEnvelopeRequest,
+    ) -> Result<RpcTransactionResponse, RpcTransactionError> {
         metrics::report_wait_until_metric("send_tx", &request_data.wait_until);
 
         if request_data.wait_until == TxExecutionStatus::None {
@@ -779,34 +1255,39 @@ impl JsonRpcHandler {
                 final_execution_status: TxExecutionStatus::None,
             });
         }
-        let tx = request_data.signed_transaction;
-        match self.send_tx_internal(tx.clone(), false).await? {
-            ProcessTxResponse::ValidTx | ProcessTxResponse::RequestRouted => {
-                self.tx_status_fetch(
-                    near_jsonrpc_primitives::types::transactions::TransactionInfo::from_signed_tx(tx.clone()),
-                    request_data.wait_until,
-                    false,
-                ).await
+        let tx = request_data.transaction;
+        let transaction = match &tx {
+            TransactionEnvelope::Signed(signed_tx) => {
+                let tx_info = TransactionInfo::from_signed_tx(signed_tx.clone());
+                TransactionToWaitFor::Known(Box::new(tx_info))
             }
-            network_client_response=> {
-                Err(
-                    near_jsonrpc_primitives::types::transactions::RpcTransactionError::from_network_client_responses(
-                        network_client_response
-                    )
-                )
+            TransactionEnvelope::Unsigned(call) => TransactionToWaitFor::ExternalCall {
+                call: Box::new(TransactionInfo::TransactionId {
+                    tx_hash: *call.hash_without_state_init(),
+                    sender_account_id: call.contract_id().clone(),
+                }),
+                sent_at: self.chain_head_height().await?,
+            },
+        };
+        match self.send_tx_internal(tx, false).await? {
+            ProcessTxResponse::ValidTx | ProcessTxResponse::RequestRouted => {
+                self.tx_status_fetch(transaction, request_data.wait_until, false).await
+            }
+            network_client_response => {
+                Err(RpcTransactionError::from_network_client_responses(network_client_response))
             }
         }
     }
 
     async fn send_tx_commit(
         &self,
-        request_data: near_jsonrpc_primitives::types::transactions::RpcSendTransactionRequest,
+        request_data: RpcSendTransactionEnvelopeRequest,
     ) -> Result<
         near_jsonrpc_primitives::types::transactions::RpcTransactionResponse,
         near_jsonrpc_primitives::types::transactions::RpcTransactionError,
     > {
-        self.send_tx(RpcSendTransactionRequest {
-            signed_transaction: request_data.signed_transaction,
+        self.send_tx(RpcSendTransactionEnvelopeRequest {
+            transaction: request_data.transaction,
             wait_until: TxExecutionStatus::ExecutedOptimistic,
         })
         .await
@@ -873,6 +1354,9 @@ impl JsonRpcHandler {
                     "/debug/api/epoch_info" => {
                         self.client_send(DebugStatus::EpochInfo(None)).await?.rpc_into()
                     }
+                    "/debug/api/epoch_info_light" => {
+                        self.client_send(DebugStatus::EpochInfoLight(None)).await?.rpc_into()
+                    }
                     "/debug/api/block_status" => self
                         .client_send(DebugStatus::BlockStatus(DebugBlockStatusQuery::default()))
                         .await?
@@ -898,11 +1382,6 @@ impl JsonRpcHandler {
                         .peer_manager_send(
                             near_network::debug::GetDebugStatus::RecentOutboundConnections,
                         )
-                        .await?
-                        .rpc_into(),
-                    #[cfg(feature = "distance_vector_routing")]
-                    "/debug/api/network_routes" => self
-                        .peer_manager_send(near_network::debug::GetDebugStatus::Routes)
                         .await?
                         .rpc_into(),
                     "/debug/api/snapshot_hosts" => self
@@ -960,6 +1439,23 @@ impl JsonRpcHandler {
         }
     }
 
+    pub async fn debug_epoch_info_light(
+        &self,
+        epoch_id: Option<near_primitives::types::EpochId>,
+    ) -> Result<
+        Option<near_jsonrpc_primitives::types::status::RpcDebugStatusResponse>,
+        near_jsonrpc_primitives::types::status::RpcStatusError,
+    > {
+        if !self.enable_debug_rpc {
+            return Ok(None);
+        }
+        let debug_status =
+            self.client_send(DebugStatus::EpochInfoLight(epoch_id)).await?.rpc_into();
+        Ok(Some(near_jsonrpc_primitives::types::status::RpcDebugStatusResponse {
+            status_response: debug_status,
+        }))
+    }
+
     pub fn instrumented_threads(
         &self,
     ) -> Result<
@@ -1010,7 +1506,328 @@ impl JsonRpcHandler {
         Ok(query_response.rpc_into())
     }
 
-    async fn view_account(
+    async fn query_sharded(&self, request_data: RpcQueryRequest) -> Result<Value, RpcError> {
+        match &request_data.request {
+            QueryRequest::ViewAccount { account_id, .. }
+            | QueryRequest::ViewCode { account_id, .. }
+            | QueryRequest::ViewState { account_id, .. }
+            | QueryRequest::ViewAccessKey { account_id, .. }
+            | QueryRequest::ViewAccessKeyList { account_id, .. }
+            | QueryRequest::ViewGasKeyNonces { account_id, .. }
+            | QueryRequest::CallFunction { account_id, .. } => {
+                let block_hint = request_data.block_reference.clone().into();
+                let shard_hint = ShardHint::Account(account_id.clone());
+                self.run_coordinator_request(
+                    "query",
+                    request_data,
+                    block_hint,
+                    shard_hint,
+                    CoordinatorRequestStrategy::Sequential,
+                )
+                .await
+            }
+            // Global contract code is replicated to all shards, no shard routing needed.
+            QueryRequest::ViewGlobalContractCode { .. }
+            | QueryRequest::ViewGlobalContractCodeByAccountId { .. } => {
+                let block_hint = request_data.block_reference.clone().into();
+                self.run_coordinator_request(
+                    "query",
+                    request_data,
+                    block_hint,
+                    ShardHint::None,
+                    CoordinatorRequestStrategy::Sequential,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn view_account_sharded(
+        &self,
+        request_data: RpcViewAccountRequest,
+    ) -> Result<Value, RpcError> {
+        let block_hint = request_data.block_reference.clone().into();
+        let shard_hint = ShardHint::Account(request_data.account_id.clone());
+        self.run_coordinator_request(
+            "EXPERIMENTAL_view_account",
+            request_data,
+            block_hint,
+            shard_hint,
+            CoordinatorRequestStrategy::Sequential,
+        )
+        .await
+    }
+
+    async fn view_code_sharded(&self, request_data: RpcViewCodeRequest) -> Result<Value, RpcError> {
+        let block_hint = request_data.block_reference.clone().into();
+        let shard_hint = ShardHint::Account(request_data.account_id.clone());
+        self.run_coordinator_request(
+            "EXPERIMENTAL_view_code",
+            request_data,
+            block_hint,
+            shard_hint,
+            CoordinatorRequestStrategy::Sequential,
+        )
+        .await
+    }
+
+    async fn view_state_sharded(
+        &self,
+        request_data: RpcViewStateRequest,
+    ) -> Result<Value, RpcError> {
+        let block_hint = request_data.block_reference.clone().into();
+        let shard_hint = ShardHint::Account(request_data.account_id.clone());
+        self.run_coordinator_request(
+            "EXPERIMENTAL_view_state",
+            request_data,
+            block_hint,
+            shard_hint,
+            CoordinatorRequestStrategy::Sequential,
+        )
+        .await
+    }
+
+    async fn view_access_key_sharded(
+        &self,
+        request_data: RpcViewAccessKeyRequest,
+    ) -> Result<Value, RpcError> {
+        let block_hint = request_data.block_reference.clone().into();
+        let shard_hint = ShardHint::Account(request_data.account_id.clone());
+        self.run_coordinator_request(
+            "EXPERIMENTAL_view_access_key",
+            request_data,
+            block_hint,
+            shard_hint,
+            CoordinatorRequestStrategy::Sequential,
+        )
+        .await
+    }
+
+    async fn view_access_key_list_sharded(
+        &self,
+        request_data: RpcViewAccessKeyListRequest,
+    ) -> Result<Value, RpcError> {
+        let block_hint = request_data.block_reference.clone().into();
+        let shard_hint = ShardHint::Account(request_data.account_id.clone());
+        self.run_coordinator_request(
+            "EXPERIMENTAL_view_access_key_list",
+            request_data,
+            block_hint,
+            shard_hint,
+            CoordinatorRequestStrategy::Sequential,
+        )
+        .await
+    }
+
+    async fn view_gas_key_nonces_sharded(
+        &self,
+        request_data: RpcViewGasKeyNoncesRequest,
+    ) -> Result<Value, RpcError> {
+        let block_hint = request_data.block_reference.clone().into();
+        let shard_hint = ShardHint::Account(request_data.account_id.clone());
+        self.run_coordinator_request(
+            "EXPERIMENTAL_view_gas_key_nonces",
+            request_data,
+            block_hint,
+            shard_hint,
+            CoordinatorRequestStrategy::Sequential,
+        )
+        .await
+    }
+
+    async fn call_function_sharded(
+        &self,
+        request_data: RpcCallFunctionRequest,
+    ) -> Result<Value, RpcError> {
+        let block_hint = request_data.block_reference.clone().into();
+        let shard_hint = ShardHint::Account(request_data.account_id.clone());
+        self.run_coordinator_request(
+            "EXPERIMENTAL_call_function",
+            request_data,
+            block_hint,
+            shard_hint,
+            CoordinatorRequestStrategy::Sequential,
+        )
+        .await
+    }
+
+    async fn congestion_level_sharded(
+        &self,
+        request_data: near_jsonrpc_primitives::types::congestion::RpcCongestionLevelRequest,
+    ) -> Result<Value, RpcError> {
+        let (block_hint, shard_hint, strategy) = match &request_data.chunk_reference {
+            ChunkReference::BlockShardId { block_id, shard_id } => {
+                let block_hint = BlockReference::BlockId(block_id.clone()).into();
+                (block_hint, ShardHint::Id(*shard_id), CoordinatorRequestStrategy::Sequential)
+            }
+            ChunkReference::ChunkHash { chunk_id } => {
+                let chunk_hash = ChunkHash::from(*chunk_id);
+                match self.pool.read().try_resolve_chunk_block_and_shard(&chunk_hash) {
+                    Some((height, shard_id)) => (
+                        BlockHint::Height(height),
+                        ShardHint::Id(shard_id),
+                        CoordinatorRequestStrategy::Sequential,
+                    ),
+                    None => (
+                        BlockHint::None,
+                        ShardHint::None,
+                        CoordinatorRequestStrategy::ParallelTakeFirst,
+                    ),
+                }
+            }
+        };
+        self.run_coordinator_request(
+            "EXPERIMENTAL_congestion_level",
+            request_data,
+            block_hint,
+            shard_hint,
+            strategy,
+        )
+        .await
+    }
+
+    async fn receipt_sharded(
+        &self,
+        request_data: near_jsonrpc_primitives::types::receipts::RpcReceiptRequest,
+    ) -> Result<Value, RpcError> {
+        self.run_coordinator_request(
+            "EXPERIMENTAL_receipt",
+            request_data,
+            BlockHint::None,
+            ShardHint::None,
+            CoordinatorRequestStrategy::ParallelTakeFirst,
+        )
+        .await
+    }
+
+    /// Run a sharded-rpc coordinator sub-request.
+    /// Automatically routes the request to the nodes that will be able to handle it based on the
+    /// provided block and shard hints. Automatically takes care of retries.
+    /// The `strategy` parameter controls how nodes are queried:
+    /// - `Sequential`: try nodes one by one (default for targeted shard queries).
+    /// - `ParallelTakeFirst`: fan out to all nodes, return the first success.
+    async fn run_coordinator_request(
+        &self,
+        method: &str,
+        params: impl serde::Serialize,
+        block_hint: BlockHint,
+        shard_hint: ShardHint,
+        strategy: CoordinatorRequestStrategy,
+    ) -> Result<Value, RpcError> {
+        // Find the nodes that might be able to answer the query.
+        let rpc_nodes = {
+            let pool_read_guard = self.pool.read();
+            pool_read_guard.nodes_for_query(block_hint, shard_hint)?
+        };
+
+        // Prepare the request.
+        let request = match Message::request(
+            method.to_string(),
+            serde_json::to_value(params)
+                .map_err(|e| RpcError::serialization_error(e.to_string()))?,
+        ) {
+            Message::Request(r) => r,
+            _ => {
+                return Err(RpcError::new_internal_error(
+                    None,
+                    "run_coordinator_request: failed to create a request".to_string(),
+                ));
+            }
+        };
+
+        match strategy {
+            CoordinatorRequestStrategy::Sequential => {
+                self.run_coordinator_request_sequential(request, rpc_nodes).await
+            }
+            CoordinatorRequestStrategy::ParallelTakeFirst => {
+                self.run_coordinator_request_parallel_take_first(request, rpc_nodes).await
+            }
+        }
+    }
+
+    /// Try nodes one by one in order. Return on first success.
+    async fn run_coordinator_request_sequential(
+        &self,
+        request: Request,
+        rpc_nodes: Vec<RpcNodeHandle>,
+    ) -> Result<Value, RpcError> {
+        let mut last_error = None;
+        for node in rpc_nodes {
+            match self.run_coordinator_request_on_node(request.clone(), node).await {
+                Ok(val) => return Ok(val),
+                Err(e) => {
+                    match e.error_struct.as_ref() {
+                        Some(RpcErrorKind::RequestValidationError(_)) => return Err(e), // request invalid, don't retry
+                        Some(RpcErrorKind::HandlerError(_))
+                        | Some(RpcErrorKind::InternalError(_))
+                        | None => last_error = Some(e), // Save the error and try another node
+                    };
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            RpcError::new_internal_error(None, "no nodes available to handle the query".to_string())
+        }))
+    }
+
+    /// Fan out to all nodes concurrently. Return the first success, cancel the rest.
+    async fn run_coordinator_request_parallel_take_first(
+        &self,
+        request: Request,
+        rpc_nodes: Vec<RpcNodeHandle>,
+    ) -> Result<Value, RpcError> {
+        use futures::stream::{FuturesUnordered, StreamExt};
+
+        let futures: FuturesUnordered<_> = rpc_nodes
+            .into_iter()
+            .map(|node| self.run_coordinator_request_on_node(request.clone(), node))
+            .collect();
+        futures::pin_mut!(futures);
+
+        let mut last_error = None;
+        while let Some(result) = futures.next().await {
+            match result {
+                Ok(val) => return Ok(val),
+                Err(e) => match e.error_struct.as_ref() {
+                    Some(RpcErrorKind::RequestValidationError(_)) => return Err(e),
+                    _ => last_error = Some(e),
+                },
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            RpcError::new_internal_error(None, "no nodes available to handle the query".to_string())
+        }))
+    }
+
+    async fn run_coordinator_request_on_node(
+        &self,
+        request: Request,
+        node: RpcNodeHandle,
+    ) -> Result<Value, RpcError> {
+        match node {
+            RpcNodeHandle::RemoteNode(client) => {
+                let message =
+                    client.transport.send_jsonrpc_request(Message::Request(request), true).await?;
+
+                match message {
+                    Message::Response(resp) => resp.result,
+                    _ => Err(RpcError::new_internal_error(
+                        None,
+                        "failed to parse JSON RPC response".to_string(),
+                    )),
+                }
+            }
+            RpcNodeHandle::LocalNode => {
+                // Box::pin is required because of async recursion
+                Box::pin(
+                    async move { self.process_request(request, RequestSource::Coordinator).await },
+                )
+                .await
+            }
+        }
+    }
+
+    async fn view_account_local(
         &self,
         request_data: RpcViewAccountRequest,
     ) -> Result<RpcViewAccountResponse, RpcViewAccountError> {
@@ -1040,7 +1857,7 @@ impl JsonRpcHandler {
         }
     }
 
-    async fn view_code(
+    async fn view_code_local(
         &self,
         request_data: RpcViewCodeRequest,
     ) -> Result<RpcViewCodeResponse, RpcViewCodeError> {
@@ -1068,7 +1885,7 @@ impl JsonRpcHandler {
         }
     }
 
-    async fn view_state(
+    async fn view_state_local(
         &self,
         request_data: RpcViewStateRequest,
     ) -> Result<RpcViewStateResponse, RpcViewStateError> {
@@ -1078,6 +1895,8 @@ impl JsonRpcHandler {
                 QueryRequest::ViewState {
                     account_id: request_data.account_id,
                     prefix: request_data.prefix,
+                    after_key: request_data.after_key,
+                    limit: request_data.limit,
                     include_proof: request_data.include_proof,
                 },
             ))
@@ -1102,7 +1921,7 @@ impl JsonRpcHandler {
         }
     }
 
-    async fn view_access_key(
+    async fn view_access_key_local(
         &self,
         request_data: RpcViewAccessKeyRequest,
     ) -> Result<RpcViewAccessKeyResponse, RpcViewAccessKeyError> {
@@ -1135,14 +1954,18 @@ impl JsonRpcHandler {
         }
     }
 
-    async fn view_access_key_list(
+    async fn view_access_key_list_local(
         &self,
         request_data: RpcViewAccessKeyListRequest,
     ) -> Result<RpcViewAccessKeyListResponse, RpcViewAccessKeyListError> {
         let result = self
             .view_client_send(ClientQuery::new(
                 request_data.block_reference,
-                QueryRequest::ViewAccessKeyList { account_id: request_data.account_id },
+                QueryRequest::ViewAccessKeyList {
+                    account_id: request_data.account_id,
+                    after_key: request_data.after_key,
+                    limit: request_data.limit,
+                },
             ))
             .await;
         let query_response: QueryResponse =
@@ -1162,7 +1985,40 @@ impl JsonRpcHandler {
         }
     }
 
-    async fn call_function(
+    async fn view_gas_key_nonces_local(
+        &self,
+        request_data: RpcViewGasKeyNoncesRequest,
+    ) -> Result<RpcViewGasKeyNoncesResponse, RpcViewGasKeyNoncesError> {
+        let result = self
+            .view_client_send(ClientQuery::new(
+                request_data.block_reference,
+                QueryRequest::ViewGasKeyNonces {
+                    account_id: request_data.account_id,
+                    public_key: request_data.public_key,
+                },
+            ))
+            .await;
+        let query_response: QueryResponse =
+            result.map_err(<RpcQueryError as Into<RpcViewGasKeyNoncesError>>::into)?;
+        match query_response.kind {
+            near_primitives::views::QueryResponseKind::GasKeyNonces(gas_key_nonces) => {
+                Ok(RpcViewGasKeyNoncesResponse {
+                    nonces: gas_key_nonces.nonces,
+                    block_height: query_response.block_height,
+                    block_hash: query_response.block_hash,
+                })
+            }
+            _ => Err(RpcQueryError::InternalError {
+                error_message: format!(
+                    "Unexpected response kind from near client. Expected: GasKeyNonces, found: {:?}",
+                    query_response.kind
+                ),
+            }
+            .into()),
+        }
+    }
+
+    async fn call_function_local(
         &self,
         request_data: RpcCallFunctionRequest,
     ) -> Result<RpcCallFunctionResponse, RpcCallFunctionError> {
@@ -1173,6 +2029,7 @@ impl JsonRpcHandler {
                     account_id: request_data.account_id,
                     method_name: request_data.method_name,
                     args: request_data.args,
+                    state_init: request_data.state_init,
                 },
             ))
             .await;
@@ -1199,14 +2056,19 @@ impl JsonRpcHandler {
         &self,
         request_data: near_jsonrpc_primitives::types::transactions::RpcTransactionStatusRequest,
         fetch_receipt: bool,
+        method_name: &str,
     ) -> Result<
         near_jsonrpc_primitives::types::transactions::RpcTransactionResponse,
         near_jsonrpc_primitives::types::transactions::RpcTransactionError,
     > {
-        metrics::report_wait_until_metric("tx_status", &request_data.wait_until);
+        metrics::report_wait_until_metric(method_name, &request_data.wait_until);
 
         let tx_status = self
-            .tx_status_fetch(request_data.transaction_info, request_data.wait_until, fetch_receipt)
+            .tx_status_fetch(
+                TransactionToWaitFor::Known(Box::new(request_data.transaction_info)),
+                request_data.wait_until,
+                fetch_receipt,
+            )
             .await?;
         Ok(tx_status.rpc_into())
     }
@@ -1222,7 +2084,35 @@ impl JsonRpcHandler {
         Ok(near_jsonrpc_primitives::types::blocks::RpcBlockResponse { block_view })
     }
 
-    async fn chunk(
+    async fn chunk_sharded(
+        &self,
+        request_data: near_jsonrpc_primitives::types::chunks::RpcChunkRequest,
+    ) -> Result<Value, RpcError> {
+        let (block_hint, shard_hint, strategy) = match &request_data.chunk_reference {
+            ChunkReference::BlockShardId { block_id, shard_id } => {
+                let block_hint = BlockReference::BlockId(block_id.clone()).into();
+                (block_hint, ShardHint::Id(*shard_id), CoordinatorRequestStrategy::Sequential)
+            }
+            ChunkReference::ChunkHash { chunk_id } => {
+                let chunk_hash = ChunkHash::from(*chunk_id);
+                match self.pool.read().try_resolve_chunk_block_and_shard(&chunk_hash) {
+                    Some((height, shard_id)) => (
+                        BlockHint::Height(height),
+                        ShardHint::Id(shard_id),
+                        CoordinatorRequestStrategy::Sequential,
+                    ),
+                    None => (
+                        BlockHint::None,
+                        ShardHint::None,
+                        CoordinatorRequestStrategy::ParallelTakeFirst,
+                    ),
+                }
+            }
+        };
+        self.run_coordinator_request("chunk", request_data, block_hint, shard_hint, strategy).await
+    }
+
+    async fn chunk_local(
         &self,
         request_data: near_jsonrpc_primitives::types::chunks::RpcChunkRequest,
     ) -> Result<
@@ -1234,7 +2124,7 @@ impl JsonRpcHandler {
         Ok(near_jsonrpc_primitives::types::chunks::RpcChunkResponse { chunk_view })
     }
 
-    async fn congestion_level(
+    async fn congestion_level_local(
         &self,
         request_data: near_jsonrpc_primitives::types::congestion::RpcCongestionLevelRequest,
     ) -> Result<
@@ -1269,58 +2159,92 @@ impl JsonRpcHandler {
         })
     }
 
-    async fn receipt(
+    async fn receipt_local(
         &self,
-        request_data: near_jsonrpc_primitives::types::receipts::RpcReceiptRequest,
-    ) -> Result<
-        near_jsonrpc_primitives::types::receipts::RpcReceiptResponse,
-        near_jsonrpc_primitives::types::receipts::RpcReceiptError,
-    > {
+        request_data: RpcReceiptRequest,
+    ) -> Result<RpcReceiptResponse, RpcReceiptError> {
         match self
             .view_client_send(GetReceipt { receipt_id: request_data.receipt_reference.receipt_id })
             .await?
         {
-            Some(receipt_view) => {
-                Ok(near_jsonrpc_primitives::types::receipts::RpcReceiptResponse { receipt_view })
-            }
-            None => {
-                Err(near_jsonrpc_primitives::types::receipts::RpcReceiptError::UnknownReceipt {
-                    receipt_id: request_data.receipt_reference.receipt_id,
-                })
-            }
+            Some(receipt_view) => Ok(RpcReceiptResponse { receipt_view }),
+            None => Err(RpcReceiptError::UnknownReceipt {
+                receipt_id: request_data.receipt_reference.receipt_id,
+            }),
         }
+    }
+
+    async fn receipt_to_tx(
+        &self,
+        request: RpcReceiptToTxRequest,
+    ) -> Result<RpcReceiptToTxResponse, RpcReceiptToTxError> {
+        let response = self
+            .view_client_send(GetReceiptToTx {
+                receipt_id: request.receipt_reference.receipt_id,
+                block_height: request.block_height,
+                shard_id: request.shard_id,
+                window: request.window,
+            })
+            .await?;
+        Ok(RpcReceiptToTxResponse {
+            transaction_hash: response.transaction_hash,
+            sender_account_id: response.sender_account_id,
+        })
     }
 
     async fn changes_in_block(
         &self,
-        request: near_jsonrpc_primitives::types::changes::RpcStateChangesInBlockRequest,
-    ) -> Result<
-        near_jsonrpc_primitives::types::changes::RpcStateChangesInBlockByTypeResponse,
-        near_jsonrpc_primitives::types::changes::RpcStateChangesError,
-    > {
+        request: RpcStateChangesInBlockRequest,
+        source: RequestSource,
+    ) -> Result<RpcStateChangesInBlockByTypeResponse, RpcStateChangesError> {
         let block: near_primitives::views::BlockView =
             self.view_client_send(GetBlock(request.block_reference)).await?;
 
         let block_hash = block.header.hash;
+
+        // Coordinator-forwarded requests must only be answered for shards this
+        // node actually applied. `block_effects` has no account filter, so the
+        // scope is "every shard this node advertises tracking for at this
+        // epoch" — if any of those is missing a ChunkExtra, the response would
+        // be silently partial, so we fail fast and let the coordinator retry.
+        // Direct user requests preserve the legacy best-effort behavior.
+        if source == RequestSource::Coordinator {
+            let epoch_id = EpochId(block.header.epoch_id);
+            let shard_layout =
+                self.shard_layout_for_epoch(&epoch_id).map_err(to_state_changes_internal)?;
+            let required = self.tracked_shard_uids_at_epoch(&shard_layout, &epoch_id)?;
+            self.ensure_chunks_applied(&block_hash, &required).await?;
+        }
+
         let changes = self.view_client_send(GetStateChangesInBlock { block_hash }).await?;
 
-        Ok(near_jsonrpc_primitives::types::changes::RpcStateChangesInBlockByTypeResponse {
-            block_hash: block.header.hash,
-            changes,
-        })
+        Ok(RpcStateChangesInBlockByTypeResponse { block_hash: block.header.hash, changes })
     }
 
     async fn changes_in_block_by_type(
         &self,
-        request: near_jsonrpc_primitives::types::changes::RpcStateChangesInBlockByTypeRequest,
-    ) -> Result<
-        near_jsonrpc_primitives::types::changes::RpcStateChangesInBlockResponse,
-        near_jsonrpc_primitives::types::changes::RpcStateChangesError,
-    > {
+        request: RpcStateChangesInBlockByTypeRequest,
+        source: RequestSource,
+    ) -> Result<RpcStateChangesInBlockResponse, RpcStateChangesError> {
         let block: near_primitives::views::BlockView =
             self.view_client_send(GetBlock(request.block_reference)).await?;
 
         let block_hash = block.header.hash;
+
+        if source == RequestSource::Coordinator {
+            let epoch_id = EpochId(block.header.epoch_id);
+            let shard_layout =
+                self.shard_layout_for_epoch(&epoch_id).map_err(to_state_changes_internal)?;
+            let required: Vec<ShardUId> =
+                extract_target_shards(&request.state_changes_request, &shard_layout)
+                    .into_iter()
+                    .map(|shard_id| ShardUId::from_shard_id_and_layout(shard_id, &shard_layout))
+                    .collect();
+            if !required.is_empty() {
+                self.ensure_chunks_applied(&block_hash, &required).await?;
+            }
+        }
+
         let changes = self
             .view_client_send(GetStateChanges {
                 block_hash,
@@ -1328,10 +2252,288 @@ impl JsonRpcHandler {
             })
             .await?;
 
-        Ok(near_jsonrpc_primitives::types::changes::RpcStateChangesInBlockResponse {
-            block_hash: block.header.hash,
-            changes,
+        Ok(RpcStateChangesInBlockResponse { block_hash: block.header.hash, changes })
+    }
+
+    /// Return the `ShardUId`s of shards this node advertises tracking at
+    /// `epoch_id` (via `TrackedShardsConfig` or validator assignment). Used by
+    /// the `block_effects` coordinator path, where the request carries no
+    /// shard filter and the peer's tracked set is the scope of the response.
+    fn tracked_shard_uids_at_epoch(
+        &self,
+        shard_layout: &ShardLayout,
+        epoch_id: &EpochId,
+    ) -> Result<Vec<ShardUId>, RpcStateChangesError> {
+        let pool = self.pool.read();
+        let mut tracked = Vec::new();
+        for shard_uid in shard_layout.shard_uids() {
+            match pool.shard_tracker.rpc_tracks_shard_at_epoch(shard_uid.shard_id(), epoch_id) {
+                Ok(true) => tracked.push(shard_uid),
+                Ok(false) => {}
+                Err(e) => {
+                    return Err(RpcStateChangesError::InternalError {
+                        error_message: format!("failed to resolve tracked shards: {e}"),
+                    });
+                }
+            }
+        }
+        Ok(tracked)
+    }
+
+    /// Verify that this node has applied every given shard's chunk at
+    /// `block_hash`. Returns `ShardNotApplied` on the first shard that isn't
+    /// applied, so the coordinator can retry on another peer.
+    async fn ensure_chunks_applied(
+        &self,
+        block_hash: &CryptoHash,
+        shard_uids: &[ShardUId],
+    ) -> Result<(), RpcStateChangesError> {
+        for shard_uid in shard_uids {
+            let applied = self
+                .view_client_send(GetChunkExtraExists {
+                    block_hash: *block_hash,
+                    shard_uid: *shard_uid,
+                })
+                .await?;
+            if !applied {
+                return Err(RpcStateChangesError::ShardNotApplied {
+                    shard_id: shard_uid.shard_id(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Scatter-gather coordinator for `block_effects` / `EXPERIMENTAL_changes_in_block`.
+    ///
+    /// Fans out the request to one node per shard, filters each response to the
+    /// assigned shards, and concatenates the results. Retries failed shards with
+    /// different nodes.
+    async fn changes_in_block_sharded(
+        &self,
+        method: &str,
+        request: RpcStateChangesInBlockRequest,
+    ) -> Result<Value, RpcError> {
+        // Fast path: no remote nodes configured, just serve locally.
+        if self.pool.read().nodes.is_empty() {
+            return serialize_response(self.changes_in_block(request, RequestSource::User).await?);
+        }
+
+        // Resolve block locally to get block_hash and epoch_id.
+        let block: BlockView = self
+            .view_client_send(GetBlock(request.block_reference))
+            .await
+            .map_err(RpcStateChangesError::from)?;
+        let block_hash = block.header.hash;
+        let epoch_id = EpochId(block.header.epoch_id);
+
+        let shard_layout = self.shard_layout_for_epoch(&epoch_id)?;
+
+        let all_shards: HashSet<ShardId> = shard_layout.shard_ids().collect();
+
+        let get_params_for_shard_group = |_shards: &[ShardId]| {
+            serde_json::to_value(RpcStateChangesInBlockRequest {
+                block_reference: BlockReference::BlockId(BlockId::Hash(block_hash)),
+            })
+            .map_err(|e| RpcError::serialization_error(e.to_string()))
+        };
+
+        // Scatter-gather with retry loop.
+        let merged_responses = self
+            .run_scatter_gather(method, &get_params_for_shard_group, &epoch_id, all_shards)
+            .await?;
+
+        // Post-filter: each node returns changes for all shards it tracks, but we
+        // only want the shards we assigned to it. This relies on every
+        // StateChangeKindView variant having a meaningful account_id().
+        let mut merged_changes: Vec<StateChangeKindView> = Vec::new();
+        for (assigned_shards, value) in merged_responses {
+            let resp: RpcStateChangesInBlockByTypeResponse =
+                serde_json::from_value(value).map_err(|e| RpcError::parse_error(e.to_string()))?;
+            let filtered = resp.changes.into_iter().filter(|change| {
+                assigned_shards.iter().any(|&shard_id| {
+                    shard_layout.account_id_to_shard_id(change.account_id()) == shard_id
+                })
+            });
+            merged_changes.extend(filtered);
+        }
+
+        serialize_response(RpcStateChangesInBlockByTypeResponse {
+            block_hash,
+            changes: merged_changes,
         })
+    }
+
+    /// Scatter-gather coordinator for `changes` / `EXPERIMENTAL_changes`.
+    ///
+    /// Splits the request's account_ids by shard group, sends per-group
+    /// sub-requests to the appropriate nodes, and concatenates the results.
+    async fn changes_in_block_by_type_sharded(
+        &self,
+        method: &str,
+        request: RpcStateChangesInBlockByTypeRequest,
+    ) -> Result<Value, RpcError> {
+        // Fast path: no remote nodes configured, just serve locally.
+        if self.pool.read().nodes.is_empty() {
+            return serialize_response(
+                self.changes_in_block_by_type(request, RequestSource::User).await?,
+            );
+        }
+
+        // Resolve block locally.
+        let block: BlockView = self
+            .view_client_send(GetBlock(request.block_reference))
+            .await
+            .map_err(RpcStateChangesError::from)?;
+        let block_hash = block.header.hash;
+        let epoch_id = EpochId(block.header.epoch_id);
+
+        let shard_layout = self.shard_layout_for_epoch(&epoch_id)?;
+
+        // Determine which shards we need based on the account_ids in the request.
+        // If there are no target accounts/keys, the underlying handler returns
+        // empty results anyway — skip the scatter-gather entirely.
+        let target_shards: HashSet<ShardId> =
+            extract_target_shards(&request.state_changes_request, &shard_layout);
+        if target_shards.is_empty() {
+            return serialize_response(RpcStateChangesInBlockResponse {
+                block_hash,
+                changes: vec![],
+            });
+        }
+
+        let get_params_for_shard_group = |shards: &[ShardId]| {
+            let sub_request = filter_request_to_shard_group(
+                &request.state_changes_request,
+                shards,
+                &shard_layout,
+            );
+            serde_json::to_value(RpcStateChangesInBlockByTypeRequest {
+                block_reference: BlockReference::BlockId(BlockId::Hash(block_hash)),
+                state_changes_request: sub_request,
+            })
+            .map_err(|e| RpcError::serialization_error(e.to_string()))
+        };
+
+        // Scatter-gather with retry loop.
+        let merged_responses = self
+            .run_scatter_gather(method, &get_params_for_shard_group, &epoch_id, target_shards)
+            .await?;
+
+        let mut merged_changes = Vec::new();
+        for (_assigned_shards, value) in merged_responses {
+            let resp: RpcStateChangesInBlockResponse =
+                serde_json::from_value(value).map_err(|e| RpcError::parse_error(e.to_string()))?;
+            merged_changes.extend(resp.changes);
+        }
+
+        serialize_response(RpcStateChangesInBlockResponse { block_hash, changes: merged_changes })
+    }
+
+    fn shard_layout_for_epoch(&self, epoch_id: &EpochId) -> Result<ShardLayout, RpcError> {
+        self.pool.read().shard_tracker.epoch_manager().get_shard_layout(epoch_id).map_err(|e| {
+            RpcError::new_internal_error(None, format!("failed to get shard layout for epoch: {e}"))
+        })
+    }
+
+    /// Scatter-gather: assign target shards to nodes in groups, fan out one
+    /// request per node group, retry failed groups with different nodes.
+    ///
+    /// Returns `(assigned_shards, response_value)` pairs. Callers interpret
+    /// the responses (filter, parse, merge) as appropriate for the method.
+    async fn run_scatter_gather<F>(
+        &self,
+        method: &str,
+        get_params_for_shard_group: &F,
+        epoch_id: &EpochId,
+        target_shards: HashSet<ShardId>,
+    ) -> Result<Vec<(Vec<ShardId>, Value)>, RpcError>
+    where
+        F: Fn(&[ShardId]) -> Result<Value, RpcError> + Sync,
+    {
+        let mut merged: Vec<(Vec<ShardId>, Value)> = Vec::new();
+        let mut remaining_shards = target_shards;
+        let mut excluded_nodes: HashSet<usize> = HashSet::new();
+
+        while !remaining_shards.is_empty() {
+            let assignments = self.pool.read().one_node_per_group_of_shard(
+                epoch_id,
+                &remaining_shards,
+                &excluded_nodes,
+            )?;
+
+            tracing::debug!(
+                target: "jsonrpc",
+                method,
+                remaining = remaining_shards.len(),
+                groups = assignments.len(),
+                "scatter-gather round"
+            );
+
+            // Build requests for each node group. Bail on serialization error.
+            let mut request_groups = Vec::new();
+            for NodeRequestAssignment { handle, node_idx, assigned_shards } in assignments {
+                let params = get_params_for_shard_group(&assigned_shards)?;
+                let Message::Request(req) = Message::request(method.to_string(), params) else {
+                    unreachable!("Message::request always returns Message::Request");
+                };
+                request_groups.push((handle, req, node_idx, assigned_shards));
+            }
+
+            // Fan out in parallel with per-peer timeout.
+            let per_peer_timeout = Duration::seconds(10);
+            let futures: Vec<_> = request_groups
+                .into_iter()
+                .map(|(handle, req, node_idx, assigned_shards)| {
+                    let fut = self.run_coordinator_request_on_node(req, handle);
+                    let timeout_fut = self.clock.timeout(per_peer_timeout, fut);
+                    async move {
+                        let result = match timeout_fut.await {
+                            Ok(inner) => inner,
+                            Err(_) => Err(RpcError::new_internal_error(
+                                None,
+                                format!("scatter-gather: peer {node_idx} timed out"),
+                            )),
+                        };
+                        (node_idx, assigned_shards, result)
+                    }
+                })
+                .collect();
+
+            let results = futures::future::join_all(futures).await;
+
+            for (node_idx, assigned_shards, result) in results {
+                match result {
+                    Ok(value) => {
+                        for shard_id in &assigned_shards {
+                            remaining_shards.remove(shard_id);
+                        }
+                        merged.push((assigned_shards, value));
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "jsonrpc",
+                            method,
+                            node_idx,
+                            ?assigned_shards,
+                            error = %e,
+                            "scatter-gather: peer failed"
+                        );
+                        // Don't retry on request validation errors — they're
+                        // deterministic and every node will return the same.
+                        if matches!(
+                            e.error_struct.as_ref(),
+                            Some(RpcErrorKind::RequestValidationError(_))
+                        ) {
+                            return Err(e);
+                        }
+                        excluded_nodes.insert(node_idx);
+                    }
+                }
+            }
+        }
+
+        Ok(merged)
     }
 
     async fn next_light_client_block(
@@ -1347,7 +2549,28 @@ impl JsonRpcHandler {
         Ok(response.rpc_into())
     }
 
-    async fn light_client_execution_outcome_proof(
+    async fn light_client_proof_sharded(
+        &self,
+        method_name: &str,
+        request_data: near_jsonrpc_primitives::types::light_client::RpcLightClientExecutionProofRequest,
+    ) -> Result<Value, RpcError> {
+        let account_id = match &request_data.id {
+            TransactionOrReceiptId::Transaction { sender_id, .. } => sender_id.clone(),
+            TransactionOrReceiptId::Receipt { receiver_id, .. } => receiver_id.clone(),
+        };
+        let block_hint = BlockHint::Hash(request_data.light_client_head);
+        let shard_hint = ShardHint::Account(account_id);
+        self.run_coordinator_request(
+            method_name,
+            request_data,
+            block_hint,
+            shard_hint,
+            CoordinatorRequestStrategy::Sequential,
+        )
+        .await
+    }
+
+    async fn light_client_proof_local(
         &self,
         request: near_jsonrpc_primitives::types::light_client::RpcLightClientExecutionProofRequest,
     ) -> Result<
@@ -1396,6 +2619,71 @@ impl JsonRpcHandler {
         Ok(near_jsonrpc_primitives::types::light_client::RpcLightClientBlockProofResponse {
             block_header_lite: block_proof.block_header_lite,
             block_proof: block_proof.proof,
+        })
+    }
+
+    #[cfg(feature = "protocol_feature_spice")]
+    async fn light_client_chunk_execution_proof(
+        &self,
+        request: near_jsonrpc_primitives::types::light_client::RpcLightClientChunkExecutionProofRequest,
+    ) -> Result<
+        near_jsonrpc_primitives::types::light_client::RpcLightClientChunkExecutionProofResponse,
+        near_jsonrpc_primitives::types::light_client::RpcLightClientProofError,
+    > {
+        let near_jsonrpc_primitives::types::light_client::RpcLightClientChunkExecutionProofRequest {
+            chunk_id,
+            light_client_head,
+        } = request;
+        let chunk_execution_proof: ChunkExecutionProofView = self
+            .view_client_send(GetLightClientChunkExecutionProof { chunk_id, light_client_head })
+            .await?;
+        Ok(near_jsonrpc_primitives::types::light_client::RpcLightClientChunkExecutionProofResponse {
+            chunk_execution_proof,
+        })
+    }
+
+    #[cfg(feature = "protocol_feature_spice")]
+    async fn light_client_execution_outcome_proof(
+        &self,
+        request: near_jsonrpc_primitives::types::light_client::RpcLightClientExecutionOutcomeProofRequest,
+    ) -> Result<
+        near_jsonrpc_primitives::types::light_client::RpcLightClientExecutionOutcomeProofResponse,
+        near_jsonrpc_primitives::types::light_client::RpcLightClientProofError,
+    > {
+        let near_jsonrpc_primitives::types::light_client::RpcLightClientExecutionOutcomeProofRequest {
+            id,
+            light_client_head,
+        } = request;
+        let response: GetLightClientExecutionOutcomeProofResponse = self
+            .view_client_send(GetLightClientExecutionOutcomeProof { id, light_client_head })
+            .await?;
+        Ok(
+            near_jsonrpc_primitives::types::light_client::RpcLightClientExecutionOutcomeProofResponse {
+                chunk_execution_proof: response.chunk_execution_proof,
+                outcome_proof: response.outcome_proof,
+            },
+        )
+    }
+
+    #[cfg(feature = "protocol_feature_spice")]
+    async fn light_client_state_proof(
+        &self,
+        request: near_jsonrpc_primitives::types::light_client::RpcLightClientStateProofRequest,
+    ) -> Result<
+        near_jsonrpc_primitives::types::light_client::RpcLightClientStateProofResponse,
+        near_jsonrpc_primitives::types::light_client::RpcLightClientProofError,
+    > {
+        let near_jsonrpc_primitives::types::light_client::RpcLightClientStateProofRequest {
+            chunk_id,
+            target,
+            light_client_head,
+        } = request;
+        let response: GetLightClientStateProofResponse = self
+            .view_client_send(GetLightClientStateProof { chunk_id, target, light_client_head })
+            .await?;
+        Ok(near_jsonrpc_primitives::types::light_client::RpcLightClientStateProofResponse {
+            chunk_execution_proof: response.chunk_execution_proof,
+            state_proof: response.state_proof,
         })
     }
 
@@ -1516,7 +2804,7 @@ impl JsonRpcHandler {
             .await
             .map_err(RpcFrom::rpc_from)?;
 
-        timeout(self.polling_config.polling_timeout, async {
+        let future = async {
             loop {
                 let patch_state_finished = self
                     .client_sender
@@ -1530,11 +2818,14 @@ impl JsonRpcHandler {
                 {
                     break;
                 }
-                let _ = sleep(self.polling_config.polling_interval).await;
+                self.clock.sleep(self.polling_config.polling_interval).await;
             }
-        })
-        .await
-        .expect("patch state should happen at next block, never timeout");
+        };
+
+        self.clock
+            .timeout(self.polling_config.polling_timeout, future)
+            .await
+            .expect("patch state should happen at next block, never timeout");
 
         Ok(near_jsonrpc_primitives::types::sandbox::RpcSandboxPatchStateResponse {})
     }
@@ -1557,7 +2848,7 @@ impl JsonRpcHandler {
 
         // Hard limit the request to timeout at an hour, since fast forwarding can take a while,
         // where we can leave it to the rpc clients to set their own timeouts if necessary.
-        timeout(Duration::from_secs(60 * 60), async {
+        let future = async {
             loop {
                 let fast_forward_finished = self
                     .client_sender
@@ -1572,38 +2863,34 @@ impl JsonRpcHandler {
                     _ => (),
                 }
 
-                let _ = sleep(self.polling_config.polling_interval).await;
+                self.clock.sleep(self.polling_config.polling_interval).await;
             }
             Ok(())
-        })
-        .await
-        .map_err(|_| {
-            near_jsonrpc_primitives::types::sandbox::RpcSandboxFastForwardError::InternalError {
-                error_message: "sandbox failed to fast forward within reasonable time of an hour"
-                    .to_string(),
-            }
-        })?
-        .map_err(|err| {
-            near_jsonrpc_primitives::types::sandbox::RpcSandboxFastForwardError::InternalError {
-                error_message: format!("sandbox failed to fast forward due to: {:?}", err),
-            }
-        })?;
+        };
+        self.clock
+            .timeout(Duration::seconds(3600), future)
+            .await
+            .map_err(|_| {
+                near_jsonrpc_primitives::types::sandbox::RpcSandboxFastForwardError::InternalError {
+                    error_message:
+                        "sandbox failed to fast forward within reasonable time of an hour"
+                            .to_string(),
+                }
+            })?
+            .map_err(|err| {
+                near_jsonrpc_primitives::types::sandbox::RpcSandboxFastForwardError::InternalError {
+                    error_message: format!("sandbox failed to fast forward due to: {:?}", err),
+                }
+            })?;
 
         Ok(near_jsonrpc_primitives::types::sandbox::RpcSandboxFastForwardResponse {})
     }
 }
 
-#[cfg(feature = "test_features")]
 impl JsonRpcHandler {
     fn adv_disable_header_sync(&self, _params: Value) -> Result<Value, RpcError> {
         self.client_sender.send(near_client::NetworkAdversarialMessage::AdvDisableHeaderSync);
         self.view_client_sender.send(near_client::NetworkAdversarialMessage::AdvDisableHeaderSync);
-        Ok(Value::String(String::new()))
-    }
-
-    fn adv_disable_doomslug(&self, _params: Value) -> Result<Value, RpcError> {
-        self.client_sender.send(near_client::NetworkAdversarialMessage::AdvDisableDoomslug);
-        self.view_client_sender.send(near_client::NetworkAdversarialMessage::AdvDisableDoomslug);
         Ok(Value::String(String::new()))
     }
 
@@ -1635,20 +2922,6 @@ impl JsonRpcHandler {
         self.view_client_sender
             .send(near_client::NetworkAdversarialMessage::AdvSwitchToHeight(height));
         Ok(Value::String(String::new()))
-    }
-
-    async fn adv_get_saved_blocks(&self, _params: Value) -> Result<Value, RpcError> {
-        match self
-            .client_sender
-            .send_async(near_client::NetworkAdversarialMessage::AdvGetSavedBlocks)
-            .await
-        {
-            Ok(result) => match result {
-                Some(value) => serialize_response(value),
-                None => Err(RpcError::server_error::<String>(None)),
-            },
-            _ => Err(RpcError::server_error::<String>(None)),
-        }
     }
 
     /// First, stop GC by sending a message to GC Actor. Then run store validator inside Client.
@@ -1706,9 +2979,15 @@ async fn handle_unknown_block(request: Message, handler: State<Arc<JsonRpcHandle
 
 async fn rpc_handler(
     State(handler): State<Arc<JsonRpcHandler>>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<Message>,
 ) -> Response {
-    let message = handler.process(request.clone()).await;
+    let source = if headers.contains_key(SHARDED_RPC_COORDINATOR_HEADER) {
+        RequestSource::Coordinator
+    } else {
+        RequestSource::User
+    };
+    let message = handler.process(request.clone(), source).await;
     let Message::Response(response) = &message else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1836,6 +3115,19 @@ async fn debug_epoch_info_handler(
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
+async fn debug_epoch_info_light_handler(
+    State(handler): State<Arc<JsonRpcHandler>>,
+    Path(epoch_id_str): Path<String>,
+) -> Response {
+    let Ok(epoch_id) = epoch_id_str.parse::<near_primitives::types::EpochId>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match handler.debug_epoch_info_light(Some(epoch_id)).await {
+        Ok(Some(value)) => (StatusCode::OK, Json(value)).into_response(),
+        Ok(None) => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
 
 async fn health_handler(State(handler): State<Arc<JsonRpcHandler>>) -> Response {
     match handler.health().await {
@@ -1891,7 +3183,7 @@ fn get_cors(cors_allowed_origins: &[String]) -> CorsLayer {
     }
     cors.allow_methods([Method::GET, Method::POST])
         .allow_headers([AUTHORIZATION, ACCEPT, CONTENT_TYPE])
-        .max_age(std::time::Duration::from_secs(3600))
+        .max_age(std::time::Duration::from_hours(1))
 }
 
 macro_rules! debug_page_string {
@@ -1945,6 +3237,7 @@ async fn display_debug_html(
 /// routes and middleware but does not start an HTTP server. Useful for testing
 /// or when you need the Router for custom server setup.
 pub fn create_jsonrpc_app(
+    clock: Clock,
     config: RpcConfig,
     genesis_config: GenesisConfig,
     client_sender: ClientSenderForRpc,
@@ -1952,20 +3245,26 @@ pub fn create_jsonrpc_app(
     process_tx_sender: ProcessTxSenderForRpc,
     peer_manager_sender: PeerManagerSenderForRpc,
     block_notification_watcher: tokio::sync::watch::Receiver<Option<BlockNotificationMessage>>,
-    #[cfg(feature = "test_features")] gc_sender: GCSenderForRpc,
+    gc_sender: GCSenderForRpc,
+    adversarial_mode: AdversarialMode,
     entity_debug_handler: Arc<dyn EntityDebugHandler>,
+    pool: Arc<RwLock<ShardedRpcPool>>,
 ) -> Router {
     let RpcConfig {
         cors_allowed_origins,
         polling_config,
         limits_config,
         enable_debug_rpc,
+        enable_indexer_rpc,
+        indexer_max_concurrent_requests,
         experimental_debug_pages_src_path: debug_pages_src_path,
         ..
     } = config;
 
     // Create shared state
     let handler = Arc::new(JsonRpcHandler {
+        indexer_requests: Semaphore::new(indexer_max_concurrent_requests),
+        clock,
         client_sender,
         view_client_sender,
         process_tx_sender,
@@ -1973,11 +3272,13 @@ pub fn create_jsonrpc_app(
         polling_config,
         genesis_config,
         enable_debug_rpc,
+        enable_indexer_rpc,
         debug_pages_src_path: debug_pages_src_path.map(Into::into),
         entity_debug_handler,
-        #[cfg(feature = "test_features")]
         gc_sender,
+        adversarial_mode,
         block_notification_watcher,
+        pool,
     });
 
     // Build router
@@ -1999,6 +3300,7 @@ pub fn create_jsonrpc_app(
             )
             .route("/debug/api/block_status", get(debug_block_status_handler))
             .route("/debug/api/epoch_info/{epoch_id}", get(debug_epoch_info_handler))
+            .route("/debug/api/epoch_info_light/{epoch_id}", get(debug_epoch_info_light_handler))
             .route("/debug/api/instrumented_threads", get(debug_instrumented_threads_handler))
             .route("/debug/api/{*api_path}", get(debug_handler))
             .route("/debug/client_config", get(client_config_handler))
@@ -2020,6 +3322,7 @@ pub fn create_jsonrpc_app(
 ///
 /// Starts HTTP server(s) listening for RPC requests using the provided future spawner.
 pub async fn start_http(
+    clock: Clock,
     config: RpcConfig,
     genesis_config: GenesisConfig,
     client_sender: ClientSenderForRpc,
@@ -2027,8 +3330,10 @@ pub async fn start_http(
     process_tx_sender: ProcessTxSenderForRpc,
     peer_manager_sender: PeerManagerSenderForRpc,
     block_notification_watcher: tokio::sync::watch::Receiver<Option<BlockNotificationMessage>>,
-    #[cfg(feature = "test_features")] gc_sender: GCSenderForRpc,
+    gc_sender: GCSenderForRpc,
+    adversarial_mode: AdversarialMode,
     entity_debug_handler: Arc<dyn EntityDebugHandler>,
+    pool: Arc<RwLock<ShardedRpcPool>>,
     future_spawner: &dyn FutureSpawner,
 ) {
     let addr = config.addr;
@@ -2038,6 +3343,7 @@ pub async fn start_http(
 
     // Create the axum app using the extracted function
     let app = create_jsonrpc_app(
+        clock,
         config,
         genesis_config,
         client_sender,
@@ -2045,9 +3351,10 @@ pub async fn start_http(
         process_tx_sender,
         peer_manager_sender,
         block_notification_watcher,
-        #[cfg(feature = "test_features")]
         gc_sender,
+        adversarial_mode,
         entity_debug_handler,
+        pool,
     );
 
     // Bind to socket here, so callers can be sure they can connect once this function returns.

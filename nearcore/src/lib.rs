@@ -3,35 +3,36 @@ pub use crate::config::{NearConfig, init_configs, load_config, load_test_config}
 #[cfg(feature = "json_rpc")]
 use crate::entity_debug::EntityDebugHandlerImpl;
 use crate::metrics::spawn_trie_metrics_loop;
-
-use crate::state_sync::StateSyncDumper;
+use crate::state_sync_dumper::StateSyncDumper;
 use anyhow::Context;
 use near_async::messaging::{IntoMultiSender, IntoSender, LateBoundSender, noop};
-use near_async::time::{self, Clock};
-use near_chain::rayon_spawner::RayonAsyncComputationSpawner;
+use near_async::thread_pool::{
+    PartialWitnessValidationThreadPool, WitnessCreationThreadPool,
+    background_contract_compilation_coordinator_pool,
+};
+use near_async::time::Clock;
 use near_chain::resharding::resharding_actor::ReshardingActor;
 pub use near_chain::runtime::NightshadeRuntime;
-use near_chain::spice_core::SpiceCoreReader;
-use near_chain::spice_core_writer_actor::SpiceCoreWriterActor;
+use near_chain::spice::chunk_application::ChunkPersistenceConfig;
+use near_chain::spice::core::SpiceCoreReader;
+use near_chain::spice::core_writer_actor::SpiceCoreWriterActor;
 use near_chain::state_snapshot_actor::{
     SnapshotCallbacks, StateSnapshotActor, get_delete_snapshot_callback, get_make_snapshot_callback,
 };
 use near_chain::types::RuntimeAdapter;
-use near_chain::{
-    ApplyChunksSpawner, Chain, ChainGenesis, PartialWitnessValidationThreadPool,
-    WitnessCreationThreadPool,
-};
-use near_chain_configs::{MutableValidatorSigner, ReshardingHandle};
+use near_chain::{ApplyChunksSpawner, Chain, ChainGenesis};
+use near_chain_configs::{AdversarialMode, MutableValidatorSigner, ReshardingHandle};
 use near_chunks::shards_manager_actor::start_shards_manager;
 use near_client::adapter::client_sender_for_network;
 use near_client::archive::cloud_archival_writer::{
     CloudArchivalWriterHandle, create_cloud_archival_writer,
 };
 use near_client::archive::cold_store_actor::create_cold_store_actor;
-use near_client::chunk_executor_actor::{ChunkExecutorActor, ChunkExecutorConfig};
+use near_client::client_actor::ShutdownReason;
 use near_client::gc_actor::GCActor;
-use near_client::spice_chunk_validator_actor::SpiceChunkValidatorActor;
-use near_client::spice_data_distributor_actor::SpiceDataDistributorActor;
+use near_client::spice::chunk_executor_actor::ChunkExecutorActor;
+use near_client::spice::chunk_validator_actor::SpiceChunkValidatorActor;
+use near_client::spice::data_distributor_actor::SpiceDataDistributorActor;
 use near_client::{
     ChunkValidationSenderForPartialWitness, ConfigUpdater, PartialWitnessActor, RpcHandlerActor,
     RpcHandlerConfig, StartClientResult, StateRequestActor, ViewClientActor,
@@ -40,6 +41,8 @@ use near_client::{
 use near_epoch_manager::EpochManager;
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
+#[cfg(feature = "json_rpc")]
+use near_jsonrpc::sharded_rpc::ShardedRpcPool;
 use near_network::PeerManagerActor;
 use near_network::types::PeerManagerAdapter;
 use near_primitives::genesis::GenesisId;
@@ -51,24 +54,27 @@ use near_store::genesis::initialize_sharded_genesis_state;
 use near_store::metrics::spawn_db_metrics_loop;
 use near_store::{NodeStorage, Store, StoreOpenerError};
 use near_telemetry::TelemetryActor;
+#[cfg(feature = "json_rpc")]
+use parking_lot::RwLock;
+use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::broadcast;
 
-pub mod append_only_map;
 pub mod config;
-#[cfg(test)]
+#[cfg(all(test, feature = "json_rpc", feature = "rosetta_rpc"))]
 mod config_duration_test;
 mod config_validate;
 mod download_file;
 pub mod dyn_config;
 #[cfg(feature = "json_rpc")]
 pub mod entity_debug;
+#[cfg(feature = "json_rpc")]
 mod entity_debug_serializer;
 mod metrics;
 pub mod migrations;
-pub mod state_sync;
+pub mod state_sync_dumper;
 use near_async::ActorSystem;
 use near_async::futures::FutureSpawner;
 use near_async::multithread::MultithreadRuntimeHandle;
@@ -97,7 +103,7 @@ pub fn get_default_home() -> PathBuf {
 // TODO(cloud_archival) There seems to be some legacy complexity around the
 // `archive` config option and `DbKind` — maybe it can be simplified.
 pub fn open_storage(home_dir: &Path, near_config: &NearConfig) -> anyhow::Result<NodeStorage> {
-    let migrator = migrations::Migrator::new(near_config);
+    let migrator = migrations::Migrator::new(near_config, home_dir);
     let opener = NodeStorage::opener(
         home_dir,
         &near_config.config.store,
@@ -192,36 +198,36 @@ pub fn open_storage(home_dir: &Path, near_config: &NearConfig) -> anyhow::Result
 
     assert_eq!(
         near_config.config.archive,
-        storage.is_local_archive()? || storage.is_cloud_archive()
+        storage.is_local_archive() || storage.is_cloud_archive()
     );
     Ok(storage)
 }
 
 // Safely get the split store while checking that all conditions to use it are met.
-fn get_split_store(config: &NearConfig, storage: &NodeStorage) -> anyhow::Result<Option<Store>> {
+fn get_split_store(config: &NearConfig, storage: &NodeStorage) -> Option<Store> {
     // SplitStore should only be used on archival nodes.
     if !config.config.archive {
-        return Ok(None);
+        return None;
     }
 
     // SplitStore should only be used if cold store is configured.
     if config.config.cold_store.is_none() {
-        return Ok(None);
+        return None;
     }
 
     // SplitStore should only be used in the view client if it is enabled.
     if !config.config.split_storage.as_ref().is_some_and(|c| c.enable_split_storage_view_client) {
-        return Ok(None);
+        return None;
     }
 
     // SplitStore should only be used if the migration is finished. The
     // migration to cold store is finished when the db kind of the hot store is
     // changed from Archive to Hot.
-    if storage.get_hot_store().get_db_kind()? != Some(DbKind::Hot) {
-        return Ok(None);
+    if storage.get_hot_store().get_db_kind() != Some(DbKind::Hot) {
+        return None;
     }
 
-    Ok(storage.get_split_store())
+    storage.get_split_store()
 }
 
 fn new_spice_client_config(
@@ -236,14 +242,14 @@ fn new_spice_client_config(
 ) -> SpiceClientConfig {
     let spice_client_config = if cfg!(feature = "protocol_feature_spice") {
         SpiceClientConfig {
-            chunk_executor_sender: chunk_executor_adapter.as_sender(),
+            chunk_executor_sender: chunk_executor_adapter.as_multi_sender(),
             spice_chunk_validator_sender: spice_chunk_validator_adapter.as_sender(),
             spice_data_distributor_sender: spice_data_distributor_adapter.as_sender(),
             spice_core_writer_sender: spice_core_writer_adapter.as_sender(),
         }
     } else {
         SpiceClientConfig {
-            chunk_executor_sender: noop().into_sender(),
+            chunk_executor_sender: noop().into_multi_sender(),
             spice_chunk_validator_sender: noop().into_sender(),
             spice_data_distributor_sender: noop().into_sender(),
             spice_core_writer_sender: noop().into_sender(),
@@ -260,7 +266,8 @@ fn spawn_spice_actors(
     shard_tracker: ShardTracker,
     runtime: Arc<NightshadeRuntime>,
     network_adapter: PeerManagerAdapter,
-    chunk_executor_config: ChunkExecutorConfig,
+    chunk_persistence_config: ChunkPersistenceConfig,
+    snapshot_callbacks: Option<SnapshotCallbacks>,
     chunk_executor_adapter: &Arc<LateBoundSender<TokioRuntimeHandle<ChunkExecutorActor>>>,
     spice_chunk_validator_adapter: &Arc<
         LateBoundSender<TokioRuntimeHandle<SpiceChunkValidatorActor>>,
@@ -278,6 +285,8 @@ fn spawn_spice_actors(
     let spice_core_writer_actor = SpiceCoreWriterActor::new(
         runtime.store().chain_store(),
         epoch_manager.clone(),
+        shard_tracker.clone(),
+        validator_signer.clone(),
         spice_core_reader.clone(),
         chunk_executor_adapter.as_sender(),
         spice_chunk_validator_adapter.as_sender(),
@@ -286,6 +295,7 @@ fn spawn_spice_actors(
     spice_core_writer_adapter.bind(spice_core_writer_addr);
 
     let spice_data_distributor_actor = SpiceDataDistributorActor::new(
+        Clock::real(),
         epoch_manager.clone(),
         runtime.store().chain_store(),
         validator_signer.clone(),
@@ -293,6 +303,8 @@ fn spawn_spice_actors(
         spice_core_reader,
         network_adapter.clone(),
         chunk_executor_adapter.as_sender(),
+        spice_chunk_validator_adapter.as_sender(),
+        spice_chunk_validator_adapter.as_sender(),
         spice_chunk_validator_adapter.as_sender(),
     );
     let spice_data_distributor_addr = actor_system.spawn_tokio_actor(spice_data_distributor_actor);
@@ -307,14 +319,14 @@ fn spawn_spice_actors(
         network_adapter.clone(),
         validator_signer.clone(),
         {
-            let thread_limit = runtime.get_shard_layout(PROTOCOL_VERSION).num_shards() as usize;
+            let thread_limit = runtime.get_shard_limit(PROTOCOL_VERSION) as usize * 3;
             ApplyChunksSpawner::default().into_spawner(thread_limit)
         },
-        Default::default(),
         chunk_executor_adapter.as_sender(),
         spice_core_writer_adapter.as_sender(),
         spice_data_distributor_adapter.as_multi_sender(),
-        chunk_executor_config,
+        chunk_persistence_config,
+        snapshot_callbacks,
     );
     let chunk_executor_addr = actor_system.spawn_tokio_actor(chunk_executor_actor);
     chunk_executor_adapter.bind(chunk_executor_addr);
@@ -336,16 +348,13 @@ fn spawn_spice_actors(
 pub struct NearNode {
     pub client: TokioRuntimeHandle<ClientActor>,
     pub view_client: MultithreadRuntimeHandle<ViewClientActor>,
-    // TODO(darioush): Remove once we migrate `slow_test_state_sync_headers` and
-    // `slow_test_state_sync_headers_no_tracked_shards` to testloop.
-    pub state_request_client: MultithreadRuntimeHandle<StateRequestActor>,
     pub rpc_handler: MultithreadRuntimeHandle<RpcHandlerActor>,
     #[cfg(feature = "tx_generator")]
     pub tx_generator: TokioRuntimeHandle<GeneratorActor>,
     /// The cold_store_loop_handle will only be set if the cold store is configured.
     /// It's a handle to control the cold store actor that copies data from the hot store to the cold store.
     pub cold_store_loop_handle: Option<Arc<AtomicBool>>,
-    /// The `cloud_archival_handle` will only be set if the cloud archival writer is configured. It's a handle
+    /// The `cloud_archival_writer_handle` will only be set if the cloud archival writer is configured. It's a handle
     /// to control the cloud archival actor that archives data from the hot store to the cloud archival.
     pub cloud_archival_writer_handle: Option<CloudArchivalWriterHandle>,
     // A handle that allows the main process to interrupt resharding if needed.
@@ -369,7 +378,7 @@ pub fn start_with_config_and_synchronization(
     actor_system: ActorSystem,
     // 'shutdown_signal' will notify the corresponding `oneshot::Receiver` when an instance of
     // `ClientActor` gets dropped.
-    shutdown_signal: Option<broadcast::Sender<()>>,
+    shutdown_signal: Option<broadcast::Sender<ShutdownReason>>,
     config_updater: Option<ConfigUpdater>,
 ) -> impl Future<Output = anyhow::Result<NearNode>> {
     // Pins the future to avoid large stack frame.
@@ -382,14 +391,75 @@ pub fn start_with_config_and_synchronization(
     ))
 }
 
+/// Returned when a node with adversarial behavior starts without `ADVERSARY_CONSENT=1`.
+#[derive(thiserror::Error, Debug)]
+#[error("adversarial_mode is {0:?}, set ADVERSARY_CONSENT=1 to start the node")]
+pub struct MissingAdversaryConsentError(pub AdversarialMode);
+
+/// Refuses to start a node with adversarial behavior unless `ADVERSARY_CONSENT=1` is set.
+/// `adversary_consent` is the value of that env var.
+fn check_adversary_consent(
+    adversarial_mode: AdversarialMode,
+    adversary_consent: Option<&str>,
+) -> anyhow::Result<()> {
+    if adversarial_mode == AdversarialMode::None {
+        return Ok(());
+    }
+    tracing::error!(
+        target: "neard",
+        ?adversarial_mode,
+        "this node has adversarial behavior enabled, do not use in production"
+    );
+    if adversary_consent != Some("1") {
+        return Err(MissingAdversaryConsentError(adversarial_mode).into());
+    }
+    Ok(())
+}
+
+// Without `json_rpc` there is no RPC server to await or to hand the clones to.
+#[cfg_attr(not(feature = "json_rpc"), allow(clippy::unused_async, clippy::redundant_clone))]
 pub async fn start_with_config_and_synchronization_impl(
     home_dir: &Path,
     config: NearConfig,
     actor_system: ActorSystem,
-    shutdown_signal: Option<broadcast::Sender<()>>,
+    shutdown_signal: Option<broadcast::Sender<ShutdownReason>>,
     config_updater: Option<ConfigUpdater>,
 ) -> anyhow::Result<NearNode> {
+    check_adversary_consent(
+        config.config.adversarial_mode,
+        env::var("ADVERSARY_CONSENT").ok().as_deref(),
+    )?;
+    if config.config.enable_compiler_daemon {
+        // Keep using the running executable's inode after a rename-over binary
+        // upgrade. Resolving this symlink up front would leave a stale deleted
+        // path and make later lazy worker spawns fail.
+        #[cfg(target_os = "linux")]
+        let current_exe = PathBuf::from("/proc/self/exe");
+        #[cfg(not(target_os = "linux"))]
+        let current_exe =
+            std::env::current_exe().context("failed to locate the neard executable")?;
+        tracing::info!(path = %current_exe.display(), "using neard as compiler daemon binary");
+        near_vm_runner::compiler_daemon::set_daemon_binary(current_exe);
+        let status = near_vm_runner::compiler_daemon::start_daemon()
+            .map_err(anyhow::Error::msg)
+            .context("failed to start compiler daemon")?;
+        tracing::info!(
+            compatibility_hash = status.compiler_compatibility_hash,
+            isolation = ?status.isolation,
+            "compiler daemon worker is ready"
+        );
+    } else {
+        tracing::info!("compiler daemon is disabled, WASM compilation will run in-process");
+    }
+
     let storage = open_storage(home_dir, &config)?;
+    // Before any actor is spawned, so the GC actor never starts on this store.
+    if storage.get_hot_store().cloud_archival_store().reader_head().is_some() {
+        anyhow::bail!(
+            "this store was written by a cloud-archive reader and cannot be used by a running \
+             node; point the cloud-archive tool at it instead"
+        );
+    }
     if config.client_config.enable_statistics_export {
         let period = config.client_config.log_summary_period;
         spawn_db_metrics_loop(actor_system.clone(), &storage, period);
@@ -402,24 +472,18 @@ pub async fn start_with_config_and_synchronization_impl(
     );
 
     let epoch_id = EpochId::default();
-    let genesis_epoch_config = epoch_manager.get_epoch_config(&epoch_id)?;
+    // Take the layout from the genesis EpochInfo the EpochManager just wrote rather than
+    // re-deriving it, so genesis state can never be built under a different layout than the
+    // one the epoch manager recorded.
+    let genesis_shard_layout = epoch_manager.get_shard_layout(&epoch_id)?;
     // Initialize genesis_state in store either from genesis config or dump before other components.
     // We only initialize if the genesis state is not already initialized in store.
-    // This sets up genesis_state_roots and genesis_hash in store.
+    // This sets up the genesis state roots and genesis height in store.
     initialize_sharded_genesis_state(
         storage.get_hot_store(),
         &config.genesis,
-        &genesis_epoch_config,
+        &genesis_shard_layout,
         Some(home_dir),
-    );
-
-    // Spawn this after initializing genesis, or else the metrics may fail to be exported.
-    spawn_trie_metrics_loop(
-        actor_system.clone(),
-        config.clone(),
-        storage.get_hot_store(),
-        config.client_config.log_summary_period,
-        epoch_manager.clone(),
     );
 
     let shard_tracker = ShardTracker::new(
@@ -437,7 +501,7 @@ pub async fn start_with_config_and_synchronization_impl(
 
     // Get the split store. If split store is some then create a new set of structures for
     // the view client. Otherwise just re-use the existing ones.
-    let split_store = get_split_store(&config, &storage)?;
+    let split_store = get_split_store(&config, &storage);
     let (view_epoch_manager, view_shard_tracker, view_runtime) =
         if let Some(split_store) = &split_store {
             let view_epoch_manager = EpochManager::new_arc_handle(
@@ -450,17 +514,22 @@ pub async fn start_with_config_and_synchronization_impl(
                 epoch_manager.clone(),
                 config.validator_signer.clone(),
             );
-            let view_runtime = NightshadeRuntime::from_config(
+            // The view client finds the external calls the main runtime applies.
+            let view_runtime = NightshadeRuntime::from_config_with_external_call_cache(
                 home_dir,
                 split_store.clone(),
                 &config,
                 view_epoch_manager.clone(),
+                Some(runtime.external_call_cache().clone()),
             )
             .context("could not create the transaction runtime")?;
             (view_epoch_manager, view_shard_tracker, view_runtime)
         } else {
             (epoch_manager.clone(), shard_tracker.clone(), runtime.clone())
         };
+
+    // Split storage (cold+hot) when available, otherwise just hot storage.
+    let maybe_split_store = split_store.clone().unwrap_or_else(|| storage.get_hot_store());
 
     let result = create_cold_store_actor(
         config.config.save_trie_changes,
@@ -481,19 +550,18 @@ pub async fn start_with_config_and_synchronization_impl(
     let cloud_archival_writer_handle = create_cloud_archival_writer(
         Clock::real(),
         actor_system.new_future_spawner("cloud archival").into(),
-        config.config.cloud_archival_writer,
+        config.client_config.cloud_archival_writer.clone(),
         config.genesis.config.genesis_height,
-        runtime.clone(),
         storage.get_hot_store(),
         storage.get_cloud_storage(),
         shard_tracker.clone(),
         epoch_manager.clone(),
-    )?;
+    );
 
     let telemetry =
         TelemetryActor::spawn_tokio_actor(actor_system.clone(), config.telemetry_config.clone());
     let chain_genesis = ChainGenesis::new(&config.genesis.config);
-    let state_roots = near_store::get_genesis_state_roots(runtime.store())?
+    let state_roots = near_store::get_genesis_state_roots(runtime.store())
         .expect("genesis should be initialized.");
     let (genesis_block, _genesis_chunks) = Chain::make_genesis_block(
         epoch_manager.as_ref(),
@@ -526,24 +594,14 @@ pub async fn start_with_config_and_synchronization_impl(
         config.validator_signer.clone(),
     );
 
-    // Use dedicated thread pool for StateRequestActor
-    let state_request_addr = {
-        let runtime = runtime.clone();
-        let epoch_manager = epoch_manager.clone();
-        actor_system.spawn_multithread_actor(
-            config.client_config.state_request_server_threads,
-            move || {
-                StateRequestActor::new(
-                    Clock::real(),
-                    runtime.clone(),
-                    epoch_manager.clone(),
-                    genesis_id.hash,
-                    config.client_config.state_request_throttle_period,
-                    config.client_config.state_requests_per_throttle_period,
-                )
-            },
-        )
-    };
+    let state_request_addr = StateRequestActor::spawn_multithread_actor(
+        Clock::real(),
+        actor_system.clone(),
+        runtime.clone(),
+        epoch_manager.clone(),
+        genesis_id.hash,
+        &config.client_config,
+    );
 
     let state_snapshot_sender = LateBoundSender::new();
     let state_snapshot_actor = StateSnapshotActor::new(
@@ -561,6 +619,7 @@ pub async fn start_with_config_and_synchronization_impl(
         runtime.get_flat_storage_manager(),
     );
     let snapshot_callbacks = SnapshotCallbacks { make_snapshot_callback, delete_snapshot_callback };
+    let snapshot_callbacks_for_spice = snapshot_callbacks.clone();
 
     let partial_witness_actor = actor_system.spawn_tokio_actor(PartialWitnessActor::new(
         Clock::real(),
@@ -569,19 +628,9 @@ pub async fn start_with_config_and_synchronization_impl(
         config.validator_signer.clone(),
         epoch_manager.clone(),
         runtime.clone(),
-        Arc::new(RayonAsyncComputationSpawner),
+        background_contract_compilation_coordinator_pool().clone(),
         Arc::new(PartialWitnessValidationThreadPool::new()),
         Arc::new(WitnessCreationThreadPool::new()),
-    ));
-
-    let _gc_actor = actor_system.spawn_tokio_actor(GCActor::new(
-        runtime.store().clone(),
-        &chain_genesis,
-        runtime.clone(),
-        epoch_manager.clone(),
-        shard_tracker.clone(),
-        config.client_config.gc.clone(),
-        storage.is_local_archive()?,
     ));
 
     let resharding_handle = ReshardingHandle::new();
@@ -595,8 +644,9 @@ pub async fn start_with_config_and_synchronization_impl(
     let state_sync_spawner: Arc<dyn FutureSpawner> =
         actor_system.new_multi_threaded_future_spawner("state sync").into();
 
-    let (block_notification_watch_sender, block_notification_watch_receiver) =
-        tokio::sync::watch::channel(None);
+    let block_notification_watch_sender = tokio::sync::watch::Sender::new(None);
+    #[cfg(feature = "json_rpc")]
+    let block_notification_watch_receiver = block_notification_watch_sender.subscribe();
 
     let chunk_executor_adapter = LateBoundSender::new();
     let spice_chunk_validator_adapter = LateBoundSender::new();
@@ -612,6 +662,7 @@ pub async fn start_with_config_and_synchronization_impl(
     let StartClientResult {
         client_actor,
         tx_pool,
+        pending_transaction_queue,
         chunk_endorsement_tracker,
         chunk_validation_actor,
     } = start_client(
@@ -639,6 +690,39 @@ pub async fn start_with_config_and_synchronization_impl(
         block_notification_watch_sender,
         spice_client_config,
     );
+
+    let head = storage.get_hot_store().chain_store().head()?;
+    let epoch_info = epoch_manager.get_epoch_info(&head.epoch_id)?;
+    let epoch_start_height = epoch_manager.get_epoch_start_height(&head.last_block_hash)?;
+    tracing::info!(
+        target: "near",
+        block_height = head.height,
+        block_hash = %head.last_block_hash,
+        epoch_id = ?head.epoch_id,
+        epoch_height = epoch_info.epoch_height(),
+        epoch_start_height,
+        protocol_version = epoch_info.protocol_version(),
+        "starting from chain head",
+    );
+
+    // Spawn after start_client so that Chain::new has initialized FINAL_HEAD_KEY in the store.
+    spawn_trie_metrics_loop(
+        actor_system.clone(),
+        storage.get_hot_store(),
+        config.client_config.log_summary_period,
+        epoch_manager.clone(),
+    );
+    // Spawn after start_client so that Chain::new has initialized head in the store.
+    let _gc_actor = actor_system.spawn_tokio_actor(GCActor::new(
+        runtime.store().clone(),
+        &chain_genesis,
+        runtime.clone(),
+        epoch_manager.clone(),
+        shard_tracker.clone(),
+        config.client_config.gc.clone(),
+        storage.is_local_archive(),
+    ));
+
     client_adapter_for_shards_manager.bind(client_actor.clone());
     client_adapter_for_partial_witness_actor.bind(ChunkValidationSenderForPartialWitness {
         chunk_state_witness: chunk_validation_actor.into_sender(),
@@ -653,11 +737,13 @@ pub async fn start_with_config_and_synchronization_impl(
             shard_tracker.clone(),
             runtime.clone(),
             network_adapter.as_multi_sender(),
-            ChunkExecutorConfig {
+            ChunkPersistenceConfig {
                 save_trie_changes: config.client_config.save_trie_changes,
                 save_tx_outcomes: config.client_config.save_tx_outcomes,
+                save_receipt_to_tx: config.client_config.save_receipt_to_tx,
                 save_state_changes: config.client_config.save_state_changes,
             },
+            Some(snapshot_callbacks_for_spice),
             &chunk_executor_adapter,
             &spice_chunk_validator_adapter,
             &spice_data_distributor_adapter,
@@ -673,7 +759,7 @@ pub async fn start_with_config_and_synchronization_impl(
         network_adapter.as_sender(),
         client_adapter_for_shards_manager.as_sender(),
         config.validator_signer.clone(),
-        split_store.unwrap_or_else(|| storage.get_hot_store()),
+        maybe_split_store.clone(),
         config.client_config.chunk_request_retry_period,
         config.client_config.chunks_cache_height_horizon,
     );
@@ -685,11 +771,17 @@ pub async fn start_with_config_and_synchronization_impl(
         disable_tx_routing: config.client_config.disable_tx_routing,
         epoch_length: config.client_config.epoch_length,
         transaction_validity_period: config.genesis.config.transaction_validity_period,
+        spice_pending_transaction_queue_enabled: config
+            .client_config
+            .spice_pending_transaction_queue_enabled(),
     };
+    #[cfg(feature = "json_rpc")]
+    let rpc_shard_tracker = view_shard_tracker.clone();
     let rpc_handler = spawn_rpc_handler_actor(
         actor_system.clone(),
         rpc_handler_config,
         tx_pool,
+        pending_transaction_queue,
         view_epoch_manager.clone(),
         view_shard_tracker,
         config.validator_signer.clone(),
@@ -709,13 +801,13 @@ pub async fn start_with_config_and_synchronization_impl(
         validator: config.validator_signer.clone(),
         future_spawner: state_sync_spawner,
     };
-    state_sync_dumper.start()?;
+    state_sync_dumper.start();
 
-    let hot_store = storage.get_hot_store();
-    let cold_store = storage.get_cold_store();
+    #[cfg(feature = "json_rpc")]
+    let (hot_store, cold_store) = (storage.get_hot_store(), storage.get_cold_store());
 
-    let network_actor = PeerManagerActor::spawn(
-        time::Clock::real(),
+    let (network_actor, _tcp) = PeerManagerActor::spawn(
+        Clock::real(),
         actor_system.clone(),
         storage.into_inner(near_store::Temperature::Hot),
         config.network_config,
@@ -725,7 +817,7 @@ pub async fn start_with_config_and_synchronization_impl(
             rpc_handler.clone(),
             chunk_endorsement_handler,
         ),
-        state_request_addr.clone().into_multi_sender(),
+        state_request_addr.into_multi_sender(),
         network_adapter.as_multi_sender(),
         shards_manager_adapter.as_sender(),
         partial_witness_actor.into_multi_sender(),
@@ -745,6 +837,11 @@ pub async fn start_with_config_and_synchronization_impl(
     network_adapter.bind(network_actor.clone());
     #[cfg(feature = "json_rpc")]
     if let Some(rpc_config) = config.rpc_config {
+        let sharded_rpc_pool = Arc::new(RwLock::new(ShardedRpcPool::new(
+            rpc_config.sharded_rpc.clone(),
+            rpc_shard_tracker,
+            maybe_split_store.chain_store(),
+        )));
         let entity_debug_handler = EntityDebugHandlerImpl {
             epoch_manager: view_epoch_manager,
             runtime: view_runtime,
@@ -752,6 +849,7 @@ pub async fn start_with_config_and_synchronization_impl(
             cold_store,
         };
         near_jsonrpc::start_http(
+            Clock::real(),
             rpc_config,
             config.genesis.config.clone(),
             client_actor.clone().into_multi_sender(),
@@ -759,9 +857,10 @@ pub async fn start_with_config_and_synchronization_impl(
             rpc_handler.clone().into_multi_sender(),
             network_actor.into_multi_sender(),
             block_notification_watch_receiver,
-            #[cfg(feature = "test_features")]
             _gc_actor.into_multi_sender(),
+            config.config.adversarial_mode,
             Arc::new(entity_debug_handler),
+            sharded_rpc_pool,
             actor_system.new_future_spawner("jsonrpc").as_ref(),
         )
         .await;
@@ -790,6 +889,11 @@ pub async fn start_with_config_and_synchronization_impl(
         view_client_addr.clone().into_multi_sender(),
     );
 
+    #[cfg(feature = "rpc_probe")]
+    if let Some(rpc_probe_config) = config.rpc_probe {
+        near_rpc_probe::start(rpc_probe_config);
+    }
+
     #[cfg(feature = "actor_instrumentation_testing")]
     near_async::instrumentation::testing::spawn_actors_for_testing_instrumentation(
         actor_system.clone(),
@@ -801,7 +905,6 @@ pub async fn start_with_config_and_synchronization_impl(
     Ok(NearNode {
         client: client_actor,
         view_client: view_client_addr,
-        state_request_client: state_request_addr,
         rpc_handler,
         #[cfg(feature = "tx_generator")]
         tx_generator,
@@ -810,4 +913,20 @@ pub async fn start_with_config_and_synchronization_impl(
         resharding_handle,
         shard_tracker,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MissingAdversaryConsentError, check_adversary_consent};
+    use near_chain_configs::AdversarialMode;
+
+    #[test]
+    fn test_check_adversary_consent() {
+        assert!(check_adversary_consent(AdversarialMode::None, None).is_ok());
+        assert!(check_adversary_consent(AdversarialMode::Rpc, Some("1")).is_ok());
+        let err = check_adversary_consent(AdversarialMode::Rpc, None).unwrap_err();
+        assert!(err.is::<MissingAdversaryConsentError>());
+        let err = check_adversary_consent(AdversarialMode::Rpc, Some("0")).unwrap_err();
+        assert!(err.is::<MissingAdversaryConsentError>());
+    }
 }

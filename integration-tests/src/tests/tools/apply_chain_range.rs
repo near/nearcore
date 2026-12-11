@@ -1,6 +1,3 @@
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
-
 use crate::env::test_env::TestEnv;
 use near_chain::Provenance;
 use near_chain_configs::Genesis;
@@ -16,11 +13,12 @@ use near_store::Store;
 use near_store::genesis::initialize_genesis_state;
 use near_store::test_utils::create_test_store;
 use nearcore::NightshadeRuntime;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 fn setup(epoch_length: NumBlocks) -> (Store, Genesis, TestEnv) {
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     genesis.config.num_block_producer_seats = 2;
-    genesis.config.num_block_producer_seats_per_shard = vec![2];
     genesis.config.epoch_length = epoch_length;
     genesis.config.transaction_validity_period = epoch_length * 2;
     let store = create_test_store();
@@ -180,5 +178,7 @@ fn test_apply_chain_range_no_chunks() {
         }
     }
     assert_eq!(has_tx, 1, "{:#?}", lines);
-    assert_eq!(no_tx, 8, "{:#?}", lines);
+    // The send_money tx produces an extra refund receipt at some height, turning one
+    // "no_tx, no_receipt" line into a receipt-bearing line.
+    assert_eq!(no_tx, 7, "{:#?}", lines);
 }

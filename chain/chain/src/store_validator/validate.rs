@@ -1,18 +1,19 @@
 use crate::StoreValidator;
-
+use crate::store::utils::get_block_header_on_chain_by_height;
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_primitives::block::{Block, BlockHeader, Tip};
 use near_primitives::epoch_block_info::BlockInfo;
 use near_primitives::epoch_info::EpochInfo;
 use near_primitives::hash::CryptoHash;
-use near_primitives::receipt::Receipt;
+use near_primitives::receipt::{ProcessedReceiptMetadata, Receipt, ReceiptSource};
 use near_primitives::shard_layout::{ShardUId, get_block_shard_uid};
 use near_primitives::sharding::{ChunkHash, PartialEncodedChunk, ShardChunk, StateSyncInfo};
 use near_primitives::state_sync::{ShardStateSyncResponseHeader, StateHeaderKey, StatePartKey};
-use near_primitives::transaction::{ExecutionOutcomeWithProof, SignedTransaction};
+use near_primitives::transaction::{ExecutionOutcomeWithProof, TransactionEnvelope};
 use near_primitives::types::chunk_extra::ChunkExtra;
-use near_primitives::types::{BlockHeight, EpochId};
+use near_primitives::types::{BlockHeight, EpochId, ShardId};
 use near_primitives::utils::{get_block_shard_id, get_outcome_id_block_hash, index_to_bytes};
+use near_store::adapter::StoreAdapter;
 use near_store::{
     CHUNK_TAIL_KEY, DBCol, FORK_TAIL_KEY, HEAD_KEY, HEADER_HEAD_KEY, TAIL_KEY, TrieChanges,
 };
@@ -84,14 +85,8 @@ macro_rules! unwrap_or_err {
 macro_rules! unwrap_or_err_db {
     ($obj: expr, $($x: expr),*) => {
         match $obj {
-            Ok(Some(value)) => value,
-            Err(e) => {
-                return Err(StoreValidatorError::DBNotFound {
-                    func_name: get_parent_function_name!(),
-                    reason: format!("{}, error: {}", format!($($x),*), e)
-                })
-            }
-            _ => {
+            Some(value) => value,
+            None => {
                 return Err(StoreValidatorError::DBNotFound {
                     func_name: get_parent_function_name!(),
                     reason: format!($($x),*)
@@ -107,18 +102,9 @@ pub(crate) fn head_tail_validity(sv: &mut StoreValidator) -> Result<(), StoreVal
     let mut tail = sv.config.genesis_height;
     let mut chunk_tail = sv.config.genesis_height;
     let mut fork_tail = sv.config.genesis_height;
-    let tail_db = unwrap_or_err!(
-        sv.store.get_ser::<BlockHeight>(DBCol::BlockMisc, TAIL_KEY),
-        "Can't get Tail from storage"
-    );
-    let chunk_tail_db = unwrap_or_err!(
-        sv.store.get_ser::<BlockHeight>(DBCol::BlockMisc, CHUNK_TAIL_KEY),
-        "Can't get Chunk Tail from storage"
-    );
-    let fork_tail_db = unwrap_or_err!(
-        sv.store.get_ser::<BlockHeight>(DBCol::BlockMisc, FORK_TAIL_KEY),
-        "Can't get Chunk Tail from storage"
-    );
+    let tail_db = sv.store.get_ser::<BlockHeight>(DBCol::BlockMisc, TAIL_KEY);
+    let chunk_tail_db = sv.store.get_ser::<BlockHeight>(DBCol::BlockMisc, CHUNK_TAIL_KEY);
+    let fork_tail_db = sv.store.get_ser::<BlockHeight>(DBCol::BlockMisc, FORK_TAIL_KEY);
     if tail_db.is_none() != chunk_tail_db.is_none() {
         // Archival nodes can have chunk_tail set without tail being set.
         // TODO(cloud_archival) Think about the cloud archival case
@@ -316,19 +302,44 @@ pub(crate) fn partial_chunk_receipts_exist_in_receipts(
     Ok(())
 }
 
+pub(crate) fn processed_receipt_ids_exist_in_receipts(
+    sv: &mut StoreValidator,
+    _key: &(CryptoHash, ShardId),
+    metadata: &[ProcessedReceiptMetadata],
+) -> Result<(), StoreValidatorError> {
+    for entry in metadata {
+        let receipt_id = entry.receipt_id();
+        match entry.source() {
+            ReceiptSource::Local | ReceiptSource::Delayed | ReceiptSource::Instant => {
+                unwrap_or_err_db!(
+                    sv.store.get_ser::<Receipt>(DBCol::Receipts, receipt_id.as_bytes()),
+                    "ProcessedReceiptIds references {:?} but it doesn't exist in Receipts column",
+                    receipt_id
+                );
+                *sv.inner.receipt_refcount.entry(*receipt_id).or_insert(0) += 1;
+            }
+            ReceiptSource::ReceiptToTxGc => {
+                if !sv.store.exists(DBCol::ReceiptToTx, receipt_id.as_bytes()) {
+                    err!(
+                        "ProcessedReceiptIds references {:?} with ReceiptToTxGc source but it doesn't exist in ReceiptToTx column",
+                        receipt_id
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn header_hash_indexed_by_height(
     sv: &mut StoreValidator,
     _hash: &CryptoHash,
     header: &BlockHeader,
 ) -> Result<(), StoreValidatorError> {
     let height = header.height();
-    let _hashes = match sv
+    let _hashes = sv
         .store
-        .get_ser::<HashSet<CryptoHash>>(DBCol::HeaderHashesByHeight, &index_to_bytes(height))
-    {
-        Ok(hashes) => hashes,
-        Err(e) => err!("Storage error, {:?}", e),
-    };
+        .get_ser::<HashSet<CryptoHash>>(DBCol::HeaderHashesByHeight, &index_to_bytes(height));
     // TODO #3488: enable
     // This check is disabled because currently we can accept Headers that below chunk_tail.
     // It creates a mess which records for DBCol::HeaderHashesByHeight exist.
@@ -364,7 +375,7 @@ pub(crate) fn chunk_tx_exists(
     for tx in shard_chunk.to_transactions() {
         let tx_hash = tx.get_hash();
         unwrap_or_err_db!(
-            sv.store.get_ser::<SignedTransaction>(DBCol::Transactions, tx_hash.as_ref()),
+            sv.store.get_ser::<TransactionEnvelope>(DBCol::Transactions, tx_hash.as_ref()),
             "Can't get Tx from storage for Tx Hash {:?}",
             tx_hash
         );
@@ -377,8 +388,7 @@ pub(crate) fn block_chunks_exist(
     _block_hash: &CryptoHash,
     block: &Block,
 ) -> Result<(), StoreValidatorError> {
-    let tail_height =
-        sv.store.get_ser::<BlockHeight>(DBCol::BlockMisc, TAIL_KEY).unwrap().unwrap_or(0);
+    let tail_height = sv.store.get_ser::<BlockHeight>(DBCol::BlockMisc, TAIL_KEY).unwrap_or(0);
     if block.header().height() <= tail_height {
         // If this node has undergone state sync to block H (where H is the first block of an epoch),
         // then it appears that blocks before H may not have the chunk bodies in storage.
@@ -386,6 +396,7 @@ pub(crate) fn block_chunks_exist(
         // for single-shard, no-missing-chunks state sync or epoch sync tests.
         return Ok(());
     }
+    let must_have_chunk_extra = !block.header().is_spice() || is_on_execution_chain(sv, block);
     for chunk_header in block.chunks().iter_new() {
         let prev_hash = block.header().prev_hash();
         let shard_id = chunk_header.shard_id();
@@ -399,7 +410,7 @@ pub(crate) fn block_chunks_exist(
             "Can't get Chunk {:?} from storage",
             chunk_header
         );
-        if cares_about_shard {
+        if cares_about_shard && must_have_chunk_extra {
             let maybe_shard_uid =
                 shard_id_to_uid(sv.epoch_manager.as_ref(), shard_id, block.header().epoch_id());
             let shard_uid = maybe_shard_uid.map_err(|err| StoreValidatorError::DBNotFound {
@@ -415,6 +426,17 @@ pub(crate) fn block_chunks_exist(
         }
     }
     Ok(())
+}
+
+/// With SPICE, only the execution head and its ancestors are surely executed.
+fn is_on_execution_chain(sv: &StoreValidator, block: &Block) -> bool {
+    let chain_store = sv.store.chain_store();
+    let Ok(execution_head) = chain_store.spice_execution_head() else {
+        return false;
+    };
+    let height = block.header().height();
+    get_block_header_on_chain_by_height(&chain_store, &execution_head.last_block_hash, height)
+        .is_ok_and(|header| header.hash() == block.hash())
 }
 
 pub(crate) fn block_chunks_height_validity(
@@ -478,6 +500,11 @@ pub(crate) fn canonical_header_validity(
     height: &BlockHeight,
     hash: &CryptoHash,
 ) -> Result<(), StoreValidatorError> {
+    // We don't expect canonical headers below epoch sync boundary to be present
+    if sv.inner.is_height_below_epoch_sync_boundary(height) {
+        return Ok(());
+    }
+
     let header = unwrap_or_err_db!(
         sv.store.get_ser::<BlockHeader>(DBCol::BlockHeader, hash.as_ref()),
         "Can't get Block Header {:?} from DBCol::BlockHeader",
@@ -494,12 +521,10 @@ pub(crate) fn canonical_prev_block_validity(
     height: &BlockHeight,
     hash: &CryptoHash,
 ) -> Result<(), StoreValidatorError> {
-    if let Some(epoch_sync_boundary) = &sv.epoch_sync_boundary {
-        // Headers that are below the epoch_sync_boundary are not expected to be present,
-        // so skip the check in that case.
-        if height <= epoch_sync_boundary {
-            return Ok(());
-        }
+    // Headers that are below the epoch_sync_boundary are not expected to be present,
+    // so skip the check in that case.
+    if sv.inner.is_height_below_epoch_sync_boundary(height) {
+        return Ok(());
     }
     if *height != sv.config.genesis_height {
         let header = unwrap_or_err_db!(
@@ -515,6 +540,11 @@ pub(crate) fn canonical_prev_block_validity(
             prev_hash
         );
         let prev_height = prev_header.height();
+        // The previous block may be below the epoch sync boundary even if the
+        // current block is not. Skip the check in that case.
+        if sv.inner.is_height_below_epoch_sync_boundary(&prev_height) {
+            return Ok(());
+        }
         let same_prev_hash = unwrap_or_err_db!(
             sv.store.get_ser::<CryptoHash>(DBCol::BlockHeight, &index_to_bytes(prev_height)),
             "Can't get prev Block Hash from DBCol::BlockHeight by Height, {:?}, {:?}",
@@ -529,11 +559,8 @@ pub(crate) fn canonical_prev_block_validity(
         );
 
         for cur_height in prev_height + 1..*height {
-            let cur_hash = unwrap_or_err!(
-                sv.store.get_ser::<CryptoHash>(DBCol::BlockHeight, &index_to_bytes(cur_height)),
-                "DB error while getting Block Hash from DBCol::BlockHeight by Height {:?}",
-                cur_height
-            );
+            let cur_hash =
+                sv.store.get_ser::<CryptoHash>(DBCol::BlockHeight, &index_to_bytes(cur_height));
             if cur_hash.is_some() {
                 err!(
                     "Unexpected Block on the Canonical Chain is found between Heights {:?} and {:?}, {:?}",
@@ -568,7 +595,7 @@ pub(crate) fn trie_changes_chunk_extra_exists(
     );
     check_discrepancy!(chunk_extra.state_root(), &new_root, "State Root discrepancy");
     // 3) Chunk Extra with `prev_block_hash` and `shard_uid` should match with the old root if available
-    if let Ok(Some(prev_chunk_extra)) = sv.store.get_ser::<ChunkExtra>(
+    if let Some(prev_chunk_extra) = sv.store.get_ser::<ChunkExtra>(
         DBCol::ChunkExtra,
         &get_block_shard_uid(block.header().prev_hash(), shard_uid),
     ) {
@@ -581,13 +608,7 @@ pub(crate) fn trie_changes_chunk_extra_exists(
     }
     // 4) Trie should exist for `shard_uid` and the root
     let trie = sv.runtime.get_tries().get_trie_for_shard(*shard_uid, new_root);
-    let trie_iterator = unwrap_or_err!(
-        trie.disk_iter(),
-        "Trie Node Missing for shard {:?} root {:?}",
-        shard_uid,
-        new_root
-    );
-    for item in trie_iterator {
+    for item in trie.disk_iter() {
         unwrap_or_err!(item, "Error iterating Trie {:?} {:?}", shard_uid, new_root);
     }
 
@@ -619,8 +640,10 @@ pub(crate) fn trie_changes_chunk_extra_exists(
             chunk_hash
         );
 
-        // 7. Prev State Roots should be equal
-        if chunk_header.height_included() == block.header().height() {
+        // 7. Prev State Roots should be equal. A SPICE chunk header has no state root.
+        if chunk_header.height_included() == block.header().height()
+            && !chunk_header.is_spice_chunk()
+        {
             check_discrepancy!(
                 chunk_header.prev_state_root(),
                 trie_changes.old_root,
@@ -661,6 +684,11 @@ pub(crate) fn header_hash_of_height_exists(
     height: &BlockHeight,
     header_hashes: &HashSet<CryptoHash>,
 ) -> Result<(), StoreValidatorError> {
+    // We don't expect canonical headers below epoch sync boundary to be present
+    if sv.inner.is_height_below_epoch_sync_boundary(height) {
+        return Ok(());
+    }
+
     for hash in header_hashes {
         let header = unwrap_or_err_db!(
             sv.store.get_ser::<BlockHeader>(DBCol::BlockHeader, hash.as_ref()),
@@ -723,7 +751,7 @@ pub(crate) fn outcome_indexed_by_block_hash(
             func_name: "get_shard_layout",
             reason: err.to_string(),
         })?;
-        if let Ok(Some(_)) = sv.store.get_ser::<ChunkExtra>(
+        if let Some(_) = sv.store.get_ser::<ChunkExtra>(
             DBCol::ChunkExtra,
             &get_block_shard_uid(block.hash(), &shard_uid),
         ) {
@@ -788,12 +816,10 @@ pub(crate) fn block_info_block_header_exists(
     if *block_hash == CryptoHash::default() {
         return Ok(());
     }
-    if let Some(epoch_sync_boundary) = &sv.epoch_sync_boundary {
-        // BlockInfo before the epoch sync boundary is not guaranteed to have a
-        // corresponding header.
-        if block_info.height() < *epoch_sync_boundary {
-            return Ok(());
-        }
+    // BlockInfo before the epoch sync boundary is not guaranteed to have a
+    // corresponding header.
+    if sv.inner.is_height_below_epoch_sync_boundary(&block_info.height()) {
+        return Ok(());
     }
     unwrap_or_err_db!(
         sv.store.get_ser::<BlockHeader>(DBCol::BlockHeader, block_hash.as_ref()),
@@ -884,7 +910,7 @@ pub(crate) fn state_part_header_exists(
     key: &StatePartKey,
     _part: &[u8],
 ) -> Result<(), StoreValidatorError> {
-    let StatePartKey(block_hash, shard_id, part_id) = *key;
+    let StatePartKey(block_hash, shard_id, part_idx) = *key;
     let state_header_key = unwrap_or_err!(
         borsh::to_vec(&StateHeaderKey(shard_id, block_hash)),
         "Can't serialize StateHeaderKey"
@@ -894,8 +920,8 @@ pub(crate) fn state_part_header_exists(
         "Can't get StateHeaderKey from DB"
     );
     let num_parts = header.num_state_parts();
-    if part_id >= num_parts {
-        err!("Invalid part_id {:?}, num_parts {:?}", part_id, num_parts)
+    if part_idx >= num_parts {
+        err!("Invalid part_idx {:?}, num_parts {:?}", part_idx, num_parts)
     }
     Ok(())
 }

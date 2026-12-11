@@ -25,7 +25,6 @@ rayon.workspace = true
 reed-solomon-erasure.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-rust-s3.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 strum.workspace = true
@@ -49,6 +48,7 @@ near-crypto.workspace = true
 near-dyn-configs.workspace = true
 near-epoch-manager.workspace = true
 near-external-storage.workspace = true
+near-indexer-primitives.workspace = true
 near-network.workspace = true
 near-o11y.workspace = true
 near-parameters.workspace = true
@@ -57,7 +57,7 @@ near-primitives = { workspace = true, features = ["clock"] }
 near-store.workspace = true
 near-telemetry.workspace = true
 near-vm-runner.workspace = true
-node-runtime.workspace = true
+near-runtime.workspace = true
 
 [dev-dependencies]
 assert_matches.workspace = true
@@ -73,8 +73,11 @@ harness = false
 # if enabled, we assert in most situations that are impossible unless some byzantine behavior is observed.
 byzantine_asserts = ["near-chain/byzantine_asserts"]
 shadow_chunk_validation = ["near-chain/shadow_chunk_validation"]
+# Opt-in for tests that need real GCS credentials (read from SERVICE_ACCOUNT env var).
+gcs_credentials = []
 protocol_feature_spice = [
     "near-chain/protocol_feature_spice",
+    "near-chain-configs/protocol_feature_spice",
     "near-epoch-manager/protocol_feature_spice",
     "near-store/protocol_feature_spice",
 ]
@@ -106,6 +109,3 @@ sandbox = [
     "near-chain/sandbox",
     "near-o11y/sandbox",
 ]
-
-[package.metadata.cargo-machete]
-ignored = ["rust-s3"]

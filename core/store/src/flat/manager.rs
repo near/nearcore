@@ -1,3 +1,8 @@
+use super::chunk_view::FlatStorageChunkView;
+use super::storage::FlatHeadHold;
+use super::{
+    FlatStateChanges, FlatStateDelta, FlatStateDeltaMetadata, FlatStorage, FlatStorageError,
+};
 use crate::adapter::flat_store::{FlatStoreAdapter, FlatStoreUpdateAdapter};
 use crate::flat::{
     BlockInfo, FlatStorageReadyStatus, FlatStorageReshardingStatus, FlatStorageStatus,
@@ -10,21 +15,19 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::chunk_view::FlatStorageChunkView;
-use super::{
-    FlatStateChanges, FlatStateDelta, FlatStateDeltaMetadata, FlatStorage, FlatStorageError,
-};
-
 /// `FlatStorageManager` provides a way to construct new flat state to pass to new tries.
 /// It is owned by NightshadeRuntime, and thus can be owned by multiple threads, so the implementation
 /// must be thread safe.
 #[derive(Clone)]
 pub struct FlatStorageManager(Arc<FlatStorageManagerInner>);
 
-/// Stores the reference block hash and min height of all the prev hashes of that block's chunks.
-struct SnapshotBlock {
+/// State for an in-progress snapshot request. Holds the block info and
+/// RAII guards that keep every shard's flat head from advancing.
+struct PendingSnapshot {
     block_hash: CryptoHash,
     min_chunk_prev_height: BlockHeight,
+    /// Guards keeping each shard's flat head frozen. Dropping them releases the holds.
+    holds: Vec<FlatHeadHold>,
 }
 
 pub struct FlatStorageManagerInner {
@@ -38,9 +41,10 @@ pub struct FlatStorageManagerInner {
     /// this epoch can share the same `head` and `tail`, similar for shards for the next epoch,
     /// but such overhead is negligible comparing the delta sizes, so we think it's ok.
     flat_storages: Mutex<HashMap<ShardUId, FlatStorage>>,
-    /// Set to Some() when there's a state snapshot in progress. Used to signal to the resharding flat
-    /// storage catchup code that it shouldn't advance past this block height
-    want_snapshot: Mutex<Option<SnapshotBlock>>,
+    /// Set to Some() when there's a state snapshot in progress. The
+    /// `PendingSnapshot` holds RAII guards that keep every shard's flat head
+    /// frozen. Dropping the `PendingSnapshot` releases all holds.
+    pending_snapshot: Mutex<Option<PendingSnapshot>>,
 }
 
 impl FlatStorageManager {
@@ -48,7 +52,7 @@ impl FlatStorageManager {
         Self(Arc::new(FlatStorageManagerInner {
             store,
             flat_storages: Default::default(),
-            want_snapshot: Default::default(),
+            pending_snapshot: Default::default(),
         }))
     }
 
@@ -81,13 +85,13 @@ impl FlatStorageManager {
     /// and resharding.
     pub fn create_flat_storage_for_shard(&self, shard_uid: ShardUId) -> Result<(), StorageError> {
         tracing::debug!(target: "store", ?shard_uid, "creating flat storage for shard");
-        let want_snapshot = self.0.want_snapshot.lock();
-        let disable_updates = want_snapshot.is_some();
-
+        // Lock ordering: flat_storages before pending_snapshot, matching want_snapshot().
         let mut flat_storages = self.0.flat_storages.lock();
+        let mut pending_snapshot = self.0.pending_snapshot.lock();
         let flat_storage = FlatStorage::new(self.0.store.clone(), shard_uid)?;
-        if disable_updates {
-            flat_storage.set_flat_head_update_mode(false);
+        // If a snapshot is pending, the new shard must also be held.
+        if let Some(snapshot) = pending_snapshot.as_mut() {
+            snapshot.holds.push(flat_storage.hold_flat_head());
         }
         let original_value = flat_storages.insert(shard_uid, flat_storage);
         if original_value.is_some() {
@@ -102,7 +106,7 @@ impl FlatStorageManager {
     fn mark_flat_storage_ready(&self, shard_uid: ShardUId) -> Result<(), StorageError> {
         // Don't use Self::get_flat_storage_status() because there's no need to panic if this fails, since this is used
         // during state snapshotting where an error isn't critical to node operation.
-        let status = self.0.store.get_flat_storage_status(shard_uid)?;
+        let status = self.0.store.get_flat_storage_status(shard_uid);
         let flat_head = match status {
             FlatStorageStatus::Ready(_) => return Ok(()),
             FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(flat_head)) => {
@@ -111,7 +115,7 @@ impl FlatStorageManager {
             _ => {
                 return Err(StorageError::StorageInconsistentState(format!(
                     "Unexpected flat storage status: {:?}",
-                    &status
+                    status
                 )));
             }
         };
@@ -120,8 +124,7 @@ impl FlatStorageManager {
             shard_uid,
             FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head }),
         );
-        // TODO: Consider adding a StorageError::IO variant?
-        store_update.commit().map_err(|_| StorageError::StorageInternalError)?;
+        store_update.commit();
         Ok(())
     }
 
@@ -141,11 +144,7 @@ impl FlatStorageManager {
     /// `new_flat_head`;
     /// - update flat storage head to the new one;
     /// - remove info about unreachable blocks from memory.
-    pub fn update_flat_storage_for_shard(
-        &self,
-        shard_uid: ShardUId,
-        new_flat_head: CryptoHash,
-    ) -> Result<(), StorageError> {
+    pub fn update_flat_storage_for_shard(&self, shard_uid: ShardUId, new_flat_head: CryptoHash) {
         if let Some(flat_storage) = self.get_flat_storage_for_shard(shard_uid) {
             // Try to update flat head.
             flat_storage.update_flat_head(&new_flat_head).unwrap_or_else(|err| {
@@ -177,7 +176,6 @@ impl FlatStorageManager {
         } else {
             tracing::debug!(target: "store", ?shard_uid, ?new_flat_head, "no flat storage");
         }
-        Ok(())
     }
 
     pub fn save_flat_state_changes(
@@ -192,10 +190,7 @@ impl FlatStorageManager {
             // The current block has no flat state changes.
             // Find the last block with flat state changes by looking it up in
             // the prev block.
-            self.0
-                .store
-                .get_prev_block_with_changes(shard_uid, block_hash, prev_hash)
-                .map_err(|e| StorageError::from(e))?
+            self.0.store.get_prev_block_with_changes(shard_uid, block_hash, prev_hash)
         } else {
             // The current block has flat state changes.
             None
@@ -224,7 +219,7 @@ impl FlatStorageManager {
     }
 
     pub fn get_flat_storage_status(&self, shard_uid: ShardUId) -> FlatStorageStatus {
-        self.0.store.get_flat_storage_status(shard_uid).expect("failed to read flat storage status")
+        self.0.store.get_flat_storage_status(shard_uid)
     }
 
     /// Creates `FlatStorageChunkView` to access state for `shard_uid` and block `block_hash`.
@@ -258,20 +253,20 @@ impl FlatStorageManager {
     }
 
     /// Removes FlatStorage object from FlatStorageManager.
-    /// If FlatStorageManager did have that object, then removes all information about Flat State and returns Ok(true).
-    /// Otherwise does nothing and returns Ok(false).
+    /// If FlatStorageManager did have that object, then removes all information about Flat State and returns true.
+    /// Otherwise does nothing and returns false.
     pub fn remove_flat_storage_for_shard(
         &self,
         shard_uid: ShardUId,
         store_update: &mut FlatStoreUpdateAdapter,
-    ) -> Result<bool, StorageError> {
+    ) -> bool {
         let mut flat_storages = self.0.flat_storages.lock();
         if let Some(flat_store) = flat_storages.remove(&shard_uid) {
-            flat_store.clear_state(store_update)?;
+            flat_store.clear_state(store_update);
             tracing::info!(target: "store", ?shard_uid, "remove_flat_storage_for_shard successful");
-            Ok(true)
+            true
         } else {
-            Ok(false)
+            false
         }
     }
 
@@ -282,10 +277,10 @@ impl FlatStorageManager {
     pub fn resharding_catchup_height_reached(
         &self,
         shard_uids: impl Iterator<Item = ShardUId>,
-    ) -> Result<Option<Option<BlockHeight>>, StorageError> {
+    ) -> Option<Option<BlockHeight>> {
         let mut ret = None;
         for shard_uid in shard_uids {
-            match self.0.store.get_flat_storage_status(shard_uid)? {
+            match self.0.store.get_flat_storage_status(shard_uid) {
                 FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(
                     flat_head,
                 )) => {
@@ -295,11 +290,11 @@ impl FlatStorageManager {
                         ret = Some(Some(flat_head.height));
                     }
                 }
-                FlatStorageStatus::Resharding(_) => return Ok(Some(None)),
+                FlatStorageStatus::Resharding(_) => return Some(None),
                 _ => {}
             };
         }
-        Ok(ret)
+        ret
     }
 
     /// Should be called when we want to take a state snapshot. Disallows flat head updates, and signals to any resharding
@@ -308,48 +303,44 @@ impl FlatStorageManager {
     // should modify this to be sure that the correct block hash that will end up on the canonical chain is taken. Right now
     // we rely on the canonical one being requested after any other forks, which may not be the case.
     pub fn want_snapshot(&self, block_hash: CryptoHash, min_chunk_prev_height: BlockHeight) {
-        {
-            let mut want_snapshot = self.0.want_snapshot.lock();
-            *want_snapshot = Some(SnapshotBlock { block_hash, min_chunk_prev_height });
-        }
         let flat_storages = self.0.flat_storages.lock();
-        for flat_storage in flat_storages.values() {
-            flat_storage.set_flat_head_update_mode(false);
-        }
+        let holds = flat_storages.values().map(|fs| fs.hold_flat_head()).collect();
+        let mut pending_snapshot = self.0.pending_snapshot.lock();
+        *pending_snapshot = Some(PendingSnapshot { block_hash, min_chunk_prev_height, holds });
         tracing::debug!(target: "store", "locked flat head updates");
     }
 
     /// Should be called when we're done taking a state snapshot. If `block_hash` was the most recently requested snapshot, this
     /// allows flat head updates, and signals to any resharding flat storage code that it can advance now.
     pub fn snapshot_taken(&self, block_hash: &CryptoHash) {
-        {
-            let mut want_snapshot = self.0.want_snapshot.lock();
-            if let Some(want) = &*want_snapshot {
-                if &want.block_hash != block_hash {
-                    return;
-                }
-            } else {
-                tracing::warn!(target: "store", %block_hash, "state snapshot being marked as taken without a corresponding pending request set");
+        let mut pending_snapshot = self.0.pending_snapshot.lock();
+        if let Some(snapshot) = &*pending_snapshot {
+            if &snapshot.block_hash != block_hash {
+                return;
             }
-            *want_snapshot = None;
+        } else {
+            tracing::warn!(target: "store", %block_hash, "state snapshot being marked as taken without a corresponding pending request set");
         }
-        let flat_storages = self.0.flat_storages.lock();
-        for flat_storage in flat_storages.values() {
-            flat_storage.set_flat_head_update_mode(true);
-        }
+        // Dropping the PendingSnapshot drops all FlatHeadHold guards,
+        // releasing the holds on every shard's flat head.
+        *pending_snapshot = None;
         tracing::debug!(target: "store", "unlocked flat head updates");
     }
 
     // Returns Some() if a state snapshot should be taken, and therefore any resharding flat storage code should not advance
     // past the given hash
     pub fn snapshot_height_wanted(&self) -> Option<BlockHeight> {
-        let want_snapshot = self.0.want_snapshot.lock();
+        let want_snapshot = self.0.pending_snapshot.lock();
         want_snapshot.as_ref().map(|s| s.min_chunk_prev_height)
     }
 
     // Returns Some() with the corresponding block hash if a state snapshot has been requested
     pub fn snapshot_hash_wanted(&self) -> Option<CryptoHash> {
-        let want_snapshot = self.0.want_snapshot.lock();
+        let want_snapshot = self.0.pending_snapshot.lock();
         want_snapshot.as_ref().map(|s| s.block_hash)
+    }
+
+    pub fn max_flat_head_height(&self) -> Option<BlockHeight> {
+        self.0.flat_storages.lock().values().map(FlatStorage::get_head_height).max()
     }
 }

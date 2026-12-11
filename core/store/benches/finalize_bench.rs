@@ -25,12 +25,10 @@ use near_primitives::sharding::{
     PartialEncodedChunkV2, ReceiptProof, ShardChunk, ShardChunkHeader, ShardChunkHeaderV3,
     ShardChunkV2, ShardChunkWithEncoding, ShardProof,
 };
-use near_primitives::transaction::{
-    Action, FunctionCallAction, SignedTransaction, ValidatedTransaction,
-};
+use near_primitives::transaction::{Action, TransactionEnvelope, ValidatedTransactionEnvelope};
 use near_primitives::types::{AccountId, Balance, Gas, ShardId};
 use near_primitives::validator_signer::{InMemoryValidatorSigner, ValidatorSigner};
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
+use near_primitives::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, ProtocolFeature};
 use near_store::DBCol;
 use rand::prelude::SliceRandom;
 use reed_solomon_erasure::galois_8::ReedSolomon;
@@ -49,9 +47,11 @@ fn benchmark_write_shard_chunk(bench: &mut Bencher) {
     let store = near_store::test_utils::create_test_store();
     bench.iter(|| {
         let mut update = store.store_update();
-        update
-            .insert_ser(DBCol::Chunks, chunk_hash.as_ref(), &chunks.choose(&mut rand::thread_rng()))
-            .unwrap();
+        update.insert_ser(
+            DBCol::Chunks,
+            chunk_hash.as_ref(),
+            &chunks.choose(&mut rand::thread_rng()),
+        );
         black_box(update);
     });
 }
@@ -73,13 +73,11 @@ fn benchmark_write_partial_encoded_chunk(bench: &mut Bencher) {
     let store = near_store::test_utils::create_test_store();
     bench.iter(|| {
         let mut update = store.store_update();
-        update
-            .insert_ser(
-                DBCol::PartialChunks,
-                chunk_hash.as_ref(),
-                &chunks.choose(&mut rand::thread_rng()),
-            )
-            .unwrap();
+        update.insert_ser(
+            DBCol::PartialChunks,
+            chunk_hash.as_ref(),
+            &chunks.choose(&mut rand::thread_rng()),
+        );
         black_box(update);
     });
 }
@@ -94,12 +92,12 @@ fn validator_signer() -> ValidatorSigner {
 fn create_benchmark_receipts() -> Vec<Receipt> {
     let account_id: AccountId = "test".parse().unwrap();
     let signer = InMemorySigner::from_random(account_id.clone(), KeyType::ED25519);
-    let action = Action::FunctionCall(Box::new(FunctionCallAction {
-        args: vec![42u8; 2_000_000],
-        method_name: "foo".to_owned(),
-        gas: Gas::from_teragas(10),
-        deposit: Balance::from_yoctonear(1),
-    }));
+    let action = Action::function_call_with_deposit(
+        "foo",
+        vec![42u8; 2_000_000],
+        Gas::from_teragas(10),
+        Balance::from_yoctonear(1),
+    );
 
     vec![
         create_action_receipt(&account_id, &signer, vec![action.clone()], vec![]),
@@ -145,7 +143,6 @@ fn create_chunk_header(height: u64, shard_id: ShardId) -> ShardChunkHeader {
             BandwidthRequests::empty(),
             None,
             &validator_signer(),
-            PROTOCOL_VERSION,
         ))
     }
 }
@@ -182,7 +179,7 @@ fn create_data_receipt(account_id: &AccountId, data_id: CryptoHash, data_size: u
 
 fn create_shard_chunk(
     chunk_hash: &ChunkHash,
-    transactions: Vec<SignedTransaction>,
+    transactions: Vec<TransactionEnvelope>,
     receipts: Vec<Receipt>,
 ) -> ShardChunk {
     ShardChunk::V2(ShardChunkV2 {
@@ -194,7 +191,7 @@ fn create_shard_chunk(
 }
 
 fn create_encoded_shard_chunk(
-    validated_txs: Vec<ValidatedTransaction>,
+    validated_txs: Vec<ValidatedTransactionEnvelope>,
     receipts: Vec<Receipt>,
 ) -> (ShardChunkWithEncoding, Vec<Vec<MerklePathItem>>) {
     let rs = ReedSolomon::new(33, 67).unwrap();
@@ -231,7 +228,6 @@ fn create_encoded_shard_chunk(
             None,
             &validator_signer(),
             &rs,
-            PROTOCOL_VERSION,
         )
     }
 }
@@ -244,8 +240,13 @@ fn encoded_chunk_to_partial_encoded_chunk(
     let header = encoded_chunk.cloned_header();
     let shard_id = header.shard_id();
 
+    // Use mainnet epoch config for the last protocol version before introducing dynamic resharding
     let epoch_config_store = EpochConfigStore::for_chain_id("mainnet", None).unwrap();
-    let shard_layout = epoch_config_store.get_config(PROTOCOL_VERSION).static_shard_layout();
+    let protocol_version = MIN_SUPPORTED_PROTOCOL_VERSION - 1;
+    let shard_layout = epoch_config_store
+        .get_config(protocol_version)
+        .static_shard_layout()
+        .expect("dynamic resharding not enabled – static layout expected");
 
     let hashes = Chain::build_receipts_hashes(&receipts, &shard_layout).unwrap();
     let (_root, proofs) = merklize(&hashes);

@@ -1,5 +1,5 @@
 use crate::env::nightshade_setup::TestEnvNightshadeSetupExt;
-use crate::env::setup::setup_mock;
+use crate::env::setup::{setup_mock, setup_no_network};
 use crate::env::test_env::TestEnv;
 use crate::env::test_env_builder::TestEnvBuilder;
 use crate::utils::process_blocks::{
@@ -8,21 +8,24 @@ use crate::utils::process_blocks::{
 use assert_matches::assert_matches;
 use itertools::Itertools;
 use near_async::ActorSystem;
-use near_async::messaging::{CanSend, CanSendAsync};
+use near_async::messaging::{CanSend, CanSendAsync, IntoSender, noop};
 use near_async::time::{Clock, Duration};
+use near_chain::state_snapshot_actor::snapshot_hash_for_sync_hash;
 use near_chain::types::{LatestKnown, RuntimeAdapter};
-use near_chain::validate::validate_chunk_with_chunk_extra;
-use near_chain::{BlockProcessingArtifact, ChainStore, ChainStoreAccess, Error, Provenance};
+use near_chain::{BlockProcessingArtifact, ChainStoreAccess, Error, Provenance};
 use near_chain_configs::test_utils::{TESTING_INIT_BALANCE, TESTING_INIT_STAKE};
 use near_chain_configs::{DEFAULT_GC_NUM_EPOCHS_TO_KEEP, Genesis, ProtocolVersionCheckConfig};
-use near_client::test_utils::create_chunk_on_height;
+use near_client::sync::header::MAX_BLOCK_HEADERS;
+use near_client::test_utils::{create_chunk, create_chunk_on_height};
 use near_client::{GetBlockWithMerkleTree, ProcessTxResponse, ProduceChunkResult};
+use near_client_primitives::types::{EpochSyncStatus, SyncStatus};
 use near_crypto::{InMemorySigner, KeyType, Signature};
-use near_network::client::{BlockApproval, BlockResponse, SetNetworkInfo};
+use near_epoch_manager::EpochManagerAdapter;
+use near_network::client::{BlockApproval, BlockHeadersResponse, BlockResponse, SetNetworkInfo};
 use near_network::test_utils::MockPeerManagerAdapter;
 use near_network::types::{
-    BlockInfo, ConnectedPeerInfo, HighestHeightPeerInfo, NetworkInfo, PeerChainInfo,
-    PeerManagerMessageRequest, PeerManagerMessageResponse, PeerType,
+    BlockInfo, ConnectedPeerInfo, NetworkInfo, PeerChainInfo, PeerManagerMessageRequest,
+    PeerManagerMessageResponse, PeerType,
 };
 use near_network::types::{FullPeerInfo, NetworkRequests, NetworkResponses};
 use near_network::types::{PeerInfo, ReasonForBan};
@@ -30,27 +33,24 @@ use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
 use near_o11y::testonly::{init_integration_logger, init_test_logger};
 use near_parameters::{ActionCosts, ExtCosts};
 use near_parameters::{RuntimeConfig, RuntimeConfigStore};
+use near_pool::types::{PooledGroup, TransactionGroupIterator};
 use near_primitives::block::Approval;
+use near_primitives::block_header::BlockHeader;
 use near_primitives::errors::TxExecutionError;
 use near_primitives::errors::{ActionError, ActionErrorKind, InvalidTxError};
-use near_primitives::genesis::GenesisId;
 use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::merkle::{PartialMerkleTree, verify_hash};
 use near_primitives::receipt::DelayedReceiptIndices;
 use near_primitives::shard_layout::{ShardUId, get_block_shard_uid};
-use near_primitives::sharding::{
-    ShardChunkHeader, ShardChunkHeaderInner, ShardChunkHeaderV3, ShardChunkWithEncoding,
-};
-use near_primitives::state_part::{PartId, StatePart};
+use near_primitives::sharding::{ShardChunkHeaderInner, ShardChunkHeaderV3};
+use near_primitives::state_part::{StatePart, StatePartId};
 use near_primitives::state_sync::StatePartKey;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::chunk_endorsement::ChunkEndorsement;
-use near_primitives::stateless_validation::chunk_endorsements_bitmap::ChunkEndorsementsBitmap;
 use near_primitives::test_utils::TestBlockBuilder;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::transaction::{
-    Action, DeployContractAction, ExecutionStatus, FunctionCallAction, SignedTransaction,
-    Transaction, TransactionV0,
+    Action, ExecutionStatus, SignedTransaction, Transaction, TransactionV0, ValidatedTransaction,
 };
 use near_primitives::trie_key::TrieKey;
 use near_primitives::types::{AccountId, Balance, BlockHeight, EpochId, Gas, NumBlocks};
@@ -201,9 +201,12 @@ async fn produce_block_with_approvals() {
     let (last_block, block_merkle_tree) = res.unwrap().unwrap();
     let mut block_merkle_tree = PartialMerkleTree::clone(&block_merkle_tree);
     let signer1 = create_test_signer(&block_producer);
+    let epoch_sync_data_hash =
+        actor_handles.epoch_manager.compute_epoch_sync_data_hash(&last_block.header.hash).unwrap();
     let block =
         TestBlockBuilder::from_prev_block_view(Clock::real(), &last_block, Arc::new(signer1))
             .block_merkle_tree(&mut block_merkle_tree)
+            .epoch_sync_data_hash(epoch_sync_data_hash)
             .build();
     actor_handles.client_actor.send(
         BlockResponse {
@@ -233,150 +236,6 @@ async fn produce_block_with_approvals() {
         _ = done.cancelled() => {},
         _ = timeout => panic!("Timeout exceeded while waiting for block with approvals."),
     }
-}
-
-/// Sends one invalid block followed by one valid block, and checks that client announces only valid block.
-/// and that the node bans the peer for invalid block header.
-async fn invalid_blocks_common(is_requested: bool) {
-    init_test_logger();
-    let actor_system = ActorSystem::new();
-    let mut ban_counter = 0;
-    let done = CancellationToken::new();
-    let done_clone = done.clone();
-    let actor_handles = setup_mock(
-        Clock::real(),
-        actor_system.clone(),
-        vec!["test".parse().unwrap()],
-        "other".parse().unwrap(),
-        true,
-        false,
-        Box::new(move |msg, _client_actor, _rpc_handler_actor| {
-            match msg.as_network_requests_ref() {
-                NetworkRequests::Block { block } => {
-                    if is_requested {
-                        panic!("rebroadcasting requested block");
-                    } else {
-                        assert_eq!(block.header().height(), 1);
-                        assert_eq!(block.header().chunk_mask().len(), 1);
-                        assert_eq!(block.header().latest_protocol_version(), PROTOCOL_VERSION);
-                        assert_eq!(ban_counter, 3);
-                        done_clone.cancel();
-                        actor_system.stop();
-                    }
-                }
-                NetworkRequests::BanPeer { ban_reason, .. } => {
-                    assert_eq!(ban_reason, &ReasonForBan::BadBlockHeader);
-                    ban_counter += 1;
-                    let expected_ban_counter = 4;
-                    if ban_counter == expected_ban_counter && is_requested {
-                        done_clone.cancel();
-                        actor_system.stop();
-                    }
-                }
-                _ => {}
-            };
-            PeerManagerMessageResponse::NetworkResponses(NetworkResponses::NoResponse)
-        }),
-    );
-    let res = actor_handles.view_client_actor.send_async(GetBlockWithMerkleTree::latest()).await;
-    let (last_block, block_merkle_tree) = res.unwrap().unwrap();
-    let mut block_merkle_tree = PartialMerkleTree::clone(&block_merkle_tree);
-    let signer = create_test_signer("test");
-    let valid_block = Arc::unwrap_or_clone(
-        TestBlockBuilder::from_prev_block_view(Clock::real(), &last_block, Arc::new(signer))
-            .block_merkle_tree(&mut block_merkle_tree)
-            .build(),
-    );
-
-    // Send block with invalid chunk mask
-    let mut block = valid_block.clone();
-    block.mut_header().set_chunk_mask(vec![]);
-    block.mut_header().init();
-    actor_handles.client_actor.send(
-        BlockResponse {
-            block: block.clone().into(),
-            peer_id: PeerInfo::random().id,
-            was_requested: is_requested,
-        }
-        .span_wrap(),
-    );
-
-    // Send blocks with invalid protocol version
-    let mut block = valid_block.clone();
-    block.mut_header().set_latest_protocol_version(PROTOCOL_VERSION - 1);
-    block.mut_header().init();
-    actor_handles.client_actor.send(
-        BlockResponse {
-            block: block.clone().into(),
-            peer_id: PeerInfo::random().id,
-            was_requested: is_requested,
-        }
-        .span_wrap(),
-    );
-
-    // Send block with invalid chunk signature
-    let mut block = valid_block.clone();
-    let mut chunks: Vec<_> = block.chunks().iter_raw().cloned().collect();
-    let some_signature = Signature::from_parts(KeyType::ED25519, &[1; 64]).unwrap();
-    match &mut chunks[0] {
-        ShardChunkHeader::V1(chunk) => {
-            chunk.signature = some_signature;
-        }
-        ShardChunkHeader::V2(chunk) => {
-            chunk.signature = some_signature;
-        }
-        ShardChunkHeader::V3(chunk) => {
-            chunk.signature = some_signature;
-        }
-    };
-    block.set_chunks(chunks);
-    actor_handles.client_actor.send(
-        BlockResponse {
-            block: block.clone().into(),
-            peer_id: PeerInfo::random().id,
-            was_requested: is_requested,
-        }
-        .span_wrap(),
-    );
-
-    // Send proper block.
-    let block2 = valid_block;
-    actor_handles.client_actor.send(
-        BlockResponse {
-            block: block2.clone().into(),
-            peer_id: PeerInfo::random().id,
-            was_requested: is_requested,
-        }
-        .span_wrap(),
-    );
-    if is_requested {
-        let mut block3 = block2;
-        block3.mut_header().set_chunk_headers_root(hash(&[1]));
-        block3.mut_header().init();
-        actor_handles.client_actor.send(
-            BlockResponse {
-                block: block3.clone().into(),
-                peer_id: PeerInfo::random().id,
-                was_requested: is_requested,
-            }
-            .span_wrap(),
-        );
-    }
-    let timeout = tokio::time::sleep(tokio::time::Duration::from_millis(5000));
-    tokio::select! {
-        _ = done.cancelled() => {},
-        _ = timeout => panic!("Timeout exceeded while waiting for invalid blocks test."),
-    }
-}
-
-#[tokio::test]
-async fn test_invalid_blocks_not_requested() {
-    invalid_blocks_common(false).await;
-}
-
-#[tokio::test]
-async fn test_invalid_blocks_requested() {
-    invalid_blocks_common(true).await;
 }
 
 /// Runs two validators runtime with only one validator online.
@@ -467,14 +326,6 @@ async fn client_sync_headers() {
             }],
             num_connected_peers: 1,
             peer_max_count: 1,
-            highest_height_peers: vec![HighestHeightPeerInfo {
-                peer_info: peer_info2,
-                genesis_id: Default::default(),
-                highest_block_height: 5,
-                highest_block_hash: hash(&[5]),
-                tracked_shards: vec![],
-                archival: false,
-            }],
             sent_bytes_per_sec: 0,
             received_bytes_per_sec: 0,
             known_producers: vec![],
@@ -489,6 +340,54 @@ async fn client_sync_headers() {
         _ = done.cancelled() => {},
         _ = timeout => panic!("Timeout exceeded while waiting for client sync headers."),
     }
+}
+
+/// A header response may carry at most MAX_BLOCK_HEADERS headers. A peer that sends more is
+/// rejected as abusive instead of having its headers processed.
+#[tokio::test]
+async fn client_rejects_oversized_block_headers_response() {
+    init_test_logger();
+    let actor_system = ActorSystem::new();
+    let actor_handles = setup_no_network(
+        Clock::real(),
+        actor_system.clone(),
+        vec!["test".parse().unwrap()],
+        "other".parse().unwrap(),
+        true,
+        false,
+    );
+
+    // The limit is checked on the length alone, so any header works here. Genesis is already
+    // known, which makes a response at the limit a no-op for the chain.
+    let (genesis_block, _) = actor_handles
+        .view_client_actor
+        .send_async(GetBlockWithMerkleTree::latest())
+        .await
+        .unwrap()
+        .unwrap();
+    let header: Arc<BlockHeader> = Arc::new(genesis_block.header.into());
+    let peer_id = PeerInfo::random().id;
+
+    let res = actor_handles
+        .client_actor
+        .send_async(
+            BlockHeadersResponse(vec![header.clone(); MAX_BLOCK_HEADERS as usize], peer_id.clone())
+                .span_wrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res, Ok(()));
+
+    let res = actor_handles
+        .client_actor
+        .send_async(
+            BlockHeadersResponse(vec![header; MAX_BLOCK_HEADERS as usize + 1], peer_id).span_wrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res, Err(ReasonForBan::Abusive));
+
+    actor_system.stop();
 }
 
 #[test]
@@ -541,7 +440,11 @@ fn test_time_attack() {
     let client = &mut env.clients[0];
     let signer = client.validator_signer.get().unwrap();
     let genesis = client.chain.get_block_by_height(0).unwrap();
-    let mut b1 = TestBlockBuilder::from_prev_block(Clock::real(), &genesis, signer.clone()).build();
+    let epoch_sync_data_hash =
+        client.epoch_manager.compute_epoch_sync_data_hash(genesis.hash()).unwrap();
+    let mut b1 = TestBlockBuilder::from_prev_block(Clock::real(), &genesis, signer.clone())
+        .epoch_sync_data_hash(epoch_sync_data_hash)
+        .build();
     let timestamp = b1.header().timestamp();
     Arc::make_mut(&mut b1)
         .mut_header()
@@ -572,7 +475,11 @@ fn test_invalid_gas_price() {
     let signer = client.validator_signer.get().unwrap();
 
     let genesis = client.chain.get_block_by_height(0).unwrap();
-    let mut b1 = TestBlockBuilder::from_prev_block(Clock::real(), &genesis, signer.clone()).build();
+    let epoch_sync_data_hash =
+        client.epoch_manager.compute_epoch_sync_data_hash(genesis.hash()).unwrap();
+    let mut b1 = TestBlockBuilder::from_prev_block(Clock::real(), &genesis, signer.clone())
+        .epoch_sync_data_hash(epoch_sync_data_hash)
+        .build();
     Arc::make_mut(&mut b1).mut_header().set_next_gas_price(Balance::ZERO);
     Arc::make_mut(&mut b1).mut_header().resign(signer.as_ref());
 
@@ -697,6 +604,29 @@ fn test_bad_orphan() {
         assert_matches!(res.unwrap_err(), Error::InvalidSignature);
     }
     {
+        let mut block = env.clients[0].produce_block(11).unwrap().unwrap();
+        let mut_block = Arc::make_mut(&mut block);
+        {
+            let chunk = mut_block.mut_chunks()[0].get_mut();
+            match &mut chunk.inner {
+                ShardChunkHeaderInner::V1(inner) => inner.height_created = u64::MAX,
+                ShardChunkHeaderInner::V2(inner) => inner.height_created = u64::MAX,
+                ShardChunkHeaderInner::V3(inner) => inner.height_created = u64::MAX,
+                ShardChunkHeaderInner::V4(inner) => inner.height_created = u64::MAX,
+                ShardChunkHeaderInner::V5(inner) => inner.height_created = u64::MAX,
+                ShardChunkHeaderInner::V6(inner) => inner.height_created = u64::MAX,
+            }
+            chunk.hash = ShardChunkHeaderV3::compute_hash(&chunk.inner);
+        }
+        mut_block.recompute_fields_derived_from_chunks();
+        mut_block.mut_header().set_prev_hash(CryptoHash([5; 32]));
+        mut_block.mut_header().resign(&*signer);
+        let orphans_len = env.clients[0].chain.orphans_len();
+        let res = env.clients[0].process_block_test(block.into(), Provenance::NONE);
+        assert_matches!(res.unwrap_err(), Error::InvalidChunk(_));
+        assert_eq!(env.clients[0].chain.orphans_len(), orphans_len);
+    }
+    {
         // Orphan block that's too far ahead: 20 * epoch_length
         let mut block = block.clone();
         let mut_block = Arc::make_mut(&mut block);
@@ -719,12 +649,7 @@ fn test_bad_chunk_mask() {
     let account1: AccountId = "test1.near".parse().unwrap();
     let accounts = vec![account0.clone(), account1.clone()];
     let num_validators: u64 = accounts.len().try_into().unwrap();
-    let genesis = Genesis::test_sharded(
-        Clock::real(),
-        accounts.clone(),
-        num_validators,
-        vec![num_validators; 2],
-    );
+    let genesis = Genesis::test_sharded(Clock::real(), accounts.clone(), num_validators, 2);
     let mut env = TestEnv::builder(&genesis.config)
         .clients(accounts)
         .nightshade_runtimes(&genesis)
@@ -791,7 +716,7 @@ fn test_bad_chunk_mask() {
             }
             mut_block
                 .mut_header()
-                .resign(&*env.client(&block_producer).validator_signer.get().unwrap().clone());
+                .resign(&*env.client(&block_producer).validator_signer.get().unwrap());
 
             for client in &mut env.clients {
                 let res = client
@@ -851,7 +776,6 @@ fn test_gc_with_epoch_length_common(epoch_length: NumBlocks) {
                     .chain
                     .mut_chain_store()
                     .get_all_block_hashes_by_height(i as BlockHeight)
-                    .unwrap()
                     .is_empty()
             );
         } else {
@@ -862,12 +786,11 @@ fn test_gc_with_epoch_length_common(epoch_length: NumBlocks) {
                     .chain
                     .mut_chain_store()
                     .get_all_block_hashes_by_height(i as BlockHeight)
-                    .unwrap()
                     .is_empty()
             );
         }
     }
-    assert_eq!(env.clients[0].chain.chain_store().chunk_tail().unwrap(), epoch_length - 1);
+    assert_eq!(env.clients[0].chain.chain_store().chunk_tail(), epoch_length - 1);
 }
 
 #[test]
@@ -899,7 +822,7 @@ fn test_archival_save_trie_changes() {
         .save_trie_changes(true)
         .build();
 
-    env.clients[0].chain.chain_store().store().set_db_kind(DbKind::Archive).unwrap();
+    env.clients[0].chain.chain_store().store().set_db_kind(DbKind::Archive);
 
     let mut blocks = vec![];
     let genesis_block = env.clients[0].chain.get_block_by_height(0).unwrap();
@@ -921,13 +844,7 @@ fn test_archival_save_trie_changes() {
 
         assert!(chain.get_block(block.hash()).is_ok());
         assert!(chain.get_block_by_height(i).is_ok());
-        assert!(
-            !chain
-                .chain_store()
-                .get_all_block_hashes_by_height(i as BlockHeight)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(!chain.chain_store().get_all_block_hashes_by_height(i as BlockHeight).is_empty());
 
         // The genesis block does not contain trie changes.
         if i == 0 {
@@ -942,8 +859,7 @@ fn test_archival_save_trie_changes() {
             let shard_uid = ShardUId::new(version, shard_id);
 
             let key = get_block_shard_uid(&block.hash(), &shard_uid);
-            let trie_changes: Option<TrieChanges> =
-                store.store().get_ser(DBCol::TrieChanges, &key).unwrap();
+            let trie_changes: Option<TrieChanges> = store.store().get_ser(DBCol::TrieChanges, &key);
 
             if let Some(trie_changes) = trie_changes {
                 // After BandwidthScheduler there's a state change at every height, even when there are no transactions
@@ -984,8 +900,11 @@ fn test_archival_gc_common(
         let epoch_id = header.epoch_id();
         let shard_layout = env.clients[0].epoch_manager.get_shard_layout(epoch_id).unwrap();
         let tracked_shards = shard_layout.shard_uids().collect();
-        let is_resharding_boundary =
-            env.clients[0].epoch_manager.is_resharding_boundary(header.prev_hash()).unwrap();
+        let resharding_block_hash = env.clients[0]
+            .epoch_manager
+            .is_resharding_boundary(header.prev_hash())
+            .unwrap()
+            .then_some(*header.prev_hash());
 
         blocks.push(block);
 
@@ -996,7 +915,7 @@ fn test_archival_gc_common(
                 &shard_layout,
                 &tracked_shards,
                 &i,
-                is_resharding_boundary,
+                resharding_block_hash.as_ref(),
                 1,
             )
             .unwrap();
@@ -1029,11 +948,7 @@ fn test_archival_gc_common(
             assert!(chain.get_block(block.hash()).is_ok());
             assert!(chain.get_block_by_height(i).is_ok());
             assert!(
-                !chain
-                    .chain_store()
-                    .get_all_block_hashes_by_height(i as BlockHeight)
-                    .unwrap()
-                    .is_empty()
+                !chain.chain_store().get_all_block_hashes_by_height(i as BlockHeight).is_empty()
             );
         }
     }
@@ -1120,7 +1035,7 @@ fn test_gc_chunk_tail() {
     let mut chunk_tail = 0;
     for i in (1..10).chain(101..epoch_length * 6) {
         env.produce_block(0, i);
-        let cur_chunk_tail = env.clients[0].chain.chain_store().chunk_tail().unwrap();
+        let cur_chunk_tail = env.clients[0].chain.chain_store().chunk_tail();
         assert!(cur_chunk_tail >= chunk_tail);
         chunk_tail = cur_chunk_tail;
     }
@@ -1149,41 +1064,12 @@ fn test_gc_execution_outcome() {
     for i in 1..epoch_length {
         env.produce_block(0, i);
     }
-    assert!(env.clients[0].chain.get_final_transaction_result(&tx_hash).is_ok());
+    assert!(env.get_final_transaction_result(&tx_hash).is_ok());
 
     for i in epoch_length..=epoch_length * 6 + 1 {
         env.produce_block(0, i);
     }
-    assert!(env.clients[0].chain.get_final_transaction_result(&tx_hash).is_err());
-}
-
-#[test]
-fn slow_test_gc_after_state_sync() {
-    let epoch_length = 1024;
-    let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
-    genesis.config.epoch_length = epoch_length;
-    genesis.config.transaction_validity_period = epoch_length * 2;
-    let mut env =
-        TestEnv::builder(&genesis.config).clients_count(2).nightshade_runtimes(&genesis).build();
-    for i in 1..epoch_length * 4 + 2 {
-        let block = env.clients[0].produce_block(i).unwrap().unwrap();
-        env.process_block(0, block.clone(), Provenance::PRODUCED);
-        env.process_block(1, block, Provenance::NONE);
-    }
-    let sync_height = epoch_length * 4 + 1;
-    let sync_block = env.clients[0].chain.get_block_by_height(sync_height).unwrap();
-    let sync_hash = *sync_block.hash();
-    let prev_block_hash = *sync_block.header().prev_hash();
-    // reset cache
-    for i in epoch_length * 3 - 1..sync_height - 1 {
-        let block_hash = *env.clients[0].chain.get_block_by_height(i).unwrap().hash();
-        assert!(env.clients[1].chain.epoch_manager.get_epoch_start_height(&block_hash).is_ok());
-    }
-    env.clients[1].chain.reset_data_pre_state_sync(sync_hash).unwrap();
-    assert_eq!(env.clients[1].runtime_adapter.get_gc_stop_height(&sync_hash), 0);
-    // mimic what we do in possible_targets
-    assert!(env.clients[1].epoch_manager.get_epoch_id_from_prev_block(&prev_block_hash).is_ok());
-    env.clients[1].chain.clear_data(&Default::default()).unwrap();
+    assert!(env.get_final_transaction_result(&tx_hash).is_err());
 }
 
 #[test]
@@ -1195,7 +1081,7 @@ fn slow_test_process_block_after_state_sync() {
     let mut genesis = Genesis::test_sharded_new_version(
         vec!["test0".parse().unwrap(), "test1".parse().unwrap()],
         1,
-        vec![1],
+        1,
     );
     genesis.config.epoch_length = epoch_length;
     genesis.config.transaction_validity_period = epoch_length * 2;
@@ -1242,24 +1128,18 @@ fn slow_test_process_block_after_state_sync() {
         .state_sync_adapter
         .compute_state_response_header(shard_id, sync_hash)
         .unwrap();
-    let state_root = header.chunk_prev_state_root();
-    let sync_prev_header = env.clients[0].chain.get_previous_header(sync_block.header()).unwrap();
-    let sync_prev_prev_hash = sync_prev_header.prev_hash();
+    let state_root = header.synced_state_root();
+    let snapshot_hash =
+        snapshot_hash_for_sync_hash(env.clients[0].chain.chain_store(), &sync_hash).unwrap();
 
     let state_part = env.clients[0]
         .runtime_adapter
-        .obtain_state_part(shard_id, &sync_prev_prev_hash, &state_root, PartId::new(0, 1))
+        .obtain_state_part(shard_id, &snapshot_hash, &state_root, StatePartId::new(0, 1))
         .unwrap();
-    // reset cache
-    for i in epoch_length * 3 - 1..sync_block.header().height() - 1 {
-        let block_hash = *env.clients[0].chain.get_block_by_height(i).unwrap().hash();
-        assert!(env.clients[0].chain.epoch_manager.get_epoch_start_height(&block_hash).is_ok());
-    }
-    env.clients[0].chain.reset_data_pre_state_sync(sync_hash).unwrap();
     let epoch_id = *env.clients[0].chain.get_block_header(&sync_hash).unwrap().epoch_id();
     env.clients[0]
         .runtime_adapter
-        .apply_state_part(shard_id, &state_root, PartId::new(0, 1), &state_part, &epoch_id)
+        .apply_state_part(shard_id, &state_root, StatePartId::new(0, 1), &state_part, &epoch_id)
         .unwrap();
     let block = env.clients[0].produce_block(next_height).unwrap().unwrap();
     env.clients[0].process_block_test(block.into(), Provenance::PRODUCED).unwrap();
@@ -1297,8 +1177,8 @@ fn test_gc_fork_tail() {
     assert!(
         env.clients[1].runtime_adapter.get_gc_stop_height(&head.last_block_hash) > epoch_length
     );
-    let tail = env.clients[1].chain.chain_store().tail().unwrap();
-    let fork_tail = env.clients[1].chain.chain_store().fork_tail().unwrap();
+    let tail = env.clients[1].chain.chain_store().tail();
+    let fork_tail = env.clients[1].chain.chain_store().fork_tail();
     assert!(tail <= fork_tail && fork_tail < second_epoch_start.unwrap());
 }
 
@@ -1338,10 +1218,7 @@ fn test_tx_forwarding_no_double_forwarding() {
     let tx = env.tx_from_actions(vec![], &signer, signer.get_account_id());
     // The transaction has already been forwarded, so it won't be forwarded again.
     let is_forwarded = true;
-    assert_eq!(
-        env.rpc_handlers[0].process_tx(tx, is_forwarded, false),
-        ProcessTxResponse::NoResponse
-    );
+    assert_eq!(env.rpc_handlers[0].process_tx(tx, is_forwarded, false), ProcessTxResponse::Dropped);
     assert!(env.network_adapters[0].requests.read().is_empty());
 }
 
@@ -1352,7 +1229,6 @@ fn test_tx_forward_around_epoch_boundary() {
     let epoch_length = 4;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     genesis.config.num_block_producer_seats = 2;
-    genesis.config.num_block_producer_seats_per_shard = vec![2];
     genesis.config.epoch_length = epoch_length;
     genesis.config.transaction_validity_period = epoch_length * 2;
     let mut env = TestEnv::builder(&genesis.config)
@@ -1446,29 +1322,7 @@ fn test_reject_block_headers_during_epoch_sync() {
     }
 
     let sync_client = &mut env.clients[1];
-    let status = &mut sync_client.sync_handler.sync_status;
-    let chain = &sync_client.chain;
-    let highest_height = sync_client.config.epoch_sync.epoch_sync_horizon + 1;
-    let highest_height_peers = vec![HighestHeightPeerInfo {
-        archival: false,
-        genesis_id: GenesisId::default(),
-        highest_block_hash: *blocks.last().unwrap().hash(),
-        highest_block_height: blocks.len() as u64,
-        tracked_shards: vec![],
-        peer_info: PeerInfo::random(),
-    }];
-
-    // Running epoch sync, sets SyncStatus::EpochSync
-    assert_matches!(
-        sync_client.sync_handler.epoch_sync.run(
-            status,
-            chain,
-            highest_height,
-            &highest_height_peers
-        ),
-        Ok(()),
-        "Epoch sync failure"
-    );
+    sync_client.sync_handler.sync_status = SyncStatus::EpochSync(EpochSyncStatus::NotStarted);
 
     let headers = blocks.iter().map(|b| b.header().clone().into()).collect::<Vec<_>>();
     // actual attempt to sync headers during ongoing epoch sync
@@ -1484,7 +1338,7 @@ fn test_reject_block_headers_during_epoch_sync() {
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_gc_tail_update() {
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
-    let epoch_length = 2;
+    let epoch_length = 5;
     genesis.config.epoch_length = epoch_length;
     genesis.config.transaction_validity_period = epoch_length * 2;
     let mut env =
@@ -1504,24 +1358,23 @@ fn test_gc_tail_update() {
     let prev_sync_hash = *prev_sync_block.hash();
     let prev_sync_height = prev_sync_block.header().height();
     let sync_block = blocks[blocks.len() - 2].clone();
-    env.clients[1].chain.reset_data_pre_state_sync(*sync_block.hash()).unwrap();
-    env.clients[1].chain.save_block(prev_prev_sync_block.into()).unwrap();
-    env.clients[1].chain.save_block(prev_sync_block.into()).unwrap();
+    env.clients[1].chain.save_block(prev_prev_sync_block.into());
+    env.clients[1].chain.save_block(prev_sync_block.into());
     let mut store_update = env.clients[1].chain.mut_chain_store().store_update();
     store_update.inc_block_refcount(&prev_prev_sync_hash).unwrap();
     store_update.inc_block_refcount(&prev_sync_hash).unwrap();
     store_update.save_block(sync_block.clone());
-    store_update.commit().unwrap();
+    store_update.commit();
     env.clients[1]
         .chain
         .reset_heads_post_state_sync(
             *sync_block.hash(),
             &mut BlockProcessingArtifact::default(),
-            None,
+            noop().into_sender(),
         )
         .unwrap();
     env.process_block(1, blocks.pop().unwrap(), Provenance::NONE);
-    assert_eq!(env.clients[1].chain.chain_store().tail().unwrap(), prev_sync_height);
+    assert_eq!(env.clients[1].chain.chain_store().tail(), prev_sync_height);
 }
 
 /// Test that transaction does not become invalid when there is some gas price change.
@@ -1544,7 +1397,8 @@ fn test_gas_price_change() {
         .checked_add(transaction_costs.fee(ActionCosts::transfer).exec_fee())
         .unwrap()
         .checked_add(transaction_costs.fee(ActionCosts::new_action_receipt).exec_fee())
-        .unwrap();
+        .unwrap()
+        .gas;
     let min_gas_price =
         target_num_tokens_left.checked_div(u128::from(send_money_total_gas.as_gas())).unwrap();
     let gas_limit = 1000000000000;
@@ -1730,66 +1584,6 @@ fn test_block_merkle_proof_same_hash() {
 }
 
 #[test]
-fn test_data_reset_before_state_sync() {
-    let mut genesis = Genesis::test(vec!["test0".parse().unwrap()], 1);
-    let epoch_length = 5;
-    genesis.config.epoch_length = epoch_length;
-    genesis.config.transaction_validity_period = epoch_length * 2;
-    let mut env = TestEnv::builder(&genesis.config).nightshade_runtimes(&genesis).build();
-    let signer = InMemorySigner::test_signer(&"test0".parse().unwrap());
-    let genesis_block = env.clients[0].chain.get_block_by_height(0).unwrap();
-    let genesis_hash = *genesis_block.hash();
-    let tx = SignedTransaction::create_account(
-        1,
-        "test0".parse().unwrap(),
-        "test_account".parse().unwrap(),
-        Balance::from_near(1),
-        signer.public_key(),
-        &signer,
-        genesis_hash,
-    );
-    assert_eq!(env.rpc_handlers[0].process_tx(tx, false, false), ProcessTxResponse::ValidTx);
-    for i in 1..5 {
-        env.produce_block(0, i);
-    }
-    // check that the new account exists
-    let head = env.clients[0].chain.head().unwrap();
-    let head_block = env.clients[0].chain.get_block(&head.last_block_hash).unwrap();
-    let prev_chunk_extra = env.clients[0]
-        .chain
-        .get_chunk_extra(head_block.header().prev_hash(), &ShardUId::single_shard())
-        .unwrap();
-    let response = env.clients[0]
-        .runtime_adapter
-        .query(
-            ShardUId::single_shard(),
-            prev_chunk_extra.state_root(),
-            head.height,
-            0,
-            &head.prev_block_hash,
-            &head.last_block_hash,
-            head_block.header().epoch_id(),
-            &QueryRequest::ViewAccount { account_id: "test_account".parse().unwrap() },
-        )
-        .unwrap();
-    assert_matches!(response.kind, QueryResponseKind::ViewAccount(_));
-    env.clients[0].chain.reset_data_pre_state_sync(*head_block.hash()).unwrap();
-    // account should not exist after clearing state
-    let response = env.clients[0].runtime_adapter.query(
-        ShardUId::single_shard(),
-        prev_chunk_extra.state_root(),
-        head.height,
-        0,
-        &head.prev_block_hash,
-        &head.last_block_hash,
-        head_block.header().epoch_id(),
-        &QueryRequest::ViewAccount { account_id: "test_account".parse().unwrap() },
-    );
-    // TODO(#3742): ViewClient still has data in cache by current design.
-    assert!(response.is_ok());
-}
-
-#[test]
 fn test_sync_hash_validity() {
     init_test_logger();
     let epoch_length = 8;
@@ -1806,9 +1600,15 @@ fn test_sync_hash_validity() {
             height += 1;
         }
 
-        // This assumes that all shards have new chunks in every block, which should be true
-        // with TestEnv::produce_block()
-        let expected_sync_height = epoch_start + 3;
+        // Spice syncs to the epoch's first block. Otherwise the sync block follows the first
+        // block with two new chunks in every shard, which with a chunk in every shard of every
+        // block, as TestEnv::produce_block() makes, is the epoch's fourth.
+        let expected_sync_height =
+            if ProtocolFeature::Spice.enabled(genesis.config.protocol_version) {
+                epoch_start
+            } else {
+                epoch_start + 3
+            };
 
         for h in epoch_start..height {
             let header = env.clients[0].chain.get_block_header_by_height(h).unwrap();
@@ -1846,14 +1646,21 @@ fn test_block_height_processed_orphan() {
 }
 
 #[test]
+#[cfg(feature = "test_features")]
 fn test_validate_chunk_extra() {
+    use near_chain::ChainStore;
+    use near_chain::validate::validate_chunk_with_chunk_extra;
+    use near_primitives::sharding::ShardChunkWithEncoding;
+    use near_primitives::stateless_validation::chunk_endorsement::ChunkEndorsement;
+    use near_primitives::stateless_validation::chunk_endorsements_bitmap::ChunkEndorsementsBitmap;
+    use near_primitives::transaction::DeployContractAction;
+    use near_primitives::version::ProtocolFeature;
+
     // With spice there is no need to test validate_chunk_with_chunk_extra since chunks no longer
     // contain data from chunk extra.
     if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
         return;
     }
-    let mut capture = near_o11y::testonly::TracingCapture::enable();
-
     let epoch_length = 5;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     genesis.config.epoch_length = epoch_length;
@@ -1872,7 +1679,6 @@ fn test_validate_chunk_extra() {
             code: near_test_contracts::rs_contract().to_vec(),
         })],
         *genesis_block.hash(),
-        0,
     );
     assert_eq!(env.rpc_handlers[0].process_tx(tx, false, false), ProcessTxResponse::ValidTx);
     let mut last_block = genesis_block;
@@ -1888,14 +1694,8 @@ fn test_validate_chunk_extra() {
         "test0".parse().unwrap(),
         "test0".parse().unwrap(),
         &signer,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "write_block_height".to_string(),
-            args: vec![],
-            gas: Gas::from_teragas(100),
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("write_block_height", vec![], Gas::from_teragas(100))],
         *last_block.hash(),
-        0,
     );
     assert_eq!(
         env.rpc_handlers[0].process_tx(function_call_tx, false, false),
@@ -1927,7 +1727,7 @@ fn test_validate_chunk_extra() {
         *chunk_header.height_included_mut() = i as BlockHeight + next_height;
         let chunk_headers = vec![chunk_header.clone()];
         let mut_block = Arc::make_mut(block);
-        mut_block.set_chunks(chunk_headers.clone());
+        mut_block.set_chunks(chunk_headers);
         mut_block.recompute_fields_derived_from_chunks();
 
         assert_eq!(mut_block.header().chunk_mask(), vec![true]);
@@ -1950,7 +1750,7 @@ fn test_validate_chunk_extra() {
     // to try to produce chunks on top of block1, so we force the reorg case
     // using `capture`
 
-    env.pause_block_processing(&mut capture, block2.hash());
+    env.clients[0].chain.test_paused_blocks.pause(block2.hash());
     let mut chain_store = ChainStore::new(
         env.clients[0].chain.chain_store().store(),
         true,
@@ -1959,15 +1759,17 @@ fn test_validate_chunk_extra() {
     let chunk_header = encoded_chunk.cloned_header();
     let signer = env.clients[0].validator_signer.get();
     let validator_id = signer.as_ref().unwrap().validator_id().clone();
-    let chunk = ShardChunkWithEncoding::from_encoded_shard_chunk(encoded_chunk).unwrap();
+    let chunk = ShardChunkWithEncoding::from_encoded_shard_chunk(encoded_chunk)
+        .map_err(|(err, _)| err)
+        .unwrap();
     env.clients[0]
         .distribute_and_persist_encoded_chunk(chunk, merkle_paths, receipts, validator_id)
         .unwrap();
     env.clients[0].chain.blocks_with_missing_chunks.accept_chunk(&chunk_header.chunk_hash());
-    env.clients[0].process_blocks_with_missing_chunks(None);
+    env.clients[0].process_blocks_with_missing_chunks();
     let accepted_blocks = env.clients[0].finish_block_in_processing(block1.hash());
     assert_eq!(accepted_blocks.len(), 1);
-    env.resume_block_processing(block2.hash());
+    env.clients[0].chain.test_paused_blocks.resume(block2.hash());
     let accepted_blocks = env.clients[0].finish_block_in_processing(block2.hash());
     env.propagate_chunk_state_witnesses_and_endorsements(false);
     assert_eq!(accepted_blocks.len(), 1);
@@ -2114,7 +1916,7 @@ fn slow_test_catchup_gas_price_change() {
             .set_state_part(
                 shard_id,
                 sync_hash,
-                PartId::new(i, num_parts),
+                StatePartId::new(i, num_parts),
                 &state_sync_parts[i as usize],
             )
             .unwrap();
@@ -2130,21 +1932,18 @@ fn slow_test_catchup_gas_price_change() {
                     ShardUId::single_shard(),
                     &mut store_update.flat_store_update()
                 )
-                .unwrap()
         );
-        store_update.commit().unwrap();
-        let protocol_version =
-            env.clients[1].epoch_manager.get_epoch_protocol_version(&epoch_id).unwrap();
+        store_update.commit();
         for part_id in 0..num_parts {
             let key = borsh::to_vec(&StatePartKey(sync_hash, shard_id, part_id)).unwrap();
             let bytes = store.get(DBCol::StateParts, &key).unwrap();
-            let part = StatePart::from_bytes(bytes.to_vec(), protocol_version).unwrap();
+            let part = StatePart::from_bytes(bytes.to_vec()).unwrap();
             env.clients[1]
                 .runtime_adapter
                 .apply_state_part(
                     shard_id,
-                    &state_sync_header.chunk_prev_state_root(),
-                    PartId::new(part_id, num_parts),
+                    &state_sync_header.synced_state_root(),
+                    StatePartId::new(part_id, num_parts),
                     &part,
                     blocks[5].header().epoch_id(),
                 )
@@ -2201,7 +2000,7 @@ fn test_block_execution_outcomes() {
     // Due to gas limit, the first two transactions will create local receipts and they get executed
     // in the same block. The last local receipt will become delayed receipt
     for (i, id) in tx_hashes.into_iter().enumerate() {
-        let execution_outcome = env.clients[0].chain.get_execution_outcome(&id).unwrap();
+        let execution_outcome = env.get_execution_outcome(&id).unwrap();
         assert_eq!(execution_outcome.outcome_with_id.outcome.receipt_ids.len(), 1);
         expected_outcome_ids.insert(id);
         if i < 2 {
@@ -2235,7 +2034,23 @@ fn test_block_execution_outcomes() {
     let next_chunk = env.clients[0].chain.get_chunk(&next_block.chunks()[0].chunk_hash()).unwrap();
     let shard_id = next_chunk.shard_id();
     assert!(next_chunk.to_transactions().is_empty());
-    assert!(next_chunk.prev_outgoing_receipts().is_empty());
+    // The two action receipts processed in block 2 each emit a price_surplus gas-refund
+    // receipt, which then becomes `prev_outgoing_receipts` of block 3.
+    let expected_refund_receipts_in_chunk = 2;
+    // The refund receipts are produced by executing block 2's chunk. Without spice they ride in
+    // block 3's chunk as `prev_outgoing_receipts`; with spice chunks carry no outgoing receipts
+    // (that field is always empty) and the produced receipts are stored keyed by the block whose
+    // chunk produced them.
+    let refund_receipts_in_chunk = if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
+        env.clients[0]
+            .chain
+            .chain_store()
+            .get_outgoing_receipts(block.hash(), shard_id)
+            .map_or(0, |receipts| receipts.len())
+    } else {
+        next_chunk.prev_outgoing_receipts().len()
+    };
+    assert_eq!(refund_receipts_in_chunk, expected_refund_receipts_in_chunk);
     let execution_outcomes_from_block = env.clients[0]
         .chain
         .chain_store()
@@ -2243,8 +2058,12 @@ fn test_block_execution_outcomes() {
         .unwrap()
         .remove(&shard_id)
         .unwrap();
-    assert_eq!(execution_outcomes_from_block.len(), 1);
-    assert!(execution_outcomes_from_block[0].outcome_with_id.id == delayed_receipt_id[0]);
+    // The delayed action receipt is processed plus, under the feature, the refund receipts
+    // for the previously-processed receipts are also processed in this block.
+    assert_eq!(execution_outcomes_from_block.len(), 1 + expected_refund_receipts_in_chunk);
+    assert!(
+        execution_outcomes_from_block.iter().any(|o| o.outcome_with_id.id == delayed_receipt_id[0])
+    );
 }
 
 #[test]
@@ -2285,7 +2104,7 @@ fn test_save_tx_outcomes_false() {
 
     // Check that the execution outcomes are not saved in the chain store.
     for id in tx_hashes {
-        let execution_outcome = env.clients[0].chain.get_execution_outcome(&id);
+        let execution_outcome = env.get_execution_outcome(&id);
         assert_matches!(execution_outcome, Err(Error::DBNotFoundErr(_)));
     }
 }
@@ -2301,7 +2120,7 @@ fn test_refund_receipts_processing() {
     let mut genesis = Genesis::test_sharded_new_version(
         vec!["test0".parse().unwrap(), "test1".parse().unwrap()],
         1,
-        vec![1],
+        1,
     );
     genesis.config.epoch_length = epoch_length;
     genesis.config.transaction_validity_period = epoch_length * 2;
@@ -2336,10 +2155,10 @@ fn test_refund_receipts_processing() {
     let test_shard_uid = ShardUId { version: 1, shard_id: 0 };
     let test_shard_id = test_shard_uid.shard_id();
     for tx_hash in tx_hashes {
-        let tx_outcome = env.clients[0].chain.get_execution_outcome(&tx_hash).unwrap();
+        let tx_outcome = env.get_execution_outcome(&tx_hash).unwrap();
         assert_eq!(tx_outcome.outcome_with_id.outcome.receipt_ids.len(), 1);
         if let ExecutionStatus::SuccessReceiptId(id) = tx_outcome.outcome_with_id.outcome.status {
-            let receipt_outcome = env.clients[0].chain.get_execution_outcome(&id).unwrap();
+            let receipt_outcome = env.get_execution_outcome(&id).unwrap();
             assert_matches!(
                 receipt_outcome.outcome_with_id.outcome.status,
                 ExecutionStatus::Failure(TxExecutionError::ActionError(ActionError {
@@ -2358,8 +2177,7 @@ fn test_refund_receipts_processing() {
             let chunk_extra = env.clients[0]
                 .chain
                 .get_chunk_extra(&receipt_outcome.block_hash, &test_shard_uid)
-                .unwrap()
-                .clone();
+                .unwrap();
             assert!(chunk_extra.gas_used() >= chunk_extra.gas_limit());
         } else {
             unreachable!("Transaction must succeed");
@@ -2405,7 +2223,8 @@ fn test_execution_metadata() {
         .fees
         .fee(ActionCosts::new_action_receipt)
         .execution
-        .checked_add(config.fees.fee(ActionCosts::function_call_base).exec_fee())
+        .gas()
+        .checked_add(config.fees.fee(ActionCosts::function_call_base).exec_fee().gas)
         .unwrap()
         .checked_add(
             config
@@ -2413,7 +2232,8 @@ fn test_execution_metadata() {
                 .fee(ActionCosts::function_call_byte)
                 .exec_fee()
                 .checked_mul("main".len() as u64)
-                .unwrap(),
+                .unwrap()
+                .gas,
         )
         .unwrap()
         .as_gas();
@@ -2501,10 +2321,13 @@ fn test_epoch_protocol_version_change() {
         let mut block = env.clients[index].produce_block(i).unwrap().unwrap();
         // upgrade to new protocol version but in the second epoch one node vote for the old version.
         if i != 10 {
-            set_block_protocol_version(&mut block, block_producer.clone(), PROTOCOL_VERSION);
+            set_block_protocol_version(&mut block, block_producer, PROTOCOL_VERSION);
         }
         for j in 0..2 {
             env.clients[j].process_block_test(block.clone().into(), Provenance::NONE).unwrap();
+            // TODO(spice): fold spice_execute_block into process_block_test so
+            // callers don't have to remember this pairing on spice chains.
+            env.spice_execute_block(j, *block.hash());
         }
     }
     let last_block = env.clients[0].chain.get_block_by_height(16).unwrap();
@@ -2515,180 +2338,7 @@ fn test_epoch_protocol_version_change() {
     assert_eq!(protocol_version, PROTOCOL_VERSION);
 }
 
-#[test]
-fn test_epoch_multi_protocol_version_change() {
-    init_test_logger();
-
-    let v0 = PROTOCOL_VERSION - 2;
-    let v1 = PROTOCOL_VERSION - 1;
-    let v2 = PROTOCOL_VERSION;
-
-    // produce blocks roughly every 100ms
-    // one epoch is roughly 500ms
-    // at least two epochs are needed for one protocol upgrade
-    // schedule the first protocol upgrade voting at now +1s
-    // schedule the second protocol upgrade voting at now +3s
-
-    let start_time = chrono::Utc::now();
-    let end_time = start_time + chrono::Duration::seconds(6);
-
-    let v1_upgrade_time = start_time + chrono::Duration::seconds(1);
-    let v2_upgrade_time = start_time + chrono::Duration::seconds(3);
-
-    let v1_upgrade_time = v1_upgrade_time.format("%Y-%m-%d %H:%M:%S").to_string();
-    let v2_upgrade_time = v2_upgrade_time.format("%Y-%m-%d %H:%M:%S").to_string();
-
-    let protocol_version_override =
-        format!("{}={},{}={}", v1_upgrade_time, v1, v2_upgrade_time, v2);
-
-    tracing::debug!(target: "test", ?protocol_version_override, "setting the protocol_version_override");
-    unsafe { std::env::set_var("NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE", protocol_version_override) };
-
-    let epoch_length = 5;
-    let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 2);
-    genesis.config.epoch_length = epoch_length;
-    genesis.config.transaction_validity_period = epoch_length * 2;
-    genesis.config.protocol_version = v0;
-    let mut env = TestEnv::builder(&genesis.config)
-        .clients_count(2)
-        .validator_seats(2)
-        .nightshade_runtimes(&genesis)
-        .build();
-
-    let mut seen_v0 = false;
-    let mut seen_v1 = false;
-    let mut seen_v2 = false;
-
-    let mut height = 1;
-    while chrono::Utc::now() < end_time && (!seen_v0 || !seen_v1 || !seen_v2) {
-        let (epoch_id, protocol_version) = get_epoch_id_and_protocol_version(&env);
-
-        produce_chunks(&mut env, &epoch_id, height);
-
-        produce_block(&mut env, &epoch_id, height);
-
-        if protocol_version == v0 {
-            seen_v0 = true;
-        }
-        if protocol_version == v1 {
-            seen_v1 = true;
-        }
-        if protocol_version == v2 {
-            seen_v2 = true;
-        }
-
-        tracing::debug!(target: "test", ?height, ?protocol_version, "loop iter finished");
-
-        height += 1;
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-
-    assert!(seen_v0);
-    assert!(seen_v1);
-    assert!(seen_v2);
-}
-
-#[test]
-fn slow_test_epoch_multi_protocol_version_change_epoch_overlap() {
-    init_test_logger();
-
-    let v0 = PROTOCOL_VERSION - 2;
-    let v1 = PROTOCOL_VERSION - 1;
-    let v2 = PROTOCOL_VERSION;
-
-    // produce blocks roughly every 500ms
-    // one epoch is roughly 2500ms
-    // at least two epochs are needed for one protocol upgrade
-    // schedule the first protocol upgrade voting at now +1s
-    // arrange the second protocol upgrade voting so that it falls
-    // on the same epoch as the first (now +1s)
-    // assert two protocol upgrades should never happen on the same epoch
-
-    let start_time = chrono::Utc::now();
-    let end_time = start_time + chrono::Duration::seconds(25);
-
-    let v1_upgrade_time = start_time + chrono::Duration::seconds(1);
-    let v2_upgrade_time = start_time + chrono::Duration::seconds(2);
-
-    let v1_upgrade_time = v1_upgrade_time.format("%Y-%m-%d %H:%M:%S").to_string();
-    let v2_upgrade_time = v2_upgrade_time.format("%Y-%m-%d %H:%M:%S").to_string();
-
-    let protocol_version_override =
-        format!("{}={},{}={}", v1_upgrade_time, v1, v2_upgrade_time, v2);
-
-    tracing::debug!(target: "test", ?protocol_version_override, "setting the protocol_version_override");
-    unsafe { std::env::set_var("NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE", protocol_version_override) };
-
-    let epoch_length = 5;
-    let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 2);
-    genesis.config.epoch_length = epoch_length;
-    genesis.config.transaction_validity_period = epoch_length * 2;
-    genesis.config.protocol_version = v0;
-    let mut env = TestEnv::builder(&genesis.config)
-        .clients_count(2)
-        .validator_seats(2)
-        .nightshade_runtimes(&genesis)
-        .build();
-
-    let mut seen_v0 = false;
-    let mut seen_v1 = false;
-    let mut seen_v2 = false;
-
-    let mut height = 1;
-    let (mut current_epoch_id, mut current_protocol_version) =
-        get_epoch_id_and_protocol_version(&env);
-    while chrono::Utc::now() < end_time && (!seen_v0 || !seen_v1 || !seen_v2) {
-        let (epoch_id, protocol_version) = get_epoch_id_and_protocol_version(&env);
-
-        produce_chunks(&mut env, &epoch_id, height);
-
-        produce_block(&mut env, &epoch_id, height);
-
-        if protocol_version == v0 {
-            seen_v0 = true;
-        }
-        if protocol_version == v1 {
-            seen_v1 = true;
-        }
-        if protocol_version == v2 {
-            seen_v2 = true;
-        }
-
-        assert!(
-            protocol_version - current_protocol_version <= 1,
-            "protocol version should never increase twice in one iteration ({current_protocol_version} -> {protocol_version})"
-        );
-        if epoch_id == current_epoch_id {
-            assert_eq!(
-                current_protocol_version, protocol_version,
-                "protocol version shouldn't change during the same epoch"
-            );
-        }
-
-        tracing::debug!(target: "test", ?height, ?protocol_version, "loop iter finished");
-
-        height += 1;
-        current_epoch_id = epoch_id;
-        current_protocol_version = protocol_version;
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-
-    assert!(seen_v0);
-    assert!(seen_v1);
-    assert!(seen_v2);
-}
-
-// helper for test_epoch_multi_protocol_version_change* class of tests
-fn produce_block(env: &mut TestEnv, epoch_id: &EpochId, height: u64) {
-    let block_producer = env.clients[0].epoch_manager.get_block_producer(epoch_id, height).unwrap();
-    let index = if block_producer == "test0" { 0 } else { 1 };
-    let block = env.clients[index].produce_block(height).unwrap().unwrap();
-    for client in &mut env.clients {
-        client.process_block_test(block.clone().into(), Provenance::NONE).unwrap();
-    }
-}
-
-// helper for test_epoch_multi_protocol_version_change* class of tests
+// helper for test_epoch_protocol_version_change
 fn produce_chunks(env: &mut TestEnv, epoch_id: &EpochId, height: u64) {
     let shard_layout = env.clients[0].epoch_manager.get_shard_layout(epoch_id).unwrap();
 
@@ -2720,16 +2370,6 @@ fn produce_chunks(env: &mut TestEnv, epoch_id: &EpochId, height: u64) {
     }
 }
 
-// helper for test_epoch_multi_protocol_version_change* class of tests
-fn get_epoch_id_and_protocol_version(env: &TestEnv) -> (EpochId, u32) {
-    let head = env.clients[0].chain.head().unwrap();
-    let epoch_id =
-        env.clients[0].epoch_manager.get_epoch_id_from_prev_block(&head.last_block_hash).unwrap();
-    let protocol_version =
-        env.clients[0].epoch_manager.get_epoch_protocol_version(&epoch_id).unwrap();
-    (epoch_id, protocol_version)
-}
-
 #[test]
 fn test_discard_non_finalizable_block() {
     let genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
@@ -2739,27 +2379,19 @@ fn test_discard_non_finalizable_block() {
     env.process_block(0, first_block.clone(), Provenance::PRODUCED);
     // Produce, but not process test block on top of block (1).
     let non_finalizable_block = env.clients[0].produce_block(6).unwrap().unwrap();
-    env.clients[0]
-        .chain
-        .mut_chain_store()
-        .save_latest_known(LatestKnown {
-            height: first_block.header().height(),
-            seen: first_block.header().raw_timestamp(),
-        })
-        .unwrap();
+    env.clients[0].chain.mut_chain_store().save_latest_known(LatestKnown {
+        height: first_block.header().height(),
+        seen: first_block.header().raw_timestamp(),
+    });
 
     let second_block = env.clients[0].produce_block(2).unwrap().unwrap();
     env.process_block(0, second_block.clone(), Provenance::PRODUCED);
     // Produce, but not process test block on top of block (2).
     let finalizable_block = env.clients[0].produce_block(7).unwrap().unwrap();
-    env.clients[0]
-        .chain
-        .mut_chain_store()
-        .save_latest_known(LatestKnown {
-            height: second_block.header().height(),
-            seen: second_block.header().raw_timestamp(),
-        })
-        .unwrap();
+    env.clients[0].chain.mut_chain_store().save_latest_known(LatestKnown {
+        height: second_block.header().height(),
+        seen: second_block.header().raw_timestamp(),
+    });
 
     // Produce and process two more blocks.
     for i in 3..5 {
@@ -2811,7 +2443,7 @@ fn test_query_final_state() {
     for i in 1..5 {
         let block = env.clients[0].produce_block(i).unwrap().unwrap();
         blocks.push(block.clone());
-        env.process_block(0, block.clone(), Provenance::PRODUCED);
+        env.process_block(0, block, Provenance::PRODUCED);
     }
 
     let query_final_state =
@@ -2840,14 +2472,10 @@ fn test_query_final_state() {
         };
 
     let fork1_block = env.clients[0].produce_block(5).unwrap().unwrap();
-    env.clients[0]
-        .chain
-        .mut_chain_store()
-        .save_latest_known(LatestKnown {
-            height: blocks.last().unwrap().header().height(),
-            seen: blocks.last().unwrap().header().raw_timestamp(),
-        })
-        .unwrap();
+    env.clients[0].chain.mut_chain_store().save_latest_known(LatestKnown {
+        height: blocks.last().unwrap().header().height(),
+        seen: blocks.last().unwrap().header().raw_timestamp(),
+    });
     let fork2_block = env.clients[0].produce_block(6).unwrap().unwrap();
     assert_eq!(fork1_block.header().prev_hash(), fork2_block.header().prev_hash());
     env.process_block(0, fork1_block, Provenance::NONE);
@@ -2894,7 +2522,7 @@ fn test_fork_receipt_ids() {
         *chunk_header.height_included_mut() = block.header().height();
         let chunk_headers = vec![chunk_header];
         let mut_block = Arc::make_mut(block);
-        mut_block.set_chunks(chunk_headers.clone());
+        mut_block.set_chunks(chunk_headers);
         mut_block.recompute_fields_derived_from_chunks();
         assert_eq!(mut_block.header().chunk_mask(), vec![true]);
         mut_block.mut_header().resign(&validator_signer);
@@ -2947,7 +2575,7 @@ fn test_fork_execution_outcome() {
         *chunk_header.height_included_mut() = block.header().height();
         let chunk_headers = vec![chunk_header];
         let mut_block = Arc::make_mut(block);
-        mut_block.set_chunks(chunk_headers.clone());
+        mut_block.set_chunks(chunk_headers);
         mut_block.recompute_fields_derived_from_chunks();
         assert_eq!(mut_block.header().chunk_mask(), vec![true]);
         mut_block.mut_header().resign(&validator_signer);
@@ -2966,7 +2594,7 @@ fn test_fork_execution_outcome() {
     let receipt_execution_outcomes =
         env.clients[0].chain.mut_chain_store().get_outcomes_by_id(&receipt_id).unwrap();
     assert_eq!(receipt_execution_outcomes.len(), 2);
-    let canonical_chain_outcome = env.clients[0].chain.get_execution_outcome(&receipt_id).unwrap();
+    let canonical_chain_outcome = env.get_execution_outcome(&receipt_id).unwrap();
     assert_eq!(canonical_chain_outcome.block_hash, *block2.hash());
 
     // Make sure that GC cleanups execution outcomes.
@@ -3002,6 +2630,253 @@ fn prepare_env_with_transaction() -> (TestEnv, CryptoHash) {
     let tx_hash = tx.get_hash();
     assert_eq!(env.rpc_handlers[0].process_tx(tx, false, false), ProcessTxResponse::ValidTx);
     (env, tx_hash)
+}
+
+/// After a reorg, transactions carried by the orphaned branch must end up
+/// back in the tx pool. This test pins the invariant under pool-capacity
+/// pressure: the per-shard pool is sized to fit exactly one transaction and
+/// is already populated with the transaction that the new canonical branch
+/// carries in its chunk. The old-branch transaction must still be in the
+/// pool once the reorg completes.
+#[test]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn test_reorg_reintroduces_old_branch_tx_when_pool_is_full() {
+    init_test_logger();
+
+    let epoch_length = 10;
+    let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
+    genesis.config.epoch_length = epoch_length;
+    genesis.config.transaction_validity_period = epoch_length * 2;
+    // Gas-price validation rejects blocks built via `TestBlockBuilder` unless
+    // the chain allows zero; that check is orthogonal to what this exercises.
+    genesis.config.min_gas_price = Balance::ZERO;
+
+    // Size the pool to hold exactly one `send_money` transaction; a second
+    // insert then fails with `NoSpaceLeft`. The pool accounts for the full
+    // `wire_size` (body + signature), so measure that rather than hard-coding
+    // a byte count.
+    let signer = InMemorySigner::test_signer(&"test0".parse().unwrap());
+    let one_tx_size = SignedTransaction::send_money(
+        1,
+        "test0".parse().unwrap(),
+        "test1".parse().unwrap(),
+        &signer,
+        Balance::from_yoctonear(1),
+        CryptoHash::default(),
+    )
+    .wire_size();
+    let mut env = TestEnv::builder(&genesis.config)
+        .nightshade_runtimes(&genesis)
+        .transaction_pool_size_limit(Some(one_tx_size))
+        .build();
+
+    let genesis_block = env.clients[0].chain.get_block_by_height(0).unwrap();
+    let validator_signer = Arc::new(create_test_signer("test0"));
+    let validator_id = env.clients[0].validator_signer.get().unwrap().validator_id().clone();
+    let shard_uid = ShardUId::single_shard();
+
+    let tx_a = SignedTransaction::send_money(
+        1,
+        "test0".parse().unwrap(),
+        "test1".parse().unwrap(),
+        &signer,
+        Balance::from_yoctonear(1),
+        *genesis_block.hash(),
+    );
+    let tx_b = SignedTransaction::send_money(
+        2,
+        "test0".parse().unwrap(),
+        "test1".parse().unwrap(),
+        &signer,
+        Balance::from_yoctonear(1),
+        *genesis_block.hash(),
+    );
+    let tx_a_hash = tx_a.get_hash();
+    let tx_a_validated = ValidatedTransaction::new_for_test(tx_a);
+    let tx_b_validated = ValidatedTransaction::new_for_test(tx_b);
+
+    // Build block_a for chain A and persist its chunk so the block can be
+    // processed. Head is still genesis so block_a sits at height 1 with
+    // prev=genesis.
+    let (result_a, block_a) = create_chunk(&mut env.clients[0], vec![tx_a_validated]);
+    env.clients[0]
+        .distribute_and_persist_encoded_chunk(
+            result_a.chunk,
+            result_a.encoded_chunk_parts_paths,
+            result_a.receipts,
+            validator_id.clone(),
+        )
+        .unwrap();
+
+    // Build block_b for chain B. We reuse `create_chunk` for the chunk (head
+    // is still genesis) but rebuild the block at height 2 with prev=genesis
+    // so the two blocks form a fork off genesis.
+    let (result_b, _block_b_same_height) =
+        create_chunk(&mut env.clients[0], vec![tx_b_validated.clone()]);
+    let chunk_b_sharded = result_b.chunk;
+    let encoded_paths_b = result_b.encoded_chunk_parts_paths;
+    let receipts_b = result_b.receipts;
+    let encoded_chunk_b = chunk_b_sharded.to_encoded_shard_chunk();
+    let mut chunk_header_b = encoded_chunk_b.cloned_header();
+    *chunk_header_b.height_included_mut() = 2;
+    let endorsement_b =
+        ChunkEndorsement::new(EpochId::default(), &chunk_header_b, validator_signer.as_ref());
+    let clock = env.clients[0].clock.clone();
+    let block_merkle_tree_raw =
+        env.clients[0].chain.chain_store().get_block_merkle_tree(genesis_block.hash()).unwrap();
+    let mut block_merkle_tree = PartialMerkleTree::clone(&block_merkle_tree_raw);
+    let epoch_sync_data_hash =
+        env.clients[0].epoch_manager.compute_epoch_sync_data_hash(genesis_block.hash()).unwrap();
+    let block_b = TestBlockBuilder::from_prev_block(clock, &genesis_block, validator_signer)
+        .height(2)
+        .chunks(vec![chunk_header_b])
+        .chunk_endorsements(vec![vec![Some(Box::new(endorsement_b.signature()))]])
+        .max_gas_price(Balance::from_yoctonear(100))
+        .block_merkle_tree(&mut block_merkle_tree)
+        .epoch_sync_data_hash(epoch_sync_data_hash)
+        .build();
+    env.clients[0]
+        .distribute_and_persist_encoded_chunk(
+            chunk_b_sharded,
+            encoded_paths_b,
+            receipts_b,
+            validator_id,
+        )
+        .unwrap();
+
+    // Process block_a as Next. tx_a is not in the pool (we never submitted
+    // it), so the removal step is a no-op.
+    env.clients[0].process_block_test(block_a.into(), Provenance::NONE).unwrap();
+
+    // Plant tx_b in the pool so it now holds exactly the transaction that
+    // block_b (the incoming canonical branch) carries in its chunk, filling
+    // the pool to capacity.
+    env.clients[0]
+        .chunk_producer
+        .sharded_tx_pool
+        .lock()
+        .insert_transaction(shard_uid, tx_b_validated);
+
+    // Process block_b; status is `Reorg(block_a)`. Skip producing the next
+    // chunk because chunk preparation would drain the pool and reject tx_a
+    // as nonce-stale relative to block_b's post-state, hiding the assertion.
+    env.clients[0].process_block_test_no_produce_chunk(block_b.into(), Provenance::NONE).unwrap();
+
+    assert!(
+        pool_tx_hashes(&env, shard_uid).contains(&tx_a_hash),
+        "tx_a must be present in the pool after the reorg",
+    );
+}
+
+/// Drains the pool for `shard_uid` and collects all tx hashes. The iterator
+/// walk removes the inspected transactions, so this is only safe at the end
+/// of a test.
+fn pool_tx_hashes(env: &TestEnv, shard_uid: ShardUId) -> HashSet<CryptoHash> {
+    let mut hashes = HashSet::new();
+    let mut pool = env.clients[0].chunk_producer.sharded_tx_pool.lock();
+    let Some(mut iter) = pool.get_pool_iterator(shard_uid) else { return hashes };
+    while let Some(group) = iter.next() {
+        let PooledGroup::Signed(group) = group else { continue };
+        while let Some(tx) = group.next() {
+            hashes.insert(tx.get_hash());
+        }
+    }
+    hashes
+}
+
+/// A tx that appears in chunks of both branches must not be reintroduced into
+/// the pool during reorg — it's already in the canonical chain.
+#[test]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn test_reorg_skips_overlap_txs_during_reintroduction() {
+    init_test_logger();
+
+    let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
+    genesis.config.epoch_length = 10;
+    genesis.config.transaction_validity_period = 20;
+    genesis.config.min_gas_price = Balance::ZERO;
+
+    let mut env = TestEnv::builder(&genesis.config).nightshade_runtimes(&genesis).build();
+    let genesis_block = env.clients[0].chain.get_block_by_height(0).unwrap();
+    let signer = InMemorySigner::test_signer(&"test0".parse().unwrap());
+    let validator_signer = Arc::new(create_test_signer("test0"));
+    let validator_id = env.clients[0].validator_signer.get().unwrap().validator_id().clone();
+    let shard_uid = ShardUId::single_shard();
+
+    let make_tx = |nonce| {
+        SignedTransaction::send_money(
+            nonce,
+            "test0".parse().unwrap(),
+            "test1".parse().unwrap(),
+            &signer,
+            Balance::from_yoctonear(1),
+            *genesis_block.hash(),
+        )
+    };
+    let tx_overlap = make_tx(1);
+    let tx_old_only = make_tx(2);
+    let tx_new_only = make_tx(3);
+    let overlap_hash = tx_overlap.get_hash();
+    let old_only_hash = tx_old_only.get_hash();
+    let new_only_hash = tx_new_only.get_hash();
+
+    // Chain A: block_a at height 1 with chunk [overlap, old_only].
+    let (result_a, block_a) = create_chunk(
+        &mut env.clients[0],
+        vec![
+            ValidatedTransaction::new_for_test(tx_overlap.clone()),
+            ValidatedTransaction::new_for_test(tx_old_only),
+        ],
+    );
+    env.clients[0]
+        .distribute_and_persist_encoded_chunk(
+            result_a.chunk,
+            result_a.encoded_chunk_parts_paths,
+            result_a.receipts,
+            validator_id.clone(),
+        )
+        .unwrap();
+
+    // Chain B: block_b forked off genesis at height 2 with chunk [overlap, new_only].
+    let (result_b, _) = create_chunk(
+        &mut env.clients[0],
+        vec![
+            ValidatedTransaction::new_for_test(tx_overlap),
+            ValidatedTransaction::new_for_test(tx_new_only),
+        ],
+    );
+    let chunk_b = result_b.chunk;
+    let encoded_paths_b = result_b.encoded_chunk_parts_paths;
+    let receipts_b = result_b.receipts;
+    let mut chunk_header_b = chunk_b.to_encoded_shard_chunk().cloned_header();
+    *chunk_header_b.height_included_mut() = 2;
+    let endorsement_b =
+        ChunkEndorsement::new(EpochId::default(), &chunk_header_b, validator_signer.as_ref());
+    let clock = env.clients[0].clock.clone();
+    let merkle_raw =
+        env.clients[0].chain.chain_store().get_block_merkle_tree(genesis_block.hash()).unwrap();
+    let mut merkle = PartialMerkleTree::clone(&merkle_raw);
+    let epoch_sync_data_hash =
+        env.clients[0].epoch_manager.compute_epoch_sync_data_hash(genesis_block.hash()).unwrap();
+    let block_b = TestBlockBuilder::from_prev_block(clock, &genesis_block, validator_signer)
+        .height(2)
+        .chunks(vec![chunk_header_b])
+        .chunk_endorsements(vec![vec![Some(Box::new(endorsement_b.signature()))]])
+        .max_gas_price(Balance::from_yoctonear(100))
+        .block_merkle_tree(&mut merkle)
+        .epoch_sync_data_hash(epoch_sync_data_hash)
+        .build();
+    env.clients[0]
+        .distribute_and_persist_encoded_chunk(chunk_b, encoded_paths_b, receipts_b, validator_id)
+        .unwrap();
+
+    env.clients[0].process_block_test(block_a.into(), Provenance::NONE).unwrap();
+    env.clients[0].process_block_test_no_produce_chunk(block_b.into(), Provenance::NONE).unwrap();
+
+    let hashes = pool_tx_hashes(&env, shard_uid);
+    assert!(hashes.contains(&old_only_hash), "old-branch-only tx must be reintroduced");
+    assert!(!hashes.contains(&overlap_hash), "overlap tx must not be reintroduced");
+    assert!(!hashes.contains(&new_only_hash), "new-branch-only tx must be removed");
 }
 
 #[test]
@@ -3137,14 +3012,10 @@ fn test_block_ordinal() {
     ordinal += 1;
     assert_eq!(last_block.header().block_ordinal(), ordinal);
     let fork1_block = env.clients[0].produce_block(100).unwrap().unwrap();
-    env.clients[0]
-        .chain
-        .mut_chain_store()
-        .save_latest_known(LatestKnown {
-            height: last_block.header().height(),
-            seen: last_block.header().raw_timestamp(),
-        })
-        .unwrap();
+    env.clients[0].chain.mut_chain_store().save_latest_known(LatestKnown {
+        height: last_block.header().height(),
+        seen: last_block.header().raw_timestamp(),
+    });
     let fork2_block = env.clients[0].produce_block(101).unwrap().unwrap();
     assert_eq!(fork1_block.header().prev_hash(), fork2_block.header().prev_hash());
     env.process_block(0, fork1_block.clone(), Provenance::NONE);
@@ -3197,16 +3068,16 @@ fn test_congestion_receipt_execution() {
     }
 
     for tx_hash in &tx_hashes {
-        let final_outcome = env.clients[0].chain.get_final_transaction_result(tx_hash).unwrap();
+        let final_outcome = env.get_final_transaction_result(tx_hash).unwrap();
         assert_matches!(final_outcome.status, FinalExecutionStatus::SuccessValue(_));
 
         // Check that all receipt ids have corresponding execution outcomes. This means that all receipts generated are executed.
-        let transaction_outcome = env.clients[0].chain.get_execution_outcome(tx_hash).unwrap();
+        let transaction_outcome = env.get_execution_outcome(tx_hash).unwrap();
         let mut receipt_ids: VecDeque<_> =
             transaction_outcome.outcome_with_id.outcome.receipt_ids.into();
         while !receipt_ids.is_empty() {
             let receipt_id = receipt_ids.pop_front().unwrap();
-            let receipt_outcome = env.clients[0].chain.get_execution_outcome(&receipt_id).unwrap();
+            let receipt_outcome = env.get_execution_outcome(&receipt_id).unwrap();
             match receipt_outcome.outcome_with_id.outcome.status {
                 ExecutionStatus::SuccessValue(_) | ExecutionStatus::SuccessReceiptId(_) => {}
                 ExecutionStatus::Failure(_) | ExecutionStatus::Unknown => {
@@ -3240,14 +3111,8 @@ fn test_validator_stake_host_function() {
         "test0".parse().unwrap(),
         "test0".parse().unwrap(),
         &signer,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "ext_validator_stake".to_string(),
-            args: b"test0".to_vec(),
-            gas: Gas::from_teragas(100),
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("ext_validator_stake", b"test0", Gas::from_teragas(100))],
         *genesis_block.hash(),
-        0,
     );
     assert_eq!(
         env.rpc_handlers[0].process_tx(signed_transaction, false, false),
@@ -3279,11 +3144,7 @@ fn test_catchup_no_sharding_change() {
             env.clients[0].process_block_test(block.clone().into(), Provenance::PRODUCED).unwrap();
         assert_eq!(env.clients[0].chain.chain_store().iterate_state_sync_infos().unwrap(), vec![]);
         assert_eq!(
-            env.clients[0]
-                .chain
-                .chain_store()
-                .get_blocks_to_catchup(block.header().prev_hash())
-                .unwrap(),
+            env.clients[0].chain.chain_store().get_blocks_to_catchup(block.header().prev_hash()),
             vec![]
         );
     }
@@ -3292,14 +3153,13 @@ fn test_catchup_no_sharding_change() {
 /// cspell:words aarch
 /// These tests fail on aarch because the WasmtimeVM::precompile method doesn't populate the cache.
 mod contract_precompilation_tests {
-    use crate::utils::process_blocks::produce_blocks_from_height;
-
     use super::*;
+    use crate::utils::process_blocks::produce_blocks_from_height;
     use near_primitives::test_utils::MockEpochInfoProvider;
+    use near_runtime::state_viewer::TrieViewer;
+    use near_runtime::state_viewer::ViewApplyState;
     use near_store::TrieUpdate;
     use near_vm_runner::{ContractCode, FilesystemContractRuntimeCache};
-    use node_runtime::state_viewer::TrieViewer;
-    use node_runtime::state_viewer::ViewApplyState;
 
     const EPOCH_LENGTH: u64 = 25;
 
@@ -3314,17 +3174,16 @@ mod contract_precompilation_tests {
             .state_sync_adapter
             .get_state_response_header(shard_id, sync_hash)
             .unwrap();
-        let state_root = state_sync_header.chunk_prev_state_root();
-        let sync_prev_header =
-            env.clients[0].chain.get_previous_header(sync_block.header()).unwrap();
-        let sync_prev_prev_hash = sync_prev_header.prev_hash();
+        let state_root = state_sync_header.synced_state_root();
+        let snapshot_hash =
+            snapshot_hash_for_sync_hash(env.clients[0].chain.chain_store(), &sync_hash).unwrap();
         let state_part = env.clients[0]
             .runtime_adapter
-            .obtain_state_part(shard_id, &sync_prev_prev_hash, &state_root, PartId::new(0, 1))
+            .obtain_state_part(shard_id, &snapshot_hash, &state_root, StatePartId::new(0, 1))
             .unwrap();
         env.clients[1]
             .runtime_adapter
-            .apply_state_part(shard_id, &state_root, PartId::new(0, 1), &state_part, &epoch_id)
+            .apply_state_part(shard_id, &state_root, StatePartId::new(0, 1), &state_part, &epoch_id)
             .unwrap();
     }
 
@@ -3418,6 +3277,7 @@ mod contract_precompilation_tests {
                 &"test0".parse().unwrap(),
                 "log_something",
                 &[],
+                None,
                 &mut logs,
                 &MockEpochInfoProvider::default(),
             )

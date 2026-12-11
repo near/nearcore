@@ -1,9 +1,12 @@
+use crate::metrics::DYNAMIC_RESHARDING_VALIDATION_FAILURES;
 use crate::stateless_validation::metrics::VALIDATE_CHUNK_WITH_ENCODED_MERKLE_ROOT_TIME;
 use crate::{Chain, byzantine_assert};
 use crate::{ChainStore, Error};
 use borsh::BorshSerialize;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::bandwidth_scheduler::BandwidthRequests;
+use near_primitives::block::BlockHeader;
+use near_primitives::block_body::SpiceCoreStatements;
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::errors::EpochError;
 use near_primitives::hash::CryptoHash;
@@ -11,13 +14,10 @@ use near_primitives::merkle::merklize;
 use near_primitives::optimistic_block::OptimisticBlock;
 use near_primitives::receipt::Receipt;
 use near_primitives::sharding::{EncodedShardChunkBody, ShardChunk, ShardChunkHeader};
-use near_primitives::transaction::SignedTransaction;
+use near_primitives::transaction::TransactionEnvelope;
 use near_primitives::types::chunk_extra::ChunkExtra;
-use near_primitives::types::{BlockHeight, ShardId};
+use near_primitives::types::{BlockHeight, ShardId, compute_chunk_execution_root};
 use reed_solomon_erasure::galois_8::ReedSolomon;
-
-/// Gas limit cannot be adjusted for more than 0.1% at a time.
-const GAS_LIMIT_ADJUSTMENT_FACTOR: u64 = 1000;
 
 /// Verifies that chunk's proofs in the header match the body.
 pub fn validate_chunk_proofs(
@@ -104,7 +104,7 @@ pub fn validate_chunk_with_chunk_extra_and_roots(
     prev_chunk_extra: &ChunkExtra,
     prev_chunk_height_included: BlockHeight,
     chunk_header: &ShardChunkHeader,
-    new_transactions: &[SignedTransaction],
+    new_transactions: &[TransactionEnvelope],
     rs: &ReedSolomon,
 ) -> Result<(), Error> {
     let outgoing_receipts = validate_chunk_with_chunk_extra(
@@ -168,30 +168,95 @@ pub fn validate_chunk_with_chunk_extra_and_receipts_root(
         return Err(Error::InvalidReceiptsProof);
     }
 
-    let gas_limit = prev_chunk_extra.gas_limit();
-    let adjustment = gas_limit.checked_div(GAS_LIMIT_ADJUSTMENT_FACTOR).unwrap();
-    if chunk_header.gas_limit() < gas_limit.checked_sub(adjustment).unwrap()
-        || chunk_header.gas_limit() > gas_limit.checked_add(adjustment).unwrap()
-    {
-        return Err(Error::InvalidGasLimit);
-    }
-
     validate_congestion_info(prev_chunk_extra.congestion_info(), chunk_header.congestion_info())?;
     validate_bandwidth_requests(
         prev_chunk_extra.bandwidth_requests(),
         chunk_header.bandwidth_requests(),
     )?;
 
+    if prev_chunk_extra.proposed_split() != chunk_header.proposed_split() {
+        DYNAMIC_RESHARDING_VALIDATION_FAILURES.with_label_values(&["chunk_header"]).inc();
+        return Err(Error::InvalidChunkHeaderShardSplit(format!(
+            "header has {:?}, expected {:?} (prev block hash: {:?} height created: {:?})",
+            chunk_header.proposed_split(),
+            prev_chunk_extra.proposed_split(),
+            chunk_header.prev_block_hash(),
+            chunk_header.height_created(),
+        )));
+    }
+
+    Ok(())
+}
+
+/// Validate that the `shard_split` in the given `block_header` is correctly computed based on
+/// `proposed_split` fields from chunk headers. This prevents a malicious block producer from
+/// forging the `shard_split` value.
+pub fn validate_block_shard_split(
+    epoch_manager: &dyn EpochManagerAdapter,
+    header: &BlockHeader,
+    chunk_headers: &[ShardChunkHeader],
+) -> Result<(), Error> {
+    let is_last_block = epoch_manager.is_produced_block_last_in_epoch(
+        header.height(),
+        header.prev_hash(),
+        header.last_final_block(),
+    )?;
+
+    let expected_shard_split = if is_last_block {
+        let protocol_version = epoch_manager.get_epoch_protocol_version(header.epoch_id())?;
+        epoch_manager.get_upcoming_shard_split(
+            protocol_version,
+            header.prev_hash(),
+            chunk_headers,
+        )?
+    } else {
+        None
+    };
+
+    let header_shard_split = header.shard_split();
+    if header_shard_split != expected_shard_split.as_ref() {
+        DYNAMIC_RESHARDING_VALIDATION_FAILURES.with_label_values(&["block_header"]).inc();
+        return Err(Error::InvalidBlockHeaderShardSplit(format!(
+            "header has {:?}, expected {:?} (block hash: {:?} height: {:?})",
+            header_shard_split,
+            expected_shard_split,
+            header.hash(),
+            header.height(),
+        )));
+    }
+
+    Ok(())
+}
+
+/// Verify that a spice block header's `chunk_execution_root` matches the merkle
+/// root recomputed from the block's certified chunk execution results. Called
+/// only for spice blocks, whose headers must carry the root; a missing root is
+/// rejected.
+pub fn validate_spice_chunk_execution_root(
+    header_chunk_execution_root: Option<CryptoHash>,
+    core_statements: &SpiceCoreStatements,
+) -> Result<(), Error> {
+    let Some(header_root) = header_chunk_execution_root else {
+        return Err(Error::InvalidChunkExecutionRoot(
+            "spice block header is missing chunk_execution_root".to_string(),
+        ));
+    };
+    let body_root = compute_chunk_execution_root(core_statements.iter_execution_results());
+    if header_root != body_root {
+        return Err(Error::InvalidChunkExecutionRoot(format!(
+            "header {header_root} does not match body {body_root}"
+        )));
+    }
     Ok(())
 }
 
 #[derive(BorshSerialize)]
-struct TransactionReceiptRef<'a>(&'a [SignedTransaction], &'a [Receipt]);
+struct TransactionReceiptRef<'a>(&'a [TransactionEnvelope], &'a [Receipt]);
 
 pub fn validate_chunk_with_encoded_merkle_root(
     chunk_header: &ShardChunkHeader,
     outgoing_receipts: &[Receipt],
-    new_transactions: &[SignedTransaction],
+    new_transactions: &[TransactionEnvelope],
     rs: &ReedSolomon,
     shard_id: ShardId,
 ) -> Result<(), Error> {
@@ -303,8 +368,8 @@ mod tests {
     use super::*;
     use borsh::to_vec;
     use near_crypto::{InMemorySigner, Signer};
-    use near_primitives::receipt::{ActionReceipt, DataReceiver, Receipt, ReceiptEnum, ReceiptV1};
-    use near_primitives::transaction::{Action, TransferAction};
+    use near_primitives::receipt::{ActionReceipt, DataReceiver, Receipt, ReceiptEnum, ReceiptV0};
+    use near_primitives::transaction::{Action, SignedTransaction, TransferAction};
     use near_primitives::types::{AccountId, Balance};
 
     #[test]
@@ -315,15 +380,15 @@ mod tests {
         let receiver: AccountId = "bob.near".parse().unwrap();
 
         // Create example tx and receipt
-        let tx = SignedTransaction::from_actions(
+        let tx: TransactionEnvelope = SignedTransaction::from_actions(
             1,
             signer.get_account_id(),
             receiver.clone(),
             &signer,
             vec![Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(1) })],
             CryptoHash::default(),
-            0,
-        );
+        )
+        .into();
         let ar = ActionReceipt {
             signer_id: signer.get_account_id(),
             signer_public_key: signer.public_key(),
@@ -335,16 +400,15 @@ mod tests {
             input_data_ids: vec![CryptoHash::default()],
             actions: vec![Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(1) })],
         };
-        let receipt = Receipt::V1(ReceiptV1 {
+        let receipt = Receipt::V0(ReceiptV0 {
             predecessor_id: signer.get_account_id(),
             receiver_id: receiver,
             receipt_id: CryptoHash::default(),
             receipt: ReceiptEnum::Action(ar),
-            priority: 0,
         });
 
         // Cases: empty/empty, txs-only, receipts-only, both
-        let cases: Vec<(Vec<SignedTransaction>, Vec<Receipt>)> = vec![
+        let cases: Vec<(Vec<TransactionEnvelope>, Vec<Receipt>)> = vec![
             (vec![], vec![]),
             (vec![tx.clone()], vec![]),
             (vec![], vec![receipt.clone()]),

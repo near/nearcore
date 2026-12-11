@@ -1,7 +1,4 @@
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
+use crate::runtime::ExternalCallCache;
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_async::time::{Duration, Utc};
 use near_chain_configs::GenesisConfig;
@@ -9,6 +6,7 @@ use near_chain_configs::MutableConfigValue;
 use near_chain_configs::ProtocolConfig;
 use near_chain_configs::ProtocolVersionCheckConfig;
 use near_chain_configs::ReshardingConfig;
+use near_chain_configs::default_produce_chunk_add_transactions_time_limit;
 use near_chain_primitives::Error;
 pub use near_epoch_manager::EpochManagerAdapter;
 use near_parameters::RuntimeConfig;
@@ -17,7 +15,7 @@ use near_primitives::apply::ApplyChunkReason;
 use near_primitives::bandwidth_scheduler::BandwidthRequests;
 use near_primitives::bandwidth_scheduler::BlockBandwidthRequests;
 pub use near_primitives::block::{Block, BlockHeader, Tip};
-use near_primitives::chunk_apply_stats::ChunkApplyStatsV0;
+use near_primitives::chunk_apply_stats::ChunkApplyStatsV1;
 use near_primitives::congestion_info::BlockCongestionInfo;
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::congestion_info::ExtendedCongestionInfo;
@@ -25,34 +23,43 @@ use near_primitives::errors::InvalidTxError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::{MerklePath, merklize};
 use near_primitives::optimistic_block::OptimisticBlockKeySource;
-use near_primitives::receipt::{PromiseYieldTimeout, Receipt};
+use near_primitives::receipt::{ProcessedReceipt, PromiseYieldTimeout, Receipt, ReceiptToTxInfo};
 use near_primitives::sandbox::state_patch::SandboxStatePatch;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::shard_layout::ShardUId;
-use near_primitives::state_part::{PartId, StatePart};
+use near_primitives::state_part::{StatePart, StatePartId};
 use near_primitives::stateless_validation::contract_distribution::ContractUpdates;
-use near_primitives::transaction::ValidatedTransaction;
-use near_primitives::transaction::{ExecutionOutcomeWithId, SignedTransaction};
+use near_primitives::transaction::{
+    ExecutionOutcomeWithId, SignedTransaction, TransactionEnvelope, ValidatedEcc,
+    ValidatedTransaction, ValidatedTransactionEnvelope,
+};
 use near_primitives::trie_split::TrieSplit;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::validator_stake::{ValidatorStake, ValidatorStakeIter};
 use near_primitives::types::{
-    Balance, BlockHeight, BlockHeightDelta, EpochId, Gas, MerkleHash, NumBlocks, ShardId,
-    StateRoot, StateRootNode,
+    Balance, BlockHeight, BlockHeightDelta, EpochHeight, EpochId, Gas, MerkleHash, NumBlocks,
+    NumShards, ShardId, StateRoot, StateRootNode,
 };
 use near_primitives::utils::to_timestamp;
 use near_primitives::version::PROD_GENESIS_PROTOCOL_VERSION;
 use near_primitives::version::{MIN_GAS_PRICE_NEP_92_FIX, ProtocolVersion};
 use near_primitives::views::{QueryRequest, QueryResponse};
+pub use near_runtime::PendingConstraints;
+use near_runtime::{ExternalCallInclusion, SignedValidPeriodTransactions};
+use near_runtime::{PostStateNodes, PostStateReadyCallback};
 use near_schema_checker_lib::ProtocolSchema;
 use near_store::TrieUpdate;
 use near_store::flat::FlatStorageManager;
+pub use near_store::trie::mem::memtries::MaybePinnedMemtrieRoot;
 use near_store::{PartialStorage, ShardTries, Store, Trie, WrappedTrieChanges};
 use near_vm_runner::ContractCode;
 use near_vm_runner::ContractRuntimeCache;
-use node_runtime::PostStateReadyCallback;
-use node_runtime::SignedValidPeriodTransactions;
 use num_rational::Rational32;
+use std::cmp::{max, min};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
 use tracing::instrument;
 
 #[derive(Eq, PartialEq, Debug, Clone)]
@@ -117,7 +124,7 @@ pub struct ApplyChunkResult {
     pub total_gas_burnt: Gas,
     pub total_balance_burnt: Balance,
     pub proof: Option<PartialStorage>,
-    pub processed_delayed_receipts: Vec<Receipt>,
+    pub processed_receipts: Vec<ProcessedReceipt>,
     pub processed_yield_timeouts: Vec<PromiseYieldTimeout>,
     /// Hash of Vec<Receipt> which were applied in a chunk, later used for
     /// chunk validation with state witness.
@@ -135,9 +142,13 @@ pub struct ApplyChunkResult {
     /// Contracts accessed and deployed while applying the chunk.
     pub contract_updates: ContractUpdates,
     /// Extra information gathered during chunk application.
-    pub stats: ChunkApplyStatsV0,
+    pub stats: ChunkApplyStatsV1,
     /// Proposed split of this shard (dynamic resharding).
     pub proposed_split: Option<TrieSplit>,
+    /// Mapping from receipt_id to its origin (parent receipt or originating transaction).
+    pub receipt_to_tx: Vec<(CryptoHash, ReceiptToTxInfo)>,
+    /// Each external call that the chunk included.
+    pub external_calls: Vec<ExternalCallInclusion>,
 }
 
 impl ApplyChunkResult {
@@ -246,6 +257,8 @@ pub struct ChainConfig {
     pub save_trie_changes: bool,
     /// Whether to persist transaction outcomes on disk or not.
     pub save_tx_outcomes: bool,
+    /// Whether to persist receipt-to-tx origin mappings on disk or not.
+    pub save_receipt_to_tx: bool,
     /// Whether to persist state changes on disk or not.
     pub save_state_changes: bool,
     /// Number of threads to execute background migration work.
@@ -262,6 +275,7 @@ impl ChainConfig {
         Self {
             save_trie_changes: true,
             save_tx_outcomes: true,
+            save_receipt_to_tx: true,
             save_state_changes: true,
             background_migration_threads: 1,
             resharding_config: MutableConfigValue::new(
@@ -306,35 +320,34 @@ pub enum StorageDataSource {
     Recorded(PartialStorage),
 }
 
+impl StorageDataSource {
+    /// True when the apply may touch the shard's loaded memtrie and therefore
+    /// requires a pin on the prev-state root for the duration of the apply.
+    pub fn requires_memtrie_pin(&self) -> bool {
+        match self {
+            StorageDataSource::Db => true,
+            StorageDataSource::DbTrieOnly | StorageDataSource::Recorded(_) => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RuntimeStorageConfig {
     pub state_root: StateRoot,
-    pub use_flat_storage: bool,
     pub source: StorageDataSource,
     pub state_patch: SandboxStatePatch,
 }
 
 impl RuntimeStorageConfig {
-    pub fn new(state_root: StateRoot, use_flat_storage: bool) -> Self {
-        Self {
-            state_root,
-            use_flat_storage,
-            source: StorageDataSource::Db,
-            state_patch: Default::default(),
-        }
+    pub fn new(state_root: StateRoot) -> Self {
+        Self { state_root, source: StorageDataSource::Db, state_patch: Default::default() }
     }
 
     /// Creates a [RuntimeStorageConfig] with [StorageDataSource::DbTrieOnly].
-    /// Flat storage is disabled because it is implied to be missing.
     ///
     /// This's meant to be used only to replay blocks.
     pub fn new_with_db_trie_only(state_root: StateRoot) -> Self {
-        Self {
-            state_root,
-            use_flat_storage: false,
-            source: StorageDataSource::DbTrieOnly,
-            state_patch: Default::default(),
-        }
+        Self { state_root, source: StorageDataSource::DbTrieOnly, state_patch: Default::default() }
     }
 }
 
@@ -344,11 +357,22 @@ pub enum BlockType {
     Optimistic,
 }
 
+impl BlockType {
+    pub fn is_optimistic(&self) -> bool {
+        match self {
+            BlockType::Normal => false,
+            BlockType::Optimistic => true,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ApplyChunkBlockContext {
     pub block_type: BlockType,
     pub height: BlockHeight,
     pub prev_block_hash: CryptoHash,
+    pub prev_block_height: BlockHeight,
+    pub prev_block_timestamp: u64,
     pub block_timestamp: u64,
     pub gas_price: Balance,
     pub random_seed: CryptoHash,
@@ -359,6 +383,7 @@ pub struct ApplyChunkBlockContext {
 impl ApplyChunkBlockContext {
     pub fn from_header(
         header: &BlockHeader,
+        prev_header: &BlockHeader,
         gas_price: Balance,
         congestion_info: BlockCongestionInfo,
         bandwidth_requests: BlockBandwidthRequests,
@@ -367,6 +392,8 @@ impl ApplyChunkBlockContext {
             block_type: BlockType::Normal,
             height: header.height(),
             prev_block_hash: *header.prev_hash(),
+            prev_block_height: prev_header.height(),
+            prev_block_timestamp: prev_header.raw_timestamp(),
             block_timestamp: header.raw_timestamp(),
             gas_price,
             random_seed: *header.random_value(),
@@ -386,21 +413,36 @@ impl ApplyChunkBlockContext {
 }
 
 pub struct ApplyChunkShardContext<'a> {
-    pub shard_id: ShardId,
+    /// `ShardUId` (layout-version + shard_id) the chunk is being applied to.
+    /// Carried explicitly so that runtime and chain agree on the same
+    /// `(version, shard_id)` pair across resharding boundaries instead of
+    /// re-deriving it from `prev_block_hash`.
+    pub shard_uid: ShardUId,
     pub last_validator_proposals: ValidatorStakeIter<'a>,
     pub gas_limit: Gas,
     pub is_new_chunk: bool,
     pub on_post_state_ready: Option<PostStateReadyCallback>,
+    /// Pins the memtrie root for `storage.state_root` for the duration of
+    /// `apply_chunk`. Acquire via [`ShardTries::maybe_pin_memtrie_root`]
+    /// before scheduling, or use [`MaybePinnedMemtrieRoot::no_memtries`]
+    /// when the path doesn't go through memtrie.
+    pub memtrie_pin: MaybePinnedMemtrieRoot,
 }
 
 /// Contains transactions that were fetched from the transaction pool
 /// and prepared for adding them to a new chunk that is being produced.
 #[derive(Debug, Clone)]
 pub struct PreparedTransactions {
-    /// Prepared transactions
-    pub transactions: Vec<ValidatedTransaction>,
+    /// Prepared transactions, signed and ECCs, in the order they were taken from the pool
+    pub transactions: Vec<ValidatedTransactionEnvelope>,
     /// Describes what limited the number of prepared transactions.
     pub limited_by: PrepareTransactionsLimit,
+    /// The size of the state the preparation read, in bytes. It holds what the prepared
+    /// transactions read, and what the signed transactions that were rejected read. It holds the
+    /// reads of an ECC only if its contract accepts it. Lets tests see the storage proof of the
+    /// preparation, which is otherwise gone when the function returns.
+    #[cfg(feature = "test_features")]
+    pub recorded_storage_size: usize,
 }
 
 impl PreparedTransactions {
@@ -408,14 +450,34 @@ impl PreparedTransactions {
         PreparedTransactions {
             transactions: Vec::new(),
             limited_by: PrepareTransactionsLimit::NoMoreTxsInPool,
+            #[cfg(feature = "test_features")]
+            recorded_storage_size: 0,
         }
     }
 }
 
-/// Transactions that were taken out of the pool in prepare_transactions,
-/// but should be skipped because they were in skip_tx_hashes.
+/// Transactions that were taken out of the pool in prepare_transactions, but are not in the chunk
+/// and should go back to the pool: the ones that were in skip_tx_hashes, and the ECCs that did not
+/// get to run, or that were late and may finish in time next time.
 #[derive(Debug, Clone)]
-pub struct SkippedTransactions(pub Vec<ValidatedTransaction>);
+pub struct SkippedTransactions(pub Vec<ValidatedTransactionEnvelope>);
+
+/// Result of checking pending transaction queue admission for a transaction.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PendingTxCheckResult {
+    /// Admitted. Use these constraints for balance/nonce validation.
+    Admit(PendingConstraints),
+    /// Violates PTQ constraints (P_MAX).
+    /// Push to skipped_transactions for reintroduction to pool.
+    Skip,
+}
+
+impl PendingTxCheckResult {
+    /// Returns a closure that always admits with default constraints.
+    pub fn always_admit() -> impl FnMut(&SignedTransaction) -> PendingTxCheckResult {
+        |_| PendingTxCheckResult::Admit(PendingConstraints::default())
+    }
+}
 
 /// Chunk producer prepares transactions from the transaction pool
 /// until it hits some limit (too many transactions, too much gas used, etc).
@@ -444,21 +506,85 @@ pub struct PrepareTransactionsBlockContext {
     pub next_gas_price: Balance,
     /// Height of the previous block
     pub height: BlockHeight,
+    /// Timestamp of the previous block, which ECCs see
+    pub timestamp: u64,
+    /// Epoch id of the previous block, which ECCs see
+    pub epoch_id: EpochId,
+    /// Epoch height of the previous block, which ECCs see
+    pub epoch_height: EpochHeight,
     /// Epoch id of the current block
     pub next_epoch_id: EpochId,
+    /// Whether the current block starts a new epoch, so that apply updates the validators'
+    /// accounts before it runs anything. When the previous block is genesis, `next_epoch_id`
+    /// equals `epoch_id`, so only this flag tells it.
+    pub starts_new_epoch: bool,
     /// Congestion info from the previous block
     pub congestion_info: BlockCongestionInfo,
+    /// Gas limit of the chunk the transactions are prepared for
+    pub gas_limit: Gas,
 }
 
 impl PrepareTransactionsBlockContext {
-    pub fn new(prev_block: &Block, epoch_manager: &dyn EpochManagerAdapter) -> Result<Self, Error> {
+    pub fn new(
+        prev_block: &Block,
+        epoch_manager: &dyn EpochManagerAdapter,
+        congestion_info: BlockCongestionInfo,
+        gas_limit: Gas,
+    ) -> Result<Self, Error> {
         let header = prev_block.header();
+        let epoch_id = epoch_manager.get_epoch_id(header.hash())?;
         Ok(Self {
             next_gas_price: header.next_gas_price(),
             height: header.height(),
+            timestamp: header.raw_timestamp(),
+            epoch_id,
+            epoch_height: epoch_manager.get_epoch_info(&epoch_id)?.epoch_height(),
             next_epoch_id: epoch_manager.get_epoch_id_from_prev_block(&header.hash())?,
-            congestion_info: prev_block.block_congestion_info(),
+            starts_new_epoch: epoch_manager.is_next_block_epoch_start(header.hash())?,
+            congestion_info,
+            gas_limit,
         })
+    }
+}
+
+/// The trie nodes that the apply of the parent chunk adds, which early preparation waits for before
+/// it runs ECCs. See `RuntimeAdapter::prepare_transactions_extra`.
+pub struct ParentPostStateNodes {
+    /// The shard of the parent chunk.
+    pub shard_uid: ShardUId,
+    pub receiver: Receiver<PostStateNodes>,
+}
+
+/// How long preparing the transactions of a chunk may take.
+///
+/// The preparation as a whole may be unlimited in time, but ECCs never are. A run of a contract is
+/// bounded by its gas, not by time. A refused call costs its sender nothing, so without a
+/// limit of their own ECCs could have taken any amount of time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrepareTransactionsTimeLimits {
+    /// The limit on the whole preparation. `None` is no limit on the signed transactions.
+    pub total: Option<Duration>,
+    /// The limit on ECCs. This is the maximum they can take, but it's not a guaranteed allowance.
+    /// ECCs can get less time if the signed transactions take long enough. Setting limit to zero
+    /// keeps ECCs out of the chunk.
+    pub ecc: Duration,
+}
+
+impl PrepareTransactionsTimeLimits {
+    /// ECCs get `ecc_share` of `total`, from nothing to all of it. If there is no total limit,
+    /// they get that share of the default one.
+    pub fn new(total: Option<Duration>, ecc_share: Rational32) -> Self {
+        let basis = total
+            .or_else(default_produce_chunk_add_transactions_time_limit)
+            .expect("the default time limit is set");
+        let (numer, denom) = (*ecc_share.numer(), *ecc_share.denom());
+        let ecc = max(Duration::ZERO, min(basis, basis * numer / denom));
+        Self { total, ecc }
+    }
+
+    /// No limit on the whole preparation, and no ECCs in the chunk.
+    pub fn unlimited_without_eccs() -> Self {
+        Self { total: None, ecc: Duration::ZERO }
     }
 }
 
@@ -493,16 +619,19 @@ pub trait RuntimeAdapter: Send + Sync {
 
     fn get_flat_storage_manager(&self) -> FlatStorageManager;
 
-    fn get_shard_layout(&self, protocol_version: ProtocolVersion) -> ShardLayout;
+    /// Get maximum number of shards for the given `protocol_version`. If a static layout is
+    /// defined for this protocol version, returns the number of shards in that layout. If dynamic
+    /// resharding is enabled, returns the maximum number of shards allowed.
+    fn get_shard_limit(&self, protocol_version: ProtocolVersion) -> NumShards;
 
     #[allow(clippy::result_large_err)]
     fn validate_tx(
         &self,
         shard_layout: &ShardLayout,
-        signed_tx: SignedTransaction,
+        tx: TransactionEnvelope,
         current_protocol_version: ProtocolVersion,
         receiver_congestion_info: Option<ExtendedCongestionInfo>,
-    ) -> Result<ValidatedTransaction, (InvalidTxError, SignedTransaction)>;
+    ) -> Result<ValidatedTransactionEnvelope, (InvalidTxError, TransactionEnvelope)>;
 
     fn can_verify_and_charge_tx(
         &self,
@@ -511,7 +640,22 @@ pub trait RuntimeAdapter: Send + Sync {
         state_root: StateRoot,
         validated_tx: &ValidatedTransaction,
         current_protocol_version: ProtocolVersion,
+        pending_constraints: &PendingConstraints,
     ) -> Result<(), InvalidTxError>;
+
+    /// Checks against the state that an ECC has something to run and can be paid for: its
+    /// contract's account holds a contract that can afford the fees of the call.
+    fn can_accept_ecc(
+        &self,
+        shard_layout: &ShardLayout,
+        gas_price: Balance,
+        state_root: StateRoot,
+        ecc: &ValidatedEcc,
+        current_protocol_version: ProtocolVersion,
+    ) -> Result<(), InvalidTxError>;
+
+    /// The cache of the external calls this node applied.
+    fn external_call_cache(&self) -> &ExternalCallCache;
 
     /// Returns an ordered list of valid transactions from the pool up the given limits.
     /// Pulls transactions from the given pool iterators one by one. Validates each transaction
@@ -520,6 +664,8 @@ pub trait RuntimeAdapter: Send + Sync {
     /// update is preserved for validation of next transactions.
     /// Throws an `Error` with `ErrorKind::StorageError` in case the runtime throws
     /// `RuntimeError::StorageError`.
+    /// Also returns the ECCs that were taken out of the pool but are not in the result and should
+    /// go back to it, to be reintroduced after the prepared transactions.
     fn prepare_transactions(
         &self,
         storage: RuntimeStorageConfig,
@@ -527,8 +673,9 @@ pub trait RuntimeAdapter: Send + Sync {
         prev_block: PrepareTransactionsBlockContext,
         transaction_groups: &mut dyn TransactionGroupIterator,
         chain_validate: &dyn Fn(&SignedTransaction) -> bool,
-        time_limit: Option<Duration>,
-    ) -> Result<PreparedTransactions, Error>;
+        validate_tx_ttl: &dyn Fn(&SignedTransaction) -> bool,
+        time_limits: PrepareTransactionsTimeLimits,
+    ) -> Result<(PreparedTransactions, SkippedTransactions), Error>;
 
     /// `prepare_transactions` with extra options, used in early transaction preparation.
     /// * takes `TrieUpdate` instead of `RuntimeStorageConfig`. The Trie in `TrieUpdate` should have
@@ -536,11 +683,17 @@ pub trait RuntimeAdapter: Send + Sync {
     /// * `skip_tx_hashes` - defines which transactions should be skipped. Used to skip transactions
     ///   that were included in previous chunks but weren't removed from the pool yet. These
     ///   transactions will still be taken out of the pool and should be reintroduced together with
-    ///   PreparedTransactions.
+    ///   PreparedTransactions, with `TransactionPool::reintroduce_prepared`: an ECC that is skipped
+    ///   was in the pool ahead of the one that is prepared for the same contract, and it has to
+    ///   stay ahead of it.
     /// * `cancel` - can be used to cancel the preparation when it's running as an async task. When
     ///   cancelled, the function will return `Ok` with `limited_by` set to
     ///   `PrepareTransactionsLimit::Cancelled`. This allows to reintroduce the transactions that
     ///   were removed from the pool.
+    /// * `parent_nodes` - set when `storage` is the post state of the parent chunk before its
+    ///   changes are in a trie, as in early preparation. The parent's apply sends the trie nodes it
+    ///   added there, and ECCs run on a trie that has them, since they would read less than apply
+    ///   does from `storage`. Signed transactions still use `storage`.
     fn prepare_transactions_extra(
         &self,
         storage: TrieUpdate,
@@ -548,9 +701,12 @@ pub trait RuntimeAdapter: Send + Sync {
         prev_block: PrepareTransactionsBlockContext,
         transaction_groups: &mut dyn TransactionGroupIterator,
         chain_validate: &dyn Fn(&SignedTransaction) -> bool,
+        validate_tx_ttl: &dyn Fn(&SignedTransaction) -> bool,
         skip_tx_hashes: HashSet<CryptoHash>,
-        time_limit: Option<Duration>,
+        check_pending: &mut dyn FnMut(&SignedTransaction) -> PendingTxCheckResult,
+        time_limits: PrepareTransactionsTimeLimits,
         cancel: Option<Arc<AtomicBool>>,
+        parent_nodes: Option<ParentPostStateNodes>,
     ) -> Result<(PreparedTransactions, SkippedTransactions), Error>;
 
     /// Returns true if the shard layout will change in the next epoch
@@ -594,7 +750,7 @@ pub trait RuntimeAdapter: Send + Sync {
         shard_id: ShardId,
         prev_hash: &CryptoHash,
         state_root: &StateRoot,
-        part_id: PartId,
+        part_id: StatePartId,
     ) -> Result<StatePart, Error>;
 
     /// Validate state part that expected to be given state root with provided data.
@@ -604,16 +760,16 @@ pub trait RuntimeAdapter: Send + Sync {
         &self,
         shard_id: ShardId,
         state_root: &StateRoot,
-        part_id: PartId,
+        part_id: StatePartId,
         part: &StatePart,
     ) -> StatePartValidationResult;
 
-    /// Should be executed after accepting all the parts to set up a new state.
+    /// Applies one state part to the new state. Called once for each part.
     fn apply_state_part(
         &self,
         shard_id: ShardId,
         state_root: &StateRoot,
-        part_id: PartId,
+        part_id: StatePartId,
         part: &StatePart,
         epoch_id: &EpochId,
     ) -> Result<(), Error>;
@@ -629,7 +785,6 @@ pub trait RuntimeAdapter: Send + Sync {
         state_root: &StateRoot,
     ) -> Result<StateRootNode, Error>;
 
-    /// Validate StateRootNode of a state.
     fn validate_state_root_node(
         &self,
         state_root_node: &StateRootNode,
@@ -641,6 +796,10 @@ pub trait RuntimeAdapter: Send + Sync {
     fn get_runtime_config(&self, protocol_version: ProtocolVersion) -> &RuntimeConfig;
 
     fn compiled_contract_cache(&self) -> &dyn ContractRuntimeCache;
+
+    /// Things to do on the protocol version change. Better be idempotent: the caller may invoke it
+    /// repeatedly for the same `new_protocol_version`, across restarts for example.
+    fn on_protocol_version_update(&self, new_protocol_version: ProtocolVersion);
 
     /// Precompiles the contracts and stores them in the compiled contract cache.
     fn precompile_contracts(
@@ -662,7 +821,9 @@ pub struct LatestKnown {
 
 #[cfg(test)]
 mod tests {
-    use near_async::time::{Clock, Utc};
+    use super::*;
+    use crate::Chain;
+    use near_async::time::{Clock, Duration, FakeClock, Utc};
     use near_primitives::block::Approval;
     use near_primitives::genesis::{genesis_block, genesis_chunks};
     use near_primitives::hash::hash;
@@ -671,8 +832,6 @@ mod tests {
     use near_primitives::transaction::{ExecutionMetadata, ExecutionOutcome, ExecutionStatus};
     use near_primitives::version::PROTOCOL_VERSION;
     use std::sync::Arc;
-
-    use super::*;
 
     #[test]
     fn test_block_produce() {
@@ -705,6 +864,49 @@ mod tests {
             .approvals(approvals)
             .build();
         b2.header().verify_block_producer(&signer.public_key());
+    }
+
+    /// `ApplyChunkBlockContext` has the hash, height and timestamp of the previous block
+    /// (used in external calls).
+    #[test]
+    fn test_apply_chunk_block_context_prev_block() {
+        let shard_ids = vec![ShardId::new(0)];
+        let genesis_chunks = genesis_chunks(
+            vec![Trie::EMPTY_ROOT],
+            vec![Default::default()],
+            &shard_ids,
+            Gas::from_gas(1_000_000),
+            0,
+            PROTOCOL_VERSION,
+        );
+        let genesis = genesis_block(
+            PROTOCOL_VERSION,
+            genesis_chunks.into_iter().map(|chunk| chunk.take_header()).collect(),
+            Utc::now_utc(),
+            0,
+            Balance::from_yoctonear(100),
+            Balance::from_yoctonear(1_000_000_000),
+            &vec![],
+        );
+        let clock = FakeClock::default();
+        let signer = Arc::new(create_test_signer("other"));
+        let prev_block =
+            TestBlockBuilder::from_prev_block(clock.clock(), &genesis, signer.clone()).build();
+        clock.advance(Duration::seconds(1));
+        // The height after the parent's is skipped, so the parent's height isn't one less than
+        // the block's.
+        let height = prev_block.header().height() + 2;
+        let block = TestBlockBuilder::from_prev_block(clock.clock(), &prev_block, signer)
+            .height(height)
+            .build();
+        assert_ne!(block.header().raw_timestamp(), prev_block.header().raw_timestamp());
+
+        let context = Chain::get_apply_chunk_block_context(&block, prev_block.header(), true);
+        assert_eq!(context.height, height);
+        assert_eq!(context.block_timestamp, block.header().raw_timestamp());
+        assert_eq!(context.prev_block_hash, *prev_block.hash());
+        assert_eq!(context.prev_block_height, prev_block.header().height());
+        assert_eq!(context.prev_block_timestamp, prev_block.header().raw_timestamp());
     }
 
     #[test]

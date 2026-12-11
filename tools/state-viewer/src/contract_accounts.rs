@@ -115,8 +115,6 @@ pub(crate) enum ContractAccountError {
     MissingOutgoingReceipt(CryptoHash),
     #[error("failed loading contract code for account {1}")]
     NoCode(#[source] StorageError, AccountId),
-    #[error("failed parsing a value in col {1}")]
-    UnparsableValue(#[source] std::io::Error, DBCol),
 }
 
 /// List of supported actions to filter for.
@@ -136,9 +134,13 @@ pub(crate) enum ActionType {
     DeleteAccount,
     DataReceipt,
     Delegate,
+    DelegateV2,
     DeployGlobalContract,
     UseGlobalContract,
     DeterministicStateInit,
+    UniversalStateInit,
+    TransferToGasKey,
+    WithdrawFromGasKey,
 }
 
 impl ContractAccount {
@@ -195,7 +197,7 @@ impl ContractAccount {
 impl ContractAccountIterator {
     pub(crate) fn new(trie: Trie, filter: ContractAccountFilter) -> anyhow::Result<Self> {
         // TODO(shreyan): Change this function to use standard iterator API with seek/seek_prefix.
-        let mut trie_iter = trie.disk_iter()?;
+        let mut trie_iter = trie.disk_iter();
         // TODO(#8376): Consider changing the interface to TrieKey to make this easier.
         // `TrieKey::ContractCode` requires a valid `AccountId`, we use "xx"
         let key = TrieKey::ContractCode { account_id: "xx".parse()? }.to_vec();
@@ -311,21 +313,17 @@ fn try_find_actions_spawned_by_receipt(
             *entry.receipts_in.get_or_insert(0) += 1;
         }
         // next, check the execution results (one for each block in case of forks)
-        for pair in store.iter_prefix_ser::<ExecutionOutcomeWithProof>(
+        for (_key, outcome) in store.iter_prefix_ser::<ExecutionOutcomeWithProof>(
             DBCol::TransactionResultForBlock,
             &raw_key,
         ) {
-            let (_key, outcome) = pair.map_err(|e| {
-                ContractAccountError::UnparsableValue(e, DBCol::TransactionResultForBlock)
-            })?;
             if filter.receipts_out {
                 *entry.receipts_out.get_or_insert(0) += outcome.outcome.receipt_ids.len();
             }
             if filter.actions {
                 for outgoing_receipt_id in &outcome.outcome.receipt_ids {
-                    let maybe_outgoing_receipt: Option<Receipt> = store
-                        .get_ser(near_store::DBCol::Receipts, outgoing_receipt_id.as_bytes())
-                        .map_err(|e| ContractAccountError::UnparsableValue(e, DBCol::Receipts))?;
+                    let maybe_outgoing_receipt: Option<Receipt> =
+                        store.get_ser(near_store::DBCol::Receipts, outgoing_receipt_id.as_bytes());
                     let outgoing_receipt = maybe_outgoing_receipt.ok_or({
                         ContractAccountError::MissingOutgoingReceipt(*outgoing_receipt_id)
                     })?;
@@ -366,9 +364,13 @@ fn map_action(action: &Action) -> ActionType {
         Action::DeleteKey(_) => ActionType::DeleteKey,
         Action::DeleteAccount(_) => ActionType::DeleteAccount,
         Action::Delegate(_) => ActionType::Delegate,
+        Action::DelegateV2(_) => ActionType::DelegateV2,
         Action::DeployGlobalContract(_) => ActionType::DeployGlobalContract,
         Action::UseGlobalContract(_) => ActionType::UseGlobalContract,
         Action::DeterministicStateInit(_) => ActionType::DeterministicStateInit,
+        Action::UniversalStateInit(_) => ActionType::UniversalStateInit,
+        Action::TransferToGasKey(_) => ActionType::TransferToGasKey,
+        Action::WithdrawFromGasKey(_) => ActionType::WithdrawFromGasKey,
     }
 }
 
@@ -500,7 +502,7 @@ mod tests {
     use near_primitives::receipt::{ActionReceipt, Receipt, ReceiptEnum, ReceiptV0};
     use near_primitives::transaction::{
         Action, CreateAccountAction, DeployContractAction, ExecutionMetadata, ExecutionOutcome,
-        ExecutionOutcomeWithProof, ExecutionStatus, FunctionCallAction, TransferAction,
+        ExecutionOutcomeWithProof, ExecutionStatus, TransferAction,
     };
     use near_primitives::trie_key::TrieKey;
     use near_primitives::types::Gas;
@@ -579,12 +581,7 @@ mod tests {
         let fn_call_receipt = create_receipt_with_actions(
             "alice.near",
             "bob.near",
-            vec![Action::FunctionCall(Box::new(FunctionCallAction {
-                method_name: "foo".to_owned(),
-                args: vec![],
-                gas: Gas::from_gas(1000),
-                deposit: Balance::ZERO,
-            }))],
+            vec![Action::function_call("foo", vec![], Gas::from_gas(1000))],
         );
 
         // This is the receipt spawned, with the actions triggered by the
@@ -671,10 +668,10 @@ mod tests {
     /// Create a test access key key-value pair to insert in the test trie.
     fn access_key_tuple(account: &str, num: u8) -> (Vec<u8>, Option<Vec<u8>>) {
         (
-            TrieKey::AccessKey {
-                account_id: account.parse().unwrap(),
-                public_key: near_crypto::PublicKey::empty(near_crypto::KeyType::ED25519),
-            }
+            TrieKey::access_key(
+                account.parse().unwrap(),
+                &near_crypto::PublicKey::empty(near_crypto::KeyType::ED25519),
+            )
             .to_vec(),
             Some(vec![num, num, num, num]),
         )

@@ -1,16 +1,15 @@
-use std::collections::HashMap;
-
 use genesis_populate::get_account_id;
 use near_crypto::{InMemorySigner, KeyType};
 use near_primitives::hash::CryptoHash;
-use near_primitives::transaction::{Action, FunctionCallAction, SignedTransaction};
+use near_primitives::transaction::{Action, SignedTransaction};
 use near_primitives::types::AccountId;
-use near_primitives::types::{Balance, Gas};
+use near_primitives::types::Gas;
 use rand::Rng;
 use rand::prelude::ThreadRng;
 use rand::seq::SliceRandom;
+use std::collections::HashMap;
 
-/// A helper to create transaction for processing by a `TestBed`.
+/// A helper to create transaction for processing by a `Testbed`.
 #[derive(Clone)]
 pub(crate) struct TransactionBuilder {
     accounts: Vec<AccountId>,
@@ -27,9 +26,9 @@ pub(crate) enum AccountRequirement {
     RandomUnused,
     /// Use the same account as the signer. Must not be used for signer id.
     SameAsSigner,
-    /// Use sub account of the signer. Useful for `CreateAction` estimations.
+    /// Use sub account of the signer. Useful for `CreateAccount` estimations.
     SubOfSigner,
-    /// Account must be `generated_account_id(seed = 0)`.
+    /// Account must be a specific constant account (seed 0).
     ///
     /// Usage: Delegate actions are signed by the sender, so it can't be
     /// replaced with a random account.
@@ -67,7 +66,6 @@ impl TransactionBuilder {
             &signer,
             actions,
             CryptoHash::default(),
-            0,
         )
     }
 
@@ -78,12 +76,7 @@ impl TransactionBuilder {
         args: Vec<u8>,
     ) -> SignedTransaction {
         let receiver = sender.clone();
-        let actions = vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: method.to_string(),
-            args,
-            gas: Gas::from_teragas(1_000_000),
-            deposit: Balance::ZERO,
-        }))];
+        let actions = vec![Action::function_call(method, args, Gas::from_teragas(1_000_000))];
         self.transaction_from_actions(sender, receiver, actions)
     }
 

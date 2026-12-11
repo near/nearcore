@@ -1,6 +1,6 @@
+use crate::archive::cloud_storage::bucket_config::BucketConfig;
 use crate::archive::cloud_storage::config::CloudStorageContext;
 use crate::archive::cloud_storage::opener::CloudStorageOpener;
-use crate::config::StateSnapshotType;
 use crate::db::ColdDB;
 use crate::db::rocksdb::RocksDB;
 use crate::db::rocksdb::snapshot::{Snapshot, SnapshotError, SnapshotRemoveError};
@@ -8,7 +8,52 @@ use crate::metadata::{DB_VERSION, DbKind, DbMetadata, DbVersion};
 use crate::{
     DBCol, DBTransaction, Mode, NodeStorage, StateSnapshotConfig, Store, StoreConfig, Temperature,
 };
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+impl NodeStorage {
+    /// Initializes a new opener with given home directory and hot, cold,
+    /// and cloud store config.
+    pub fn opener<'a>(
+        home_dir: &std::path::Path,
+        store_config: &'a StoreConfig,
+        cold_store_config: Option<&'a StoreConfig>,
+        cloud_storage_context: Option<CloudStorageContext>,
+    ) -> StoreOpener<'a> {
+        StoreOpener::new(home_dir, store_config, cold_store_config, cloud_storage_context)
+    }
+
+    /// Initializes an opener for a new temporary test store.
+    ///
+    /// As per the name, this is meant for tests only.  The created store will
+    /// use test configuration (which may differ slightly from default config).
+    /// The function **panics** if a temporary directory cannot be created.
+    ///
+    /// Note that the caller must hold the temporary directory returned as first
+    /// element of the tuple while the store is open.
+    pub fn test_opener() -> (tempfile::TempDir, StoreOpener<'static>) {
+        static CONFIG: LazyLock<StoreConfig> = LazyLock::new(StoreConfig::test_config);
+        let dir = tempfile::tempdir().unwrap();
+        let opener = NodeStorage::opener(dir.path(), &CONFIG, None, None);
+        (dir, opener)
+    }
+
+    /// Constructs new object backed by given database.
+    fn from_rocksdb(
+        hot_storage: crate::db::RocksDB,
+        cold_storage: Option<crate::db::RocksDB>,
+    ) -> Self {
+        let hot_storage = Arc::new(hot_storage);
+        let cold_storage = cold_storage.map(|storage| Arc::new(storage));
+
+        let cold_db = if let Some(cold_storage) = cold_storage {
+            Some(Arc::new(crate::db::ColdDB::new(cold_storage)))
+        } else {
+            None
+        };
+
+        Self { hot_storage, cold_storage: cold_db, cloud_storage: None }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreOpenerError {
@@ -182,6 +227,14 @@ pub struct StoreOpener<'a> {
 
     /// Opener for an instance of cloud storage if one was configured.
     cloud: Option<CloudStorageOpener>,
+
+    /// Whether this opener is for a state snapshot database.
+    ///
+    /// State snapshot DBs only contain a subset of columns (see
+    /// `STATE_SNAPSHOT_COLUMNS`) and lack epoch/chain data needed by most
+    /// migrations. This flag is passed through to `StoreMigrator::migrate`
+    /// so individual migrations can skip steps that require missing data.
+    is_snapshot: bool,
 }
 
 /// Opener for a single RocksDB instance.
@@ -214,8 +267,9 @@ impl<'a> StoreOpener<'a> {
         let hot = DBOpener::new(home_dir, store_config, Temperature::Hot);
         let cold =
             cold_store_config.map(|config| DBOpener::new(home_dir, config, Temperature::Cold));
-        let cloud = cloud_storage_context.map(|context| CloudStorageOpener::new(context));
-        Self { hot, cold, migrator: None, cloud }
+        let cloud = cloud_storage_context
+            .map(|context| CloudStorageOpener::new(context, BucketConfig::canonical()));
+        Self { hot, cold, migrator: None, cloud, is_snapshot: false }
     }
 
     /// Returns true if this opener is for an archival node.
@@ -230,6 +284,15 @@ impl<'a> StoreOpener<'a> {
     /// attempt to perform migrations.
     pub fn with_migrator(mut self, migrator: &'a dyn StoreMigrator) -> Self {
         self.migrator = Some(migrator);
+        self
+    }
+
+    /// Marks this opener as opening a state snapshot database.
+    ///
+    /// State snapshot DBs lack most chain/epoch data. This flag is forwarded
+    /// to `StoreMigrator::migrate` so migrations can skip inapplicable steps.
+    pub fn as_snapshot(mut self) -> Self {
+        self.is_snapshot = true;
         self
     }
 
@@ -257,7 +320,7 @@ impl<'a> StoreOpener<'a> {
         let hot_db = self.hot.open_unsafe(mode)?;
         let cold_db = self.cold.as_ref().map(|cold| cold.open_unsafe(mode)).transpose()?;
         let mut storage = NodeStorage::from_rocksdb(hot_db, cold_db);
-        let cloud_storage = self.cloud.as_ref().map(|cloud| cloud.open()).transpose()?;
+        let cloud_storage = self.cloud.as_ref().map(|cloud| cloud.open());
         storage.cloud_storage = cloud_storage;
         Ok(storage)
     }
@@ -268,7 +331,6 @@ impl<'a> StoreOpener<'a> {
     /// and runs the migration on each of them.
     ///
     /// Migrations is not performed in the following cases:
-    /// - If snapshots are disabled
     /// - If the migrator is not found
     /// - If the state snapshots directory does not exist
     /// - If the state snapshot is already migrated
@@ -278,17 +340,9 @@ impl<'a> StoreOpener<'a> {
             return Ok(());
         }
 
-        let state_snapshots_dir = match self.hot.config.state_snapshot_config.state_snapshot_type {
-            StateSnapshotType::Enabled => {
-                // At this point, the self.hot.path was built from home_dir and store_config.path.
-                let config = StateSnapshotConfig::enabled(&self.hot.path);
-                config.state_snapshots_dir().unwrap().to_path_buf()
-            }
-            StateSnapshotType::Disabled => {
-                tracing::debug!(target: "db_opener", "state snapshots are disabled, skipping state snapshots migration");
-                return Ok(());
-            }
-        };
+        // At this point, the self.hot.path was built from home_dir and store_config.path.
+        let config = StateSnapshotConfig::enabled(&self.hot.path);
+        let state_snapshots_dir = config.state_snapshots_dir().unwrap().to_path_buf();
 
         if !state_snapshots_dir.exists() {
             tracing::debug!(
@@ -313,7 +367,8 @@ impl<'a> StoreOpener<'a> {
             }
 
             let opener = NodeStorage::opener(&snapshot_path, &config, None, None)
-                .with_migrator(self.migrator.unwrap());
+                .with_migrator(self.migrator.unwrap())
+                .as_snapshot();
             let _ = opener.open_in_mode(Mode::ReadWrite)?;
         }
         Ok(())
@@ -339,8 +394,13 @@ impl<'a> StoreOpener<'a> {
             Self::ensure_kind(mode, cold, self.is_archive(), Temperature::Cold)?;
         }
 
-        let (hot_snapshot, cold_snapshot) =
-            Self::ensure_version(mode, &self.hot, self.cold.as_ref(), &self.migrator)?;
+        let (hot_snapshot, cold_snapshot) = Self::ensure_version(
+            mode,
+            &self.hot,
+            self.cold.as_ref(),
+            &self.migrator,
+            self.is_snapshot,
+        )?;
 
         if let Err(error) = self.migrate_state_snapshots() {
             // If migration fails the node may not be able to share state parts.
@@ -354,6 +414,11 @@ impl<'a> StoreOpener<'a> {
             .map(|cold| cold.open(mode, DB_VERSION))
             .transpose()?
             .map(|(db, _)| db);
+        if let Some(cold_db) = &cold_db
+            && mode.read_write()
+        {
+            cold_db.disable_age_based_compactions();
+        }
         Ok((hot_db, hot_snapshot, cold_db, cold_snapshot))
     }
 
@@ -367,7 +432,7 @@ impl<'a> StoreOpener<'a> {
     pub fn open_in_mode(&self, mode: Mode) -> Result<crate::NodeStorage, StoreOpenerError> {
         let (hot_db, hot_snapshot, cold_db, cold_snapshot) = self.open_dbs(mode)?;
         let mut storage: NodeStorage = NodeStorage::from_rocksdb(hot_db, cold_db);
-        let cloud_storage = self.cloud.as_ref().map(|cloud| cloud.open()).transpose()?;
+        let cloud_storage = self.cloud.as_ref().map(|cloud| cloud.open());
         storage.cloud_storage = cloud_storage;
 
         hot_snapshot.remove()?;
@@ -393,8 +458,13 @@ impl<'a> StoreOpener<'a> {
             Self::ensure_kind(mode, cold, self.is_archive(), Temperature::Cold)?;
         }
 
-        let (hot_snapshot, cold_snapshot) =
-            Self::ensure_version(mode, &self.hot, self.cold.as_ref(), &self.migrator)?;
+        let (hot_snapshot, cold_snapshot) = Self::ensure_version(
+            mode,
+            &self.hot,
+            self.cold.as_ref(),
+            &self.migrator,
+            self.is_snapshot,
+        )?;
 
         // If ensure_version didn't create snapshots (no migration needed), create them now
         let hot_snapshot =
@@ -411,6 +481,7 @@ impl<'a> StoreOpener<'a> {
 
     // Creates the DB if it doesn't exist.
     fn ensure_created(mode: Mode, opener: &DBOpener) -> Result<(), StoreOpenerError> {
+        tracing::debug!(target: "db_opener", path=%opener.path.display(), ?mode, "reading database metadata to check existence");
         let meta = opener.get_metadata()?;
         match meta {
             Some(_) if !mode.must_create() => {
@@ -425,7 +496,7 @@ impl<'a> StoreOpener<'a> {
 
                 let db = opener.create()?;
                 let store = Store::new(Arc::new(db));
-                store.set_db_version(DB_VERSION)?;
+                store.set_db_version(DB_VERSION);
                 return Ok(());
             }
             None => {
@@ -446,7 +517,7 @@ impl<'a> StoreOpener<'a> {
         tracing::debug!(target: "db_opener", path = %opener.path.display(), archive, which, "ensure db kind is correct and set");
         let store = Self::open_store_unsafe(mode, opener)?;
 
-        let current_kind = store.get_db_kind()?;
+        let current_kind = store.get_db_kind();
         let default_kind = get_default_kind(archive, temp);
         let err =
             Err(StoreOpenerError::DbKindMismatch { which, got: current_kind, want: default_kind });
@@ -466,7 +537,7 @@ impl<'a> StoreOpener<'a> {
         if mode.read_write() {
             tracing::info!(target: "db_opener", archive, which, ?default_kind, "setting the db kind");
 
-            store.set_db_kind(default_kind)?;
+            store.set_db_kind(default_kind);
             return Ok(());
         }
 
@@ -484,6 +555,7 @@ impl<'a> StoreOpener<'a> {
         hot_opener: &DBOpener,
         cold_opener: Option<&DBOpener>,
         migrator: &Option<&dyn StoreMigrator>,
+        is_snapshot: bool,
     ) -> Result<(Snapshot, Snapshot), StoreOpenerError> {
         tracing::debug!(
             target: "db_opener",
@@ -570,13 +642,13 @@ impl<'a> StoreOpener<'a> {
 
             // Run migration on both stores
             migrator
-                .migrate(&hot_store, cold_db.as_ref(), version)
+                .migrate(&hot_store, cold_db.as_ref(), version, is_snapshot)
                 .map_err(StoreOpenerError::MigrationError)?;
 
             // Update versions in both stores
-            hot_store.set_db_version(version + 1)?;
+            hot_store.set_db_version(version + 1);
             if let Some(ref cold) = cold_db {
-                cold.as_store().set_db_version(version + 1)?;
+                cold.as_store().set_db_version(version + 1);
             }
         }
 
@@ -586,11 +658,11 @@ impl<'a> StoreOpener<'a> {
             tracing::info!(target: "db_opener", %version, "setting the database version for nightly");
 
             let hot_store = Self::open_store(mode, hot_opener, DB_VERSION)?;
-            hot_store.set_db_version(version)?;
+            hot_store.set_db_version(version);
 
             if let Some(cold_opener) = cold_opener {
                 let cold_store = Self::open_store(mode, cold_opener, DB_VERSION)?;
-                cold_store.set_db_version(version)?;
+                cold_store.set_db_version(version);
             }
         }
 
@@ -656,7 +728,7 @@ impl<'a> DBOpener<'a> {
     /// Use [`Self::create`] to create a new database.
     fn open(&self, mode: Mode, want_version: DbVersion) -> std::io::Result<(RocksDB, DbMetadata)> {
         let db = RocksDB::open(&self.path, &self.config, mode, self.temp)?;
-        let metadata = DbMetadata::read(&db)?;
+        let metadata = DbMetadata::read(&db);
         if want_version != metadata.version {
             let msg = format!("unexpected DbVersion {}; expected {want_version}", metadata.version);
             Err(std::io::Error::other(msg))
@@ -703,6 +775,11 @@ pub trait StoreMigrator {
     /// It doesn't update database's metadata (i.e. what version is stored in
     /// the database) which is responsibility of the caller.
     ///
+    /// When `is_snapshot` is true, the store being migrated is a state snapshot
+    /// database which only contains a subset of columns (see
+    /// `STATE_SNAPSHOT_COLUMNS`). Migrations should skip steps that depend on
+    /// data not present in snapshot DBs (e.g. epoch/chain data).
+    ///
     /// **Panics** if `version` is not supported (the caller is supposed to
     /// check support via [`Self::check_support`] method) or if it's greater or
     /// equal to [`DB_VERSION`].
@@ -711,6 +788,7 @@ pub trait StoreMigrator {
         hot_store: &Store,
         cold_db: Option<&ColdDB>,
         version: DbVersion,
+        is_snapshot: bool,
     ) -> anyhow::Result<()>;
 }
 
@@ -813,7 +891,7 @@ mod tests {
         let (home_dir, opener) = NodeStorage::test_opener();
         let node_storage = opener.open().unwrap();
         let hot_store = Store::new(node_storage.hot_storage.clone());
-        assert_eq!(hot_store.get_db_kind().unwrap(), Some(DbKind::RPC));
+        assert_eq!(hot_store.get_db_kind(), Some(DbKind::RPC));
 
         let keys = vec![vec![0], vec![1], vec![2], vec![3]];
         let columns = vec![DBCol::Block, DBCol::Chunks, DBCol::BlockHeader];
@@ -824,7 +902,7 @@ mod tests {
                 store_update.insert(column, key.clone(), vec![42]);
             }
         }
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let store = checkpoint_hot_storage_and_cleanup_columns(
             &hot_store,

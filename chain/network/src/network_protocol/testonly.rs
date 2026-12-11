@@ -10,12 +10,12 @@ use near_crypto::{InMemorySigner, KeyType, SecretKey, Signer};
 use near_primitives::block::{Block, BlockHeader};
 use near_primitives::genesis::{genesis_block, genesis_chunks};
 use near_primitives::hash::CryptoHash;
-use near_primitives::network::{AnnounceAccount, PeerId};
-use near_primitives::num_rational::Ratio;
+use near_primitives::network::PeerId;
 use near_primitives::reed_solomon::reed_solomon_encode;
 use near_primitives::sharding::{
     ChunkHash, EncodedShardChunkBody, PartialEncodedChunkPart, ShardChunk,
 };
+use near_primitives::test_utils::TestBlockBuilder;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{AccountId, Balance, BlockHeight, EpochId, Gas, StateRoot};
 use near_primitives::validator_signer::{InMemoryValidatorSigner, ValidatorSigner};
@@ -35,37 +35,6 @@ pub fn make_genesis_block(clock: &time::Clock, chunks: Vec<ShardChunk>) -> Arc<B
         Balance::from_yoctonear(1000),
         Balance::from_yoctonear(1000),
         &vec![],
-    ))
-}
-
-pub fn make_block(
-    clock: time::Clock,
-    signer: &ValidatorSigner,
-    prev: &Block,
-    chunks: Vec<ShardChunk>,
-) -> Arc<Block> {
-    Arc::new(Block::produce(
-        version::PROTOCOL_VERSION,
-        prev.header(),
-        prev.header().height() + 5,
-        prev.header().block_ordinal() + 1,
-        chunks.iter().cloned().map(|c| c.take_header()).collect(),
-        vec![vec![]; chunks.len()],
-        EpochId::default(),
-        EpochId::default(),
-        None,
-        vec![],
-        Ratio::from_integer(0),
-        Balance::ZERO,
-        Balance::ZERO,
-        Some(Balance::ZERO),
-        signer,
-        CryptoHash::default(),
-        CryptoHash::default(),
-        clock,
-        None,
-        None,
-        None,
     ))
 }
 
@@ -100,12 +69,6 @@ pub fn make_peer_info<R: Rng>(rng: &mut R) -> PeerInfo {
     }
 }
 
-pub fn make_announce_account<R: Rng>(rng: &mut R) -> AnnounceAccount {
-    let peer_id = make_peer_id(rng);
-    let validator_signer = make_validator_signer(rng);
-    AnnounceAccount::new(&validator_signer, peer_id, EpochId::default())
-}
-
 pub fn make_partial_edge<R: Rng>(rng: &mut R) -> PartialEdgeInfo {
     let account_id = make_account_id(rng);
     let secret_key = make_secret_key(rng);
@@ -131,7 +94,6 @@ pub fn make_edge(a: &SecretKey, b: &SecretKey, nonce: u64) -> Edge {
 pub fn make_routing_table<R: Rng>(rng: &mut R) -> RoutingTableUpdate {
     let signers: Vec<_> = (0..7).map(|_| make_secret_key(rng)).collect();
     RoutingTableUpdate {
-        accounts: (0..10).map(|_| make_announce_account(rng)).collect(),
         edges: {
             let mut e = vec![];
             for i in 0..signers.len() {
@@ -157,7 +119,7 @@ pub fn make_signed_transaction<R: Rng>(rng: &mut R) -> SignedTransaction {
     )
 }
 
-// Based on ShardsManager::prepare_partial_encoded_chunk_response_from_chunk.
+// Based on how ShardsManager prepares partial encoded chunk responses.
 // I give no guarantee that it will produce correct data, I'm just approximating
 // the real thing, since this functionality is not encapsulated in
 // the production code well enough to reuse it in tests.
@@ -231,10 +193,20 @@ impl Chain {
         let mut chunks = ChunkSet::new();
         let mut blocks = vec![];
         blocks.push(make_genesis_block(&clock.clock(), chunks.make()));
-        let signer = make_validator_signer(rng);
+        let signer = Arc::new(make_validator_signer(rng));
         for _ in 1..block_count {
             clock.advance(time::Duration::seconds(15));
-            blocks.push(make_block(clock.clock(), &signer, blocks.last().unwrap(), chunks.make()));
+            let prev = blocks.last().unwrap();
+            let chunk_set = chunks.make();
+            let block = TestBlockBuilder::from_prev_block(clock.clock(), prev, signer.clone())
+                .chunks(chunk_set.iter().map(ShardChunk::cloned_header))
+                .height(prev.header().height() + 5)
+                .epoch_id(EpochId::default())
+                .next_epoch_id(EpochId::default())
+                .next_bp_hash(CryptoHash::default())
+                .block_merkle_root(CryptoHash::default())
+                .build();
+            blocks.push(block);
         }
         Chain {
             genesis_id: GenesisId {
@@ -301,7 +273,7 @@ impl Chain {
                 let peer_id = make_peer_id(rng);
                 Arc::new(
                     make_account_data(rng, 1, clock.now_utc(), v.public_key(), peer_id)
-                        .sign(&v.clone().into())
+                        .sign(&v.clone().into(), Encoding::Proto)
                         .unwrap(),
                 )
             })
@@ -380,22 +352,50 @@ pub fn make_account_data(
         },
         account_key,
         version,
-        timestamp,
+        timestamp: to_unix_nanos(timestamp),
     }
 }
 
-pub fn make_signed_account_data(rng: &mut impl Rng, clock: &time::Clock) -> SignedAccountData {
+/// Makes an `OwnedAccount` with the account key of `signer` and `peer_id`, signed by `signer` using
+/// `encoding`.
+pub fn make_signed_owned_account(
+    signer: &ValidatorSigner,
+    clock: &time::Clock,
+    peer_id: PeerId,
+    encoding: Encoding,
+) -> SignedOwnedAccount {
+    OwnedAccount {
+        account_key: signer.public_key(),
+        peer_id,
+        timestamp: to_unix_nanos(clock.now_utc()),
+    }
+    .sign(signer, encoding)
+}
+
+pub fn make_signed_account_data(
+    rng: &mut impl Rng,
+    clock: &time::Clock,
+    encoding: Encoding,
+) -> SignedAccountData {
     let signer = make_validator_signer(rng);
     let peer_id = make_peer_id(rng);
-    make_account_data(rng, 1, clock.now_utc(), signer.public_key(), peer_id).sign(&signer).unwrap()
+    make_account_data(rng, 1, clock.now_utc(), signer.public_key(), peer_id)
+        .sign(&signer, encoding)
+        .unwrap()
 }
 
 // Accessors for creating malformed SignedAccountData
 impl SignedAccountData {
     pub(crate) fn payload_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.payload.payload
+        match &mut self.signature {
+            AccountKeySignature::Proto { payload, .. } => payload,
+            AccountKeySignature::Borsh(_) => panic!("data signed over borsh has no payload"),
+        }
     }
     pub(crate) fn signature_mut(&mut self) -> &mut near_crypto::Signature {
-        &mut self.payload.signature
+        match &mut self.signature {
+            AccountKeySignature::Proto { signature, .. }
+            | AccountKeySignature::Borsh(signature) => signature,
+        }
     }
 }

@@ -1,12 +1,12 @@
 pub mod chain_store;
 pub mod chunk_store;
+pub mod cloud_archival_store;
 pub mod epoch_store;
 pub mod flat_store;
 pub mod trie_store;
 
-use std::ops::{Deref, DerefMut};
-
 use crate::{Store, StoreUpdate};
+use std::ops::{Deref, DerefMut};
 
 /// Internal enum that can store either an owned StoreUpdate to a reference to StoreUpdate.
 ///
@@ -17,7 +17,7 @@ use crate::{Store, StoreUpdate};
 /// store_update.set_foo("bar");
 /// some_large_update_function(&mut store_update);
 ///
-/// store_update.commit()?;
+/// store_update.commit();
 /// ```
 /// Now with StoreAdapters, store could be of any of the type of the adapters, example `FlatStoreAdapter`.
 /// In that case, we expect the above pattern to look similar, however we would expect calls to
@@ -33,13 +33,13 @@ use crate::{Store, StoreUpdate};
 /// // Pattern 1: reference to store_update
 /// let store_update: StoreUpdate = store.store_update();
 /// update_flat_store(&mut store_update.flat_store_update());
-/// store_update.commit()?;
+/// store_update.commit();
 ///
 /// // Pattern 2: owned store_update
 /// let flat_store: FlatStoreAdapter = store.flat_store();
 /// let flat_store_update: FlatStoreUpdateAdapter<'static> = flat_store.store_update();
 /// update_flat_store(&mut flat_store_update);
-/// flat_store_update.commit()?;
+/// flat_store_update.commit();
 /// ```
 ///
 /// To make both these patterns possible, where in pattern 1, flat_store_update holds a reference to store_update
@@ -97,6 +97,10 @@ pub trait StoreAdapter {
         chain_store::ChainStoreAdapter::new(self.store())
     }
 
+    fn cloud_archival_store(&self) -> cloud_archival_store::CloudArchivalStoreAdapter {
+        cloud_archival_store::CloudArchivalStoreAdapter::new(self.store())
+    }
+
     fn chunk_store(&self) -> chunk_store::ChunkStoreAdapter {
         chunk_store::ChunkStoreAdapter::new(self.store())
     }
@@ -122,19 +126,29 @@ pub trait StoreAdapter {
 pub trait StoreUpdateAdapter: Sized {
     fn store_update(&mut self) -> &mut StoreUpdate;
 
-    fn chain_store_update(&mut self) -> chain_store::ChainStoreUpdateAdapter {
+    fn chain_store_update(&mut self) -> chain_store::ChainStoreUpdateAdapter<'_> {
         chain_store::ChainStoreUpdateAdapter::new(self.store_update())
     }
 
-    fn epoch_store_update(&mut self) -> epoch_store::EpochStoreUpdateAdapter {
+    fn cloud_archival_store_update(
+        &mut self,
+    ) -> cloud_archival_store::CloudArchivalStoreUpdateAdapter<'_> {
+        cloud_archival_store::CloudArchivalStoreUpdateAdapter::new(self.store_update())
+    }
+
+    fn chunk_store_update(&mut self) -> chunk_store::ChunkStoreUpdateAdapter<'_> {
+        chunk_store::ChunkStoreUpdateAdapter::new(self.store_update())
+    }
+
+    fn epoch_store_update(&mut self) -> epoch_store::EpochStoreUpdateAdapter<'_> {
         epoch_store::EpochStoreUpdateAdapter::new(self.store_update())
     }
 
-    fn flat_store_update(&mut self) -> flat_store::FlatStoreUpdateAdapter {
+    fn flat_store_update(&mut self) -> flat_store::FlatStoreUpdateAdapter<'_> {
         flat_store::FlatStoreUpdateAdapter::new(self.store_update())
     }
 
-    fn trie_store_update(&mut self) -> trie_store::TrieStoreUpdateAdapter {
+    fn trie_store_update(&mut self) -> trie_store::TrieStoreUpdateAdapter<'_> {
         trie_store::TrieStoreUpdateAdapter::new(self.store_update())
     }
 }

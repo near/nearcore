@@ -8,8 +8,10 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::optimistic_block::{BlockToApply, CachedShardUpdateKey, OptimisticBlock};
 use near_primitives::sharding::{ReceiptProof, ShardChunkHeader, StateSyncInfo};
 use near_primitives::types::{BlockHeight, ShardId};
+use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Max number of blocks that can be in the pool at once.
 /// This number will likely never be hit unless there are many forks in the chain.
@@ -36,6 +38,10 @@ pub(crate) struct BlockPreprocessInfo {
     pub(crate) apply_chunks_done_waiter: ApplyChunksDoneWaiter,
     /// Used to calculate block processing time metric.
     pub(crate) block_start_processing_time: Instant,
+    /// The sandbox patch generation observed when this block was preprocessed.
+    /// Used after `chain_update.commit()` to advance the tracker's committed
+    /// generation.  Always 0 on non-sandbox builds.
+    pub(crate) sandbox_patch_generation: u64,
 }
 
 pub(crate) struct OptimisticBlockInfo {
@@ -209,37 +215,30 @@ impl BlocksInProcessing {
     }
 }
 
+/// Shared by ApplyChunksDoneWaiter and ApplyChunksStillApplying.
+struct ApplyChunksDone {
+    done: Mutex<bool>,
+    condvar: Condvar,
+}
+
 /// The waiter's wait() will block until the corresponding ApplyChunksStillApplying is dropped.
 #[derive(Clone)]
-pub struct ApplyChunksDoneWaiter(Arc<tokio::sync::Mutex<()>>);
-pub struct ApplyChunksStillApplying {
-    // We're using tokio's mutex guard, because the std one is not Send.
-    _guard: tokio::sync::OwnedMutexGuard<()>,
-}
+pub struct ApplyChunksDoneWaiter(Arc<ApplyChunksDone>);
+pub struct ApplyChunksStillApplying(Arc<ApplyChunksDone>);
 
 impl ApplyChunksDoneWaiter {
     pub fn new() -> (Self, ApplyChunksStillApplying) {
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        // Use try_lock_owned() rather than blocking_lock_owned(), because otherwise
-        // this causes a panic if we do this on a tokio runtime.
-        let guard = lock.clone().try_lock_owned().expect("should succeed on a fresh mutex");
-        (ApplyChunksDoneWaiter(lock), ApplyChunksStillApplying { _guard: guard })
+        let state = Arc::new(ApplyChunksDone { done: Mutex::new(false), condvar: Condvar::new() });
+        (ApplyChunksDoneWaiter(state.clone()), ApplyChunksStillApplying(state))
     }
 
+    /// Blocks the calling thread. Only used when shutting down the node and in
+    /// TestEnv-based integration tests.
     pub fn wait(&self) {
-        // TODO(#14005): Unfortunately we cannot block here because we may be in a tokio runtime.
-        // We also cannot use futures::executor::block_on to cheat around this, because a locking
-        // operation may actually block forever in certain situations. So we use this not very
-        // great approach.
-        // This is fine though, because this is only used when shutting down the node, and in
-        // TestEnv-based integration tests.
         let start = Instant::now();
-        for i in 1u64.. {
-            // This would only go through if the guard has been dropped.
-            if let Ok(_) = self.0.try_lock() {
-                return;
-            }
-            if i % 1000 == 0 {
+        let mut done = self.0.done.lock();
+        while !*done {
+            if self.0.condvar.wait_for(&mut done, Duration::from_secs(1)).timed_out() {
                 // If a node or test is somehow deadlocked on this for some reason, log it to help debugging.
                 tracing::error!("still waiting for chunks application to complete");
                 debug_assert!(
@@ -247,18 +246,23 @@ impl ApplyChunksDoneWaiter {
                     "Chunk application didn't complete in 30 seconds; is there a deadlock?"
                 );
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+}
+
+impl Drop for ApplyChunksStillApplying {
+    fn drop(&mut self) {
+        *self.0.done.lock() = true;
+        self.0.condvar.notify_all();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::ApplyChunksDoneWaiter;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
-
-    use super::ApplyChunksDoneWaiter;
 
     #[test]
     fn test_apply_chunks_with_multiple_waiters() {
@@ -292,5 +296,42 @@ mod tests {
             let waiter_value = results_receiver.recv().unwrap();
             assert_eq!(waiter_value, true);
         }
+    }
+}
+
+/// Test-only gate to pause block processing in the spawned apply-chunks task.
+/// The gate blocks the task after chunks are applied, preventing results
+/// from reaching the channel until `resume` is called.
+#[cfg(feature = "test_features")]
+#[derive(Default)]
+pub struct TestPausedBlocks {
+    gates: HashMap<CryptoHash, Arc<std::sync::OnceLock<()>>>,
+}
+
+#[cfg(feature = "test_features")]
+impl TestPausedBlocks {
+    /// Returns the gate for a block, if one is set. The caller passes it into
+    /// the spawned task to block after applying chunks.
+    pub fn get_gate(&self, block_hash: &CryptoHash) -> Option<Arc<std::sync::OnceLock<()>>> {
+        self.gates.get(block_hash).cloned()
+    }
+
+    pub fn pause(&mut self, block_hash: &CryptoHash) {
+        let prev = self.gates.insert(*block_hash, Arc::new(std::sync::OnceLock::new()));
+        assert!(prev.is_none(), "block {block_hash} is already paused");
+    }
+
+    pub fn resume(&mut self, block_hash: &CryptoHash) {
+        let gate = self.gates.remove(block_hash).expect("block was not paused");
+        let _ = gate.set(());
+    }
+
+    /// Resumes all paused blocks. Returns true if any were paused.
+    pub fn resume_all(&mut self) -> bool {
+        let had_paused = !self.gates.is_empty();
+        for (_, gate) in self.gates.drain() {
+            let _ = gate.set(());
+        }
+        had_paused
     }
 }

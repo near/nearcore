@@ -47,15 +47,16 @@ test-specific features guarded by a feature flag to be available. To compile the
 binary with such features run:
 
 ```
-cargo build -p neard --features=adversarial
+cargo build -p neard --features=test_features
 ```
 
-The feature is called `adversarial` to highlight that the many functions it enables,
-outside of tests, would constitute malicious behavior. The node compiled with
-such a flag will not start unless an environment variable `ADVERSARY_CONSENT=1`
-is set and prints a noticeable warning when it starts, thus minimizing the chance
-that an honest participant accidentally launches a node compiled with such
-functionality.
+Many tests use the `adv_*` RPC methods. They are accepted only when
+`adversarial_mode` in `config.json` is `Rpc`. The default is `None`, and the
+test cluster sets `Rpc` on every local node unless the test sets another mode.
+Outside of tests, this behavior is malicious. A node with `adversarial_mode`
+other than `None` logs an error when it starts, and it does not start unless the
+environment variable `ADVERSARY_CONSENT=1` is set. This makes it hard to start
+such a node by mistake.
 
 You can change the way the tests run (locally or using Google Cloud), and where
 the local tests look for the binary by supplying a config file. For example, if you
@@ -116,7 +117,7 @@ Note that `start_cluster` spins up all the nodes right away. Some tests (e.g.
 tests that test syncing) might want to configure the nodes but delay their
 start. In such a case you will initialize the cluster by calling
 `init_cluster` and will run the nodes manually, for example, see
-[`state_sync.py`](https://github.com/near/nearcore/blob/master/pytest/tests/sanity/state_sync.py)
+[`state_sync_routed.py`](https://github.com/near/nearcore/blob/master/pytest/tests/sanity/state_sync_routed.py)
 
 ## Connecting to a mocknet
 
@@ -240,14 +241,16 @@ for an example of signing and submitting a transaction.
 ## Adversarial behavior
 
 Some tests need certain nodes in the cluster to exercise behavior that is
-impossible to be invoked by an honest node. For such tests, we provide
-functionality that is protected by an "adversarial" feature flag.
+impossible to be invoked by an honest node. For such tests, we provide the
+`adv_*` RPC methods. They are accepted only when `adversarial_mode` is `Rpc`,
+which the test cluster sets on every node (see above).
 
-It's an advanced feature, and more thorough documentation is a TODO. Most of the
-tests that depend on the feature flag enabled are under
-`{nearcore}/pytest/tests/adversarial`, refer to them for how such features can
-be used. Search for code in the `nearcore` codebase guarded by the "adversarial"
-feature flag for an example of how such features are added and exposed.
+It's an advanced feature, and more thorough documentation is a TODO. For an
+example, see `BaseNode.check_store` in `{nearcore}/pytest/lib/cluster.py`, which
+calls `adv_check_store`. See `process_adversarial_request_internal` in
+`chain/jsonrpc/src/lib.rs` for the list of methods, and
+`NetworkAdversarialMessage` in `chain/client/src/client_actor.rs` for how they
+reach the node.
 
 ## Interfering with the network
 

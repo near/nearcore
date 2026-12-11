@@ -13,38 +13,56 @@ workspace = true
 
 [dev-dependencies]
 assert_matches.workspace = true
+aurora-engine-transactions.workspace = true
+aurora-engine-types.workspace = true
+base64.workspace = true
 borsh.workspace = true
 bytesize.workspace = true
-derive_builder.workspace = true
+ethabi.workspace = true
 futures.workspace = true
+hex.workspace = true
 itertools.workspace = true
+p256.workspace = true
 parking_lot.workspace = true
+primitive-types.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+rayon.workspace = true
+rlp.workspace = true
+axum.workspace = true
 serde_json.workspace = true
+sha3.workspace = true
+strum.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tower-service.workspace = true
 tracing.workspace = true
 
 near-async.workspace = true
 near-chain.workspace = true
+near-database-tool.workspace = true
 near-chain-configs.workspace = true
 near-chunks.workspace = true
 near-client.workspace = true
+near-client-primitives.workspace = true
 near-crypto.workspace = true
 near-epoch-manager.workspace = true
 near-external-storage.workspace = true
 near-indexer.workspace = true
 near-jsonrpc.workspace = true
+near-jsonrpc-primitives.workspace = true
 near-network.workspace = true
 near-o11y.workspace = true
 near-parameters.workspace = true
+near-pool.workspace = true
 near-primitives.workspace = true
 near-primitives-core.workspace = true
+near-replay.workspace = true
 near-store.workspace = true
+near-runtime.workspace = true
 near-test-contracts.workspace = true
 near-vm-runner.workspace = true
-nearcore.workspace = true
+nearcore = { workspace = true, features = ["json_rpc"] }
 testlib.workspace = true
 
 [features]
@@ -58,6 +76,7 @@ protocol_feature_spice = [
 ]
 test_features = [
     "nearcore/test_features",
+    "near-epoch-manager/test_features",
     "near-store/test_features",
     "near-vm-runner/test_features",
     "near-test-contracts/test_features",
@@ -67,11 +86,13 @@ nightly = [
     "near-chain/nightly",
     "near-chunks/nightly",
     "near-client/nightly",
+    "near-database-tool/nightly",
     "near-epoch-manager/nightly",
     "near-jsonrpc/nightly",
     "near-network/nightly",
     "near-o11y/nightly",
     "near-parameters/nightly",
+    "near-pool/nightly",
     "near-primitives-core/nightly",
     "near-primitives/nightly",
     "near-store/nightly",

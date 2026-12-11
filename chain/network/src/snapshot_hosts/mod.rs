@@ -3,14 +3,22 @@
 //! Each node in the network which is willing to generate and serve state snapshots
 //! publishes a SnapshotHostInfo once per epoch. The info is flooded to all nodes
 //! in the network and stored locally in this cache.
+//!
+//! The cache has a fixed number of slots. A host keeps its slot for as long as it keeps
+//! publishing. This node's own info and the infos of validators' nodes don't count
+//! toward the limit and are always admitted.
+//!
+//! Infos are kept only for epochs close to that of the latest block header, which the client
+//! reports once header sync has caught up. Until the first report arrives, infos for any
+//! epoch are accepted.
 
 use crate::concurrency;
 use crate::network_protocol::SnapshotHostInfo;
 use crate::network_protocol::SnapshotHostInfoVerificationError;
 use itertools::Itertools;
-use lru::LruCache;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
+use near_primitives::state_part::StatePartIndex;
 use near_primitives::types::EpochHeight;
 use near_primitives::types::ShardId;
 use parking_lot::Mutex;
@@ -19,7 +27,6 @@ use rand::thread_rng;
 use rayon::iter::ParallelBridge;
 use sha2::{Digest, Sha256};
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -27,6 +34,11 @@ mod tests;
 
 /// The number of older epochs to retain snapshot host infos for.
 pub const STATE_SNAPSHOT_INFO_RETENTION_WINDOW: EpochHeight = 1;
+
+/// The number of epochs past that of the latest block header for which snapshot host infos
+/// are accepted. A host may reach an epoch boundary shortly before this node's latest header
+/// does, so one epoch of slack is allowed.
+pub const STATE_SNAPSHOT_INFO_MAX_EPOCHS_AHEAD: EpochHeight = 1;
 
 #[derive(thiserror::Error, Debug, PartialEq, Eq, Clone)]
 pub(crate) enum SnapshotHostInfoError {
@@ -38,10 +50,7 @@ pub(crate) enum SnapshotHostInfoError {
 
 #[derive(Clone)]
 pub struct Config {
-    /// The maximum number of SnapshotHostInfos to store locally.
-    /// At present this constraint is enforced using a simple
-    /// least-recently-used cache. In the future, we may wish to
-    /// implement something more sophisticated.
+    /// The maximum number of SnapshotHostInfos to store locally, not counting validators.
     pub snapshot_hosts_cache_size: u32,
     /// The number of hosts we'll add to structures related to state part peer
     /// selection each time we need to request parts from a new peer
@@ -52,11 +61,15 @@ pub struct Config {
 /// to determine the order in which to query them. All nodes
 /// use the same hashing scheme, resulting in a rough consensus on
 /// which hosts serve requests for which parts.
-pub(crate) fn priority_score(peer_id: &PeerId, shard_id: ShardId, part_id: u64) -> [u8; 32] {
+pub(crate) fn priority_score(
+    peer_id: &PeerId,
+    shard_id: ShardId,
+    part_idx: StatePartIndex,
+) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(peer_id.public_key().key_data());
     h.update(shard_id.to_le_bytes());
-    h.update(part_id.to_le_bytes());
+    h.update(part_idx.to_le_bytes());
     h.finalize().into()
 }
 
@@ -64,7 +77,7 @@ pub(crate) fn priority_score(peer_id: &PeerId, shard_id: ShardId, part_id: u64) 
 struct StatePartHost {
     /// A peer host for some desired state part
     peer_id: PeerId,
-    /// Priority score computed over the peer_id, shard_id, and part_id
+    /// Priority score computed over the peer_id, shard_id, and part_idx
     score: [u8; 32],
     /// The number of times we have already queried this host for this part
     /// TODO: consider storing this on disk, so we can remember who hasn't
@@ -133,19 +146,46 @@ impl PartPeerSelector {
     }
 }
 
+/// The kind of node a SnapshotHostInfo belongs to.
+#[derive(Clone, Copy, Debug)]
+enum HostKind {
+    /// This node.
+    Own,
+    /// A validator's node.
+    Validator,
+    /// Any other node.
+    Other,
+}
+
+impl HostKind {
+    /// Whether the host takes a reserved slot, which doesn't count toward the limit.
+    fn takes_reserved_slot(self) -> bool {
+        match self {
+            HostKind::Own | HostKind::Validator => true,
+            HostKind::Other => false,
+        }
+    }
+}
+
 struct Inner {
     /// The latest known SnapshotHostInfo for each node in the network
-    hosts: LruCache<PeerId, Arc<SnapshotHostInfo>>,
+    hosts: HashMap<PeerId, Arc<SnapshotHostInfo>>,
+    /// Hosts that occupy unreserved slots.
+    unreserved_hosts: HashSet<PeerId>,
+    /// Hosts that occupy the reserved slots of validators.
+    validator_hosts: HashSet<PeerId>,
+    /// Number of unreserved slots.
+    max_unreserved_hosts: usize,
     /// The current sync hash being actively synced by this node. Used to reset peer selectors when changed.
     /// Updated only by locally-produced sync requests.
     current_state_sync_hash: Option<CryptoHash>,
-    /// Minimum epoch height to keep in the snapshot host cache. Snapshot infos below this are discarded.
-    /// Updated based on chain head progression.
-    discard_snapshot_infos_below_epoch_height: Option<EpochHeight>,
+    /// Epoch of the latest block header, as last reported by the client. Snapshot infos for
+    /// epochs outside the window around it are discarded. None until the first report.
+    current_epoch_height: Option<EpochHeight>,
     /// Available hosts for the active state sync, by shard
     hosts_for_shard: HashMap<ShardId, HashSet<PeerId>>,
     /// Local data structures used to distribute state part requests among known hosts
-    peer_selector: HashMap<(ShardId, u64), PartPeerSelector>,
+    peer_selector: HashMap<(ShardId, StatePartIndex), PartPeerSelector>,
     /// Batch size for populating the peer_selector from the hosts
     part_selection_cache_batch_size: usize,
     /// Epoch retention window
@@ -153,44 +193,108 @@ struct Inner {
 }
 
 impl Inner {
+    /// Whether infos for `epoch_height` are kept: at most `epoch_retention_window` epochs older
+    /// and STATE_SNAPSHOT_INFO_MAX_EPOCHS_AHEAD epochs newer than the latest block header.
+    fn in_epoch_window(&self, epoch_height: EpochHeight) -> bool {
+        let Some(current) = self.current_epoch_height else {
+            return true;
+        };
+        current.saturating_sub(self.epoch_retention_window) <= epoch_height
+            && epoch_height <= current.saturating_add(STATE_SNAPSHOT_INFO_MAX_EPOCHS_AHEAD)
+    }
+
     fn is_new(&self, h: &SnapshotHostInfo) -> bool {
-        // Discard snapshot infos below the epoch height threshold set by chain progression
-        if self
-            .discard_snapshot_infos_below_epoch_height
-            .is_some_and(|min_epoch| min_epoch > h.epoch_height)
-        {
+        if !self.in_epoch_window(h.epoch_height()) {
             return false;
         }
-        match self.hosts.peek(&h.peer_id) {
-            Some(old) if old.epoch_height >= h.epoch_height => false,
+        match self.hosts.get(h.peer_id()) {
+            Some(old) if old.freshness() >= h.freshness() => false,
             _ => true,
         }
     }
 
-    /// Inserts d into self.data, if it's new.
+    fn free_slots(&self) -> usize {
+        self.max_unreserved_hosts.saturating_sub(self.unreserved_hosts.len())
+    }
+
+    /// Whether an info from `peer_id` can be stored.
+    fn has_slot(&self, peer_id: &PeerId, kind: HostKind) -> bool {
+        kind.takes_reserved_slot()
+            || self.unreserved_hosts.contains(peer_id)
+            || self.free_slots() > 0
+    }
+
+    /// Inserts d into self.data, if it's new and there is a slot for it.
     /// It returns the newly inserted value (or None if nothing changed).
     /// The returned value should be broadcasted to the network.
-    fn try_insert(&mut self, d: Arc<SnapshotHostInfo>) -> Option<Arc<SnapshotHostInfo>> {
-        if !self.is_new(&d) {
+    fn try_insert(
+        &mut self,
+        d: Arc<SnapshotHostInfo>,
+        kind: HostKind,
+    ) -> Option<Arc<SnapshotHostInfo>> {
+        if !self.is_new(&d) || !self.has_slot(d.peer_id(), kind) {
             return None;
         }
-        self.insert(&d);
+        self.insert(&d, kind);
         Some(d)
     }
 
-    /// Ingests a new SnapshotHostInfo into the cache
-    /// assumes that the SnapshotHostInfo is valid and new
-    fn insert(&mut self, d: &Arc<SnapshotHostInfo>) {
-        // If we have an active state sync and this info matches its sync hash, add it to the shard-specific caches
-        if self.current_state_sync_hash.as_ref() == Some(&d.sync_hash) {
-            for shard_id in &d.shards {
-                self.hosts_for_shard
-                    .entry(*shard_id)
-                    .or_insert(HashSet::default())
-                    .insert(d.peer_id.clone());
+    /// Adds the peer to the shard-specific caches, but only if the info matches
+    /// the sync hash we are currently syncing.
+    fn add_to_shard_hosts(&mut self, info: &SnapshotHostInfo) {
+        if self.current_state_sync_hash != Some(info.sync_hash()) {
+            return;
+        }
+        for shard_id in info.shards() {
+            self.hosts_for_shard.entry(*shard_id).or_default().insert(info.peer_id().clone());
+        }
+    }
+
+    fn remove_from_shard_hosts(&mut self, peer_id: &PeerId) {
+        for hosts in self.hosts_for_shard.values_mut() {
+            hosts.remove(peer_id);
+        }
+    }
+
+    fn remove(&mut self, peer_id: &PeerId) {
+        self.hosts.remove(peer_id);
+        self.unreserved_hosts.remove(peer_id);
+        self.validator_hosts.remove(peer_id);
+        self.remove_from_shard_hosts(peer_id);
+    }
+
+    /// Inserts a new SnapshotHostInfo into the cache unconditionally:
+    /// assumes that the info is valid and new, and that it has a slot
+    fn insert(&mut self, d: &Arc<SnapshotHostInfo>, kind: HostKind) {
+        self.add_to_shard_hosts(d.as_ref());
+        // A renewal can move a host to another kind of slot, e.g. out of an unreserved slot
+        // once its node becomes a validator's.
+        self.unreserved_hosts.remove(d.peer_id());
+        self.validator_hosts.remove(d.peer_id());
+        match kind {
+            HostKind::Own => {}
+            HostKind::Validator => {
+                self.validator_hosts.insert(d.peer_id().clone());
+            }
+            HostKind::Other => {
+                self.unreserved_hosts.insert(d.peer_id().clone());
             }
         }
-        self.hosts.push(d.peer_id.clone(), d.clone());
+        self.hosts.insert(d.peer_id().clone(), d.clone());
+    }
+
+    /// Removes the validators' hosts whose nodes are no longer in `validators`. AccountData
+    /// names a single node per validator, so this keeps each validator to one reserved slot.
+    fn remove_unlisted_validator_hosts(&mut self, validators: &HashSet<PeerId>) {
+        let unlisted: Vec<_> = self
+            .validator_hosts
+            .iter()
+            .filter(|peer_id| !validators.contains(*peer_id))
+            .cloned()
+            .collect();
+        for peer_id in &unlisted {
+            self.remove(peer_id);
+        }
     }
 
     /// Updates the current state sync hash. This is called when a local state sync request is initiated.
@@ -206,38 +310,31 @@ impl Inner {
         self.peer_selector.clear();
 
         // Rebuild the shard-specific caches with hosts that match the new sync hash
-        for (_, info) in &self.hosts {
-            if info.sync_hash == *sync_hash {
-                for shard_id in &info.shards {
-                    self.hosts_for_shard
-                        .entry(*shard_id)
-                        .or_insert(HashSet::default())
-                        .insert(info.peer_id.clone());
-                }
-            }
+        let known_hosts: Vec<_> = self.hosts.values().cloned().collect();
+        for info in &known_hosts {
+            self.add_to_shard_hosts(info.as_ref());
         }
     }
 
-    /// Updates the minimum epoch height to keep in the cache. This is called based on chain progression.
-    /// Discards snapshot infos that are too old.
-    fn update_discard_epoch_threshold(&mut self, epoch_height: EpochHeight) {
-        let min_epoch_to_keep = epoch_height.saturating_sub(self.epoch_retention_window);
-        if self.discard_snapshot_infos_below_epoch_height == Some(min_epoch_to_keep) {
+    /// Records the epoch of the latest block header and discards the snapshot infos that fall
+    /// outside the new epoch window.
+    fn update_current_epoch_height(&mut self, epoch_height: EpochHeight) {
+        if self.current_epoch_height == Some(epoch_height) {
             return;
         }
 
-        self.discard_snapshot_infos_below_epoch_height = Some(min_epoch_to_keep);
+        self.current_epoch_height = Some(epoch_height);
 
-        // Remove snapshot infos that are now below the retention window
-        let mut new_hosts = LruCache::new(NonZeroUsize::new(self.hosts.cap().get()).unwrap());
-
-        loop {
-            let Some((peer_id, info)) = self.hosts.pop_lru() else { break };
-            if info.epoch_height >= min_epoch_to_keep {
-                new_hosts.push(peer_id, info);
-            }
+        // Remove snapshot infos that are now outside the window, freeing their slots
+        let discarded: Vec<_> = self
+            .hosts
+            .iter()
+            .filter(|(_, info)| !self.in_epoch_window(info.epoch_height()))
+            .map(|(peer_id, _)| peer_id.clone())
+            .collect();
+        for peer_id in &discarded {
+            self.remove(peer_id);
         }
-        self.hosts = new_hosts;
     }
 
     /// Given a state header request produced by the local node,
@@ -257,12 +354,12 @@ impl Inner {
         &mut self,
         sync_hash: &CryptoHash,
         shard_id: ShardId,
-        part_id: u64,
+        part_idx: StatePartIndex,
     ) -> Option<PeerId> {
         self.update_current_state_sync_hash(sync_hash);
 
         let selector =
-            self.peer_selector.entry((shard_id, part_id)).or_insert(PartPeerSelector::default());
+            self.peer_selector.entry((shard_id, part_idx)).or_insert(PartPeerSelector::default());
 
         // Insert more hosts into the selector if needed
         let available_hosts = self.hosts_for_shard.get(&shard_id)?;
@@ -275,7 +372,7 @@ impl Inner {
                     continue;
                 }
 
-                let score = priority_score(peer_id, shard_id, part_id);
+                let score = priority_score(peer_id, shard_id, part_idx);
 
                 // Wrap entries with `Reverse` so that we pop the *least* desirable options
                 new_peers.push(std::cmp::Reverse(StatePartHost {
@@ -309,11 +406,12 @@ impl SnapshotHostsCache {
         epoch_retention_window: EpochHeight,
     ) -> Self {
         Self(Mutex::new(Inner {
-            hosts: LruCache::new(
-                NonZeroUsize::new(config.snapshot_hosts_cache_size as usize).unwrap(),
-            ),
+            hosts: HashMap::new(),
+            unreserved_hosts: HashSet::new(),
+            validator_hosts: HashSet::new(),
+            max_unreserved_hosts: config.snapshot_hosts_cache_size as usize,
             current_state_sync_hash: None,
-            discard_snapshot_infos_below_epoch_height: None,
+            current_epoch_height: None,
             hosts_for_shard: HashMap::new(),
             peer_selector: HashMap::new(),
             part_selection_cache_batch_size: config.part_selection_cache_batch_size as usize,
@@ -321,10 +419,11 @@ impl SnapshotHostsCache {
         }))
     }
 
-    /// Updates the minimum epoch height to keep based on chain progression.
-    /// Snapshot infos older than STATE_SNAPSHOT_INFO_RETENTION_WINDOW epochs from the given epoch height will be discarded.
+    /// Records the epoch of the latest block header, as reported by the client once header sync
+    /// has caught up. Snapshot infos more than the retention window older, or more than
+    /// STATE_SNAPSHOT_INFO_MAX_EPOCHS_AHEAD newer, are discarded and no longer accepted.
     pub fn set_current_epoch_height(&self, epoch_height: EpochHeight) {
-        self.0.lock().update_discard_epoch_threshold(epoch_height);
+        self.0.lock().update_current_epoch_height(epoch_height);
     }
 
     /// Selects new data and verifies the signatures.
@@ -333,14 +432,43 @@ impl SnapshotHostsCache {
     async fn verify(
         &self,
         data: Vec<Arc<SnapshotHostInfo>>,
+        validators: &HashSet<PeerId>,
     ) -> (Vec<Arc<SnapshotHostInfo>>, Option<SnapshotHostInfoError>) {
         // Filter out any data which is invalid, outdated or which we already have.
-        if data.iter().map(|d| d.peer_id.clone()).collect::<HashSet<_>>().len() != data.len() {
+        if data.iter().map(|d| d.peer_id().clone()).collect::<HashSet<_>>().len() != data.len() {
             return (vec![], Some(SnapshotHostInfoError::DuplicatePeerId));
         }
         let new_data = {
             let inner = self.0.lock();
-            data.into_iter().filter(|d| !d.shards.is_empty() && inner.is_new(d)).collect_vec()
+            // Older nodes can't parse a message containing an info without the legacy
+            // signature, so such infos are dropped instead of relayed to them. The next
+            // release will accept and relay them while still sending the legacy signature,
+            // and the release after that will stop sending it. They are dropped without an
+            // error so that nodes on this release don't ban peers on the next release.
+            // TODO(network-overhaul): Accept them in the next release.
+            //
+            // Once the free slots are spoken for, infos that would need one are dropped before
+            // their signatures are checked: they could not be stored anyway, and this makes a
+            // replayed message cost nothing to process again.
+            let mut free_slots = inner.free_slots();
+            data.into_iter()
+                .filter(|d| {
+                    !d.shards().is_empty() && d.legacy_signature().is_some() && inner.is_new(d)
+                })
+                .filter(|d| {
+                    // Renewals and validators don't need a free slot.
+                    if validators.contains(d.peer_id())
+                        || inner.unreserved_hosts.contains(d.peer_id())
+                    {
+                        return true;
+                    }
+                    if free_slots == 0 {
+                        return false;
+                    }
+                    free_slots -= 1;
+                    true
+                })
+                .collect_vec()
         };
         // Verify the signatures in parallel.
         // Verification will stop at the first encountered error.
@@ -360,34 +488,50 @@ impl SnapshotHostsCache {
     }
 
     /// Verifies the signatures and inserts verified data to the cache.
-    /// Returns the data inserted and optionally a verification error.
+    /// Infos from the nodes returned by `load_validators` take reserved slots.
+    /// Returns the data inserted, which is what should be broadcast, and optionally a
+    /// verification error.
     /// WriteLock is acquired only for the final update (after verification).
     pub async fn insert(
         self: &Self,
         data: Vec<Arc<SnapshotHostInfo>>,
+        load_validators: impl Fn() -> HashSet<PeerId>,
     ) -> (Vec<Arc<SnapshotHostInfo>>, Option<SnapshotHostInfoError>) {
         // Execute verification on the rayon threadpool.
-        let (data, err) = self.verify(data).await;
+        let (data, err) = self.verify(data, &load_validators()).await;
         if data.is_empty() {
             return (vec![], err);
         }
-        // Insert the successfully verified data.
+        // Reload validators and recheck the cache under the lock before inserting, since
+        // both may have changed during verification.
         let mut inner = self.0.lock();
-        data.iter().for_each(|d| inner.insert(d));
+        let validators = load_validators();
+        inner.remove_unlisted_validator_hosts(&validators);
+        let data = data
+            .into_iter()
+            .filter_map(|d| {
+                let kind = if validators.contains(d.peer_id()) {
+                    HostKind::Validator
+                } else {
+                    HostKind::Other
+                };
+                inner.try_insert(d, kind)
+            })
+            .collect();
         (data, err)
     }
 
     /// Skips signature verification. Used only for the local node's own information.
     pub fn insert_skip_verify(self: &Self, my_info: Arc<SnapshotHostInfo>) {
-        let _ = self.0.lock().try_insert(my_info);
+        let _ = self.0.lock().try_insert(my_info, HostKind::Own);
     }
 
     pub fn get_hosts(&self) -> Vec<Arc<SnapshotHostInfo>> {
-        self.0.lock().hosts.iter().map(|(_, v)| v.clone()).collect()
+        self.0.lock().hosts.values().cloned().collect()
     }
 
     pub(crate) fn get_host_info(&self, peer_id: &PeerId) -> Option<Arc<SnapshotHostInfo>> {
-        self.0.lock().hosts.peek(peer_id).cloned()
+        self.0.lock().hosts.get(peer_id).cloned()
     }
 
     /// Given a state header request, selects a peer host to which the request should be sent.
@@ -404,20 +548,13 @@ impl SnapshotHostsCache {
         &self,
         sync_hash: &CryptoHash,
         shard_id: ShardId,
-        part_id: u64,
+        part_idx: StatePartIndex,
     ) -> Option<PeerId> {
-        self.0.lock().select_host_for_part(sync_hash, shard_id, part_id)
-    }
-
-    /// Triggered by state sync actor after processing a state part.
-    pub fn part_received(&self, shard_id: ShardId, part_id: u64) {
-        let mut inner = self.0.lock();
-        inner.peer_selector.remove(&(shard_id, part_id));
+        self.0.lock().select_host_for_part(sync_hash, shard_id, part_idx)
     }
 
     #[cfg(test)]
-    pub(crate) fn has_selector(&self, shard_id: ShardId, part_id: u64) -> bool {
-        let inner = self.0.lock();
-        inner.peer_selector.contains_key(&(shard_id, part_id))
+    pub(crate) fn shard_host_peers(&self) -> HashSet<PeerId> {
+        self.0.lock().hosts_for_shard.values().flatten().cloned().collect()
     }
 }

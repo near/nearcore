@@ -15,21 +15,24 @@ use near_chain_configs::Genesis;
 use near_epoch_manager::shard_assignment::{shard_id_to_index, shard_id_to_uid};
 use near_epoch_manager::{EpochManagerAdapter, EpochManagerHandle};
 use near_primitives::apply::ApplyChunkReason;
-use near_primitives::receipt::{DelayedReceiptIndices, Receipt};
+use near_primitives::receipt::{DelayedReceiptIndices, Receipt, ReceiptSource};
+use near_primitives::shard_layout::ShardUId;
 use near_primitives::sharding::ShardChunkHeader;
 use near_primitives::stateless_validation::stored_chunk_state_transition_data::{
     StoredChunkStateTransitionData, StoredChunkStateTransitionDataV1,
 };
-use near_primitives::transaction::{Action, ExecutionOutcomeWithId, ExecutionOutcomeWithProof};
+use near_primitives::transaction::{
+    Action, ExecutionOutcomeWithId, ExecutionOutcomeWithProof, TransactionEnvelope,
+};
 use near_primitives::trie_key::TrieKey;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{BlockHeight, Gas, ShardId};
 use near_primitives::utils::get_block_shard_id;
+use near_runtime::SignedValidPeriodTransactions;
 use near_store::adapter::StoreAdapter;
 use near_store::flat::{BlockInfo, FlatStateChanges, FlatStorageStatus};
 use near_store::{DBCol, Store};
 use nearcore::NightshadeRuntime;
-use node_runtime::SignedValidPeriodTransactions;
 use parking_lot::Mutex;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::fs::File;
@@ -53,7 +56,6 @@ fn old_outcomes(
                 )
                 .next()
                 .unwrap()
-                .unwrap()
                 .1
                 .outcome;
             ExecutionOutcomeWithId { id: outcome.id, outcome: old_outcome }
@@ -74,6 +76,7 @@ fn maybe_add_to_csv(csv_file_mutex: &Mutex<Option<&mut File>>, s: &str) {
 struct ChunkApplicationInput {
     chunk_header: ShardChunkHeader,
     block: Block,
+    shard_uid: ShardUId,
     storage_config: RuntimeStorageConfig,
     apply_reason: ApplyChunkReason,
     block_context: ApplyChunkBlockContext,
@@ -88,6 +91,7 @@ fn apply_chunk_from_input(
     let ChunkApplicationInput {
         block,
         chunk_header,
+        shard_uid,
         storage_config,
         apply_reason,
         block_context,
@@ -96,13 +100,22 @@ fn apply_chunk_from_input(
         ..
     } = input;
 
+    // Pin the memtrie root so the runtime's pin assertion is satisfied when
+    // memtries are loaded (e.g. `StorageSource::Memtrie`). Returns an
+    // unpinned handle if no memtrie is loaded for this shard.
+    let memtrie_pin = runtime_adapter
+        .get_tries()
+        .maybe_pin_memtrie_root(shard_uid, storage_config.state_root)
+        .unwrap();
+
     // Can't have an `ApplyChunkShardContext` field inside `ChunkApplicationInput` because `last_validator_proposals` is borrowed.
     let chunk_context = ApplyChunkShardContext {
-        shard_id: chunk_header.shard_id(),
+        shard_uid,
         last_validator_proposals: chunk_header.prev_validator_proposals(),
         gas_limit: chunk_header.gas_limit(),
         is_new_chunk: chunk_header.is_new_chunk(block.header().height()),
         on_post_state_ready: None,
+        memtrie_pin,
     };
 
     runtime_adapter
@@ -117,6 +130,7 @@ fn apply_chunk_from_input(
         .unwrap()
 }
 
+#[allow(clippy::large_enum_variant)]
 /// Result of `get_chunk_application_input` - either input for chunk application or a reason why we can't apply the chunk and should skip it.
 enum ApplicationInputOrSkip {
     Input(ChunkApplicationInput),
@@ -204,7 +218,7 @@ fn get_chunk_application_input(
         let transactions = chunk.to_transactions().to_vec();
         let valid_txs = chain_store_update
             .chain_store()
-            .compute_transaction_validity(prev_block.header(), &chunk);
+            .compute_transaction_validity(prev_block.header(), chunk.to_transactions());
         let shard_layout =
             epoch_manager.get_shard_layout_from_prev_block(block.header().prev_hash()).unwrap();
         let receipt_proof_response = get_incoming_receipts_for_shard(
@@ -223,7 +237,8 @@ fn get_chunk_application_input(
 
         if only_contracts {
             let mut has_contracts = false;
-            for tx in chunk.to_transactions() {
+            // TODO(ecc): count ECCs as contract transactions
+            for tx in chunk.to_transactions().iter().filter_map(TransactionEnvelope::as_signed) {
                 for action in tx.transaction.actions() {
                     has_contracts = has_contracts
                         || matches!(action, Action::FunctionCall(_) | Action::DeployContract(_));
@@ -257,7 +272,6 @@ fn get_chunk_application_input(
                         let storage_proof = o.proof.unwrap();
                         RuntimeStorageConfig {
                             state_root: *chunk_inner.prev_state_root(),
-                            use_flat_storage: false,
                             source: StorageDataSource::Recorded(storage_proof),
                             state_patch: Default::default(),
                         }
@@ -275,10 +289,12 @@ fn get_chunk_application_input(
         ApplicationInputOrSkip::Input(ChunkApplicationInput {
             chunk_header,
             block: (*block).clone(),
+            shard_uid,
             storage_config: runtime_storage,
             apply_reason,
             block_context: ApplyChunkBlockContext::from_header(
                 block.header(),
+                prev_block.header(),
                 block.header().next_gas_price(),
                 block.block_congestion_info(),
                 block.block_bandwidth_requests(),
@@ -289,6 +305,8 @@ fn get_chunk_application_input(
     } else {
         let chunk_extra =
             read_chain_store.get_chunk_extra(block.header().prev_hash(), &shard_uid).unwrap();
+        let prev_block_header =
+            read_chain_store.get_block_header(block.header().prev_hash()).unwrap();
 
         if matches!(storage, StorageSource::Recorded) {
             return ApplicationInputOrSkip::Skip(SkipReason::MissingChunkCantUseRecorded);
@@ -297,10 +315,12 @@ fn get_chunk_application_input(
         ApplicationInputOrSkip::Input(ChunkApplicationInput {
             chunk_header,
             block: (*block).clone(),
+            shard_uid,
             storage_config: storage.create_runtime_storage(*chunk_extra.state_root()),
             apply_reason: ApplyChunkReason::UpdateTrackedShard,
             block_context: ApplyChunkBlockContext::from_header(
                 block.header(),
+                &prev_block_header,
                 block.header().next_gas_price(),
                 block.block_congestion_info(),
                 block.block_bandwidth_requests(),
@@ -326,7 +346,6 @@ fn apply_block_from_range(
     only_contracts: bool,
     storage: StorageSource,
 ) {
-    // Gather inputs for chunk application
     let input_or_skip: ApplicationInputOrSkip = get_chunk_application_input(
         height,
         shard_id,
@@ -485,7 +504,11 @@ fn apply_block_from_range(
             raw_timestamp,
             apply_result.total_gas_burnt,
             chunk_present,
-            apply_result.processed_delayed_receipts.len(),
+            apply_result
+                .processed_receipts
+                .iter()
+                .filter(|pr| pr.source == ReceiptSource::Delayed)
+                .count(),
             delayed_indices.unwrap_or(None).map_or(0, |d| d.next_available_index - d.first_index),
             apply_result.trie_changes.state_changes().len(),
         ),
@@ -500,7 +523,7 @@ fn apply_block_from_range(
     // which have their unique properties (e.g. flat storage operates on flat_head...)
     match (mode, storage) {
         (ApplyRangeMode::Benchmark, _) => {}
-        (_, StorageSource::Trie | StorageSource::TrieFree) => {}
+        (_, StorageSource::Trie) => {}
         (_, StorageSource::FlatStorage | StorageSource::Memtrie) => {
             // Compute delta and immediately apply to flat storage.
             let changes =
@@ -516,7 +539,7 @@ fn apply_block_from_range(
             let flat_storage_manager = runtime_adapter.get_flat_storage_manager();
             let flat_storage = flat_storage_manager.get_flat_storage_for_shard(shard_uid).unwrap();
             let store_update = flat_storage.add_delta(delta).unwrap();
-            store_update.commit().unwrap();
+            store_update.commit();
             flat_storage.update_flat_head(&block_hash).unwrap();
         }
         (_, StorageSource::Recorded) => {
@@ -543,14 +566,12 @@ fn apply_block_from_range(
                         .map(|c| c.into())
                         .collect(),
                 });
-            store_update
-                .set_ser(
-                    DBCol::StateTransitionData,
-                    &get_block_shard_id(&block_hash, shard_id),
-                    &state_transition_data,
-                )
-                .unwrap();
-            store_update.commit().unwrap();
+            store_update.set_ser(
+                DBCol::StateTransitionData,
+                &get_block_shard_id(&block_hash, shard_id),
+                &state_transition_data,
+            );
+            store_update.commit();
         }
         (_, StorageSource::FlatStorage) => {
             // Apply trie changes to trie node caches.
@@ -558,19 +579,15 @@ fn apply_block_from_range(
             apply_result.trie_changes.insertions_into(&mut fake_store_update);
             apply_result.trie_changes.deletions_into(&mut fake_store_update);
         }
-        (_, StorageSource::Trie | StorageSource::TrieFree | StorageSource::Memtrie) => {
-            if let Err(err) = maybe_save_trie_changes(
+        (_, StorageSource::Trie | StorageSource::Memtrie) => {
+            maybe_save_trie_changes(
                 write_store,
                 &genesis.config,
                 block_hash,
                 apply_result,
                 height,
                 shard_id,
-            ) {
-                panic!(
-                    "Error while saving trie changes at height {height}, shard {shard_id} ({err})"
-                );
-            }
+            );
         }
         (_, StorageSource::Recorded) => {
             panic!("Recorded storage is supported only in the benchmark mode")
@@ -614,7 +631,7 @@ pub fn apply_chain_range(
     // configurations that aren't used in production anymore, in case anybody really wants that
     // behaviour.
     match storage {
-        StorageSource::Trie | StorageSource::TrieFree => {}
+        StorageSource::Trie => {}
         StorageSource::FlatStorage | StorageSource::Recorded => {
             let flat_storage_manager = runtime_adapter.get_flat_storage_manager();
             flat_storage_manager.create_flat_storage_for_shard(shard_uid).unwrap();
@@ -631,8 +648,8 @@ pub fn apply_chain_range(
     }
 
     let (start_height, end_height) = match (mode, storage) {
-        (ApplyRangeMode::Benchmark, StorageSource::Trie | StorageSource::TrieFree) => {
-            panic!("benchmark with --storage trie|trie-free is not supported")
+        (ApplyRangeMode::Benchmark, StorageSource::Trie) => {
+            panic!("benchmark with --storage trie is not supported")
         }
         (
             ApplyRangeMode::Benchmark,
@@ -643,7 +660,7 @@ pub fn apply_chain_range(
             assert!(start_height.is_none());
             assert!(end_height.is_none());
             let flat_status = read_store.flat_store().get_flat_storage_status(shard_uid);
-            let Ok(FlatStorageStatus::Ready(ready)) = flat_status else {
+            let FlatStorageStatus::Ready(ready) = flat_status else {
                 panic!("cannot create flat storage for shard {shard_uid} due to {flat_status:?}")
             };
             // We apply the block at flat_head. Users can set the block they want to benchmark by
@@ -651,14 +668,14 @@ pub fn apply_chain_range(
             // `0` helps indicatif to display more reasonable output.
             (ready.flat_head.height + 1, 0)
         }
-        (_, StorageSource::Trie | StorageSource::TrieFree) => (
-            start_height.unwrap_or_else(|| chain_store.tail().unwrap()),
+        (_, StorageSource::Trie) => (
+            start_height.unwrap_or_else(|| chain_store.tail()),
             end_height.unwrap_or_else(|| chain_store.head().unwrap().height),
         ),
         (_, StorageSource::FlatStorage | StorageSource::Memtrie) => {
             let start_height = start_height.unwrap_or_else(|| {
                 let status = read_store.flat_store().get_flat_storage_status(shard_uid);
-                let Ok(FlatStorageStatus::Ready(ready)) = status else {
+                let FlatStorageStatus::Ready(ready) = status else {
                     panic!("cannot create flat storage for shard {shard_uid} due to {status:?}")
                 };
                 ready.flat_head.height + 1
@@ -798,7 +815,9 @@ fn benchmark_chunk_application(
     let report_interval = Duration::from_secs(1);
     let mut last_report_time = Instant::now();
 
-    for i in 1.. {
+    let mut i: u64 = 0;
+    loop {
+        i += 1;
         let cur_input = input.clone();
 
         let _span = tracing::debug_span!(

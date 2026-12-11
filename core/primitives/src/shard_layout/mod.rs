@@ -1,6 +1,6 @@
 //! This file implements two data structure `ShardLayout` and `ShardUId`
 //!
-//! ## `get_parent_shard_id` and `get_split_shard_ids`
+//! ## `get_parent_shard_id` and `get_children_shards_ids`
 //!
 //! `ShardLayout` also includes information needed for resharding. In particular, it encodes
 //! which shards from the previous shard layout split to which shards in the following shard layout.
@@ -8,7 +8,7 @@
 //! we call shard A the parent shard of shard B and C.
 //! Note that a shard can only have one parent shard. For example, the following case will be prohibited,
 //! a shard C in shard layout 1 contains accounts in both shard A and B in shard layout 0.
-//! Parent/split shard information can be accessed through these two functions.
+//! Parent/children shard information can be accessed through these two functions.
 
 #[cfg(test)]
 mod tests;
@@ -26,7 +26,6 @@ use near_primitives_core::types::{ShardId, ShardIndex};
 use near_schema_checker_lib::ProtocolSchema;
 use std::collections::BTreeSet;
 use std::{fmt, str};
-
 pub use v0::ShardLayoutV0;
 pub use v1::{ShardLayoutV1, ShardsSplitMapV1};
 pub use v2::{ShardLayoutV2, ShardsSplitMapV2};
@@ -79,6 +78,7 @@ pub enum ShardLayoutError {
     InvalidShardIndex { shard_index: ShardIndex },
     NoParent { shard_id: ShardId },
     CannotDeriveLayout,
+    DuplicateBoundaryAccount { account_id: AccountId },
 }
 
 impl fmt::Display for ShardLayoutError {
@@ -187,6 +187,14 @@ impl ShardLayout {
         Self::V3(ShardLayoutV3::new(boundary_accounts, shard_ids, shards_split_map, last_split))
     }
 
+    /// Returns whether this shard layout supports resharding.
+    pub fn resharding_supported(&self) -> bool {
+        match self {
+            Self::V0(_) | Self::V1(_) => false,
+            Self::V2(_) | Self::V3(_) => true,
+        }
+    }
+
     /// Maps an account to the shard_id that it belongs to in this shard_layout
     /// For V0, maps according to hash of account id
     /// For V1 and V2, accounts are divided to ranges, each range of account is mapped to a shard.
@@ -214,6 +222,18 @@ impl ShardLayout {
         self.get_children_shards_ids(parent_shard_id).map(|shards| {
             shards.into_iter().map(|id| ShardUId::from_shard_id_and_layout(id, self)).collect()
         })
+    }
+
+    /// Resolve any historical shard ID to a current descendant shard ID.
+    /// For V3 layouts this uses the complete `shards_split_map`.
+    /// For older layouts it falls back to `get_children_shards_ids` (single generation only).
+    pub fn resolve_to_current_shard(&self, shard_id: ShardId) -> Option<ShardId> {
+        match self {
+            Self::V0(_) | Self::V1(_) | Self::V2(_) => {
+                self.get_children_shards_ids(shard_id).map(|c| c[0])
+            }
+            Self::V3(v3) => v3.resolve_to_current_shard(shard_id),
+        }
     }
 
     /// Given a parent shard id, return the shard ids for the shards in the current shard layout that
@@ -256,11 +276,32 @@ impl ShardLayout {
         Self::V2(ShardLayoutV2::derive(base_shard_layout, new_boundary_account))
     }
 
+    /// Derive a new V3 shard layout from an existing one.
+    ///
+    /// If the base layout is already V3, derivation uses its existing split history.
+    ///
+    /// Otherwise, `get_layout_history` is called to reconstruct the split history.
+    /// The layout history is expected to be ordered from newest to oldest.
+    ///
+    /// Returns an error if `self` is `ShardLayoutV0` (cannot derive) or if `new_boundary_account`
+    /// already exists.
     pub fn derive_v3(
-        base_shard_layout: &Self,
+        &self,
         new_boundary_account: AccountId,
+        get_layout_history: impl FnOnce() -> Vec<Self>,
     ) -> Result<Self, ShardLayoutError> {
-        let v3 = ShardLayoutV3::derive(base_shard_layout, new_boundary_account)?;
+        let v3 = match self {
+            Self::V0(_) => return Err(ShardLayoutError::CannotDeriveLayout),
+            Self::V1(_) | Self::V2(_) => {
+                let layout_history = get_layout_history();
+                ShardLayoutV3::derive_with_layout_history(
+                    self,
+                    new_boundary_account,
+                    &layout_history,
+                )?
+            }
+            Self::V3(v3) => ShardLayoutV3::derive(v3, new_boundary_account)?,
+        };
         Ok(Self::V3(v3))
     }
 
@@ -359,9 +400,11 @@ impl ShardLayout {
     /// Returns all the shards from the previous shard layout that were
     /// split into multiple shards in this shard layout.
     pub fn get_split_parent_shard_ids(&self) -> BTreeSet<ShardId> {
-        // V3 doesn't store shards which weren't split in the map
-        if let ShardLayout::V3(v3) = self {
-            return BTreeSet::from([v3.last_split]);
+        // V3 doesn't store shards which weren't split in the map, so we can return early.
+        // Using explicit match to force handling a new shard layout version when it's added.
+        match self {
+            ShardLayout::V0(_) | ShardLayout::V1(_) | ShardLayout::V2(_) => {}
+            ShardLayout::V3(v3) => return BTreeSet::from([v3.last_split]),
         }
 
         let mut parent_shard_ids = BTreeSet::new();
@@ -387,6 +430,17 @@ impl ShardLayout {
         parent_shard_ids
             .into_iter()
             .map(|shard_id| ShardUId::new(self.version(), shard_id))
+            .collect()
+    }
+
+    /// Returns the UIDs of all shards in this layout that were newly created
+    /// by splitting a parent shard from the previous layout.
+    pub fn get_split_child_shard_uids(&self) -> BTreeSet<ShardUId> {
+        self.get_split_parent_shard_ids()
+            .iter()
+            .flat_map(|parent_shard_id| {
+                self.get_children_shards_uids(*parent_shard_id).unwrap_or_default()
+            })
             .collect()
     }
 
@@ -471,7 +525,6 @@ impl ShardUId {
         Self::new(shard_layout.version(), shard_id)
     }
 
-    /// Returns shard id
     pub fn shard_id(&self) -> ShardId {
         self.shard_id.into()
     }

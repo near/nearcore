@@ -1,13 +1,11 @@
 use crate::runtime_group_tools::RuntimeGroup;
-
 use near_crypto::InMemorySigner;
+use near_primitives::account::GasKeyInfo;
 use near_primitives::account::{AccessKeyPermission, FunctionCallPermission};
 use near_primitives::hash::CryptoHash;
-use near_primitives::receipt::{ActionReceipt, ActionReceiptV2, ReceiptEnum};
 use near_primitives::serialize::to_base64;
 use near_primitives::types::AccountId;
 use near_primitives::types::{Balance, Gas};
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 
 pub mod runtime_group_tools;
 
@@ -29,14 +27,8 @@ fn test_simple_func_call() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "sum_n".to_string(),
-            args: 10u64.to_le_bytes().to_vec(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("sum_n", 10u64.to_le_bytes(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -50,12 +42,12 @@ fn test_simple_func_call() {
     };
     let receipts = &*assert_receipts!(group,
         "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(_function_call_action), {}
     );
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 }
 
 // single promise, no callback (A->B)
@@ -80,14 +72,8 @@ fn test_single_promise_no_callback() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -100,9 +86,9 @@ fn test_single_promise_no_callback() {
         panic!("Incorrect number of produced receipts")
     };
     let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action),
         {
             assert_eq!(function_call_action.gas, GAS_1);
@@ -110,17 +96,17 @@ fn test_single_promise_no_callback() {
         }
     );
     let [r1, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let receipts = &*assert_receipts!(group, "near_1" => r1 @ "near_2",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
         assert_eq!(function_call_action.gas, GAS_2);
         assert!(function_call_action.deposit.is_zero());
     });
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 }
 
 // single promise with callback (A->B=>C)
@@ -153,14 +139,8 @@ fn test_single_promise_with_callback() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -174,45 +154,47 @@ fn test_single_promise_with_callback() {
     };
     let receipts = &*assert_receipts!(
         group, "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_1);
             assert!(function_call_action.deposit.is_zero());
         }
     );
     let [r1, r2, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let data_id;
 
     let receipts = &*assert_receipts!(group, "near_1" => r1 @ "near_2",
-    ReceiptEnum::Action(ActionReceipt{actions, output_data_receivers, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, output_data_receivers, ..}),
+    Some(action_receipt),
     {
+        let output_data_receivers = action_receipt.output_data_receivers();
         assert_eq!(output_data_receivers.len(), 1);
         data_id = output_data_receivers[0].data_id;
     },
-    actions,
+    action_receipt.actions(),
     a0, Action::FunctionCall(function_call_action), {
         assert_eq!(function_call_action.gas, GAS_2);
         assert!(function_call_action.deposit.is_zero());
     });
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 
     let receipts = &*assert_receipts!(group, "near_1" => r2 @ "near_3",
-        ReceiptEnum::Action(ActionReceipt{actions, input_data_ids, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, input_data_ids, ..}),
+        Some(action_receipt),
         {
+            let input_data_ids = action_receipt.input_data_ids();
             assert_eq!(input_data_ids.len(), 1);
             assert_eq!(data_id, input_data_ids[0].clone());
         },
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_2);
             assert!(function_call_action.deposit.is_zero());
         }
     );
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 }
 
 // two promises, no callbacks (A->B->C)
@@ -246,14 +228,8 @@ fn test_two_promises_no_callbacks() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -266,39 +242,39 @@ fn test_two_promises_no_callbacks() {
         panic!("Incorrect number of produced receipts")
     };
     let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_1);
             assert!(function_call_action.deposit.is_zero());
         }
     );
     let [r1, refunds @ ..] = &receipts else { panic!("must have outgoing receipt") };
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let receipts = &*assert_receipts!(group, "near_1" => r1 @ "near_2",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_2);
             assert!(function_call_action.deposit.is_zero());
         }
     );
     let [r2, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let receipts = &*assert_receipts!(group, "near_2" => r2 @ "near_3",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_3);
             assert!(function_call_action.deposit.is_zero());
         }
     );
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 }
 
 // two promises, with two callbacks (A->B->C=>D=>E) where call to E is initialized by completion of D.
@@ -349,14 +325,8 @@ fn test_two_promises_with_two_callbacks() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -370,9 +340,9 @@ fn test_two_promises_with_two_callbacks() {
     };
 
     let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_1);
             assert!(function_call_action.deposit.is_zero());
@@ -381,12 +351,12 @@ fn test_two_promises_with_two_callbacks() {
     let [r1, cb1, refunds @ ..] = &receipts else {
         panic!("Incorrect number of produced receipts")
     };
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let receipts = &*assert_receipts!(group, "near_1" => r1 @ "near_2",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_2);
             assert!(function_call_action.deposit.is_zero());
@@ -395,40 +365,40 @@ fn test_two_promises_with_two_callbacks() {
     let [r2, cb2, refunds @ ..] = &receipts else {
         panic!("Incorrect number of produced receipts")
     };
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let receipts = &*assert_receipts!(group, "near_2" => r2 @ "near_3",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_3);
             assert!(function_call_action.deposit.is_zero());
         }
     );
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 
     let receipts = &*assert_receipts!(group, "near_2" => cb2 @ "near_4",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         { },
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_3);
             assert!(function_call_action.deposit.is_zero());
         }
     );
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 
     let receipts = &*assert_receipts!(group, "near_1" => cb1 @ "near_5",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_2);
             assert!(function_call_action.deposit.is_zero());
         }
     );
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 }
 
 // Batch actions tests
@@ -458,14 +428,8 @@ fn test_single_promise_no_callback_batch() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -478,27 +442,27 @@ fn test_single_promise_no_callback_batch() {
         panic!("Incorrect number of produced receipts")
     };
     let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_1);
             assert!(function_call_action.deposit.is_zero());
         }
     );
     let [r1, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let receipts = &*assert_receipts!(group, "near_1" => r1 @ "near_2",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_2);
             assert!(function_call_action.deposit.is_zero());
         }
     );
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 }
 
 // single promise with callback (A->B=>C) with batch actions
@@ -537,14 +501,8 @@ fn test_single_promise_with_callback_batch() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -558,45 +516,47 @@ fn test_single_promise_with_callback_batch() {
     };
 
     let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_1);
             assert!(function_call_action.deposit.is_zero());
         }
     );
     let [r1, r2, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let data_id;
     let receipts = &*assert_receipts!(group, "near_1" => r1 @ "near_2",
-        ReceiptEnum::Action(ActionReceipt{actions, output_data_receivers, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions,  output_data_receivers, ..}),
+        Some(action_receipt),
         {
+            let output_data_receivers = action_receipt.output_data_receivers();
             assert_eq!(output_data_receivers.len(), 1);
             data_id = output_data_receivers[0].data_id;
         },
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_2);
             assert!(function_call_action.deposit.is_zero());
         }
     );
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 
     let receipts = &*assert_receipts!(group, "near_1" => r2 @ "near_3",
-        ReceiptEnum::Action(ActionReceipt{actions, input_data_ids, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, input_data_ids, ..}),
+        Some(action_receipt),
         {
+            let input_data_ids = action_receipt.input_data_ids();
             assert_eq!(input_data_ids.len(), 1);
             assert_eq!(data_id, input_data_ids[0].clone());
         },
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_2);
             assert!(function_call_action.deposit.is_zero());
         }
     );
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 }
 
 #[test]
@@ -620,14 +580,8 @@ fn test_simple_transfer() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -641,9 +595,9 @@ fn test_simple_transfer() {
     };
 
     let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_1);
             assert!(function_call_action.deposit.is_zero());
@@ -651,18 +605,18 @@ fn test_simple_transfer() {
     );
     let [r1, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
 
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let refunds = assert_receipts!(group, "near_1" => r1 @ "near_2",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::Transfer(TransferAction{deposit}), {
             assert_eq!(*deposit, Balance::from_yoctonear(1000000000));
         }
     );
     // For gas price difference
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 }
 
 #[test]
@@ -695,14 +649,8 @@ fn test_create_account_with_transfer_and_full_key() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -715,21 +663,21 @@ fn test_create_account_with_transfer_and_full_key() {
         panic!("Incorrect number of produced receipts")
     };
     let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
-    ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+    Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_1);
             assert!(function_call_action.deposit.is_zero());
         }
     );
     let [r1, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let refunds = assert_receipts!(group, "near_1" => r1 @ "near_2",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::CreateAccount(CreateAccountAction{}), {},
         a1, Action::Transfer(TransferAction{deposit}), {
             assert_eq!(*deposit, Balance::from_near(10));
@@ -742,7 +690,7 @@ fn test_create_account_with_transfer_and_full_key() {
     );
 
     // For gas price difference
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 }
 
 #[test]
@@ -814,14 +762,8 @@ fn test_account_factory() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -834,9 +776,9 @@ fn test_account_factory() {
     let [r0] = receipts else { panic!("Incorrect number of produced receipts") };
 
     let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_1);
             assert!(function_call_action.deposit.is_zero());
@@ -844,17 +786,18 @@ fn test_account_factory() {
     );
     let [r1, r2, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
     // For gas price difference
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let data_id;
     let receipts = &*assert_receipts!(group, "near_1" => r1 @ "near_2",
-        ReceiptEnum::Action(ActionReceipt{actions, output_data_receivers, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, output_data_receivers, ..}),
+        Some(action_receipt),
         {
+            let output_data_receivers = action_receipt.output_data_receivers();
             assert_eq!(output_data_receivers.len(), 1);
             data_id = output_data_receivers[0].data_id;
             assert_eq!(output_data_receivers[0].receiver_id, "near_2");
         },
-        actions,
+        action_receipt.actions(),
         a0, Action::CreateAccount(CreateAccountAction{}), {},
         a1, Action::Transfer(TransferAction{deposit}), {
             assert_eq!(*deposit, TESTING_INIT_BALANCE.checked_div(2).unwrap());
@@ -878,14 +821,15 @@ fn test_account_factory() {
     );
     let [r3, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
     // For gas price difference
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let receipts = &*assert_receipts!(group, "near_1" => r2 @ "near_2",
-        ReceiptEnum::Action(ActionReceipt{actions, input_data_ids, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, input_data_ids, ..}),
+        Some(action_receipt),
         {
+            let input_data_ids = action_receipt.input_data_ids();
             assert_eq!(input_data_ids, &[data_id]);
         },
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_2);
             assert!(function_call_action.deposit.is_zero());
@@ -893,30 +837,30 @@ fn test_account_factory() {
     );
     let [r4, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
     // For gas price difference
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let receipts = &*assert_receipts!(group, "near_2" => r3 @ "near_0",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_3);
             assert!(function_call_action.deposit.is_zero());
         }
     );
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 
     let receipts = &*assert_receipts!(group, "near_2" => r4 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0,
         Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_3);
             assert!(function_call_action.deposit.is_zero());
         }
     );
-    assert_eq!(receipts, [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 }
 
 #[test]
@@ -977,14 +921,8 @@ fn test_create_account_add_key_call_delete_key_delete_account() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -997,9 +935,9 @@ fn test_create_account_add_key_call_delete_key_delete_account() {
         panic!("Incorrect number of produced receipts")
     };
     let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_1);
             assert!(function_call_action.deposit.is_zero());
@@ -1008,12 +946,12 @@ fn test_create_account_add_key_call_delete_key_delete_account() {
     let [r1, refunds @ ..] = &receipts else { panic!("must have outgoing receipt") };
 
     // For gas price difference
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let receipts = &*assert_receipts!(group, "near_1" => r1 @ "near_3",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::CreateAccount(CreateAccountAction{}), {},
         a1, Action::Transfer(TransferAction{deposit}), {
             assert_eq!(*deposit, TESTING_INIT_BALANCE.checked_div(2).unwrap());
@@ -1040,19 +978,19 @@ fn test_create_account_add_key_call_delete_key_delete_account() {
 
     let [r2, r3, refunds @ ..] = &receipts else { panic!("must have 2 outgoing receipts") };
     // For gas price difference
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let receipts = &*assert_receipts!(group, "near_3" => r2 @ "near_0",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_3);
             assert!(function_call_action.deposit.is_zero());
         }
     );
     // For gas price difference
-    assert_eq!(receipts[..], [], "refund should have been avoided");
+    group.assert_gas_refunds(&receipts[..]);
 
     // last receipt is refund for deleted account balance, going to near_2
     assert_refund!(group, r3 @ "near_2");
@@ -1087,14 +1025,8 @@ fn test_transfer_64len_hex() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -1107,27 +1039,27 @@ fn test_transfer_64len_hex() {
         panic!("Incorrect number of produced receipts")
     };
     let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_1);
             assert!(function_call_action.deposit.is_zero());
         }
     );
     let [r1, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let refunds = assert_receipts!(group, "near_1" => r1 @ account_id.as_str(),
-    ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+    Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::Transfer(TransferAction{deposit}), {
         assert_eq!(*deposit, TESTING_INIT_BALANCE.checked_div(2).unwrap());
        }
     );
 
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 }
 
 #[test]
@@ -1162,14 +1094,8 @@ fn test_create_transfer_64len_hex_fail() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
-            deposit: Balance::ZERO,
-        }))],
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -1182,9 +1108,9 @@ fn test_create_transfer_64len_hex_fail() {
         panic!("Incorrect number of produced receipts")
     };
     let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_1);
             assert!(function_call_action.deposit.is_zero());
@@ -1194,12 +1120,12 @@ fn test_create_transfer_64len_hex_fail() {
     println!("receipts: {:?}", receipts);
 
     let [r1, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 
     let receipts = &*assert_receipts!(group, "near_1" => r1 @ account_id.as_str(),
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::CreateAccount(CreateAccountAction{}), {},
         a1, Action::Transfer(TransferAction{deposit}), {
             assert_eq!(*deposit, TESTING_INIT_BALANCE.checked_div(2).unwrap());
@@ -1212,7 +1138,7 @@ fn test_create_transfer_64len_hex_fail() {
     assert_refund!(group, deposit_refund @ "near_1");
 
     // For gas price difference
-    assert_eq!(refunds, [], "refund should have been avoided");
+    group.assert_gas_refunds(&refunds[..]);
 }
 
 // redirect the balance refund using `promise_refund_to`
@@ -1254,14 +1180,13 @@ fn test_refund_to() {
         signer_sender.get_account_id(),
         signer_receiver.get_account_id(),
         &signer_sender,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "call_promise".to_string(),
-            args: serde_json::to_vec(&data).unwrap(),
-            gas: GAS_1,
+        vec![Action::function_call_with_deposit(
+            "call_promise",
+            serde_json::to_vec(&data).unwrap(),
+            GAS_1,
             deposit,
-        }))],
+        )],
         CryptoHash::default(),
-        0,
     );
 
     let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
@@ -1277,33 +1202,197 @@ fn test_refund_to() {
     };
 
     let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_1);
             assert_eq!(function_call_action.deposit, deposit);
             assert_eq!(function_call_action.method_name, "call_promise");
         }
     );
-    let [r1] = &receipts else { panic!("Incorrect number of produced receipts") };
+    let [r1, refunds @ ..] = &receipts else { panic!("Incorrect number of produced receipts") };
+    group.assert_gas_refunds(&refunds[..]);
 
     let receipts = &*assert_receipts!(group, "near_1" => r1 @ "near_2",
-        ReceiptEnum::Action(ActionReceipt{actions, ..}) | ReceiptEnum::ActionV2(ActionReceiptV2{actions, ..}),
+        Some(action_receipt),
         {},
-        actions,
+        action_receipt.actions(),
         a0, Action::FunctionCall(function_call_action), {
             assert_eq!(function_call_action.gas, GAS_2);
             assert_eq!(function_call_action.deposit, deposit);
             assert_eq!(function_call_action.method_name, "non_existing_function");
         }
     );
-    let [deposit_refund] = &receipts else { panic!("Incorrect number of produced receipts") };
+    // The redirected deposit refund (to `near_3`) is emitted first; any trailing receipt is the
+    // gas refund for executing this receipt.
+    let [deposit_refund, refunds @ ..] = &receipts else {
+        panic!("Incorrect number of produced receipts")
+    };
+    group.assert_gas_refunds(&refunds[..]);
 
     // This is the redirected refund
-    if ProtocolFeature::DeterministicAccountIds.enabled(PROTOCOL_VERSION) {
-        assert_refund!(group, deposit_refund @ "near_3");
-    } else {
-        assert_refund!(group, deposit_refund @ "near_1");
+    assert_refund!(group, deposit_refund @ "near_3");
+}
+
+#[test]
+fn test_create_account_add_gas_key_full_access() {
+    let group = RuntimeGroup::new(3, 2, near_test_contracts::rs_contract());
+    let signer_sender = group.signers[0].clone();
+    let signer_receiver = group.signers[1].clone();
+    let signer_new_account = group.signers[2].clone();
+
+    let data = serde_json::json!([
+        {"batch_create": {
+            "account_id": "near_2",
+        }, "id": 0 },
+        {"action_create_account": {
+            "promise_index": 0,
+        }, "id": 0 },
+        {"action_transfer": {
+            "promise_index": 0,
+            "amount": "10000000000000000000000000",
+        }, "id": 0 },
+        {"action_add_gas_key_with_full_access": {
+            "promise_index": 0,
+            "public_key": to_base64(&borsh::to_vec(&signer_new_account.public_key()).unwrap()),
+            "num_nonces": 4,
+        }, "id": 0 }
+    ]);
+
+    let signed_transaction = SignedTransaction::from_actions(
+        1,
+        signer_sender.get_account_id(),
+        signer_receiver.get_account_id(),
+        &signer_sender,
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
+        CryptoHash::default(),
+    );
+
+    let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
+    for h in handles {
+        h.join().unwrap();
     }
+
+    use near_primitives::transaction::*;
+    let [r0] = &*assert_receipts!(group, signed_transaction) else {
+        panic!("incorrect number of produced receipts")
+    };
+    let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
+        Some(action_receipt),
+        {},
+        action_receipt.actions(),
+        a0, Action::FunctionCall(function_call_action), {
+            assert_eq!(function_call_action.gas, GAS_1);
+            assert!(function_call_action.deposit.is_zero());
+        }
+    );
+    let [r1, ..] = &receipts else { panic!("incorrect number of produced receipts") };
+
+    assert_receipts!(group, "near_1" => r1 @ "near_2",
+        Some(action_receipt),
+        {},
+        action_receipt.actions(),
+        _a0, Action::CreateAccount(CreateAccountAction{}), {},
+        _a1, Action::Transfer(TransferAction{deposit}), {
+            assert_eq!(*deposit, Balance::from_near(10));
+        },
+        a2, Action::AddKey(add_key_action), {
+            assert_eq!(add_key_action.public_key, signer_new_account.public_key());
+            assert_eq!(add_key_action.access_key.nonce, 0);
+            assert_eq!(
+                add_key_action.access_key.permission,
+                AccessKeyPermission::GasKeyFullAccess(GasKeyInfo {
+                    balance: Balance::ZERO,
+                    num_nonces: 4,
+                })
+            );
+        }
+    );
+}
+
+#[test]
+fn test_create_account_add_gas_key_function_call() {
+    let group = RuntimeGroup::new(3, 2, near_test_contracts::rs_contract());
+    let signer_sender = group.signers[0].clone();
+    let signer_receiver = group.signers[1].clone();
+    let signer_new_account = group.signers[2].clone();
+
+    let data = serde_json::json!([
+        {"batch_create": {
+            "account_id": "near_2",
+        }, "id": 0 },
+        {"action_create_account": {
+            "promise_index": 0,
+        }, "id": 0 },
+        {"action_transfer": {
+            "promise_index": 0,
+            "amount": "10000000000000000000000000",
+        }, "id": 0 },
+        {"action_add_gas_key_with_function_call": {
+            "promise_index": 0,
+            "public_key": to_base64(&borsh::to_vec(&signer_new_account.public_key()).unwrap()),
+            "num_nonces": 8,
+            "allowance": "0",
+            "receiver_id": "near_1",
+            "method_names": "method1,method2",
+        }, "id": 0 }
+    ]);
+
+    let signed_transaction = SignedTransaction::from_actions(
+        1,
+        signer_sender.get_account_id(),
+        signer_receiver.get_account_id(),
+        &signer_sender,
+        vec![Action::function_call("call_promise", serde_json::to_vec(&data).unwrap(), GAS_1)],
+        CryptoHash::default(),
+    );
+
+    let handles = RuntimeGroup::start_runtimes(group.clone(), vec![signed_transaction.clone()]);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    use near_primitives::transaction::*;
+    let [r0] = &*assert_receipts!(group, signed_transaction) else {
+        panic!("incorrect number of produced receipts")
+    };
+    let receipts = &*assert_receipts!(group, "near_0" => r0 @ "near_1",
+        Some(action_receipt),
+        {},
+        action_receipt.actions(),
+        a0, Action::FunctionCall(function_call_action), {
+            assert_eq!(function_call_action.gas, GAS_1);
+            assert!(function_call_action.deposit.is_zero());
+        }
+    );
+    let [r1, ..] = &receipts else { panic!("incorrect number of produced receipts") };
+
+    assert_receipts!(group, "near_1" => r1 @ "near_2",
+        Some(action_receipt),
+        {},
+        action_receipt.actions(),
+        _a0, Action::CreateAccount(CreateAccountAction{}), {},
+        _a1, Action::Transfer(TransferAction{deposit}), {
+            assert_eq!(*deposit, Balance::from_near(10));
+        },
+        a2, Action::AddKey(add_key_action), {
+            assert_eq!(add_key_action.public_key, signer_new_account.public_key());
+            assert_eq!(add_key_action.access_key.nonce, 0);
+            assert_eq!(
+                add_key_action.access_key.permission,
+                AccessKeyPermission::GasKeyFunctionCall(
+                    GasKeyInfo {
+                        balance: Balance::ZERO,
+                        num_nonces: 8,
+                    },
+                    FunctionCallPermission {
+                        allowance: None,
+                        receiver_id: "near_1".to_string(),
+                        method_names: vec!["method1".to_string(), "method2".to_string()],
+                    }
+                )
+            );
+        }
+    );
 }

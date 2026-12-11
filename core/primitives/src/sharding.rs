@@ -3,19 +3,18 @@ use crate::congestion_info::CongestionInfo;
 use crate::hash::{CryptoHash, hash};
 use crate::merkle::{MerklePath, combine_hash, merklize, verify_path};
 use crate::receipt::Receipt;
-use crate::transaction::SignedTransaction;
+use crate::transaction::TransactionEnvelope;
 #[cfg(feature = "solomon")]
-use crate::transaction::ValidatedTransaction;
+use crate::transaction::ValidatedTransactionEnvelope;
 use crate::types::validator_stake::{ValidatorStake, ValidatorStakeIter, ValidatorStakeV1};
-use crate::types::{Balance, BlockHeight, Gas, MerkleHash, ShardId, StateRoot};
+use crate::types::{Balance, BlockHeight, EpochId, Gas, MerkleHash, ShardId, StateRoot};
 use crate::validator_signer::{EmptyValidatorSigner, ValidatorSigner};
 use crate::version::ProtocolVersion;
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_crypto::Signature;
 use near_fmt::AbbrBytes;
-use near_primitives_core::version::{PROTOCOL_VERSION, ProtocolFeature};
+use near_primitives_core::version::ProtocolFeature;
 use near_schema_checker_lib::ProtocolSchema;
-use shard_chunk_header_inner::ShardChunkHeaderInnerV4;
 use std::cmp::Ordering;
 use std::sync::Arc;
 use tracing::debug_span;
@@ -248,8 +247,13 @@ pub struct ShardChunkHeaderV3 {
 }
 
 impl ShardChunkHeaderV3 {
-    pub fn new_dummy(height: BlockHeight, shard_id: ShardId, prev_block_hash: CryptoHash) -> Self {
-        if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
+    pub fn new_dummy(
+        height: BlockHeight,
+        shard_id: ShardId,
+        prev_block_hash: CryptoHash,
+        protocol_version: ProtocolVersion,
+    ) -> Self {
+        if ProtocolFeature::Spice.enabled(protocol_version) {
             Self::new_for_spice(
                 prev_block_hash,
                 Default::default(),
@@ -279,7 +283,6 @@ impl ShardChunkHeaderV3 {
                 BandwidthRequests::empty(),
                 None,
                 &EmptyValidatorSigner::default().into(),
-                PROTOCOL_VERSION,
             )
         }
     }
@@ -313,46 +316,25 @@ impl ShardChunkHeaderV3 {
         bandwidth_requests: BandwidthRequests,
         proposed_split: Option<TrieSplit>,
         signer: &ValidatorSigner,
-        protocol_version: ProtocolVersion,
     ) -> Self {
-        let inner = if ProtocolFeature::DynamicResharding.enabled(protocol_version) {
-            ShardChunkHeaderInner::V5(ShardChunkHeaderInnerV5 {
-                prev_block_hash,
-                prev_state_root,
-                prev_outcome_root,
-                encoded_merkle_root,
-                encoded_length,
-                height_created,
-                shard_id,
-                prev_gas_used,
-                gas_limit,
-                prev_balance_burnt,
-                prev_outgoing_receipts_root,
-                tx_root,
-                prev_validator_proposals,
-                congestion_info,
-                bandwidth_requests,
-                proposed_split,
-            })
-        } else {
-            ShardChunkHeaderInner::V4(ShardChunkHeaderInnerV4 {
-                prev_block_hash,
-                prev_state_root,
-                prev_outcome_root,
-                encoded_merkle_root,
-                encoded_length,
-                height_created,
-                shard_id,
-                prev_gas_used,
-                gas_limit,
-                prev_balance_burnt,
-                prev_outgoing_receipts_root,
-                tx_root,
-                prev_validator_proposals,
-                congestion_info,
-                bandwidth_requests,
-            })
-        };
+        let inner = ShardChunkHeaderInner::V5(ShardChunkHeaderInnerV5 {
+            prev_block_hash,
+            prev_state_root,
+            prev_outcome_root,
+            encoded_merkle_root,
+            encoded_length,
+            height_created,
+            shard_id,
+            prev_gas_used,
+            gas_limit,
+            prev_balance_burnt,
+            prev_outgoing_receipts_root,
+            tx_root,
+            prev_validator_proposals,
+            congestion_info,
+            bandwidth_requests,
+            proposed_split,
+        });
         Self::from_inner(inner, signer)
     }
 
@@ -395,8 +377,13 @@ pub enum ShardChunkHeader {
 }
 
 impl ShardChunkHeader {
-    pub fn new_dummy(height: BlockHeight, shard_id: ShardId, prev_block_hash: CryptoHash) -> Self {
-        Self::V3(ShardChunkHeaderV3::new_dummy(height, shard_id, prev_block_hash))
+    pub fn new_dummy(
+        height: BlockHeight,
+        shard_id: ShardId,
+        prev_block_hash: CryptoHash,
+        protocol_version: ProtocolVersion,
+    ) -> Self {
+        Self::V3(ShardChunkHeaderV3::new_dummy(height, shard_id, prev_block_hash, protocol_version))
     }
 
     #[inline]
@@ -462,7 +449,7 @@ impl ShardChunkHeader {
     }
 
     #[inline]
-    pub fn prev_validator_proposals(&self) -> ValidatorStakeIter {
+    pub fn prev_validator_proposals(&self) -> ValidatorStakeIter<'_> {
         match self {
             Self::V1(header) => ValidatorStakeIter::v1(&header.inner.prev_validator_proposals),
             Self::V2(header) => ValidatorStakeIter::v1(&header.inner.prev_validator_proposals),
@@ -615,7 +602,7 @@ impl ShardChunkHeader {
                 ShardChunkHeaderInner::V2(_) => false,
                 ShardChunkHeaderInner::V3(_) => false,
                 ShardChunkHeaderInner::V4(_) => true,
-                ShardChunkHeaderInner::V5(_) => ProtocolFeature::DynamicResharding.enabled(version),
+                ShardChunkHeaderInner::V5(_) => true,
                 ShardChunkHeaderInner::V6(_) => ProtocolFeature::Spice.enabled(version),
             },
         };
@@ -780,6 +767,7 @@ impl ShardChunkHeaderV1 {
 pub enum PartialEncodedChunk {
     V1(PartialEncodedChunkV1) = 0,
     V2(PartialEncodedChunkV2) = 1,
+    V3(PartialEncodedChunkV3) = 2,
 }
 
 impl PartialEncodedChunk {
@@ -806,6 +794,13 @@ impl PartialEncodedChunk {
             Self::V2(PartialEncodedChunkV2 { header: _, parts, prev_outgoing_receipts }) => {
                 (parts.into_iter(), prev_outgoing_receipts.into_iter())
             }
+            Self::V3(PartialEncodedChunkV3 {
+                header: _,
+                parts,
+                prev_outgoing_receipts,
+                prev_prev_block_hash: _,
+                epoch_id: _,
+            }) => (parts.into_iter(), prev_outgoing_receipts.into_iter()),
         }
     }
 
@@ -813,6 +808,7 @@ impl PartialEncodedChunk {
         match self {
             Self::V1(chunk) => ShardChunkHeader::V1(chunk.header.clone()),
             Self::V2(chunk) => chunk.header.clone(),
+            Self::V3(chunk) => chunk.header.clone(),
         }
     }
 
@@ -820,6 +816,7 @@ impl PartialEncodedChunk {
         match self {
             Self::V1(chunk) => &chunk.header.hash,
             Self::V2(chunk) => chunk.header.chunk_hash(),
+            Self::V3(chunk) => chunk.header.chunk_hash(),
         }
     }
 
@@ -827,6 +824,7 @@ impl PartialEncodedChunk {
         match self {
             Self::V1(chunk) => chunk.header.height_included,
             Self::V2(chunk) => chunk.header.height_included(),
+            Self::V3(chunk) => chunk.header.height_included(),
         }
     }
 
@@ -835,6 +833,7 @@ impl PartialEncodedChunk {
         match self {
             Self::V1(chunk) => &chunk.parts,
             Self::V2(chunk) => &chunk.parts,
+            Self::V3(chunk) => &chunk.parts,
         }
     }
 
@@ -843,6 +842,7 @@ impl PartialEncodedChunk {
         match self {
             Self::V1(chunk) => &chunk.prev_outgoing_receipts,
             Self::V2(chunk) => &chunk.prev_outgoing_receipts,
+            Self::V3(chunk) => &chunk.prev_outgoing_receipts,
         }
     }
 
@@ -851,6 +851,7 @@ impl PartialEncodedChunk {
         match &self {
             PartialEncodedChunk::V1(chunk) => &chunk.header.inner.prev_block_hash,
             PartialEncodedChunk::V2(chunk) => chunk.header.prev_block_hash(),
+            PartialEncodedChunk::V3(chunk) => chunk.header.prev_block_hash(),
         }
     }
 
@@ -858,12 +859,32 @@ impl PartialEncodedChunk {
         match self {
             Self::V1(chunk) => chunk.header.inner.height_created,
             Self::V2(chunk) => chunk.header.height_created(),
+            Self::V3(chunk) => chunk.header.height_created(),
         }
     }
     pub fn shard_id(&self) -> ShardId {
         match self {
             Self::V1(chunk) => chunk.header.inner.shard_id,
             Self::V2(chunk) => chunk.header.shard_id(),
+            Self::V3(chunk) => chunk.header.shard_id(),
+        }
+    }
+
+    /// Attacker-controlled: callers must cross-check it against the anchor implied by
+    /// the parent block before trusting the producer it resolves.
+    pub fn prev_prev_block_hash(&self) -> Option<&CryptoHash> {
+        match self {
+            Self::V1(_) | Self::V2(_) => None,
+            Self::V3(chunk) => Some(&chunk.prev_prev_block_hash),
+        }
+    }
+
+    /// Attacker-controlled: callers must cross-check it against the epoch implied by
+    /// the parent block before trusting the producer it resolves.
+    pub fn epoch_id(&self) -> Option<&EpochId> {
+        match self {
+            Self::V1(_) | Self::V2(_) => None,
+            Self::V3(chunk) => Some(&chunk.epoch_id),
         }
     }
 
@@ -881,6 +902,13 @@ impl PartialEncodedChunk {
                 parts: Vec::new(),
                 prev_outgoing_receipts: chunk.prev_outgoing_receipts.clone(),
             }),
+            Self::V3(chunk) => Self::V3(PartialEncodedChunkV3 {
+                header: chunk.header.clone(),
+                parts: Vec::new(),
+                prev_outgoing_receipts: chunk.prev_outgoing_receipts.clone(),
+                prev_prev_block_hash: chunk.prev_prev_block_hash,
+                epoch_id: chunk.epoch_id,
+            }),
         }
     }
 }
@@ -892,6 +920,20 @@ pub struct PartialEncodedChunkV2 {
     pub prev_outgoing_receipts: Vec<ReceiptProof>,
 }
 
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+pub struct PartialEncodedChunkV3 {
+    pub header: ShardChunkHeader,
+    pub parts: Vec<PartialEncodedChunkPart>,
+    pub prev_outgoing_receipts: Vec<ReceiptProof>,
+    /// Grandparent anchor (`parent.prev_hash()`); `CryptoHash::default()` when there is no
+    /// real grandparent (parent is genesis).
+    pub prev_prev_block_hash: CryptoHash,
+    /// The chunk's own epoch id. Attacker-controlled; a forged value can resolve a real
+    /// producer, so it is only safe after
+    /// the parent/anchor cross-check in `resolve_and_verify_anchored_producer`.
+    pub epoch_id: EpochId,
+}
+
 impl From<PartialEncodedChunk> for PartialEncodedChunkV2 {
     fn from(pec: PartialEncodedChunk) -> Self {
         match pec {
@@ -901,6 +943,11 @@ impl From<PartialEncodedChunk> for PartialEncodedChunkV2 {
                 prev_outgoing_receipts: chunk.prev_outgoing_receipts,
             },
             PartialEncodedChunk::V2(chunk) => chunk,
+            PartialEncodedChunk::V3(chunk) => PartialEncodedChunkV2 {
+                header: chunk.header,
+                parts: chunk.parts,
+                prev_outgoing_receipts: chunk.prev_outgoing_receipts,
+            },
         }
     }
 }
@@ -917,19 +964,28 @@ pub struct PartialEncodedChunkWithArcReceipts {
     pub header: ShardChunkHeader,
     pub parts: Vec<PartialEncodedChunkPart>,
     pub prev_outgoing_receipts: Vec<Arc<ReceiptProof>>,
+    pub prev_prev_block_hash: Option<CryptoHash>,
+    pub epoch_id: Option<EpochId>,
 }
 
 impl From<PartialEncodedChunkWithArcReceipts> for PartialEncodedChunk {
     fn from(pec: PartialEncodedChunkWithArcReceipts) -> Self {
-        Self::V2(PartialEncodedChunkV2 {
-            header: pec.header,
-            parts: pec.parts,
-            prev_outgoing_receipts: pec
-                .prev_outgoing_receipts
-                .into_iter()
-                .map(|r| ReceiptProof::clone(&r))
-                .collect(),
-        })
+        let prev_outgoing_receipts =
+            pec.prev_outgoing_receipts.into_iter().map(|r| ReceiptProof::clone(&r)).collect();
+        match (pec.prev_prev_block_hash, pec.epoch_id) {
+            (Some(prev_prev_block_hash), Some(epoch_id)) => Self::V3(PartialEncodedChunkV3 {
+                header: pec.header,
+                parts: pec.parts,
+                prev_outgoing_receipts,
+                prev_prev_block_hash,
+                epoch_id,
+            }),
+            _ => Self::V2(PartialEncodedChunkV2 {
+                header: pec.header,
+                parts: pec.parts,
+                prev_outgoing_receipts,
+            }),
+        }
     }
 }
 
@@ -1007,7 +1063,7 @@ impl std::fmt::Debug for PartialEncodedChunkPart {
 pub struct ShardChunkV1 {
     pub chunk_hash: ChunkHash,
     pub header: ShardChunkHeaderV1,
-    pub transactions: Vec<SignedTransaction>,
+    pub transactions: Vec<TransactionEnvelope>,
     pub prev_outgoing_receipts: Vec<Receipt>,
 }
 
@@ -1015,13 +1071,14 @@ pub struct ShardChunkV1 {
 pub struct ShardChunkV2 {
     pub chunk_hash: ChunkHash,
     pub header: ShardChunkHeader,
-    pub transactions: Vec<SignedTransaction>,
+    pub transactions: Vec<TransactionEnvelope>,
     pub prev_outgoing_receipts: Vec<Receipt>,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
+#[allow(clippy::large_enum_variant)]
 pub enum ShardChunk {
     V1(ShardChunkV1) = 0,
     V2(ShardChunkV2) = 1,
@@ -1030,7 +1087,7 @@ pub enum ShardChunk {
 impl ShardChunk {
     pub fn new(
         header: ShardChunkHeader,
-        transactions: Vec<SignedTransaction>,
+        transactions: Vec<TransactionEnvelope>,
         prev_outgoing_receipts: Vec<Receipt>,
     ) -> Self {
         ShardChunk::V2(ShardChunkV2 {
@@ -1142,14 +1199,14 @@ impl ShardChunk {
     }
 
     #[inline]
-    pub fn to_transactions(&self) -> &[SignedTransaction] {
+    pub fn to_transactions(&self) -> &[TransactionEnvelope] {
         match self {
             Self::V1(chunk) => &chunk.transactions,
             Self::V2(chunk) => &chunk.transactions,
         }
     }
 
-    pub fn into_transactions(self) -> Vec<SignedTransaction> {
+    pub fn into_transactions(self) -> Vec<TransactionEnvelope> {
         match self {
             Self::V1(chunk) => chunk.transactions,
             Self::V2(chunk) => chunk.transactions,
@@ -1226,7 +1283,7 @@ impl EncodedShardChunkBody {
 pub struct ReceiptList<'a>(pub ShardId, pub &'a [Receipt]);
 
 #[derive(BorshSerialize, BorshDeserialize, ProtocolSchema)]
-pub struct TransactionReceipt(pub Vec<SignedTransaction>, pub Vec<Receipt>);
+pub struct TransactionReceipt(pub Vec<TransactionEnvelope>, pub Vec<Receipt>);
 
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq, ProtocolSchema)]
 pub struct EncodedShardChunkV1 {
@@ -1243,6 +1300,7 @@ pub struct EncodedShardChunkV2 {
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq, ProtocolSchema)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
+#[allow(clippy::large_enum_variant)]
 pub enum EncodedShardChunk {
     V1(EncodedShardChunkV1) = 0,
     V2(EncodedShardChunkV2) = 1,
@@ -1277,6 +1335,14 @@ impl EncodedShardChunk {
         match self {
             Self::V1(chunk) => chunk.header.inner.shard_id,
             Self::V2(chunk) => chunk.header.shard_id(),
+        }
+    }
+
+    #[inline]
+    pub fn height_created(&self) -> BlockHeight {
+        match self {
+            Self::V1(chunk) => chunk.header.inner.height_created,
+            Self::V2(chunk) => chunk.header.height_created(),
         }
     }
 
@@ -1376,13 +1442,23 @@ impl EncodedShardChunk {
         part_ords: Vec<u64>,
         prev_outgoing_receipts: Vec<Arc<ReceiptProof>>,
         merkle_paths: &[MerklePath],
+        anchor: Option<(CryptoHash, EpochId)>,
     ) -> PartialEncodedChunkWithArcReceipts {
         let parts = self.part_ords_to_parts(part_ords, merkle_paths);
         let header = match self {
             Self::V1(chunk) => ShardChunkHeader::V1(chunk.header.clone()),
             Self::V2(chunk) => chunk.header.clone(),
         };
-        PartialEncodedChunkWithArcReceipts { header, parts, prev_outgoing_receipts }
+        // The grandparent anchor and epoch id are carried only by V3, which is produced under
+        // EarlyKickout for non-spice chunks; without an anchor the message is V2.
+        let (prev_prev_block_hash, epoch_id) = anchor.unzip();
+        PartialEncodedChunkWithArcReceipts {
+            header,
+            parts,
+            prev_outgoing_receipts,
+            prev_prev_block_hash,
+            epoch_id,
+        }
     }
 
     pub fn decode_chunk(&self) -> Result<ShardChunk, std::io::Error> {
@@ -1434,7 +1510,7 @@ impl ShardChunkWithEncoding {
         gas_limit: Gas,
         prev_balance_burnt: Balance,
         prev_validator_proposals: Vec<ValidatorStake>,
-        validated_txs: Vec<ValidatedTransaction>,
+        validated_txs: Vec<ValidatedTransactionEnvelope>,
         prev_outgoing_receipts: Vec<Receipt>,
         prev_outgoing_receipts_root: CryptoHash,
         tx_root: CryptoHash,
@@ -1443,14 +1519,13 @@ impl ShardChunkWithEncoding {
         proposed_split: Option<TrieSplit>,
         signer: &ValidatorSigner,
         rs: &reed_solomon_erasure::galois_8::ReedSolomon,
-        protocol_version: ProtocolVersion,
     ) -> (ShardChunkWithEncoding, Vec<MerklePath>) {
-        let signed_txs =
-            validated_txs.into_iter().map(|validated_tx| validated_tx.into_signed_tx()).collect();
-        let transaction_receipt = TransactionReceipt(signed_txs, prev_outgoing_receipts);
+        let txs =
+            validated_txs.into_iter().map(ValidatedTransactionEnvelope::into_envelope).collect();
+        let transaction_receipt = TransactionReceipt(txs, prev_outgoing_receipts);
         let (parts, encoded_length) =
             crate::reed_solomon::reed_solomon_encode(rs, &transaction_receipt);
-        let TransactionReceipt(signed_txs, prev_outgoing_receipts) = transaction_receipt;
+        let TransactionReceipt(txs, prev_outgoing_receipts) = transaction_receipt;
         let content = EncodedShardChunkBody { parts };
         let (encoded_merkle_root, merkle_paths) = content.get_merkle_hash_and_paths();
 
@@ -1472,14 +1547,10 @@ impl ShardChunkWithEncoding {
             bandwidth_requests,
             proposed_split,
             signer,
-            protocol_version,
         ));
         let encoded_shard_chunk = EncodedShardChunk::V2(EncodedShardChunkV2 { header, content });
-        let shard_chunk = ShardChunk::new(
-            encoded_shard_chunk.cloned_header(),
-            signed_txs,
-            prev_outgoing_receipts,
-        );
+        let shard_chunk =
+            ShardChunk::new(encoded_shard_chunk.cloned_header(), txs, prev_outgoing_receipts);
         (Self { shard_chunk, bytes: encoded_shard_chunk }, merkle_paths)
     }
 
@@ -1488,19 +1559,19 @@ impl ShardChunkWithEncoding {
         prev_block_hash: CryptoHash,
         height: u64,
         shard_id: ShardId,
-        validated_txs: Vec<ValidatedTransaction>,
+        validated_txs: Vec<ValidatedTransactionEnvelope>,
         prev_outgoing_receipts: Vec<Receipt>,
         prev_outgoing_receipts_root: CryptoHash,
         tx_root: CryptoHash,
         signer: &ValidatorSigner,
         rs: &reed_solomon_erasure::galois_8::ReedSolomon,
     ) -> (ShardChunkWithEncoding, Vec<MerklePath>) {
-        let signed_txs =
-            validated_txs.into_iter().map(|validated_tx| validated_tx.into_signed_tx()).collect();
-        let transaction_receipt = TransactionReceipt(signed_txs, prev_outgoing_receipts);
+        let txs =
+            validated_txs.into_iter().map(ValidatedTransactionEnvelope::into_envelope).collect();
+        let transaction_receipt = TransactionReceipt(txs, prev_outgoing_receipts);
         let (parts, encoded_length) =
             crate::reed_solomon::reed_solomon_encode(rs, &transaction_receipt);
-        let TransactionReceipt(signed_txs, prev_outgoing_receipts) = transaction_receipt;
+        let TransactionReceipt(txs, prev_outgoing_receipts) = transaction_receipt;
         let content = EncodedShardChunkBody { parts };
         let (encoded_merkle_root, merkle_paths) = content.get_merkle_hash_and_paths();
 
@@ -1515,17 +1586,18 @@ impl ShardChunkWithEncoding {
             signer,
         ));
         let encoded_shard_chunk = EncodedShardChunk::V2(EncodedShardChunkV2 { header, content });
-        let shard_chunk = ShardChunk::new(
-            encoded_shard_chunk.cloned_header(),
-            signed_txs,
-            prev_outgoing_receipts,
-        );
+        let shard_chunk =
+            ShardChunk::new(encoded_shard_chunk.cloned_header(), txs, prev_outgoing_receipts);
         (Self { shard_chunk, bytes: encoded_shard_chunk }, merkle_paths)
     }
 
-    pub fn from_encoded_shard_chunk(bytes: EncodedShardChunk) -> Result<Self, std::io::Error> {
-        let shard_chunk = bytes.decode_chunk()?;
-        Ok(Self { shard_chunk, bytes })
+    pub fn from_encoded_shard_chunk(
+        bytes: EncodedShardChunk,
+    ) -> Result<Self, (std::io::Error, Box<EncodedShardChunk>)> {
+        match bytes.decode_chunk() {
+            Ok(shard_chunk) => Ok(Self { shard_chunk, bytes }),
+            Err(err) => Err((err, Box::new(bytes))),
+        }
     }
 
     pub fn to_shard_chunk(&self) -> &ShardChunk {
@@ -1545,7 +1617,7 @@ impl ShardChunkWithEncoding {
 pub struct ArcedShardChunkV1 {
     pub chunk_hash: ChunkHash,
     pub header: ShardChunkHeaderV1,
-    pub transactions: Vec<Arc<SignedTransaction>>,
+    pub transactions: Vec<Arc<TransactionEnvelope>>,
     pub prev_outgoing_receipts: Vec<Arc<Receipt>>,
 }
 
@@ -1553,7 +1625,7 @@ pub struct ArcedShardChunkV1 {
 pub struct ArcedShardChunkV2 {
     pub chunk_hash: ChunkHash,
     pub header: ShardChunkHeader,
-    pub transactions: Vec<Arc<SignedTransaction>>,
+    pub transactions: Vec<Arc<TransactionEnvelope>>,
     pub prev_outgoing_receipts: Vec<Arc<Receipt>>,
 }
 
@@ -1569,7 +1641,7 @@ pub enum ArcedShardChunk {
 }
 
 impl ArcedShardChunk {
-    pub fn to_transactions(&self) -> &[Arc<SignedTransaction>] {
+    pub fn to_transactions(&self) -> &[Arc<TransactionEnvelope>] {
         match self {
             Self::V1(chunk) => &chunk.transactions,
             Self::V2(chunk) => &chunk.transactions,
@@ -1668,13 +1740,18 @@ impl From<&ArcedShardChunk> for ShardChunk {
 #[cfg(test)]
 mod tests {
     use crate::action::{Action, TransferAction};
+    use crate::bandwidth_scheduler::BandwidthRequests;
+    use crate::congestion_info::CongestionInfo;
     use crate::receipt::{ActionReceipt, Receipt, ReceiptEnum, ReceiptV0};
+    use crate::sharding::shard_chunk_header_inner::ShardChunkHeaderInnerV4;
     use crate::sharding::{
         ArcedShardChunk, ArcedShardChunkV1, ArcedShardChunkV2, ChunkHash, ShardChunk,
-        ShardChunkHeader, ShardChunkHeaderV1, ShardChunkHeaderV2, ShardChunkHeaderV3, ShardChunkV1,
-        ShardChunkV2,
+        ShardChunkHeader, ShardChunkHeaderInner, ShardChunkHeaderV1, ShardChunkHeaderV2,
+        ShardChunkHeaderV3, ShardChunkV1, ShardChunkV2,
     };
     use crate::transaction::SignedTransaction;
+    use crate::validator_signer::EmptyValidatorSigner;
+    use crate::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION};
     use near_crypto::{KeyType, PublicKey};
     use near_primitives_core::hash::CryptoHash;
     use near_primitives_core::types::{Balance, ShardId};
@@ -1705,7 +1782,7 @@ mod tests {
         let chunk = ShardChunkV1 {
             chunk_hash,
             header,
-            transactions: vec![SignedTransaction::empty(hash)],
+            transactions: vec![SignedTransaction::empty(hash).into()],
             prev_outgoing_receipts: vec![get_receipt()],
         };
         let arced = ArcedShardChunkV1::from(chunk.clone());
@@ -1724,7 +1801,7 @@ mod tests {
         let chunk = ShardChunkV2 {
             chunk_hash: chunk_hash.clone(),
             header,
-            transactions: vec![SignedTransaction::empty(hash)],
+            transactions: vec![SignedTransaction::empty(hash).into()],
             prev_outgoing_receipts: vec![get_receipt()],
         };
         let arced = ArcedShardChunkV2::from(chunk.clone());
@@ -1733,11 +1810,16 @@ mod tests {
         let chunk = ShardChunkV2::from(&arced);
         assert_eq!(borsh::to_vec(&chunk).unwrap(), borsh::to_vec(&arced).unwrap());
 
-        let header = ShardChunkHeader::V3(ShardChunkHeaderV3::new_dummy(1, shard_id, hash));
+        let header = ShardChunkHeader::V3(ShardChunkHeaderV3::new_dummy(
+            1,
+            shard_id,
+            hash,
+            PROTOCOL_VERSION,
+        ));
         let chunk = ShardChunkV2 {
             chunk_hash,
             header,
-            transactions: vec![SignedTransaction::empty(hash)],
+            transactions: vec![SignedTransaction::empty(hash).into()],
             prev_outgoing_receipts: vec![get_receipt()],
         };
         let arced = ArcedShardChunkV2::from(chunk.clone());
@@ -1751,13 +1833,58 @@ mod tests {
     fn arced_shard_chunk_is_valid() {
         let shard_id = ShardId::new(3);
         let hash = CryptoHash([1; 32]);
-        let header = ShardChunkHeader::new_dummy(1, shard_id, hash);
-        let chunk =
-            ShardChunk::new(header, vec![SignedTransaction::empty(hash)], vec![get_receipt()]);
+        let header = ShardChunkHeader::new_dummy(1, shard_id, hash, PROTOCOL_VERSION);
+        let chunk = ShardChunk::new(
+            header,
+            vec![SignedTransaction::empty(hash).into()],
+            vec![get_receipt()],
+        );
         let arced = ArcedShardChunk::from(chunk.clone());
         assert_eq!(borsh::to_vec(&chunk).unwrap(), borsh::to_vec(&arced).unwrap());
 
         let chunk = ShardChunk::from(&arced);
         assert_eq!(borsh::to_vec(&chunk).unwrap(), borsh::to_vec(&arced).unwrap());
+    }
+
+    /// Header versions the previous release accepts (V4 and V5) must stay accepted at every
+    /// protocol version both releases support, or the binaries disagree during the rollout.
+    #[test]
+    fn old_chunk_header_versions_stay_accepted() {
+        let v4 = ShardChunkHeaderV3::from_inner(
+            ShardChunkHeaderInner::V4(ShardChunkHeaderInnerV4 {
+                prev_block_hash: Default::default(),
+                prev_state_root: Default::default(),
+                prev_outcome_root: Default::default(),
+                encoded_merkle_root: Default::default(),
+                encoded_length: Default::default(),
+                height_created: Default::default(),
+                shard_id: ShardId::new(0),
+                prev_gas_used: Default::default(),
+                gas_limit: Default::default(),
+                prev_balance_burnt: Default::default(),
+                prev_outgoing_receipts_root: Default::default(),
+                tx_root: Default::default(),
+                prev_validator_proposals: Default::default(),
+                congestion_info: CongestionInfo::default(),
+                bandwidth_requests: BandwidthRequests::empty(),
+            }),
+            &EmptyValidatorSigner::default().into(),
+        );
+        let v5 = ShardChunkHeaderV3::new_dummy(
+            1,
+            ShardId::new(0),
+            CryptoHash::default(),
+            MIN_SUPPORTED_PROTOCOL_VERSION,
+        );
+        assert!(matches!(v5.inner, ShardChunkHeaderInner::V5(_)));
+
+        for header in [v4, v5].map(ShardChunkHeader::V3) {
+            for version in MIN_SUPPORTED_PROTOCOL_VERSION..=PROTOCOL_VERSION {
+                assert!(
+                    header.validate_version(version).is_ok(),
+                    "{header:?} rejected at {version}"
+                );
+            }
+        }
     }
 }

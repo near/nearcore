@@ -1,6 +1,3 @@
-use std::collections::{HashMap, HashSet};
-use std::time::Instant;
-
 use crate::metrics;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::{
@@ -8,6 +5,8 @@ use near_primitives::sharding::{
 };
 use near_primitives::types::{BlockHeight, BlockHeightDelta, ShardId};
 use std::collections::hash_map::Entry::Occupied;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 use time::ext::InstantExt;
 
 // This file implements EncodedChunksCache, which provides three main functionalities:
@@ -26,10 +25,6 @@ use time::ext::InstantExt;
 //    will only include chunks in the block for which it has received the part it owns.
 //    Users of the data structure are responsible for adding chunk to this map at the right time.
 
-/// Default height horizon for chunk cache. A chunk is out of rear horizon if its
-/// height + DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON < largest_seen_height.
-pub const DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON: BlockHeightDelta = 128;
-
 /// A chunk is out of front horizon if its height > largest_seen_height + MAX_HEIGHTS_AHEAD
 const MAX_HEIGHTS_AHEAD: BlockHeightDelta = 5;
 
@@ -46,9 +41,9 @@ pub struct EncodedChunksCacheEntry {
     pub ready_for_inclusion: bool,
     /// Whether the header has been **fully** validated.
     /// Every entry added to the cache already has their header "partially" validated
-    /// by validate_chunk_header. When the previous block is accepted, they must be
+    /// by validate_chunk_header_preliminary. When the previous block is accepted, they must be
     /// validated again to make sure they are fully validated.
-    /// See comments in `validate_chunk_header` for more context on partial vs full validation
+    /// See comments in `validate_chunk_header_full` for more context on partial vs full validation
     pub header_fully_validated: bool,
 
     /// Timestamp of when this entry was created used for metrics below
@@ -59,6 +54,9 @@ pub struct EncodedChunksCacheEntry {
     pub received_all_receipts: bool,
     /// Used to check whether a metric was recorded for the time taken to make a chunk able to be reconstructed
     pub could_reconstruct: bool,
+    /// Whether decoding this chunk failed (malicious chunk producer). Poisoned
+    /// entries reject late-arriving parts and stay in cache until GC'd.
+    pub decode_failed: bool,
 }
 
 pub struct EncodedChunksCache {
@@ -95,6 +93,7 @@ impl EncodedChunksCacheEntry {
             received_all_parts: false,
             received_all_receipts: false,
             could_reconstruct: false,
+            decode_failed: false,
         }
     }
 
@@ -136,6 +135,16 @@ impl EncodedChunksCache {
 
     pub fn get(&self, chunk_hash: &ChunkHash) -> Option<&EncodedChunksCacheEntry> {
         self.encoded_chunks.get(chunk_hash)
+    }
+
+    /// Mark an entry as failed, which means a malicious chunk producer signed enough bad parts to
+    /// reconstruct an invalid chunk. Further parts for this chunk are not accepted.
+    pub fn mark_decode_failed(&mut self, chunk_hash: &ChunkHash) {
+        if let Some(entry) = self.encoded_chunks.get_mut(chunk_hash) {
+            entry.decode_failed = true;
+            let previous_block_hash = *entry.header.prev_block_hash();
+            self.remove_chunk_from_incomplete_chunks(&previous_block_hash, chunk_hash);
+        }
     }
 
     /// Mark an entry as complete, which means it has all parts and receipts needed
@@ -208,11 +217,32 @@ impl EncodedChunksCache {
     }
 
     pub fn remove(&mut self, chunk_hash: &ChunkHash) -> Option<EncodedChunksCacheEntry> {
-        if let Some(entry) = self.encoded_chunks.remove(chunk_hash) {
-            self.remove_chunk_from_incomplete_chunks(entry.header.prev_block_hash(), chunk_hash);
-            Some(entry)
-        } else {
-            None
+        let entry = self.encoded_chunks.remove(chunk_hash)?;
+        self.remove_chunk_from_incomplete_chunks(entry.header.prev_block_hash(), chunk_hash);
+        self.remove_chunk_from_height_to_shard_to_chunk(
+            entry.header.height_created(),
+            entry.header.shard_id(),
+            chunk_hash,
+        );
+        Some(entry)
+    }
+
+    fn remove_chunk_from_height_to_shard_to_chunk(
+        &mut self,
+        height: BlockHeight,
+        shard_id: ShardId,
+        chunk_hash: &ChunkHash,
+    ) {
+        let Occupied(mut height_entry) = self.height_to_shard_to_chunk.entry(height) else {
+            return;
+        };
+        let shard_to_chunk = height_entry.get_mut();
+        if shard_to_chunk.get(&shard_id) != Some(chunk_hash) {
+            return;
+        }
+        shard_to_chunk.remove(&shard_id);
+        if shard_to_chunk.is_empty() {
+            height_entry.remove();
         }
     }
 
@@ -256,12 +286,12 @@ impl EncodedChunksCache {
     }
 
     pub fn height_within_front_horizon(&self, height: BlockHeight) -> bool {
-        height >= self.largest_seen_height && height <= self.largest_seen_height + MAX_HEIGHTS_AHEAD
+        height >= self.largest_seen_height && height - self.largest_seen_height <= MAX_HEIGHTS_AHEAD
     }
 
     pub fn height_within_rear_horizon(&self, height: BlockHeight) -> bool {
-        height + self.height_horizon >= self.largest_seen_height
-            && height <= self.largest_seen_height
+        height <= self.largest_seen_height
+            && self.largest_seen_height - height <= self.height_horizon
     }
 
     pub fn height_within_horizon(&self, height: BlockHeight) -> bool {
@@ -288,7 +318,6 @@ impl EncodedChunksCache {
         entry.merge_in_partial_encoded_chunk(parts, receipts)
     }
 
-    /// Remove a chunk from the cache if it is outside of horizon
     pub fn remove_from_cache_if_outside_horizon(&mut self, chunk_hash: &ChunkHash) {
         if let Some(entry) = self.encoded_chunks.get(chunk_hash) {
             let height = entry.header.height_created();
@@ -335,18 +364,17 @@ impl EncodedChunksCache {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
-
-    use super::DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON;
+    use super::MAX_HEIGHTS_AHEAD;
+    use crate::chunk_cache::EncodedChunksCache;
+    use crate::shards_manager_actor::ChunkRequestInfo;
+    use near_chain_configs::default_chunks_cache_height_horizon;
     use near_crypto::KeyType;
     use near_primitives::hash::CryptoHash;
     use near_primitives::sharding::{ShardChunkHeader, ShardChunkHeaderV2};
     use near_primitives::types::Balance;
     use near_primitives::types::{Gas, ShardId};
     use near_primitives::validator_signer::InMemoryValidatorSigner;
-
-    use crate::chunk_cache::EncodedChunksCache;
-    use crate::shards_manager_actor::ChunkRequestInfo;
+    use std::collections::{HashMap, HashSet};
 
     fn create_chunk_header(height: u64, shard_id: ShardId) -> ShardChunkHeader {
         let signer =
@@ -371,7 +399,7 @@ mod tests {
 
     #[test]
     fn test_incomplete_chunks() {
-        let mut cache = EncodedChunksCache::new(DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON);
+        let mut cache = EncodedChunksCache::new(default_chunks_cache_height_horizon());
         let header0 = create_chunk_header(1, ShardId::new(0));
         let header1 = create_chunk_header(1, ShardId::new(1));
         cache.get_or_insert_from_header(&header0);
@@ -394,8 +422,41 @@ mod tests {
     }
 
     #[test]
+    fn test_height_within_horizon_no_overflow() {
+        let horizon = default_chunks_cache_height_horizon();
+        let mut cache = EncodedChunksCache::new(horizon);
+
+        // Normal range: largest_seen_height well above the rear horizon.
+        let lsh = horizon * 128 + 1;
+        cache.largest_seen_height = lsh;
+        assert!(cache.height_within_horizon(lsh)); // exactly at largest_seen
+        assert!(cache.height_within_horizon(lsh + MAX_HEIGHTS_AHEAD)); // at front boundary
+        assert!(!cache.height_within_horizon(lsh + MAX_HEIGHTS_AHEAD + 1)); // just past front boundary
+        assert!(cache.height_within_horizon(lsh - horizon)); // at rear boundary
+        assert!(!cache.height_within_horizon(lsh - horizon - 1)); // just past rear boundary
+        // height=u64::MAX or 0 with normal largest_seen_height should not panic.
+        assert!(!cache.height_within_horizon(0));
+        assert!(!cache.height_within_horizon(u64::MAX));
+
+        // Edge case: largest_seen_height = 0.
+        let lsh = 0;
+        cache.largest_seen_height = lsh;
+        assert!(cache.height_within_horizon(lsh)); // exactly at largest_seen
+        assert!(cache.height_within_horizon(MAX_HEIGHTS_AHEAD)); // at front boundary
+        assert!(!cache.height_within_horizon(MAX_HEIGHTS_AHEAD + 1)); // just past front boundary
+        assert!(!cache.height_within_horizon(u64::MAX)); // should not crash
+
+        // Edge case: largest_seen_height = u64::MAX.
+        let lsh = u64::MAX;
+        cache.largest_seen_height = lsh;
+        assert!(cache.height_within_horizon(u64::MAX)); // exactly at largest_seen
+        assert!(cache.height_within_horizon(lsh - horizon)); // rear boundary
+        assert!(!cache.height_within_horizon(lsh - horizon - 1)); // just past rear boundary
+    }
+
+    #[test]
     fn test_cache_removal() {
-        let mut cache = EncodedChunksCache::new(DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON);
+        let mut cache = EncodedChunksCache::new(default_chunks_cache_height_horizon());
         let header = create_chunk_header(1, ShardId::new(0));
         cache.merge_in_partial_encoded_chunk(
             &header,

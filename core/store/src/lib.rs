@@ -1,6 +1,4 @@
-#![cfg_attr(enable_const_type_id, feature(const_type_id))]
-
-pub use crate::columns::DBCol;
+pub use crate::columns::{DBCol, GcPolicy};
 pub use crate::config::{Mode, StoreConfig};
 pub use crate::db::{
     CHUNK_TAIL_KEY, COLD_HEAD_KEY, FINAL_HEAD_KEY, FORK_TAIL_KEY, GENESIS_STATE_ROOTS_KEY,
@@ -8,19 +6,23 @@ pub use crate::db::{
     STATE_SYNC_DUMP_KEY, TAIL_KEY,
 };
 use crate::db::{DBTransaction, Database, StoreStatistics, metadata};
+#[cfg(feature = "rocksdb")]
 pub use crate::node_storage::opener::{
     StoreMigrator, StoreOpener, StoreOpenerError, checkpoint_hot_storage_and_cleanup_columns,
     clear_columns,
 };
 pub use crate::node_storage::{NodeStorage, Temperature};
 pub use crate::store::{Store, StoreUpdate};
-pub use crate::trie::update::{TrieUpdate, TrieUpdateIterator, TrieUpdateValuePtr};
+pub use crate::trie::update::{
+    ContractCompilationAdmission, RecordingBudget, TrieUpdate, TrieUpdateIterator,
+    TrieUpdateValuePtr,
+};
 pub use crate::trie::{
-    ApplyStatePartResult, KeyForStateChanges, KeyLookupMode, NibbleSlice, PartialStorage,
-    PrefetchApi, PrefetchError, RawTrieNode, RawTrieNodeWithSize, STATE_SNAPSHOT_COLUMNS,
-    ShardTries, StateSnapshot, StateSnapshotConfig, Trie, TrieAccess, TrieCache,
-    TrieCachingStorage, TrieChanges, TrieConfig, TrieDBStorage, TrieStorage, WrappedTrieChanges,
-    estimator,
+    ApplyStatePartResult, InMemoryStateSnapshotHandle, KeyForStateChanges, KeyLookupMode,
+    NibbleSlice, PartialStorage, PrefetchApi, PrefetchError, RawTrieNode, RawTrieNodeWithSize,
+    STATE_SNAPSHOT_COLUMNS, ShardTries, StateSnapshot, StateSnapshotConfig, Trie, TrieAccess,
+    TrieCache, TrieCachingStorage, TrieChanges, TrieConfig, TrieDBStorage, TrieStorage,
+    WrappedTrieChanges, estimator,
 };
 pub use crate::utils::*;
 pub use near_primitives::errors::{MissingTrieValue, MissingTrieValueContext, StorageError};
@@ -35,9 +37,11 @@ pub mod db;
 mod deserialized_column;
 pub mod flat;
 pub mod genesis;
+pub mod light_client_block;
 pub mod merkle_proof;
 pub mod metrics;
 mod node_storage;
+pub mod spice_proof_verifier;
 mod store;
 pub mod trie;
 mod utils;
@@ -53,13 +57,13 @@ mod tests {
             store_update.increment_refcount(DBCol::State, &[1; 8], &[1]);
             store_update.increment_refcount(DBCol::State, &[2; 8], &[2]);
             store_update.increment_refcount(DBCol::State, &[3; 8], &[3]);
-            store_update.commit().unwrap();
+            store_update.commit();
         }
         assert_eq!(store.get(DBCol::State, &[1; 8]).as_deref(), Some(&[1][..]));
         {
             let mut store_update = store.store_update();
             store_update.delete_all(DBCol::State);
-            store_update.commit().unwrap();
+            store_update.commit();
         }
         assert_eq!(store.get(DBCol::State, &[1; 8]), None);
     }
@@ -111,7 +115,7 @@ mod tests {
                 update.set(COLUMN, &buf, &buf);
             }
         }
-        update.commit().unwrap();
+        update.commit();
 
         fn collect<'a>(iter: crate::db::DBIterator<'a>) -> Vec<Box<[u8]>> {
             iter.map(|(key, _)| key).collect()
@@ -158,7 +162,7 @@ mod tests {
             store_update.increment_refcount(DBCol::State, &[1; 8], &[1]);
             store_update.increment_refcount(DBCol::State, &[2; 8], &[2]);
             store_update.increment_refcount(DBCol::State, &[2; 8], &[2]);
-            store_update.commit().unwrap();
+            store_update.commit();
             store.save_state_to_file(tmp.path()).unwrap();
         }
 
@@ -192,7 +196,7 @@ mod tests {
             let mut store_update = store.store_update();
             store_update.decrement_refcount(DBCol::State, &[1; 8]);
             store_update.decrement_refcount(DBCol::State, &[2; 8]);
-            store_update.commit().unwrap();
+            store_update.commit();
             assert_eq!(None, store.get(DBCol::State, &[1; 8]));
             assert_eq!(Some(&[2u8][..]), store.get(DBCol::State, &[2; 8]).as_deref());
         }

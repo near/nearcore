@@ -1,31 +1,27 @@
 use crate::accounts_data::AccountDataError;
-use crate::client::{
-    AnnounceAccountRequest, BlockHeadersRequest, BlockHeadersResponse, BlockRequest, BlockResponse,
-    EpochSyncRequestMessage, EpochSyncResponseMessage, OptimisticBlockMessage, ProcessTxRequest,
-    StateRequestHeader, StateRequestPart, StateResponse, StateResponseReceived,
-};
 use crate::concurrency::atomic_cell::AtomicCell;
-use crate::concurrency::demux;
+use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::config::PEERS_RESPONSE_MAX_PEERS;
-#[cfg(feature = "distance_vector_routing")]
-use crate::network_protocol::DistanceVector;
 use crate::network_protocol::{
-    Edge, EdgeState, OwnedAccount, PartialEdgeInfo, PeerChainInfoV2, PeerIdOrHash, PeerInfo,
-    PeersRequest, PeersResponse, RawRoutedMessage, RoutingTableUpdate,
-    SnapshotHostInfoVerificationError, SyncAccountsData, SyncSnapshotHosts, T2MessageBody,
-    TieredMessageBody,
+    Edge, EdgeState, Encoding, MAX_TRACKED_SHARDS_PER_PEER, OwnedAccount, PartialEdgeInfo,
+    PeerChainInfoV2, PeerIdOrHash, PeerInfo, PeerMessageFrames, PeerMessageHeader, PeersRequest,
+    PeersResponse, RoutingTableUpdate, SnapshotHostInfoVerificationError, SyncAccountsData,
+    SyncSnapshotHosts, T2MessageBody, TieredMessageBody, from_unix_nanos, to_unix_nanos,
 };
 use crate::peer::stream;
+use crate::peer::stream::IncomingFrame;
 use crate::peer::tracker::Tracker;
 use crate::peer_manager::connection;
-use crate::peer_manager::network_state::{NetworkState, PRUNE_EDGES_AFTER};
+use crate::peer_manager::network_state::{
+    EdgesWithSource, NetworkState, PRUNE_EDGES_AFTER, RoutedAction,
+};
 #[cfg(test)]
 use crate::peer_manager::peer_manager_actor::Event;
 use crate::peer_manager::peer_manager_actor::MAX_TIER2_PEERS;
+use crate::peer_manager::tcp_transport::TcpTransport;
 use crate::private_messages::{RegisterPeerError, SendMessage};
 use crate::rate_limits::messages_limits;
-#[cfg(feature = "distance_vector_routing")]
-use crate::routing::NetworkTopologyChange;
+use crate::recv_permit::RecvMessagePermit;
 use crate::routing::edge::verify_nonce;
 use crate::snapshot_hosts::SnapshotHostInfoError;
 use crate::stats::metrics;
@@ -36,15 +32,14 @@ use crate::types::{
 use ::time::Duration;
 use lru::LruCache;
 use near_async::futures::{DelayedActionRunner, DelayedActionRunnerExt, FutureSpawnerExt};
-use near_async::messaging::{self, CanSend, CanSendAsync, IntoAsyncSender, IntoSender};
+use near_async::messaging::{self, IntoAsyncSender, IntoSender};
 use near_async::tokio::TokioRuntimeHandle;
 use near_async::{ActorSystem, time};
 use near_crypto::Signature;
 use near_o11y::log_assert;
-use near_o11y::span_wrapped_msg::{SpanWrapped, SpanWrappedMessageExt};
-use near_primitives::hash::CryptoHash;
-use near_primitives::network::{AnnounceAccount, PeerId};
-use near_primitives::types::EpochId;
+use near_o11y::log_assert_fail;
+use near_o11y::span_wrapped_msg::SpanWrapped;
+use near_primitives::network::PeerId;
 use near_primitives::utils::DisplayOption;
 use near_primitives::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, ProtocolVersion};
 use parking_lot::Mutex;
@@ -65,10 +60,6 @@ const REQUEST_PEERS_INTERVAL: time::Duration = time::Duration::seconds(60);
 /// Maximal allowed UTC clock skew between this node and the peer.
 const MAX_CLOCK_SKEW: time::Duration = time::Duration::minutes(30);
 
-/// Maximum number of transaction messages we will accept between block messages.
-/// The purpose of this constant is to ensure we do not spend too much time deserializing and
-/// dispatching transactions when we should be focusing on consensus-related messages.
-const MAX_TRANSACTIONS_PER_BLOCK_MESSAGE: usize = 1000;
 /// Limit cache size of 1000 messages
 const ROUTED_MESSAGE_CACHE_SIZE: usize = 1000;
 /// Duplicated messages will be dropped if routed through the same peer multiple times.
@@ -123,8 +114,10 @@ pub(crate) enum ClosingReason {
     TooLargeClockSkew,
     #[error("owned_account.peer_id doesn't match handshake.sender_peer_id")]
     OwnedAccountMismatch,
-    #[error("PeerActor stopped NOT via PeerActor::stop()")]
-    Unknown,
+    #[error("owned_account is signed in an encoding that is not accepted")]
+    OwnedAccountDisallowedEncoding,
+    #[error("actor system shutting down")]
+    ActorSystemShutdown,
 }
 
 impl ClosingReason {
@@ -144,7 +137,8 @@ impl ClosingReason {
             ClosingReason::DisconnectMessage => false,  // graceful disconnect
             ClosingReason::TooLargeClockSkew => true,   // reconnect will fail for the same reason
             ClosingReason::OwnedAccountMismatch => true, // misbehaving peer
-            ClosingReason::Unknown => false,            // only happens in tests
+            ClosingReason::OwnedAccountDisallowedEncoding => false, // peer may get upgraded
+            ClosingReason::ActorSystemShutdown => false, // node shutting down
         }
     }
 }
@@ -155,10 +149,15 @@ pub(crate) struct PeerActor {
 
     /// Shared state of the network module.
     network_state: Arc<NetworkState>,
+    /// Transport for sending/broadcasting messages.
+    tcp: Arc<TcpTransport>,
     /// This node's id and address (either listening or socket address).
     my_node_info: PeerInfo,
 
-    /// TEST-ONLY
+    /// TEST-ONLY. Identity of the underlying stream; surfaced only in
+    /// `#[cfg(test)]` event emissions. NetworkState no longer receives
+    /// it.
+    #[allow(dead_code)]
     stream_id: crate::tcp::StreamId,
     /// Peer address from connection.
     peer_addr: SocketAddr,
@@ -167,6 +166,9 @@ pub(crate) struct PeerActor {
 
     /// Framed wrapper to send messages through the TCP connection.
     framed: stream::FramedStream,
+    /// Encoding of the messages exchanged with the peer.
+    /// `None` until the first message from the peer is successfully decoded.
+    encoding: Option<Encoding>,
 
     /// Tracker for requests and responses.
     tracker: Arc<Mutex<Tracker>>,
@@ -231,8 +233,10 @@ impl PeerActor {
         actor_system: ActorSystem,
         stream: tcp::Stream,
         network_state: Arc<NetworkState>,
+        tcp: Arc<TcpTransport>,
     ) -> anyhow::Result<TokioRuntimeHandle<Self>> {
-        let (addr, handshake_signal) = Self::spawn(clock, actor_system, stream, network_state)?;
+        let (addr, handshake_signal) =
+            Self::spawn(clock, actor_system, stream, network_state, tcp)?;
         // Await for the handshake to complete, by awaiting the handshake_signal channel.
         // This is a receiver of Infallible, so it only completes when the channel is closed.
         handshake_signal.await.err().unwrap();
@@ -248,12 +252,13 @@ impl PeerActor {
         actor_system: ActorSystem,
         stream: tcp::Stream,
         network_state: Arc<NetworkState>,
+        tcp: Arc<TcpTransport>,
     ) -> anyhow::Result<(TokioRuntimeHandle<Self>, HandshakeSignal)> {
         #[cfg(test)]
         let stream_id = stream.id();
         #[cfg(test)]
         let network_state_clone = network_state.clone();
-        match Self::spawn_inner(clock, actor_system, stream, network_state) {
+        match Self::spawn_inner(clock, actor_system, stream, network_state, tcp) {
             Ok(it) => Ok(it),
             Err(reason) => {
                 #[cfg(test)]
@@ -270,18 +275,18 @@ impl PeerActor {
         actor_system: ActorSystem,
         stream: tcp::Stream,
         network_state: Arc<NetworkState>,
+        tcp: Arc<TcpTransport>,
     ) -> Result<(TokioRuntimeHandle<Self>, HandshakeSignal), ClosingReason> {
         let connecting_status = match &stream.type_ {
             tcp::StreamType::Inbound => ConnectingStatus::Inbound(
-                network_state
-                    .inbound_handshake_permits
+                tcp.inbound_handshake_permits
                     .clone()
                     .try_acquire_owned()
                     .map_err(|_| ClosingReason::TooManyInbound)?,
             ),
             tcp::StreamType::Outbound { tier, peer_id } => ConnectingStatus::Outbound {
                 _permit: match tier {
-                    tcp::Tier::T1 => network_state
+                    tcp::Tier::T1 => tcp
                         .tier1
                         .start_outbound(peer_id.clone())
                         .map_err(ClosingReason::OutboundNotAllowed)?,
@@ -294,8 +299,7 @@ impl PeerActor {
                                 connection::PoolError::UnexpectedLoopConnection,
                             ));
                         }
-                        network_state
-                            .tier2
+                        tcp.tier2
                             .start_outbound(peer_id.clone())
                             .map_err(ClosingReason::OutboundNotAllowed)?
                     }
@@ -306,8 +310,7 @@ impl PeerActor {
                                 connection::PoolError::UnexpectedLoopConnection,
                             ));
                         }
-                        network_state
-                            .tier3
+                        tcp.tier3
                             .start_outbound(peer_id.clone())
                             .map_err(ClosingReason::OutboundNotAllowed)?
                     }
@@ -347,6 +350,9 @@ impl PeerActor {
             &*handle.future_spawner(),
             stream,
             stats.clone(),
+            network_state.incoming_message_semaphore.clone(),
+            network_state.config.transition.connection_encodings(),
+            network_state.config.max_write_buffer_capacity_bytes,
         );
         let actor = Self {
             closing_reason: None,
@@ -361,6 +367,7 @@ impl PeerActor {
             },
             peer_status: PeerStatus::Connecting(send, connecting_status),
             framed,
+            encoding: None,
             tracker: Default::default(),
             stats,
             routed_message_cache: LruCache::new(
@@ -374,6 +381,7 @@ impl PeerActor {
             }
             .into(),
             network_state,
+            tcp,
             received_messages_rate_limits,
             registration_buffered_actions: RegistrationBufferedActions::NotRegistering,
         };
@@ -394,6 +402,10 @@ impl PeerActor {
     }
 
     fn send_message(&self, msg: &PeerMessage) {
+        self.send_message_inner(msg, None);
+    }
+
+    fn send_message_inner(&self, msg: &PeerMessage, reserved_permit: Option<OutgoingPermit>) {
         if let (PeerStatus::Ready(conn), PeerMessage::PeersRequest(_)) = (&self.peer_status, msg) {
             conn.last_time_peer_requested.store(Some(self.clock.now()));
         }
@@ -421,11 +433,69 @@ impl PeerActor {
             _ => (),
         };
 
-        let bytes = msg.serialize();
-        self.tracker.lock().increment_sent(&self.clock, bytes.len() as u64);
-        let bytes_len = bytes.len();
+        // Messages are sent in the negotiated encoding, which is the encoding of the first
+        // message received from the peer. The peer accepts only that encoding, see
+        // `FramedStream::run_recv_loop`. Before it is known, the only message which is sent is
+        // the first handshake, see `send_handshake`.
+        let Some(encoding) = self.encoding else {
+            tracing::debug!(
+                target: "network",
+                msg_type = msg.msg_variant(),
+                peer = %self.peer_info,
+                "dropping message sent before the encoding of the connection is negotiated",
+            );
+            return;
+        };
+        self.send_frames(msg, msg.serialize_with_encoding(encoding), reserved_permit);
+    }
+
+    fn send_frames(
+        &self,
+        msg: &PeerMessage,
+        frames: PeerMessageFrames,
+        reserved_permit: Option<OutgoingPermit>,
+    ) {
+        if frames.body.len() > msg.max_size() {
+            metrics::MessageDropped::TooLargeForType.inc_msg_type(msg.msg_variant());
+            log_assert_fail!(
+                "dropping outgoing {} message of {} bytes exceeding the size limit of {} bytes for its type",
+                msg.msg_variant(),
+                frames.body.len(),
+                msg.max_size(),
+            );
+            return;
+        }
+        let bytes_len = frames.len();
+        // Reserve capacity in the global outgoing-queue limiter. Pre-acquired reservations are
+        // shrunk to the actual serialized size; everything else acquires now and drops the message
+        // if there is no headroom.
+        let permit = match reserved_permit {
+            Some(mut p) => {
+                p.shrink_to(bytes_len);
+                p
+            }
+            None => match self.network_state.outgoing_queue_limiter.try_acquire(bytes_len) {
+                Some(p) => p,
+                None => {
+                    metrics::MessageDropped::OutgoingQueueLimitExceeded
+                        .inc_msg_type(msg.msg_variant());
+                    tracing::warn!(
+                        target: "network",
+                        msg_type = msg.msg_variant(),
+                        bytes_len,
+                        peer = %self.peer_info,
+                        "dropping outgoing message: global outgoing-queue limit reached",
+                    );
+                    return;
+                }
+            },
+        };
+        self.tracker.lock().increment_sent(&self.clock, bytes_len as u64);
         tracing::trace!(target: "network", msg_len = bytes_len);
-        self.framed.send(stream::Frame(bytes));
+        self.framed.send(stream::Frame::with_permit(frames, permit));
+        if let PeerStatus::Ready(conn) = &self.peer_status {
+            conn.last_time_sent_message.store(self.clock.now());
+        }
         metrics::PEER_DATA_SENT_BYTES.inc_by(bytes_len as u64);
         let msg_type = msg.msg_variant();
         metrics::PEER_MESSAGE_SENT_BY_TYPE_TOTAL.with_label_values(&[msg_type]).inc();
@@ -459,9 +529,9 @@ impl PeerActor {
                 OwnedAccount {
                     account_key: signer.public_key(),
                     peer_id: self.network_state.config.node_id(),
-                    timestamp: self.clock.now_utc(),
+                    timestamp: to_unix_nanos(self.clock.now_utc()),
                 }
-                .sign(&signer)
+                .sign(&signer, self.network_state.config.transition.signing_encoding())
             }),
         };
         let msg = match spec.tier {
@@ -469,7 +539,19 @@ impl PeerActor {
             tcp::Tier::T2 => PeerMessage::Tier2Handshake(handshake),
             tcp::Tier::T3 => PeerMessage::Tier3Handshake(handshake),
         };
-        self.send_message(&msg);
+        match self.encoding {
+            Some(_) => self.send_message(&msg),
+            // The first handshake is sent in all the encodings which this node accepts, in the
+            // order of preference. The peer handles the first one that it accepts (see
+            // `FramedStream::run_recv_loop`), and both sides use its encoding from then on.
+            // This is the only message sent in more than one encoding, and the only message sent
+            // before the encoding is negotiated.
+            None => {
+                for &encoding in self.network_state.config.transition.connection_encodings() {
+                    self.send_frames(&msg, msg.serialize_with_encoding(encoding), None);
+                }
+            }
+        }
     }
 
     fn stop(&mut self, reason: ClosingReason) {
@@ -478,6 +560,13 @@ impl PeerActor {
             self.closing_reason = Some(reason);
         }
         self.handle.stop();
+    }
+
+    /// Bans `peer_id`: records the ban and closes the peer's connections on
+    /// every tier, including this one.
+    fn ban(&mut self, peer_id: &PeerId, reason: ReasonForBan) {
+        self.network_state.disconnect_and_ban(&self.clock, peer_id, reason, self.tcp.as_ref());
+        self.stop(ClosingReason::Ban(reason));
     }
 
     /// `PeerId` of the current node.
@@ -496,6 +585,16 @@ impl PeerActor {
             PeerStatus::Connecting(_, it) => it,
             _ => panic!("process_handshake called in non-connecting state"),
         };
+        if handshake.sender_chain_info.tracked_shards.len() > MAX_TRACKED_SHARDS_PER_PEER {
+            tracing::debug!(
+                target: "network",
+                peer_id = %handshake.sender_peer_id,
+                tracked_shards = handshake.sender_chain_info.tracked_shards.len(),
+                "handshake has too many tracked shards, dropping message",
+            );
+            self.stop(ClosingReason::HandshakeFailed);
+            return;
+        }
         match cs {
             ConnectingStatus::Outbound { handshake_spec: spec, .. } => {
                 if handshake.protocol_version != spec.protocol_version {
@@ -584,15 +683,26 @@ impl PeerActor {
 
         // Verify that handshake.owned_account is valid.
         if let Some(owned_account) = &handshake.owned_account {
-            if let Err(_) = owned_account.payload().verify(&owned_account.account_key) {
-                self.stop(ClosingReason::Ban(ReasonForBan::InvalidSignature));
+            let transition = &self.network_state.config.transition;
+            // The peer isn't banned for an encoding which is not accepted: it might be running
+            // another release. It has to be checked here, as `verify` rejects such an encoding.
+            if !transition.accepts_signed_encoding(owned_account.encoding()) {
+                self.stop(ClosingReason::OwnedAccountDisallowedEncoding);
+                return;
+            }
+            if let Err(_) = owned_account.verify(transition) {
+                // Bans need a verified peer id. `sender_peer_id` is verified later, when
+                // registration checks the edge signature, so this just closes the connection.
+                self.stop(ClosingReason::HandshakeFailed);
                 return;
             }
             if owned_account.peer_id != handshake.sender_peer_id {
                 self.stop(ClosingReason::OwnedAccountMismatch);
                 return;
             }
-            if (owned_account.timestamp - self.clock.now_utc()).abs() >= MAX_CLOCK_SKEW {
+            if (from_unix_nanos(owned_account.timestamp) - self.clock.now_utc()).abs()
+                >= MAX_CLOCK_SKEW
+            {
                 self.stop(ClosingReason::TooLargeClockSkew);
                 return;
             }
@@ -621,39 +731,50 @@ impl PeerActor {
         // we still should do the check against the PeerStore::blacklist.
         // Currently PeerManager is rejecting connections with peer_info.addr == None
         // preemptively.
+        let maybe_peer_addr = match handshake.sender_listen_port {
+            None => None,
+            Some(0) => None, // Protobuf serialization mapped 0 to None, keep for compatibility.
+            Some(port) => Some(SocketAddr::new(self.peer_addr.ip(), port)),
+        };
         let peer_info = PeerInfo {
             id: handshake.sender_peer_id.clone(),
-            addr: handshake
-                .sender_listen_port
-                .map(|port| SocketAddr::new(self.peer_addr.ip(), port)),
+            addr: maybe_peer_addr,
             account_id: None,
         };
 
         let now = self.clock.now();
+        let peer_connections_metric = metrics::PEER_CONNECTIONS.new_point(&metrics::Connection {
+            tier,
+            type_: self.peer_type,
+            encoding: self.encoding,
+        });
         let conn = Arc::new(connection::Connection {
             tier,
             handle: self.handle.clone(),
             peer_info: peer_info.clone(),
             owned_account: handshake.owned_account.clone(),
-            genesis_id: handshake.sender_chain_info.genesis_id.clone(),
             tracked_shards: handshake.sender_chain_info.tracked_shards.clone(),
             archival: handshake.sender_chain_info.archival,
             last_block: Default::default(),
             peer_type: self.peer_type,
+            // Inbound Tier3 connections come from peers requesting state from us, or from hosts
+            // answering our own state requests. The pending request isn't removed, so that the
+            // host can connect again if the first connection was closed (e.g. idle) before a
+            // later response was ready.
+            tier3_requester: tier == tcp::Tier::T3
+                && self.peer_type == PeerType::Inbound
+                && !self.network_state.pending_tier3_requests.contains_key(&peer_info.id),
+            // The owned account was verified above.
+            validator: handshake
+                .owned_account
+                .as_ref()
+                .is_some_and(|account| self.network_state.is_validator_key(&account.account_key)),
             stats: self.stats.clone(),
-            _peer_connections_metric: metrics::PEER_CONNECTIONS
-                .new_point(&metrics::Connection { tier, type_: self.peer_type }),
+            _peer_connections_metric: peer_connections_metric,
             last_time_peer_requested: AtomicCell::new(None),
             last_time_received_message: AtomicCell::new(now),
+            last_time_sent_message: AtomicCell::new(now),
             established_time: now,
-            send_accounts_data_demux: demux::Demux::new(
-                self.network_state.config.accounts_data_broadcast_rate_limit,
-                &*self.handle.future_spawner(),
-            ),
-            send_snapshot_hosts_demux: demux::Demux::new(
-                self.network_state.config.snapshot_hosts_broadcast_rate_limit,
-                &*self.handle.future_spawner(),
-            ),
         });
 
         let tracker = self.tracker.clone();
@@ -671,6 +792,9 @@ impl PeerActor {
                     conn.stats
                         .received_bytes_per_sec
                         .store(received.bytes_per_min / 60, Ordering::Relaxed);
+                    conn.stats
+                        .received_messages_per_sec
+                        .store((received.count_per_min / 60) as u64, Ordering::Relaxed);
                     conn.stats.sent_bytes_per_sec.store(sent.bytes_per_min / 60, Ordering::Relaxed);
                 }
             }
@@ -684,9 +808,8 @@ impl PeerActor {
         #[cfg(test)]
         let edge_clone = edge.clone();
         // Here we stop processing any PeerActor events until PeerManager
-        // decides whether to accept the connection or not: ctx.wait makes
-        // the actor event loop poll on the future until it completes before
-        // processing any other events.
+        // decides whether to accept the connection or not: events that arrive
+        // in the meantime are buffered in `registration_buffered_actions`.
         debug_assert!(
             matches!(
                 self.registration_buffered_actions,
@@ -699,8 +822,24 @@ impl PeerActor {
             let network_state = self.network_state.clone();
             let clock = self.clock.clone();
             let handle = self.handle.clone();
+            let tcp = self.tcp.clone();
             async move {
-                let register_result = network_state.register(&clock, edge, conn.clone()).await;
+                // Register flow (3 steps):
+                //   1. validate_new_connection (pure, no side effects)
+                //   2. tcp.pool_insert (Pool write, transport-internal)
+                //   3. on_peer_connected (business logic writes + edge
+                //      broadcast + peer_store)
+                // Each step can fail independently; nothing is written until
+                // the preceding step succeeds, so no rollback is needed.
+                let register_result: Result<(), RegisterPeerError> = async {
+                    let info: crate::peer_manager::network_state::PeerConnectionInfo =
+                        conn.as_ref().into();
+                    network_state.validate_new_connection(&info, &edge, &*tcp)?;
+                    tcp.pool_insert(conn.tier, conn.clone())?;
+                    network_state.on_peer_connected(&clock, edge, info, tcp.clone()).await;
+                    Ok(())
+                }
+                .await;
                 handle.clone().run_later("register peer followup", Duration::ZERO, move |act, _| {
                     match register_result {
                         Ok(()) => {
@@ -791,22 +930,21 @@ impl PeerActor {
                                         async move {
                                             loop {
                                                 interval.tick(&clock).await;
-                                                conn.send_message(Arc::new(
-                                                    PeerMessage::RequestUpdateNonce(PartialEdgeInfo::new(
+                                                let nonce_request = PeerMessage::RequestUpdateNonce(
+                                                    PartialEdgeInfo::new(
                                                         &network_state.config.node_id(),
                                                         &conn.peer_info.id,
                                                         Edge::create_fresh_nonce(&clock),
                                                         &network_state.config.node_key,
-                                                    )
-                                                )));
+                                                    ),
+                                                );
+                                                conn.send_message(Arc::new(nonce_request));
 
                                             }
                                         }
                                     });
                                 }
-                                // Sync the RoutingTable.
                                 act.sync_routing_table();
-                                // Sync snapshot hosts
                                 act.sync_snapshot_hosts();
                             }
 
@@ -842,10 +980,8 @@ impl PeerActor {
             known_edges.retain(|edge| edge.removal_info().is_none());
             metrics::EDGE_TOMBSTONE_SENDING_SKIPPED.inc();
         }
-        let known_accounts = self.network_state.account_announcements.get_announcements();
-        self.send_message(&PeerMessage::SyncRoutingTable(RoutingTableUpdate::new(
+        self.send_message(&PeerMessage::SyncRoutingTable(RoutingTableUpdate::from_edges(
             known_edges,
-            known_accounts,
         )));
     }
 
@@ -945,31 +1081,21 @@ impl PeerActor {
             (PeerStatus::Connecting { .. }, PeerMessage::Tier3Handshake(msg)) => {
                 self.process_handshake(tcp::Tier::T3, msg)
             }
+            (PeerStatus::Connecting { .. }, PeerMessage::Disconnect(_)) => {
+                // peer disconnected while connecting, ignore.
+            }
             (_, msg) => {
                 tracing::warn!(target:"network",%msg,"unexpected message during handshake")
             }
         }
     }
 
-    #[tracing::instrument(
-        level = "trace",
-        target = "network",
-        "receive_routed_message",
-        skip_all,
-        fields(body_type = body.variant()),
-    )]
-    async fn receive_routed_message(
-        clock: &time::Clock,
-        network_state: &Arc<NetworkState>,
-        msg_author: PeerId,
-        prev_hop: PeerId,
-        msg_hash: CryptoHash,
-        body: TieredMessageBody,
-    ) -> Result<Option<TieredMessageBody>, ReasonForBan> {
-        Ok(network_state.receive_routed_message(clock, msg_author, prev_hop, msg_hash, body).await)
-    }
-
-    fn receive_message(&self, conn: &connection::Connection, msg: PeerMessage) {
+    fn receive_message(
+        &self,
+        conn: &connection::Connection,
+        msg: PeerMessage,
+        recv_permit: RecvMessagePermit,
+    ) {
         let _span = tracing::trace_span!(target: "network", "receive_message").entered();
         #[cfg(test)]
         let message_processed_event = {
@@ -982,7 +1108,7 @@ impl PeerActor {
         };
         let was_requested = match &msg {
             PeerMessage::Block(block) => {
-                self.network_state.txns_since_last_block.store(0, Ordering::Release);
+                self.network_state.forwarded_txs.reset();
                 let hash = *block.hash();
                 let height = block.header().height();
                 conn.last_block.rcu(|last_block| {
@@ -1001,134 +1127,20 @@ impl PeerActor {
         let clock = self.clock.clone();
         let network_state = self.network_state.clone();
         let peer_id = conn.peer_info.id.clone();
-        let handling_future = async move {
-            Ok(match msg {
-                PeerMessage::Routed(msg) => {
-                    let msg_hash = msg.hash();
-                    Self::receive_routed_message(
-                        &clock,
-                        &network_state,
-                        msg.author().clone(),
-                        peer_id.clone(),
-                        msg_hash,
-                        msg.body_owned(),
-                    )
-                    .await?
-                    .map(|body| {
-                        PeerMessage::Routed(network_state.sign_message(
-                            &clock,
-                            RawRoutedMessage { target: PeerIdOrHash::Hash(msg_hash), body },
-                        ))
-                    })
-                }
-                PeerMessage::BlockRequest(hash) => network_state
-                    .client
-                    .send_async(BlockRequest(hash))
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|block| PeerMessage::Block(block)),
-                PeerMessage::BlockHeadersRequest(hashes) => network_state
-                    .client
-                    .send_async(BlockHeadersRequest(hashes))
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(PeerMessage::BlockHeaders),
-                PeerMessage::Block(block) => {
-                    network_state
-                        .client
-                        .send_async(BlockResponse { block, peer_id, was_requested }.span_wrap())
-                        .await
-                        .ok();
-                    None
-                }
-                PeerMessage::Transaction(transaction) => {
-                    network_state
-                        .client
-                        .send_async(ProcessTxRequest {
-                            transaction,
-                            is_forwarded: false,
-                            check_only: false,
-                        })
-                        .await
-                        .ok();
-                    None
-                }
-                PeerMessage::BlockHeaders(headers) => {
-                    if let Ok(Err(ban_reason)) = network_state
-                        .client
-                        .send_async(BlockHeadersResponse(headers, peer_id).span_wrap())
-                        .await
-                    {
-                        return Err(ban_reason);
-                    }
-                    None
-                }
-                PeerMessage::Challenge(_) => None,
-                PeerMessage::StateRequestHeader(shard_id, sync_hash) => network_state
-                    .state_request_adapter
-                    .send_async(StateRequestHeader { shard_id, sync_hash })
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|response| PeerMessage::VersionedStateResponse(*response.0)),
-                PeerMessage::StateRequestPart(shard_id, sync_hash, part_id) => network_state
-                    .state_request_adapter
-                    .send_async(StateRequestPart { shard_id, sync_hash, part_id })
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|response| PeerMessage::VersionedStateResponse(*response.0)),
-                PeerMessage::VersionedStateResponse(info) => {
-                    network_state
-                        .client
-                        .send_async(
-                            StateResponseReceived {
-                                peer_id,
-                                state_response: StateResponse::State(info.into()),
-                            }
-                            .span_wrap(),
-                        )
-                        .await
-                        .ok();
-                    None
-                }
-                PeerMessage::EpochSyncRequest => {
-                    network_state.client.send(EpochSyncRequestMessage { from_peer: peer_id });
-                    None
-                }
-                PeerMessage::EpochSyncResponse(proof) => {
-                    network_state
-                        .client
-                        .send(EpochSyncResponseMessage { from_peer: peer_id, proof });
-                    None
-                }
-                PeerMessage::OptimisticBlock(ob) => {
-                    network_state.client.send(
-                        OptimisticBlockMessage { from_peer: peer_id, optimistic_block: ob }
-                            .span_wrap(),
-                    );
-                    None
-                }
-                msg => {
-                    tracing::error!(target: "network", ?msg, "peer received unexpected type");
-                    None
-                }
-            })
-        };
 
         let mut handle = self.handle.clone();
         self.handle.spawn(
             "handle message",
             async move {
-                let result = handling_future.await;
-                handle.run_later("message handle result", Duration::ZERO, |act, _| {
+                let result = network_state
+                    .handle_peer_message(&clock, peer_id.clone(), msg, was_requested, recv_permit)
+                    .await;
+                handle.run_later("message handle result", Duration::ZERO, move |act, _| {
                     match result {
                         // TODO(gprusak): make sure that for routed messages we drop routeback info correctly.
                         Ok(Some(resp)) => act.send_message(&resp),
                         Ok(None) => {}
-                        Err(ban_reason) => act.stop(ClosingReason::Ban(ban_reason)),
+                        Err(ban_reason) => act.ban(&peer_id, ban_reason),
                     }
                     #[cfg(test)]
                     message_processed_event();
@@ -1145,7 +1157,12 @@ impl PeerActor {
         skip_all,
         fields(msg_type = <&'static str>::from(&peer_msg)),
     )]
-    fn handle_msg_ready(&mut self, conn: Arc<connection::Connection>, peer_msg: PeerMessage) {
+    fn handle_msg_ready(
+        &mut self,
+        conn: Arc<connection::Connection>,
+        peer_msg: PeerMessage,
+        recv_permit: RecvMessagePermit,
+    ) {
         #[cfg(test)]
         let message_processed_event = {
             let sink = self.network_state.config.event_sink.clone();
@@ -1171,8 +1188,9 @@ impl PeerActor {
             PeerMessage::Tier1Handshake(_)
             | PeerMessage::Tier2Handshake(_)
             | PeerMessage::Tier3Handshake(_) => {
-                // Received handshake after already have seen handshake from this peer.
-                tracing::debug!(target: "network", peer_info = %self.peer_info, "duplicate handshake");
+                // Handshakes should not appear after the session is established.
+                tracing::debug!(target: "network", peer_info = %self.peer_info, "duplicate handshake, closing");
+                self.stop(ClosingReason::DisallowedMessage);
             }
             PeerMessage::PeersRequest(PeersRequest { max_peers, max_direct_peers }) => {
                 let mut num_peers = self.network_state.config.max_send_peers;
@@ -1205,25 +1223,24 @@ impl PeerActor {
 
                 // Check for abusive behavior (sending too many peers)
                 if peers.len() > PEERS_RESPONSE_MAX_PEERS.try_into().unwrap() {
-                    self.stop(ClosingReason::Ban(ReasonForBan::Abusive));
+                    self.ban(&conn.peer_info.id, ReasonForBan::Abusive);
+                    return;
                 }
                 // Check for abusive behavior (sending too many direct peers)
                 if direct_peers.len() > MAX_TIER2_PEERS {
-                    self.stop(ClosingReason::Ban(ReasonForBan::Abusive));
+                    self.ban(&conn.peer_info.id, ReasonForBan::Abusive);
+                    return;
                 }
 
                 let node_id = self.network_state.config.node_id();
 
                 // Record our own IP address as observed by the peer.
-                if self.network_state.my_public_addr.read().is_none() {
-                    if let Some(my_peer_info) =
-                        direct_peers.iter().find(|peer_info| peer_info.id == node_id)
-                    {
-                        if let Some(addr) = my_peer_info.addr {
-                            let mut my_public_addr = self.network_state.my_public_addr.write();
-                            *my_public_addr = Some(addr);
-                        }
-                    }
+                if let Some(addr) = direct_peers
+                    .iter()
+                    .find(|peer_info| peer_info.id == node_id)
+                    .and_then(|peer_info| peer_info.addr)
+                {
+                    self.network_state.record_my_reported_ip(&conn.peer_info.id, addr.ip());
                 }
                 // Add received indirect peers to the peer store
                 self.network_state.peer_store.add_indirect_peers(
@@ -1242,7 +1259,11 @@ impl PeerActor {
             PeerMessage::RequestUpdateNonce(edge_info) => {
                 let clock = self.clock.clone();
                 let network_state = self.network_state.clone();
+                let transport = self.tcp.clone();
                 self.handle.spawn("handle request update nonce", async move {
+                    // capture recv_permit for the whole duration of message handling
+                    let _recv_permit = recv_permit;
+
                     if let Err(err) = verify_nonce(&clock, edge_info.nonce) {
                         tracing::debug!(
                             target: "network",
@@ -1251,7 +1272,12 @@ impl PeerActor {
                             %err,
                             "bad nonce, disconnecting"
                         );
-                        conn.stop(Some(ReasonForBan::InvalidEdge));
+                        network_state.disconnect_and_ban(
+                            &clock,
+                            &conn.peer_info.id,
+                            ReasonForBan::InvalidEdge,
+                            transport.as_ref(),
+                        );
                         return;
                     }
                     let peer_id = &conn.peer_info.id;
@@ -1268,10 +1294,20 @@ impl PeerActor {
                         // Sign the edge and broadcast it to everyone (finalize_edge does both).
                         _ => {
                             if let Err(ban_reason) = network_state
-                                .finalize_edge(&clock, peer_id.clone(), edge_info)
+                                .finalize_edge(
+                                    &clock,
+                                    peer_id.clone(),
+                                    edge_info,
+                                    transport.clone(),
+                                )
                                 .await
                             {
-                                conn.stop(Some(ban_reason));
+                                network_state.disconnect_and_ban(
+                                    &clock,
+                                    peer_id,
+                                    ban_reason,
+                                    transport.as_ref(),
+                                );
                             }
                         }
                     };
@@ -1282,21 +1318,18 @@ impl PeerActor {
             PeerMessage::SyncRoutingTable(rtu) => {
                 let clock = self.clock.clone();
                 let network_state = self.network_state.clone();
+                let transport = self.tcp.clone();
                 self.handle.spawn("handle sync routing table", async move {
-                    Self::handle_sync_routing_table(&clock, &network_state, conn.clone(), rtu)
-                        .await;
-                    #[cfg(test)]
-                    message_processed_event();
-                });
-            }
-            #[cfg(not(feature = "distance_vector_routing"))]
-            PeerMessage::DistanceVector(_) => {}
-            #[cfg(feature = "distance_vector_routing")]
-            PeerMessage::DistanceVector(dv) => {
-                let conn = conn.clone();
-                let network_state = self.network_state.clone();
-                self.handle.spawn("handle distance vector", async move {
-                    Self::handle_distance_vector(&network_state, conn.clone(), dv).await;
+                    // capture recv_permit for the whole duration of message handling
+                    let _recv_permit = recv_permit;
+                    Self::handle_sync_routing_table(
+                        &clock,
+                        &network_state,
+                        conn.clone(),
+                        rtu,
+                        transport,
+                    )
+                    .await;
                     #[cfg(test)]
                     message_processed_event();
                 });
@@ -1333,15 +1366,25 @@ impl PeerActor {
                 }
                 let network_state = self.network_state.clone();
                 let clock = self.clock.clone();
+                let tcp = self.tcp.clone();
                 self.handle.spawn("handle sync accounts data", async move {
-                    if let Some(err) =
-                        network_state.add_accounts_data(&clock, msg.accounts_data).await
+                    // capture recv_permit for the whole duration of message handling
+                    let _recv_permit = recv_permit;
+                    if let Some(err) = network_state
+                        .add_accounts_data(&clock, msg.accounts_data, tcp.clone())
+                        .await
                     {
-                        conn.stop(Some(match err {
+                        let ban_reason = match err {
                             AccountDataError::InvalidSignature => ReasonForBan::InvalidSignature,
                             AccountDataError::DataTooLarge => ReasonForBan::Abusive,
                             AccountDataError::SingleAccountMultipleData => ReasonForBan::Abusive,
-                        }));
+                        };
+                        network_state.disconnect_and_ban(
+                            &clock,
+                            &conn.peer_info.id,
+                            ban_reason,
+                            tcp.as_ref(),
+                        );
                     }
                     #[cfg(test)]
                     message_processed_event();
@@ -1356,9 +1399,15 @@ impl PeerActor {
                     return;
                 }
                 let network_state = self.network_state.clone();
+                let clock = self.clock.clone();
+                let tcp = self.tcp.clone();
                 self.handle.spawn("handle sync snapshot hosts", async move {
-                    if let Some(err) = network_state.add_snapshot_hosts(msg.hosts).await {
-                        conn.stop(Some(match err {
+                    // capture recv_permit for the whole duration of message handling
+                    let _recv_permit = recv_permit;
+                    if let Some(err) =
+                        network_state.add_snapshot_hosts(msg.hosts, tcp.clone()).await
+                    {
+                        let ban_reason = match err {
                             SnapshotHostInfoError::VerificationError(
                                 SnapshotHostInfoVerificationError::InvalidSignature,
                             ) => ReasonForBan::InvalidSignature,
@@ -1366,121 +1415,120 @@ impl PeerActor {
                                 SnapshotHostInfoVerificationError::TooManyShards(_),
                             )
                             | SnapshotHostInfoError::DuplicatePeerId => ReasonForBan::Abusive,
-                        }));
+                        };
+                        network_state.disconnect_and_ban(
+                            &clock,
+                            &conn.peer_info.id,
+                            ban_reason,
+                            tcp.as_ref(),
+                        );
                     }
                     #[cfg(test)]
                     message_processed_event();
                 });
             }
-            PeerMessage::Routed(mut msg) => {
+            PeerMessage::Routed(msg) => {
                 tracing::trace!(
                     target: "network",
                     peer_info = %self.peer_info,
                     target = ?msg.target(),
                     "received routed message");
-                let for_me = self.network_state.message_for_me(msg.target());
-                if for_me {
-                    // Check if we have already received this message.
-                    let new_hash = CryptoHash::hash_borsh(msg.body());
-                    let fastest = self
-                        .network_state
-                        .recent_routed_messages
-                        .lock()
-                        .put(new_hash, ())
-                        .is_none();
-                    // Register that the message has been received.
-                    metrics::record_routed_msg_metrics(&self.clock, &msg, conn.tier, fastest);
-                }
 
                 // Drop duplicated messages routed within DROP_DUPLICATED_MESSAGES_PERIOD ms
-                if let Some(signature) = msg.signature() {
-                    let key = (msg.author().clone(), msg.target().clone(), signature.clone());
-                    let now = self.clock.now();
-                    if let Some(&t) = self.routed_message_cache.get(&key) {
-                        if now <= t + DROP_DUPLICATED_MESSAGES_PERIOD {
-                            metrics::MessageDropped::Duplicate.inc(msg.body());
-                            #[cfg(test)]
-                            self.network_state.config.event_sink.send(Event::RoutedMessageDropped);
-                            tracing::debug!(target: "network", author = ?msg.author(), target = ?msg.target(), "dropping duplicated message");
-                            return;
-                        }
+                let key = (msg.author().clone(), msg.target().clone(), msg.signature().clone());
+                let now = self.clock.now();
+                if let Some(&t) = self.routed_message_cache.get(&key) {
+                    if now <= t + DROP_DUPLICATED_MESSAGES_PERIOD {
+                        metrics::MessageDropped::Duplicate.inc(msg.body());
+                        #[cfg(test)]
+                        self.network_state.config.event_sink.send(Event::RoutedMessageDropped);
+                        tracing::debug!(target: "network", author = ?msg.author(), target = ?msg.target(), "dropping duplicated message");
+                        return;
                     }
-                    self.routed_message_cache.put(key, now);
                 }
+                self.routed_message_cache.put(key, now);
+
                 if let TieredMessageBody::T2(t2) = msg.body() {
-                    if let T2MessageBody::ForwardTx(_) = t2.as_ref() {
-                        // Check whenever we exceeded number of transactions we got since last block.
-                        // If so, drop the transaction.
-                        let r = self.network_state.txns_since_last_block.load(Ordering::Acquire);
+                    if let T2MessageBody::ForwardTx(tx) = t2.as_ref() {
+                        // Check whenever we exceeded number of transactions (or of ECCs, which
+                        // have a limit of their own) we got since last block. If so, drop the
+                        // transaction.
                         // TODO(gprusak): this constraint doesn't take into consideration such
                         // parameters as number of nodes or number of shards. Reconsider why do we need
                         // this and whether this is really the right way of handling it.
-                        if r > MAX_TRANSACTIONS_PER_BLOCK_MESSAGE {
-                            metrics::MessageDropped::TransactionsPerBlockExceeded.inc(msg.body());
+                        if let Err(reason) = self.network_state.forwarded_txs.try_count(tx) {
+                            reason.inc(msg.body());
+                            #[cfg(test)]
+                            self.network_state.config.event_sink.send(Event::RoutedMessageDropped);
                             return;
                         }
-                        self.network_state.txns_since_last_block.fetch_add(1, Ordering::AcqRel);
                     }
                 }
 
                 if !msg.verify() {
                     // Received invalid routed message from peer.
-                    self.stop(ClosingReason::Ban(ReasonForBan::InvalidSignature));
+                    self.ban(&conn.peer_info.id, ReasonForBan::InvalidSignature);
                     return;
                 }
-
-                self.network_state.add_route_back(&self.clock, &conn, msg.as_ref());
-                if for_me {
-                    // Handle Ping and Pong message if they are for us without sending to client.
-                    // i.e. Return false in case of Ping and Pong
-                    match msg.body() {
-                        TieredMessageBody::T2(t2) => match t2.as_ref() {
-                            T2MessageBody::Ping(ping) => {
-                                self.network_state.send_pong(
-                                    &self.clock,
-                                    conn.tier,
-                                    ping.nonce,
-                                    msg.hash(),
-                                );
-                                // TODO(gprusak): deprecate Event::Ping/Pong in favor of
-                                // MessageProcessed.
-                                #[cfg(test)]
-                                self.network_state
-                                    .config
-                                    .event_sink
-                                    .send(Event::Ping(ping.clone()));
-                                #[cfg(test)]
-                                message_processed_event();
-                            }
-                            T2MessageBody::Pong(_pong) => {
-                                #[cfg(test)]
-                                self.network_state
-                                    .config
-                                    .event_sink
-                                    .send(Event::Pong(_pong.clone()));
-                                #[cfg(test)]
-                                message_processed_event();
-                            }
-                            _ => self.receive_message(&conn, PeerMessage::Routed(msg)),
-                        },
-                        _ => self.receive_message(&conn, PeerMessage::Routed(msg)),
+                match self.network_state.process_incoming_routed(
+                    &self.clock,
+                    &conn.peer_info.id,
+                    conn.tier,
+                    msg,
+                ) {
+                    RoutedAction::ForMe(msg) => {
+                        // Handle Ping and Pong message if they are for us without sending
+                        // to client. i.e. Return false in case of Ping and Pong
+                        match msg.body() {
+                            TieredMessageBody::T2(t2) => match t2.as_ref() {
+                                T2MessageBody::Ping(ping) => {
+                                    self.network_state.send_pong(
+                                        &self.clock,
+                                        conn.tier,
+                                        ping.nonce,
+                                        msg.hash(),
+                                        &*self.tcp,
+                                    );
+                                    // TODO(gprusak): deprecate Event::Ping/Pong in favor of
+                                    // MessageProcessed.
+                                    #[cfg(test)]
+                                    self.network_state
+                                        .config
+                                        .event_sink
+                                        .send(Event::Ping(ping.clone()));
+                                    #[cfg(test)]
+                                    message_processed_event();
+                                }
+                                T2MessageBody::Pong(_pong) => {
+                                    #[cfg(test)]
+                                    self.network_state
+                                        .config
+                                        .event_sink
+                                        .send(Event::Pong(_pong.clone()));
+                                    #[cfg(test)]
+                                    message_processed_event();
+                                }
+                                _ => self.receive_message(
+                                    &conn,
+                                    PeerMessage::Routed(msg),
+                                    recv_permit,
+                                ),
+                            },
+                            _ => self.receive_message(&conn, PeerMessage::Routed(msg), recv_permit),
+                        }
                     }
-                } else {
-                    if msg.decrease_ttl() {
-                        let num_hops = msg.num_hops_mut();
-                        *num_hops = num_hops.saturating_add(1);
-                        self.network_state.send_message_to_peer(&self.clock, conn.tier, msg);
-                    } else {
-                        #[cfg(test)]
-                        self.network_state.config.event_sink.send(Event::RoutedMessageDropped);
-                        tracing::debug!(target: "network", ?msg, from = ?conn.peer_info.id, "message dropped because ttl reached 0");
-                        metrics::ROUTED_MESSAGE_DROPPED
-                            .with_label_values(&[msg.body_variant()])
-                            .inc();
+                    RoutedAction::Forward(msg) => {
+                        self.network_state.send_message_to_peer(
+                            &self.clock,
+                            conn.tier,
+                            msg,
+                            &*self.tcp,
+                        );
                     }
+                    RoutedAction::Dropped => {}
                 }
             }
-            msg => self.receive_message(&conn, msg),
+            msg => self.receive_message(&conn, msg, recv_permit),
         }
     }
 
@@ -1495,58 +1543,28 @@ impl PeerActor {
         network_state: &Arc<NetworkState>,
         conn: Arc<connection::Connection>,
         rtu: RoutingTableUpdate,
+        tcp: Arc<TcpTransport>,
     ) {
-        if let Err(ban_reason) = network_state.add_edges(&clock, rtu.edges.clone()).await {
-            conn.stop(Some(ban_reason));
-        }
-
-        // Also pass the edges to the V2 routing table
-        #[cfg(feature = "distance_vector_routing")]
-        if let Err(ban_reason) =
-            network_state.update_routes(NetworkTopologyChange::EdgeNonceRefresh(rtu.edges)).await
-        {
-            conn.stop(Some(ban_reason));
-        }
-
-        // For every announce we received, we fetch the last announce with the same account_id
-        // that we already broadcasted. Client actor will both verify signatures of the received announces
-        // as well as filter out those which are older than the fetched ones (to avoid overriding
-        // a newer announce with an older one).
-        let old = network_state
-            .account_announcements
-            .get_broadcasted_announcements(rtu.accounts.iter().map(|a| &a.account_id));
-        let accounts: Vec<(AnnounceAccount, Option<EpochId>)> = rtu
-            .accounts
-            .into_iter()
-            .map(|aa| {
-                let id = aa.account_id.clone();
-                (aa, old.get(&id).map(|old| old.epoch_id))
-            })
-            .collect();
-        match network_state.client.send_async(AnnounceAccountRequest(accounts)).await {
-            Ok(Err(ban_reason)) => conn.stop(Some(ban_reason)),
-            Ok(Ok(accounts)) => network_state.add_accounts(accounts).await,
-            Err(_) => {}
-        }
-    }
-
-    #[tracing::instrument(level = "trace", target = "network", "handle_distance_vector", skip_all)]
-    #[cfg(feature = "distance_vector_routing")]
-    async fn handle_distance_vector(
-        network_state: &Arc<NetworkState>,
-        conn: Arc<connection::Connection>,
-        distance_vector: DistanceVector,
-    ) {
-        if conn.peer_info.id != distance_vector.root {
-            conn.stop(Some(ReasonForBan::InvalidDistanceVector));
-            return;
-        }
-
-        if let Err(ban_reason) = network_state
-            .update_routes(NetworkTopologyChange::PeerAdvertisedDistances(distance_vector))
+        // Ingress cap: check BEFORE dedup/verification to avoid wasted work.
+        let max_edges = network_state.config.routing_graph_max_edges_per_message;
+        if rtu.edges.len() > max_edges {
+            tracing::warn!(
+                target: "network",
+                peer_id = %conn.peer_info.id,
+                edges_count = rtu.edges.len(),
+                limit = max_edges,
+                "too many edges in SyncRoutingTable message, dropping edges"
+            );
+            metrics::EDGE_DROPPED.inc_by(rtu.edges.len() as u64);
+        } else if let Err(ban_reason) = network_state
+            .add_edges(
+                &clock,
+                EdgesWithSource::Remote { edges: rtu.edges, source: conn.peer_info.id.clone() },
+                tcp.clone(),
+            )
             .await
         {
-            conn.stop(Some(ban_reason));
+            network_state.disconnect_and_ban(clock, &conn.peer_info.id, ban_reason, tcp.as_ref());
         }
     }
 }
@@ -1559,12 +1577,13 @@ impl messaging::Actor for PeerActor {
 
         self.handle.run_later("handshake_timeout",
             self.network_state.config.handshake_timeout.try_into().unwrap(),
-            move |act, _| match act.peer_status {
-                PeerStatus::Connecting { .. } => {
-                    tracing::info!(target: "network", peer_info = %act.peer_info, "handshake timeout expired");
-                    act.stop(ClosingReason::HandshakeFailed);
-                }
-                _ => {}
+            move |act, _| {
+                act.delay_if_registering(|act| {
+                    if let PeerStatus::Connecting { .. } = act.peer_status {
+                        tracing::info!(target: "network", peer_info = %act.peer_info, "handshake timeout expired");
+                        act.stop(ClosingReason::HandshakeFailed);
+                    }
+                })
             },
         );
 
@@ -1582,56 +1601,65 @@ impl messaging::Actor for PeerActor {
     }
 
     fn stop_actor(&mut self) {
-        // closing_reason may be None in case the whole actor system is stopped.
-        // It happens a lot in tests.
         metrics::PEER_CONNECTIONS_TOTAL.dec();
-        match &self.closing_reason {
-            None => {
-                // Due to actor system shutdown, sometimes closing reason may be not set.
-                // But it is only expected to happen in tests.
-                tracing::error!(target:"network", "closing reason not set, this should happen only in tests");
-            }
-            Some(reason) => {
-                tracing::debug!(target: "network", my_node_id = ?self.my_node_info.id, peer_info = %self.peer_info, %reason, "peer disconnected");
+        let closing_reason =
+            self.closing_reason.take().unwrap_or(ClosingReason::ActorSystemShutdown);
 
-                // If we are on the inbound side of the connection, set a flag in the disconnect
-                // message advising the outbound side whether to attempt to re-establish the connection.
-                let remove_from_connection_store =
-                    self.peer_type == PeerType::Inbound && reason.remove_from_connection_store();
+        tracing::debug!(target: "network", my_node_id = ?self.my_node_info.id, peer_info = %self.peer_info, %closing_reason, "peer disconnected");
 
-                self.send_message(&PeerMessage::Disconnect(Disconnect {
-                    remove_from_connection_store,
-                }));
-            }
-        }
+        // If we are on the inbound side of the connection, set a flag in the disconnect
+        // message advising the outbound side whether to attempt to re-establish the connection.
+        let remove_from_connection_store =
+            self.peer_type == PeerType::Inbound && closing_reason.remove_from_connection_store();
+        self.send_message(&PeerMessage::Disconnect(Disconnect { remove_from_connection_store }));
 
         match &self.peer_status {
             // If PeerActor is in Connecting state, then
             // it was not registered in the NetworkState,
-            // so there is nothing to be done.
+            // so there is nothing to be done — emit the test event
+            // synchronously here (the Ready path's emission happens
+            // inside on_peer_disconnected so it follows peer_store
+            // updates).
+            //
+            // TODO(gprusak): ConnectionClosed reporting is still split
+            // across two sites — synchronously here for Connecting, and
+            // asynchronously from on_peer_disconnected for Ready.
+            // Centralize once we get rid of actix.
             PeerStatus::Connecting(..) => {
-                // TODO(gprusak): reporting ConnectionClosed event is quite scattered right now and
-                // it is very ugly: it may happen here, in spawn_inner, or in NetworkState::unregister().
-                // We should find a way to centralize it.
                 #[cfg(test)]
                 self.network_state.config.event_sink.send(Event::ConnectionClosed(
-                    ConnectionClosedEvent {
-                        stream_id: self.stream_id,
-                        reason: self.closing_reason.clone().unwrap_or(ClosingReason::Unknown),
-                    },
+                    ConnectionClosedEvent { stream_id: self.stream_id, reason: closing_reason },
                 ));
             }
-            // Clean up the Connection from the NetworkState.
+            // Clean up the Connection from the NetworkState. The
+            // test-only ConnectionClosed event is emitted inside
+            // on_peer_disconnected after all state updates.
             PeerStatus::Ready(conn) => {
+                // Unregister flow (2 steps):
+                //   1. tcp.pool_remove (synchronous — stopping() is synchronous)
+                //   2. Fire-and-forget spawn of on_peer_disconnected (async
+                //      because it calls add_edges for edge removal broadcast)
                 let network_state = self.network_state.clone();
                 let clock = self.clock.clone();
                 let conn = conn.clone();
-                network_state.unregister(
-                    &clock,
-                    &conn,
-                    self.stream_id,
-                    self.closing_reason.clone().unwrap_or(ClosingReason::Unknown),
-                );
+                let tcp = self.tcp.clone();
+                tcp.pool_remove(conn.tier, &conn);
+                let info: crate::peer_manager::network_state::PeerDisconnectInfo =
+                    conn.as_ref().into();
+                #[cfg(test)]
+                let stream_id = self.stream_id;
+                network_state.clone().spawn("on_peer_disconnected", async move {
+                    network_state
+                        .on_peer_disconnected(
+                            &clock,
+                            &info,
+                            closing_reason,
+                            #[cfg(test)]
+                            stream_id,
+                            tcp,
+                        )
+                        .await;
+                });
             }
         }
     }
@@ -1641,12 +1669,13 @@ impl messaging::Handler<stream::Error> for PeerActor {
     fn handle(&mut self, err: stream::Error) {
         self.delay_if_registering(move |this| {
             let expected = match &err {
-                stream::Error::Recv(stream::RecvError::MessageTooLarge { .. }) => {
-                    this.stop(ClosingReason::Ban(ReasonForBan::Abusive));
-                    true
-                }
                 // It is expected in a sense that the peer might be just slow.
                 stream::Error::Send(stream::SendError::QueueOverflow { .. }) => true,
+                // A peer might be malicious and send bad data, so a protocol violation is
+                // expected.
+                stream::Error::Recv(stream::RecvError::NetworkProtocolViolation(_)) => true,
+                // The incoming semaphore can be closed when neard is shutting down.
+                stream::Error::Recv(stream::RecvError::IncomingSemaphoreClosed) => true,
                 stream::Error::Recv(stream::RecvError::IO(err))
                 | stream::Error::Send(stream::SendError::IO(err)) => match err.kind() {
                 // Connection has been closed.
@@ -1672,8 +1701,28 @@ impl messaging::Handler<stream::Error> for PeerActor {
     }
 }
 
-impl messaging::Handler<stream::Frame> for PeerActor {
-    fn handle(&mut self, stream::Frame(msg): stream::Frame) {
+/// Checks that the parsed header of a received borsh-encoded message matches its decoded body.
+fn check_header_matches_body(
+    encoding: Encoding,
+    header: Option<&PeerMessageHeader>,
+    msg: &PeerMessage,
+) -> Result<(), stream::NetworkProtocolViolation> {
+    if encoding != Encoding::Borsh {
+        return Ok(());
+    }
+    let header =
+        header.ok_or_else(|| stream::NetworkProtocolViolation::MissingHeader(msg.kind()))?;
+    if header.kind() != msg.kind() {
+        return Err(stream::NetworkProtocolViolation::KindMismatch {
+            header: header.kind(),
+            body: msg.kind(),
+        });
+    }
+    Ok(())
+}
+
+impl messaging::Handler<IncomingFrame> for PeerActor {
+    fn handle(&mut self, IncomingFrame { message: msg, recv_permit }: IncomingFrame) {
         self.delay_if_registering(move |this| {
             let _span = tracing::debug_span!(
                 target: "network",
@@ -1696,13 +1745,47 @@ impl messaging::Handler<stream::Frame> for PeerActor {
                 this.tracker.lock().increment_received(&this.clock, msg.len() as u64);
             }
 
-            let mut peer_msg = match PeerMessage::deserialize(&msg) {
-                Ok(msg) => msg,
+            let (header, mut peer_msg) = match PeerMessage::deserialize_frames(&msg) {
+                Ok(parsed) => parsed,
                 Err(err) => {
-                    tracing::debug!(target: "network", data = %near_fmt::AbbrBytes(&msg), peer_info = %this.peer_info, %err, "received invalid data");
+                    tracing::debug!(
+                        target: "network",
+                        header = %near_fmt::AbbrBytes(msg.header.as_ref().map(|h| h.as_slice())),
+                        body = %near_fmt::AbbrBytes(&msg.body),
+                        peer_info = %this.peer_info,
+                        %err,
+                        "can't parse PeerMessage frames");
                     return;
                 }
             };
+            if let Err(err) = check_header_matches_body(msg.encoding, header.as_ref(), &peer_msg) {
+                tracing::debug!(target: "network", peer_info = %this.peer_info, %err, "header kind doesn't match body kind");
+                this.stop(ClosingReason::StreamError);
+                return;
+            }
+            if this.encoding.is_none() {
+                // The stream accepts messages only in the encoding of the first one, see
+                // `FramedStream::run_recv_loop`.
+                this.encoding = Some(msg.encoding);
+                tracing::debug!(target: "network", encoding = ?msg.encoding, peer_info = %this.peer_info, "negotiated encoding");
+            }
+
+            // Enforce a per-message-type size limit.
+            // The body of a borsh-encoded message is checked before it is read, see `stream`.
+            let max_size = peer_msg.max_size();
+            if msg.body.len() > max_size {
+                let msg_variant = peer_msg.msg_variant();
+                metrics::MessageDropped::TooLargeForType.inc_msg_type(msg_variant);
+                tracing::debug!(
+                    target: "network",
+                    peer_info = %this.peer_info,
+                    %msg_variant,
+                    msg_len = msg.body.len(),
+                    max_size,
+                    "received a message exceeding the size limit for its type, dropping it",
+                );
+                return;
+            }
 
             tracing::trace!(target: "network", %peer_msg, "received message");
 
@@ -1752,7 +1835,7 @@ impl messaging::Handler<stream::Frame> for PeerActor {
                         }
                     }
                     // Handle the message.
-                    this.handle_msg_ready(conn.clone(), peer_msg);
+                    this.handle_msg_ready(conn.clone(), peer_msg, recv_permit);
                 }
             }
         });
@@ -1763,7 +1846,7 @@ impl messaging::Handler<SpanWrapped<SendMessage>> for PeerActor {
     fn handle(&mut self, msg: SpanWrapped<SendMessage>) {
         self.delay_if_registering(move |this| {
             let msg = msg.span_unwrap();
-            this.send_message(&msg.message);
+            this.send_message_inner(&msg.message, msg.reserved_permit);
         });
     }
 }
@@ -1814,4 +1897,46 @@ enum PeerStatus {
     Connecting(HandshakeSignalSender, ConnectingStatus),
     /// Ready to go.
     Ready(Arc<connection::Connection>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parsed header must match the decoded body.
+    #[test]
+    fn check_borsh_frames_matches_header_and_body() {
+        let msg =
+            PeerMessage::PeersRequest(PeersRequest { max_peers: None, max_direct_peers: None });
+        let frames = msg.serialize_with_encoding(Encoding::Borsh);
+        let (header, decoded) = PeerMessage::deserialize_frames(&frames).unwrap();
+        assert_eq!(decoded, msg);
+        assert!(check_header_matches_body(Encoding::Borsh, header.as_ref(), &decoded).is_ok());
+
+        let other = PeerMessage::Disconnect(Disconnect { remove_from_connection_store: false });
+        assert!(check_header_matches_body(Encoding::Borsh, header.as_ref(), &other).is_err());
+
+        // Make a bad message with PeersRequest header and Disconnect body.
+        // A header and body of different kinds parse fine, but the check rejects them.
+        let mut mismatched_frames = msg.serialize_with_encoding(Encoding::Borsh);
+        mismatched_frames.header = other.serialize_with_encoding(Encoding::Borsh).header;
+        let (header, decoded) = PeerMessage::deserialize_frames(&mismatched_frames).unwrap();
+        assert_eq!(decoded, msg);
+        assert!(matches!(
+            check_header_matches_body(Encoding::Borsh, header.as_ref(), &decoded),
+            Err(stream::NetworkProtocolViolation::KindMismatch { .. })
+        ));
+
+        let mut frames_without_header = frames;
+        frames_without_header.header = None;
+        let (header, decoded) = PeerMessage::deserialize_frames(&frames_without_header).unwrap();
+        assert!(header.is_none());
+        assert!(check_header_matches_body(Encoding::Borsh, header.as_ref(), &decoded).is_err());
+
+        // Protobuf messages have no header and are not checked.
+        let proto = msg.serialize_with_encoding(Encoding::Proto);
+        let (header, decoded) = PeerMessage::deserialize_frames(&proto).unwrap();
+        assert!(header.is_none());
+        assert!(check_header_matches_body(Encoding::Proto, header.as_ref(), &decoded).is_ok());
+    }
 }

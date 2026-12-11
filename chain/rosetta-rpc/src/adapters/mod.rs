@@ -2,6 +2,11 @@ use near_async::messaging::CanSendAsync;
 use near_async::multithread::MultithreadRuntimeHandle;
 use near_chain_configs::Genesis;
 use near_client::ViewClientActor;
+use near_primitives::action::delegate::{
+    DelegateAction, DelegateActionV2, SignedDelegateAction, VersionedDelegateActionPayload,
+    VersionedSignedDelegateAction,
+};
+use near_primitives::transaction::TransactionNonce;
 use near_primitives::types::Balance;
 use validated_operations::ValidatedOperation;
 
@@ -88,7 +93,7 @@ async fn convert_genesis_records_to_transaction(
                 operation_identifier: crate::models::OperationIdentifier::new(&operations),
                 related_operations: None,
                 account: crate::models::AccountIdentifier {
-                    address: account_id.clone(),
+                    address: account_id,
                     sub_account: Some(crate::models::SubAccount::Locked.into()),
                     metadata: None,
                 },
@@ -109,6 +114,7 @@ async fn convert_genesis_records_to_transaction(
         related_transactions: Vec::new(),
         metadata: crate::models::TransactionMetadata {
             type_: crate::models::TransactionType::Block,
+            execution_status: None,
         },
     })
 }
@@ -147,6 +153,13 @@ pub(crate) async fn convert_block_to_transactions(
         near_primitives::types::BlockId::Hash(block.header.prev_hash),
     );
     let accounts_previous_state = crate::utils::query_accounts(
+        prev_block_id.clone(),
+        touched_account_ids.iter().cloned(),
+        view_client_addr.clone(),
+    )
+    .await?;
+
+    let previous_gas_keys = crate::gas_key_utils::GasKeyInfo::query(
         prev_block_id,
         touched_account_ids.iter().cloned(),
         view_client_addr.clone(),
@@ -158,6 +171,16 @@ pub(crate) async fn convert_block_to_transactions(
             block_hash: block.header.hash,
             state_changes_request:
                 near_primitives::views::StateChangesRequestView::AccountChanges {
+                    account_ids: touched_account_ids.clone(),
+                },
+        })
+        .await??;
+
+    let access_key_changes = view_client_addr
+        .send_async(near_client::GetStateChanges {
+            block_hash: block.header.hash,
+            state_changes_request:
+                near_primitives::views::StateChangesRequestView::AllAccessKeyChanges {
                     account_ids: touched_account_ids,
                 },
         })
@@ -179,6 +202,8 @@ pub(crate) async fn convert_block_to_transactions(
         accounts_changes,
         accounts_previous_state,
         exec_to_rx,
+        previous_gas_keys,
+        access_key_changes,
     )
     .await
     .map(|dict| dict.into_values().collect())
@@ -212,6 +237,74 @@ pub struct NearActions {
     pub sender_account_id: near_primitives::types::AccountId,
     pub receiver_account_id: near_primitives::types::AccountId,
     pub actions: Vec<near_primitives::transaction::Action>,
+}
+
+/// Pushes the rosetta operations for a delegate action (`Delegate` or
+/// `DelegateV2`) onto `operations`. A gas-key `DelegateV2`'s nonce index is
+/// carried in the delegate action operation's metadata so the action
+/// round-trips.
+fn push_delegate_action_operations(
+    operations: &mut Vec<crate::models::Operation>,
+    sender_account_identifier: &crate::models::AccountIdentifier,
+    receiver_account_identifier: &crate::models::AccountIdentifier,
+    signature: near_crypto::Signature,
+    delegate_action: DelegateAction,
+    nonce_index: Option<near_primitives::types::NonceIndex>,
+) {
+    let initiate_signed_delegate_action_operation_id =
+        crate::models::OperationIdentifier::new(operations);
+    operations.push(
+        validated_operations::InitiateSignedDelegateActionOperation {
+            sender_account: sender_account_identifier.clone(),
+        }
+        .into_operation(initiate_signed_delegate_action_operation_id.clone()),
+    );
+
+    let signed_delegate_action_operation_id = crate::models::OperationIdentifier::new(operations);
+    operations.push(
+        validated_operations::signed_delegate_action::SignedDelegateActionOperation {
+            receiver_id: receiver_account_identifier.clone(),
+            signature,
+        }
+        .into_related_operation(
+            signed_delegate_action_operation_id.clone(),
+            vec![initiate_signed_delegate_action_operation_id],
+        ),
+    );
+
+    let initiate_delegate_action_operation_id = crate::models::OperationIdentifier::new(operations);
+    operations.push(
+        validated_operations::initiate_delegate_action::InitiateDelegateActionOperation {
+            sender_account: delegate_action.sender_id.clone().into(),
+        }
+        .into_related_operation(
+            initiate_delegate_action_operation_id.clone(),
+            vec![signed_delegate_action_operation_id],
+        ),
+    );
+
+    let delegate_action_operation_id = crate::models::OperationIdentifier::new(operations);
+    let mut delegate_action_operation: validated_operations::DelegateActionOperation =
+        delegate_action.clone().into();
+    delegate_action_operation.nonce_index = nonce_index;
+    operations.push(delegate_action_operation.into_related_operation(
+        delegate_action_operation_id,
+        vec![initiate_delegate_action_operation_id],
+    ));
+
+    // We know that there are no delegate actions inside so this is guaranteed to
+    // be a single-level recursion.
+    let delegated_operations: Vec<crate::models::Operation> = NearActions {
+        sender_account_id: delegate_action.sender_id.clone(),
+        receiver_account_id: delegate_action.receiver_id.clone(),
+        actions: delegate_action
+            .actions
+            .into_iter()
+            .map(|a| a.into())
+            .collect::<Vec<near_primitives::transaction::Action>>(),
+    }
+    .into();
+    operations.extend(delegated_operations);
 }
 
 impl From<NearActions> for Vec<crate::models::Operation> {
@@ -393,7 +486,7 @@ impl From<NearActions> for Vec<crate::models::Operation> {
                         operations.push(
                             validated_operations::TransferOperation {
                                 account: sender_account_identifier.clone(),
-                                amount: -attached_amount.clone(),
+                                amount: -attached_amount,
                                 predecessor_id: Some(sender_account_identifier.clone()),
                             }
                             .into_operation(fund_transfer_operation_id.clone()),
@@ -425,68 +518,82 @@ impl From<NearActions> for Vec<crate::models::Operation> {
                     operations.push(deploy_contract_operation);
                 }
                 near_primitives::transaction::Action::Delegate(action) => {
-                    let initiate_signed_delegate_action_operation_id =
-                        crate::models::OperationIdentifier::new(&operations);
-                    operations.push(
-                        validated_operations::InitiateSignedDelegateActionOperation {
-                            sender_account: sender_account_identifier.clone(),
-                        }
-                        .into_operation(initiate_signed_delegate_action_operation_id.clone()),
+                    push_delegate_action_operations(
+                        &mut operations,
+                        &sender_account_identifier,
+                        &receiver_account_identifier,
+                        action.signature,
+                        action.delegate_action,
+                        None,
                     );
-
-                    let signed_delegate_action_operation_id =
-                        crate::models::OperationIdentifier::new(&operations);
-
-                    operations.push(
-                        validated_operations::signed_delegate_action::SignedDelegateActionOperation {
-                            receiver_id: receiver_account_identifier.clone(),
-                            signature: action.signature,
-                        }
-                        .into_related_operation(
-                            signed_delegate_action_operation_id.clone(),
-                            vec![initiate_signed_delegate_action_operation_id],
-                        )
+                }
+                near_primitives::transaction::Action::DelegateV2(action) => {
+                    let VersionedDelegateActionPayload::V2(inner) = action.delegate_action;
+                    let nonce = inner.nonce;
+                    let delegate_action = DelegateAction {
+                        sender_id: inner.sender_id,
+                        receiver_id: inner.receiver_id,
+                        actions: inner.actions,
+                        nonce: nonce.nonce(),
+                        max_block_height: inner.max_block_height,
+                        public_key: inner.public_key,
+                    };
+                    push_delegate_action_operations(
+                        &mut operations,
+                        &sender_account_identifier,
+                        &receiver_account_identifier,
+                        action.signature,
+                        delegate_action,
+                        nonce.nonce_index(),
                     );
-
-                    let initiate_delegate_action_operation_id =
-                        crate::models::OperationIdentifier::new(&operations);
-
-                    operations.push(validated_operations::initiate_delegate_action::InitiateDelegateActionOperation{
-                        sender_account: action.delegate_action.sender_id.clone().into()
-                    }.into_related_operation(initiate_delegate_action_operation_id.clone(), vec![signed_delegate_action_operation_id]));
-
-                    let delegate_action_operation_id =
-                        crate::models::OperationIdentifier::new(&operations);
-                    let delegate_action_operation: validated_operations::DelegateActionOperation =
-                        action.delegate_action.clone().into();
-
-                    operations.push(delegate_action_operation.into_related_operation(
-                        delegate_action_operation_id,
-                        vec![initiate_delegate_action_operation_id],
-                    ));
-
-                    // We know that there are no delegate actions inside so this is guaranteed to
-                    // be a single-level recursion.
-                    let delegated_operations: Vec<crate::models::Operation> = NearActions {
-                        sender_account_id: action.delegate_action.sender_id.clone(),
-                        receiver_account_id: action.delegate_action.receiver_id.clone(),
-                        actions: action
-                            .delegate_action
-                            .actions
-                            .into_iter()
-                            .map(|a| a.into())
-                            .collect::<Vec<near_primitives::transaction::Action>>(),
-                    }
-                    .into();
-
-                    operations.extend(delegated_operations);
-                } // TODO(#8469): Implement delegate action support, for now they are ignored.
+                }
                 near_primitives::transaction::Action::DeployGlobalContract(_)
                 | near_primitives::transaction::Action::UseGlobalContract(_) => {
                     // TODO(#12639): Implement global contracts support, ignored for now.
                 }
-                near_primitives::transaction::Action::DeterministicStateInit(_) => {
+                near_primitives::transaction::Action::DeterministicStateInit(_)
+                | near_primitives::transaction::Action::UniversalStateInit(_) => {
                     // TODO(#14073): Implement rosetta adapter, probably first requires global contracts, too
+                }
+                near_primitives::transaction::Action::TransferToGasKey(action) => {
+                    let initiate_op_id = crate::models::OperationIdentifier::new(&operations);
+                    operations.push(
+                        validated_operations::InitiateTransferToGasKeyOperation {
+                            sender_account: sender_account_identifier.clone(),
+                        }
+                        .into_operation(initiate_op_id.clone()),
+                    );
+                    operations.push(
+                        validated_operations::TransferToGasKeyOperation {
+                            account: receiver_account_identifier.clone(),
+                            amount: action.deposit,
+                            public_key: (&action.public_key).into(),
+                        }
+                        .into_related_operation(
+                            crate::models::OperationIdentifier::new(&operations),
+                            vec![initiate_op_id],
+                        ),
+                    );
+                }
+                near_primitives::transaction::Action::WithdrawFromGasKey(action) => {
+                    let initiate_op_id = crate::models::OperationIdentifier::new(&operations);
+                    operations.push(
+                        validated_operations::InitiateWithdrawFromGasKeyOperation {
+                            sender_account: sender_account_identifier.clone(),
+                        }
+                        .into_operation(initiate_op_id.clone()),
+                    );
+                    operations.push(
+                        validated_operations::WithdrawFromGasKeyOperation {
+                            account: receiver_account_identifier.clone(),
+                            amount: action.amount,
+                            public_key: (&action.public_key).into(),
+                        }
+                        .into_related_operation(
+                            crate::models::OperationIdentifier::new(&operations),
+                            vec![initiate_op_id],
+                        ),
+                    );
                 }
             }
         }
@@ -614,9 +721,10 @@ impl TryFrom<Vec<crate::models::Operation>> for NearActions {
                     let receiver_transfer_operation =
                         validated_operations::TransferOperation::try_from(tail_operation)?;
                     receiver_account_id.try_set(&receiver_transfer_operation.account)?;
-                    if !receiver_transfer_operation.amount.value.is_positive() {
+                    if !receiver_transfer_operation.amount.value.is_non_negative() {
                         return Err(crate::errors::ErrorKind::InvalidInput(
-                            "Receiver TRANSFER operations must have positive `amount`".to_string(),
+                            "Receiver TRANSFER operations must have non-negative `amount`"
+                                .to_string(),
                         ));
                     }
 
@@ -713,7 +821,7 @@ impl TryFrom<Vec<crate::models::Operation>> for NearActions {
                                 "Currency of TRANSFER has to be NEAR".to_string(),
                             ));
                         }
-                        if transfer_operation.amount.value.is_positive()
+                        if transfer_operation.amount.value.is_non_negative()
                             || Balance::from_yoctonear(
                                 transfer_operation.amount.value.absolute_difference(),
                             ) != function_call_operation.attached_amount
@@ -725,15 +833,12 @@ impl TryFrom<Vec<crate::models::Operation>> for NearActions {
                         }
                         sender_account_id.try_set(&transfer_operation.account)?;
                     }
-                    actions.push(
-                        near_primitives::transaction::FunctionCallAction {
-                            method_name: function_call_operation.method_name,
-                            args: function_call_operation.args,
-                            gas: function_call_operation.attached_gas,
-                            deposit: function_call_operation.attached_amount,
-                        }
-                        .into(),
-                    )
+                    actions.push(near_primitives::transaction::Action::function_call_with_deposit(
+                        function_call_operation.method_name,
+                        function_call_operation.args,
+                        function_call_operation.attached_gas,
+                        function_call_operation.attached_amount,
+                    ))
                 }
                 crate::models::OperationType::DelegateAction => {
                     let delegate_action_operation =
@@ -751,48 +856,120 @@ impl TryFrom<Vec<crate::models::Operation>> for NearActions {
                     delegate_proxy_account_id
                         .try_set(&initiate_signed_delegate_action_operation.sender_account)?;
 
-                    let delegate_action: near_primitives::transaction::Action =
-                        near_primitives::action::delegate::SignedDelegateAction {
-                            delegate_action: near_primitives::action::delegate::DelegateAction {
-                                sender_id: initiate_delegate_action_operation
-                                    .sender_account
-                                    .address
-                                    .into(),
-                                receiver_id: delegate_action_operation.receiver_id.address.into(),
-                                actions: {
-                                    let mut non_delegate_actions = vec![];
-                                    for action in actions {
-                                        non_delegate_actions.push(match action.try_into() {
-                                            Ok(a) => a,
-                                            Err(_) => {
-                                                return Err(
-                                                    crate::errors::ErrorKind::InvalidInput(
-                                                        "Nested delegate actions not allowed"
-                                                            .to_string(),
-                                                    ),
-                                                );
-                                            }
-                                        });
-                                    }
-                                    non_delegate_actions
-                                },
-                                nonce: delegate_action_operation.nonce,
-                                max_block_height: delegate_action_operation.max_block_height,
-                                public_key: match (&delegate_action_operation.public_key).try_into()
-                                {
-                                    Ok(o) => o,
+                    let delegate_action = DelegateAction {
+                        sender_id: initiate_delegate_action_operation.sender_account.address.into(),
+                        receiver_id: delegate_action_operation.receiver_id.address.into(),
+                        actions: {
+                            let mut non_delegate_actions = vec![];
+                            for action in actions {
+                                non_delegate_actions.push(match action.try_into() {
+                                    Ok(a) => a,
                                     Err(_) => {
                                         return Err(crate::errors::ErrorKind::InvalidInput(
-                                            "Invalid public key on delegate action".to_string(),
+                                            "Nested delegate actions not allowed".to_string(),
                                         ));
                                     }
+                                });
+                            }
+                            non_delegate_actions
+                        },
+                        nonce: delegate_action_operation.nonce,
+                        max_block_height: delegate_action_operation.max_block_height,
+                        public_key: match (&delegate_action_operation.public_key).try_into() {
+                            Ok(o) => o,
+                            Err(_) => {
+                                return Err(crate::errors::ErrorKind::InvalidInput(
+                                    "Invalid public key on delegate action".to_string(),
+                                ));
+                            }
+                        },
+                    };
+                    let signature = signed_delegate_action_operation.signature;
+                    // a nonce index identifies a gas-key `DelegateV2`; without
+                    // one the action is a plain `Delegate`. A `DelegateV2` with
+                    // a plain nonce is reconstructed as the semantically
+                    // equivalent plain `Delegate`.
+                    let delegate_action = match delegate_action_operation.nonce_index {
+                        None => near_primitives::transaction::Action::Delegate(Box::new(
+                            SignedDelegateAction { delegate_action, signature },
+                        )),
+                        Some(nonce_index) => {
+                            let DelegateAction {
+                                sender_id,
+                                receiver_id,
+                                actions,
+                                nonce,
+                                max_block_height,
+                                public_key,
+                            } = delegate_action;
+                            near_primitives::transaction::Action::DelegateV2(Box::new(
+                                VersionedSignedDelegateAction {
+                                    delegate_action: DelegateActionV2 {
+                                        sender_id,
+                                        receiver_id,
+                                        actions,
+                                        nonce: TransactionNonce::from_nonce_and_index(
+                                            nonce,
+                                            nonce_index,
+                                        ),
+                                        max_block_height,
+                                        public_key,
+                                    }
+                                    .into(),
+                                    signature,
                                 },
-                            },
-                            signature: signed_delegate_action_operation.signature,
+                            ))
                         }
-                        .into();
+                    };
 
                     actions = vec![delegate_action];
+                }
+                crate::models::OperationType::TransferToGasKey => {
+                    let op =
+                        validated_operations::TransferToGasKeyOperation::try_from(tail_operation)?;
+                    receiver_account_id.try_set(&op.account)?;
+                    let initiate_op =
+                        validated_operations::InitiateTransferToGasKeyOperation::try_from_option(
+                            operations.next(),
+                        )?;
+                    sender_account_id.try_set(&initiate_op.sender_account)?;
+                    let public_key = (&op.public_key).try_into().map_err(|_| {
+                        crate::errors::ErrorKind::InvalidInput(format!(
+                            "Invalid public_key: {:?}",
+                            op.public_key
+                        ))
+                    })?;
+                    actions.push(
+                        near_primitives::action::TransferToGasKeyAction {
+                            public_key,
+                            deposit: op.amount,
+                        }
+                        .into(),
+                    )
+                }
+                crate::models::OperationType::WithdrawFromGasKey => {
+                    let op = validated_operations::WithdrawFromGasKeyOperation::try_from(
+                        tail_operation,
+                    )?;
+                    receiver_account_id.try_set(&op.account)?;
+                    let initiate_op =
+                        validated_operations::InitiateWithdrawFromGasKeyOperation::try_from_option(
+                            operations.next(),
+                        )?;
+                    sender_account_id.try_set(&initiate_op.sender_account)?;
+                    let public_key = (&op.public_key).try_into().map_err(|_| {
+                        crate::errors::ErrorKind::InvalidInput(format!(
+                            "Invalid public_key: {:?}",
+                            op.public_key
+                        ))
+                    })?;
+                    actions.push(
+                        near_primitives::action::WithdrawFromGasKeyAction {
+                            public_key,
+                            amount: op.amount,
+                        }
+                        .into(),
+                    )
                 }
                 crate::models::OperationType::InitiateCreateAccount
                 | crate::models::OperationType::InitiateDeleteAccount
@@ -803,6 +980,9 @@ impl TryFrom<Vec<crate::models::Operation>> for NearActions {
                 | crate::models::OperationType::SignedDelegateAction
                 | crate::models::OperationType::InitiateSignedDelegateAction
                 | crate::models::OperationType::InitiateDelegateAction
+                | crate::models::OperationType::InitiateTransferToGasKey
+                | crate::models::OperationType::InitiateWithdrawFromGasKey
+                | crate::models::OperationType::GasKeyBalanceBurnt
                 | crate::models::OperationType::DeleteAccount => {
                     return Err(crate::errors::ErrorKind::InvalidInput(format!(
                         "Unexpected operation `{:?}`",
@@ -853,7 +1033,10 @@ impl TryFrom<Vec<crate::models::Operation>> for NearActions {
 mod tests {
     use super::*;
     use near_crypto::{KeyType, SecretKey};
-    use near_primitives::action::delegate::{DelegateAction, SignedDelegateAction};
+    use near_primitives::action::delegate::{
+        DelegateAction, DelegateActionV2, SignedDelegateAction, VersionedSignedDelegateAction,
+    };
+    use near_primitives::transaction::TransactionNonce;
     use near_primitives::transaction::{Action, TransferAction};
     use near_primitives::types::Gas;
 
@@ -896,24 +1079,14 @@ mod tests {
             near_primitives::transaction::DeployContractAction { code: b"binary-data".to_vec() }
                 .into(),
         ];
-        let function_call_without_balance_actions = vec![
-            near_primitives::transaction::FunctionCallAction {
-                method_name: "method-name".parse().unwrap(),
-                args: b"args".to_vec(),
-                gas: Gas::from_gas(100500),
-                deposit: Balance::ZERO,
-            }
-            .into(),
-        ];
-        let function_call_with_balance_actions = vec![
-            near_primitives::transaction::FunctionCallAction {
-                method_name: "method-name".parse().unwrap(),
-                args: b"args".to_vec(),
-                gas: Gas::from_gas(100500),
-                deposit: Balance::MAX,
-            }
-            .into(),
-        ];
+        let function_call_without_balance_actions =
+            vec![Action::function_call("method-name", b"args", Gas::from_gas(100500))];
+        let function_call_with_balance_actions = vec![Action::function_call_with_deposit(
+            "method-name",
+            b"args",
+            Gas::from_gas(100500),
+            Balance::MAX,
+        )];
 
         let wallet_style_create_account_actions =
             [create_account_actions.to_vec(), add_key_actions.to_vec(), transfer_actions.to_vec()]
@@ -933,6 +1106,23 @@ mod tests {
         ]
         .concat();
 
+        let sk = SecretKey::from_seed(KeyType::ED25519, "gas-key-test");
+        let gas_key_pk = sk.public_key();
+        let transfer_to_gas_key_actions = vec![
+            near_primitives::action::TransferToGasKeyAction {
+                public_key: gas_key_pk.clone(),
+                deposit: Balance::from_millinear(500),
+            }
+            .into(),
+        ];
+        let withdraw_from_gas_key_actions = vec![
+            near_primitives::action::WithdrawFromGasKeyAction {
+                public_key: gas_key_pk,
+                amount: Balance::from_millinear(200),
+            }
+            .into(),
+        ];
+
         let non_sir_compatible_actions = vec![
             create_account_actions,
             delete_account_actions,
@@ -942,6 +1132,7 @@ mod tests {
             deploy_contract_actions,
             function_call_without_balance_actions,
             function_call_with_balance_actions,
+            transfer_to_gas_key_actions,
             wallet_style_create_account_actions,
             create_account_and_stake_immediately_actions,
             deploy_contract_and_call_it_actions,
@@ -968,7 +1159,9 @@ mod tests {
             assert_eq!(near_actions_recreated.actions, near_actions.actions);
         }
 
-        let sir_compatible_actions = [non_sir_compatible_actions, vec![stake_actions]].concat();
+        let sir_compatible_actions =
+            [non_sir_compatible_actions, vec![stake_actions, withdraw_from_gas_key_actions]]
+                .concat();
         for actions in sir_compatible_actions {
             let near_actions = NearActions {
                 sender_account_id: "sender-is-receiver.near".parse().unwrap(),
@@ -1011,6 +1204,39 @@ mod tests {
                     max_block_height: 0,
                     public_key: sk.public_key(),
                 },
+                signature: sk.sign(&[0]),
+            }))],
+        };
+
+        let operations: Vec<crate::models::Operation> =
+            original_near_actions.clone().try_into().unwrap();
+
+        let converted_near_actions = NearActions::try_from(operations).unwrap();
+
+        assert_eq!(converted_near_actions, original_near_actions);
+    }
+
+    #[test]
+    fn test_delegate_v2_actions_bijection() {
+        let sk = SecretKey::from_seed(KeyType::ED25519, "");
+
+        let original_near_actions = NearActions {
+            sender_account_id: "proxy.near".parse().unwrap(),
+            receiver_account_id: "account.near".parse().unwrap(),
+            actions: vec![Action::DelegateV2(Box::new(VersionedSignedDelegateAction {
+                delegate_action: DelegateActionV2 {
+                    sender_id: "account.near".parse().unwrap(),
+                    receiver_id: "receiver.near".parse().unwrap(),
+                    actions: vec![
+                        Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(1) })
+                            .try_into()
+                            .unwrap(),
+                    ],
+                    nonce: TransactionNonce::from_nonce_and_index(0, 5),
+                    max_block_height: 0,
+                    public_key: sk.public_key(),
+                }
+                .into(),
                 signature: sk.sign(&[0]),
             }))],
         };

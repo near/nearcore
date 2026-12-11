@@ -4,10 +4,6 @@ use crate::StorageError;
 use crate::contract::ContractStorage;
 use crate::trie::TrieAccess;
 use crate::trie::{KeyLookupMode, TrieChanges};
-use near_primitives::account::AccountContract;
-use near_primitives::action::GlobalContractIdentifier;
-use near_primitives::apply::ApplyChunkReason;
-use near_primitives::global_contract::ContractIsLocalError;
 use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::stateless_validation::contract_distribution::ContractUpdates;
 use near_primitives::trie_key::{SmallKeyVec, TrieKey};
@@ -15,12 +11,12 @@ use near_primitives::types::{
     AccountId, RawStateChange, RawStateChanges, RawStateChangesWithTrieKey, StateChangeCause,
     StateRoot,
 };
-use near_vm_runner::ContractCode;
-use std::collections::BTreeMap;
+use near_primitives_core::code::ContractCode;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
 
 mod iterator;
 
-/// Key-value update. Contains a TrieKey and a value.
 #[derive(Clone)]
 pub struct TrieKeyValueUpdate {
     pub trie_key: TrieKey,
@@ -35,11 +31,34 @@ pub type TrieUpdates = BTreeMap<Vec<u8>, TrieKeyValueUpdate>;
 pub struct TrieUpdate {
     pub trie: Trie,
     contract_storage: ContractStorage,
+    contract_compilation_tracker: ContractCompilationTracker,
     committed: RawStateChanges,
     prospective: TrieUpdates,
 }
 
 static_assertions::assert_impl_all!(TrieUpdate: Send, Sync);
+
+#[derive(Default)]
+/// Code admitted during this chunk, including deferred or failed receipts.
+///
+/// Admission itself happens per receipt, pre-flight. This shared chunk-level
+/// tracker carries the remaining budget between receipts and is used for
+/// persisting the compilation status per hash, after all receipts of the chunk
+/// were processed. Unlike deployments, compilation status updates are not
+/// rolled back on failing receipts.
+struct ContractCompilationTracker {
+    compilations: BTreeSet<CryptoHash>,
+    total_bytes: u64,
+    limit_reached: bool,
+    allow_one_overrun: bool,
+}
+
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub enum ContractCompilationAdmission {
+    Admitted,
+    Deferred,
+}
 
 pub enum TrieUpdateValuePtr<'a> {
     Ref(&'a Trie, OptimizedValueRef),
@@ -80,12 +99,40 @@ pub struct TrieUpdateResult {
     pub contract_updates: ContractUpdates,
 }
 
+/// A `TrieUpdate` whose trie has a recording budget set, from
+/// `TrieUpdate::with_recording_budget`. Clears the budget when dropped, however the scope is
+/// left.
+pub struct RecordingBudget<'a> {
+    trie_update: &'a mut TrieUpdate,
+}
+
+impl Deref for RecordingBudget<'_> {
+    type Target = TrieUpdate;
+
+    fn deref(&self) -> &TrieUpdate {
+        self.trie_update
+    }
+}
+
+impl DerefMut for RecordingBudget<'_> {
+    fn deref_mut(&mut self) -> &mut TrieUpdate {
+        self.trie_update
+    }
+}
+
+impl Drop for RecordingBudget<'_> {
+    fn drop(&mut self) {
+        self.trie_update.trie.clear_recording_budget();
+    }
+}
+
 impl TrieUpdate {
     pub fn new(trie: Trie) -> Self {
         let trie_storage = trie.storage.clone();
         Self {
             trie,
             contract_storage: ContractStorage::new(trie_storage),
+            contract_compilation_tracker: Default::default(),
             committed: Default::default(),
             prospective: Default::default(),
         }
@@ -94,10 +141,12 @@ impl TrieUpdate {
     /// Clones the `TrieUpdate` for transaction preparation.
     /// The cloned `TrieUpdate` will have a new recorder for trie reads,
     /// while sharing the same underlying committed and prospective changes.
+    /// It sees the contracts deployed in them too, so the producer can run those contracts.
     pub fn clone_for_tx_preparation(&self) -> TrieUpdate {
         Self {
             trie: self.trie.recording_reads_new_recorder(),
-            contract_storage: ContractStorage::new(self.trie.storage.clone()),
+            contract_storage: self.contract_storage.clone_deploys(),
+            contract_compilation_tracker: Default::default(),
             committed: self.committed.clone(),
             prospective: self.prospective.clone(),
         }
@@ -115,9 +164,50 @@ impl TrieUpdate {
         &self.trie
     }
 
-    /// Gets a clone of the `ContractStorage`` (which internally points to the same storage).
-    pub fn contract_storage(&self) -> ContractStorage {
-        self.contract_storage.clone()
+    /// Caps what the trie may record at `limit` more bytes until the returned guard is dropped,
+    /// as `Trie::set_recording_budget` describes. Reads go through the guard, which derefs to
+    /// this update.
+    ///
+    /// Returns `None` if the trie doesn't record: the budget counts recorded bytes, so it would
+    /// cap nothing, and reads would go on uncapped.
+    #[must_use = "the budget is cleared when the guard is dropped"]
+    pub fn with_recording_budget(&mut self, limit: usize) -> Option<RecordingBudget<'_>> {
+        self.trie.recorder.as_ref()?;
+        self.trie.set_recording_budget(limit);
+        Some(RecordingBudget { trie_update: self })
+    }
+
+    pub fn contract_storage(&self) -> &ContractStorage {
+        &self.contract_storage
+    }
+
+    /// Attempts to admit a deterministic compilation, not a local cache miss or
+    /// speculative background preparation. Repeated uses of the same code count
+    /// once for both deduplication and byte accounting.
+    pub fn try_admit_contract_compilation(
+        &mut self,
+        code_hash: CryptoHash,
+        code_len: u64,
+        limit: u64,
+    ) -> ContractCompilationAdmission {
+        self.contract_compilation_tracker.try_admit(code_hash, code_len, limit)
+    }
+
+    pub fn is_contract_compilation_admitted(&self, code_hash: &CryptoHash) -> bool {
+        self.contract_compilation_tracker.compilations.contains(code_hash)
+    }
+
+    /// Only the first delayed receipt may admit one cold hash beyond the chunk budget.
+    pub fn set_contract_compilation_overrun_allowed(&mut self, allowed: bool) {
+        self.contract_compilation_tracker.allow_one_overrun = allowed;
+    }
+
+    pub fn contract_compilation_limit_reached(&self) -> bool {
+        self.contract_compilation_tracker.limit_reached
+    }
+
+    pub fn take_contract_compilations(&mut self) -> (BTreeSet<CryptoHash>, u64) {
+        self.contract_compilation_tracker.take()
     }
 
     pub fn get_ref(
@@ -304,53 +394,8 @@ impl TrieUpdate {
         self.contract_storage.record_deploy(code);
     }
 
-    /// Records an access to the contract code due to a function call.
-    ///
-    /// The contract code is either included in the state witness or distributed
-    /// separately from the witness (see `ExcludeContractCodeFromStateWitness` feature).
-    /// In the former case, we record a Trie read from the `TrieKey::ContractCode` for each contract.
-    /// In the latter case, the Trie read does not happen and the code-size does not contribute to
-    /// the storage-proof limit. Instead we just record that the code with the given hash was called,
-    /// so that we can identify which contract-code to distribute to the validators.
-    pub fn record_contract_call(
-        &self,
-        account_id: AccountId,
-        code_hash: CryptoHash,
-        account_contract: &AccountContract,
-        apply_reason: ApplyChunkReason,
-    ) -> Result<(), StorageError> {
-        // The recording of contracts when they are excluded from the witness are only for
-        // distributing them to the validators, and not needed for validating the chunks, thus we
-        // skip the recording if we are not applying the chunk for updating the shard.
-        if apply_reason != ApplyChunkReason::UpdateTrackedShard {
-            return Ok(());
-        }
-
-        // Only record the call if trie contains the contract (with the given hash) being called
-        // deployed to the given account. This avoids recording contracts that do not exist or are
-        // newly-deployed to the account. Note that the check below to see if the contract exists
-        // has no side effects (not charging gas or recording trie nodes)
-        let trie_key = match GlobalContractIdentifier::try_from(account_contract.clone()) {
-            Err(ContractIsLocalError::NotDeployed) => return Ok(()),
-            Err(ContractIsLocalError::Deployed(_)) => TrieKey::ContractCode { account_id },
-            Ok(identifier) => TrieKey::GlobalContractCode { identifier: identifier.into() },
-        };
-        let mut key = SmallKeyVec::new_const();
-        trie_key.append_into(&mut key);
-        let contract_ref = self
-            .trie
-            .get_optimized_ref(&key, KeyLookupMode::MemOrFlatOrTrie, AccessOptions::NO_SIDE_EFFECTS)
-            .or_else(|err| {
-                // If the value for the trie key is not found, we treat it as if the contract does not exist.
-                // In this case, we ignore the error and skip recording the contract call below.
-                if matches!(err, StorageError::MissingTrieValue(_)) { Ok(None) } else { Err(err) }
-            })?;
-        let contract_exists =
-            contract_ref.is_some_and(|value_ref| value_ref.value_hash() == code_hash);
-        if contract_exists {
-            self.contract_storage.record_call(code_hash);
-        }
-        Ok(())
+    pub fn record_global_contract_deploy(&self, code: ContractCode) {
+        self.contract_storage.record_global_contract_deploy(code);
     }
 }
 
@@ -364,17 +409,65 @@ impl TrieAccess for TrieUpdate {
     }
 }
 
+impl ContractCompilationTracker {
+    fn try_admit(
+        &mut self,
+        code_hash: CryptoHash,
+        code_len: u64,
+        limit: u64,
+    ) -> ContractCompilationAdmission {
+        if self.compilations.contains(&code_hash) {
+            return ContractCompilationAdmission::Admitted;
+        }
+        if code_len > limit.saturating_sub(self.total_bytes) {
+            self.limit_reached = true;
+            if !std::mem::take(&mut self.allow_one_overrun) {
+                return ContractCompilationAdmission::Deferred;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(code_len);
+        self.compilations.insert(code_hash);
+        ContractCompilationAdmission::Admitted
+    }
+
+    fn take(&mut self) -> (BTreeSet<CryptoHash>, u64) {
+        let tracker = std::mem::take(self);
+        (tracker.compilations, tracker.total_bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ShardUId;
     use crate::test_utils::TestTriesBuilder;
+    use crate::trie::NewTrieNodes;
     use near_primitives::hash::CryptoHash;
     use near_primitives::shard_layout::ShardLayout;
     const SHARD_VERSION: u32 = 1;
 
     fn test_key(key: Vec<u8>) -> TrieKey {
         TrieKey::ContractData { account_id: "alice".parse().unwrap(), key }
+    }
+
+    #[test]
+    fn contract_compilation_tracker_admission_boundary() {
+        let mut tracker = ContractCompilationTracker::default();
+        let first = hash(b"first");
+        let second = hash(b"second");
+
+        assert_eq!(tracker.try_admit(first, 4, 10), ContractCompilationAdmission::Admitted);
+        assert_eq!(tracker.try_admit(first, 4, 10), ContractCompilationAdmission::Admitted);
+        assert_eq!(tracker.try_admit(second, 6, 10), ContractCompilationAdmission::Admitted);
+        assert!(!tracker.limit_reached);
+
+        let third = hash(b"third");
+        assert_eq!(tracker.try_admit(third, 1, 10), ContractCompilationAdmission::Deferred);
+        assert!(tracker.limit_reached);
+        let (compilations, total_bytes) = tracker.take();
+        assert_eq!(compilations, BTreeSet::from([first, second]));
+        assert_eq!(total_bytes, 10);
+        assert!(!tracker.limit_reached);
     }
 
     #[test]
@@ -393,7 +486,7 @@ mod tests {
         let trie_changes = trie_update.finalize().unwrap().trie_changes;
         let mut store_update = tries.store_update();
         let new_root = tries.apply_all(&trie_changes, shard_uid, &mut store_update);
-        store_update.commit().unwrap();
+        store_update.commit();
         let trie_update2 = tries.new_trie_update(shard_uid, new_root);
         assert_eq!(
             trie_update2.get(&test_key(b"dog".to_vec()), AccessOptions::DEFAULT),
@@ -410,6 +503,73 @@ mod tests {
         );
     }
 
+    /// A trie over the nodes that a chunk added reads what the chunk's state holds before the
+    /// changes are in the store, and records what the trie of the stored changes does, so a call
+    /// run on it reads and records as it does in apply.
+    #[test]
+    fn trie_with_new_nodes_reads_and_records_like_the_stored_trie() {
+        let shard_layout = ShardLayout::multi_shard(2, SHARD_VERSION);
+        let shard_uid = shard_layout.shard_uids().next().unwrap();
+        let tries = TestTriesBuilder::new()
+            .with_shard_layout(shard_layout)
+            .with_flat_storage(true)
+            .with_in_memory_tries(true)
+            .build();
+        let key = |index: u32| test_key(format!("key{index:04}").into_bytes());
+        let cause = StateChangeCause::TransactionProcessing { tx_hash: CryptoHash::default() };
+
+        // A state in the store with enough keys for a trie of some depth.
+        let mut update = tries.new_trie_update(shard_uid, Trie::EMPTY_ROOT);
+        (0..300).for_each(|index| update.set(key(index), vec![1; 100]));
+        update.commit(cause.clone());
+        let trie_changes = update.finalize().unwrap().trie_changes;
+        let mut store_update = tries.store_update();
+        let old_root = tries.apply_all(&trie_changes, shard_uid, &mut store_update);
+        store_update.commit();
+        tries.apply_memtrie_changes(&trie_changes, shard_uid, 1);
+
+        // A chunk that overwrites a key with a large value, adds a key and removes one.
+        let mut update = tries.new_trie_update(shard_uid, old_root);
+        update.set(key(7), vec![2; 5000]);
+        update.set(key(1000), vec![3; 100]);
+        update.remove(key(8));
+        update.commit(cause);
+        let trie_changes = update.finalize().unwrap().trie_changes;
+        let new_root = trie_changes.new_root;
+        let new_nodes = NewTrieNodes::from_changes(&trie_changes);
+        assert!(!new_nodes.is_empty());
+        let with_new_nodes = tries.get_trie_with_new_nodes(shard_uid, new_root, new_nodes);
+
+        // What a read finds and records.
+        let read = |trie: &Trie, key: &TrieKey| {
+            let update = TrieUpdate::new(trie.recording_reads_new_recorder());
+            let value = update.get(key, AccessOptions::DEFAULT).unwrap();
+            (value, update.trie.recorded_storage_size_upper_bound())
+        };
+        let keys = (0..300).chain([1000]).map(key).collect::<Vec<_>>();
+
+        // The changes are not in the store yet, and the store alone can't read them: only the
+        // trie that has the new nodes does.
+        let store_only = tries.get_view_trie_for_shard(shard_uid, new_root);
+        let store_only = TrieUpdate::new(store_only.recording_reads_new_recorder());
+        assert!(store_only.get(&key(1000), AccessOptions::DEFAULT).is_err());
+        let before_store = keys.iter().map(|key| read(&with_new_nodes, key)).collect::<Vec<_>>();
+        assert_eq!(before_store[7].0, Some(vec![2; 5000]));
+        assert_eq!(before_store[8].0, None);
+        assert_eq!(before_store[300].0, Some(vec![3; 100]));
+
+        // Once they are stored, every key reads the same from the trie that has them in memory
+        // and from the stored one, and records the same.
+        let mut store_update = tries.store_update();
+        assert_eq!(tries.apply_all(&trie_changes, shard_uid, &mut store_update), new_root);
+        store_update.commit();
+        tries.apply_memtrie_changes(&trie_changes, shard_uid, 2);
+        let stored = tries.get_trie_for_shard(shard_uid, new_root);
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(before_store[index], read(&stored, key), "key {index}");
+        }
+    }
+
     #[test]
     fn trie_remove() {
         let shard_layout = ShardLayout::multi_shard(2, SHARD_VERSION);
@@ -424,7 +584,7 @@ mod tests {
         let trie_changes = trie_update.finalize().unwrap().trie_changes;
         let mut store_update = tries.store_update();
         let new_root = tries.apply_all(&trie_changes, shard_uid, &mut store_update);
-        store_update.commit().unwrap();
+        store_update.commit();
         assert_eq!(new_root, Trie::EMPTY_ROOT);
 
         // Add and right away delete element.
@@ -442,7 +602,7 @@ mod tests {
         let trie_changes = trie_update.finalize().unwrap().trie_changes;
         let mut store_update = tries.store_update();
         let new_root = tries.apply_all(&trie_changes, shard_uid, &mut store_update);
-        store_update.commit().unwrap();
+        store_update.commit();
         assert_eq!(new_root, Trie::EMPTY_ROOT);
 
         // Add, apply changes and then delete element.
@@ -453,7 +613,7 @@ mod tests {
         let trie_changes = trie_update.finalize().unwrap().trie_changes;
         let mut store_update = tries.store_update();
         let new_root = tries.apply_all(&trie_changes, shard_uid, &mut store_update);
-        store_update.commit().unwrap();
+        store_update.commit();
         assert_ne!(new_root, Trie::EMPTY_ROOT);
         let mut trie_update = tries.new_trie_update(shard_uid, new_root);
         trie_update.remove(test_key(b"dog".to_vec()));
@@ -462,7 +622,7 @@ mod tests {
         let trie_changes = trie_update.finalize().unwrap().trie_changes;
         let mut store_update = tries.store_update();
         let new_root = tries.apply_all(&trie_changes, shard_uid, &mut store_update);
-        store_update.commit().unwrap();
+        store_update.commit();
         assert_eq!(new_root, Trie::EMPTY_ROOT);
     }
 
@@ -477,7 +637,7 @@ mod tests {
         let trie_changes = trie_update.finalize().unwrap().trie_changes;
         let mut store_update = tries.store_update();
         let new_root = tries.apply_all(&trie_changes, ShardUId::single_shard(), &mut store_update);
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let mut trie_update = tries.new_trie_update(ShardUId::single_shard(), new_root);
         trie_update.set(test_key(b"dog2".to_vec()), b"puppy".to_vec());

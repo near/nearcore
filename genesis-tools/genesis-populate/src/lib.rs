@@ -26,6 +26,7 @@ use near_primitives::types::{
     AccountId, Balance, EpochId, Gas, ShardId, StateChangeCause, StateRoot,
 };
 use near_primitives::utils::to_timestamp;
+pub use near_runtime::bootstrap_congestion_info;
 use near_store::adapter::StoreUpdateAdapter;
 use near_store::genesis::{compute_storage_usage, initialize_genesis_state};
 use near_store::trie::update::TrieUpdateResult;
@@ -35,7 +36,6 @@ use near_store::{
 use near_time::Utc;
 use near_vm_runner::ContractCode;
 use nearcore::{NearConfig, NightshadeRuntime, NightshadeRuntimeExt};
-pub use node_runtime::bootstrap_congestion_info;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -86,8 +86,6 @@ pub struct GenesisBuilder {
     additional_accounts_code: Option<Vec<u8>>,
     additional_accounts_code_hash: CryptoHash,
     global_contracts: Vec<(GlobalContractIdentifier, Vec<u8>)>,
-
-    print_progress: bool,
 }
 
 impl GenesisBuilder {
@@ -117,13 +115,7 @@ impl GenesisBuilder {
             additional_accounts_code: None,
             additional_accounts_code_hash: CryptoHash::default(),
             global_contracts: Default::default(),
-            print_progress: false,
         }
-    }
-
-    pub fn print_progress(mut self) -> Self {
-        self.print_progress = true;
-        self
     }
 
     pub fn add_additional_accounts(mut self, num: u64) -> Self {
@@ -148,7 +140,7 @@ impl GenesisBuilder {
 
     pub fn build(mut self) -> Result<Self> {
         // First, apply whatever is defined by the genesis config.
-        let roots = get_genesis_state_roots(self.runtime.store())?
+        let roots = get_genesis_state_roots(self.runtime.store())
             .expect("genesis state roots not initialized.");
         let shard_layout = &self.genesis.config.shard_layout;
         let genesis_shard_version = shard_layout.version();
@@ -234,7 +226,7 @@ impl GenesisBuilder {
         let root = tries.apply_all(&trie_changes, shard_uid, &mut store_update);
         near_store::flat::FlatStateChanges::from_state_changes(&state_changes)
             .apply_to_flat_state(&mut store_update.flat_store_update(), shard_uid);
-        store_update.commit()?;
+        store_update.commit();
 
         self.roots.insert(shard_id, root);
         self.state_updates.insert(shard_id, tries.new_trie_update(shard_uid, root));
@@ -281,11 +273,16 @@ impl GenesisBuilder {
 
         store_update.merge(
             self.epoch_manager
-                .add_validator_proposals(
-                    BlockInfo::from_header(genesis.header(), 0),
+                .record_block_info(
+                    BlockInfo::from_header(
+                        genesis.header(),
+                        0,
+                        self.genesis.config.protocol_version,
+                    ),
                     *genesis.header().random_value(),
                 )
                 .unwrap()
+                .store_update
                 .into(),
         );
         store_update
@@ -317,8 +314,8 @@ impl GenesisBuilder {
 
         let head = Tip::from_header(genesis.header());
         store_update.save_head(&head).unwrap();
-        store_update.save_final_head(&head).unwrap();
-        store_update.commit().unwrap();
+        store_update.save_final_head(&head);
+        store_update.commit();
 
         Ok(())
     }
@@ -331,14 +328,12 @@ impl GenesisBuilder {
     ) -> Result<CongestionInfo> {
         let prev_hash = genesis.header().prev_hash();
         let trie = self.runtime.get_trie_for_shard(shard_id, prev_hash, state_root, true)?;
-        let protocol_config = self.runtime.get_protocol_config(genesis.header().epoch_id())?;
-        let runtime_config = protocol_config.runtime_config;
-        let congestion_info = bootstrap_congestion_info(&trie, &runtime_config, shard_id)?;
+        let congestion_info = bootstrap_congestion_info(&trie, shard_id)?;
         Ok(congestion_info)
     }
 
     fn add_additional_account(&mut self, account_id: AccountId) -> Result<()> {
-        let testing_init_balance = Balance::from_near(1_000_000);
+        let testing_init_balance = Balance::from_near(1_000_000_000);
         let testing_init_stake = Balance::ZERO;
         let shard_id = self.genesis.config.shard_layout.account_id_to_shard_id(&account_id);
         let mut records = self.unflushed_records.remove(&shard_id).unwrap_or_default();
@@ -355,11 +350,11 @@ impl GenesisBuilder {
         set_account(&mut state_update, account_id.clone(), &account);
         let account_record = StateRecord::Account { account_id: account_id.clone(), account };
         records.push(account_record);
-        let access_key_record = StateRecord::AccessKey {
-            account_id: account_id.clone(),
-            public_key: signer.public_key(),
-            access_key: AccessKey::full_access(),
-        };
+        let access_key_record = StateRecord::access_key(
+            account_id.clone(),
+            &signer.public_key(),
+            AccessKey::full_access(),
+        );
         set_access_key(
             &mut state_update,
             account_id.clone(),

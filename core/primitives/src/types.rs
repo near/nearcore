@@ -1,12 +1,14 @@
+use self::chunk_extra::ChunkExtra;
 use crate::account::{AccessKey, Account};
 use crate::errors::EpochError;
 use crate::hash::CryptoHash;
+use crate::merkle::merklize;
 use crate::shard_layout::ShardLayout;
-use crate::stateless_validation::spice_chunk_endorsement::SpiceStoredVerifiedEndorsement;
+use crate::spice::chunk_endorsement::SpiceStoredVerifiedEndorsement;
 use crate::trie_key::TrieKey;
 use borsh::{BorshDeserialize, BorshSerialize};
 pub use chunk_validator_stats::ChunkStats;
-use near_crypto::PublicKey;
+use near_crypto::{PublicKey, PublicKeyHandle};
 use near_primitives_core::hash::hash;
 /// Reexport primitive types
 pub use near_primitives_core::types::*;
@@ -16,8 +18,6 @@ use serde_with::serde_as;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
-
-use self::chunk_extra::ChunkExtra;
 
 mod chunk_validator_stats;
 
@@ -49,7 +49,7 @@ pub enum Finality {
 }
 
 /// Account ID with its public key.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct AccountWithPublicKey {
     pub account_id: AccountId,
@@ -158,26 +158,23 @@ pub type StateChangesKinds = Vec<StateChangeKind>;
 #[easy_ext::ext(StateChangesKindsExt)]
 impl StateChangesKinds {
     pub fn from_changes(
-        raw_changes: &mut dyn Iterator<Item = Result<RawStateChangesWithTrieKey, std::io::Error>>,
-    ) -> Result<StateChangesKinds, std::io::Error> {
+        raw_changes: &mut dyn Iterator<Item = RawStateChangesWithTrieKey>,
+    ) -> StateChangesKinds {
         raw_changes
             .filter_map(|raw_change| {
-                let RawStateChangesWithTrieKey { trie_key, .. } = match raw_change {
-                    Ok(p) => p,
-                    Err(e) => return Some(Err(e)),
-                };
+                let RawStateChangesWithTrieKey { trie_key, .. } = raw_change;
                 match trie_key {
                     TrieKey::Account { account_id } => {
-                        Some(Ok(StateChangeKind::AccountTouched { account_id }))
+                        Some(StateChangeKind::AccountTouched { account_id })
                     }
                     TrieKey::ContractCode { account_id } => {
-                        Some(Ok(StateChangeKind::ContractCodeTouched { account_id }))
+                        Some(StateChangeKind::ContractCodeTouched { account_id })
                     }
                     TrieKey::AccessKey { account_id, .. } => {
-                        Some(Ok(StateChangeKind::AccessKeyTouched { account_id }))
+                        Some(StateChangeKind::AccessKeyTouched { account_id })
                     }
                     TrieKey::ContractData { account_id, .. } => {
-                        Some(Ok(StateChangeKind::DataTouched { account_id }))
+                        Some(StateChangeKind::DataTouched { account_id })
                     }
                     _ => None,
                 }
@@ -225,6 +222,10 @@ pub enum StateChangeCause {
     _UnusedReshardingV2 = 10,
     /// Update persistent state kept by Bandwidth Scheduler after running the scheduling algorithm.
     BandwidthSchedulerStateUpdate = 11,
+    /// Persist compilation attempts independently of receipt success or cache eviction.
+    ContractCompilationStatusUpdate = 12,
+    /// Processing of an external contract call, by the unique id of its copy.
+    ExternalCallProcessing { transaction_id: CryptoHash } = 13,
 }
 
 /// This represents the committed changes in the Trie with a change cause.
@@ -241,13 +242,6 @@ pub struct RawStateChangesWithTrieKey {
     pub changes: Vec<RawStateChange>,
 }
 
-/// Consolidate state change of trie_key and the final value the trie key will be changed to
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, ProtocolSchema)]
-pub struct ConsolidatedStateChange {
-    pub trie_key: TrieKey,
-    pub value: Option<Vec<u8>>,
-}
-
 /// key that was updated -> list of updates with the corresponding indexing event.
 pub type RawStateChanges = std::collections::BTreeMap<Vec<u8>, RawStateChangesWithTrieKey>;
 
@@ -262,14 +256,44 @@ pub enum StateChangesRequest {
 
 #[derive(Debug)]
 pub enum StateChangeValue {
-    AccountUpdate { account_id: AccountId, account: Account },
-    AccountDeletion { account_id: AccountId },
-    AccessKeyUpdate { account_id: AccountId, public_key: PublicKey, access_key: AccessKey },
-    AccessKeyDeletion { account_id: AccountId, public_key: PublicKey },
-    DataUpdate { account_id: AccountId, key: StoreKey, value: StoreValue },
-    DataDeletion { account_id: AccountId, key: StoreKey },
-    ContractCodeUpdate { account_id: AccountId, code: Vec<u8> },
-    ContractCodeDeletion { account_id: AccountId },
+    AccountUpdate {
+        account_id: AccountId,
+        account: Account,
+    },
+    AccountDeletion {
+        account_id: AccountId,
+    },
+    AccessKeyUpdate {
+        account_id: AccountId,
+        public_key: PublicKeyHandle,
+        access_key: AccessKey,
+    },
+    AccessKeyDeletion {
+        account_id: AccountId,
+        public_key: PublicKeyHandle,
+    },
+    GasKeyNonceUpdate {
+        account_id: AccountId,
+        public_key: PublicKeyHandle,
+        index: NonceIndex,
+        nonce: Nonce,
+    },
+    DataUpdate {
+        account_id: AccountId,
+        key: StoreKey,
+        value: StoreValue,
+    },
+    DataDeletion {
+        account_id: AccountId,
+        key: StoreKey,
+    },
+    ContractCodeUpdate {
+        account_id: AccountId,
+        code: Vec<u8>,
+    },
+    ContractCodeDeletion {
+        account_id: AccountId,
+    },
 }
 
 impl StateChangeValue {
@@ -279,6 +303,7 @@ impl StateChangeValue {
             | StateChangeValue::AccountDeletion { account_id }
             | StateChangeValue::AccessKeyUpdate { account_id, .. }
             | StateChangeValue::AccessKeyDeletion { account_id, .. }
+            | StateChangeValue::GasKeyNonceUpdate { account_id, .. }
             | StateChangeValue::DataUpdate { account_id, .. }
             | StateChangeValue::DataDeletion { account_id, .. }
             | StateChangeValue::ContractCodeUpdate { account_id, .. }
@@ -298,12 +323,12 @@ pub type StateChanges = Vec<StateChangeWithCause>;
 #[easy_ext::ext(StateChangesExt)]
 impl StateChanges {
     pub fn from_changes(
-        raw_changes: impl Iterator<Item = Result<RawStateChangesWithTrieKey, std::io::Error>>,
-    ) -> Result<StateChanges, std::io::Error> {
+        raw_changes: impl Iterator<Item = RawStateChangesWithTrieKey>,
+    ) -> StateChanges {
         let mut state_changes = Self::new();
 
         for raw_change in raw_changes {
-            let RawStateChangesWithTrieKey { trie_key, changes } = raw_change?;
+            let RawStateChangesWithTrieKey { trie_key, changes } = raw_change;
 
             match trie_key {
                 TrieKey::Account { account_id } => state_changes.extend(changes.into_iter().map(
@@ -321,26 +346,42 @@ impl StateChanges {
                         },
                     },
                 )),
-                TrieKey::AccessKey { account_id, public_key } => {
+                TrieKey::AccessKey { account_id, key_handle } => {
                     state_changes.extend(changes.into_iter().map(
                         |RawStateChange { cause, data }| StateChangeWithCause {
                             cause,
                             value: if let Some(change_data) = data {
                                 StateChangeValue::AccessKeyUpdate {
                                     account_id: account_id.clone(),
-                                    public_key: public_key.clone(),
+                                    public_key: key_handle.clone(),
                                     access_key: <_>::try_from_slice(&change_data)
                                         .expect("Failed to parse internally stored access key"),
                                 }
                             } else {
                                 StateChangeValue::AccessKeyDeletion {
                                     account_id: account_id.clone(),
-                                    public_key: public_key.clone(),
+                                    public_key: key_handle.clone(),
                                 }
                             },
                         },
                     ))
                 }
+                TrieKey::GasKeyNonce { account_id, key_handle, index } => state_changes.extend(
+                    // Deletion of a nonce can only be done with a corresponding
+                    // deletion of the gas key, so we don't need to report these.
+                    changes.into_iter().filter_map(|RawStateChange { cause, data }| {
+                        data.map(|change_data| StateChangeWithCause {
+                            cause,
+                            value: StateChangeValue::GasKeyNonceUpdate {
+                                account_id: account_id.clone(),
+                                public_key: key_handle.clone(),
+                                index,
+                                nonce: Nonce::try_from_slice(&change_data)
+                                    .expect("Failed to parse internally stored gas key nonce"),
+                            },
+                        })
+                    }),
+                ),
                 TrieKey::ContractCode { account_id } => {
                     state_changes.extend(changes.into_iter().map(
                         |RawStateChange { cause, data }| StateChangeWithCause {
@@ -393,17 +434,23 @@ impl StateChanges {
                 TrieKey::BufferedReceiptGroupsQueueItem { .. } => {}
                 // Global contract code is not a part of account, so ignoring it as well.
                 TrieKey::GlobalContractCode { .. } => {}
+                // Global contract nonce is internal distribution state, not account data.
+                TrieKey::GlobalContractNonce { .. } => {}
+                TrieKey::ContractCompilationStatus { .. } => {}
+                TrieKey::PromiseYieldStatus { .. } => {}
+                TrieKey::YieldIdToDataId { .. } => {}
+                TrieKey::DataIdToYieldId { .. } => {}
             }
         }
 
-        Ok(state_changes)
+        state_changes
     }
     pub fn from_account_changes(
-        raw_changes: impl Iterator<Item = Result<RawStateChangesWithTrieKey, std::io::Error>>,
-    ) -> Result<StateChanges, std::io::Error> {
-        let state_changes = Self::from_changes(raw_changes)?;
+        raw_changes: impl Iterator<Item = RawStateChangesWithTrieKey>,
+    ) -> StateChanges {
+        let state_changes = Self::from_changes(raw_changes);
 
-        Ok(state_changes
+        state_changes
             .into_iter()
             .filter(|state_change| {
                 matches!(
@@ -412,32 +459,33 @@ impl StateChanges {
                         | StateChangeValue::AccountDeletion { .. }
                 )
             })
-            .collect())
+            .collect()
     }
 
     pub fn from_access_key_changes(
-        raw_changes: impl Iterator<Item = Result<RawStateChangesWithTrieKey, std::io::Error>>,
-    ) -> Result<StateChanges, std::io::Error> {
-        let state_changes = Self::from_changes(raw_changes)?;
+        raw_changes: impl Iterator<Item = RawStateChangesWithTrieKey>,
+    ) -> StateChanges {
+        let state_changes = Self::from_changes(raw_changes);
 
-        Ok(state_changes
+        state_changes
             .into_iter()
             .filter(|state_change| {
                 matches!(
                     state_change.value,
                     StateChangeValue::AccessKeyUpdate { .. }
                         | StateChangeValue::AccessKeyDeletion { .. }
+                        | StateChangeValue::GasKeyNonceUpdate { .. }
                 )
             })
-            .collect())
+            .collect()
     }
 
     pub fn from_contract_code_changes(
-        raw_changes: impl Iterator<Item = Result<RawStateChangesWithTrieKey, std::io::Error>>,
-    ) -> Result<StateChanges, std::io::Error> {
-        let state_changes = Self::from_changes(raw_changes)?;
+        raw_changes: impl Iterator<Item = RawStateChangesWithTrieKey>,
+    ) -> StateChanges {
+        let state_changes = Self::from_changes(raw_changes);
 
-        Ok(state_changes
+        state_changes
             .into_iter()
             .filter(|state_change| {
                 matches!(
@@ -446,15 +494,15 @@ impl StateChanges {
                         | StateChangeValue::ContractCodeDeletion { .. }
                 )
             })
-            .collect())
+            .collect()
     }
 
     pub fn from_data_changes(
-        raw_changes: impl Iterator<Item = Result<RawStateChangesWithTrieKey, std::io::Error>>,
-    ) -> Result<StateChanges, std::io::Error> {
-        let state_changes = Self::from_changes(raw_changes)?;
+        raw_changes: impl Iterator<Item = RawStateChangesWithTrieKey>,
+    ) -> StateChanges {
+        let state_changes = Self::from_changes(raw_changes);
 
-        Ok(state_changes
+        state_changes
             .into_iter()
             .filter(|state_change| {
                 matches!(
@@ -462,7 +510,7 @@ impl StateChanges {
                     StateChangeValue::DataUpdate { .. } | StateChangeValue::DataDeletion { .. }
                 )
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -537,13 +585,12 @@ pub struct ApprovalStake {
 }
 
 pub mod validator_stake {
+    pub use super::ValidatorStakeV1;
     use crate::types::ApprovalStake;
     use borsh::{BorshDeserialize, BorshSerialize};
     use near_crypto::{KeyType, PublicKey};
     use near_primitives_core::types::{AccountId, Balance};
     use serde::Serialize;
-
-    pub use super::ValidatorStakeV1;
 
     /// Stores validator and its stake.
     #[derive(BorshSerialize, BorshDeserialize, Serialize, Debug, Clone, PartialEq, Eq)]
@@ -699,7 +746,7 @@ pub mod validator_stake {
             }
         }
 
-        /// Returns the validator's number of mandates (rounded down) at `stake_per_seat`.
+        /// Returns the validator's number of mandates (rounded down) at `stake_per_mandate`.
         ///
         /// It returns `u16` since it allows infallible conversion to `usize` and with [`u16::MAX`]
         /// equalling 65_535 it should be sufficient to hold the number of mandates per validator.
@@ -765,7 +812,7 @@ pub mod chunk_extra {
     use crate::types::validator_stake::{ValidatorStake, ValidatorStakeIter};
     use borsh::{BorshDeserialize, BorshSerialize};
     use near_primitives_core::hash::CryptoHash;
-    use near_primitives_core::types::{Balance, Gas};
+    use near_primitives_core::types::{AccountId, Balance, Gas};
 
     /// Information after chunk was processed, used to produce or check next chunk.
     #[derive(Debug, PartialEq, BorshSerialize, BorshDeserialize, Clone, Eq, serde::Serialize)]
@@ -935,8 +982,29 @@ pub mod chunk_extra {
             }
         }
 
+        /// Builds the chunk extra for an old (missing) chunk from the
+        /// previous chunk extra. All fields are carried over except the
+        /// state root, which is replaced with the one produced by applying
+        /// the old chunk.
+        pub fn next_for_old_chunk(&self, state_root: StateRoot) -> Self {
+            let mut new_extra = self.clone();
+            *new_extra.state_root_mut() = state_root;
+            new_extra
+        }
+
+        /// Keeps the validator proposals whose account satisfies `keep`.
+        pub fn retain_validator_proposals(&mut self, mut keep: impl FnMut(&AccountId) -> bool) {
+            match self {
+                Self::V1(v1) => v1.validator_proposals.retain(|p| keep(&p.account_id)),
+                Self::V2(v2) => v2.validator_proposals.retain(|p| keep(p.account_id())),
+                Self::V3(v3) => v3.validator_proposals.retain(|p| keep(p.account_id())),
+                Self::V4(v4) => v4.validator_proposals.retain(|p| keep(p.account_id())),
+                Self::V5(v5) => v5.validator_proposals.retain(|p| keep(p.account_id())),
+            }
+        }
+
         #[inline]
-        pub fn validator_proposals(&self) -> ValidatorStakeIter {
+        pub fn validator_proposals(&self) -> ValidatorStakeIter<'_> {
             match self {
                 Self::V1(v1) => ValidatorStakeIter::v1(&v1.validator_proposals),
                 Self::V2(v2) => ValidatorStakeIter::new(&v2.validator_proposals),
@@ -1116,7 +1184,29 @@ impl ValidatorStats {
     }
 }
 
-#[derive(Debug, BorshSerialize, BorshDeserialize, PartialEq, Eq, ProtocolSchema)]
+/// Per-validator chunk endorsement stats accumulated over a spice epoch,
+/// indexed by the current epoch's validator id. Carried on the last block of
+/// the epoch (see `BlockHeaderInnerRestV8`) and consumed by reward and kickout.
+#[derive(
+    Default,
+    BorshSerialize,
+    BorshDeserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    ProtocolSchema,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SpiceChunkEndorsementStats {
+    pub produced: u32,
+    pub expected: u32,
+}
+
+#[derive(Clone, Debug, BorshSerialize, BorshDeserialize, PartialEq, Eq, ProtocolSchema)]
 pub struct BlockChunkValidatorStats {
     pub block_stats: ValidatorStats,
     pub chunk_stats: ChunkStats,
@@ -1256,7 +1346,21 @@ pub struct StateChangesForShard {
 
 /// In spice missing chunks and equivalent to empty chunks so block hash and shard id always
 /// uniquely identifies chunks.
-#[derive(Debug, Clone, Hash, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    Hash,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    BorshSerialize,
+    BorshDeserialize,
+    serde::Serialize,
+    serde::Deserialize,
+    ProtocolSchema,
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SpiceChunkId {
     pub block_hash: CryptoHash,
     pub shard_id: ShardId,
@@ -1269,14 +1373,110 @@ pub struct ChunkExecutionResult {
     pub outgoing_receipts_root: CryptoHash,
 }
 
+/// Merkle leaf committing to a single chunk's certified execution result: its roots, and the
+/// hash of the whole result for the fields the roots do not cover.
+/// The `chunk_execution_root` in a spice block header is the merkle root over
+/// these leaves, sorted by `chunk_id`.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    serde::Serialize,
+    serde::Deserialize,
+    ProtocolSchema,
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum ChunkExecutionRoots {
+    V1(ChunkExecutionRootsV1),
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    serde::Serialize,
+    serde::Deserialize,
+    ProtocolSchema,
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ChunkExecutionRootsV1 {
+    pub chunk_id: SpiceChunkId,
+    pub state_root: CryptoHash,
+    pub outcome_root: CryptoHash,
+    pub outgoing_receipts_root: CryptoHash,
+    /// `ChunkExecutionResult::compute_hash` of the result the roots above come from, so the
+    /// leaf also commits to the rest of it.
+    pub execution_result_hash: CryptoHash,
+}
+
+impl ChunkExecutionRoots {
+    pub fn chunk_id(&self) -> &SpiceChunkId {
+        match self {
+            ChunkExecutionRoots::V1(roots) => &roots.chunk_id,
+        }
+    }
+
+    pub fn from_execution_result(
+        chunk_id: &SpiceChunkId,
+        execution_result: &ChunkExecutionResult,
+    ) -> Self {
+        ChunkExecutionRoots::V1(ChunkExecutionRootsV1 {
+            chunk_id: chunk_id.clone(),
+            state_root: *execution_result.chunk_extra.state_root(),
+            outcome_root: *execution_result.chunk_extra.outcome_root(),
+            outgoing_receipts_root: execution_result.outgoing_receipts_root,
+            execution_result_hash: execution_result.compute_hash().0,
+        })
+    }
+}
+
+/// Leaves for the block's certified chunk execution results, sorted by `chunk_id`.
+pub fn sorted_chunk_execution_roots<'a>(
+    execution_results: impl Iterator<Item = (&'a SpiceChunkId, &'a ChunkExecutionResult)>,
+) -> Vec<ChunkExecutionRoots> {
+    let mut leaves: Vec<ChunkExecutionRoots> = execution_results
+        .map(|(chunk_id, execution_result)| {
+            ChunkExecutionRoots::from_execution_result(chunk_id, execution_result)
+        })
+        .collect();
+    leaves.sort_by(|a, b| a.chunk_id().cmp(b.chunk_id()));
+    leaves
+}
+
+/// Merkle root over the block's certified chunk execution results, sorted by `chunk_id`.
+pub fn compute_chunk_execution_root<'a>(
+    execution_results: impl Iterator<Item = (&'a SpiceChunkId, &'a ChunkExecutionResult)>,
+) -> CryptoHash {
+    let leaves = sorted_chunk_execution_roots(execution_results);
+    merklize(&leaves).0
+}
+
 /// Execution results for all shards in the block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockExecutionResults(pub HashMap<ShardId, Arc<ChunkExecutionResult>>);
 
 impl BlockExecutionResults {
-    pub fn compute_gas_limit(&self) -> Gas {
-        self.0.iter().fold(Gas::ZERO, |acc, (_shard_id, execution_result)| {
-            acc.checked_add(execution_result.chunk_extra.gas_limit()).unwrap()
+    pub fn compute_gas_limit_checked(&self) -> Option<Gas> {
+        self.0.iter().try_fold(Gas::ZERO, |acc, (_shard_id, execution_result)| {
+            acc.checked_add(execution_result.chunk_extra.gas_limit())
+        })
+    }
+
+    pub fn compute_gas_used_checked(&self) -> Option<Gas> {
+        self.0.iter().try_fold(Gas::ZERO, |acc, (_shard_id, execution_result)| {
+            acc.checked_add(execution_result.chunk_extra.gas_used())
+        })
+    }
+
+    pub fn compute_balance_burnt_checked(&self) -> Option<Balance> {
+        self.0.iter().try_fold(Balance::ZERO, |acc, (_shard_id, execution_result)| {
+            acc.checked_add(execution_result.chunk_extra.balance_burnt())
         })
     }
 }
@@ -1296,14 +1496,128 @@ pub struct SpiceUncertifiedChunkInfo {
     pub chunk_id: SpiceChunkId,
     pub missing_endorsements: Vec<AccountId>,
     pub present_endorsements: Vec<(AccountId, SpiceStoredVerifiedEndorsement)>,
+    /// Non-designated endorsements already on chain, accumulated for the all-stake fallback.
+    pub present_fallback_endorsements: Vec<(AccountId, SpiceStoredVerifiedEndorsement)>,
+    /// Height at which the chunk became certifiable, meaning its parent got certified and the
+    /// designated validators could act. Set once, then carried forward. The all-stake fallback
+    /// opens `SPICE_FALLBACK_CERTIFICATION_DELAY` blocks later.
+    pub certifiable_since_height: Option<BlockHeight>,
+}
+
+impl SpiceUncertifiedChunkInfo {
+    /// All endorsements already on chain for this chunk: designated (`present_endorsements`) and
+    /// non-designated (`present_fallback_endorsements`).
+    pub fn all_present_endorsements(
+        &self,
+    ) -> impl Iterator<Item = &(AccountId, SpiceStoredVerifiedEndorsement)> {
+        self.present_endorsements.iter().chain(&self.present_fallback_endorsements)
+    }
+}
+
+/// Consensus compilation status for a code hash and VM generation, independent of local caches.
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Copy, PartialEq, Eq, ProtocolSchema)]
+#[repr(u8)]
+#[borsh(use_discriminant = true)]
+pub enum ContractCompilationStatus {
+    /// The contract has reached deterministic compilation for this VM generation.
+    Cached { vm_generation: VmGeneration } = 0,
+    // TODO(async-compilation): add pending, accepted, and rejected attestation states.
+}
+
+/// Keeps the current status of a single yield/resume operation. Before yielding and after executing
+/// the resumed receipt there's no status, it is deleted from the state when the yielded receipt is executed.
+/// Possible state transitions:
+/// 1. Happy path:
+/// None --promise_yield_create--> Yielded --promise_yield_resume--> ResumeInitiated --execute--> None
+/// 2. Timeout:
+/// None --promise_yield_create--> Yielded --trigger timeout--> Yielded --timeout arrives,execute--> None
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Copy, PartialEq, Eq, ProtocolSchema)]
+#[borsh(use_discriminant = true)]
+pub enum PromiseYieldStatus {
+    /// The contract performed `yield`. It didn't perform `resume` yet.
+    Yielded = 0,
+    /// The contract performed `resume` at least once, there are some `PromiseResume` receipts in
+    /// flight. The yielded receipt wasn't applied yet, it's still waiting for the first
+    /// `PromiseResume` receipt to arrive. Timeouts don't count as `ResumeInitiated`, the resumption
+    /// has to be coming from the contract itself.
+    ResumeInitiated = 1,
 }
 
 #[cfg(test)]
 mod tests {
-    use near_crypto::{KeyType, PublicKey};
-    use near_primitives_core::types::Balance;
-
+    use super::chunk_extra::ChunkExtra;
     use super::validator_stake::ValidatorStake;
+    use super::{
+        ChunkExecutionResult, ChunkExecutionRoots, ChunkExecutionRootsV1, SpiceChunkId,
+        compute_chunk_execution_root,
+    };
+    use crate::bandwidth_scheduler::BandwidthRequests;
+    use crate::congestion_info::CongestionInfo;
+    use crate::hash::CryptoHash;
+    use crate::merkle::merklize;
+    use near_crypto::{KeyType, PublicKey};
+    use near_primitives_core::types::{Balance, Gas, ShardId};
+
+    fn execution_result(
+        state_root: CryptoHash,
+        outcome_root: CryptoHash,
+        outgoing_receipts_root: CryptoHash,
+    ) -> ChunkExecutionResult {
+        let chunk_extra = ChunkExtra::new(
+            &state_root,
+            outcome_root,
+            vec![],
+            Gas::ZERO,
+            Gas::ZERO,
+            Balance::ZERO,
+            Some(CongestionInfo::default()),
+            BandwidthRequests::empty(),
+            None,
+        );
+        ChunkExecutionResult { chunk_extra, outgoing_receipts_root }
+    }
+
+    #[test]
+    fn test_chunk_execution_root_leaf_mapping_and_sorting() {
+        let block_hash = CryptoHash::hash_bytes(b"block");
+        let chunk_id_0 = SpiceChunkId { block_hash, shard_id: ShardId::new(0) };
+        let chunk_id_1 = SpiceChunkId { block_hash, shard_id: ShardId::new(1) };
+
+        let result_0 = execution_result(
+            CryptoHash::hash_bytes(b"state-0"),
+            CryptoHash::hash_bytes(b"outcome-0"),
+            CryptoHash::hash_bytes(b"receipts-0"),
+        );
+        let result_1 = execution_result(
+            CryptoHash::hash_bytes(b"state-1"),
+            CryptoHash::hash_bytes(b"outcome-1"),
+            CryptoHash::hash_bytes(b"receipts-1"),
+        );
+
+        // Feed the statements out of chunk_id order to exercise the sort.
+        let statements = [(&chunk_id_1, &result_1), (&chunk_id_0, &result_0)];
+        let got = compute_chunk_execution_root(statements.into_iter());
+
+        // Hand-build the leaves sorted by chunk_id with the intended field mapping.
+        let expected_leaves = vec![
+            ChunkExecutionRoots::V1(ChunkExecutionRootsV1 {
+                chunk_id: chunk_id_0.clone(),
+                state_root: *result_0.chunk_extra.state_root(),
+                outcome_root: *result_0.chunk_extra.outcome_root(),
+                outgoing_receipts_root: result_0.outgoing_receipts_root,
+                execution_result_hash: result_0.compute_hash().0,
+            }),
+            ChunkExecutionRoots::V1(ChunkExecutionRootsV1 {
+                chunk_id: chunk_id_1.clone(),
+                state_root: *result_1.chunk_extra.state_root(),
+                outcome_root: *result_1.chunk_extra.outcome_root(),
+                outgoing_receipts_root: result_1.outgoing_receipts_root,
+                execution_result_hash: result_1.compute_hash().0,
+            }),
+        ];
+        let expected = merklize(&expected_leaves).0;
+        assert_eq!(got, expected);
+    }
 
     fn new_validator_stake(stake: Balance) -> ValidatorStake {
         ValidatorStake::new(

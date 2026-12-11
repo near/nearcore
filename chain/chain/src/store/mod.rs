@@ -1,3 +1,4 @@
+use crate::spice::chunk_application::ChunkPersistenceConfig;
 use crate::types::{Block, BlockHeader, LatestKnown};
 use borsh::{BorshDeserialize, BorshSerialize};
 use chrono::Utc;
@@ -5,11 +6,11 @@ pub use latest_witnesses::LatestWitnessesInfo;
 use near_chain_primitives::error::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::block::Tip;
-use near_primitives::chunk_apply_stats::{ChunkApplyStats, ChunkApplyStatsV0};
+use near_primitives::chunk_apply_stats::{ChunkApplyStats, ChunkApplyStatsV1};
 use near_primitives::errors::{EpochError, InvalidTxError};
 use near_primitives::hash::CryptoHash;
-use near_primitives::merkle::{MerklePath, PartialMerkleTree};
-use near_primitives::receipt::Receipt;
+use near_primitives::merkle::PartialMerkleTree;
+use near_primitives::receipt::{ProcessedReceiptMetadata, Receipt};
 use near_primitives::shard_layout::{ShardLayout, ShardUId, get_block_shard_uid};
 use near_primitives::sharding::{
     ArcedShardChunk, ChunkHash, EncodedShardChunk, PartialEncodedChunk, ReceiptProof, ShardChunk,
@@ -22,7 +23,7 @@ use near_primitives::stateless_validation::stored_chunk_state_transition_data::{
 };
 use near_primitives::transaction::{
     ExecutionOutcomeWithId, ExecutionOutcomeWithIdAndProof, ExecutionOutcomeWithProof,
-    SignedTransaction,
+    SignedTransaction, TransactionEnvelope,
 };
 use near_primitives::trie_key::{TrieKey, trie_key_parsers};
 use near_primitives::types::chunk_extra::ChunkExtra;
@@ -31,16 +32,14 @@ use near_primitives::types::{
     StateChangesKinds, StateChangesKindsExt, StateChangesRequest,
 };
 use near_primitives::utils::{
-    get_block_shard_id, get_outcome_id_block_hash, get_outcome_id_block_hash_rev, index_to_bytes,
+    get_block_shard_id, get_outcome_id_block_hash_rev, get_spice_invalid_chunk_key, index_to_bytes,
     to_timestamp,
 };
 use near_primitives::views::LightClientBlockView;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
-use near_store::db::{
-    GC_STOP_HEIGHT_KEY, SPICE_EXECUTION_HEAD_KEY, SPICE_FINAL_EXECUTION_HEAD_KEY,
-    STATE_SYNC_DUMP_KEY, StoreStatistics,
-};
+use near_store::db::{GC_STOP_HEIGHT_KEY, STATE_SYNC_DUMP_KEY, StoreStatistics};
+use near_store::light_client_block::StoredLightClientBlock;
 use near_store::{
     CHUNK_TAIL_KEY, DBCol, FINAL_HEAD_KEY, FORK_TAIL_KEY, HEAD_KEY, HEADER_HEAD_KEY,
     KeyForStateChanges, LARGEST_TARGET_HEIGHT_KEY, LATEST_KNOWN_KEY, PartialStorage, Store,
@@ -51,9 +50,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
-use utils::{check_transaction_validity_period, early_prepare_txs_check_validity_period};
+use utils::{
+    check_transaction_validity_period, compute_transaction_validity,
+    early_prepare_txs_check_validity_period,
+};
 
 pub mod latest_witnesses;
+mod transaction_results;
 pub mod utils;
 
 /// Filter receipts mode for incoming receipts collection.
@@ -77,25 +80,21 @@ pub trait ChainStoreAccess {
     /// The chain head.
     fn head(&self) -> Result<Arc<Tip>, Error>;
     /// The chain Blocks Tail height.
-    fn tail(&self) -> Result<BlockHeight, Error>;
+    fn tail(&self) -> BlockHeight;
     /// The chain Chunks Tail height.
-    fn chunk_tail(&self) -> Result<BlockHeight, Error>;
+    fn chunk_tail(&self) -> BlockHeight;
     /// Tail height of the fork cleaning process.
-    fn fork_tail(&self) -> Result<BlockHeight, Error>;
+    fn fork_tail(&self) -> BlockHeight;
     /// Head of the header chain (not the same thing as head_header).
     fn header_head(&self) -> Result<Arc<Tip>, Error>;
     /// Header of the block at the head of the block chain (not the same thing as header_head).
     fn head_header(&self) -> Result<Arc<BlockHeader>, Error>;
     /// The chain final head. It is guaranteed to be monotonically increasing.
     fn final_head(&self) -> Result<Arc<Tip>, Error>;
-    /// Last final block of the chain that we executed.
-    fn spice_final_execution_head(&self) -> Result<Arc<Tip>, Error>;
-    /// Last block of the chain that we executed.
-    fn spice_execution_head(&self) -> Result<Arc<Tip>, Error>;
     /// Largest approval target height sent by us
-    fn largest_target_height(&self) -> Result<BlockHeight, Error>;
+    fn largest_target_height(&self) -> BlockHeight;
     /// Stop height observed during the last garbage collection iteration.
-    fn gc_stop_height(&self) -> Result<BlockHeight, Error>;
+    fn gc_stop_height(&self) -> BlockHeight;
     /// Get full block.
     fn get_block(&self, h: &CryptoHash) -> Result<Arc<Block>, Error>;
     /// Get full chunk.
@@ -120,34 +119,28 @@ pub trait ChainStoreAccess {
         &self,
         block_hash: &CryptoHash,
         shard_id: &ShardId,
-    ) -> Result<Option<ChunkApplyStats>, Error>;
+    ) -> Option<ChunkApplyStats>;
     /// Get block header.
     fn get_block_header(&self, h: &CryptoHash) -> Result<Arc<BlockHeader>, Error>;
+    /// Get block header, or `None` when the store does not hold it.
+    fn get_block_header_if_exists(&self, h: &CryptoHash) -> Option<Arc<BlockHeader>>;
     /// Returns hash of the block on the main chain for given height.
     fn get_block_hash_by_height(&self, height: BlockHeight) -> Result<CryptoHash, Error>;
-    /// Returns hash of the first available block after genesis.
+    /// Returns hash of the earliest block whose state the node can still serve.
     fn get_earliest_block_hash(&self) -> Result<Option<CryptoHash>, Error> {
-        // To find the earliest available block we use the `tail` marker primarily
-        // used by garbage collection system.
-        // NOTE: `tail` is the block height at which we can say that there is
-        // at most 1 block available in the range from the genesis height to
-        // the tail. Thus, the strategy is to find the first block AFTER the tail
-        // height, and use the `prev_hash` to get the reference to the earliest
-        // block.
-        // The earliest block can be the genesis block.
+        // The earliest servable block is the first one at or above both
+        // markers:
+        // - `gc_stop_height`: during normal operation everything below it is
+        //   (or soon will be) garbage collected
+        // - `tail`: after state sync `gc_stop_height` can fall below `tail`,
+        //   pointing at blocks the node never downloaded; `tail` is the oldest
+        //   block actually present.
+        // In steady state `tail == gc_stop_height - 1`, so the max is `gc_stop_height`.
         let head_header_height = self.head_header()?.height();
-        let tail = self.tail()?;
-
-        // There is a corner case when there are no blocks after the tail, and
-        // the tail is in fact the earliest block available on the chain.
-        if let Ok(block_hash) = self.get_block_hash_by_height(tail) {
-            return Ok(Some(block_hash));
-        }
-        for height in tail + 1..=head_header_height {
+        let earliest_kept_height = self.gc_stop_height().max(self.tail());
+        for height in earliest_kept_height..=head_header_height {
             if let Ok(block_hash) = self.get_block_hash_by_height(height) {
-                let earliest_block_hash = *self.get_block_header(&block_hash)?.prev_hash();
-                debug_assert!(self.block_exists(&earliest_block_hash));
-                return Ok(Some(earliest_block_hash));
+                return Ok(Some(block_hash));
             }
         }
         Ok(None)
@@ -171,31 +164,35 @@ pub trait ChainStoreAccess {
         shard_id: ShardId,
     ) -> Result<Arc<Vec<Receipt>>, Error>;
 
+    fn get_processed_receipt_ids(
+        &self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+    ) -> Result<Arc<Vec<ProcessedReceiptMetadata>>, Error>;
+
     fn get_incoming_receipts(
         &self,
         hash: &CryptoHash,
         shard_id: ShardId,
     ) -> Result<Arc<Vec<ReceiptProof>>, Error>;
 
-    fn get_blocks_to_catchup(&self, prev_hash: &CryptoHash) -> Result<Vec<CryptoHash>, Error>;
+    fn get_blocks_to_catchup(&self, prev_hash: &CryptoHash) -> Vec<CryptoHash>;
 
     /// Returns encoded chunk if it's invalid otherwise None.
     fn is_invalid_chunk(
         &self,
+        height_created: BlockHeight,
         chunk_hash: &ChunkHash,
-    ) -> Result<Option<Arc<EncodedShardChunk>>, Error>;
+    ) -> Option<Arc<EncodedShardChunk>>;
 
-    fn get_transaction(
-        &self,
-        tx_hash: &CryptoHash,
-    ) -> Result<Option<Arc<SignedTransaction>>, Error>;
+    fn get_transaction(&self, tx_hash: &CryptoHash) -> Option<Arc<TransactionEnvelope>>;
 
     /// Fetch a receipt by id, if it is stored in the store.
     ///
     /// Note that not _all_ receipts are persisted. Some receipts are ephemeral,
     /// get processed immediately after creation and don't even get to the
     /// database.
-    fn get_receipt(&self, receipt_id: &CryptoHash) -> Result<Option<Arc<Receipt>>, Error>;
+    fn get_receipt(&self, receipt_id: &CryptoHash) -> Option<Arc<Receipt>>;
 
     fn get_genesis_height(&self) -> BlockHeight;
 
@@ -241,7 +238,7 @@ pub trait ChainStoreAccess {
         }
     }
 
-    fn get_current_epoch_sync_hash(&self, epoch_id: &EpochId) -> Result<Option<CryptoHash>, Error>;
+    fn get_current_epoch_sync_hash(&self, epoch_id: &EpochId) -> Option<CryptoHash>;
 }
 
 /// Given a vector of receipts return only the receipts that should be assigned
@@ -281,6 +278,8 @@ pub struct ChainStore {
     save_trie_changes: bool,
     /// Whether to persist transaction outcomes on disk or not.
     save_tx_outcomes: bool,
+    /// Whether to persist receipt-to-tx origin mappings on disk or not.
+    save_receipt_to_tx: bool,
     /// Whether to persist state changes on disk or not.
     save_state_changes: bool,
     /// The maximum number of blocks for which a transaction is valid since its creation.
@@ -295,17 +294,6 @@ impl Deref for ChainStore {
     }
 }
 
-fn option_to_not_found<T, F>(res: io::Result<Option<T>>, field_name: F) -> Result<T, Error>
-where
-    F: std::string::ToString,
-{
-    match res {
-        Ok(Some(o)) => Ok(o),
-        Ok(None) => Err(Error::DBNotFoundErr(field_name.to_string())),
-        Err(e) => Err(e.into()),
-    }
-}
-
 impl ChainStore {
     pub fn new(
         store: Store,
@@ -316,6 +304,7 @@ impl ChainStore {
             store: store.chain_store(),
             save_trie_changes,
             save_tx_outcomes: true,
+            save_receipt_to_tx: true,
             save_state_changes: true,
             transaction_validity_period,
         }
@@ -325,8 +314,24 @@ impl ChainStore {
         ChainStore { save_tx_outcomes, ..self }
     }
 
+    pub fn with_save_receipt_to_tx(self, save_receipt_to_tx: bool) -> ChainStore {
+        ChainStore { save_receipt_to_tx, ..self }
+    }
+
     pub fn with_save_state_changes(self, save_state_changes: bool) -> ChainStore {
         ChainStore { save_state_changes, ..self }
+    }
+
+    /// Both the chain-side apply path and the spice executor read off this
+    /// surface to keep the gating decisions in one place at the per-shard
+    /// call site.
+    pub fn chunk_persistence_config(&self) -> ChunkPersistenceConfig {
+        ChunkPersistenceConfig {
+            save_trie_changes: self.save_trie_changes,
+            save_tx_outcomes: self.save_tx_outcomes,
+            save_receipt_to_tx: self.save_receipt_to_tx,
+            save_state_changes: self.save_state_changes,
+        }
     }
 
     pub fn store_update(&mut self) -> ChainStoreUpdate<'_> {
@@ -370,7 +375,7 @@ impl ChainStore {
     /// Get outgoing receipts that will be *sent* from shard `shard_id` from block whose prev block
     /// is `prev_block_hash`
     /// Note that the meaning of outgoing receipts here are slightly different from
-    /// `save_outgoing_receipts` or `get_outgoing_receipts`.
+    /// `get_outgoing_receipts`.
     /// There, outgoing receipts for a shard refers to receipts that are generated
     /// from the shard from block `prev_block_hash`.
     /// Here, outgoing receipts for a shard refers to receipts that will be sent from this shard
@@ -473,7 +478,7 @@ impl ChainStore {
         }
     }
 
-    /// For a given transaction, it expires if the block that the chunk points to is more than `validity_period`
+    /// For a given transaction, it expires if the block that the chunk points to is more than `transaction_validity_period`
     /// ahead of the block that has `base_block_hash`.
     pub fn check_transaction_validity_period(
         &self,
@@ -483,7 +488,7 @@ impl ChainStore {
         check_transaction_validity_period(
             &self.store,
             prev_block_header,
-            base_block_hash,
+            Some(base_block_hash),
             self.transaction_validity_period,
         )
     }
@@ -505,22 +510,35 @@ impl ChainStore {
         )
     }
 
+    /// Computes, for each of `transactions`, whether it is still within its validity period
+    /// relative to `prev_block_header`. Transactions without `block_hash` (ECC) count as valid.
     pub fn compute_transaction_validity(
         &self,
         prev_block_header: &BlockHeader,
-        chunk: &ShardChunk,
+        transactions: &[TransactionEnvelope],
     ) -> Vec<bool> {
-        chunk
-            .to_transactions()
-            .into_iter()
-            .map(|signed_tx| {
-                self.check_transaction_validity_period(
-                    prev_block_header,
-                    signed_tx.transaction.block_hash(),
-                )
-                .is_ok()
-            })
-            .collect()
+        compute_transaction_validity(
+            &self.store,
+            self.transaction_validity_period,
+            prev_block_header,
+            transactions,
+        )
+    }
+
+    /// Builds a closure that checks whether a gapped strict-nonce transaction's
+    /// block_hash is still within the TTL window relative to `prev_block_height`.
+    pub fn strict_nonce_ttl_check(
+        &self,
+        prev_block_height: BlockHeight,
+        strict_nonce_ttl: BlockHeightDelta,
+    ) -> impl Fn(&SignedTransaction) -> bool + Send + 'static {
+        let chain_store = self.clone();
+        move |tx: &SignedTransaction| -> bool {
+            let Ok(base_header) = chain_store.get_block_header(&tx.transaction.block_hash()) else {
+                return false;
+            };
+            prev_block_height.saturating_sub(base_header.height()) <= strict_nonce_ttl
+        }
     }
 }
 
@@ -537,8 +555,7 @@ impl ChainStore {
                 DBCol::TransactionResultForBlock,
                 id.as_ref(),
             )
-            .map(|item| {
-                let (key, outcome_with_proof) = item?;
+            .map(|(key, outcome_with_proof)| {
                 let (_, block_hash) = get_outcome_id_block_hash_rev(key.as_ref())?;
                 Ok(ExecutionOutcomeWithIdAndProof {
                     proof: outcome_with_proof.proof,
@@ -564,11 +581,11 @@ impl ChainStore {
         for chunk_header in chunk_headers {
             let shard_id = chunk_header.shard_id();
             let outcomes = self
-                .get_outcomes_by_block_hash_and_shard_id(block_hash, shard_id)?
+                .get_outcomes_by_block_hash_and_shard_id(block_hash, shard_id)
                 .into_iter()
                 .filter_map(|id| {
                     let outcome_with_proof =
-                        self.get_outcome_by_id_and_block_hash(&id, block_hash).ok()??;
+                        self.get_outcome_by_id_and_block_hash(&id, block_hash)?;
                     Some(ExecutionOutcomeWithIdAndProof {
                         proof: outcome_with_proof.proof,
                         block_hash: *block_hash,
@@ -587,30 +604,28 @@ impl ChainStore {
     /// Returns latest known height and time it was seen.
     /// TODO(store): What is this doing here? Cleanup
     pub fn get_latest_known(&self) -> Result<LatestKnown, Error> {
-        let latest_known: LatestKnown = option_to_not_found(
-            self.store.store().caching_get_ser(DBCol::BlockMisc, LATEST_KNOWN_KEY),
-            "LATEST_KNOWN_KEY",
-        )
-        .map(|v| *v)?;
+        let latest_known: LatestKnown = self
+            .store
+            .store()
+            .caching_get_ser(DBCol::BlockMisc, LATEST_KNOWN_KEY)
+            .ok_or_else(|| Error::DBNotFoundErr("LATEST_KNOWN_KEY".to_string()))
+            .map(|v| *v)?;
         Ok(latest_known)
     }
 
     /// Save the latest known.
     /// TODO(store): What is this doing here? Cleanup
-    pub fn save_latest_known(&mut self, latest_known: LatestKnown) -> Result<(), Error> {
+    pub fn save_latest_known(&mut self, latest_known: LatestKnown) {
         let mut store_update = self.store.store().store_update();
-        store_update.set_ser(DBCol::BlockMisc, LATEST_KNOWN_KEY, &latest_known)?;
-        store_update.commit().map_err(|err| err.into())
+        store_update.set_ser(DBCol::BlockMisc, LATEST_KNOWN_KEY, &latest_known);
+        store_update.commit();
     }
 
     /// Retrieve the kinds of state changes occurred in a given block.
     ///
     /// We store different types of data, so we prefer to only expose minimal information about the
     /// changes (i.e. a kind of the change and an account id).
-    pub fn get_state_changes_in_block(
-        &self,
-        block_hash: &CryptoHash,
-    ) -> Result<StateChangesKinds, Error> {
+    pub fn get_state_changes_in_block(&self, block_hash: &CryptoHash) -> StateChangesKinds {
         // We store the trie changes under a compound key: `block_hash + trie_key`, so when we
         // query the changes, we reverse the process by splitting the key using simple slicing of an
         // array of bytes, essentially, extracting `trie_key`.
@@ -629,19 +644,16 @@ impl ChainStore {
         let store = self.store.store();
         let mut block_changes = storage_key.find_iter(&store);
 
-        Ok(StateChangesKinds::from_changes(&mut block_changes)?)
+        StateChangesKinds::from_changes(&mut block_changes)
     }
 
-    pub fn get_state_changes_with_cause_in_block(
-        &self,
-        block_hash: &CryptoHash,
-    ) -> Result<StateChanges, Error> {
+    pub fn get_state_changes_with_cause_in_block(&self, block_hash: &CryptoHash) -> StateChanges {
         let storage_key = KeyForStateChanges::for_block(block_hash);
 
         let store = self.store.store();
         let mut block_changes = storage_key.find_iter(&store);
 
-        Ok(StateChanges::from_changes(&mut block_changes)?)
+        StateChanges::from_changes(&mut block_changes)
     }
 
     /// Retrieve the key-value changes from the store and decode them appropriately.
@@ -654,7 +666,7 @@ impl ChainStore {
         &self,
         block_hash: &CryptoHash,
         state_changes_request: &StateChangesRequest,
-    ) -> Result<StateChanges, Error> {
+    ) -> StateChanges {
         // We store the trie changes under a compound key: `block_hash + trie_key`, so when we
         // query the changes, we reverse the process by splitting the key using simple slicing of an
         // array of bytes, essentially, extracting `trie_key`.
@@ -677,27 +689,24 @@ impl ChainStore {
         //    2.2. Parse the trie key with a relevant KeyFor* implementation to ensure consistency
 
         let store = self.store.store();
-        Ok(match state_changes_request {
+        match state_changes_request {
             StateChangesRequest::AccountChanges { account_ids } => {
                 let mut changes = StateChanges::new();
                 for account_id in account_ids {
                     let data_key = TrieKey::Account { account_id: account_id.clone() };
                     let storage_key = KeyForStateChanges::from_trie_key(block_hash, &data_key);
                     let changes_per_key = storage_key.find_exact_iter(&store);
-                    changes.extend(StateChanges::from_account_changes(changes_per_key)?);
+                    changes.extend(StateChanges::from_account_changes(changes_per_key));
                 }
                 changes
             }
             StateChangesRequest::SingleAccessKeyChanges { keys } => {
                 let mut changes = StateChanges::new();
                 for key in keys {
-                    let data_key = TrieKey::AccessKey {
-                        account_id: key.account_id.clone(),
-                        public_key: key.public_key.clone(),
-                    };
+                    let data_key = TrieKey::access_key(key.account_id.clone(), &key.public_key);
                     let storage_key = KeyForStateChanges::from_trie_key(block_hash, &data_key);
-                    let changes_per_key = storage_key.find_exact_iter(&store);
-                    changes.extend(StateChanges::from_access_key_changes(changes_per_key)?);
+                    let changes_per_key = storage_key.find_iter(&store);
+                    changes.extend(StateChanges::from_access_key_changes(changes_per_key));
                 }
                 changes
             }
@@ -707,7 +716,7 @@ impl ChainStore {
                     let data_key = trie_key_parsers::get_raw_prefix_for_access_keys(account_id);
                     let storage_key = KeyForStateChanges::from_raw_key(block_hash, &data_key);
                     let changes_per_key_prefix = storage_key.find_iter(&store);
-                    changes.extend(StateChanges::from_access_key_changes(changes_per_key_prefix)?);
+                    changes.extend(StateChanges::from_access_key_changes(changes_per_key_prefix));
                 }
                 changes
             }
@@ -717,7 +726,7 @@ impl ChainStore {
                     let data_key = TrieKey::ContractCode { account_id: account_id.clone() };
                     let storage_key = KeyForStateChanges::from_trie_key(block_hash, &data_key);
                     let changes_per_key = storage_key.find_exact_iter(&store);
-                    changes.extend(StateChanges::from_contract_code_changes(changes_per_key)?);
+                    changes.extend(StateChanges::from_contract_code_changes(changes_per_key));
                 }
                 changes
             }
@@ -730,11 +739,11 @@ impl ChainStore {
                     );
                     let storage_key = KeyForStateChanges::from_raw_key(block_hash, &data_key);
                     let changes_per_key_prefix = storage_key.find_iter(&store);
-                    changes.extend(StateChanges::from_data_changes(changes_per_key_prefix)?);
+                    changes.extend(StateChanges::from_data_changes(changes_per_key_prefix));
                 }
                 changes
             }
-        })
+        }
     }
 
     pub fn get_store_statistics(&self) -> Option<StoreStatistics> {
@@ -751,20 +760,6 @@ impl ChainStore {
         key
     }
 
-    /// Retrieves STATE_SYNC_DUMP for the given shard.
-    /// TODO(store): What is this doing here? Cleanup
-    pub fn get_state_sync_dump_progress(
-        &self,
-        shard_id: ShardId,
-    ) -> Result<StateSyncDumpProgress, Error> {
-        option_to_not_found(
-            self.store
-                .store()
-                .get_ser(DBCol::BlockMisc, &ChainStore::state_sync_dump_progress_key(shard_id)),
-            format!("STATE_SYNC_DUMP:{}", shard_id),
-        )
-    }
-
     /// For each value stored, this returns an (EpochId, bool), where the bool tells whether it's finished
     /// because those are the only fields we really care about.
     pub fn iter_state_sync_dump_progress<'a>(
@@ -773,27 +768,25 @@ impl ChainStore {
         self.store
             .store_ref()
             .iter_prefix_ser::<StateSyncDumpProgress>(DBCol::BlockMisc, STATE_SYNC_DUMP_KEY)
-            .map(|item| {
-                item.and_then(|(key, progress)| {
-                    // + 1 for the ':'
-                    let prefix_len = STATE_SYNC_DUMP_KEY.len() + 1;
-                    let int_part = &key[prefix_len..];
-                    let int_part = int_part.try_into().map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("Bad StateSyncDump column key length: {}", key.len()),
-                        )
-                    })?;
-                    let shard_id = ShardId::from_le_bytes(int_part);
-                    Ok((
-                        shard_id,
-                        match progress {
-                            StateSyncDumpProgress::AllDumped { epoch_id, .. } => (epoch_id, true),
-                            StateSyncDumpProgress::InProgress { epoch_id, .. } => (epoch_id, false),
-                            StateSyncDumpProgress::Skipped { epoch_id, .. } => (epoch_id, true),
-                        },
-                    ))
-                })
+            .map(|(key, progress)| {
+                // + 1 for the ':'
+                let prefix_len = STATE_SYNC_DUMP_KEY.len() + 1;
+                let int_part = &key[prefix_len..];
+                let int_part = int_part.try_into().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Bad StateSyncDump column key length: {}", key.len()),
+                    )
+                })?;
+                let shard_id = ShardId::from_le_bytes(int_part);
+                Ok((
+                    shard_id,
+                    match progress {
+                        StateSyncDumpProgress::AllDumped { epoch_id, .. } => (epoch_id, true),
+                        StateSyncDumpProgress::InProgress { epoch_id, .. } => (epoch_id, false),
+                        StateSyncDumpProgress::Skipped { epoch_id, .. } => (epoch_id, true),
+                    },
+                ))
             })
     }
 
@@ -803,28 +796,28 @@ impl ChainStore {
         &self,
         shard_id: ShardId,
         value: Option<StateSyncDumpProgress>,
-    ) -> Result<(), Error> {
+    ) {
         let mut store_update = self.store.store().store_update();
         let key = ChainStore::state_sync_dump_progress_key(shard_id);
         match value {
             None => store_update.delete(DBCol::BlockMisc, &key),
-            Some(value) => store_update.set_ser(DBCol::BlockMisc, &key, &value)?,
+            Some(value) => store_update.set_ser(DBCol::BlockMisc, &key, &value),
         }
-        store_update.commit().map_err(|err| err.into())
+        store_update.commit();
     }
 
     pub fn prev_block_is_caught_up(
         chain_store: &ChainStoreAdapter,
         prev_prev_hash: &CryptoHash,
         prev_hash: &CryptoHash,
-    ) -> Result<bool, Error> {
+    ) -> bool {
         // Needs to be used with care: for the first block of each epoch the semantic is slightly
         // different, since the prev_block is in a different epoch. So for all the blocks but the
         // first one in each epoch this method returns true if the block is ready to have state
         // applied for the next epoch, while for the first block in a particular epoch this method
         // returns true if the block is ready to have state applied for the current epoch (and
         // otherwise should be orphaned)
-        Ok(!chain_store.get_blocks_to_catchup(prev_prev_hash)?.contains(prev_hash))
+        !chain_store.get_blocks_to_catchup(prev_prev_hash).contains(prev_hash)
     }
 }
 
@@ -842,16 +835,16 @@ impl ChainStoreAccess for ChainStore {
     }
 
     /// The chain Blocks Tail height, used by GC.
-    fn tail(&self) -> Result<BlockHeight, Error> {
+    fn tail(&self) -> BlockHeight {
         ChainStoreAdapter::tail(self)
     }
 
     /// The chain Chunks Tail height, used by GC.
-    fn chunk_tail(&self) -> Result<BlockHeight, Error> {
+    fn chunk_tail(&self) -> BlockHeight {
         ChainStoreAdapter::chunk_tail(self)
     }
 
-    fn fork_tail(&self) -> Result<BlockHeight, Error> {
+    fn fork_tail(&self) -> BlockHeight {
         ChainStoreAdapter::fork_tail(self)
     }
 
@@ -861,11 +854,11 @@ impl ChainStoreAccess for ChainStore {
     }
 
     /// Largest height for which we created a doomslug endorsement
-    fn largest_target_height(&self) -> Result<BlockHeight, Error> {
+    fn largest_target_height(&self) -> BlockHeight {
         ChainStoreAdapter::largest_target_height(self)
     }
 
-    fn gc_stop_height(&self) -> Result<BlockHeight, Error> {
+    fn gc_stop_height(&self) -> BlockHeight {
         ChainStoreAdapter::gc_stop_height(self)
     }
 
@@ -877,16 +870,6 @@ impl ChainStoreAccess for ChainStore {
     /// Final head of the chain.
     fn final_head(&self) -> Result<Arc<Tip>, Error> {
         ChainStoreAdapter::final_head(self)
-    }
-
-    /// Spice final head execution head.
-    fn spice_final_execution_head(&self) -> Result<Arc<Tip>, Error> {
-        ChainStoreAdapter::spice_final_execution_head(self)
-    }
-
-    /// Spice execution head.
-    fn spice_execution_head(&self) -> Result<Arc<Tip>, Error> {
-        ChainStoreAdapter::spice_execution_head(self)
     }
 
     /// Get full block.
@@ -935,13 +918,17 @@ impl ChainStoreAccess for ChainStore {
         &self,
         block_hash: &CryptoHash,
         shard_id: &ShardId,
-    ) -> Result<Option<ChunkApplyStats>, Error> {
+    ) -> Option<ChunkApplyStats> {
         self.chunk_store().get_chunk_apply_stats(block_hash, shard_id)
     }
 
     /// Get block header.
     fn get_block_header(&self, h: &CryptoHash) -> Result<Arc<BlockHeader>, Error> {
         ChainStoreAdapter::get_block_header(self, h)
+    }
+
+    fn get_block_header_if_exists(&self, h: &CryptoHash) -> Option<Arc<BlockHeader>> {
+        ChainStoreAdapter::get_block_header_if_exists(self, h)
     }
 
     /// Returns hash of the block on the main chain for given height.
@@ -974,6 +961,14 @@ impl ChainStoreAccess for ChainStore {
         ChainStoreAdapter::get_outgoing_receipts(self, prev_block_hash, shard_id)
     }
 
+    fn get_processed_receipt_ids(
+        &self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+    ) -> Result<Arc<Vec<ProcessedReceiptMetadata>>, Error> {
+        ChainStoreAdapter::get_processed_receipt_ids(self, block_hash, shard_id)
+    }
+
     fn get_incoming_receipts(
         &self,
         block_hash: &CryptoHash,
@@ -982,25 +977,23 @@ impl ChainStoreAccess for ChainStore {
         ChainStoreAdapter::get_incoming_receipts(self, block_hash, shard_id)
     }
 
-    fn get_blocks_to_catchup(&self, hash: &CryptoHash) -> Result<Vec<CryptoHash>, Error> {
+    fn get_blocks_to_catchup(&self, hash: &CryptoHash) -> Vec<CryptoHash> {
         ChainStoreAdapter::get_blocks_to_catchup(self, hash)
     }
 
     fn is_invalid_chunk(
         &self,
+        height_created: BlockHeight,
         chunk_hash: &ChunkHash,
-    ) -> Result<Option<Arc<EncodedShardChunk>>, Error> {
-        self.chunk_store().is_invalid_chunk(chunk_hash)
+    ) -> Option<Arc<EncodedShardChunk>> {
+        self.chunk_store().is_invalid_chunk(height_created, chunk_hash)
     }
 
-    fn get_transaction(
-        &self,
-        tx_hash: &CryptoHash,
-    ) -> Result<Option<Arc<SignedTransaction>>, Error> {
+    fn get_transaction(&self, tx_hash: &CryptoHash) -> Option<Arc<TransactionEnvelope>> {
         ChainStoreAdapter::get_transaction(self, tx_hash)
     }
 
-    fn get_receipt(&self, receipt_id: &CryptoHash) -> Result<Option<Arc<Receipt>>, Error> {
+    fn get_receipt(&self, receipt_id: &CryptoHash) -> Option<Arc<Receipt>> {
         ChainStoreAdapter::get_receipt(self, receipt_id)
     }
 
@@ -1023,7 +1016,7 @@ impl ChainStoreAccess for ChainStore {
         ChainStoreAdapter::is_height_processed(self, height)
     }
 
-    fn get_current_epoch_sync_hash(&self, epoch_id: &EpochId) -> Result<Option<CryptoHash>, Error> {
+    fn get_current_epoch_sync_hash(&self, epoch_id: &EpochId) -> Option<CryptoHash> {
         ChainStoreAdapter::get_current_epoch_sync_hash(self, epoch_id)
     }
 }
@@ -1041,10 +1034,8 @@ pub(crate) struct ChainStoreCacheUpdate {
     epoch_light_client_blocks: HashMap<CryptoHash, Arc<LightClientBlockView>>,
     outgoing_receipts: HashMap<(CryptoHash, ShardId), Arc<Vec<Receipt>>>,
     incoming_receipts: HashMap<(CryptoHash, ShardId), Arc<Vec<ReceiptProof>>>,
-    outcomes: HashMap<(CryptoHash, CryptoHash), ExecutionOutcomeWithProof>,
-    outcome_ids: HashMap<(CryptoHash, ShardId), Vec<CryptoHash>>,
     invalid_chunks: HashMap<ChunkHash, Arc<EncodedShardChunk>>,
-    transactions: HashMap<CryptoHash, Arc<SignedTransaction>>,
+    transactions: HashMap<CryptoHash, Arc<TransactionEnvelope>>,
     receipts: HashMap<CryptoHash, Arc<Receipt>>,
     block_refcounts: HashMap<CryptoHash, u64>,
     block_merkle_tree: HashMap<CryptoHash, Arc<PartialMerkleTree>>,
@@ -1065,8 +1056,6 @@ pub struct ChainStoreUpdate<'a> {
     fork_tail: Option<BlockHeight>,
     header_head: Option<Arc<Tip>>,
     final_head: Option<Arc<Tip>>,
-    spice_final_execution_head: Option<Arc<Tip>>,
-    spice_execution_head: Option<Arc<Tip>>,
     largest_target_height: Option<BlockHeight>,
     gc_stop_height: Option<BlockHeight>,
     trie_changes: Vec<(CryptoHash, WrappedTrieChanges)>,
@@ -1093,8 +1082,6 @@ impl<'a> ChainStoreUpdate<'a> {
             fork_tail: None,
             header_head: None,
             final_head: None,
-            spice_final_execution_head: None,
-            spice_execution_head: None,
             largest_target_height: None,
             gc_stop_height: None,
             trie_changes: vec![],
@@ -1135,23 +1122,23 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
     }
 
     /// The chain Block Tail height, used by GC.
-    fn tail(&self) -> Result<BlockHeight, Error> {
-        if let Some(tail) = &self.tail { Ok(*tail) } else { self.chain_store.tail() }
+    fn tail(&self) -> BlockHeight {
+        if let Some(tail) = &self.tail { *tail } else { self.chain_store.tail() }
     }
 
     /// The chain Chunks Tail height, used by GC.
-    fn chunk_tail(&self) -> Result<BlockHeight, Error> {
+    fn chunk_tail(&self) -> BlockHeight {
         if let Some(chunk_tail) = &self.chunk_tail {
-            Ok(*chunk_tail)
+            *chunk_tail
         } else {
             self.chain_store.chunk_tail()
         }
     }
 
     /// Fork tail used by GC
-    fn fork_tail(&self) -> Result<BlockHeight, Error> {
+    fn fork_tail(&self) -> BlockHeight {
         if let Some(fork_tail) = &self.fork_tail {
-            Ok(*fork_tail)
+            *fork_tail
         } else {
             self.chain_store.fork_tail()
         }
@@ -1174,33 +1161,17 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         }
     }
 
-    fn spice_final_execution_head(&self) -> Result<Arc<Tip>, Error> {
-        if let Some(final_execution_head) = self.spice_final_execution_head.as_ref() {
-            Ok(final_execution_head.clone())
-        } else {
-            self.chain_store.spice_final_execution_head()
-        }
-    }
-
-    fn spice_execution_head(&self) -> Result<Arc<Tip>, Error> {
-        if let Some(execution_head) = self.spice_execution_head.as_ref() {
-            Ok(execution_head.clone())
-        } else {
-            self.chain_store.spice_execution_head()
-        }
-    }
-
-    fn largest_target_height(&self) -> Result<BlockHeight, Error> {
+    fn largest_target_height(&self) -> BlockHeight {
         if let Some(largest_target_height) = &self.largest_target_height {
-            Ok(*largest_target_height)
+            *largest_target_height
         } else {
             self.chain_store.largest_target_height()
         }
     }
 
-    fn gc_stop_height(&self) -> Result<BlockHeight, Error> {
+    fn gc_stop_height(&self) -> BlockHeight {
         if let Some(gc_stop_height) = &self.gc_stop_height {
-            Ok(*gc_stop_height)
+            *gc_stop_height
         } else {
             self.chain_store.gc_stop_height()
         }
@@ -1254,7 +1225,7 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         self.get_block_header(header.prev_hash())
     }
 
-    /// Get state root hash after applying header with given hash.
+    /// Get chunk extra info for given block hash + shard uid.
     fn get_chunk_extra(
         &self,
         block_hash: &CryptoHash,
@@ -1273,9 +1244,9 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         &self,
         block_hash: &CryptoHash,
         shard_id: &ShardId,
-    ) -> Result<Option<ChunkApplyStats>, Error> {
+    ) -> Option<ChunkApplyStats> {
         if let Some(stats) = self.chunk_apply_stats.get(&(*block_hash, *shard_id)) {
-            Ok(Some(stats.clone()))
+            Some(stats.clone())
         } else {
             self.chain_store.get_chunk_apply_stats(block_hash, shard_id)
         }
@@ -1287,6 +1258,14 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
             Ok(header)
         } else {
             self.chain_store.get_block_header(hash)
+        }
+    }
+
+    fn get_block_header_if_exists(&self, hash: &CryptoHash) -> Option<Arc<BlockHeader>> {
+        if let Some(header) = self.chain_store_cache_update.headers.get(hash).cloned() {
+            Some(header)
+        } else {
+            self.chain_store.get_block_header_if_exists(hash)
         }
     }
 
@@ -1350,6 +1329,14 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         }
     }
 
+    fn get_processed_receipt_ids(
+        &self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+    ) -> Result<Arc<Vec<ProcessedReceiptMetadata>>, Error> {
+        self.chain_store.get_processed_receipt_ids(block_hash, shard_id)
+    }
+
     /// Get receipts produced for block with given hash.
     fn get_incoming_receipts(
         &self,
@@ -1373,7 +1360,7 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         }
     }
 
-    fn get_blocks_to_catchup(&self, prev_hash: &CryptoHash) -> Result<Vec<CryptoHash>, Error> {
+    fn get_blocks_to_catchup(&self, prev_hash: &CryptoHash) -> Vec<CryptoHash> {
         // Make sure we never request a block to catchup after altering the data structure
         assert_eq!(self.add_blocks_to_catchup.len(), 0);
         assert_eq!(self.remove_blocks_to_catchup.len(), 0);
@@ -1384,29 +1371,26 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
 
     fn is_invalid_chunk(
         &self,
+        height_created: BlockHeight,
         chunk_hash: &ChunkHash,
-    ) -> Result<Option<Arc<EncodedShardChunk>>, Error> {
-        if let Some(chunk) = self.chain_store_cache_update.invalid_chunks.get(chunk_hash) {
-            Ok(Some(Arc::clone(chunk)))
-        } else {
-            self.chain_store.is_invalid_chunk(chunk_hash)
+    ) -> Option<Arc<EncodedShardChunk>> {
+        match self.chain_store_cache_update.invalid_chunks.get(chunk_hash) {
+            Some(chunk) => Some(Arc::clone(chunk)),
+            None => self.chain_store.is_invalid_chunk(height_created, chunk_hash),
         }
     }
 
-    fn get_transaction(
-        &self,
-        tx_hash: &CryptoHash,
-    ) -> Result<Option<Arc<SignedTransaction>>, Error> {
+    fn get_transaction(&self, tx_hash: &CryptoHash) -> Option<Arc<TransactionEnvelope>> {
         if let Some(tx) = self.chain_store_cache_update.transactions.get(tx_hash) {
-            Ok(Some(Arc::clone(tx)))
+            Some(Arc::clone(tx))
         } else {
             self.chain_store.get_transaction(tx_hash)
         }
     }
 
-    fn get_receipt(&self, receipt_id: &CryptoHash) -> Result<Option<Arc<Receipt>>, Error> {
+    fn get_receipt(&self, receipt_id: &CryptoHash) -> Option<Arc<Receipt>> {
         if let Some(receipt) = self.chain_store_cache_update.receipts.get(receipt_id) {
-            Ok(Some(Arc::clone(receipt)))
+            Some(Arc::clone(receipt))
         } else {
             self.chain_store.get_receipt(receipt_id)
         }
@@ -1445,7 +1429,7 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         }
     }
 
-    fn get_current_epoch_sync_hash(&self, epoch_id: &EpochId) -> Result<Option<CryptoHash>, Error> {
+    fn get_current_epoch_sync_hash(&self, epoch_id: &EpochId) -> Option<CryptoHash> {
         self.chain_store.get_current_epoch_sync_hash(epoch_id)
     }
 }
@@ -1453,30 +1437,18 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
 impl<'a> ChainStoreUpdate<'a> {
     /// Update both header and block body head.
     pub fn save_head(&mut self, t: &Tip) -> Result<(), Error> {
-        self.save_body_head(t)?;
+        self.save_body_head(t);
         self.save_header_head(t)
     }
 
     /// Update block body head and latest known height.
-    pub fn save_body_head(&mut self, t: &Tip) -> Result<(), Error> {
-        self.try_save_latest_known(t.height)?;
+    pub fn save_body_head(&mut self, t: &Tip) {
+        self.try_save_latest_known(t.height);
         self.head = Some(t.clone().into());
-        Ok(())
     }
 
-    pub fn save_final_head(&mut self, t: &Tip) -> Result<(), Error> {
+    pub fn save_final_head(&mut self, t: &Tip) {
         self.final_head = Some(t.clone().into());
-        Ok(())
-    }
-
-    pub fn save_spice_final_execution_head(&mut self, t: &Tip) -> Result<(), Error> {
-        self.spice_final_execution_head = Some(t.clone().into());
-        Ok(())
-    }
-
-    pub fn save_spice_execution_head(&mut self, t: Tip) -> Result<(), Error> {
-        self.spice_execution_head = Some(t.into());
-        Ok(())
     }
 
     /// Updates fields in the ChainStore that store information about the
@@ -1520,7 +1492,7 @@ impl<'a> ChainStoreUpdate<'a> {
         if t.height > self.chain_store.get_genesis_height() {
             self.update_height(t.height, t.prev_block_hash)?;
         }
-        self.try_save_latest_known(t.height)?;
+        self.try_save_latest_known(t.height);
 
         match self.header_head() {
             Ok(prev_tip) => {
@@ -1554,21 +1526,18 @@ impl<'a> ChainStoreUpdate<'a> {
     }
 
     /// Save new height if it's above currently latest known.
-    pub fn try_save_latest_known(&mut self, height: BlockHeight) -> Result<(), Error> {
+    pub fn try_save_latest_known(&mut self, height: BlockHeight) {
         let latest_known = self.chain_store.get_latest_known().ok();
         if latest_known.is_none() || height > latest_known.unwrap().height {
             self.chain_store
-                .save_latest_known(LatestKnown { height, seen: to_timestamp(Utc::now()) })?;
+                .save_latest_known(LatestKnown { height, seen: to_timestamp(Utc::now()) });
         }
-        Ok(())
     }
 
-    #[cfg(feature = "test_features")]
     pub fn adv_save_latest_known(&mut self, height: BlockHeight) -> Result<(), Error> {
         let header = self.get_block_header_by_height(height)?;
         let tip = Tip::from_header(&header);
-        self.chain_store
-            .save_latest_known(LatestKnown { height, seen: to_timestamp(Utc::now()) })?;
+        self.chain_store.save_latest_known(LatestKnown { height, seen: to_timestamp(Utc::now()) });
         self.save_head(&tip)?;
         Ok(())
     }
@@ -1674,27 +1643,6 @@ impl<'a> ChainStoreUpdate<'a> {
         self.chain_store_cache_update.incoming_receipts.insert((*hash, shard_id), receipt_proof);
     }
 
-    pub fn save_outcomes_with_proofs(
-        &mut self,
-        block_hash: &CryptoHash,
-        shard_id: ShardId,
-        outcomes: Vec<ExecutionOutcomeWithId>,
-        proofs: Vec<MerklePath>,
-    ) {
-        if !self.chain_store.save_tx_outcomes {
-            return;
-        }
-        let mut outcome_ids = Vec::with_capacity(outcomes.len());
-        for (outcome_with_id, proof) in outcomes.into_iter().zip(proofs.into_iter()) {
-            outcome_ids.push(outcome_with_id.id);
-            self.chain_store_cache_update.outcomes.insert(
-                (outcome_with_id.id, *block_hash),
-                ExecutionOutcomeWithProof { outcome: outcome_with_id.outcome, proof },
-            );
-        }
-        self.chain_store_cache_update.outcome_ids.insert((*block_hash, shard_id), outcome_ids);
-    }
-
     pub fn save_trie_changes(&mut self, block_hash: CryptoHash, trie_changes: WrappedTrieChanges) {
         self.trie_changes.push((block_hash, trie_changes));
     }
@@ -1755,9 +1703,9 @@ impl<'a> ChainStoreUpdate<'a> {
         &mut self,
         block_hash: CryptoHash,
         shard_id: ShardId,
-        stats: ChunkApplyStatsV0,
+        stats: ChunkApplyStatsV1,
     ) {
-        self.chunk_apply_stats.insert((block_hash, shard_id), ChunkApplyStats::V0(stats));
+        self.chunk_apply_stats.insert((block_hash, shard_id), ChunkApplyStats::V1(stats));
     }
 
     pub fn inc_block_refcount(&mut self, block_hash: &CryptoHash) -> Result<(), Error> {
@@ -1783,26 +1731,19 @@ impl<'a> ChainStoreUpdate<'a> {
         }
     }
 
-    pub fn reset_tail(&mut self) {
-        self.tail = None;
-        self.chunk_tail = None;
-        self.fork_tail = None;
-    }
-
-    pub fn update_tail(&mut self, height: BlockHeight) -> Result<(), Error> {
+    pub fn update_tail(&mut self, height: BlockHeight) {
         self.tail = Some(height);
         let genesis_height = self.get_genesis_height();
         // When fork tail is behind tail, it doesn't hurt to set it to tail for consistency.
-        if self.fork_tail()? < height {
+        if self.fork_tail() < height {
             self.fork_tail = Some(height);
         }
 
-        let chunk_tail = self.chunk_tail()?;
+        let chunk_tail = self.chunk_tail();
         if chunk_tail == genesis_height {
             // For consistency, Chunk Tail should be set if Tail is set
             self.chunk_tail = Some(self.get_genesis_height());
         }
-        Ok(())
     }
 
     pub fn update_fork_tail(&mut self, height: BlockHeight) {
@@ -1826,47 +1767,36 @@ impl<'a> ChainStoreUpdate<'a> {
         store_update: &mut StoreUpdate,
         key: &[u8],
         value: &mut Option<T>,
-    ) -> Result<(), Error> {
+    ) {
         if let Some(t) = value.take() {
-            store_update.set_ser(DBCol::BlockMisc, key, &t)?;
+            store_update.set_ser(DBCol::BlockMisc, key, &t);
         }
-        Ok(())
     }
 
     #[tracing::instrument(level = "debug", target = "store", "ChainUpdate::finalize", skip_all)]
-    fn finalize(&mut self) -> Result<StoreUpdate, Error> {
+    fn finalize(&mut self) -> StoreUpdate {
         let mut store_update = self.store().store_update();
         {
             let _span = tracing::trace_span!(target: "store", "write_col_misc").entered();
-            Self::write_col_misc(&mut store_update, HEAD_KEY, &mut self.head)?;
-            Self::write_col_misc(&mut store_update, TAIL_KEY, &mut self.tail)?;
-            Self::write_col_misc(&mut store_update, CHUNK_TAIL_KEY, &mut self.chunk_tail)?;
-            Self::write_col_misc(&mut store_update, FORK_TAIL_KEY, &mut self.fork_tail)?;
-            Self::write_col_misc(&mut store_update, HEADER_HEAD_KEY, &mut self.header_head)?;
-            Self::write_col_misc(&mut store_update, FINAL_HEAD_KEY, &mut self.final_head)?;
-            Self::write_col_misc(
-                &mut store_update,
-                SPICE_FINAL_EXECUTION_HEAD_KEY,
-                &mut self.spice_final_execution_head,
-            )?;
-            Self::write_col_misc(
-                &mut store_update,
-                SPICE_EXECUTION_HEAD_KEY,
-                &mut self.spice_execution_head,
-            )?;
+            Self::write_col_misc(&mut store_update, HEAD_KEY, &mut self.head);
+            Self::write_col_misc(&mut store_update, TAIL_KEY, &mut self.tail);
+            Self::write_col_misc(&mut store_update, CHUNK_TAIL_KEY, &mut self.chunk_tail);
+            Self::write_col_misc(&mut store_update, FORK_TAIL_KEY, &mut self.fork_tail);
+            Self::write_col_misc(&mut store_update, HEADER_HEAD_KEY, &mut self.header_head);
+            Self::write_col_misc(&mut store_update, FINAL_HEAD_KEY, &mut self.final_head);
             Self::write_col_misc(
                 &mut store_update,
                 LARGEST_TARGET_HEIGHT_KEY,
                 &mut self.largest_target_height,
-            )?;
-            Self::write_col_misc(&mut store_update, GC_STOP_HEIGHT_KEY, &mut self.gc_stop_height)?;
+            );
+            Self::write_col_misc(&mut store_update, GC_STOP_HEIGHT_KEY, &mut self.gc_stop_height);
         }
         {
             let _span = tracing::trace_span!(target: "store", "write_block").entered();
             if let Some(block) = &self.chain_store_cache_update.block {
                 let mut map = HashMap::clone(
                     self.chain_store
-                        .get_all_block_hashes_by_height(block.header().height())?
+                        .get_all_block_hashes_by_height(block.header().height())
                         .as_ref(),
                 );
                 map.entry(*block.header().epoch_id())
@@ -1876,18 +1806,18 @@ impl<'a> ChainStoreUpdate<'a> {
                     DBCol::BlockPerHeight,
                     &index_to_bytes(block.header().height()),
                     &map,
-                )?;
-                store_update.insert_ser(DBCol::Block, block.hash().as_ref(), block)?;
-                if cfg!(feature = "protocol_feature_spice") {
+                );
+                store_update.insert_ser(DBCol::Block, block.hash().as_ref(), block);
+                if cfg!(feature = "protocol_feature_spice") && block.header().is_spice() {
                     let prev_hash = block.header().prev_hash();
                     let mut prev_next_hashes =
-                        self.chain_store.get_all_next_block_hashes(prev_hash)?;
+                        self.chain_store.get_all_next_block_hashes(prev_hash);
                     prev_next_hashes.push(*block.hash());
                     store_update.set_ser(
                         DBCol::all_next_block_hashes(),
                         prev_hash.as_ref(),
                         &prev_next_hashes,
-                    )?;
+                    );
                 }
             }
             // This is a BTreeMap because the update_sync_hashes() calls below must be done in order of height
@@ -1898,22 +1828,18 @@ impl<'a> ChainStoreUpdate<'a> {
                     continue;
                 }
                 headers_by_height.entry(header.height()).or_default().push(header);
-                store_update.insert_ser(DBCol::BlockHeader, hash.as_ref(), header)?;
+                store_update.insert_ser(DBCol::BlockHeader, hash.as_ref(), header);
             }
             for (height, headers) in headers_by_height {
-                let mut hash_set = match self.chain_store.get_all_header_hashes_by_height(height) {
-                    Ok(hashes) => hashes,
-                    Err(Error::DBNotFoundErr(_)) => HashSet::with_capacity(headers.len()),
-                    Err(e) => return Err(e),
-                };
+                let mut hash_set = self.chain_store.get_all_header_hashes_by_height(height);
                 hash_set.extend(headers.iter().map(|header| *header.hash()));
                 store_update.set_ser(
                     DBCol::HeaderHashesByHeight,
                     &index_to_bytes(height),
                     &hash_set,
-                )?;
+                );
                 for header in headers {
-                    crate::state_sync::update_sync_hashes(self, &mut store_update, header)?;
+                    crate::state_sync::update_sync_hashes(self, &mut store_update, header);
                 }
             }
             for ((block_hash, shard_uid), chunk_extra) in
@@ -1923,7 +1849,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     DBCol::ChunkExtra,
                     &get_block_shard_uid(block_hash, shard_uid),
                     chunk_extra,
-                )?;
+                );
             }
         }
 
@@ -1946,10 +1872,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     Entry::Vacant(entry) => {
                         let chunk_store = self.chain_store.chunk_store();
                         let mut hash_set =
-                            match chunk_store.get_all_chunk_hashes_by_height(height_created) {
-                                Ok(hash_set) => hash_set.clone(),
-                                Err(_) => HashSet::new(),
-                            };
+                            chunk_store.get_all_chunk_hashes_by_height(height_created);
                         hash_set.insert(chunk_hash.clone());
                         entry.insert(hash_set);
                     }
@@ -1965,33 +1888,21 @@ impl<'a> ChainStoreUpdate<'a> {
                     );
                 }
 
-                store_update.insert_ser(DBCol::Chunks, chunk_hash.as_ref(), chunk)?;
+                store_update.insert_ser(DBCol::Chunks, chunk_hash.as_ref(), chunk);
             }
             for (height, hash_set) in chunk_hashes_by_height {
                 store_update.set_ser(
                     DBCol::ChunkHashesByHeight,
                     &index_to_bytes(height),
                     &hash_set,
-                )?;
+                );
             }
             for (chunk_hash, partial_chunk) in &self.chain_store_cache_update.partial_chunks {
-                store_update.insert_ser(
-                    DBCol::PartialChunks,
-                    chunk_hash.as_ref(),
-                    partial_chunk,
-                )?;
+                store_update.insert_ser(DBCol::PartialChunks, chunk_hash.as_ref(), partial_chunk);
 
-                // We'd like the Receipts column to be exactly the same collection of receipts as
-                // the partial encoded chunks. This way, if we only track a subset of shards, we
-                // can still have all the incoming receipts for the shards we do track.
                 for receipts in partial_chunk.prev_outgoing_receipts() {
                     for receipt in &receipts.0 {
-                        let bytes = borsh::to_vec(&receipt).expect("Borsh cannot fail");
-                        store_update.increment_refcount(
-                            DBCol::Receipts,
-                            receipt.get_hash().as_ref(),
-                            &bytes,
-                        );
+                        save_receipt(&mut store_update, receipt);
                     }
                 }
             }
@@ -1999,13 +1910,13 @@ impl<'a> ChainStoreUpdate<'a> {
 
         for (height, hash) in &self.chain_store_cache_update.height_to_hashes {
             if let Some(hash) = hash {
-                store_update.set_ser(DBCol::BlockHeight, &index_to_bytes(*height), hash)?;
+                store_update.set_ser(DBCol::BlockHeight, &index_to_bytes(*height), hash);
             } else {
                 store_update.delete(DBCol::BlockHeight, &index_to_bytes(*height));
             }
         }
         for (block_hash, next_hash) in &self.chain_store_cache_update.next_block_hashes {
-            store_update.set_ser(DBCol::NextBlockHashes, block_hash.as_ref(), next_hash)?;
+            store_update.set_ser(DBCol::NextBlockHashes, block_hash.as_ref(), next_hash);
         }
         for (epoch_hash, light_client_block) in
             &self.chain_store_cache_update.epoch_light_client_blocks
@@ -2013,13 +1924,11 @@ impl<'a> ChainStoreUpdate<'a> {
             store_update.set_ser(
                 DBCol::EpochLightClientBlocks,
                 epoch_hash.as_ref(),
-                light_client_block,
-            )?;
+                &StoredLightClientBlock::from(LightClientBlockView::clone(light_client_block)),
+            );
         }
         {
-            let _span =
-                tracing::trace_span!(target: "store", "write_incoming_and_outgoing_receipts")
-                    .entered();
+            let _span = tracing::trace_span!(target: "store", "write receipts").entered();
 
             for ((block_hash, shard_id), receipt) in
                 &self.chain_store_cache_update.outgoing_receipts
@@ -2028,7 +1937,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     DBCol::OutgoingReceipts,
                     &get_block_shard_id(block_hash, *shard_id),
                     receipt,
-                )?;
+                );
             }
             for ((block_hash, shard_id), receipt) in
                 &self.chain_store_cache_update.incoming_receipts
@@ -2037,43 +1946,18 @@ impl<'a> ChainStoreUpdate<'a> {
                     DBCol::IncomingReceipts,
                     &get_block_shard_id(block_hash, *shard_id),
                     receipt,
-                )?;
-            }
-        }
-
-        {
-            let _span = tracing::trace_span!(target: "store", "write_outcomes").entered();
-
-            for ((outcome_id, block_hash), outcome_with_proof) in
-                &self.chain_store_cache_update.outcomes
-            {
-                store_update.insert_ser(
-                    DBCol::TransactionResultForBlock,
-                    &get_outcome_id_block_hash(outcome_id, block_hash),
-                    &outcome_with_proof,
-                )?;
-            }
-            for ((block_hash, shard_id), ids) in &self.chain_store_cache_update.outcome_ids {
-                store_update.set_ser(
-                    DBCol::OutcomeIds,
-                    &get_block_shard_id(block_hash, *shard_id),
-                    &ids,
-                )?;
+                );
             }
         }
 
         for (block_hash, refcount) in &self.chain_store_cache_update.block_refcounts {
-            store_update.set_ser(DBCol::BlockRefCount, block_hash.as_ref(), refcount)?;
+            store_update.set_ser(DBCol::BlockRefCount, block_hash.as_ref(), refcount);
         }
         for (block_hash, block_merkle_tree) in &self.chain_store_cache_update.block_merkle_tree {
-            store_update.set_ser(DBCol::BlockMerkleTree, block_hash.as_ref(), block_merkle_tree)?;
+            store_update.set_ser(DBCol::BlockMerkleTree, block_hash.as_ref(), block_merkle_tree);
         }
         for (block_ordinal, block_hash) in &self.chain_store_cache_update.block_ordinal_to_hash {
-            store_update.set_ser(
-                DBCol::BlockOrdinal,
-                &index_to_bytes(*block_ordinal),
-                block_hash,
-            )?;
+            store_update.set_ser(DBCol::BlockOrdinal, &index_to_bytes(*block_ordinal), block_hash);
         }
 
         // Convert trie changes to database ops for trie nodes.
@@ -2105,7 +1989,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     DBCol::StateTransitionData,
                     &get_block_shard_id(&block_hash, shard_id),
                     &state_transition_data,
-                )?;
+                );
             }
         }
         {
@@ -2114,15 +1998,9 @@ impl<'a> ChainStoreUpdate<'a> {
             let mut affected_catchup_blocks = HashSet::new();
             for (prev_hash, hash) in self.remove_blocks_to_catchup.drain(..) {
                 assert!(!affected_catchup_blocks.contains(&prev_hash));
-                if affected_catchup_blocks.contains(&prev_hash) {
-                    return Err(Error::Other(
-                        "Multiple changes to the store affect the same catchup block".to_string(),
-                    ));
-                }
                 affected_catchup_blocks.insert(prev_hash);
 
-                let mut prev_table =
-                    self.chain_store.get_blocks_to_catchup(&prev_hash).unwrap_or_else(|_| vec![]);
+                let mut prev_table = self.chain_store.get_blocks_to_catchup(&prev_hash);
 
                 let mut remove_idx = prev_table.len();
                 for (i, val) in prev_table.iter().enumerate() {
@@ -2135,39 +2013,24 @@ impl<'a> ChainStoreUpdate<'a> {
                 prev_table.swap_remove(remove_idx);
 
                 if !prev_table.is_empty() {
-                    store_update.set_ser(
-                        DBCol::BlocksToCatchup,
-                        prev_hash.as_ref(),
-                        &prev_table,
-                    )?;
+                    store_update.set_ser(DBCol::BlocksToCatchup, prev_hash.as_ref(), &prev_table);
                 } else {
                     store_update.delete(DBCol::BlocksToCatchup, prev_hash.as_ref());
                 }
             }
             for prev_hash in self.remove_prev_blocks_to_catchup.drain(..) {
                 assert!(!affected_catchup_blocks.contains(&prev_hash));
-                if affected_catchup_blocks.contains(&prev_hash) {
-                    return Err(Error::Other(
-                        "Multiple changes to the store affect the same catchup block".to_string(),
-                    ));
-                }
                 affected_catchup_blocks.insert(prev_hash);
 
                 store_update.delete(DBCol::BlocksToCatchup, prev_hash.as_ref());
             }
             for (prev_hash, new_hash) in self.add_blocks_to_catchup.drain(..) {
                 assert!(!affected_catchup_blocks.contains(&prev_hash));
-                if affected_catchup_blocks.contains(&prev_hash) {
-                    return Err(Error::Other(
-                        "Multiple changes to the store affect the same catchup block".to_string(),
-                    ));
-                }
                 affected_catchup_blocks.insert(prev_hash);
 
-                let mut prev_table =
-                    self.chain_store.get_blocks_to_catchup(&prev_hash).unwrap_or_else(|_| vec![]);
+                let mut prev_table = self.chain_store.get_blocks_to_catchup(&prev_hash);
                 prev_table.push(new_hash);
-                store_update.set_ser(DBCol::BlocksToCatchup, prev_hash.as_ref(), &prev_table)?;
+                store_update.set_ser(DBCol::BlocksToCatchup, prev_hash.as_ref(), &prev_table);
             }
         }
 
@@ -2176,53 +2039,56 @@ impl<'a> ChainStoreUpdate<'a> {
                 DBCol::StateDlInfos,
                 state_sync_info.epoch_first_block().as_ref(),
                 &state_sync_info,
-            )?;
+            );
         }
         for hash in self.remove_state_sync_infos.drain(..) {
             store_update.delete(DBCol::StateDlInfos, hash.as_ref());
         }
         for (chunk_hash, chunk) in &self.chain_store_cache_update.invalid_chunks {
-            store_update.insert_ser(DBCol::InvalidChunks, chunk_hash.as_ref(), chunk)?;
+            store_update.insert_ser(
+                DBCol::spice_invalid_chunks(),
+                &get_spice_invalid_chunk_key(chunk.height_created(), chunk_hash),
+                chunk,
+            );
         }
         for block_height in &self.chain_store_cache_update.processed_block_heights {
-            store_update.set_ser(
-                DBCol::ProcessedBlockHeights,
-                &index_to_bytes(*block_height),
-                &(),
-            )?;
+            store_update.set_ser(DBCol::ProcessedBlockHeights, &index_to_bytes(*block_height), &());
         }
         for ((block_hash, shard_id), stats) in &self.chunk_apply_stats {
             store_update.set_ser(
                 DBCol::ChunkApplyStats,
                 &get_block_shard_id(block_hash, *shard_id),
                 stats,
-            )?;
+            );
         }
         for other in self.store_updates.drain(..) {
             store_update.merge(other);
         }
-        Ok(store_update)
+        store_update
     }
 
     #[tracing::instrument(level = "debug", target = "store", "ChainStoreUpdate::commit", skip_all)]
-    pub fn commit(mut self) -> Result<(), Error> {
-        let store_update = self.finalize()?;
-        store_update.commit()?;
-        Ok(())
+    pub fn commit(mut self) {
+        let store_update = self.finalize();
+        store_update.commit();
     }
+}
+
+fn save_receipt(store_update: &mut StoreUpdate, receipt: &Receipt) {
+    let bytes = borsh::to_vec(&receipt).expect("borsh cannot fail");
+    store_update.increment_refcount(DBCol::Receipts, receipt.get_hash().as_ref(), &bytes);
 }
 
 #[cfg(test)]
 mod tests {
-    use near_async::time::Clock;
-    use near_primitives::types::BlockHeightDelta;
-    use std::sync::Arc;
-
     use crate::Chain;
     use crate::test_utils::get_chain;
+    use near_async::time::Clock;
     use near_primitives::errors::InvalidTxError;
     use near_primitives::test_utils::TestBlockBuilder;
     use near_primitives::test_utils::create_test_signer;
+    use near_primitives::types::BlockHeightDelta;
+    use std::sync::Arc;
 
     impl Chain {
         pub fn set_transaction_validity_period(&mut self, to: BlockHeightDelta) {
@@ -2240,7 +2106,7 @@ mod tests {
             [TestBlockBuilder::from_prev_block(Clock::real(), &genesis, signer.clone()).build()];
         let mut store_update = chain.mut_chain_store().store_update();
         store_update.save_block_header(short_fork[0].header().clone()).unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let short_fork_head = short_fork[0].header().clone();
         assert!(
@@ -2272,7 +2138,7 @@ mod tests {
             store_update.save_block_header(block.header().clone()).unwrap();
             store_update.update_height(block.header().height(), *block.hash()).unwrap();
             long_fork.push(block);
-            store_update.commit().unwrap();
+            store_update.commit();
         }
         let valid_base_hash = long_fork[1].hash();
         let cur_header = &long_fork.last().unwrap().header();
@@ -2328,7 +2194,7 @@ mod tests {
             store_update.save_block_header(block.header().clone()).unwrap();
             store_update.update_height(block.header().height(), *block.hash()).unwrap();
             blocks.push(block);
-            store_update.commit().unwrap();
+            store_update.commit();
         }
         let valid_base_hash = blocks[1].hash();
         let cur_header = &blocks.last().unwrap().header();
@@ -2356,7 +2222,7 @@ mod tests {
         let mut store_update = chain.mut_chain_store().store_update();
         store_update.save_block_header(new_block.header().clone()).unwrap();
         store_update.update_height(new_block.header().height(), *new_block.hash()).unwrap();
-        store_update.commit().unwrap();
+        store_update.commit();
         assert_eq!(
             chain
                 .chain_store()
@@ -2391,7 +2257,7 @@ mod tests {
             prev_block = block.clone();
             store_update.save_block_header(block.header().clone()).unwrap();
             short_fork.push(block);
-            store_update.commit().unwrap();
+            store_update.commit();
         }
 
         let short_fork_head = short_fork.last().unwrap().header().clone();
@@ -2421,7 +2287,7 @@ mod tests {
             prev_block = block.clone();
             store_update.save_block_header(block.header().clone()).unwrap();
             long_fork.push(block);
-            store_update.commit().unwrap();
+            store_update.commit();
         }
         let long_fork_head = &long_fork.last().unwrap().header();
         assert_eq!(

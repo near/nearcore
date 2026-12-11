@@ -1,5 +1,3 @@
-use std::collections::{BTreeMap, HashMap};
-
 use crate::rand::StakeWeightedIndex;
 use crate::shard_layout::ShardLayout;
 use crate::types::validator_stake::{ValidatorStake, ValidatorStakeIter};
@@ -8,13 +6,13 @@ use crate::validator_mandates::ValidatorMandates;
 use crate::version::PROTOCOL_VERSION;
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_primitives_core::types::{Balance, EpochHeight, ProtocolVersion, ValidatorId};
-use near_primitives_core::version::ProtocolFeature;
 use near_primitives_core::{
     hash::hash,
     types::{BlockHeight, ShardId},
 };
 use near_schema_checker_lib::ProtocolSchema;
 use smart_default::SmartDefault;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Information per epoch.
 #[derive(
@@ -60,6 +58,9 @@ pub struct EpochInfoV5 {
     pub seat_price: Balance,
     pub protocol_version: ProtocolVersion,
     pub shard_layout: ShardLayout,
+    /// The epoch height at which the most recent resharding occurred.
+    /// `None` means no resharding has happened since dynamic resharding was enabled.
+    pub last_resharding: Option<EpochHeight>,
     // stuff for selecting validators at each height
     rng_seed: RngSeed,
     block_producers_sampler: StakeWeightedIndex,
@@ -209,6 +210,7 @@ impl EpochInfo {
         rng_seed: RngSeed,
         validator_mandates: ValidatorMandates,
         shard_layout: ShardLayout,
+        last_resharding: Option<EpochHeight>,
     ) -> Self {
         let stake_weights = |ids: &[ValidatorId]| -> StakeWeightedIndex {
             StakeWeightedIndex::new(
@@ -221,41 +223,20 @@ impl EpochInfo {
         let block_producers_sampler = stake_weights(&block_producers_settlement);
         let chunk_producers_sampler =
             chunk_producers_settlement.iter().map(|vs| stake_weights(vs)).collect();
-        if ProtocolFeature::DynamicResharding.enabled(protocol_version) {
-            return Self::V5(EpochInfoV5 {
-                epoch_height,
-                validators,
-                validator_to_index,
-                block_producers_settlement,
-                chunk_producers_settlement,
-                stake_change,
-                validator_reward,
-                validator_kickout,
-                minted_amount,
-                seat_price,
-                protocol_version,
-                shard_layout,
-                rng_seed,
-                block_producers_sampler,
-                chunk_producers_sampler,
-                validator_mandates,
-            });
-        }
-        Self::V4(EpochInfoV4 {
+        Self::V5(EpochInfoV5 {
             epoch_height,
             validators,
-            _fishermen: Default::default(),
             validator_to_index,
             block_producers_settlement,
             chunk_producers_settlement,
-            _hidden_validators_settlement: Default::default(),
             stake_change,
             validator_reward,
             validator_kickout,
-            _fishermen_to_index: Default::default(),
             minted_amount,
             seat_price,
             protocol_version,
+            shard_layout,
+            last_resharding,
             rng_seed,
             block_producers_sampler,
             chunk_producers_sampler,
@@ -385,7 +366,7 @@ impl EpochInfo {
     }
 
     #[inline]
-    pub fn validators_iter(&self) -> ValidatorStakeIter {
+    pub fn validators_iter(&self) -> ValidatorStakeIter<'_> {
         match self {
             Self::V1(v1) => ValidatorStakeIter::v1(&v1.validators),
             Self::V2(v2) => ValidatorStakeIter::new(&v2.validators),
@@ -589,6 +570,88 @@ impl EpochInfo {
         }
     }
 
+    /// Sample a chunk producer for (shard_id, height), excluding any validator in
+    /// `exclude`. Mirrors `sample_chunk_producer`, filtering the per-shard settlement
+    /// first. Returns None when every eligible producer is excluded (caller falls back
+    /// to `sample_chunk_producer`).
+    pub fn sample_chunk_producer_excluding(
+        &self,
+        shard_layout: &ShardLayout,
+        shard_id: ShardId,
+        height: BlockHeight,
+        exclude: &HashSet<ValidatorId>,
+    ) -> Option<ValidatorId> {
+        if exclude.is_empty() {
+            return self.sample_chunk_producer(shard_layout, shard_id, height);
+        }
+        let shard_index = shard_layout.get_shard_index(shard_id).ok()?;
+        match &self {
+            Self::V1(v1) => Self::sample_excluding_modulo(
+                v1.chunk_producers_settlement.get(shard_index)?,
+                exclude,
+                height,
+            ),
+            Self::V2(v2) => Self::sample_excluding_modulo(
+                v2.chunk_producers_settlement.get(shard_index)?,
+                exclude,
+                height,
+            ),
+            Self::V3(v3) => Self::sample_excluding_weighted(
+                v3.chunk_producers_settlement.get(shard_index)?,
+                exclude,
+                &v3.validators,
+                Self::chunk_produce_seed(&v3.rng_seed, height, shard_id),
+            ),
+            Self::V4(v4) => Self::sample_excluding_weighted(
+                v4.chunk_producers_settlement.get(shard_index)?,
+                exclude,
+                &v4.validators,
+                Self::chunk_produce_seed(&v4.rng_seed, height, shard_id),
+            ),
+            Self::V5(v5) => Self::sample_excluding_weighted(
+                v5.chunk_producers_settlement.get(shard_index)?,
+                exclude,
+                &v5.validators,
+                Self::chunk_produce_seed(&v5.rng_seed, height, shard_id),
+            ),
+        }
+    }
+
+    /// Filter `settlement` by `exclude`, then pick by `height` modulo (V1/V2 rule).
+    fn sample_excluding_modulo(
+        settlement: &[ValidatorId],
+        exclude: &HashSet<ValidatorId>,
+        height: BlockHeight,
+    ) -> Option<ValidatorId> {
+        let filtered: Vec<ValidatorId> =
+            settlement.iter().copied().filter(|id| !exclude.contains(id)).collect();
+        if filtered.is_empty() {
+            return None;
+        }
+        Some(filtered[(height % filtered.len() as u64) as usize])
+    }
+
+    /// Filter `settlement` by `exclude`, then pick via a fresh stake-weighted
+    /// distribution renormalized over the surviving producers (V3/V4/V5 rule).
+    fn sample_excluding_weighted(
+        settlement: &[ValidatorId],
+        exclude: &HashSet<ValidatorId>,
+        validators: &[ValidatorStake],
+        seed: [u8; 32],
+    ) -> Option<ValidatorId> {
+        let (filtered, stakes): (Vec<ValidatorId>, Vec<Balance>) = settlement
+            .iter()
+            .copied()
+            .filter(|id| !exclude.contains(id))
+            .filter_map(|id| validators.get(id as usize).map(|v| (id, v.stake())))
+            .unzip();
+        if filtered.is_empty() {
+            return None;
+        }
+        let sampler = StakeWeightedIndex::new(stakes);
+        Some(filtered[sampler.sample(seed)])
+    }
+
     #[cfg(feature = "rand")]
     pub fn sample_chunk_validators(
         &self,
@@ -612,6 +675,15 @@ impl EpochInfo {
         match self {
             Self::V5(v5) => Some(&v5.shard_layout),
             _ => None,
+        }
+    }
+
+    /// Get the epoch height at which the most recent resharding occurred.
+    /// Returns `None` for pre-V5 `EpochInfo` or when no resharding has happened.
+    pub fn last_resharding(&self) -> Option<EpochHeight> {
+        match self {
+            Self::V1(_) | Self::V2(_) | Self::V3(_) | Self::V4(_) => None,
+            Self::V5(v5) => v5.last_resharding,
         }
     }
 
@@ -708,4 +780,179 @@ pub struct EpochInfoV1 {
     /// Current protocol version during this epoch.
     #[default(PROTOCOL_VERSION)]
     pub protocol_version: ProtocolVersion,
+}
+
+#[cfg(test)]
+mod sample_excluding_tests {
+    use super::{EpochInfo, EpochInfoV1, EpochInfoV2, EpochInfoV3, EpochInfoV4, EpochInfoV5};
+    use crate::rand::StakeWeightedIndex;
+    use crate::shard_layout::ShardLayout;
+    use crate::types::validator_stake::ValidatorStake;
+    use crate::validator_mandates::ValidatorMandates;
+    use near_crypto::{KeyType, SecretKey};
+    use near_primitives_core::types::{Balance, BlockHeight, ShardId, ValidatorId};
+    use near_primitives_core::version::PROTOCOL_VERSION;
+    use std::collections::HashSet;
+
+    const SEED: [u8; 32] = [7; 32];
+
+    fn validators(stakes: &[u128]) -> Vec<ValidatorStake> {
+        stakes
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let account_id: crate::types::AccountId = format!("test{i}").parse().unwrap();
+                let public_key =
+                    SecretKey::from_seed(KeyType::ED25519, account_id.as_ref()).public_key();
+                ValidatorStake::new(account_id, public_key, Balance::from_yoctonear(s))
+            })
+            .collect()
+    }
+
+    /// Single-shard layout plus its shard id.
+    fn layout() -> (ShardLayout, ShardId) {
+        let layout = ShardLayout::single_shard();
+        let shard_id = layout.shard_ids().next().unwrap();
+        (layout, shard_id)
+    }
+
+    fn v1(settlement: Vec<ValidatorId>) -> EpochInfo {
+        EpochInfo::V1(EpochInfoV1 {
+            chunk_producers_settlement: vec![settlement],
+            ..Default::default()
+        })
+    }
+
+    fn v2(settlement: Vec<ValidatorId>) -> EpochInfo {
+        EpochInfo::V2(EpochInfoV2 {
+            chunk_producers_settlement: vec![settlement],
+            ..Default::default()
+        })
+    }
+
+    fn sampler(settlement: &[ValidatorId], vs: &[ValidatorStake]) -> StakeWeightedIndex {
+        StakeWeightedIndex::new(settlement.iter().map(|&id| vs[id as usize].stake()).collect())
+    }
+
+    fn v3(settlement: Vec<ValidatorId>, vs: Vec<ValidatorStake>) -> EpochInfo {
+        let cp_sampler = sampler(&settlement, &vs);
+        EpochInfo::V3(EpochInfoV3 {
+            validators: vs,
+            chunk_producers_settlement: vec![settlement],
+            rng_seed: SEED,
+            chunk_producers_sampler: vec![cp_sampler],
+            ..Default::default()
+        })
+    }
+
+    fn v4(settlement: Vec<ValidatorId>, vs: Vec<ValidatorStake>) -> EpochInfo {
+        let cp_sampler = sampler(&settlement, &vs);
+        EpochInfo::V4(EpochInfoV4 {
+            validators: vs,
+            chunk_producers_settlement: vec![settlement],
+            rng_seed: SEED,
+            chunk_producers_sampler: vec![cp_sampler],
+            ..Default::default()
+        })
+    }
+
+    fn v5(settlement: Vec<ValidatorId>, vs: Vec<ValidatorStake>) -> EpochInfo {
+        let cp_sampler = sampler(&settlement, &vs);
+        EpochInfo::V5(EpochInfoV5 {
+            epoch_height: 0,
+            validators: vs,
+            validator_to_index: Default::default(),
+            block_producers_settlement: vec![],
+            chunk_producers_settlement: vec![settlement],
+            stake_change: Default::default(),
+            validator_reward: Default::default(),
+            validator_kickout: Default::default(),
+            minted_amount: Balance::ZERO,
+            seat_price: Balance::ZERO,
+            protocol_version: PROTOCOL_VERSION,
+            shard_layout: ShardLayout::single_shard(),
+            last_resharding: None,
+            rng_seed: SEED,
+            block_producers_sampler: StakeWeightedIndex::default(),
+            chunk_producers_sampler: vec![cp_sampler],
+            validator_mandates: ValidatorMandates::default(),
+        })
+    }
+
+    /// For a two-producer settlement, excluding the default producer must yield the
+    /// single survivor (exact, seed-independent) across every EpochInfo variant.
+    #[test]
+    fn sample_chunk_producer_excluding_variants() {
+        let (sl, shard_id) = layout();
+        let height: BlockHeight = 1;
+        let stakes = [1_000_000u128, 3_000_000];
+        let vs = validators(&stakes);
+        let variants = [
+            v1(vec![0, 1]),
+            v2(vec![0, 1]),
+            v3(vec![0, 1], vs.clone()),
+            v4(vec![0, 1], vs.clone()),
+            v5(vec![0, 1], vs),
+        ];
+        for ei in variants {
+            let default = ei.sample_chunk_producer(&sl, shard_id, height).unwrap();
+            let exclude = HashSet::from([default]);
+            let survivor = if default == 0 { 1 } else { 0 };
+            assert_eq!(
+                ei.sample_chunk_producer_excluding(&sl, shard_id, height, &exclude),
+                Some(survivor),
+                "variant {ei:?} excluding default {default} should leave {survivor}",
+            );
+        }
+    }
+
+    /// Empty `exclude` must delegate to `sample_chunk_producer` (modulo + weighted).
+    #[test]
+    fn sample_chunk_producer_excluding_empty_delegates() {
+        let (sl, shard_id) = layout();
+        let vs = validators(&[1_000_000, 2_000_000, 3_000_000]);
+        let empty = HashSet::new();
+        for ei in [v2(vec![0, 1, 2]), v5(vec![0, 1, 2], vs)] {
+            for height in 0..10 {
+                assert_eq!(
+                    ei.sample_chunk_producer_excluding(&sl, shard_id, height, &empty),
+                    ei.sample_chunk_producer(&sl, shard_id, height),
+                );
+            }
+        }
+    }
+
+    /// Excluding every producer returns `None` (the caller's fallback signal).
+    #[test]
+    fn sample_chunk_producer_excluding_all_returns_none() {
+        let (sl, shard_id) = layout();
+        let vs = validators(&[1_000_000, 2_000_000]);
+        let exclude = HashSet::from([0, 1]);
+        for ei in [v1(vec![0, 1]), v5(vec![0, 1], vs)] {
+            assert_eq!(ei.sample_chunk_producer_excluding(&sl, shard_id, 3, &exclude), None);
+        }
+    }
+
+    /// Weighted path: deterministic across calls, and the survivor matches an
+    /// independently reconstructed renormalized distribution over the survivors.
+    #[test]
+    fn sample_chunk_producer_excluding_deterministic() {
+        let (sl, shard_id) = layout();
+        let stakes = [1_000_000u128, 2_000_000, 5_000_000];
+        let vs = validators(&stakes);
+        let ei = v5(vec![0, 1, 2], vs.clone());
+        let exclude = HashSet::from([0]);
+        let height: BlockHeight = 4;
+
+        let first = ei.sample_chunk_producer_excluding(&sl, shard_id, height, &exclude);
+        let second = ei.sample_chunk_producer_excluding(&sl, shard_id, height, &exclude);
+        assert_eq!(first, second);
+
+        // Independently rebuild the renormalized distribution over survivors [1, 2].
+        let survivors: Vec<ValidatorId> = vec![1, 2];
+        let survivor_stakes = survivors.iter().map(|&id| vs[id as usize].stake()).collect();
+        let expected_index = StakeWeightedIndex::new(survivor_stakes)
+            .sample(EpochInfo::chunk_produce_seed(&SEED, height, shard_id));
+        assert_eq!(first, Some(survivors[expected_index]));
+    }
 }

@@ -1,6 +1,6 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-
+use crate::setup::builder::TestLoopBuilder;
+use crate::setup::network_rules::NetworkRequestsMatcher;
+use crate::utils::rotating_validators_runner::RotatingValidatorsRunner;
 use near_async::messaging::Handler as _;
 use near_async::time::Duration;
 use near_chain_configs::test_genesis::TestEpochConfigBuilder;
@@ -15,9 +15,8 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::types::{AccountId, Balance, BlockId, BlockReference, EpochId, NumSeats};
 use parking_lot::RwLock;
-
-use crate::setup::builder::TestLoopBuilder;
-use crate::utils::rotating_validators_runner::RotatingValidatorsRunner;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Configuration for `test4` validator in tests.
 struct Test4Config {
@@ -65,7 +64,7 @@ impl Test {
         let genesis = TestLoopBuilder::new_genesis_builder()
             .epoch_length(epoch_length)
             .validators_spec(runner.genesis_validators_spec(seats, seats, seats))
-            .add_user_accounts_simple(&accounts, stake)
+            .add_user_accounts_simple(&accounts, stake.checked_add(Balance::from_near(1)).unwrap())
             .shard_layout(ShardLayout::multi_shard(4, 3))
             .genesis_height(0)
             .build();
@@ -77,67 +76,57 @@ impl Test {
             .clients(accounts)
             .epoch_config_store(epoch_config_store)
             .config_modifier(move |config, _| {
-                config.min_block_production_delay = self.block_timeout;
-                config.max_block_production_delay = 3 * self.block_timeout;
-                config.max_block_wait_delay = 3 * self.block_timeout;
+                config.min_block_production_delay.update(self.block_timeout);
+                config.max_block_production_delay.update(3 * self.block_timeout);
+                config.max_block_wait_delay.update(3 * self.block_timeout);
                 config.chunk_distribution_network = chunk_distribution_config.clone();
             })
-            .build()
-            .warmup();
+            .build();
 
-        for node_datas in &env.node_datas {
-            let from_whom = node_datas.account_id.clone();
-            let peer_actor_handle = node_datas.peer_manager_sender.actor_handle();
-            let peer_actor = env.test_loop.data.get_mut(&peer_actor_handle);
-            peer_actor.register_override_handler(Box::new(move |request| -> Option<NetworkRequests> {
-                match request {
-                    NetworkRequests::PartialEncodedChunkMessage {
-                        account_id: ref to_whom,
-                        partial_encoded_chunk: _,
-                    } => {
-                        if self.test4_config.drop_messages_from.contains(&from_whom.as_str())
-                            && to_whom == "test4"
-                        {
-                            println!(
-                                "Dropping Partial Encoded Chunk Message from {from_whom} to test4"
-                            );
-                            return None;
-                        }
+        for index in 0..env.node_datas.len() {
+            let from_whom = env.node_datas[index].account_id.clone();
+            env.node_network(index).drop_messages(NetworkRequestsMatcher::new(move |request| match request {
+                NetworkRequests::PartialEncodedChunkMessage { account_id: to_whom, .. } => {
+                    let dropped = self.test4_config.drop_messages_from.contains(&from_whom.as_str())
+                        && to_whom == "test4";
+                    if dropped {
+                        println!("Dropping Partial Encoded Chunk Message from {from_whom} to test4");
                     }
-                    NetworkRequests::PartialEncodedChunkForward { account_id: ref to_whom, .. } => {
-                        if self.drop_all_chunk_forward_msgs {
-                            println!("Dropping Partial Encoded Chunk Forward Message");
-                            return None;
-                        }
-                        if self.test4_config.drop_messages_from.contains(&from_whom.as_str())
-                            && to_whom == "test4"
-                        {
-                            println!(
-                                "Dropping Partial Encoded Chunk Forward Message from {from_whom} to test4"
-                            );
-                            return None;
-                        }
+                    dropped
+                }
+                NetworkRequests::PartialEncodedChunkForward { account_id: to_whom, .. } => {
+                    if self.drop_all_chunk_forward_msgs {
+                        println!("Dropping Partial Encoded Chunk Forward Message");
+                        return true;
                     }
-                    NetworkRequests::PartialEncodedChunkRequest {
-                        target: AccountIdOrPeerTrackingShard { account_id: Some(ref to_whom), .. },
-                        ..
-                    } => {
-                        if self.test4_config.drop_messages_from.contains(&to_whom.as_str())
-                            && from_whom == "test4"
-                        {
-                            tracing::info!(%to_whom, "dropping partial encoded chunk request from test4");
-                            return None;
-                        }
-                        if !self.test4_config.drop_messages_from.is_empty()
-                             && from_whom == "test4"
-                             && to_whom == "test2"
-                        {
-                            tracing::warn!(%from_whom, %to_whom, "observed partial encoded chunk request");
-                        }
+                    let dropped = self.test4_config.drop_messages_from.contains(&from_whom.as_str())
+                        && to_whom == "test4";
+                    if dropped {
+                        println!(
+                            "Dropping Partial Encoded Chunk Forward Message from {from_whom} to test4"
+                        );
                     }
-                    _ => {}
-                };
-                return Some(request);
+                    dropped
+                }
+                NetworkRequests::PartialEncodedChunkRequest {
+                    target: AccountIdOrPeerTrackingShard { account_id: Some(to_whom), .. },
+                    ..
+                } => {
+                    if self.test4_config.drop_messages_from.contains(&to_whom.as_str())
+                        && from_whom == "test4"
+                    {
+                        tracing::info!(%to_whom, "dropping partial encoded chunk request from test4");
+                        return true;
+                    }
+                    if !self.test4_config.drop_messages_from.is_empty()
+                        && from_whom == "test4"
+                        && to_whom == "test2"
+                    {
+                        tracing::warn!(%from_whom, %to_whom, "observed partial encoded chunk request");
+                    }
+                    false
+                }
+                _ => false,
             }));
         }
 
@@ -145,11 +134,9 @@ impl Test {
         // below.
         runner.run_for_an_epoch(&mut env);
 
-        let client_actor_handle = &env.node_datas[0].client_sender.actor_handle();
-        let client = &env.test_loop.data.get(client_actor_handle).client;
         let view_client_actor_handle = &env.node_datas[0].view_client_sender.actor_handle();
 
-        let start_height = client.chain.head().unwrap().height;
+        let start_height = env.node(0).head().height;
         let stop_height = start_height + epoch_length * 3;
 
         let heights = Arc::new(RwLock::new(HashMap::new()));
@@ -267,8 +254,6 @@ impl Test {
         if self.test4_config.assert_missed_chunk && !found_test4_missed_chunk {
             panic!("test4 didn't produce any block");
         };
-
-        env.shutdown_and_drain_remaining_events(Duration::seconds(10));
     }
 }
 

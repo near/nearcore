@@ -1,7 +1,6 @@
 use near_async::messaging;
 use near_network::types::{
-    PeerManagerMessageRequest, PeerManagerMessageResponse, SetChainInfo, StateSyncEvent,
-    Tier3Request,
+    PeerManagerMessageRequest, PeerManagerMessageResponse, SetChainInfo, Tier3Request,
 };
 
 pub struct PeerManagerMock {
@@ -36,10 +35,12 @@ impl messaging::Handler<SetChainInfo> for PeerManagerMock {
     fn handle(&mut self, _msg: SetChainInfo) {}
 }
 
-impl messaging::Handler<StateSyncEvent> for PeerManagerMock {
-    fn handle(&mut self, _msg: StateSyncEvent) {}
-}
-
 impl messaging::Handler<Tier3Request> for PeerManagerMock {
     fn handle(&mut self, _msg: Tier3Request) {}
+}
+
+impl messaging::Handler<near_network::types::NetworkRequestWithPermit> for PeerManagerMock {
+    fn handle(&mut self, _msg: near_network::types::NetworkRequestWithPermit) {
+        unimplemented!()
+    }
 }

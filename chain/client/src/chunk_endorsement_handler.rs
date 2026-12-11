@@ -1,16 +1,21 @@
-use std::sync::Arc;
-
+use crate::stateless_validation::chunk_endorsement::ChunkEndorsementTracker;
 use near_async::messaging::Handler;
 use near_async::multithread::MultithreadRuntimeHandle;
 use near_async::{ActorSystem, messaging};
 use near_network::client::ChunkEndorsementMessage;
-
-use crate::stateless_validation::chunk_endorsement::ChunkEndorsementTracker;
+use std::sync::Arc;
 
 impl Handler<ChunkEndorsementMessage> for ChunkEndorsementHandlerActor {
     fn handle(&mut self, msg: ChunkEndorsementMessage) {
-        if let Err(err) = self.chunk_endorsement_tracker.process_chunk_endorsement(msg.0) {
-            tracing::error!(target: "client", ?err, "error processing chunk endorsement");
+        let endorsement = msg.0;
+        if let Err(err) = self.chunk_endorsement_tracker.process_chunk_endorsement(&endorsement) {
+            tracing::debug!(
+                target: "client",
+                ?err,
+                account_id = %endorsement.account_id(),
+                key = ?endorsement.chunk_production_key(),
+                "error processing chunk endorsement",
+            );
         }
     }
 }

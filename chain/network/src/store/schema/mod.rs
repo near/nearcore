@@ -4,9 +4,6 @@ use crate::types as primitives;
 /// of the DB columns. For high level access see store.rs.
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_async::time;
-use near_crypto::Signature;
-use near_primitives::account::id::AccountId;
-use near_primitives::network::{AnnounceAccount, PeerId};
 use near_schema_checker_lib::ProtocolSchema;
 use near_store::DBCol;
 use std::io;
@@ -14,17 +11,6 @@ use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
-
-pub struct AccountIdFormat;
-impl Format for AccountIdFormat {
-    type T = AccountId;
-    fn encode<W: io::Write>(a: &AccountId, w: &mut W) -> io::Result<()> {
-        w.write_all(a.as_bytes())
-    }
-    fn decode(a: &[u8]) -> Result<AccountId, Error> {
-        std::str::from_utf8(a).map_err(invalid_data)?.parse().map_err(invalid_data)
-    }
-}
 
 /// A Borsh representation of the primitives::ConnectionInfo.
 #[derive(BorshSerialize, BorshDeserialize, ProtocolSchema)]
@@ -58,42 +44,8 @@ impl BorshRepr for ConnectionInfoRepr {
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, ProtocolSchema)]
-pub(super) struct EdgeRepr {
-    key: (PeerId, PeerId),
-    nonce: u64,
-    signature0: Signature,
-    signature1: Signature,
-    removal_info: Option<(bool, Signature)>,
-}
-
-impl BorshRepr for EdgeRepr {
-    type T = primitives::Edge;
-
-    fn to_repr(e: &Self::T) -> Self {
-        Self {
-            key: e.key().clone(),
-            nonce: e.nonce(),
-            signature0: e.signature0().clone(),
-            signature1: e.signature1().clone(),
-            removal_info: e.removal_info().cloned(),
-        }
-    }
-    fn from_repr(e: Self) -> Result<Self::T, Error> {
-        Ok(primitives::Edge::new(e.key.0, e.key.1, e.nonce, e.signature0, e.signature1)
-            .with_removal_info(e.removal_info))
-    }
-}
-
 /////////////////////////////////////////////
 // Columns
-
-pub(super) struct AccountAnnouncements;
-impl Column for AccountAnnouncements {
-    const COL: DBCol = DBCol::AccountAnnouncements;
-    type Key = AccountIdFormat;
-    type Value = Borsh<AnnounceAccount>;
-}
 
 pub(super) struct RecentOutboundConnections;
 impl Column for RecentOutboundConnections {
@@ -174,18 +126,6 @@ impl<R: BorshRepr> BorshRepr for Vec<R> {
     }
 }
 
-// Little endian representation for u64.
-pub struct U64LE;
-impl Format for U64LE {
-    type T = u64;
-    fn encode<W: io::Write>(a: &u64, w: &mut W) -> io::Result<()> {
-        w.write_all(&a.to_le_bytes())
-    }
-    fn decode(a: &[u8]) -> Result<u64, Error> {
-        a.try_into().map(u64::from_le_bytes).map_err(invalid_data)
-    }
-}
-
 /// Column is a type-safe specification of the DB column.
 /// It defines how to encode/decode keys and values stored in the column.
 pub trait Column {
@@ -239,8 +179,5 @@ impl From<Arc<dyn near_store::db::Database>> for Store {
 impl StoreUpdate {
     pub fn set<C: Column>(&mut self, k: &<C::Key as Format>::T, v: &<C::Value as Format>::T) {
         self.0.set(C::COL, to_vec::<C::Key>(k), to_vec::<C::Value>(v))
-    }
-    pub fn _delete<C: Column>(&mut self, k: &<C::Key as Format>::T) {
-        self.0.delete(C::COL, to_vec::<C::Key>(k))
     }
 }

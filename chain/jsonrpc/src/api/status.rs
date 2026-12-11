@@ -1,11 +1,10 @@
+use super::RpcFrom;
 use near_async::messaging::AsyncSendError;
 use near_client_primitives::types::StatusError;
 use near_jsonrpc_primitives::types::status::{
     RpcHealthResponse, RpcStatusError, RpcStatusResponse,
 };
 use near_primitives::views::StatusResponse;
-
-use super::RpcFrom;
 
 impl RpcFrom<AsyncSendError> for RpcStatusError {
     fn rpc_from(error: AsyncSendError) -> Self {
@@ -67,9 +66,6 @@ impl RpcFrom<near_network::debug::DebugStatus>
             }
             near_network::debug::DebugStatus::RecentOutboundConnections(x) => {
                 near_jsonrpc_primitives::types::status::DebugStatusResponse::RecentOutboundConnections(x)
-            }
-            near_network::debug::DebugStatus::Routes(x) => {
-                near_jsonrpc_primitives::types::status::DebugStatusResponse::Routes(x)
             }
             near_network::debug::DebugStatus::SnapshotHosts(x) => {
                 near_jsonrpc_primitives::types::status::DebugStatusResponse::SnapshotHosts(x)

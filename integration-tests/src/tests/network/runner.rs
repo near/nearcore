@@ -1,9 +1,9 @@
 use anyhow::{Context, anyhow, bail};
 use near_async::ActorSystem;
+use near_async::futures::RayonAsyncComputationSpawner;
 use near_async::messaging::{CanSendAsync, IntoMultiSender, IntoSender, LateBoundSender, noop};
 use near_async::time::{self, Clock};
 use near_async::tokio::TokioRuntimeHandle;
-use near_chain::rayon_spawner::RayonAsyncComputationSpawner;
 use near_chain::types::RuntimeAdapter;
 use near_chain::{Chain, ChainGenesis, ChainStore};
 use near_chain_configs::test_utils::TestClientConfigParams;
@@ -13,8 +13,8 @@ use near_client::adapter::client_sender_for_network;
 use near_client::client_actor::SpiceClientConfig;
 use near_client::{ChunkValidationActor, spawn_chunk_endorsement_handler_actor};
 use near_client::{
-    PartialWitnessActor, RpcHandlerConfig, StartClientResult, StateRequestActor, ViewClientActor,
-    spawn_rpc_handler_actor, start_client,
+    PartialWitnessActor, RpcHandlerConfig, StartClientResult, StateRequestActor,
+    StateRequestThrottle, ViewClientActor, spawn_rpc_handler_actor, start_client,
 };
 use near_epoch_manager::EpochManager;
 use near_epoch_manager::shard_tracker::ShardTracker;
@@ -49,13 +49,13 @@ pub(crate) type ActionFn =
     Box<dyn for<'a> Fn(&'a mut RunningInfo) -> BoxFuture<'a, anyhow::Result<ControlFlow>>>;
 
 /// Sets up a node with a valid Client, Peer
-fn setup_network_node(
+fn setup_network_node_with_tcp(
     actor_system: ActorSystem,
     account_id: AccountId,
     validators: Vec<AccountId>,
     chain_genesis: ChainGenesis,
     config: config::NetworkConfig,
-) -> TokioRuntimeHandle<PeerManagerActor> {
+) -> (TokioRuntimeHandle<PeerManagerActor>, Arc<near_network::TcpTransport>) {
     let node_storage = create_in_memory_rpc_node_storage();
     let num_validators = validators.len() as ValidatorId;
 
@@ -82,17 +82,15 @@ fn setup_network_node(
         TelemetryActor::spawn_tokio_actor(actor_system.clone(), TelemetryConfig::default());
 
     let db = node_storage.into_inner(near_store::Temperature::Hot);
-    let mut client_config = ClientConfig::test(TestClientConfigParams {
+    let client_config = ClientConfig::test(TestClientConfigParams {
         skip_sync_wait: false,
         min_block_prod_time: 100,
         max_block_prod_time: 200,
         num_block_producer_seats: num_validators,
         archive: config.archive,
-        state_sync_enabled: true,
+        transaction_pool_size_limit: None,
     });
-    client_config.ttl_account_id_router = config.ttl_account_id_router.try_into().unwrap();
     let state_roots = near_store::get_genesis_state_roots(runtime.store())
-        .unwrap()
         .expect("genesis should be initialized.");
     let (genesis_block, _genesis_chunks) = Chain::make_genesis_block(
         epoch_manager.as_ref(),
@@ -110,7 +108,13 @@ fn setup_network_node(
     let (block_notification_watch_sender, _block_notification_watch_receiver) =
         tokio::sync::watch::channel(None);
     let adv = near_client::adversarial::Controls::default();
-    let StartClientResult { client_actor, tx_pool, chunk_endorsement_tracker, .. } = start_client(
+    let StartClientResult {
+        client_actor,
+        tx_pool,
+        pending_transaction_queue,
+        chunk_endorsement_tracker,
+        ..
+    } = start_client(
         Clock::real(),
         actor_system.clone(),
         client_config.clone(),
@@ -134,7 +138,7 @@ fn setup_network_node(
         noop().into_multi_sender(),
         block_notification_watch_sender,
         SpiceClientConfig {
-            chunk_executor_sender: noop().into_sender(),
+            chunk_executor_sender: noop().into_multi_sender(),
             spice_chunk_validator_sender: noop().into_sender(),
             spice_data_distributor_sender: noop().into_sender(),
             spice_core_writer_sender: noop().into_sender(),
@@ -157,8 +161,7 @@ fn setup_network_node(
         runtime.clone(),
         epoch_manager.clone(),
         genesis_id.hash,
-        client_config.state_request_throttle_period,
-        client_config.state_requests_per_throttle_period,
+        StateRequestThrottle::from_config(Clock::real(), &client_config),
     ));
     let rpc_handler_config = RpcHandlerConfig {
         handler_threads: client_config.transaction_request_handler_threads,
@@ -166,11 +169,14 @@ fn setup_network_node(
         epoch_length: client_config.epoch_length,
         transaction_validity_period: genesis.config.transaction_validity_period,
         disable_tx_routing: client_config.disable_tx_routing,
+        spice_pending_transaction_queue_enabled: client_config
+            .spice_pending_transaction_queue_enabled(),
     };
     let rpc_handler = spawn_rpc_handler_actor(
         actor_system.clone(),
         rpc_handler_config,
         tx_pool,
+        pending_transaction_queue,
         epoch_manager.clone(),
         shard_tracker.clone(),
         validator_signer.clone(),
@@ -220,7 +226,7 @@ fn setup_network_node(
         Arc::new(RayonAsyncComputationSpawner),
     ));
     shards_manager_adapter.bind(shards_manager_actor);
-    let peer_manager = PeerManagerActor::spawn(
+    let (peer_manager, tcp) = PeerManagerActor::spawn(
         time::Clock::real(),
         actor_system,
         db.clone(),
@@ -241,7 +247,7 @@ fn setup_network_node(
     )
     .unwrap();
     network_adapter.bind(peer_manager.clone());
-    peer_manager
+    (peer_manager, tcp)
 }
 
 // TODO: Deprecate this in favor of separate functions.
@@ -305,11 +311,13 @@ impl StateMachine {
             Action::AddEdge { from, to, force } => {
                 self.actions.push(Box::new(move |info: &mut RunningInfo| Box::pin(async move {
                     tracing::debug!(target: "test", num_prev_actions, action = ?action_clone, "runner.rs: action");
-                    let pm = info.get_node(from)?.actor.clone();
+                    let node = info.get_node(from)?;
+                    let pm = node.actor.clone();
+                    let tcp_transport = node.tcp.clone();
                     let peer_info = info.runner.test_config[to].peer_info();
                     match tcp::Stream::connect(&peer_info, tcp::Tier::T2, &config::SocketOptions::default()).await {
                         Ok(stream) => {
-                            let _: PeerManagerMessageResponse = pm.send_async(PeerManagerMessageRequest::OutboundTcpConnect(stream)).await?;
+                            let _ = tcp_transport.spawn_outbound_from_stream(stream);
                         },
                         Err(err) => tracing::debug!("tcp::Stream::connect({peer_info}): {err}"),
                     }
@@ -409,6 +417,7 @@ pub(crate) struct Runner {
 
 struct NodeHandle {
     actor: AutoStopActor<PeerManagerActor>,
+    tcp: Arc<near_network::TcpTransport>,
 }
 
 impl Runner {
@@ -524,7 +533,6 @@ impl Runner {
             config::NetworkConfig::from_seed(config.account_id.as_ref(), config.node_addr);
         network_config.peer_store.ban_window = config.ban_window;
         network_config.max_num_peers = config.max_num_peers;
-        network_config.ttl_account_id_router = time::Duration::seconds(5);
         network_config.routed_message_ttl = config.routed_message_ttl;
         network_config.peer_store.blacklist = blacklist;
         network_config.whitelist_nodes = whitelist;
@@ -547,15 +555,14 @@ impl Runner {
         let validators = self.validators.clone();
         let chain_genesis = self.chain_genesis.clone();
 
-        Ok(NodeHandle {
-            actor: AutoStopActor(setup_network_node(
-                self.actor_system.clone(),
-                account_id,
-                validators,
-                chain_genesis,
-                network_config,
-            )),
-        })
+        let (actor, tcp) = setup_network_node_with_tcp(
+            self.actor_system.clone(),
+            account_id,
+            validators,
+            chain_genesis,
+            network_config,
+        );
+        Ok(NodeHandle { actor: AutoStopActor(actor), tcp })
     }
 
     fn build(self) -> anyhow::Result<RunningInfo> {

@@ -3,7 +3,7 @@
 platform_excludes := if os() == "macos" {
     "--exclude runtime-params-estimator --exclude near-network --exclude estimator-warehouse"
 } else if os() == "windows" {
-    "--exclude node-runtime --exclude runtime-params-estimator --exclude near-network --exclude estimator-warehouse --exclude integration-tests"
+    "--exclude near-runtime --exclude runtime-params-estimator --exclude near-network --exclude estimator-warehouse --exclude integration-tests"
 } else {
     ""
 }
@@ -24,12 +24,14 @@ test *FLAGS: (test-ci FLAGS) test-extra
 
 # only the tests that are exactly the same as the ones in CI
 test-ci *FLAGS: check-cargo-fmt \
+                check-import-blocks \
                 python-style-checks \
                 check-cargo-deny \
                 check-themis \
                 check-cargo-machete \
                 check-cargo-clippy \
                 check-non-default \
+                check-nearcore-no-default-features \
                 check-cargo-udeps \
                 (nextest "stable" FLAGS) \
                 (nextest "nightly" FLAGS) \
@@ -68,10 +70,28 @@ check-non-default:
     # Ensure that near-vm-runner always builds without default features enabled
     RUSTFLAGS="-D warnings" \
     cargo check -p near-vm-runner --no-default-features
+    # Ensure that near-store builds without RocksDB (in-memory store only)
+    RUSTFLAGS="-D warnings" \
+    cargo check -p near-store --no-default-features
+    # Ensure that near-runtime builds on its own and does not pull RocksDB or cloud
+    # storage, so it can be used with only near-store's in-memory store
+    RUSTFLAGS="-D warnings" \
+    cargo check -p near-runtime
+    deps="$(cargo tree -p near-runtime -e normal --target all --prefix none --format '{p}')" \
+        && ! printf '%s\n' "$deps" | grep -E '^(rocksdb|object_store) v'
+
+# check that nearcore builds without the JSON-RPC and Rosetta RPC servers
+check-nearcore-no-default-features:
+    RUSTFLAGS="-D warnings" \
+    cargo check -p nearcore --no-default-features
 
 # check rust formatting
 check-cargo-fmt:
     cargo fmt -- --check
+
+# check that use imports form a single block without blank line separators
+check-import-blocks:
+    python3 scripts/check_import_blocks.py
 
 # check clippy lints
 check-cargo-clippy *FLAGS:
@@ -94,7 +114,9 @@ codecov RULE:
     # Note: macos seems to not support `source <()` as a way to set environment variables, but
     # this variant seems to work on both linux and macos.
     # TODO: remove the RUSTFLAGS hack, see also https://github.com/rust-lang/cargo/issues/13040
-    cargo llvm-cov show-env --export-prefix | grep -v RUSTFLAGS= > env
+    # `--no-rustc-wrapper`: the instrumentation flags come from our own wrapper below, which
+    # applies them to the workspace crates only.
+    cargo llvm-cov show-env --no-rustc-wrapper --sh | grep -v RUSTFLAGS= > env
     source ./env
     export RUSTC_WORKSPACE_WRAPPER="{{ absolute_path("scripts/coverage-wrapper-rustc") }}"
     {{ just_executable() }} {{ RULE }}
@@ -105,23 +127,7 @@ codecov RULE:
 
 # generate a codecov report for RULE, CI version
 codecov-ci RULE:
-    #!/usr/bin/env bash
-    set -euxo pipefail
     {{ just_executable() }} codecov "{{ RULE }}"
-    pushd target
-    # Create a tarball with any produced *.profraw files. If the first tar command exits non-zero
-    # create an empty tarball so next steps don't fail.
-    tar -c --zstd -f ../coverage/profraw/new.tar.zst *.profraw 2>/dev/null || tar -c --zstd -f ../coverage/profraw/new.tar.zst --files-from /dev/null
-    popd
-    rm -rf target/*.profraw
-
-# generate a tarball with all the binaries for coverage CI
-tar-bins-for-coverage-ci:
-    #!/usr/bin/env bash
-    find target/dev-release/ \( -name incremental -or -name .fingerprint -or -name out \) -exec rm -rf '{}' \; || true
-    find target/dev-release/ -not -executable -delete || true
-    find target/dev-release/ -name 'build*script*build*' -delete || true
-    tar -c --zstd -f coverage/profraw/binaries/new.tar.zst target/dev-release/
 
 # style checks from python scripts
 python-style-checks:
@@ -150,26 +156,33 @@ check-lychee:
              else { "Note: 'Too Many Requests' errors are allowed here but not in CI, set GITHUB_TOKEN to check them" } }}
 
 # check tools/protocol-schema-check/res/protocol_schema.toml
-# On MacOS, not all structs are collected by `inventory`. Non-incremental build fixes that.
-# See https://github.com/dtolnay/inventory/issues/52.
-protocol_schema_env := "CARGO_TARGET_DIR=" + justfile_directory() + "/target/schema-check RUSTC_BOOTSTRAP=1 RUSTFLAGS='--cfg enable_const_type_id' CARGO_INCREMENTAL=0"
+protocol_schema_env := "CARGO_TARGET_DIR=" + justfile_directory() + "/target/schema-check"
 check-protocol-schema:
-    # Below, we *should* have been used `cargo +nightly ...` instead of
-    # `RUSTC_BOOTSTRAP=1`. However, the env var appears to be more stable.
-    # `nightly` builds are updated daily and may be broken sometimes, e.g.
-    # https://github.com/rust-lang/rust/issues/130769.
-    #
-    # If there is an issue with the env var, fall back to `cargo +nightly ...`.
     env {{protocol_schema_env}} cargo test -p protocol-schema-check --profile dev-artifacts
     env {{protocol_schema_env}} cargo run -p protocol-schema-check --profile dev-artifacts
 
 publishable := "cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.publish == null or (.publish | length > 0)) | .name'"
+# `check-publishable-separately` with PUBLISHABLE_PART=1 checks only these
+# packages and with PUBLISHABLE_PART=2 all the other ones. The packages that
+# share most dependencies are kept together, so that the two parts take about
+# the same time.
+publishable_part_1 := "near-async-derive near-cache near-crypto near-external-storage near-o11y near-primitives near-schema-checker-core near-stdx near-time near-vm-runner"
 check-publishable-separately *OPTIONS:
     #!/usr/bin/env bash
     REPORT=""
     FINAL_RESULT=0
     for pkg in $({{ publishable }}); do
         pkg_name=$(echo $pkg | tr -d '\n' | tr -d '\r') # remove trailing newline from package name
+        in_part_1=false
+        if [[ " {{ publishable_part_1 }} " == *" $pkg_name "* ]]; then
+            in_part_1=true
+        fi
+        if [ "${PUBLISHABLE_PART:-}" == "1" ] && [ $in_part_1 == false ]; then
+            continue
+        fi
+        if [ "${PUBLISHABLE_PART:-}" == "2" ] && [ $in_part_1 == true ]; then
+            continue
+        fi
         echo "Checking $pkg_name..."
         # Skip the `cargo check -p near-vm-runner --all-features` check on windows, it's broken:
         # See https://near.zulipchat.com/#narrow/channel/295302-general/topic/Crates.20windows.20support/near/509548123
@@ -179,8 +192,18 @@ check-publishable-separately *OPTIONS:
             REPORT="$REPORT\n$pkg_name: SKIPPED"
             continue
         fi
+        check_args="--examples --tests {{ OPTIONS }}"
+        # near-store's RocksDB backend doesn't build on Windows, and the tests of
+        # near-store and near-runtime pull it in through dev-dependencies. Check
+        # only their libraries there, with near-store on its in-memory store.
+        if [ "{{ os() }}" == "windows" ] && [ "$pkg_name" == "near-store" ]; then
+            check_args="--no-default-features"
+        fi
+        if [ "{{ os() }}" == "windows" ] && [ "$pkg_name" == "near-runtime" ]; then
+            check_args="{{ OPTIONS }}"
+        fi
         env RUSTFLAGS="-D warnings" \
-        cargo check -p $pkg_name --examples --tests {{ OPTIONS }}
+        cargo check -p $pkg_name $check_args
         res=$?
         if [ $res -eq 0 ]; then
             REPORT="$REPORT\n$pkg_name: OK"
@@ -206,3 +229,30 @@ check-cspell:
     # You will need the cspell npm package.
     # For nixpkgs users that's `nodePackages.cspell`
     git ls-files | cspell --no-progress --file-list stdin
+
+# zizmor-based security checks of the GitHub Actions workflows
+check-zizmor:
+    zizmor --min-severity high .github/
+
+# Derives COMPOSE_PROFILES from NUM_VALIDATORS; plain `docker compose up`
+# users must sync it manually.
+# Bring up the bug-bounty localnet (4 validators by default; edit tools/bounty-localnet/.env to change).
+bounty-localnet:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd tools/bounty-localnet
+    [ -f .env ] || cp .env.example .env
+    set -a
+    source .env
+    set +a
+    if (( NUM_VALIDATORS > 1 )); then
+        export COMPOSE_PROFILES="min${NUM_VALIDATORS}"
+    else
+        # empty export, not unset: shell env must win over the .env value
+        export COMPOSE_PROFILES=""
+    fi
+    docker compose up --build
+
+# Tear down the bug-bounty localnet and wipe its generated state.
+bounty-localnet-reset:
+    cd tools/bounty-localnet && ./reset.sh

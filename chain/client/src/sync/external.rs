@@ -1,13 +1,17 @@
 use crate::metrics;
+use near_chain::Chain;
 use near_chain_configs::ExternalStorageLocation;
 use near_external_storage::{ExternalConnection, S3AccessConfig};
-use near_primitives::types::{EpochId, ShardId};
+use near_primitives::hash::CryptoHash;
+use near_primitives::state_part::{StatePart, StatePartId, StatePartIndex};
+use near_primitives::types::{EpochHeight, EpochId, ShardId};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub enum StateFileType {
-    StatePart { part_id: u64, num_parts: u64 },
+    StatePart { part_idx: StatePartIndex, num_parts: u64 },
     StateHeader,
 }
 
@@ -31,8 +35,8 @@ impl StateFileType {
 
     pub fn filename(&self) -> String {
         match self {
-            StateFileType::StatePart { part_id, num_parts } => {
-                format!("state_part_{:06}_of_{:06}", part_id, num_parts)
+            StateFileType::StatePart { part_idx, num_parts } => {
+                format!("state_part_{:06}_of_{:06}", part_idx, num_parts)
             }
             StateFileType::StateHeader => "header".to_string(),
         }
@@ -43,7 +47,6 @@ impl StateFileType {
 #[derive(Clone)]
 pub struct StateSyncConnection {
     connection: ExternalConnection,
-    storage_name: String,
 }
 
 impl StateSyncConnection {
@@ -54,8 +57,7 @@ impl StateSyncConnection {
     ) -> Self {
         let connection =
             ExternalConnection::new(location, credentials_file, Some(s3_access_config));
-        let storage_name = location.name().to_string();
-        Self { connection, storage_name }
+        Self { connection }
     }
 
     pub async fn get_file(
@@ -70,13 +72,13 @@ impl StateSyncConnection {
         let result = self.connection.get(location).await;
         match &result {
             Ok(bytes) => {
-                tracing::debug!(target: "sync", %shard_id, location, num_bytes = bytes.len(), storage = self.storage_name, "request finished");
+                tracing::debug!(target: "sync", %shard_id, location, num_bytes = bytes.len(), storage = self.connection.name(), "request finished");
                 metrics::STATE_SYNC_EXTERNAL_PARTS_SIZE_DOWNLOADED
                     .with_label_values(&[&shard_id.to_string(), &file_type.to_string()])
                     .inc_by(bytes.len() as u64);
             }
             Err(error) => {
-                tracing::debug!(target: "sync", %shard_id, location, ?error, storage = self.storage_name, "request failed");
+                tracing::debug!(target: "sync", %shard_id, location, ?error, storage = self.connection.name(), "request failed");
             }
         }
         result
@@ -95,17 +97,21 @@ impl StateSyncConnection {
         let res = self.connection.put(location, data).await;
         let is_ok = match &res {
             Ok(()) => {
-                tracing::debug!(target: "state_sync_dump", %shard_id, part_length = data.len(), ?location, ?file_type, storage = self.storage_name, "wrote a state part");
+                tracing::debug!(target: "state_sync_dump", %shard_id, part_length = data.len(), ?location, ?file_type, storage = self.connection.name(), "wrote a state part");
                 "ok"
             }
             Err(error) => {
-                tracing::error!(target: "state_sync_dump", %shard_id, part_length = data.len(), ?location, ?file_type, storage = self.storage_name, ?error, "failed to write a state part");
+                tracing::error!(target: "state_sync_dump", %shard_id, part_length = data.len(), ?location, ?file_type, storage = self.connection.name(), ?error, "failed to write a state part");
                 "error"
             }
         };
         let elapsed = instant.elapsed();
         metrics::STATE_SYNC_DUMP_PUT_OBJECT_ELAPSED
-            .with_label_values(&[&shard_id.to_string(), is_ok, &file_type.to_string()])
+            .with_label_values(&[
+                shard_id.to_string().as_str(),
+                is_ok,
+                file_type.to_string().as_str(),
+            ])
             .observe(elapsed.as_secs_f64());
         res
     }
@@ -200,11 +206,7 @@ pub fn location_prefix(
     }
 }
 
-pub fn part_filename(part_id: u64, num_parts: u64) -> String {
-    format!("state_part_{:06}_of_{:06}", part_id, num_parts)
-}
-
-pub fn match_filename(s: &str) -> Option<regex::Captures> {
+pub fn match_filename(s: &str) -> Option<regex::Captures<'_>> {
     let re = regex::Regex::new(r"^state_part_(\d{6})_of_(\d{6})$").unwrap();
     re.captures(s)
 }
@@ -224,43 +226,161 @@ pub fn get_num_parts_from_filename(s: &str) -> Option<u64> {
     None
 }
 
-pub fn get_part_id_from_filename(s: &str) -> Option<u64> {
+pub fn get_part_idx_from_filename(s: &str) -> Option<StatePartIndex> {
     if let Some(captures) = match_filename(s) {
-        if let Some(part_id) = captures.get(1) {
-            if let Ok(part_id) = part_id.as_str().parse::<u64>() {
-                return Some(part_id);
+        if let Some(part_idx) = captures.get(1) {
+            if let Ok(part_idx) = part_idx.as_str().parse::<StatePartIndex>() {
+                return Some(part_idx);
             }
         }
     }
     None
 }
 
+/// Lists state parts from external storage and returns num_parts.
+pub async fn list_state_parts(
+    external: &StateSyncConnection,
+    chain_id: &str,
+    epoch_id: &EpochId,
+    epoch_height: EpochHeight,
+    shard_id: ShardId,
+) -> Result<u64, anyhow::Error> {
+    let directory_path = external_storage_location_directory(
+        chain_id,
+        epoch_id,
+        epoch_height,
+        shard_id,
+        &StateFileType::StatePart { part_idx: 0, num_parts: 0 },
+    );
+    let part_file_names = external.list_objects(shard_id, &directory_path).await?;
+    anyhow::ensure!(!part_file_names.is_empty(), "no state parts found in {}", directory_path);
+    let num_parts = part_file_names.len() as u64;
+    anyhow::ensure!(
+        Some(num_parts) == get_num_parts_from_filename(&part_file_names[0]),
+        "num_parts mismatch: {} files but filename says {:?}",
+        num_parts,
+        get_num_parts_from_filename(&part_file_names[0]),
+    );
+    Ok(num_parts)
+}
+
+/// Downloads state parts sequentially from external storage and applies them to the chain.
+/// This is a simple helper for tests and CLI tools. Production state sync downloads parts
+/// in parallel, uses retries, etc.
+pub async fn download_and_apply_state_parts_sequentially(
+    chain: &Chain,
+    external: &StateSyncConnection,
+    chain_id: &str,
+    epoch_id: &EpochId,
+    epoch_height: EpochHeight,
+    sync_hash: CryptoHash,
+    shard_id: ShardId,
+    state_root: CryptoHash,
+    state_part_indices: Range<StatePartIndex>,
+    num_parts: u64,
+) -> Result<(), anyhow::Error> {
+    tracing::info!(
+        target: "state-parts",
+        epoch_height,
+        %shard_id,
+        num_parts,
+        ?sync_hash,
+        ?state_part_indices,
+        "loading state as seen at the beginning of the specified epoch",
+    );
+
+    let timer = Instant::now();
+    for part_idx in state_part_indices {
+        let timer = Instant::now();
+        assert!(part_idx < num_parts, "part_idx: {}, num_parts: {}", part_idx, num_parts);
+        let file_type = StateFileType::StatePart { part_idx, num_parts };
+        let location =
+            external_storage_location(chain_id, epoch_id, epoch_height, shard_id, &file_type);
+        let bytes = external.get_file(shard_id, &location, &file_type).await?;
+        let part_length = bytes.len();
+        let part = StatePart::from_bytes(bytes)?;
+
+        chain.state_sync_adapter.set_state_part(
+            shard_id,
+            sync_hash,
+            StatePartId::new(part_idx, num_parts),
+            &part,
+        )?;
+        chain.runtime_adapter.apply_state_part(
+            shard_id,
+            &state_root,
+            StatePartId::new(part_idx, num_parts),
+            &part,
+            epoch_id,
+        )?;
+        tracing::debug!(target: "state-parts", part_idx, part_length, elapsed_sec = timer.elapsed().as_secs_f64(), "loaded a state part");
+    }
+    tracing::info!(target: "state-parts", total_elapsed_sec = timer.elapsed().as_secs_f64(), "loaded all requested state parts");
+    Ok(())
+}
+
 #[cfg(test)]
 mod test {
     use crate::sync::external::{
-        ExternalConnection, StateFileType, StateSyncConnection, get_num_parts_from_filename,
-        get_part_id_from_filename, is_part_filename,
+        ExternalConnection, StateFileType, StateSyncConnection, external_storage_location,
+        get_num_parts_from_filename, get_part_idx_from_filename, is_part_filename,
     };
     use near_chain_configs::ExternalStorageLocation;
     use near_o11y::testonly::init_test_logger;
-    use near_primitives::types::ShardId;
+    use near_primitives::hash::CryptoHash;
+    use near_primitives::state_part::StatePartId;
+    use near_primitives::types::{EpochId, ShardId};
+    use near_store::archive::cloud_storage::{BucketConfig, CloudStorage, CloudStorageFileID};
     use rand::distributions::{Alphanumeric, DistString};
+    use std::path::PathBuf;
 
     fn random_string(rand_len: usize) -> String {
         Alphanumeric.sample_string(&mut rand::thread_rng(), rand_len)
     }
 
+    /// For every kind of state file, the archive's key is where the state sync dumper writes it.
+    #[test]
+    fn test_state_file_keys_match_dump_location() {
+        let chain_id = "test";
+        let epoch_id = EpochId(CryptoHash::hash_bytes(b"epoch"));
+        let epoch_height = 7;
+        let shard_id = ShardId::new(3);
+        let part_id = StatePartId::new(5, 15);
+        let cloud_storage = CloudStorage::new(
+            ExternalConnection::Filesystem { root_dir: PathBuf::new() },
+            chain_id.to_string(),
+            BucketConfig::canonical(),
+        );
+
+        let kinds = [
+            (
+                StateFileType::StatePart { part_idx: part_id.index, num_parts: part_id.total },
+                CloudStorageFileID::StatePart(epoch_height, epoch_id, shard_id, part_id),
+            ),
+            (
+                StateFileType::StateHeader,
+                CloudStorageFileID::StateHeader(epoch_height, epoch_id, shard_id),
+            ),
+        ];
+        for (file_type, file_id) in kinds {
+            assert_eq!(
+                cloud_storage.file_path(&file_id),
+                external_storage_location(chain_id, &epoch_id, epoch_height, shard_id, &file_type),
+            );
+        }
+    }
+
     #[test]
     fn test_match_filename() {
-        let filename = StateFileType::StatePart { part_id: 5, num_parts: 15 }.filename();
+        let filename = StateFileType::StatePart { part_idx: 5, num_parts: 15 }.filename();
         assert!(is_part_filename(&filename));
         assert!(!is_part_filename("123123"));
 
         assert_eq!(get_num_parts_from_filename(&filename), Some(15));
         assert_eq!(get_num_parts_from_filename("123123"), None);
 
-        assert_eq!(get_part_id_from_filename(&filename), Some(5));
-        assert_eq!(get_part_id_from_filename("123123"), None);
+        assert_eq!(get_part_idx_from_filename(&filename), Some(5));
+        assert_eq!(get_part_idx_from_filename("123123"), None);
     }
 
     /// This test should be ignored by default, as it requires gcloud credentials to run.
@@ -273,28 +393,28 @@ mod test {
 
         // Generate random filename.
         let filename = random_string(8);
-        tracing::debug!(?filename);
+        tracing::debug!(target: "sync", ?filename);
 
         // Define bucket.
         let location = ExternalStorageLocation::GCS { bucket: "state-parts".into() };
         let connection = ExternalConnection::new(&location, None, None);
-        let connection = StateSyncConnection { connection, storage_name: "GCS".into() };
+        let connection = StateSyncConnection { connection };
 
         // Generate random data.
         let data = random_string(1000);
-        tracing::debug!(?data);
+        tracing::debug!(target: "sync", ?data);
         let data: Vec<u8> = data.into();
-        tracing::debug!(?data);
+        tracing::debug!(target: "sync", ?data);
 
         // Directory resembles real use case.
         let dir = "test_folder/chain_id=test/epoch_height=1/epoch_id=test/shard_id=0".to_string();
         let full_filename = format!("{}/{}", dir, filename);
-        let file_type = StateFileType::StatePart { part_id: 0, num_parts: 1 };
+        let file_type = StateFileType::StatePart { part_idx: 0, num_parts: 1 };
 
         // Before uploading we shouldn't see filename in the list of files.
         let files =
             rt.block_on(async { connection.list_objects(ShardId::new(0), &dir).await.unwrap() });
-        tracing::debug!(?files, "before upload");
+        tracing::debug!(target: "sync", ?files, "before upload");
         assert_eq!(files.into_iter().filter(|x| *x == filename).count(), 0);
 
         // Uploading the file.
@@ -308,7 +428,7 @@ mod test {
         // After uploading we should see filename in the list of files.
         let files =
             rt.block_on(async { connection.list_objects(ShardId::new(0), &dir).await.unwrap() });
-        tracing::debug!(?files, "after upload");
+        tracing::debug!(target: "sync", ?files, "after upload");
         assert_eq!(files.into_iter().filter(|x| *x == filename).count(), 1);
 
         // And the data should match generates data.

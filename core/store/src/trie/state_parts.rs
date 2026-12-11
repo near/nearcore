@@ -7,7 +7,7 @@
 //! contiguous in this order. Left boundary of i-th part is determined by computing
 //! prefix sums of memory usages of nodes.
 //! A bit more precisely - memory usage threshold for i-th part is approximately
-//! `total_size / num_parts * part_id`. The boundary itself is a first node which
+//! `total_size / num_parts * part_idx`. The boundary itself is a first node which
 //! corresponds to some key-value pair and prefix memory usage for it is greater
 //! than a threshold.
 //!
@@ -28,21 +28,21 @@ use borsh::BorshDeserialize;
 use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::state::FlatStateValue;
 use near_primitives::state::PartialState;
-use near_primitives::state_part::PartId;
+use near_primitives::state_part::StatePartId;
 use near_primitives::state_record::is_contract_code_key;
 use near_primitives::types::{ShardId, StateRoot};
-use near_vm_runner::ContractCode;
+use near_primitives_core::code::ContractCode;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 impl Trie {
-    /// Descends into node corresponding to `part_id`-th boundary node if state
+    /// Descends into node corresponding to `boundary_idx`-th boundary node if state
     /// is divided into `num_parts` parts.
     /// Visits all the left siblings of nodes on the way to the boundary node.
     /// Guarantees that the node corresponds to some KV pair or returns `StorageError`,
     /// except corner cases:
-    /// - for part 0, boundary is Some(empty_key);
-    /// - for part `num_parts`, boundary is None.
+    /// - for `boundary_idx = 0`, boundary is `Some(empty_key)`;
+    /// - for `boundary_idx = num_parts`, boundary is `None`.
     /// This guarantees that parts cover all nodes in trie.
     /// Returning `None` corresponds to the right boundary of the trie.
     ///
@@ -51,21 +51,22 @@ impl Trie {
     /// and visits all provided nodes.
     fn find_state_part_boundary(
         &self,
-        part_id: u64,
+        boundary_idx: u64,
         num_parts: u64,
     ) -> Result<Option<Vec<u8>>, StorageError> {
-        if part_id > num_parts {
+        if boundary_idx > num_parts {
             return Err(StorageError::StorageInternalError);
         }
-        if part_id == 0 {
+        if boundary_idx == 0 {
             return Ok(Some(vec![]));
         }
-        if part_id == num_parts {
+        if boundary_idx == num_parts {
             return Ok(None);
         }
         let root_node = self.retrieve_storage_node(&self.root)?;
         let total_size = root_node.memory_usage;
-        let size_start = total_size / num_parts * part_id + part_id.min(total_size % num_parts);
+        let size_start =
+            total_size / num_parts * boundary_idx + boundary_idx.min(total_size % num_parts);
         if root_node.memory_usage <= size_start {
             return Ok(None);
         }
@@ -78,7 +79,7 @@ impl Trie {
     #[cfg(test)]
     fn get_trie_nodes_for_part_without_flat_storage(
         &self,
-        part_id: PartId,
+        part_id: StatePartId,
     ) -> Result<PartialState, StorageError> {
         let with_recording = self.recording_reads_new_recorder();
         with_recording.visit_nodes_for_state_part(part_id)?;
@@ -114,7 +115,7 @@ impl Trie {
     /// Returns the keys of the boundaries and also a set of Trie nodes needed to validate the state parts.
     fn get_state_part_boundaries(
         &self,
-        part_id: PartId,
+        part_id: StatePartId,
     ) -> Result<(PartialState, Option<Vec<u8>>, Option<Vec<u8>>), StorageError> {
         // If chunk view is missing us ShardId::max() as fake value for metrics.
         let shard_id = self
@@ -125,28 +126,28 @@ impl Trie {
             target: "state-parts",
             "get_state_part_boundaries",
             %shard_id,
-            part_id = part_id.idx,
+            part_idx = part_id.index,
             num_parts = part_id.total)
         .entered();
         let _timer = metrics::GET_STATE_PART_BOUNDARIES_ELAPSED
             .with_label_values(&[&shard_id.to_string()])
             .start_timer();
 
-        let PartId { idx, total } = part_id;
+        let StatePartId { index: part_idx, total } = part_id;
 
         // 1. Extract nodes corresponding to state part boundaries.
         let recording_trie = self.recording_reads_new_recorder();
         let boundaries_read_timer = metrics::GET_STATE_PART_BOUNDARIES_ELAPSED
             .with_label_values(&[&shard_id.to_string()])
             .start_timer();
-        let path_begin = recording_trie.find_state_part_boundary(part_id.idx, part_id.total)?;
-        let path_end = recording_trie.find_state_part_boundary(part_id.idx + 1, part_id.total)?;
+        let path_begin = recording_trie.find_state_part_boundary(part_id.index, part_id.total)?;
+        let path_end = recording_trie.find_state_part_boundary(part_id.index + 1, part_id.total)?;
         let boundaries_read_duration = boundaries_read_timer.stop_and_record();
         let recorded_trie = recording_trie.recorded_storage().unwrap();
 
         tracing::debug!(
             target: "state-parts",
-            idx,
+            part_idx,
             total,
             ?boundaries_read_duration,
             "found state part boundaries",
@@ -156,11 +157,11 @@ impl Trie {
 
     /// Creates state part using only the flat storage (i.e. FlatState).
     ///
-    /// * part_id - number of the state part, mainly for metrics.
+    /// * part_id - id of the state part, mainly for metrics.
     /// * state_trie - provides access to State for random lookups of values by hash.
     pub fn get_trie_nodes_for_part_with_flat_storage(
         &self,
-        part_id: PartId,
+        part_id: StatePartId,
         state_trie: &Trie,
     ) -> Result<PartialState, StorageError> {
         // If chunk view is missing us ShardId::max() as fake value for metrics.
@@ -172,7 +173,7 @@ impl Trie {
             target: "state-parts",
             "get_trie_nodes_for_part_with_flat_storage",
             %shard_id,
-            part_id = part_id.idx,
+            part_idx = part_id.index,
             num_parts = part_id.total)
         .entered();
         let _timer = metrics::GET_STATE_PART_NODES_WITH_FS_ELAPSED
@@ -193,17 +194,14 @@ impl Trie {
         let mut value_refs = vec![];
         let mut values_inlined = 0;
         let mut all_state_part_items: Vec<_> = flat_state_iter
-            .filter_map(|result| {
-                let (k, v) = result.expect("failed to read FlatState entry");
-                match v {
-                    FlatStateValue::Ref(value_ref) => {
-                        value_refs.push((k, value_ref.hash));
-                        None
-                    }
-                    FlatStateValue::Inlined(value) => {
-                        values_inlined += 1;
-                        Some((k, Some(value)))
-                    }
+            .filter_map(|(k, v)| match v {
+                FlatStateValue::Ref(value_ref) => {
+                    value_refs.push((k, value_ref.hash));
+                    None
+                }
+                FlatStateValue::Inlined(value) => {
+                    values_inlined += 1;
+                    Some((k, Some(value)))
                 }
             })
             .collect::<Vec<_>>();
@@ -308,11 +306,11 @@ impl Trie {
     ///
     /// Creating a StatePart takes all these nodes, validating a StatePart checks that it has the
     /// right set of nodes.
-    fn visit_nodes_for_state_part(&self, part_id: PartId) -> Result<(), StorageError> {
-        let path_begin = self.find_state_part_boundary(part_id.idx, part_id.total)?;
-        let path_end = self.find_state_part_boundary(part_id.idx + 1, part_id.total)?;
+    fn visit_nodes_for_state_part(&self, part_id: StatePartId) -> Result<(), StorageError> {
+        let path_begin = self.find_state_part_boundary(part_id.index, part_id.total)?;
+        let path_end = self.find_state_part_boundary(part_id.index + 1, part_id.total)?;
 
-        let mut iterator = self.disk_iter()?;
+        let mut iterator = self.disk_iter();
         let nodes_list =
             iterator.visit_nodes_interval(path_begin.as_deref(), path_end.as_deref())?;
         tracing::debug!(target: "state-parts", num_nodes = nodes_list.len());
@@ -402,7 +400,7 @@ impl Trie {
     /// Returns error if state part is invalid and Ok otherwise.
     pub fn validate_state_part(
         state_root: &StateRoot,
-        part_id: PartId,
+        part_id: StatePartId,
         partial_state: PartialState,
     ) -> Result<(), StorageError> {
         let PartialState::TrieValues(nodes) = &partial_state;
@@ -410,7 +408,6 @@ impl Trie {
         let (trie, storage) = Trie::from_recorded_storage_with_storage::<true>(
             PartialStorage { nodes: partial_state },
             *state_root,
-            false,
         );
         trie.visit_nodes_for_state_part(part_id)?;
         drop(trie);
@@ -425,7 +422,7 @@ impl Trie {
 
     fn apply_state_part_impl(
         state_root: &StateRoot,
-        part_id: PartId,
+        part_id: StatePartId,
         part: PartialState,
     ) -> Result<ApplyStatePartResult, StorageError> {
         if state_root == &Trie::EMPTY_ROOT {
@@ -435,10 +432,10 @@ impl Trie {
                 contract_codes: vec![],
             });
         }
-        let trie = Trie::from_recorded_storage(PartialStorage { nodes: part }, *state_root, false);
-        let path_begin = trie.find_state_part_boundary(part_id.idx, part_id.total)?;
-        let path_end = trie.find_state_part_boundary(part_id.idx + 1, part_id.total)?;
-        let mut iterator = trie.disk_iter()?;
+        let trie = Trie::from_recorded_storage(PartialStorage { nodes: part }, *state_root);
+        let path_begin = trie.find_state_part_boundary(part_id.index, part_id.total)?;
+        let path_end = trie.find_state_part_boundary(part_id.index + 1, part_id.total)?;
+        let mut iterator = trie.disk_iter();
         let trie_traversal_items =
             iterator.visit_nodes_interval(path_begin.as_deref(), path_end.as_deref())?;
         let mut refcount_changes = TrieRefcountDeltaMap::new();
@@ -474,7 +471,7 @@ impl Trie {
     /// Writing all storage changes gives the complete trie.
     pub fn apply_state_part(
         state_root: &StateRoot,
-        part_id: PartId,
+        part_id: StatePartId,
         part: PartialState,
     ) -> ApplyStatePartResult {
         Self::apply_state_part_impl(state_root, part_id, part)
@@ -501,28 +498,24 @@ impl Trie {
 
 #[cfg(test)]
 mod tests {
-    use assert_matches::assert_matches;
-    use std::collections::{HashMap, HashSet};
-    use std::fmt::Debug;
-    use std::hash::Hash;
-    use std::sync::Arc;
-
-    use rand::Rng;
-    use rand::prelude::ThreadRng;
-    use rand::seq::SliceRandom;
-
-    use near_primitives::hash::{CryptoHash, hash};
-
+    use super::*;
+    use crate::MissingTrieValue;
+    use crate::MissingTrieValueContext;
     use crate::adapter::StoreUpdateAdapter;
     use crate::test_utils::{TestTriesBuilder, gen_changes, test_populate_trie};
     use crate::trie::ops::iter::CrumbStatus;
     use crate::trie::trie_tests::merge_trie_changes;
     use crate::trie::{TrieRefcountAddition, ValueHandle};
-
-    use super::*;
-    use crate::MissingTrieValue;
-    use crate::MissingTrieValueContext;
+    use assert_matches::assert_matches;
+    use near_primitives::hash::{CryptoHash, hash};
     use near_primitives::shard_layout::ShardUId;
+    use rand::Rng;
+    use rand::prelude::ThreadRng;
+    use rand::seq::SliceRandom;
+    use std::collections::{HashMap, HashSet};
+    use std::fmt::Debug;
+    use std::hash::Hash;
+    use std::sync::Arc;
 
     /// Checks that sampling state boundaries always gives valid state keys
     /// even if trie contains intermediate nodes.
@@ -551,8 +544,9 @@ mod tests {
 
         // Check that all boundaries correspond to some state key by calling `Trie::get`.
         // Note that some state parts can be trivial, which is not a concern.
-        for part_id in 1..num_parts {
-            let key_boundary = trie.find_state_part_boundary(part_id, num_parts).unwrap().unwrap();
+        for boundary_idx in 1..num_parts {
+            let key_boundary =
+                trie.find_state_part_boundary(boundary_idx, num_parts).unwrap().unwrap();
             assert_matches!(trie.get(&key_boundary, AccessOptions::DEFAULT), Ok(Some(_)));
         }
 
@@ -588,10 +582,12 @@ mod tests {
         );
         let trie = tries.get_trie_for_shard(ShardUId::single_shard(), state_root);
 
-        for part_id in 1..num_parts {
-            let key_boundary =
-                trie.find_state_part_boundary(part_id as u64, num_parts as u64).unwrap().unwrap();
-            assert_eq!(key_boundary, trie_changes[part_id - 1].0);
+        for boundary_idx in 1..num_parts {
+            let key_boundary = trie
+                .find_state_part_boundary(boundary_idx as u64, num_parts as u64)
+                .unwrap()
+                .unwrap();
+            assert_eq!(key_boundary, trie_changes[boundary_idx - 1].0);
         }
     }
 
@@ -614,7 +610,7 @@ mod tests {
                     .cloned()
                     .collect(),
             );
-            let trie = Trie::from_recorded_storage(PartialStorage { nodes }, *state_root, false);
+            let trie = Trie::from_recorded_storage(PartialStorage { nodes }, *state_root);
             let mut insertions = <HashMap<CryptoHash, (Vec<u8>, u32)>>::new();
             trie.traverse_all_nodes(|hash| {
                 if let Some((_bytes, rc)) = insertions.get_mut(hash) {
@@ -722,13 +718,13 @@ mod tests {
         let _ = Trie::combine_state_parts_naive(&state_root, &[]).unwrap();
         let _ = Trie::validate_state_part(
             &state_root,
-            PartId::new(0, 1),
+            StatePartId::new(0, 1),
             PartialState::TrieValues(vec![]),
         )
         .unwrap();
         let _ = Trie::apply_state_part(
             &state_root,
-            PartId::new(0, 1),
+            StatePartId::new(0, 1),
             PartialState::TrieValues(vec![]),
         );
     }
@@ -819,13 +815,13 @@ mod tests {
         for num_parts in [2, 3, 5, 10, 50].iter().cloned() {
             let part_size_limit = (memory_size + num_parts - 1) / num_parts;
 
-            for part_id in 0..num_parts {
+            for part_idx in 0..num_parts {
                 // Compute proof with size and check that it doesn't exceed theoretical boundary for
                 // the path with full set of left siblings of maximal possible size.
                 let trie_recording = trie.recording_reads_new_recorder();
                 let left_key_boundary =
-                    trie_recording.find_state_part_boundary(part_id, num_parts).unwrap().unwrap();
-                if part_id != 0 {
+                    trie_recording.find_state_part_boundary(part_idx, num_parts).unwrap().unwrap();
+                if part_idx != 0 {
                     assert_matches!(
                         trie.get(&left_key_boundary, AccessOptions::DEFAULT),
                         Ok(Some(_))
@@ -837,14 +833,16 @@ mod tests {
                 assert!(
                     proof_size <= max_proof_overhead,
                     "For part {}/{} left boundary proof size {} exceeds limit {}",
-                    part_id,
+                    part_idx,
                     num_parts,
                     proof_size,
                     max_proof_overhead
                 );
 
                 let PartialState::TrieValues(part_nodes) = trie
-                    .get_trie_nodes_for_part_without_flat_storage(PartId::new(part_id, num_parts))
+                    .get_trie_nodes_for_part_without_flat_storage(StatePartId::new(
+                        part_idx, num_parts,
+                    ))
                     .unwrap();
                 // TODO (#8997): it's a bit weird that raw lengths are compared to
                 // config values. Consider better defined assertion.
@@ -852,7 +850,7 @@ mod tests {
                 assert!(
                     total_size <= part_size_limit + proof_size + max_part_overhead,
                     "Part {}/{} is too big. Size: {}, size limit: {}",
-                    part_id,
+                    part_idx,
                     num_parts,
                     total_size,
                     part_size_limit + proof_size + max_part_overhead,
@@ -884,7 +882,7 @@ mod tests {
                 &tries,
                 &Trie::EMPTY_ROOT,
                 ShardUId::single_shard(),
-                trie_changes.clone(),
+                trie_changes,
             );
             let trie = tries.get_trie_for_shard(ShardUId::single_shard(), state_root);
             let root_memory_usage = trie.retrieve_root_node().unwrap().memory_usage;
@@ -892,9 +890,9 @@ mod tests {
                 // Test that combining all parts gets all nodes
                 let num_parts = rng.gen_range(2..10);
                 let parts = (0..num_parts)
-                    .map(|part_id| {
-                        trie.get_trie_nodes_for_part_without_flat_storage(PartId::new(
-                            part_id, num_parts,
+                    .map(|part_idx| {
+                        trie.get_trie_nodes_for_part_without_flat_storage(StatePartId::new(
+                            part_idx, num_parts,
                         ))
                         .unwrap()
                     })
@@ -923,7 +921,7 @@ mod tests {
                 assert_eq!(
                     Trie::validate_state_part(
                         trie.get_root(),
-                        PartId::new(0, 1),
+                        StatePartId::new(0, 1),
                         PartialState::TrieValues(all_nodes),
                     ),
                     Ok(())
@@ -975,11 +973,11 @@ mod tests {
 
         let trie_changes_new = {
             let changes = (0..num_parts)
-                .map(|part_id| {
+                .map(|part_idx| {
                     Trie::apply_state_part(
                         state_root,
-                        PartId::new(part_id, num_parts),
-                        parts[part_id as usize].clone(),
+                        StatePartId::new(part_idx, num_parts),
+                        parts[part_idx as usize].clone(),
                     )
                     .trie_changes
                 })
@@ -1003,10 +1001,10 @@ mod tests {
     fn invalid_state_parts() {
         let tries = TestTriesBuilder::new().build();
         let shard_uid = ShardUId::single_shard();
-        let part_id = PartId::new(1, 2);
+        let part_id = StatePartId::new(1, 2);
         let trie = tries.get_trie_for_shard(shard_uid, Trie::EMPTY_ROOT);
 
-        let state_items = vec![
+        let state_items = [
             (b"a".to_vec(), vec![1]),
             (b"aa".to_vec(), vec![2]),
             (b"ab".to_vec(), vec![3]),
@@ -1018,7 +1016,7 @@ mod tests {
         let trie_changes = trie.update(changes_for_trie, AccessOptions::DEFAULT).unwrap();
         let mut store_update = tries.store_update();
         let root = tries.apply_all(&trie_changes, shard_uid, &mut store_update);
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let trie = tries.get_view_trie_for_shard(shard_uid, root);
         let PartialState::TrieValues(trie_values) = trie
@@ -1083,21 +1081,23 @@ mod tests {
                 &tries,
                 &Trie::EMPTY_ROOT,
                 ShardUId::single_shard(),
-                trie_changes.clone(),
+                trie_changes,
             );
             let trie = tries.get_trie_for_shard(ShardUId::single_shard(), state_root);
 
             for _ in 0..10 {
                 // Test that creating and validating are consistent
                 let num_parts: u64 = rng.gen_range(1..10);
-                let part_id = rng.gen_range(0..num_parts);
+                let part_idx = rng.gen_range(0..num_parts);
                 let trie_nodes = trie
-                    .get_trie_nodes_for_part_without_flat_storage(PartId::new(part_id, num_parts))
+                    .get_trie_nodes_for_part_without_flat_storage(StatePartId::new(
+                        part_idx, num_parts,
+                    ))
                     .unwrap();
                 assert_eq!(
                     Trie::validate_state_part(
                         trie.get_root(),
-                        PartId::new(part_id, num_parts),
+                        StatePartId::new(part_idx, num_parts),
                         trie_nodes,
                     ),
                     Ok(())
@@ -1114,7 +1114,7 @@ mod tests {
         let tries = TestTriesBuilder::new().with_flat_storage(true).build();
         let shard_uid = ShardUId::single_shard();
         let block_hash = CryptoHash::default();
-        let part_id = PartId::new(1, 3);
+        let part_id = StatePartId::new(1, 3);
         let trie = tries.get_trie_for_shard(shard_uid, Trie::EMPTY_ROOT);
 
         // Trie with three big independent children.
@@ -1133,7 +1133,7 @@ mod tests {
         let trie_changes = trie.update(changes_for_trie, AccessOptions::DEFAULT).unwrap();
         let mut store_update = tries.store_update();
         let root = tries.apply_all(&trie_changes, shard_uid, &mut store_update);
-        store_update.commit().unwrap();
+        store_update.commit();
 
         // Get correct state part using trie without flat storage.
         let trie_without_flat = tries.get_view_trie_for_shard(shard_uid, root);
@@ -1160,12 +1160,12 @@ mod tests {
         let delta = FlatStateChanges::from(changes_for_delta);
         let mut store_update = tries.store_update();
         delta.apply_to_flat_state(&mut store_update.flat_store_update(), shard_uid);
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let view_chunk_trie =
             tries.get_trie_with_block_hash_for_shard(shard_uid, root, &block_hash, true);
         let state_part_with_flat = view_chunk_trie
-            .get_trie_nodes_for_part_with_flat_storage(PartId::new(1, 3), &trie_without_flat);
+            .get_trie_nodes_for_part_with_flat_storage(StatePartId::new(1, 3), &trie_without_flat);
         assert_eq!(state_part_with_flat, Ok(state_part.clone()));
 
         // Remove some key from state part from trie storage.
@@ -1175,7 +1175,7 @@ mod tests {
         let store_value = vec![5; value_len];
         let value_hash = hash(&store_value);
         store_update.decrement_refcount(shard_uid, &value_hash);
-        store_update.commit().unwrap();
+        store_update.commit();
 
         assert_eq!(
             trie_without_flat.get_trie_nodes_for_part_without_flat_storage(part_id),
@@ -1196,7 +1196,7 @@ mod tests {
         let mut store_update = tries.store_update();
         let delta = FlatStateChanges::from(vec![(b"ba".to_vec(), None)]);
         delta.apply_to_flat_state(&mut store_update.flat_store_update(), shard_uid);
-        store_update.commit().unwrap();
+        store_update.commit();
 
         assert_matches!(
             view_chunk_trie.get_trie_nodes_for_part_with_flat_storage(part_id, &trie_without_flat,),

@@ -1,10 +1,11 @@
 use crate::logic::tests::helpers::assert_costs;
+use crate::logic::{ExecutionMode, External, HostError, VMLogicError};
 use crate::map;
 use crate::{logic::tests::vm_logic_builder::VMLogicBuilder, tests::test_vm_config};
 use near_parameters::ExtCosts;
 use near_primitives_core::config::ViewConfig;
 use near_primitives_core::types::Balance;
-use near_primitives_core::version::{PROTOCOL_VERSION, ProtocolFeature};
+use std::fmt::Debug;
 
 macro_rules! decl_test_bytes {
     ($testname:ident, $method:ident, $ctx:ident, $want:expr) => {
@@ -64,7 +65,12 @@ decl_test_bytes!(
     ctx,
     ctx.predecessor_account_id.as_bytes()
 );
-decl_test_bytes!(test_signer_account_pk, signer_account_pk, ctx, ctx.signer_account_pk);
+decl_test_bytes!(
+    test_signer_account_pk,
+    signer_account_pk,
+    ctx,
+    ctx.signer_account_pk.as_ref().expect("the test context carries a key")
+);
 decl_test_bytes!(
     test_refund_to_account_id,
     refund_to_account_id,
@@ -102,8 +108,9 @@ fn test_attached_deposit_view() {
     fn test_view(amount: Balance) {
         let mut logic_builder = VMLogicBuilder::default();
         let context = &mut logic_builder.context;
-        context.view_config =
-            Some(ViewConfig { max_gas_burnt: test_vm_config(None).limit_config.max_gas_burnt });
+        context.execution_mode = ExecutionMode::View(ViewConfig {
+            max_gas_burnt: test_vm_config(None).limit_config.max_gas_burnt,
+        });
         context.account_balance = Balance::ZERO;
         context.attached_deposit = amount;
         let mut logic = logic_builder.build();
@@ -121,6 +128,97 @@ fn test_attached_deposit_view() {
     test_view(Balance::MAX);
 }
 
+#[track_caller]
+fn assert_host_error<T: Debug>(result: Result<T, VMLogicError>, want: HostError) {
+    assert_eq!(result.unwrap_err(), VMLogicError::HostError(want));
+}
+
+#[test]
+fn test_external_signer_account_id() {
+    let mut logic_builder = VMLogicBuilder::external();
+    let want = logic_builder.context.current_account_id.as_bytes().to_vec();
+    let mut logic = logic_builder.build();
+    logic.signer_account_id(0).expect("signer_account_id should be allowed in external calls");
+    logic.assert_read_register(&want, 0);
+}
+
+#[test]
+fn test_external_refund_to_account_id() {
+    let mut logic_builder = VMLogicBuilder::external();
+    let want = logic_builder.context.current_account_id.as_bytes().to_vec();
+    let mut logic = logic_builder.build();
+    logic
+        .refund_to_account_id(0)
+        .expect("refund_to_account_id should be allowed in external calls");
+    logic.assert_read_register(&want, 0);
+}
+
+#[test]
+fn test_external_used_gas() {
+    let mut logic_builder = VMLogicBuilder::external();
+    let mut logic = logic_builder.build();
+    logic.used_gas().expect("used_gas should be allowed in external calls");
+}
+
+#[test]
+fn test_prohibited_in_external_call() {
+    let mut logic_builder = VMLogicBuilder::external();
+    let mut logic = logic_builder.build();
+    let prohibited =
+        |method_name: &str| HostError::ProhibitedInExternalCall { method_name: method_name.into() };
+    assert_host_error(logic.signer_account_pk(0), prohibited("signer_account_pk"));
+    assert_host_error(logic.predecessor_account_id(0), prohibited("predecessor_account_id"));
+    assert_host_error(logic.prepaid_gas(), prohibited("prepaid_gas"));
+    assert_host_error(logic.random_seed(0), prohibited("random_seed"));
+    assert_host_error(
+        logic.promise_yield_create(0, 0, 0, 0, 0, 1, 0),
+        prohibited("promise_yield_create"),
+    );
+    assert_host_error(
+        logic.promise_yield_create_with_id(0, 0, 0, 0, 0, 0, 1, 0, 0),
+        prohibited("promise_yield_create_with_id"),
+    );
+}
+
+/// A receipt in the chain of an external call carries no signer key, so reading it fails.
+#[test]
+fn test_signer_account_pk_without_key() {
+    let mut logic_builder = VMLogicBuilder::default();
+    logic_builder.context.signer_account_pk = None;
+    let mut logic = logic_builder.build();
+    assert_host_error(
+        logic.signer_account_pk(0),
+        HostError::ProhibitedInExternalCall { method_name: "signer_account_pk".into() },
+    );
+}
+
+#[test]
+fn test_prohibited_in_view() {
+    let mut logic_builder = VMLogicBuilder::view();
+    let mut logic = logic_builder.build();
+    let prohibited =
+        |method_name: &str| HostError::ProhibitedInView { method_name: method_name.into() };
+    assert_host_error(logic.signer_account_id(0), prohibited("signer_account_id"));
+    assert_host_error(logic.signer_account_pk(0), prohibited("signer_account_pk"));
+    assert_host_error(logic.predecessor_account_id(0), prohibited("predecessor_account_id"));
+    assert_host_error(logic.refund_to_account_id(0), prohibited("refund_to_account_id"));
+    assert_host_error(logic.prepaid_gas(), prohibited("prepaid_gas"));
+}
+
+#[test]
+fn test_chain_id() {
+    let mut logic_builder = VMLogicBuilder::default();
+    let want = logic_builder.ext.chain_id();
+    let mut logic = logic_builder.build();
+    logic.chain_id(0).expect("read chain_id into register from external should be ok");
+    assert_costs(map! {
+        ExtCosts::base: 1,
+        ExtCosts::write_register_base: 1,
+        ExtCosts::write_register_byte: want.len() as u64,
+    });
+    logic.assert_read_register(want.as_bytes(), 0);
+}
+
 #[test]
 fn test_input_per_byte_gas_fee() {
     const INPUT_SIZE: usize = 100;
@@ -130,16 +228,8 @@ fn test_input_per_byte_gas_fee() {
 
     logic.input(0).expect("input() should succeed");
 
-    if ProtocolFeature::DeterministicAccountIds.enabled(PROTOCOL_VERSION) {
-        assert_costs(map! {
-          ExtCosts::base: 1,
-          ExtCosts::write_register_base: 1,
-        });
-    } else {
-        assert_costs(map! {
-          ExtCosts::base: 1,
-          ExtCosts::write_register_base: 1,
-          ExtCosts::write_register_byte: INPUT_SIZE as u64,
-        });
-    }
+    assert_costs(map! {
+      ExtCosts::base: 1,
+      ExtCosts::write_register_base: 1,
+    });
 }

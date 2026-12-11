@@ -2,113 +2,55 @@
 use super::*;
 use crate::network_protocol::proto::peer_message::Message_type as ProtoMT;
 use crate::network_protocol::proto::{self};
-use crate::network_protocol::state_sync::{SnapshotHostInfo, SyncSnapshotHosts};
-use crate::network_protocol::{
-    AdvertisedPeerDistance, Disconnect, DistanceVector, PeerMessage, PeersRequest, PeersResponse,
-    RoutedMessageV3, RoutingTableUpdate, SyncAccountsData, TieredMessageBody,
+use crate::network_protocol::state_sync::{
+    SnapshotHostInfo, SnapshotHostInfoV1, SnapshotHostInfoV2, SyncSnapshotHosts,
 };
-use crate::network_protocol::{PeerIdOrHash, RoutedMessageV1};
+use crate::network_protocol::{
+    Disconnect, MAX_SHARDS_PER_SNAPSHOT_HOST_INFO, PeerMessage, PeersRequest, PeersResponse,
+    RoutedMessageV1, RoutedMessageV3, RoutingTableUpdate, StateRequestAck, SyncAccountsData,
+    TieredMessageBody, from_unix_nanos_i64, to_unix_nanos_i64,
+};
 use crate::types::StateResponseInfo;
-use borsh::BorshDeserialize as _;
+use borsh::{BorshDeserialize as _, to_vec};
+use bytesize::MIB;
 use near_async::time::error::ComponentRange;
 use near_primitives::block::{Block, BlockHeader};
 use near_primitives::challenge::Challenge;
 use near_primitives::optimistic_block::{OptimisticBlock, OptimisticBlockInner};
-use near_primitives::transaction::SignedTransaction;
 use near_primitives::utils::compression::CompressedData;
-use proto::peer_id_or_hash::Target_type::*;
 use protobuf::MessageField as MF;
+use std::io::Error as IoError;
 use std::sync::Arc;
+
+/// Upper bound on the Borsh-encoded size of a peer-supplied transaction body,
+/// enforced before the body is deserialized to mitigate maliciously inflated
+/// transactions exhausting node memory at decode time. Set comfortably above
+/// the largest valid transaction (`max_transaction_size`, historically 4 MiB)
+/// and far below the 512 MiB peer-frame cap.
+const MAX_TRANSACTION_SIZE_BYTES: usize = 16 * MIB as usize;
+
+/// Upper bound on the Borsh-encoded size of a peer-supplied routed-message body,
+/// enforced before it is deserialized so a maliciously inflated payload (e.g. a
+/// `ForwardTx` carrying an oversized delegate action) cannot exhaust node memory
+/// at decode time.
+const MAX_ROUTED_MESSAGE_SIZE_BYTES: usize = 64 * MIB as usize;
 
 #[derive(thiserror::Error, Debug)]
 pub enum ParseRoutingTableUpdateError {
     #[error("edges {0}")]
     Edges(ParseVecError<ParseEdgeError>),
-    #[error("accounts {0}")]
-    Accounts(ParseVecError<ParseAnnounceAccountError>),
 }
 
 impl From<&RoutingTableUpdate> for proto::RoutingTableUpdate {
     fn from(x: &RoutingTableUpdate) -> Self {
-        Self {
-            edges: x.edges.iter().map(Into::into).collect(),
-            accounts: x.accounts.iter().map(Into::into).collect(),
-            ..Default::default()
-        }
+        Self { edges: x.edges.iter().map(Into::into).collect(), ..Default::default() }
     }
 }
 
 impl TryFrom<&proto::RoutingTableUpdate> for RoutingTableUpdate {
     type Error = ParseRoutingTableUpdateError;
     fn try_from(x: &proto::RoutingTableUpdate) -> Result<Self, Self::Error> {
-        Ok(Self {
-            edges: try_from_slice(&x.edges).map_err(Self::Error::Edges)?,
-            accounts: try_from_slice(&x.accounts).map_err(Self::Error::Accounts)?,
-        })
-    }
-}
-
-//////////////////////////////////////////
-
-#[derive(thiserror::Error, Debug)]
-pub enum ParseAdvertisedPeerDistanceError {
-    #[error("destination {0}")]
-    Destination(ParseRequiredError<ParsePublicKeyError>),
-}
-
-impl From<&AdvertisedPeerDistance> for proto::AdvertisedPeerDistance {
-    fn from(x: &AdvertisedPeerDistance) -> Self {
-        Self {
-            destination: MF::some((&x.destination).into()),
-            distance: x.distance,
-            ..Default::default()
-        }
-    }
-}
-
-impl TryFrom<&proto::AdvertisedPeerDistance> for AdvertisedPeerDistance {
-    type Error = ParseAdvertisedPeerDistanceError;
-    fn try_from(x: &proto::AdvertisedPeerDistance) -> Result<Self, Self::Error> {
-        Ok(Self {
-            destination: try_from_required(&x.destination).map_err(Self::Error::Destination)?,
-            distance: x.distance,
-        })
-    }
-}
-
-//////////////////////////////////////////
-
-//////////////////////////////////////////
-
-#[derive(thiserror::Error, Debug)]
-pub enum ParseDistanceVectorError {
-    #[error("root {0}")]
-    Root(ParseRequiredError<ParsePublicKeyError>),
-    #[error("distances {0}")]
-    Distances(ParseVecError<ParseAdvertisedPeerDistanceError>),
-    #[error("edges {0}")]
-    Edges(ParseVecError<ParseEdgeError>),
-}
-
-impl From<&DistanceVector> for proto::DistanceVector {
-    fn from(x: &DistanceVector) -> Self {
-        Self {
-            root: MF::some((&x.root).into()),
-            distances: x.distances.iter().map(Into::into).collect(),
-            edges: x.edges.iter().map(Into::into).collect(),
-            ..Default::default()
-        }
-    }
-}
-
-impl TryFrom<&proto::DistanceVector> for DistanceVector {
-    type Error = ParseDistanceVectorError;
-    fn try_from(x: &proto::DistanceVector) -> Result<Self, Self::Error> {
-        Ok(Self {
-            root: try_from_required(&x.root).map_err(Self::Error::Root)?,
-            distances: try_from_slice(&x.distances).map_err(Self::Error::Distances)?,
-            edges: try_from_slice(&x.edges).map_err(Self::Error::Edges)?,
-        })
+        Ok(Self { edges: try_from_slice(&x.edges).map_err(Self::Error::Edges)? })
     }
 }
 
@@ -171,18 +113,32 @@ pub enum ParseSnapshotHostInfoError {
     PeerId(ParseRequiredError<ParsePublicKeyError>),
     #[error("sync_hash {0}")]
     SyncHash(ParseRequiredError<ParseCryptoHashError>),
+    #[error("addr {0}")]
+    Addr(ParseSocketAddrError),
     #[error("signature {0}")]
-    Signature(ParseRequiredError<ParseSignatureError>),
+    Signature(ParseSignatureError),
+    #[error("legacy_signature {0}")]
+    LegacySignature(ParseSignatureError),
+    #[error("expected addr with signature, or legacy_signature alone")]
+    UnknownVersion,
+    #[error("shards: {count} > {max} (MAX_SHARDS_PER_SNAPSHOT_HOST_INFO)")]
+    TooManyShards { count: usize, max: usize },
 }
 
 impl From<&SnapshotHostInfo> for proto::SnapshotHostInfo {
     fn from(x: &SnapshotHostInfo) -> Self {
+        let (addr, signature) = match x {
+            SnapshotHostInfo::V1(_) => (None, None),
+            SnapshotHostInfo::V2(info) => (Some(&info.addr), Some(&info.signature)),
+        };
         Self {
-            peer_id: MF::some((&x.peer_id).into()),
-            sync_hash: MF::some((&x.sync_hash).into()),
-            epoch_height: x.epoch_height,
-            shards: x.shards.clone().into_iter().map(Into::into).collect(),
-            signature: MF::some((&x.signature).into()),
+            peer_id: MF::some(x.peer_id().into()),
+            sync_hash: MF::some((&x.sync_hash()).into()),
+            epoch_height: x.epoch_height(),
+            shards: x.shards().iter().copied().map(Into::into).collect(),
+            legacy_signature: MF::from_option(x.legacy_signature().map(Into::into)),
+            addr: MF::from_option(addr.map(Into::into)),
+            signature: MF::from_option(signature.map(Into::into)),
             ..Default::default()
         }
     }
@@ -191,12 +147,39 @@ impl From<&SnapshotHostInfo> for proto::SnapshotHostInfo {
 impl TryFrom<&proto::SnapshotHostInfo> for SnapshotHostInfo {
     type Error = ParseSnapshotHostInfoError;
     fn try_from(x: &proto::SnapshotHostInfo) -> Result<Self, Self::Error> {
-        Ok(Self {
-            peer_id: try_from_required(&x.peer_id).map_err(Self::Error::PeerId)?,
-            sync_hash: try_from_required(&x.sync_hash).map_err(Self::Error::SyncHash)?,
-            epoch_height: x.epoch_height,
-            shards: x.shards.clone().into_iter().map(Into::into).collect(),
-            signature: try_from_required(&x.signature).map_err(Self::Error::Signature)?,
+        // Reject before the per-shard `Vec<ShardId>` allocation. This message is decoded
+        // pre-authentication, so an unbounded `shards` list would let any peer force
+        // multi-GB allocations from a single message. `verify()` also checks this cap, but
+        // only after decoding, which is too late. Mirrors the tracked_shards handshake cap.
+        if x.shards.len() > MAX_SHARDS_PER_SNAPSHOT_HOST_INFO {
+            return Err(Self::Error::TooManyShards {
+                count: x.shards.len(),
+                max: MAX_SHARDS_PER_SNAPSHOT_HOST_INFO,
+            });
+        }
+        let peer_id = try_from_required(&x.peer_id).map_err(Self::Error::PeerId)?;
+        let sync_hash = try_from_required(&x.sync_hash).map_err(Self::Error::SyncHash)?;
+        let epoch_height = x.epoch_height;
+        let shards = x.shards.clone().into_iter().map(Into::into).collect();
+        let addr = try_from_optional(&x.addr).map_err(Self::Error::Addr)?;
+        let signature = try_from_optional(&x.signature).map_err(Self::Error::Signature)?;
+        let legacy_signature =
+            try_from_optional(&x.legacy_signature).map_err(Self::Error::LegacySignature)?;
+        // Older nodes relay only the fields of V1.
+        Ok(match (addr, signature, legacy_signature) {
+            (Some(addr), Some(signature), legacy_signature) => Self::V2(SnapshotHostInfoV2 {
+                peer_id,
+                sync_hash,
+                epoch_height,
+                shards,
+                addr,
+                signature,
+                legacy_signature,
+            }),
+            (None, None, Some(signature)) => {
+                Self::V1(SnapshotHostInfoV1 { peer_id, sync_hash, epoch_height, shards, signature })
+            }
+            _ => return Err(Self::Error::UnknownVersion),
         })
     }
 }
@@ -279,7 +262,6 @@ impl From<&PeerMessage> for proto::PeerMessage {
                     ..Default::default()
                 }),
                 PeerMessage::SyncRoutingTable(rtu) => ProtoMT::SyncRoutingTable(rtu.into()),
-                PeerMessage::DistanceVector(spt) => ProtoMT::DistanceVector(spt.into()),
                 PeerMessage::RequestUpdateNonce(pei) => {
                     ProtoMT::UpdateNonceRequest(proto::UpdateNonceRequest {
                         partial_edge_info: MF::some(pei.into()),
@@ -291,7 +273,9 @@ impl From<&PeerMessage> for proto::PeerMessage {
                         accounts_data: msg
                             .accounts_data
                             .iter()
-                            .map(|d| d.as_ref().into())
+                            // Nodes which support only protobuf can't verify data signed over
+                            // its borsh encoding, so it is omitted.
+                            .filter_map(|d| d.to_proto())
                             .collect(),
                         incremental: msg.incremental,
                         requesting_full_sync: msg.requesting_full_sync,
@@ -334,14 +318,16 @@ impl From<&PeerMessage> for proto::PeerMessage {
                     ..Default::default()
                 }),
                 PeerMessage::Routed(r) => ProtoMT::Routed(proto::RoutedMessage {
-                    borsh: borsh::to_vec(&r.clone().msg_v1()).unwrap(),
+                    borsh: borsh::to_vec(&RoutedMessageV1 {
+                        target: r.target().clone(),
+                        author: r.author().clone(),
+                        ttl: r.ttl(),
+                        body: r.body().clone().into(),
+                        signature: r.signature().clone(),
+                    })
+                    .unwrap(),
                     created_at: MF::from_option(
-                        r.created_at()
-                            .as_ref()
-                            .map(|t| ::time::OffsetDateTime::from_unix_timestamp(*t).ok())
-                            .flatten()
-                            .as_ref()
-                            .map(utc_to_proto),
+                        r.created_at().map(from_unix_nanos_i64).as_ref().map(utc_to_proto),
                     ),
                     num_hops: r.num_hops(),
                     ..Default::default()
@@ -362,11 +348,17 @@ impl From<&PeerMessage> for proto::PeerMessage {
                         ..Default::default()
                     })
                 }
-                PeerMessage::StateRequestPart(shard_id, sync_hash, part_id) => {
+                PeerMessage::StateRequestPart(shard_id, sync_hash, part_idx) => {
                     ProtoMT::StateRequestPart(proto::StateRequestPart {
                         shard_id: (*shard_id).into(),
                         sync_hash: MF::some(sync_hash.into()),
-                        part_id: *part_id,
+                        part_id: *part_idx,
+                        ..Default::default()
+                    })
+                }
+                PeerMessage::StateRequestAck(ack) => {
+                    ProtoMT::StateRequestAck(proto::StateRequestAck {
+                        borsh: to_vec(ack).unwrap(),
                         ..Default::default()
                     })
                 }
@@ -407,8 +399,6 @@ pub enum ParsePeerMessageError {
     LastEdge(ParseRequiredError<ParseEdgeError>),
     #[error("sync_routing_table: {0}")]
     SyncRoutingTable(ParseRoutingTableUpdateError),
-    #[error("shortest_path_tree: {0}")]
-    DistanceVector(ParseDistanceVectorError),
     #[error("update_nonce_request: {0}")]
     UpdateNonceRequest(ParseRequiredError<ParsePartialEdgeInfoError>),
     #[error("update_nonce_response: {0}")]
@@ -429,14 +419,18 @@ pub enum ParsePeerMessageError {
     Transaction(ParseTransactionError),
     #[error("routed: {0}")]
     Routed(ParseRoutedError),
-    #[error("routed_v3: {0}")]
-    RoutedV3(ParseRoutedMessageV3Error),
     #[error("challenge: {0}")]
     Challenge(std::io::Error),
     #[error("routed_created_at: {0}")]
     RoutedCreatedAtTimestamp(ComponentRange),
     #[error("sync_accounts_data: {0}")]
     SyncAccountsData(ParseVecError<ParseSignedAccountDataError>),
+    #[error("state_request_header: {0}")]
+    StateRequestHeader(ParseRequiredError<ParseCryptoHashError>),
+    #[error("state_request_part: {0}")]
+    StateRequestPart(ParseRequiredError<ParseCryptoHashError>),
+    #[error("state_request_ack: {0}")]
+    StateRequestAck(IoError),
     #[error("state_response: {0}")]
     StateResponse(ParseRequiredError<ParseStateInfoError>),
     #[error("sync_snapshot_hosts: {0}")]
@@ -468,9 +462,6 @@ impl TryFrom<&proto::PeerMessage> for PeerMessage {
             ProtoMT::SyncRoutingTable(rtu) => PeerMessage::SyncRoutingTable(
                 rtu.try_into().map_err(Self::Error::SyncRoutingTable)?,
             ),
-            ProtoMT::DistanceVector(spt) => {
-                PeerMessage::DistanceVector(spt.try_into().map_err(Self::Error::DistanceVector)?)
-            }
             ProtoMT::UpdateNonceRequest(unr) => PeerMessage::RequestUpdateNonce(
                 try_from_required(&unr.partial_edge_info)
                     .map_err(Self::Error::UpdateNonceRequest)?,
@@ -480,7 +471,6 @@ impl TryFrom<&proto::PeerMessage> for PeerMessage {
                     edges: vec![
                         try_from_required(&unr.edge).map_err(Self::Error::UpdateNonceResponse)?,
                     ],
-                    accounts: vec![],
                 })
             }
             ProtoMT::SyncAccountsData(msg) => PeerMessage::SyncAccountsData(SyncAccountsData {
@@ -517,10 +507,15 @@ impl TryFrom<&proto::PeerMessage> for PeerMessage {
                 PeerMessage::OptimisticBlock(ob.try_into().map_err(Self::Error::OptimisticBlock)?)
             }
             ProtoMT::Transaction(t) => PeerMessage::Transaction(
-                SignedTransaction::try_from_slice(&t.borsh).map_err(Self::Error::Transaction)?,
+                // Bound the decode-time allocation: see `MAX_TRANSACTION_SIZE_BYTES`.
+                try_from_slice_with_limit(&t.borsh, MAX_TRANSACTION_SIZE_BYTES)
+                    .map_err(Self::Error::Transaction)?,
             ),
             ProtoMT::Routed(r) => {
-                let msg = RoutedMessageV1::try_from_slice(&r.borsh).map_err(Self::Error::Routed)?;
+                // Bound the decode-time allocation: see `MAX_ROUTED_MESSAGE_SIZE_BYTES`.
+                let msg: RoutedMessageV1 =
+                    try_from_slice_with_limit(&r.borsh, MAX_ROUTED_MESSAGE_SIZE_BYTES)
+                        .map_err(Self::Error::Routed)?;
                 let body = TieredMessageBody::from_routed(msg.body);
                 PeerMessage::Routed(Box::new(
                     RoutedMessageV3 {
@@ -528,22 +523,19 @@ impl TryFrom<&proto::PeerMessage> for PeerMessage {
                         author: msg.author,
                         ttl: msg.ttl,
                         body,
-                        signature: Some(msg.signature),
+                        signature: msg.signature,
                         created_at: r
                             .created_at
                             .as_ref()
                             .map(utc_from_proto)
                             .transpose()
                             .map_err(Self::Error::RoutedCreatedAtTimestamp)?
-                            .map(|t| t.unix_timestamp()),
+                            .map(to_unix_nanos_i64),
                         num_hops: r.num_hops,
                     }
                     .into(),
                 ))
             }
-            ProtoMT::RoutedV3(r) => PeerMessage::Routed(Box::new(
-                RoutedMessageV3::try_from(r).map_err(Self::Error::RoutedV3)?.into(),
-            )),
             ProtoMT::Disconnect(d) => PeerMessage::Disconnect(Disconnect {
                 remove_from_connection_store: d.remove_from_connection_store,
             }),
@@ -552,12 +544,16 @@ impl TryFrom<&proto::PeerMessage> for PeerMessage {
             )),
             ProtoMT::StateRequestHeader(srh) => PeerMessage::StateRequestHeader(
                 srh.shard_id.into(),
-                try_from_required(&srh.sync_hash).map_err(Self::Error::BlockRequest)?,
+                try_from_required(&srh.sync_hash).map_err(Self::Error::StateRequestHeader)?,
             ),
             ProtoMT::StateRequestPart(srp) => PeerMessage::StateRequestPart(
                 srp.shard_id.into(),
-                try_from_required(&srp.sync_hash).map_err(Self::Error::BlockRequest)?,
+                try_from_required(&srp.sync_hash).map_err(Self::Error::StateRequestPart)?,
                 srp.part_id,
+            ),
+            ProtoMT::StateRequestAck(ack) => PeerMessage::StateRequestAck(
+                StateRequestAck::try_from_slice(&ack.borsh)
+                    .map_err(Self::Error::StateRequestAck)?,
             ),
             ProtoMT::StateResponse(t) => PeerMessage::VersionedStateResponse(
                 try_from_required(&t.state_response_info).map_err(Self::Error::StateResponse)?,
@@ -573,66 +569,147 @@ impl TryFrom<&proto::PeerMessage> for PeerMessage {
     }
 }
 
-impl From<&PeerIdOrHash> for proto::PeerIdOrHash {
-    fn from(x: &PeerIdOrHash) -> Self {
-        match x {
-            PeerIdOrHash::PeerId(peer_id) => proto::PeerIdOrHash {
-                target_type: Some(PeerId(peer_id.into())),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network_protocol::PeerIdOrHash;
+    use crate::network_protocol::testonly as data;
+    use crate::testonly::make_rng;
+
+    /// A normally-sized transaction passes the network size gate and round-trips
+    /// through the proto conversion; an oversized body is rejected before it is
+    /// Borsh-decoded, so the inflated nested-action `Vec` is never materialized
+    /// at decode time.
+    #[test]
+    fn transaction_size_gate() {
+        let mut rng = make_rng(89028037453);
+        let msg = PeerMessage::Transaction(data::make_signed_transaction(&mut rng));
+        let proto: proto::PeerMessage = (&msg).into();
+        assert_eq!(PeerMessage::try_from(&proto).unwrap(), msg);
+
+        let proto = proto::PeerMessage {
+            message_type: Some(ProtoMT::Transaction(proto::SignedTransaction {
+                borsh: vec![0u8; MAX_TRANSACTION_SIZE_BYTES + 1],
                 ..Default::default()
-            },
-            PeerIdOrHash::Hash(hash) => {
-                proto::PeerIdOrHash { target_type: Some(Hash(hash.into())), ..Default::default() }
-            }
-        }
+            })),
+            ..Default::default()
+        };
+        let err =
+            PeerMessage::try_from(&proto).expect_err("oversized transaction must be rejected");
+        assert!(
+            matches!(err, ParsePeerMessageError::Transaction(_)),
+            "unexpected error variant: {err:?}"
+        );
+        assert!(err.to_string().contains("exceeds"), "unexpected error: {err}");
     }
-}
 
-#[derive(thiserror::Error, Debug)]
-pub enum ParsePeerIdOrHashError {
-    #[error("missing target_type")]
-    MissingTargetType,
-    #[error("peer_id: {0}")]
-    PeerId(ParsePublicKeyError),
-    #[error("hash: {0}")]
-    Hash(ParseCryptoHashError),
-}
+    /// A normally-sized routed message decodes, while an oversized borsh body is
+    /// rejected before it is Borsh-decoded, so a `ForwardTx` (or any routed
+    /// payload) carrying an inflated delegate action is never materialized at
+    /// decode time.
+    #[test]
+    fn legacy_routed_message_decodes_as_v3() {
+        use crate::network_protocol::{RoutedMessage, RoutedMessageBody};
+        use near_crypto::{KeyType, Signature};
+        use near_primitives::hash::CryptoHash;
 
-impl TryFrom<&proto::PeerIdOrHash> for PeerIdOrHash {
-    type Error = ParsePeerIdOrHashError;
-    fn try_from(x: &proto::PeerIdOrHash) -> Result<Self, Self::Error> {
-        match x.target_type.as_ref().ok_or(Self::Error::MissingTargetType)? {
-            PeerId(peer_id) => {
-                Ok(PeerIdOrHash::PeerId(peer_id.try_into().map_err(Self::Error::PeerId)?))
-            }
-            Hash(hash) => Ok(PeerIdOrHash::Hash(hash.try_into().map_err(Self::Error::Hash)?)),
-        }
+        let mut rng = make_rng(89028037453);
+        let v1 = RoutedMessageV1 {
+            target: PeerIdOrHash::Hash(CryptoHash::default()),
+            author: data::make_peer_id(&mut rng),
+            signature: Signature::empty(KeyType::ED25519),
+            ttl: 5,
+            body: RoutedMessageBody::ForwardTx(data::make_signed_transaction(&mut rng).into()),
+        };
+        let proto = proto::PeerMessage {
+            message_type: Some(ProtoMT::Routed(proto::RoutedMessage {
+                borsh: borsh::to_vec(&v1).unwrap(),
+                num_hops: 3,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let msg = PeerMessage::try_from(&proto).unwrap();
+        let PeerMessage::Routed(msg) = msg else { panic!("expected routed message") };
+        let RoutedMessage::V3(msg) = *msg;
+        assert_eq!(msg.ttl, 5);
+        assert_eq!(msg.num_hops, 3);
+        assert!(matches!(msg.body, TieredMessageBody::T2(_)));
     }
-}
 
-#[derive(thiserror::Error, Debug)]
-pub enum ParseRoutedMessageV3Error {
-    #[error("target: {0}")]
-    Target(ParseRequiredError<ParsePeerIdOrHashError>),
-    #[error("author: {0}")]
-    Author(ParseRequiredError<ParsePublicKeyError>),
-    #[error("body: {0}")]
-    Body(std::io::Error),
-    #[error("signature: {0}")]
-    Signature(ParseRequiredError<ParseSignatureError>),
-}
+    #[test]
+    fn routed_message_created_at_round_trips_exactly() {
+        use crate::network_protocol::{RawRoutedMessage, T2MessageBody};
+        use near_async::time;
 
-impl TryFrom<&proto::RoutedMessageV3> for RoutedMessageV3 {
-    type Error = ParseRoutedMessageV3Error;
-    fn try_from(x: &proto::RoutedMessageV3) -> Result<Self, Self::Error> {
-        Ok(RoutedMessageV3 {
-            target: try_from_required(&x.target).map_err(Self::Error::Target)?,
-            author: try_from_required(&x.author).map_err(Self::Error::Author)?,
-            ttl: x.ttl as u8,
-            body: TieredMessageBody::try_from_slice(&x.borsh_body).map_err(Self::Error::Body)?,
-            signature: try_from_optional(&x.signature)
-                .map_err(|e| Self::Error::Signature(ParseRequiredError::Other(e)))?,
-            created_at: x.created_at,
-            num_hops: x.num_hops,
-        })
+        let mut rng = make_rng(89028037453);
+        let created_at = time::Utc::UNIX_EPOCH
+            + time::Duration::seconds(1_700_000_000)
+            + time::Duration::nanoseconds(250_000_123);
+        let body = T2MessageBody::ForwardTx(data::make_signed_transaction(&mut rng).into()).into();
+        let target = PeerIdOrHash::PeerId(data::make_peer_id(&mut rng));
+        let msg = RawRoutedMessage { target, body }.sign(
+            &data::make_secret_key(&mut rng),
+            /*ttl=*/ 5,
+            Some(created_at),
+        );
+        assert_eq!(msg.created_at(), Some(1_700_000_000_250_000_123));
+
+        let proto = proto::PeerMessage::from(&PeerMessage::Routed(Box::new(msg)));
+        let PeerMessage::Routed(decoded) = PeerMessage::try_from(&proto).unwrap() else {
+            panic!("expected routed message")
+        };
+        assert_eq!(decoded.created_at(), Some(1_700_000_000_250_000_123));
+    }
+
+    #[test]
+    fn routed_message_size_gate() {
+        use crate::network_protocol::T2MessageBody;
+
+        let mut rng = make_rng(89028037453);
+        let tx = data::make_signed_transaction(&mut rng);
+        let body = TieredMessageBody::T2(Box::new(T2MessageBody::ForwardTx(tx.into())));
+        let msg = PeerMessage::Routed(Box::new(data::make_routed_message(&mut rng, body)));
+        let proto: proto::PeerMessage = (&msg).into();
+        PeerMessage::try_from(&proto).expect("normally-sized routed message must decode");
+
+        let proto = proto::PeerMessage {
+            message_type: Some(ProtoMT::Routed(proto::RoutedMessage {
+                borsh: vec![0u8; MAX_ROUTED_MESSAGE_SIZE_BYTES + 1],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let err =
+            PeerMessage::try_from(&proto).expect_err("oversized routed message must be rejected");
+        assert!(
+            matches!(err, ParsePeerMessageError::Routed(_)),
+            "unexpected error variant: {err:?}"
+        );
+        assert!(err.to_string().contains("exceeds"), "unexpected error: {err}");
+    }
+
+    /// A signed transaction is forwarded in the very bytes it was before ECCs, and an ECC, which
+    /// starts with a byte no signed transaction starts with, goes through a routed message too.
+    #[test]
+    fn forward_tx_encoding() {
+        use crate::network_protocol::{RoutedMessageBody, T2MessageBody};
+        use near_primitives::transaction::{EccTransaction, TransactionEnvelope};
+
+        let mut rng = make_rng(89028037453);
+        let signed_tx = data::make_signed_transaction(&mut rng);
+        let signed_bytes = borsh::to_vec(&signed_tx).unwrap();
+        let encode = |body: &T2MessageBody| borsh::to_vec(body).unwrap();
+        let expected = [&[0u8][..], &signed_bytes].concat();
+        assert_eq!(encode(&T2MessageBody::ForwardTx(signed_tx.clone().into())), expected);
+        let routed = RoutedMessageBody::ForwardTx(signed_tx.into());
+        assert_eq!(borsh::to_vec(&routed).unwrap(), [&[1u8][..], &signed_bytes].concat());
+
+        let ecc: TransactionEnvelope =
+            EccTransaction::new("contract.near".parse().unwrap(), vec![1, 2, 3]).into();
+        let body = TieredMessageBody::T2(Box::new(T2MessageBody::ForwardTx(ecc)));
+        let msg = PeerMessage::Routed(Box::new(data::make_routed_message(&mut rng, body)));
+        let proto: proto::PeerMessage = (&msg).into();
+        assert_eq!(PeerMessage::try_from(&proto).unwrap(), msg);
     }
 }

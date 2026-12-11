@@ -1,8 +1,8 @@
 use near_async::messaging::AsyncSendError;
-use serde_json::Value;
-
 use near_jsonrpc_primitives::errors::RpcParseError;
 use near_jsonrpc_primitives::errors::{RpcError, ServerError};
+use serde_json::Value;
+use std::num::NonZeroU32;
 
 mod blocks;
 mod call_function;
@@ -12,6 +12,7 @@ mod client_config;
 mod config;
 mod congestion;
 mod gas_price;
+mod indexer;
 mod light_client;
 mod maintenance;
 mod network_info;
@@ -26,6 +27,7 @@ mod view_access_key;
 mod view_access_key_list;
 mod view_account;
 mod view_code;
+mod view_gas_key_nonces;
 mod view_state;
 
 pub trait RpcRequest: Sized {
@@ -87,11 +89,37 @@ impl RpcFrom<near_primitives::errors::InvalidTxError> for ServerError {
     }
 }
 
+/// Rejects view_state pagination arguments the trie viewer can't serve.
+fn validate_view_state_pagination(
+    prefix: &[u8],
+    after_key: Option<&[u8]>,
+    limit: Option<NonZeroU32>,
+    include_proof: bool,
+) -> Result<(), RpcParseError> {
+    // TODO(#15612): a resumed page seeks with AccessOptions::NO_SIDE_EFFECTS, so it
+    // doesn't record the trie path from the root and the proof can't chain back to
+    // the state root. Until we record the seek's nodes, reject proof + pagination.
+    if include_proof && (after_key.is_some() || limit.is_some()) {
+        return Err(RpcParseError(
+            "include_proof is not supported with paginated view_state \
+             (after_key_base64 / limit)"
+                .to_string(),
+        ));
+    }
+    if let Some(after_key) = after_key {
+        if !after_key.starts_with(prefix) {
+            return Err(RpcParseError(
+                "after_key_base64 must start with prefix_base64".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 mod params {
+    use near_jsonrpc_primitives::errors::RpcParseError;
     use serde::de::DeserializeOwned;
     use serde_json::Value;
-
-    use near_jsonrpc_primitives::errors::RpcParseError;
 
     /// Helper wrapper for parsing JSON value into expected request format.
     ///

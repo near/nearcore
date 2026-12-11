@@ -1,5 +1,7 @@
+use crate::network_protocol::Encoding;
 use crate::network_protocol::RoutedMessage;
 use crate::network_protocol::TieredMessageBody;
+use crate::network_protocol::to_unix_nanos_i64;
 use crate::tcp;
 use crate::types::PeerType;
 use near_async::time;
@@ -59,13 +61,18 @@ impl Drop for GaugePoint {
 pub struct Connection {
     pub tier: tcp::Tier,
     pub type_: PeerType,
+    pub encoding: Option<Encoding>,
 }
 
 impl Labels for Connection {
-    type Array = [&'static str; 2];
-    const NAMES: Self::Array = ["tier", "peer_type"];
+    type Array = [&'static str; 3];
+    const NAMES: Self::Array = ["tier", "peer_type", "encoding"];
     fn values(&self) -> Self::Array {
-        [self.tier.into(), self.type_.into()]
+        [
+            self.tier.into(),
+            self.type_.into(),
+            self.encoding.map_or("undecided", |encoding| encoding.into()),
+        ]
     }
 }
 
@@ -255,6 +262,14 @@ pub(crate) static EDGE_TOTAL: LazyLock<IntGauge> = LazyLock::new(|| {
         .unwrap()
 });
 
+pub(crate) static EDGE_DROPPED: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_edge_dropped",
+        "Number of edges rejected due to routing graph limits",
+    )
+    .unwrap()
+});
+
 pub(crate) static EDGE_TOMBSTONE_SENDING_SKIPPED: LazyLock<IntCounter> = LazyLock::new(|| {
     try_create_int_counter(
         "near_edge_tombstone_sending_skip",
@@ -310,6 +325,31 @@ pub(crate) static ROUTED_MESSAGE_DROPPED: LazyLock<IntCounterVec> = LazyLock::ne
         "near_routed_message_dropped",
         "Number of messages dropped due to TTL=0, by routed message type",
         &["type"],
+    )
+    .unwrap()
+});
+
+pub(crate) static TIER3_PUBLIC_ADDR: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    try_create_int_gauge_vec(
+        "near_tier3_public_addr",
+        "Own public address advertised in tier3 state sync requests",
+        &["addr"],
+    )
+    .unwrap()
+});
+
+pub(crate) static TIER3_PUBLIC_ADDR_GROUPS: LazyLock<IntGauge> = LazyLock::new(|| {
+    try_create_int_gauge(
+        "near_tier3_public_addr_groups",
+        "Number of peer network groups reporting the IP of the tier3 public address",
+    )
+    .unwrap()
+});
+
+pub(crate) static TIER3_PUBLIC_ADDR_RUNNER_UP_GROUPS: LazyLock<IntGauge> = LazyLock::new(|| {
+    try_create_int_gauge(
+        "near_tier3_public_addr_runner_up_groups",
+        "Number of peer network groups reporting the runner-up IP for the tier3 public address",
     )
     .unwrap()
 });
@@ -376,27 +416,10 @@ pub(crate) static ALREADY_CONNECTED_ACCOUNT: LazyLock<IntCounter> = LazyLock::ne
     .unwrap()
 });
 
-pub(crate) static ACCOUNT_TO_PEER_LOOKUPS: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    try_create_int_counter_vec(
+pub(crate) static ACCOUNT_TO_PEER_LOOKUPS: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
         "near_account_to_peer_lookups",
         "number of lookups of peer_id by account_id (for routed messages)",
-        // Source is either "AnnounceAccount" or "AccountData".
-        // We want to deprecate AnnounceAccount, so eventually we want all
-        // lookups to be done via AccountData. For now AnnounceAccount is
-        // used as a fallback.
-        &["source"],
-    )
-    .unwrap()
-});
-
-pub(crate) static NETWORK_ROUTED_MSG_DISTANCES: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    try_create_int_counter_vec(
-        "near_network_routed_msg_distances",
-        "compares routing distance by protocol (V1 vs V2)",
-        // Compares the routing distances for the V1 and V2 routing protocols.
-        // We are currently running both while validating performance of V2.
-        // Eventually we want to deprecate V1 and run only V2.
-        &["cmp"],
     )
     .unwrap()
 });
@@ -423,6 +446,11 @@ pub(crate) fn bool_to_str(b: bool) -> &'static str {
     }
 }
 
+/// Cap on recorded latencies. Besides the buckets, a Prometheus histogram exports a running
+/// `_sum` of the observed values, which consumers divide by `_count` for the average. It is
+/// never reset, so one bogus `created_at` would otherwise skew the average until restart.
+const MAX_ROUTED_MSG_LATENCY: time::Duration = time::Duration::minutes(1);
+
 // The routed message reached its destination. If the timestamp of creation of this message is
 // known, then update the corresponding latency metric histogram.
 fn record_routed_msg_latency(
@@ -431,16 +459,20 @@ fn record_routed_msg_latency(
     tier: tcp::Tier,
     fastest: bool,
 ) {
-    let Some(created_at) = msg.created_at() else {
-        return;
-    };
-    let now = clock.now_utc().unix_timestamp();
-    let Some(duration) = now.checked_sub(created_at) else {
+    let Some(latency) = routed_msg_latency(clock.now_utc(), msg) else {
         return;
     };
     NETWORK_ROUTED_MSG_LATENCY
         .with_label_values(&[msg.body_variant(), tier.as_ref(), bool_to_str(fastest)])
-        .observe(duration as f64);
+        .observe(latency.as_seconds_f64());
+}
+
+/// Time since `msg` was created, capped at `MAX_ROUTED_MSG_LATENCY`, or `None` if its creation
+/// time is unknown or in the future.
+fn routed_msg_latency(now: time::Utc, msg: &RoutedMessage) -> Option<time::Duration> {
+    let created_at = msg.created_at()?;
+    let latency = time::Duration::nanoseconds(to_unix_nanos_i64(now).saturating_sub(created_at));
+    (latency >= time::Duration::ZERO).then_some(latency.min(MAX_ROUTED_MSG_LATENCY))
 }
 
 // The routed message reached its destination. If the number of hops is known, then update the
@@ -460,9 +492,12 @@ pub(crate) enum MessageDropped {
     NoRouteFound,
     UnknownAccount,
     InputTooLong,
+    TooLargeForType,
     MaxCapacityExceeded,
     TransactionsPerBlockExceeded,
+    EccsPerBlockExceeded,
     Duplicate,
+    OutgoingQueueLimitExceeded,
 }
 
 impl MessageDropped {
@@ -474,8 +509,37 @@ impl MessageDropped {
         self.inc_msg_type("unknown")
     }
 
-    fn inc_msg_type(self, msg_type: &str) {
+    pub fn inc_msg_type(self, msg_type: &str) {
         let reason = self.as_ref();
         DROPPED_MESSAGE_COUNT.with_label_values(&[msg_type, reason]).inc();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network_protocol::{PeerIdOrHash, Ping, RawRoutedMessage, T2MessageBody};
+    use near_crypto::{KeyType, SecretKey};
+    use near_primitives::network::PeerId;
+
+    fn routed_message_created_at(created_at: time::Utc) -> RoutedMessage {
+        let key = SecretKey::from_random(KeyType::ED25519);
+        let peer_id = PeerId::new(key.public_key());
+        let body = T2MessageBody::Ping(Ping { nonce: 0, source: peer_id.clone() }).into();
+        RawRoutedMessage { target: PeerIdOrHash::PeerId(peer_id), body }.sign(
+            &key,
+            /*ttl=*/ 1,
+            Some(created_at),
+        )
+    }
+
+    #[test]
+    fn latency_from_created_at_is_bounded() {
+        let now = time::FakeClock::default().now_utc();
+        let latency = |created_at| routed_msg_latency(now, &routed_message_created_at(created_at));
+        let recent = time::Duration::milliseconds(250);
+        assert_eq!(latency(now - recent), Some(recent));
+        assert_eq!(latency(now + time::Duration::seconds(1)), None);
+        assert_eq!(latency(now - time::Duration::hours(1)), Some(MAX_ROUTED_MSG_LATENCY));
     }
 }

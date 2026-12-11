@@ -1,24 +1,23 @@
-use std::collections::HashMap;
-use std::fmt::Debug;
-
 use super::ChunkProductionKey;
 #[cfg(feature = "solomon")]
 use crate::reed_solomon::{ReedSolomonEncoderDeserialize, ReedSolomonEncoderSerialize};
 use crate::sharding::{ChunkHash, ReceiptProof, ShardChunkHeader};
 use crate::state::PartialState;
-use crate::transaction::SignedTransaction;
+use crate::transaction::TransactionEnvelope;
 use crate::types::EpochId;
 use crate::utils::compression::CompressedData;
+use crate::version::ProtocolVersion;
 use borsh::{BorshDeserialize, BorshSerialize};
 use bytesize::ByteSize;
 use near_primitives_core::hash::CryptoHash;
 use near_primitives_core::types::{BlockHeight, ShardId};
 use near_schema_checker_lib::ProtocolSchema;
+use std::collections::HashMap;
+use std::fmt::Debug;
 
 /// Represents max allowed size of the raw (not compressed) state witness,
 /// corresponds to the size of borsh-serialized ChunkStateWitness.
-pub const MAX_UNCOMPRESSED_STATE_WITNESS_SIZE: u64 =
-    ByteSize::mib(if cfg!(feature = "test_features") { 512 } else { 64 }).0;
+pub const MAX_UNCOMPRESSED_STATE_WITNESS_SIZE: u64 = ByteSize::mib(64).0;
 pub const STATE_WITNESS_COMPRESSION_LEVEL: i32 = 1;
 pub const STATE_WITNESS_COMPRESSION_NUM_WORKERS: u32 = 4;
 
@@ -95,7 +94,7 @@ impl ChunkStateWitnessAck {
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum ChunkStateWitness {
-    V1 = 0, // Deprecated
+    // V1 was deprecated
     V2(Box<ChunkStateWitnessV2>) = 1,
 }
 /// From V1 -> V2 we have the following changes:
@@ -154,7 +153,7 @@ pub struct ChunkStateWitnessV2 {
     pub applied_receipts_hash: CryptoHash,
     /// The transactions to apply. These must be in the correct order in which
     /// they are to be applied.
-    pub transactions: Vec<SignedTransaction>,
+    pub transactions: Vec<TransactionEnvelope>,
     /// For each missing chunk after the last new chunk of the shard, we need
     /// to carry out an implicit state transition. Mostly, this is for
     /// distributing validator rewards. This list contains one for each such
@@ -163,7 +162,7 @@ pub struct ChunkStateWitnessV2 {
     /// After these are applied as well, we should arrive at the pre-state-root
     /// of the chunk that this witness is for.
     pub implicit_transitions: Vec<ChunkStateTransition>,
-    pub new_transactions: Vec<SignedTransaction>,
+    pub new_transactions: Vec<TransactionEnvelope>,
 }
 
 impl ChunkStateWitness {
@@ -173,9 +172,9 @@ impl ChunkStateWitness {
         main_state_transition: ChunkStateTransition,
         source_receipt_proofs: HashMap<ChunkHash, ReceiptProof>,
         applied_receipts_hash: CryptoHash,
-        transactions: Vec<SignedTransaction>,
+        transactions: Vec<TransactionEnvelope>,
         implicit_transitions: Vec<ChunkStateTransition>,
-        new_transactions: Vec<SignedTransaction>,
+        new_transactions: Vec<TransactionEnvelope>,
     ) -> Self {
         Self::V2(Box::new(ChunkStateWitnessV2 {
             epoch_id,
@@ -190,8 +189,14 @@ impl ChunkStateWitness {
     }
 
     /// Used for testing.
-    pub fn new_dummy(height: BlockHeight, shard_id: ShardId, prev_block_hash: CryptoHash) -> Self {
-        let header = ShardChunkHeader::new_dummy(height, shard_id, prev_block_hash);
+    pub fn new_dummy(
+        height: BlockHeight,
+        shard_id: ShardId,
+        prev_block_hash: CryptoHash,
+        protocol_version: ProtocolVersion,
+    ) -> Self {
+        let header =
+            ShardChunkHeader::new_dummy(height, shard_id, prev_block_hash, protocol_version);
         Self::new(
             EpochId::default(),
             header,
@@ -206,70 +211,60 @@ impl ChunkStateWitness {
 
     pub fn chunk_production_key(&self) -> ChunkProductionKey {
         match self {
-            ChunkStateWitness::V1 => unreachable!("ChunkStateWitness V1 is deprecated"),
             ChunkStateWitness::V2(witness) => witness.chunk_production_key(),
         }
     }
 
     pub fn epoch_id(&self) -> &EpochId {
         match self {
-            ChunkStateWitness::V1 => unreachable!("ChunkStateWitness V1 is deprecated"),
             ChunkStateWitness::V2(witness) => &witness.epoch_id,
         }
     }
 
     pub fn chunk_header(&self) -> &ShardChunkHeader {
         match self {
-            ChunkStateWitness::V1 => unreachable!("ChunkStateWitness V1 is deprecated"),
             ChunkStateWitness::V2(witness) => &witness.chunk_header,
         }
     }
 
     pub fn main_state_transition(&self) -> &ChunkStateTransition {
         match self {
-            ChunkStateWitness::V1 => unreachable!("ChunkStateWitness V1 is deprecated"),
             ChunkStateWitness::V2(witness) => &witness.main_state_transition,
         }
     }
 
     pub fn mut_main_state_transition(&mut self) -> &mut ChunkStateTransition {
         match self {
-            ChunkStateWitness::V1 => unreachable!("ChunkStateWitness V1 is deprecated"),
             ChunkStateWitness::V2(witness) => &mut witness.main_state_transition,
         }
     }
 
     pub fn source_receipt_proofs(&self) -> &HashMap<ChunkHash, ReceiptProof> {
         match self {
-            ChunkStateWitness::V1 => unreachable!("ChunkStateWitness V1 is deprecated"),
             ChunkStateWitness::V2(witness) => &witness.source_receipt_proofs,
         }
     }
 
     pub fn applied_receipts_hash(&self) -> &CryptoHash {
         match self {
-            ChunkStateWitness::V1 => unreachable!("ChunkStateWitness V1 is deprecated"),
             ChunkStateWitness::V2(witness) => &witness.applied_receipts_hash,
         }
     }
 
-    pub fn transactions(&self) -> &Vec<SignedTransaction> {
+    pub fn transactions(&self) -> &Vec<TransactionEnvelope> {
         match self {
-            ChunkStateWitness::V1 => unreachable!("ChunkStateWitness V1 is deprecated"),
             ChunkStateWitness::V2(witness) => &witness.transactions,
         }
     }
 
     pub fn implicit_transitions(&self) -> &Vec<ChunkStateTransition> {
         match self {
-            ChunkStateWitness::V1 => unreachable!("ChunkStateWitness V1 is deprecated"),
             ChunkStateWitness::V2(witness) => &witness.implicit_transitions,
         }
     }
 
-    pub fn new_transactions(&self) -> &Vec<SignedTransaction> {
+    pub fn new_transactions(&self) -> &Vec<TransactionEnvelope> {
         match self {
-            ChunkStateWitness::V1 => unreachable!("ChunkStateWitness V1 is deprecated"),
             ChunkStateWitness::V2(witness) => &witness.new_transactions,
         }
     }

@@ -13,32 +13,13 @@ use near_time::Duration;
 use rocksdb_metrics::export_stats_as_metrics;
 use std::sync::LazyLock;
 
+#[cfg(feature = "rocksdb")]
 pub(crate) static DATABASE_OP_LATENCY_HIST: LazyLock<HistogramVec> = LazyLock::new(|| {
     try_create_histogram_vec(
         "near_database_op_latency_by_op_and_column",
         "Database operations latency by operation and column.",
         &["op", "column"],
         Some(vec![0.00002, 0.0001, 0.0002, 0.0005, 0.0008, 0.001, 0.002, 0.004, 0.008, 0.1]),
-    )
-    .unwrap()
-});
-
-// TODO(#9054): Rename the metric to be consistent with "accounting cache".
-pub static CHUNK_CACHE_HITS: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    try_create_int_counter_vec(
-        "near_chunk_cache_hits",
-        "Chunk cache hits",
-        &["shard_id", "is_view"],
-    )
-    .unwrap()
-});
-
-// TODO(#9054): Rename the metric to be consistent with "accounting cache".
-pub static CHUNK_CACHE_MISSES: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    try_create_int_counter_vec(
-        "near_chunk_cache_misses",
-        "Chunk cache misses",
-        &["shard_id", "is_view"],
     )
     .unwrap()
 });
@@ -72,12 +53,6 @@ pub static SHARD_CACHE_TOO_LARGE: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 pub static SHARD_CACHE_SIZE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     try_create_int_gauge_vec("near_shard_cache_size", "Shard cache size", &["shard_id", "is_view"])
-        .unwrap()
-});
-
-// TODO(#9054): Rename the metric to be consistent with "accounting cache".
-pub static CHUNK_CACHE_SIZE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    try_create_int_gauge_vec("near_chunk_cache_size", "Chunk cache size", &["shard_id", "is_view"])
         .unwrap()
 });
 
@@ -249,6 +224,7 @@ pub(crate) static HAS_STATE_SNAPSHOT: LazyLock<IntGauge> = LazyLock::new(|| {
         .unwrap()
 });
 
+#[cfg(feature = "rocksdb")]
 pub(crate) static CREATE_STATE_SNAPSHOT_ELAPSED: LazyLock<Histogram> = LazyLock::new(|| {
     try_create_histogram_with_buckets(
         "near_make_state_snapshot_elapsed_sec",
@@ -442,55 +418,14 @@ pub mod flat_state_metrics {
         .unwrap()
     });
 
-    pub mod inlining_migration {
-        use near_o11y::metrics::{
-            Histogram, IntCounter, try_create_histogram, try_create_int_counter,
-        };
-        use std::sync::LazyLock;
-
-        pub static PROCESSED_COUNT: LazyLock<IntCounter> = LazyLock::new(|| {
-            try_create_int_counter(
-                "near_flat_state_inlining_migration_processed_count",
-                "Total number of processed FlatState rows since the migration start.",
-            )
-            .unwrap()
-        });
-        pub static PROCESSED_TOTAL_VALUES_SIZE: LazyLock<IntCounter> = LazyLock::new(|| {
-            try_create_int_counter(
-                "near_flat_state_inlining_migration_processed_total_values_size",
-                "Total size processed FlatState values since the migration start.",
-            )
-            .unwrap()
-        });
-        pub static INLINED_COUNT: LazyLock<IntCounter> = LazyLock::new(|| {
-            try_create_int_counter(
-                "near_flat_state_inlining_migration_inlined_count",
-                "Total number of inlined FlatState values since the migration start.",
-            )
-            .unwrap()
-        });
-        pub static INLINED_TOTAL_VALUES_SIZE: LazyLock<IntCounter> = LazyLock::new(|| {
-            try_create_int_counter(
-                "near_flat_state_inlining_migration_inlined_total_values_size",
-                "Total size of inlined FlatState values since the migration start.",
-            )
-            .unwrap()
-        });
-        pub static SKIPPED_COUNT: LazyLock<IntCounter> = LazyLock::new(|| {
-            try_create_int_counter(
-                "near_flat_state_inlining_migration_skipped_count",
-                "Total number of FlatState values skipped since the migration start due to some kind of an issue while trying to read the value.",
-            )
-            .unwrap()
-        });
-        pub static FLAT_STATE_PAUSED_DURATION: LazyLock<Histogram> = LazyLock::new(|| {
-            try_create_histogram(
-                "near_flat_state_inlining_migration_flat_state_paused_duration",
-                "FlatState inlining paused duration.",
-            )
-            .unwrap()
-        });
-    }
+    pub static FLAT_HEAD_HOLDS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+        try_create_int_gauge_vec(
+            "near_flat_head_holds",
+            "Number of active holds preventing the flat storage head from advancing",
+            &["shard_uid"],
+        )
+        .unwrap()
+    });
 }
 
 pub mod resharding {
@@ -545,25 +480,6 @@ pub mod resharding {
             });
     }
 }
-
-pub static COLD_STORE_MIGRATION_BATCH_WRITE_COUNT: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    try_create_int_counter_vec(
-        "near_cold_migration_initial_writes",
-        "Number of write calls to cold store made for every column during initial population of cold storage.",
-        &["col"],
-    )
-    .unwrap()
-});
-
-pub static COLD_STORE_MIGRATION_BATCH_WRITE_TIME: LazyLock<HistogramVec> = LazyLock::new(|| {
-    try_create_histogram_vec(
-        "near_cold_migration_initial_writes_time",
-        "Time spent on writing initial migration batches by column.",
-        &["column"],
-        None,
-    )
-    .unwrap()
-});
 
 pub static TRIE_MEMORY_PARTIAL_STORAGE_MISSING_VALUES_COUNT: LazyLock<IntCounter> =
     LazyLock::new(|| {
@@ -643,15 +559,14 @@ pub fn spawn_db_metrics_loop(actor_system: ActorSystem, storage: &NodeStorage, p
 
 #[cfg(test)]
 mod test {
+    use super::spawn_db_metrics_loop;
     use crate::db::{StatsValue, StoreStatistics};
     use crate::metadata::{DB_VERSION, DbKind};
     use crate::metrics::rocksdb_metrics;
     use crate::test_utils::create_test_node_storage_with_cold;
+    use near_async::ActorSystem;
     use near_o11y::testonly::init_test_logger;
     use near_time::Duration;
-
-    use super::spawn_db_metrics_loop;
-    use near_async::ActorSystem;
 
     fn stat(name: &str, count: i64) -> (String, Vec<StatsValue>) {
         (name.into(), vec![StatsValue::Count(count)])
@@ -710,7 +625,5 @@ mod test {
         init_test_logger();
 
         test_db_metrics_loop_impl().await.expect("test impl failed");
-
-        near_async::shutdown_all_actors();
     }
 }

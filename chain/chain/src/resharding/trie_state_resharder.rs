@@ -1,9 +1,13 @@
-use std::fmt::Debug;
-use std::ops::Bound;
-use std::sync::Arc;
-
+use crate::metrics::{ReshardingStatus, set_resharding_status};
+use crate::resharding::event_type::ReshardingSplitShardParams;
+use crate::types::RuntimeAdapter;
 use borsh::{BorshDeserialize, BorshSerialize};
+use itertools::Itertools;
+use near_chain_configs::{MutableConfigValue, ReshardingConfig, ReshardingHandle};
+use near_chain_primitives::Error;
+use near_o11y::metrics::IntGauge;
 use near_primitives::hash::CryptoHash;
+use near_primitives::shard_layout::ShardUId;
 use near_primitives::types::{AccountId, BlockHeight};
 use near_store::adapter::trie_store::{TrieStoreUpdateAdapter, get_shard_uid_mapping};
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
@@ -11,14 +15,9 @@ use near_store::db::TRIE_STATE_RESHARDING_STATUS_KEY;
 use near_store::metrics::resharding::trie_state_metrics;
 use near_store::trie::ops::resharding::RetainMode;
 use near_store::{DBCol, StorageError};
-
-use crate::resharding::event_type::ReshardingSplitShardParams;
-use crate::types::RuntimeAdapter;
-use itertools::Itertools;
-use near_chain_configs::{MutableConfigValue, ReshardingConfig, ReshardingHandle};
-use near_chain_primitives::Error;
-use near_o11y::metrics::IntGauge;
-use near_primitives::shard_layout::ShardUId;
+use std::fmt::Debug;
+use std::ops::Bound;
+use std::sync::Arc;
 
 #[derive(BorshSerialize, BorshDeserialize, Debug)]
 /// Represents the status of one child shard during trie state resharding.
@@ -118,7 +117,7 @@ impl TrieStateResharder {
         let resharder = Self { runtime, handle, resharding_config };
         if resume_allowed == ResumeAllowed::No {
             // Load the status to check if resharding is in progress
-            if let Some(status) = resharder.load_status().unwrap() {
+            if let Some(status) = resharder.load_status() {
                 panic!(
                     "TrieStateReshardingStatus already exists for shard {}, must run resume_resharding to continue interrupted resharding operation before starting node.",
                     status.parent_shard_uid
@@ -180,10 +179,10 @@ impl TrieStateResharder {
             store_update.set(
                 DBCol::Misc,
                 TRIE_STATE_RESHARDING_STATUS_KEY,
-                &borsh::to_vec(status)?,
+                &borsh::to_vec(status).unwrap(),
             );
         }
-        store_update.commit()?;
+        store_update.commit();
         Ok(())
     }
 
@@ -209,7 +208,7 @@ impl TrieStateResharder {
         let next_key = {
             // If the child shard does not have memtries, we cannot proceed with resharding.
             let locked = trie.lock_for_iter();
-            let mut iter = locked.iter()?;
+            let mut iter = locked.iter();
             if let Some(seek_key) = seek_key {
                 // If seek_key is provided, this will prepare the iterator to continue from where
                 // it left off. Note this will not record any trie nodes to the recorder.
@@ -240,11 +239,10 @@ impl TrieStateResharder {
         Ok(next_key)
     }
 
-    fn load_status(&self) -> Result<Option<TrieStateReshardingStatus>, Error> {
-        Ok(self
-            .runtime
+    fn load_status(&self) -> Option<TrieStateReshardingStatus> {
+        self.runtime
             .store()
-            .get_ser::<TrieStateReshardingStatus>(DBCol::Misc, TRIE_STATE_RESHARDING_STATUS_KEY)?)
+            .get_ser::<TrieStateReshardingStatus>(DBCol::Misc, TRIE_STATE_RESHARDING_STATUS_KEY)
     }
 
     /// Initializes the trie state resharding status for a new resharding operation.
@@ -255,7 +253,7 @@ impl TrieStateResharder {
         &self,
         event: &ReshardingSplitShardParams,
     ) -> Result<(), Error> {
-        if let Some(status) = self.load_status()? {
+        if let Some(status) = self.load_status() {
             panic!(
                 "TrieStateReshardingStatus already exists for shard {}, cannot start a new resharding operation. Run resume_resharding to continue.",
                 status.parent_shard_uid
@@ -310,8 +308,12 @@ impl TrieStateResharder {
         );
 
         let mut store_update = self.runtime.store().store_update();
-        store_update.set(DBCol::Misc, TRIE_STATE_RESHARDING_STATUS_KEY, &borsh::to_vec(&status)?);
-        store_update.commit()?;
+        store_update.set(
+            DBCol::Misc,
+            TRIE_STATE_RESHARDING_STATUS_KEY,
+            &borsh::to_vec(&status).unwrap(),
+        );
+        store_update.commit();
 
         Ok(())
     }
@@ -322,7 +324,7 @@ impl TrieStateResharder {
         &self,
         event: &ReshardingSplitShardParams,
     ) -> Result<(), Error> {
-        let Some(status) = self.load_status()? else {
+        let Some(status) = self.load_status() else {
             panic!(
                 "TrieStateReshardingStatus not found. Have we called initialize_trie_state_resharding_status?"
             );
@@ -330,13 +332,14 @@ impl TrieStateResharder {
 
         tracing::info!(target: "resharding", ?status, ?event, "start_resharding_blocking");
 
+        set_resharding_status(&event.parent_shard, ReshardingStatus::ReshardingTrieState);
         let mut status = status.with_metrics();
         self.resharding_blocking_impl(&mut status)
     }
 
     /// Resume an interrupted resharding operation.
     pub fn resume(&self, parent_shard_uid: ShardUId) -> Result<(), Error> {
-        let Some(status) = self.load_status()? else {
+        let Some(status) = self.load_status() else {
             tracing::info!(target: "resharding", "resharding status not found, nothing to resume");
             return Ok(());
         };
@@ -436,7 +439,7 @@ impl TrieStateResharder {
             );
         }
 
-        store_update.commit().unwrap();
+        store_update.commit();
 
         // After creating all the child memtries, freeze the parent.
         let children_shard_uids = missing_children.into_iter().map(|(uid, _)| uid).collect_vec();
@@ -476,12 +479,11 @@ impl TrieStateResharder {
             .runtime
             .get_flat_storage_manager()
             .remove_flat_storage_for_shard(parent_shard_uid, &mut store_update)
-            .unwrap()
         {
             store_update.remove_flat_storage(parent_shard_uid);
         }
 
-        store_update.commit().unwrap();
+        store_update.commit();
     }
 }
 
@@ -511,26 +513,24 @@ impl TrieStateResharderMetrics {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::runtime::NightshadeRuntime;
+    use crate::types::ChainConfig;
     use bytesize::ByteSize;
     use itertools::Itertools;
     use near_async::time::Clock;
     use near_chain_configs::Genesis;
     use near_epoch_manager::EpochManager;
     use near_primitives::shard_layout::{ShardLayout, get_block_shard_uid};
+    use near_primitives::state::FlatStateValue;
     use near_primitives::trie_key::TrieKey;
+    use near_primitives::types::chunk_extra::ChunkExtra;
     use near_store::Trie;
+    use near_store::flat::{FlatStorageReadyStatus, FlatStorageStatus};
     use near_store::test_utils::{
         TestTriesBuilder, create_test_store, simplify_changes, test_populate_trie,
     };
     use near_store::trie::ops::resharding::RetainMode;
-
-    use crate::runtime::NightshadeRuntime;
-    use crate::types::ChainConfig;
-
-    use super::*;
-    use near_primitives::state::FlatStateValue;
-    use near_primitives::types::chunk_extra::ChunkExtra;
-    use near_store::flat::{FlatStorageReadyStatus, FlatStorageStatus};
 
     type KeyValues = Vec<(Vec<u8>, Option<Vec<u8>>)>;
     struct TestSetup {
@@ -640,7 +640,7 @@ mod tests {
         // disk. Adding here just to test they will be removed.
         store_update.set_shard_uid_mapping(left_shard, parent_shard);
         store_update.set_shard_uid_mapping(right_shard, parent_shard);
-        store_update.commit().unwrap();
+        store_update.commit();
 
         if create_memtries {
             tries.freeze_parent_memtrie(parent_shard, children).unwrap();
@@ -656,7 +656,7 @@ mod tests {
             let mut store_update = flat_store.store_update();
             let parent_trie = tries.get_trie_for_shard(parent_shard, parent_root);
             let iter = parent_trie.lock_for_iter();
-            for item in iter.iter().unwrap() {
+            for item in iter.iter() {
                 let (key, value) = item.unwrap();
                 store_update.set(parent_shard, key, Some(FlatStateValue::Inlined(value)));
             }
@@ -672,16 +672,18 @@ mod tests {
                     },
                 }),
             );
-            store_update.commit().unwrap();
+            store_update.commit();
 
             // Fourth, create ChunkExtra for the flat storage head so load_memtrie can find the state root.
             let mut chain_store_update = runtime.store().store_update();
             let chunk_extra = ChunkExtra::new_with_only_state_root(&parent_root);
             let block_shard_uid = get_block_shard_uid(&parent_root, &parent_shard);
-            chain_store_update
-                .set_ser(near_store::DBCol::ChunkExtra, &block_shard_uid, &chunk_extra)
-                .unwrap();
-            chain_store_update.commit().unwrap();
+            chain_store_update.set_ser(
+                near_store::DBCol::ChunkExtra,
+                &block_shard_uid,
+                &chunk_extra,
+            );
+            chain_store_update.commit();
 
             // Now unload the parent memtrie, so the test can verify
             // it will get loaded correctly during resume.
@@ -717,7 +719,7 @@ mod tests {
         let mut update_status = test.as_status();
         resharder.resharding_blocking_impl(&mut update_status).unwrap();
         // The resharding status should be None after completion.
-        assert!(resharder.load_status().unwrap().is_none());
+        assert!(resharder.load_status().is_none());
         check_child_tries_contain_all_keys(&test);
         // StateShardUIdMapping should be removed after resharding.
         assert_eq!(0, test.runtime.store().iter(DBCol::StateShardUIdMapping).count());
@@ -759,10 +761,8 @@ mod tests {
 
         resharder.process_batch_and_update_status(&mut update_status, !missing_memtries).unwrap();
 
-        let got_status = resharder
-            .load_status()
-            .unwrap()
-            .expect("status should not be empty after processing one batch");
+        let got_status =
+            resharder.load_status().expect("status should not be empty after processing one batch");
         assert_eq!(update_status, got_status);
         // The persisted status should indicate continuing from the expected next key,
         // which is the first key in the left child.
@@ -807,7 +807,7 @@ mod tests {
         }
 
         // The resharding status should be None after completion.
-        assert!(resharder.load_status().unwrap().is_none());
+        assert!(resharder.load_status().is_none());
         check_child_tries_contain_all_keys(&test);
         // StateShardUIdMapping should be removed after resharding.
         assert_eq!(0, test.runtime.store().iter(DBCol::StateShardUIdMapping).count());
@@ -858,10 +858,9 @@ mod tests {
         let tries = test.runtime.get_tries();
         // Using view_trie to bypass the memtrie and read from disk.
         let left_trie = tries.get_view_trie_for_shard(test.left_shard, test.left_root);
-        let left_kvs = left_trie.lock_for_iter().iter().unwrap().map(Result::unwrap).collect_vec();
+        let left_kvs = left_trie.lock_for_iter().iter().map(Result::unwrap).collect_vec();
         let right_trie = tries.get_view_trie_for_shard(test.right_shard, test.right_root);
-        let right_kvs =
-            right_trie.lock_for_iter().iter().unwrap().map(Result::unwrap).collect_vec();
+        let right_kvs = right_trie.lock_for_iter().iter().map(Result::unwrap).collect_vec();
         assert!(!left_trie.has_memtries() && !right_trie.has_memtries());
 
         // Iterate the child shards and check we can access the key/values.

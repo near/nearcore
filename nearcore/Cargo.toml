@@ -57,9 +57,10 @@ near-primitives.workspace = true
 near-rosetta-rpc = { workspace = true, optional = true }
 near-store.workspace = true
 near-telemetry.workspace = true
+near-rpc-probe = { workspace = true, optional = true }
 near-transactions-generator = { workspace = true, optional = true }
 near-vm-runner.workspace = true
-node-runtime.workspace = true
+near-runtime.workspace = true
 near-config-utils.workspace = true
 near-chain-primitives.workspace = true
 
@@ -96,7 +97,7 @@ test_features = [
     "near-client/test_features",
     "near-network/test_features",
     "near-store/test_features",
-    "near-jsonrpc/test_features",
+    "near-jsonrpc?/test_features",
     "near-primitives/test_features",
     "near-vm-runner/test_features",
 ]
@@ -104,9 +105,11 @@ rosetta_rpc = ["near-rosetta-rpc"]
 json_rpc = ["near-jsonrpc", "near-jsonrpc-primitives"]
 
 protocol_feature_spice = [
+    "near-chain-configs/protocol_feature_spice",
     "near-epoch-manager/protocol_feature_spice",
     "near-primitives/protocol_feature_spice",
     "near-store/protocol_feature_spice",
+    "near-jsonrpc?/protocol_feature_spice",
 ]
 
 nightly = [
@@ -117,31 +120,31 @@ nightly = [
     "near-client/nightly",
     "near-dyn-configs/nightly",
     "near-epoch-manager/nightly",
-    "near-jsonrpc-primitives/nightly",
-    "near-jsonrpc/nightly",
+    "near-jsonrpc-primitives?/nightly",
+    "near-jsonrpc?/nightly",
     "near-mainnet-res/nightly",
     "near-network/nightly",
     "near-o11y/nightly",
     "near-parameters/nightly",
     "near-pool/nightly",
     "near-primitives/nightly",
-    "near-rosetta-rpc/nightly",
+    "near-rosetta-rpc?/nightly",
     "near-store/nightly",
     "near-telemetry/nightly",
-    "near-transactions-generator/nightly",
+    "near-transactions-generator?/nightly",
     "near-vm-runner/nightly",
-    "node-runtime/nightly",
+    "near-runtime/nightly",
     "testlib/nightly",
 ]
 sandbox = [
     "near-client/sandbox",
-    "near-jsonrpc/sandbox",
+    "near-jsonrpc?/sandbox",
     "near-o11y/sandbox",
-    "node-runtime/sandbox",
+    "near-runtime/sandbox",
 ]
-io_trace = ["node-runtime/io_trace"]
+io_trace = ["near-runtime/io_trace"]
 
-calimero_zero_storage = ["near-primitives/calimero_zero_storage"]
+rpc_probe = ["near-rpc-probe"]
 tx_generator = ["near-transactions-generator"]
 actor_instrumentation_testing = ["near-async/actor_instrumentation_testing"]
 
@@ -150,5 +153,5 @@ ignored = [
     "near-client-primitives",
     "near-parameters",
     "near-pool",
-    "node-runtime",
+    "near-runtime",
 ]

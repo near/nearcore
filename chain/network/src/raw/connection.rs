@@ -1,13 +1,10 @@
 use crate::config::SocketOptions;
 use crate::network_protocol::{
-    Handshake, HandshakeFailureReason, PartialEdgeInfo, PeerChainInfoV2, PeerIdOrHash, PeerMessage,
-    Ping, Pong, RawRoutedMessage, RoutingTableUpdate, T2MessageBody, TieredMessageBody,
+    Encoding, Handshake, HandshakeFailureReason, PartialEdgeInfo, PeerChainInfoV2, PeerIdOrHash,
+    PeerMessage, PeerMessageFrames, Ping, Pong, RawRoutedMessage, T2MessageBody, TieredMessageBody,
 };
 use crate::tcp;
-use crate::types::{
-    Edge, PartialEncodedChunkRequestMsg, PartialEncodedChunkResponseMsg, PeerInfo,
-    StateResponseInfo,
-};
+use crate::types::{Edge, PartialEncodedChunkRequestMsg, PartialEncodedChunkResponseMsg, PeerInfo};
 use bytes::BytesMut;
 use bytes::buf::{Buf, BufMut};
 use near_async::time::{Clock, Duration, Instant, Utc};
@@ -15,7 +12,7 @@ use near_crypto::{KeyType, SecretKey};
 use near_primitives::block::{Block, BlockHeader};
 use near_primitives::genesis::GenesisId;
 use near_primitives::hash::CryptoHash;
-use near_primitives::network::{AnnounceAccount, PeerId};
+use near_primitives::network::PeerId;
 use near_primitives::types::{BlockHeight, ShardId};
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolVersion};
 use std::fmt;
@@ -66,7 +63,7 @@ impl fmt::Debug for RoutedMessage {
             Self::PartialEncodedChunkResponse(r) => write!(
                 f,
                 "PartialEncodedChunkResponse(chunk_hash: {} parts_ords: {:?} num_receipts: {})",
-                &r.chunk_hash.0,
+                r.chunk_hash.0,
                 r.parts.iter().map(|p| p.part_ord).collect::<Vec<_>>(),
                 r.receipts.len()
             ),
@@ -79,14 +76,10 @@ impl fmt::Debug for RoutedMessage {
 // Connection::recv()
 #[derive(Clone, strum::IntoStaticStr)]
 pub enum DirectMessage {
-    AnnounceAccounts(Vec<AnnounceAccount>),
     BlockRequest(CryptoHash),
     Block(Arc<Block>),
     BlockHeadersRequest(Vec<CryptoHash>),
     BlockHeaders(Vec<Arc<BlockHeader>>),
-    StateRequestHeader(ShardId, CryptoHash),
-    StateRequestPart(ShardId, CryptoHash, u64),
-    VersionedStateResponse(Box<StateResponseInfo>),
 }
 
 impl fmt::Display for DirectMessage {
@@ -98,7 +91,6 @@ impl fmt::Display for DirectMessage {
 impl fmt::Debug for DirectMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AnnounceAccounts(a) => write!(f, "AnnounceAccounts({:?})", a),
             Self::BlockRequest(r) => write!(f, "BlockRequest({})", r),
             Self::Block(b) => write!(f, "Block(#{} {})", b.header().height(), b.header().hash()),
             Self::BlockHeadersRequest(r) => write!(f, "BlockHeadersRequest({:?})", r),
@@ -109,18 +101,6 @@ impl fmt::Debug for DirectMessage {
                     h.iter().map(|h| format!("#{} {}", h.height(), h.hash())).collect::<Vec<_>>()
                 )
             }
-            Self::StateRequestHeader(shard_id, hash) => {
-                write!(f, "StateRequestHeader({}, {})", shard_id, hash)
-            }
-            Self::StateRequestPart(shard_id, hash, part_id) => {
-                write!(f, "StateRequestPart({}, {}, {})", shard_id, hash, part_id)
-            }
-            Self::VersionedStateResponse(r) => write!(
-                f,
-                "VersionedStateResponse(shard_id: {} sync_hash: {})",
-                r.shard_id(),
-                r.sync_hash()
-            ),
         }
     }
 }
@@ -156,10 +136,10 @@ impl std::fmt::Debug for Connection {
         write!(
             f,
             "raw::Connection({:?}@{} -> {:?}@{})",
-            &self.my_peer_id,
-            &self.stream.stream.local_addr,
-            &self.peer_id,
-            &self.stream.stream.peer_addr
+            self.my_peer_id,
+            self.stream.stream.local_addr,
+            self.peer_id,
+            self.stream.stream.peer_addr
         )
     }
 }
@@ -285,13 +265,20 @@ impl Connection {
         protocol_version: Option<ProtocolVersion>,
     ) -> Result<Self, ConnectError> {
         let mut stream = PeerStream::new(stream, recv_timeout);
-        let (message, _timestamp) = match stream.recv_message().await {
-            Ok(m) => m,
-            Err(RecvError::Parse(len)) => {
-                tracing::debug!(target: "network", %len, "dropping a non protobuf message, probably an extra handshake");
-                stream.recv_message().await?
+        // A node which supports borsh sends its handshake in borsh, which is two frames (a header
+        // and a body), before the protobuf copy. This listener speaks protobuf only, so skip
+        // those frames.
+        const MAX_SKIPPED_FRAMES: usize = 2;
+        let mut skipped = 0;
+        let message = loop {
+            match stream.recv_message().await {
+                Ok((message, _timestamp)) => break message,
+                Err(RecvError::Parse(len)) if skipped < MAX_SKIPPED_FRAMES => {
+                    skipped += 1;
+                    tracing::debug!(target: "network", %len, "dropping a non protobuf message, probably a borsh handshake");
+                }
+                Err(err) => return Err(err.into()),
             }
-            Err(RecvError::IO(e)) => return Err(ConnectError::IO(e)),
         };
 
         let (peer_id, nonce, handshake_protocol_version) = match message {
@@ -380,22 +367,10 @@ impl Connection {
     // Try to send a PeerMessage corresponding to the given DirectMessage
     pub async fn send_message(&mut self, msg: DirectMessage) -> io::Result<()> {
         let peer_msg = match msg {
-            DirectMessage::AnnounceAccounts(accounts) => {
-                PeerMessage::SyncRoutingTable(RoutingTableUpdate { edges: Vec::new(), accounts })
-            }
             DirectMessage::BlockRequest(h) => PeerMessage::BlockRequest(h),
             DirectMessage::Block(b) => PeerMessage::Block(b),
             DirectMessage::BlockHeadersRequest(h) => PeerMessage::BlockHeadersRequest(h),
             DirectMessage::BlockHeaders(h) => PeerMessage::BlockHeaders(h),
-            DirectMessage::StateRequestHeader(shard_id, sync_hash) => {
-                PeerMessage::StateRequestHeader(shard_id, sync_hash)
-            }
-            DirectMessage::StateRequestPart(shard_id, sync_hash, part_id) => {
-                PeerMessage::StateRequestPart(shard_id, sync_hash, part_id)
-            }
-            DirectMessage::VersionedStateResponse(request) => {
-                PeerMessage::VersionedStateResponse(*request)
-            }
         };
 
         self.stream.write_message(&peer_msg).await
@@ -489,12 +464,6 @@ impl Connection {
                         return Ok((Message::Routed(msg), timestamp));
                     }
                 }
-                PeerMessage::SyncRoutingTable(r) => {
-                    return Ok((
-                        Message::Direct(DirectMessage::AnnounceAccounts(r.accounts)),
-                        timestamp,
-                    ));
-                }
                 PeerMessage::BlockRequest(hash) => {
                     return Ok((Message::Direct(DirectMessage::BlockRequest(hash)), timestamp));
                 }
@@ -509,14 +478,6 @@ impl Connection {
                 }
                 PeerMessage::BlockHeaders(headers) => {
                     return Ok((Message::Direct(DirectMessage::BlockHeaders(headers)), timestamp));
-                }
-                PeerMessage::VersionedStateResponse(state_response) => {
-                    return Ok((
-                        Message::Direct(DirectMessage::VersionedStateResponse(Box::new(
-                            state_response,
-                        ))),
-                        timestamp,
-                    ));
                 }
                 _ => {}
             }
@@ -544,7 +505,7 @@ struct PeerStream {
 
 impl std::fmt::Debug for PeerStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
-        write!(f, "raw::PeerStream({} -> {})", &self.stream.local_addr, &self.stream.peer_addr)
+        write!(f, "raw::PeerStream({} -> {})", self.stream.local_addr, self.stream.peer_addr)
     }
 }
 
@@ -554,9 +515,10 @@ impl PeerStream {
     }
 
     async fn write_message(&mut self, msg: &PeerMessage) -> io::Result<()> {
-        let mut msg = msg.serialize();
-        let mut buf = (msg.len() as u32).to_le_bytes().to_vec();
-        buf.append(&mut msg);
+        // The raw API speaks protobuf only.
+        let frames = msg.serialize_with_encoding(Encoding::Proto);
+        let mut buf = (frames.body.len() as u32).to_le_bytes().to_vec();
+        buf.extend_from_slice(&frames.body);
         self.stream.stream.write_all(&buf).await
     }
 
@@ -604,7 +566,9 @@ impl PeerStream {
         }
 
         self.buf.advance(4);
-        let msg = PeerMessage::deserialize(&self.buf[..msg_length]);
+        let msg = PeerMessage::deserialize_frames(&PeerMessageFrames::proto(
+            self.buf[..msg_length].to_vec(),
+        ));
         self.buf.advance(msg_length);
 
         // make sure we can probably read the next message in one syscall next time
@@ -612,7 +576,7 @@ impl PeerStream {
         if max_len_after_next_read < 512 {
             self.buf.reserve(512 - max_len_after_next_read);
         }
-        msg.map(|m| {
+        msg.map(|(_, m)| {
             tracing::debug!(target: "network", connection = ?&self, message = %&m, msg_length, "received peer message");
             (m, first_byte_time)
         })

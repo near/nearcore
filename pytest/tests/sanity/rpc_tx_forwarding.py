@@ -20,15 +20,11 @@ nodes = start_cluster(
                         0: {
                             "tracked_shards_config": "NoShards",
                             "consensus": {
-                                "state_sync_external_timeout": {
+                                "block_request_timeout": {
                                     "secs": 2,
                                     "nanos": 0
                                 },
                                 "state_sync_p2p_timeout": {
-                                    "secs": 2,
-                                    "nanos": 0
-                                },
-                                "state_sync_external_backoff": {
                                     "secs": 2,
                                     "nanos": 0
                                 },
@@ -37,15 +33,11 @@ nodes = start_cluster(
                         1: {
                             "tracked_shards_config": "NoShards",
                             "consensus": {
-                                "state_sync_external_timeout": {
+                                "block_request_timeout": {
                                     "secs": 2,
                                     "nanos": 0
                                 },
                                 "state_sync_p2p_timeout": {
-                                    "secs": 2,
-                                    "nanos": 0
-                                },
-                                "state_sync_external_backoff": {
                                     "secs": 2,
                                     "nanos": 0
                                 },
@@ -54,15 +46,11 @@ nodes = start_cluster(
                         2: {
                             "tracked_shards_config": "NoShards",
                             "consensus": {
-                                "state_sync_external_timeout": {
+                                "block_request_timeout": {
                                     "secs": 2,
                                     "nanos": 0
                                 },
                                 "state_sync_p2p_timeout": {
-                                    "secs": 2,
-                                    "nanos": 0
-                                },
-                                "state_sync_external_backoff": {
                                     "secs": 2,
                                     "nanos": 0
                                 },
@@ -71,15 +59,11 @@ nodes = start_cluster(
                         3: {
                             "tracked_shards_config": "AllShards",
                             "consensus": {
-                                "state_sync_external_timeout": {
+                                "block_request_timeout": {
                                     "secs": 2,
                                     "nanos": 0
                                 },
                                 "state_sync_p2p_timeout": {
-                                    "secs": 2,
-                                    "nanos": 0
-                                },
-                                "state_sync_external_backoff": {
                                     "secs": 2,
                                     "nanos": 0
                                 },
@@ -99,6 +83,7 @@ logger.info(f"BALANCES BEFORE {old_balances}")
 # the result of the transaction should be fetched from a node tracking the respective shard.
 # Thus, while we sent the transaction via node2, we fetch the result from node3.
 _, hash = utils.wait_for_blocks(nodes[3], count=1)
+sender_account_id = nodes[0].signer_key.account_id
 tx = sign_payment_tx(nodes[0].signer_key, 'test1', 100, 1,
                      base58.b58decode(hash.encode('utf8')))
 result = nodes[2].send_tx(tx)
@@ -106,14 +91,15 @@ assert 'result' in result and 'error' not in result, (
     'Expected "result" and no "error" in response, got: {}'.format(result))
 tx_hash = result['result']
 
-_ = utils.wait_for_blocks(nodes[3], count=3)
-
-result = nodes[3].get_tx(tx_hash, 'test1', timeout=10)
+# FINAL waits for the refund receipt, which returns the gas bought at
+# min_gas_purchase_price.
+result = nodes[3].get_tx(tx_hash, sender_account_id, wait_until='FINAL')
 assert 'result' in result and 'error' not in result, (
     'Expected "result" and no "error" in response, got: {}'.format(result))
 
 new_balances = [
-    int(nodes[3].get_account("test%s" % x)['result']['amount'])
+    int(nodes[3].get_account("test%s" % x,
+                             finality='final')['result']['amount'])
     for x in [0, 1, 2]
 ]
 logger.info(f"BALANCES AFTER {new_balances}")

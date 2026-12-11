@@ -1,11 +1,10 @@
 use crate::commands::*;
 use crate::congestion_control::CongestionControlCmd;
 use crate::contract_accounts::ContractAccountFilter;
+use crate::latest_witnesses::StateWitnessCmd;
 use crate::replay_headers::replay_headers;
 use crate::rocksdb_stats::get_rocksdb_stats;
 use crate::trie_iteration_benchmark::TrieIterationBenchmarkCmd;
-
-use crate::latest_witnesses::StateWitnessCmd;
 use near_chain::types::RuntimeStorageConfig;
 use near_chain_configs::{GenesisChangeConfig, GenesisValidationMode};
 use near_epoch_manager::EpochManager;
@@ -209,10 +208,8 @@ impl StateViewerSubCommand {
 #[derive(clap::ValueEnum, Debug, Clone, Copy)]
 #[clap(rename_all = "kebab_case")]
 pub enum StorageSource {
+    /// Use the data stored in trie, without flat storage.
     Trie,
-    /// Use the data stored in trie, but without paying extra gas costs.
-    /// This could be used to simulate flat storage when the latter is not present.
-    TrieFree,
     #[value(alias("flat"))]
     FlatStorage,
     /// Implies flat storage and loads the memtries as well.
@@ -225,12 +222,11 @@ pub enum StorageSource {
 impl StorageSource {
     pub fn create_runtime_storage(&self, state_root: StateRoot) -> RuntimeStorageConfig {
         match self {
-            StorageSource::Trie => RuntimeStorageConfig::new(state_root, false),
-            StorageSource::TrieFree => RuntimeStorageConfig::new_with_db_trie_only(state_root),
-            StorageSource::FlatStorage => RuntimeStorageConfig::new(state_root, true),
+            StorageSource::Trie => RuntimeStorageConfig::new_with_db_trie_only(state_root),
+            StorageSource::FlatStorage => RuntimeStorageConfig::new(state_root),
             // This is the same as FlatStorage handling. That's because memtrie initialization
             // happens as part of `ShardTries::load_memtrie` function call.
-            StorageSource::Memtrie => RuntimeStorageConfig::new(state_root, true),
+            StorageSource::Memtrie => RuntimeStorageConfig::new(state_root),
             StorageSource::Recorded => {
                 panic!(
                     "For recorded storage the RuntimeStorageConfig has to be created from storage proof"
@@ -937,6 +933,7 @@ pub enum RecordType {
     DelayedReceiptOrIndices = col::DELAYED_RECEIPT_OR_INDICES,
     ContractData = col::CONTRACT_DATA,
     PromiseYieldReceipt = col::PROMISE_YIELD_RECEIPT,
+    PromiseYieldStatus = col::PROMISE_YIELD_STATUS,
 }
 
 impl clap::ValueEnum for RecordType {
@@ -952,6 +949,7 @@ impl clap::ValueEnum for RecordType {
             Self::DelayedReceiptOrIndices,
             Self::ContractData,
             Self::PromiseYieldReceipt,
+            Self::PromiseYieldStatus,
         ]
     }
 
@@ -972,6 +970,9 @@ impl clap::ValueEnum for RecordType {
             Self::ContractData => Some(clap::builder::PossibleValue::new("contract-data")),
             Self::PromiseYieldReceipt => {
                 Some(clap::builder::PossibleValue::new("promise-yield-receipt"))
+            }
+            Self::PromiseYieldStatus => {
+                Some(clap::builder::PossibleValue::new("promise-yield-status"))
             }
         }
     }
@@ -1036,8 +1037,7 @@ impl ViewTrieCmd {
                     record_type,
                     self.from,
                     self.to,
-                )
-                .unwrap();
+                );
             }
             ViewTrieFormat::Pretty => {
                 view_trie_leaves(
@@ -1050,8 +1050,7 @@ impl ViewTrieCmd {
                     record_type,
                     self.from,
                     self.to,
-                )
-                .unwrap();
+                );
             }
         }
     }

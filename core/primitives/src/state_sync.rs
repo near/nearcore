@@ -3,11 +3,10 @@ use crate::merkle::MerklePath;
 use crate::sharding::{
     ReceiptProof, ShardChunk, ShardChunkHeader, ShardChunkHeaderV1, ShardChunkV1,
 };
-use crate::state_part::{StatePart, StatePartV0};
-use crate::types::{BlockHeight, EpochId, ShardId, StateRoot, StateRootNode};
+use crate::state_part::{StatePart, StatePartIndex, StatePartV0};
+use crate::types::{BlockHeight, ChunkExecutionResult, EpochId, ShardId, StateRoot, StateRootNode};
 use borsh::{BorshDeserialize, BorshSerialize};
-use near_primitives_core::types::{EpochHeight, ProtocolVersion};
-use near_primitives_core::version::ProtocolFeature;
+use near_primitives_core::types::EpochHeight;
 use near_schema_checker_lib::ProtocolSchema;
 use std::sync::Arc;
 
@@ -21,21 +20,21 @@ pub struct RootProof(pub CryptoHash, pub MerklePath);
 pub struct StateHeaderKey(pub ShardId, pub CryptoHash);
 
 #[derive(PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, ProtocolSchema)]
-pub struct StatePartKey(pub CryptoHash, pub ShardId, pub u64 /* PartId */);
+pub struct StatePartKey(pub CryptoHash, pub ShardId, pub StatePartIndex);
 
 #[derive(
     Copy, PartialEq, Eq, Clone, Debug, Hash, BorshSerialize, BorshDeserialize, ProtocolSchema,
 )]
-pub enum PartIdOrHeader {
-    Part { part_id: u64 },
+pub enum PartOrHeader {
+    Part { part_idx: StatePartIndex },
     Header,
 }
 
-impl Into<&'static str> for PartIdOrHeader {
+impl Into<&'static str> for PartOrHeader {
     fn into(self) -> &'static str {
         match self {
-            PartIdOrHeader::Part { .. } => "part",
-            PartIdOrHeader::Header => "header",
+            PartOrHeader::Part { .. } => "part",
+            PartOrHeader::Header => "header",
         }
     }
 }
@@ -63,8 +62,8 @@ pub struct StateRequestAck {
     pub shard_id: ShardId,
     /// Sync block hash
     pub sync_hash: CryptoHash,
-    /// Requested header or part id
-    pub part_id_or_header: PartIdOrHeader,
+    /// Requested part or header
+    pub part_or_header: PartOrHeader,
     /// Ack contents
     pub body: StateRequestAckBody,
 }
@@ -122,6 +121,32 @@ pub struct ShardStateSyncResponseHeaderV2 {
     pub state_root_node: StateRootNode,
 }
 
+/// The spice state sync header. `sync_hash` is the epoch's first block and the state being
+/// synced is the one left behind by that block's chunk, so unlike V1/V2 there is no chunk to
+/// apply afterwards and hence no chunk, receipts or receipt proofs to carry.
+///
+/// A spice chunk header commits no state root of its own - the chunk executes after the block
+/// that carries it - so the root comes from the chunk's certified execution result. The header
+/// of the block that certifies it commits that result through `chunk_execution_root`, a merkle
+/// root over one `ChunkExecutionRoots` leaf per certified chunk, and the leaf carries the chunk
+/// id and the hash of the whole result. Header sync precedes state sync, so the syncing node
+/// already holds that header and needs only the result and the merkle path from the result's
+/// leaf.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+pub struct ShardStateSyncResponseHeaderV3 {
+    /// The root node of the trie the parts rebuild: the state after the sync block's chunk ran.
+    pub state_root_node: StateRootNode,
+    /// The chunk's certified execution result. Its `chunk_extra` becomes the sync block's
+    /// `ChunkExtra`, so every field matters, and the leaf commits to the hash of all of them.
+    pub execution_result: ChunkExecutionResult,
+    /// The block that certifies `execution_result`. The syncing node must already hold its
+    /// header, and checks that the block is final and descends from the sync block.
+    pub certifying_block_hash: CryptoHash,
+    /// Merkle path from the result's `ChunkExecutionRoots` leaf to that header's
+    /// `chunk_execution_root`.
+    pub execution_result_proof: MerklePath,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
@@ -155,22 +180,27 @@ impl BitArray {
 pub enum ShardStateSyncResponseHeader {
     V1(ShardStateSyncResponseHeaderV1) = 0,
     V2(ShardStateSyncResponseHeaderV2) = 1,
+    V3(ShardStateSyncResponseHeaderV3) = 2,
 }
 
 impl ShardStateSyncResponseHeader {
+    /// The chunk to apply after downloading the state. `None` under spice, where the
+    /// downloaded state already includes the sync block's chunk.
     #[inline]
-    pub fn take_chunk(self) -> ShardChunk {
+    pub fn take_chunk(self) -> Option<ShardChunk> {
         match self {
-            Self::V1(header) => ShardChunk::V1(header.chunk),
-            Self::V2(header) => header.chunk,
+            Self::V1(header) => Some(ShardChunk::V1(header.chunk)),
+            Self::V2(header) => Some(header.chunk),
+            Self::V3(_) => None,
         }
     }
 
     #[inline]
-    pub fn cloned_chunk(&self) -> ShardChunk {
+    pub fn cloned_chunk(&self) -> Option<ShardChunk> {
         match self {
-            Self::V1(header) => ShardChunk::V1(header.chunk.clone()),
-            Self::V2(header) => header.chunk.clone(),
+            Self::V1(header) => Some(ShardChunk::V1(header.chunk.clone())),
+            Self::V2(header) => Some(header.chunk.clone()),
+            Self::V3(_) => None,
         }
     }
 
@@ -179,38 +209,44 @@ impl ShardStateSyncResponseHeader {
         match self {
             Self::V1(header) => header.prev_chunk_header.clone().map(ShardChunkHeader::V1),
             Self::V2(header) => header.prev_chunk_header.clone(),
+            Self::V3(_) => None,
         }
     }
 
     #[inline]
-    pub fn chunk_height_included(&self) -> BlockHeight {
+    pub fn chunk_height_included(&self) -> Option<BlockHeight> {
         match self {
-            Self::V1(header) => header.chunk.header.height_included,
-            Self::V2(header) => header.chunk.height_included(),
+            Self::V1(header) => Some(header.chunk.header.height_included),
+            Self::V2(header) => Some(header.chunk.height_included()),
+            Self::V3(_) => None,
         }
     }
 
     #[inline]
-    pub fn chunk_prev_state_root(&self) -> StateRoot {
+    pub fn synced_state_root(&self) -> StateRoot {
         match self {
             Self::V1(header) => header.chunk.header.inner.prev_state_root,
             Self::V2(header) => header.chunk.prev_state_root(),
+            Self::V3(header) => *header.execution_result.chunk_extra.state_root(),
         }
     }
 
     #[inline]
-    pub fn chunk_proof(&self) -> &MerklePath {
+    pub fn chunk_proof(&self) -> Option<&MerklePath> {
         match self {
-            Self::V1(header) => &header.chunk_proof,
-            Self::V2(header) => &header.chunk_proof,
+            Self::V1(header) => Some(&header.chunk_proof),
+            Self::V2(header) => Some(&header.chunk_proof),
+            Self::V3(_) => None,
         }
     }
 
     #[inline]
     pub fn prev_chunk_proof(&self) -> &Option<MerklePath> {
+        const NONE: &Option<MerklePath> = &None;
         match self {
             Self::V1(header) => &header.prev_chunk_proof,
             Self::V2(header) => &header.prev_chunk_proof,
+            Self::V3(_) => NONE,
         }
     }
 
@@ -219,6 +255,7 @@ impl ShardStateSyncResponseHeader {
         match self {
             Self::V1(header) => &header.incoming_receipts_proofs,
             Self::V2(header) => &header.incoming_receipts_proofs,
+            Self::V3(_) => &[],
         }
     }
 
@@ -227,6 +264,7 @@ impl ShardStateSyncResponseHeader {
         match self {
             Self::V1(header) => &header.root_proofs,
             Self::V2(header) => &header.root_proofs,
+            Self::V3(_) => &[],
         }
     }
 
@@ -235,6 +273,18 @@ impl ShardStateSyncResponseHeader {
         match self {
             Self::V1(header) => &header.state_root_node,
             Self::V2(header) => &header.state_root_node,
+            Self::V3(header) => &header.state_root_node,
+        }
+    }
+
+    /// The execution result a spice (V3) header carries, `None` for V1 and V2. It is only
+    /// trustworthy once `set_state_header` has checked it against the certifying block's
+    /// `chunk_execution_root`.
+    #[inline]
+    pub fn spice_execution_result(&self) -> Option<&ChunkExecutionResult> {
+        match self {
+            Self::V1(_) | Self::V2(_) => None,
+            Self::V3(header) => Some(&header.execution_result),
         }
     }
 
@@ -246,12 +296,12 @@ impl ShardStateSyncResponseHeader {
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct ShardStateSyncResponseV1 {
     pub header: Option<ShardStateSyncResponseHeaderV1>,
-    pub part: Option<(u64, Vec<u8>)>,
+    pub part: Option<(StatePartIndex, Vec<u8>)>,
 }
 
 impl ShardStateSyncResponseV1 {
-    pub fn part_id(&self) -> Option<u64> {
-        self.part.as_ref().map(|(part_id, _)| *part_id)
+    pub fn part_idx(&self) -> Option<StatePartIndex> {
+        self.part.as_ref().map(|(part_idx, _)| *part_idx)
     }
 
     pub fn payload_length(&self) -> Option<usize> {
@@ -262,13 +312,13 @@ impl ShardStateSyncResponseV1 {
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct ShardStateSyncResponseV2 {
     pub header: Option<ShardStateSyncResponseHeaderV2>,
-    pub part: Option<(u64, Vec<u8>)>,
+    pub part: Option<(StatePartIndex, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct ShardStateSyncResponseV3 {
     pub header: Option<ShardStateSyncResponseHeaderV2>,
-    pub part: Option<(u64, Vec<u8>)>,
+    pub part: Option<(StatePartIndex, Vec<u8>)>,
     pub cached_parts: Option<CachedParts>,
     pub can_generate: bool,
 }
@@ -277,7 +327,14 @@ pub struct ShardStateSyncResponseV3 {
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct ShardStateSyncResponseV4 {
     pub header: Option<ShardStateSyncResponseHeaderV2>,
-    pub part: Option<(u64, StatePart)>,
+    pub part: Option<(StatePartIndex, StatePart)>,
+}
+
+/// V4 to V5: the header is a `ShardStateSyncResponseHeaderV3`, which is what spice serves.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+pub struct ShardStateSyncResponseV5 {
+    pub header: Option<ShardStateSyncResponseHeaderV3>,
+    pub part: Option<(StatePartIndex, StatePart)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
@@ -288,39 +345,28 @@ pub enum ShardStateSyncResponse {
     V2(ShardStateSyncResponseV2) = 1,
     V3(ShardStateSyncResponseV3) = 2,
     V4(ShardStateSyncResponseV4) = 3,
+    V5(ShardStateSyncResponseV5) = 4,
 }
 
 impl ShardStateSyncResponse {
-    pub fn new_from_header(
-        header: Option<ShardStateSyncResponseHeaderV2>,
-        protocol_version: ProtocolVersion,
-    ) -> Self {
-        Self::new_from_header_or_part(header, None, protocol_version)
-    }
-
-    pub fn new_from_part(
-        part: Option<(u64, StatePart)>,
-        protocol_version: ProtocolVersion,
-    ) -> Self {
-        Self::new_from_header_or_part(None, part, protocol_version)
-    }
-
-    fn new_from_header_or_part(
-        header: Option<ShardStateSyncResponseHeaderV2>,
-        part: Option<(u64, StatePart)>,
-        protocol_version: ProtocolVersion,
-    ) -> Self {
-        if ProtocolFeature::StatePartsCompression.enabled(protocol_version) {
-            return Self::V4(ShardStateSyncResponseV4 { header, part });
+    /// Each response version pins one header version, so the response version follows from
+    /// the header being served.
+    pub fn new_from_header(header: ShardStateSyncResponseHeader) -> Self {
+        match header {
+            ShardStateSyncResponseHeader::V1(header) => {
+                Self::V1(ShardStateSyncResponseV1 { header: Some(header), part: None })
+            }
+            ShardStateSyncResponseHeader::V2(header) => {
+                Self::V4(ShardStateSyncResponseV4 { header: Some(header), part: None })
+            }
+            ShardStateSyncResponseHeader::V3(header) => {
+                Self::V5(ShardStateSyncResponseV5 { header: Some(header), part: None })
+            }
         }
-        let part = match part {
-            None => None,
-            Some((part_id, StatePart::V0(part))) => Some((part_id, part.0)),
-            // This should not happen, as it would mean we serve `StatePartV1`` or higher
-            // before `StatePartsCompression` is enabled.
-            _ => panic!("StatePartsCompression not supported and part={part:?}"),
-        };
-        Self::V3(ShardStateSyncResponseV3 { header, part, cached_parts: None, can_generate: false })
+    }
+
+    pub fn new_from_part(part_idx: StatePartIndex, part: StatePart) -> Self {
+        Self::V4(ShardStateSyncResponseV4 { header: None, part: Some((part_idx, part)) })
     }
 
     pub fn take_header(self) -> Option<ShardStateSyncResponseHeader> {
@@ -329,30 +375,33 @@ impl ShardStateSyncResponse {
             Self::V2(response) => response.header.map(ShardStateSyncResponseHeader::V2),
             Self::V3(response) => response.header.map(ShardStateSyncResponseHeader::V2),
             Self::V4(response) => response.header.map(ShardStateSyncResponseHeader::V2),
+            Self::V5(response) => response.header.map(ShardStateSyncResponseHeader::V3),
         }
     }
 
-    pub fn part_id(&self) -> Option<u64> {
+    pub fn part_idx(&self) -> Option<StatePartIndex> {
         match self {
-            Self::V1(response) => response.part.as_ref().map(|(part_id, _)| *part_id),
-            Self::V2(response) => response.part.as_ref().map(|(part_id, _)| *part_id),
-            Self::V3(response) => response.part.as_ref().map(|(part_id, _)| *part_id),
-            Self::V4(response) => response.part.as_ref().map(|(part_id, _)| *part_id),
+            Self::V1(response) => response.part.as_ref().map(|(part_idx, _)| *part_idx),
+            Self::V2(response) => response.part.as_ref().map(|(part_idx, _)| *part_idx),
+            Self::V3(response) => response.part.as_ref().map(|(part_idx, _)| *part_idx),
+            Self::V4(response) => response.part.as_ref().map(|(part_idx, _)| *part_idx),
+            Self::V5(response) => response.part.as_ref().map(|(part_idx, _)| *part_idx),
         }
     }
 
-    pub fn take_part(self) -> Option<(u64, StatePart)> {
+    pub fn take_part(self) -> Option<(StatePartIndex, StatePart)> {
         match self {
             Self::V1(response) => {
-                response.part.map(|(idx, part)| (idx, StatePart::V0(StatePartV0(part))))
+                response.part.map(|(part_idx, part)| (part_idx, StatePart::V0(StatePartV0(part))))
             }
             Self::V2(response) => {
-                response.part.map(|(idx, part)| (idx, StatePart::V0(StatePartV0(part))))
+                response.part.map(|(part_idx, part)| (part_idx, StatePart::V0(StatePartV0(part))))
             }
             Self::V3(response) => {
-                response.part.map(|(idx, part)| (idx, StatePart::V0(StatePartV0(part))))
+                response.part.map(|(part_idx, part)| (part_idx, StatePart::V0(StatePartV0(part))))
             }
             Self::V4(response) => response.part,
+            Self::V5(response) => response.part,
         }
     }
 
@@ -362,6 +411,7 @@ impl ShardStateSyncResponse {
             Self::V2(response) => response.part.as_ref().map(|(_, part)| part.len()),
             Self::V3(response) => response.part.as_ref().map(|(_, part)| part.len()),
             Self::V4(response) => response.part.as_ref().map(|(_, part)| part.payload_length()),
+            Self::V5(response) => response.part.as_ref().map(|(_, part)| part.payload_length()),
         }
     }
 }

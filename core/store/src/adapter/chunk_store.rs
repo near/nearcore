@@ -1,20 +1,21 @@
-use std::collections::HashSet;
-use std::io;
-use std::sync::Arc;
-
+use super::{StoreAdapter, StoreUpdateAdapter, StoreUpdateHolder};
+use crate::{DBCol, Store, StoreUpdate};
 use near_chain_primitives::Error;
 use near_primitives::chunk_apply_stats::ChunkApplyStats;
 use near_primitives::errors::ChunkAccessError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::{ShardUId, get_block_shard_uid};
 use near_primitives::sharding::{ChunkHash, EncodedShardChunk, PartialEncodedChunk, ShardChunk};
+use near_primitives::spice::state_witness::SpiceChunkStateWitness;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{BlockHeight, ShardId};
-use near_primitives::utils::{get_block_shard_id, index_to_bytes};
-
-use crate::{DBCol, Store};
-
-use super::StoreAdapter;
+use near_primitives::utils::{
+    get_block_shard_id, get_contract_accesses_key, get_spice_invalid_chunk_key, get_witnesses_key,
+    index_to_bytes,
+};
+use std::collections::HashSet;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct ChunkStoreAdapter {
@@ -32,24 +33,27 @@ impl ChunkStoreAdapter {
         Self { store }
     }
 
+    pub fn store_update(&self) -> ChunkStoreUpdateAdapter<'static> {
+        ChunkStoreUpdateAdapter {
+            store_update: StoreUpdateHolder::Owned(self.store.store_update()),
+        }
+    }
+
     pub fn get_partial_chunk(
         &self,
         chunk_hash: &ChunkHash,
     ) -> Result<Arc<PartialEncodedChunk>, ChunkAccessError> {
         self.store
             .caching_get_ser(DBCol::PartialChunks, chunk_hash.as_ref())
-            .expect("Borsh should not have failed here")
             .ok_or_else(|| ChunkAccessError::ChunkMissing(chunk_hash.clone()))
     }
 
     pub fn get_chunk(&self, chunk_hash: &ChunkHash) -> Result<ShardChunk, ChunkAccessError> {
         self.store
             .get_ser(DBCol::Chunks, chunk_hash.as_ref())
-            .expect("Borsh should not have failed here")
             .ok_or_else(|| ChunkAccessError::ChunkMissing(chunk_hash.clone()))
     }
 
-    /// Does this partial chunk exist?
     pub fn partial_chunk_exists(&self, h: &ChunkHash) -> bool {
         self.store.exists(DBCol::PartialChunks, h.as_ref())
     }
@@ -59,23 +63,21 @@ impl ChunkStoreAdapter {
         self.store.exists(DBCol::Chunks, h.as_ref())
     }
 
-    /// Returns a HashSet of Chunk Hashes for current Height
-    pub fn get_all_chunk_hashes_by_height(
-        &self,
-        height: BlockHeight,
-    ) -> Result<HashSet<ChunkHash>, Error> {
-        Ok(self
-            .store
-            .get_ser(DBCol::ChunkHashesByHeight, &index_to_bytes(height))?
-            .unwrap_or_default())
+    pub fn get_all_chunk_hashes_by_height(&self, height: BlockHeight) -> HashSet<ChunkHash> {
+        self.store.get_ser(DBCol::ChunkHashesByHeight, &index_to_bytes(height)).unwrap_or_default()
     }
 
     /// Returns encoded chunk if it's invalid otherwise None.
     pub fn is_invalid_chunk(
         &self,
+        height_created: BlockHeight,
         chunk_hash: &ChunkHash,
-    ) -> Result<Option<Arc<EncodedShardChunk>>, Error> {
-        self.store.get_ser(DBCol::InvalidChunks, chunk_hash.as_ref()).map_err(|err| err.into())
+    ) -> Option<Arc<EncodedShardChunk>> {
+        if !cfg!(feature = "protocol_feature_spice") {
+            return None;
+        }
+        let key = get_spice_invalid_chunk_key(height_created, chunk_hash);
+        self.store.get_ser(DBCol::spice_invalid_chunks(), &key)
     }
 
     /// Information from applying chunk.
@@ -95,20 +97,110 @@ impl ChunkStoreAdapter {
         &self,
         block_hash: &CryptoHash,
         shard_id: &ShardId,
-    ) -> Result<Option<ChunkApplyStats>, Error> {
-        self.store
-            .get_ser(DBCol::ChunkApplyStats, &get_block_shard_id(block_hash, *shard_id))
-            .map_err(|e| e.into())
+    ) -> Option<ChunkApplyStats> {
+        self.store.get_ser(DBCol::ChunkApplyStats, &get_block_shard_id(block_hash, *shard_id))
+    }
+
+    pub fn get_witness(
+        &self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+    ) -> Option<SpiceChunkStateWitness> {
+        let key = get_witnesses_key(block_hash, shard_id);
+        self.store.get_ser(DBCol::witnesses(), &key)
+    }
+
+    pub fn get_contract_accesses(
+        &self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+    ) -> Option<HashSet<CodeHash>> {
+        let key = get_contract_accesses_key(block_hash, shard_id);
+        let accesses: Arc<Vec<CodeHash>> =
+            self.store.caching_get_ser(DBCol::contract_accesses(), &key)?;
+        Some(accesses.iter().cloned().collect())
     }
 }
 
-fn option_to_not_found<T, F>(res: io::Result<Option<T>>, field_name: F) -> Result<T, Error>
+pub struct ChunkStoreUpdateAdapter<'a> {
+    store_update: StoreUpdateHolder<'a>,
+}
+
+impl Into<StoreUpdate> for ChunkStoreUpdateAdapter<'static> {
+    fn into(self) -> StoreUpdate {
+        self.store_update.into()
+    }
+}
+
+impl ChunkStoreUpdateAdapter<'static> {
+    pub fn commit(self) {
+        let store_update: StoreUpdate = self.into();
+        store_update.commit();
+    }
+}
+
+impl<'a> StoreUpdateAdapter for ChunkStoreUpdateAdapter<'a> {
+    fn store_update(&mut self) -> &mut StoreUpdate {
+        &mut self.store_update
+    }
+}
+
+impl<'a> ChunkStoreUpdateAdapter<'a> {
+    pub fn new(store_update: &'a mut StoreUpdate) -> Self {
+        Self { store_update: StoreUpdateHolder::Reference(store_update) }
+    }
+
+    pub fn set_chunk_extra(
+        &mut self,
+        block_hash: &CryptoHash,
+        shard_uid: &ShardUId,
+        chunk_extra: &ChunkExtra,
+    ) {
+        self.store_update.set_ser(
+            DBCol::ChunkExtra,
+            &get_block_shard_uid(block_hash, shard_uid),
+            chunk_extra,
+        );
+    }
+
+    pub fn set_chunk_apply_stats(
+        &mut self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+        stats: &ChunkApplyStats,
+    ) {
+        self.store_update.set_ser(
+            DBCol::ChunkApplyStats,
+            &get_block_shard_id(block_hash, shard_id),
+            stats,
+        );
+    }
+
+    pub fn set_witness(
+        &mut self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+        witness: &SpiceChunkStateWitness,
+    ) {
+        let key = get_witnesses_key(block_hash, shard_id);
+        self.store_update.set_ser(DBCol::witnesses(), &key, witness);
+    }
+
+    pub fn set_contract_accesses(
+        &mut self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+        contract_accesses: &HashSet<CodeHash>,
+    ) {
+        let key = get_contract_accesses_key(block_hash, shard_id);
+        let value: Vec<CodeHash> = contract_accesses.iter().cloned().collect();
+        self.store_update.set_ser(DBCol::contract_accesses(), &key, &value);
+    }
+}
+
+fn option_to_not_found<T, F>(res: Option<T>, field_name: F) -> Result<T, Error>
 where
     F: std::string::ToString,
 {
-    match res {
-        Ok(Some(o)) => Ok(o),
-        Ok(None) => Err(Error::DBNotFoundErr(field_name.to_string())),
-        Err(e) => Err(e.into()),
-    }
+    res.ok_or_else(|| Error::DBNotFoundErr(field_name.to_string()))
 }

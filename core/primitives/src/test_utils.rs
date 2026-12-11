@@ -3,9 +3,12 @@ use crate::action::{
     DeployGlobalContractAction, DeterministicStateInitAction, GlobalContractDeployMode,
     GlobalContractIdentifier, UseGlobalContractAction,
 };
+use crate::bandwidth_scheduler::BandwidthRequests;
 use crate::block::Block;
 use crate::block_body::{BlockBody, ChunkEndorsementSignatures};
 use crate::block_header::BlockHeader;
+use crate::challenge::Challenge;
+use crate::congestion_info::CongestionInfo;
 use crate::errors::EpochError;
 use crate::hash::CryptoHash;
 use crate::shard_layout::ShardLayout;
@@ -13,15 +16,17 @@ use crate::sharding::{ShardChunkHeader, ShardChunkHeaderV3};
 use crate::stateless_validation::chunk_endorsements_bitmap::ChunkEndorsementsBitmap;
 use crate::transaction::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction,
-    DeployContractAction, FunctionCallAction, SignedTransaction, StakeAction, Transaction,
+    DeployContractAction, NonceMode, SignedTransaction, StakeAction, Transaction, TransactionNonce,
     TransactionV0, TransactionV1, TransferAction,
 };
 #[cfg(feature = "clock")]
-use crate::types::chunk_extra::ChunkExtra;
+use crate::types::SpiceChunkEndorsementStats;
 use crate::types::validator_stake::ValidatorStake;
-use crate::types::{AccountId, Balance, EpochId, EpochInfoProvider, Gas, Nonce};
-#[cfg(feature = "clock")]
-use crate::types::{BlockExecutionResults, ChunkExecutionResult, StateRoot};
+use crate::types::{
+    AccountId, Balance, EpochId, EpochInfoProvider, Gas, Nonce, NumBlocks, ShardId,
+};
+use crate::universal_state_init::UniversalStateInit;
+use crate::utils::derive_universal_account_id;
 use crate::validator_signer::ValidatorSigner;
 use crate::views::{ExecutionStatusView, FinalExecutionOutcomeView, FinalExecutionStatus};
 use itertools::Itertools;
@@ -34,6 +39,22 @@ use near_primitives_core::version::{PROTOCOL_VERSION, ProtocolFeature};
 use std::collections::HashMap;
 #[cfg(feature = "clock")]
 use std::sync::Arc;
+
+impl UniversalStateInit {
+    /// The `0u` account ID this state init derives to once serialized with
+    /// [`UniversalStateInit::to_raw`].
+    ///
+    /// Test-only, because it derives from a re-serialization. That is sound only
+    /// when you are the one minting the bytes, as a test is. Production code is
+    /// handed a [`RawStateInit`](crate::universal_state_init::RawStateInit) and
+    /// must derive from those bytes with
+    /// [`derive_universal_account_id`](crate::utils::derive_universal_account_id):
+    /// re-serializing a decoded value yields a different ID whenever the producer
+    /// wrote something other than what `to_raw` would have.
+    pub fn derive_account_id(&self) -> AccountId {
+        derive_universal_account_id(&self.to_raw())
+    }
+}
 
 pub fn account_new(amount: Balance, code_hash: CryptoHash) -> Account {
     Account::new(
@@ -68,16 +89,15 @@ impl Transaction {
         receiver_id: AccountId,
         nonce: Nonce,
         block_hash: CryptoHash,
-        priority_fee: u64,
     ) -> Self {
         Transaction::V1(TransactionV1 {
             signer_id,
             public_key,
-            nonce,
+            nonce: TransactionNonce::from_nonce(nonce),
             receiver_id,
             block_hash,
             actions: vec![],
-            priority_fee,
+            nonce_mode: NonceMode::Monotonic,
         })
     }
 
@@ -91,7 +111,10 @@ impl Transaction {
     pub fn nonce_mut(&mut self) -> &mut Nonce {
         match self {
             Transaction::V0(tx) => &mut tx.nonce,
-            Transaction::V1(tx) => &mut tx.nonce,
+            Transaction::V1(tx) => match &mut tx.nonce {
+                TransactionNonce::Nonce { nonce } => nonce,
+                TransactionNonce::GasKeyNonce { nonce_index: _, nonce } => nonce,
+            },
         }
     }
 
@@ -117,12 +140,12 @@ impl Transaction {
         gas: Gas,
         deposit: Balance,
     ) -> Self {
-        self.actions_mut().push(Action::FunctionCall(Box::new(FunctionCallAction {
+        self.actions_mut().push(Action::function_call_with_deposit(
             method_name,
             args,
             gas,
             deposit,
-        })));
+        ));
         self
     }
 
@@ -162,7 +185,6 @@ impl SignedTransaction {
         signer: &Signer,
         actions: Vec<Action>,
         block_hash: CryptoHash,
-        _priority_fee: u64,
     ) -> Self {
         Transaction::V0(TransactionV0 {
             nonce,
@@ -175,15 +197,13 @@ impl SignedTransaction {
         .sign(signer)
     }
 
-    /// Explicitly create v1 transaction to test in cases where errors are expected.
     pub fn from_actions_v1(
-        nonce: Nonce,
+        nonce: TransactionNonce,
         signer_id: AccountId,
         receiver_id: AccountId,
         signer: &Signer,
         actions: Vec<Action>,
         block_hash: CryptoHash,
-        priority_fee: u64,
     ) -> Self {
         Transaction::V1(TransactionV1 {
             nonce,
@@ -192,7 +212,27 @@ impl SignedTransaction {
             receiver_id,
             block_hash,
             actions,
-            priority_fee,
+            nonce_mode: NonceMode::Monotonic,
+        })
+        .sign(signer)
+    }
+
+    pub fn from_actions_v1_strict(
+        nonce: TransactionNonce,
+        signer_id: AccountId,
+        receiver_id: AccountId,
+        signer: &Signer,
+        actions: Vec<Action>,
+        block_hash: CryptoHash,
+    ) -> Self {
+        Transaction::V1(TransactionV1 {
+            nonce,
+            signer_id,
+            public_key: signer.public_key(),
+            receiver_id,
+            block_hash,
+            actions,
+            nonce_mode: NonceMode::Strict,
         })
         .sign(signer)
     }
@@ -212,7 +252,24 @@ impl SignedTransaction {
             signer,
             vec![Action::Transfer(TransferAction { deposit })],
             block_hash,
-            0,
+        )
+    }
+
+    pub fn send_money_v1(
+        nonce: TransactionNonce,
+        signer_id: AccountId,
+        receiver_id: AccountId,
+        signer: &Signer,
+        deposit: Balance,
+        block_hash: CryptoHash,
+    ) -> Self {
+        Self::from_actions_v1(
+            nonce,
+            signer_id,
+            receiver_id,
+            signer,
+            vec![Action::Transfer(TransferAction { deposit })],
+            block_hash,
         )
     }
 
@@ -231,7 +288,6 @@ impl SignedTransaction {
             signer,
             vec![Action::Stake(Box::new(StakeAction { stake, public_key }))],
             block_hash,
-            0,
         )
     }
 
@@ -258,7 +314,6 @@ impl SignedTransaction {
                 Action::Transfer(TransferAction { deposit: amount }),
             ],
             block_hash,
-            0,
         )
     }
 
@@ -278,7 +333,6 @@ impl SignedTransaction {
             signer,
             vec![Action::DeployContract(DeployContractAction { code })],
             block_hash,
-            0,
         )
     }
 
@@ -302,7 +356,6 @@ impl SignedTransaction {
                 deploy_mode,
             })],
             block_hash,
-            0,
         )
     }
 
@@ -324,7 +377,6 @@ impl SignedTransaction {
                 contract_identifier,
             }))],
             block_hash,
-            0,
         )
     }
 
@@ -353,7 +405,6 @@ impl SignedTransaction {
                 Action::DeployContract(DeployContractAction { code }),
             ],
             block_hash,
-            0,
         )
     }
 
@@ -373,14 +424,8 @@ impl SignedTransaction {
             signer_id,
             receiver_id,
             signer,
-            vec![Action::FunctionCall(Box::new(FunctionCallAction {
-                args,
-                method_name,
-                gas,
-                deposit,
-            }))],
+            vec![Action::function_call_with_deposit(method_name, args, gas, deposit)],
             block_hash,
-            0,
         )
     }
 
@@ -399,7 +444,6 @@ impl SignedTransaction {
             signer,
             vec![Action::DeleteAccount(DeleteAccountAction { beneficiary_id })],
             block_hash,
-            0,
         )
     }
 
@@ -411,7 +455,6 @@ impl SignedTransaction {
             &EmptySigner::new().into(),
             vec![],
             block_hash,
-            0,
         )
     }
 
@@ -430,7 +473,6 @@ impl SignedTransaction {
             signer,
             vec![Action::AddKey(Box::new(AddKeyAction { public_key, access_key }))],
             block_hash,
-            0,
         )
     }
 
@@ -453,7 +495,6 @@ impl SignedTransaction {
                 deposit,
             }))],
             block_hash,
-            0,
         )
     }
 }
@@ -474,6 +515,15 @@ impl BlockHeader {
                 header.inner_rest.latest_protocol_version = latest_protocol_version;
             }
             BlockHeader::BlockHeaderV5(header) => {
+                header.inner_rest.latest_protocol_version = latest_protocol_version;
+            }
+            BlockHeader::BlockHeaderV6(header) => {
+                header.inner_rest.latest_protocol_version = latest_protocol_version;
+            }
+            BlockHeader::BlockHeaderV7(header) => {
+                header.inner_rest.latest_protocol_version = latest_protocol_version;
+            }
+            BlockHeader::BlockHeaderV8(header) => {
                 header.inner_rest.latest_protocol_version = latest_protocol_version;
             }
         }
@@ -507,6 +557,18 @@ impl BlockHeader {
                 header.hash = hash;
                 header.signature = signature;
             }
+            BlockHeader::BlockHeaderV6(header) => {
+                header.hash = hash;
+                header.signature = signature;
+            }
+            BlockHeader::BlockHeaderV7(header) => {
+                header.hash = hash;
+                header.signature = signature;
+            }
+            BlockHeader::BlockHeaderV8(header) => {
+                header.hash = hash;
+                header.signature = signature;
+            }
         }
     }
 
@@ -519,6 +581,9 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.init(),
             BlockHeader::BlockHeaderV5(header) => header.init(),
+            BlockHeader::BlockHeaderV6(header) => header.init(),
+            BlockHeader::BlockHeaderV7(header) => header.init(),
+            BlockHeader::BlockHeaderV8(header) => header.init(),
         }
     }
 
@@ -531,6 +596,9 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.prev_hash = value,
             BlockHeader::BlockHeaderV5(header) => header.prev_hash = value,
+            BlockHeader::BlockHeaderV6(header) => header.prev_hash = value,
+            BlockHeader::BlockHeaderV7(header) => header.prev_hash = value,
+            BlockHeader::BlockHeaderV8(header) => header.prev_hash = value,
         }
     }
 
@@ -543,6 +611,24 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.inner_lite.height = value,
             BlockHeader::BlockHeaderV5(header) => header.inner_lite.height = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_lite.height = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_lite.height = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_lite.height = value,
+        }
+    }
+
+    pub fn set_prev_height(&mut self, value: BlockHeight) {
+        match self {
+            BlockHeader::BlockHeaderV1(_)
+            | BlockHeader::BlockHeaderV2(_)
+            | BlockHeader::BlockHeaderV3(_) => {
+                unreachable!("old header should not appear in tests")
+            }
+            BlockHeader::BlockHeaderV4(header) => header.inner_rest.prev_height = value,
+            BlockHeader::BlockHeaderV5(header) => header.inner_rest.prev_height = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.prev_height = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.prev_height = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.prev_height = value,
         }
     }
 
@@ -555,6 +641,16 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.inner_lite.epoch_id = value,
             BlockHeader::BlockHeaderV5(header) => header.inner_lite.epoch_id = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_lite.epoch_id = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_lite.epoch_id = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_lite.epoch_id = value,
+        }
+    }
+
+    pub fn set_chunk_execution_root(&mut self, value: CryptoHash) {
+        match self {
+            BlockHeader::BlockHeaderV8(header) => header.inner_lite.chunk_execution_root = value,
+            _ => unreachable!("chunk_execution_root only exists on spice headers (V8)"),
         }
     }
 
@@ -567,6 +663,9 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.inner_lite.prev_state_root = value,
             BlockHeader::BlockHeaderV5(header) => header.inner_lite.prev_state_root = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_lite.prev_state_root = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_lite.prev_state_root = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_lite.prev_state_root = value,
         }
     }
 
@@ -583,6 +682,15 @@ impl BlockHeader {
             BlockHeader::BlockHeaderV5(header) => {
                 header.inner_rest.prev_chunk_outgoing_receipts_root = value
             }
+            BlockHeader::BlockHeaderV6(header) => {
+                header.inner_rest.prev_chunk_outgoing_receipts_root = value
+            }
+            BlockHeader::BlockHeaderV7(header) => {
+                header.inner_rest.prev_chunk_outgoing_receipts_root = value
+            }
+            BlockHeader::BlockHeaderV8(header) => {
+                header.inner_rest.prev_chunk_outgoing_receipts_root = value
+            }
         }
     }
 
@@ -595,6 +703,24 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.inner_rest.chunk_headers_root = value,
             BlockHeader::BlockHeaderV5(header) => header.inner_rest.chunk_headers_root = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.chunk_headers_root = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.chunk_headers_root = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.chunk_headers_root = value,
+        }
+    }
+
+    pub fn set_random_value(&mut self, value: CryptoHash) {
+        match self {
+            BlockHeader::BlockHeaderV1(_)
+            | BlockHeader::BlockHeaderV2(_)
+            | BlockHeader::BlockHeaderV3(_) => {
+                unreachable!("old header should not appear in tests")
+            }
+            BlockHeader::BlockHeaderV4(header) => header.inner_rest.random_value = value,
+            BlockHeader::BlockHeaderV5(header) => header.inner_rest.random_value = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.random_value = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.random_value = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.random_value = value,
         }
     }
 
@@ -607,6 +733,9 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.inner_rest.chunk_tx_root = value,
             BlockHeader::BlockHeaderV5(header) => header.inner_rest.chunk_tx_root = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.chunk_tx_root = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.chunk_tx_root = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.chunk_tx_root = value,
         }
     }
 
@@ -619,6 +748,54 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.inner_rest.chunk_mask = value,
             BlockHeader::BlockHeaderV5(header) => header.inner_rest.chunk_mask = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.chunk_mask = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.chunk_mask = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.chunk_mask = value,
+        }
+    }
+
+    pub fn set_last_final_block(&mut self, value: CryptoHash) {
+        match self {
+            BlockHeader::BlockHeaderV1(_)
+            | BlockHeader::BlockHeaderV2(_)
+            | BlockHeader::BlockHeaderV3(_) => {
+                unreachable!("old header should not appear in tests")
+            }
+            BlockHeader::BlockHeaderV4(header) => header.inner_rest.last_final_block = value,
+            BlockHeader::BlockHeaderV5(header) => header.inner_rest.last_final_block = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.last_final_block = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.last_final_block = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.last_final_block = value,
+        }
+    }
+
+    pub fn set_block_ordinal(&mut self, value: NumBlocks) {
+        match self {
+            BlockHeader::BlockHeaderV1(_)
+            | BlockHeader::BlockHeaderV2(_)
+            | BlockHeader::BlockHeaderV3(_) => {
+                unreachable!("old header should not appear in tests")
+            }
+            BlockHeader::BlockHeaderV4(header) => header.inner_rest.block_ordinal = value,
+            BlockHeader::BlockHeaderV5(header) => header.inner_rest.block_ordinal = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.block_ordinal = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.block_ordinal = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.block_ordinal = value,
+        }
+    }
+
+    pub fn set_epoch_sync_data_hash(&mut self, value: Option<CryptoHash>) {
+        match self {
+            BlockHeader::BlockHeaderV1(_)
+            | BlockHeader::BlockHeaderV2(_)
+            | BlockHeader::BlockHeaderV3(_) => {
+                unreachable!("old header should not appear in tests")
+            }
+            BlockHeader::BlockHeaderV4(header) => header.inner_rest.epoch_sync_data_hash = value,
+            BlockHeader::BlockHeaderV5(header) => header.inner_rest.epoch_sync_data_hash = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.epoch_sync_data_hash = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.epoch_sync_data_hash = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.epoch_sync_data_hash = value,
         }
     }
 
@@ -633,6 +810,24 @@ impl BlockHeader {
                 // BlockHeaderV4 can appear in tests but setting chunk endorsements will be no-op.
             }
             BlockHeader::BlockHeaderV5(header) => header.inner_rest.chunk_endorsements = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.chunk_endorsements = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.chunk_endorsements = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.chunk_endorsements = value,
+        }
+    }
+
+    pub fn set_shard_split(&mut self, value: Option<(ShardId, AccountId)>) {
+        match self {
+            BlockHeader::BlockHeaderV1(_)
+            | BlockHeader::BlockHeaderV2(_)
+            | BlockHeader::BlockHeaderV3(_)
+            | BlockHeader::BlockHeaderV4(_)
+            | BlockHeader::BlockHeaderV5(_) => {
+                unreachable!("shard_split is only available in BlockHeaderV6")
+            }
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.shard_split = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.shard_split = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.shard_split = value,
         }
     }
 
@@ -645,6 +840,9 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.inner_lite.prev_outcome_root = value,
             BlockHeader::BlockHeaderV5(header) => header.inner_lite.prev_outcome_root = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_lite.prev_outcome_root = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_lite.prev_outcome_root = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_lite.prev_outcome_root = value,
         }
     }
 
@@ -657,6 +855,9 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.inner_lite.timestamp = value,
             BlockHeader::BlockHeaderV5(header) => header.inner_lite.timestamp = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_lite.timestamp = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_lite.timestamp = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_lite.timestamp = value,
         }
     }
 
@@ -673,6 +874,15 @@ impl BlockHeader {
             BlockHeader::BlockHeaderV5(header) => {
                 header.inner_rest.prev_validator_proposals = value
             }
+            BlockHeader::BlockHeaderV6(header) => {
+                header.inner_rest.prev_validator_proposals = value
+            }
+            BlockHeader::BlockHeaderV7(header) => {
+                header.inner_rest.prev_validator_proposals = value
+            }
+            BlockHeader::BlockHeaderV8(header) => {
+                header.inner_rest.prev_validator_proposals = value
+            }
         }
     }
 
@@ -685,6 +895,9 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.inner_rest.next_gas_price = value,
             BlockHeader::BlockHeaderV5(header) => header.inner_rest.next_gas_price = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.next_gas_price = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.next_gas_price = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.next_gas_price = value,
         }
     }
 
@@ -697,6 +910,9 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.inner_lite.block_merkle_root = value,
             BlockHeader::BlockHeaderV5(header) => header.inner_lite.block_merkle_root = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_lite.block_merkle_root = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_lite.block_merkle_root = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_lite.block_merkle_root = value,
         }
     }
 
@@ -709,6 +925,9 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.inner_rest.approvals = value,
             BlockHeader::BlockHeaderV5(header) => header.inner_rest.approvals = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.approvals = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.approvals = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.approvals = value,
         }
     }
 
@@ -721,6 +940,9 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.inner_rest.block_body_hash = value,
             BlockHeader::BlockHeaderV5(header) => header.inner_rest.block_body_hash = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.block_body_hash = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.block_body_hash = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.block_body_hash = value,
         }
     }
 
@@ -733,6 +955,9 @@ impl BlockHeader {
             }
             BlockHeader::BlockHeaderV4(header) => header.signature = value,
             BlockHeader::BlockHeaderV5(header) => header.signature = value,
+            BlockHeader::BlockHeaderV6(header) => header.signature = value,
+            BlockHeader::BlockHeaderV7(header) => header.signature = value,
+            BlockHeader::BlockHeaderV8(header) => header.signature = value,
         }
     }
 }
@@ -773,6 +998,15 @@ impl BlockBody {
         }
     }
 
+    fn set_challenges(&mut self, challenges: Vec<Challenge>) {
+        #[allow(deprecated)]
+        match self {
+            BlockBody::V1(body) => body.challenges = challenges,
+            BlockBody::V2(body) => body.challenges = challenges,
+            BlockBody::V3(_) => unreachable!("spice body has no challenges"),
+        }
+    }
+
     fn set_chunk_endorsements(&mut self, chunk_endorsements: Vec<ChunkEndorsementSignatures>) {
         match self {
             BlockBody::V1(_) => unreachable!("old body should not appear in tests"),
@@ -801,12 +1035,20 @@ pub struct TestBlockBuilder {
     next_bp_hash: CryptoHash,
     approvals: Vec<Option<Box<near_crypto::Signature>>>,
     max_gas_price: Balance,
+    minted_amount: Balance,
     block_merkle_root: CryptoHash,
     chunks: Vec<ShardChunkHeader>,
     chunk_endorsements: Vec<ChunkEndorsementSignatures>,
+    epoch_sync_data_hash: Option<CryptoHash>,
+    timestamp_nanos: Option<u64>,
+    /// Decides whether a spice block is created; defaults to `PROTOCOL_VERSION`.
+    protocol_version: ProtocolVersion,
     // TODO(spice): Once spice is released remove Option.
-    /// Iff `Some` spice block will be created.
-    spice_core_statements: Option<Vec<crate::block_body::SpiceCoreStatement>>,
+    /// Overrides the empty default; only used for a spice block.
+    spice_core_statements: Option<crate::block_body::SpiceCoreStatements>,
+    newly_certified_block_execution_results: Vec<crate::types::BlockExecutionResults>,
+    prev_last_certified_block_epoch_id: Option<EpochId>,
+    spice_chunk_endorsement_stats: Vec<SpiceChunkEndorsementStats>,
 }
 
 #[cfg(feature = "clock")]
@@ -834,15 +1076,18 @@ impl TestBlockBuilder {
             next_bp_hash: *prev_header.next_bp_hash(),
             approvals: vec![],
             max_gas_price: Balance::ZERO,
+            minted_amount: Balance::ZERO,
             block_merkle_root: tree.root(),
             chunks: prev_chunks,
             chunk_endorsements: vec![vec![]; chunks_len],
+            epoch_sync_data_hash: None,
+            timestamp_nanos: None,
+            protocol_version: PROTOCOL_VERSION,
+            spice_core_statements: None,
+            newly_certified_block_execution_results: vec![],
+            prev_last_certified_block_epoch_id: None,
+            spice_chunk_endorsement_stats: Vec::new(),
             prev_header,
-            spice_core_statements: if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-                Some(vec![])
-            } else {
-                None
-            },
         }
     }
 
@@ -908,13 +1153,25 @@ impl TestBlockBuilder {
         self
     }
 
-    pub fn chunks(mut self, chunks: Vec<ShardChunkHeader>) -> Self {
-        self.chunks = chunks;
+    pub fn block_merkle_root(mut self, block_merkle_root: CryptoHash) -> Self {
+        self.block_merkle_root = block_merkle_root;
         self
     }
 
-    pub fn non_spice_block(mut self) -> Self {
-        self.spice_core_statements = None;
+    /// Sets the `epoch_sync_data_hash`, which must be `Some` for epoch-start blocks.
+    /// Compute it with `EpochManagerAdapter::compute_epoch_sync_data_hash(prev_hash)`.
+    pub fn epoch_sync_data_hash(mut self, epoch_sync_data_hash: Option<CryptoHash>) -> Self {
+        self.epoch_sync_data_hash = epoch_sync_data_hash;
+        self
+    }
+
+    pub fn minted_amount(mut self, minted_amount: Balance) -> Self {
+        self.minted_amount = minted_amount;
+        self
+    }
+
+    pub fn chunks(mut self, chunks: impl IntoIterator<Item = ShardChunkHeader>) -> Self {
+        self.chunks = chunks.into_iter().collect();
         self
     }
 
@@ -922,7 +1179,31 @@ impl TestBlockBuilder {
         mut self,
         spice_core_statements: Vec<crate::block_body::SpiceCoreStatement>,
     ) -> Self {
-        self.spice_core_statements = Some(spice_core_statements);
+        self.spice_core_statements =
+            Some(crate::block_body::SpiceCoreStatements::new(spice_core_statements));
+        self
+    }
+
+    pub fn protocol_version(mut self, protocol_version: ProtocolVersion) -> Self {
+        self.protocol_version = protocol_version;
+        self
+    }
+
+    pub fn newly_certified_block_execution_results(
+        mut self,
+        results: Vec<crate::types::BlockExecutionResults>,
+    ) -> Self {
+        self.newly_certified_block_execution_results = results;
+        self
+    }
+
+    pub fn prev_last_certified_block_epoch_id(mut self, epoch_id: EpochId) -> Self {
+        self.prev_last_certified_block_epoch_id = Some(epoch_id);
+        self
+    }
+
+    pub fn spice_chunk_endorsement_stats(mut self, stats: Vec<SpiceChunkEndorsementStats>) -> Self {
+        self.spice_chunk_endorsement_stats = stats;
         self
     }
 
@@ -934,24 +1215,44 @@ impl TestBlockBuilder {
         self
     }
 
+    /// Override the produced block's timestamp and resign the header.
+    pub fn timestamp_nanos(mut self, timestamp_nanos: u64) -> Self {
+        self.timestamp_nanos = Some(timestamp_nanos);
+        self
+    }
+
     pub fn build(self) -> Arc<Block> {
+        Arc::new(self.build_owned())
+    }
+
+    pub fn build_owned(self) -> Block {
         tracing::debug!(target: "test", height=self.height, ?self.epoch_id, "produce block");
-        let last_certified_block_execution_results = BlockExecutionResults(
-            self.chunks
-                .iter()
-                .map(|chunk| {
-                    (
-                        chunk.shard_id(),
-                        Arc::new(ChunkExecutionResult {
-                            chunk_extra: ChunkExtra::new_with_only_state_root(&StateRoot::new()),
-                            outgoing_receipts_root: CryptoHash::default(),
-                        }),
-                    )
-                })
-                .collect(),
-        );
-        Arc::new(Block::produce(
-            PROTOCOL_VERSION,
+        let spice_info = if ProtocolFeature::Spice.enabled(self.protocol_version) {
+            Some(crate::block::SpiceNewBlockProductionInfo {
+                core_statements: self
+                    .spice_core_statements
+                    .unwrap_or_else(|| crate::block_body::SpiceCoreStatements::new(vec![])),
+                newly_certified_block_execution_results: self
+                    .newly_certified_block_execution_results,
+                prev_last_certified_block_epoch_id: self
+                    .prev_last_certified_block_epoch_id
+                    .unwrap_or_else(|| *self.prev_header.epoch_id()),
+                spice_chunk_endorsement_stats: self.spice_chunk_endorsement_stats,
+            })
+        } else {
+            assert!(
+                self.spice_core_statements.is_none()
+                    && self.newly_certified_block_execution_results.is_empty()
+                    && self.prev_last_certified_block_epoch_id.is_none()
+                    && self.spice_chunk_endorsement_stats.is_empty(),
+                "spice fields set on a block pinned to pre-spice protocol version {}",
+                self.protocol_version,
+            );
+            None
+        };
+        let mut block = Block::produce(
+            self.protocol_version,
+            self.protocol_version,
             &self.prev_header,
             self.height,
             self.prev_header.block_ordinal() + 1,
@@ -959,25 +1260,26 @@ impl TestBlockBuilder {
             self.chunk_endorsements,
             self.epoch_id,
             self.next_epoch_id,
-            None,
+            self.epoch_sync_data_hash,
             self.approvals,
             num_rational::Ratio::new(0, 1),
             Balance::ZERO,
             self.max_gas_price,
-            Some(Balance::ZERO),
+            Some(self.minted_amount),
             self.signer.as_ref(),
             self.next_bp_hash,
             self.block_merkle_root,
             self.clock,
             None,
             None,
-            self.spice_core_statements.map(|core_statements| {
-                crate::block::SpiceNewBlockProductionInfo {
-                    core_statements,
-                    last_certified_block_execution_results,
-                }
-            }),
-        ))
+            None,
+            spice_info,
+        );
+        if let Some(ts) = self.timestamp_nanos {
+            block.mut_header().set_timestamp(ts);
+            block.mut_header().resign(self.signer.as_ref());
+        }
+        block
     }
 }
 
@@ -1042,6 +1344,16 @@ impl Block {
                 body.body.set_vrf_value(vrf_value);
             }
         };
+    }
+
+    pub fn set_challenges(&mut self, challenges: Vec<Challenge>) {
+        #[allow(deprecated)]
+        match self {
+            Block::BlockV1(block) => block.challenges = challenges,
+            Block::BlockV2(block) => block.challenges = challenges,
+            Block::BlockV3(block) => block.body.challenges = challenges,
+            Block::BlockV4(block) => block.body.set_challenges(challenges),
+        }
     }
 
     pub fn set_chunk_endorsements(&mut self, chunk_endorsements: Vec<ChunkEndorsementSignatures>) {
@@ -1143,6 +1455,38 @@ pub fn create_test_signer(account_name: &str) -> ValidatorSigner {
         near_crypto::KeyType::ED25519,
         account_name,
     )
+}
+
+pub fn pre_spice_protocol_version() -> ProtocolVersion {
+    ProtocolFeature::Spice.protocol_version() - 1
+}
+
+/// Build a minimal `ShardChunkHeaderV3` for use in tests that only need
+/// an object with a valid signature, `prev_block_hash`, and `shard_id`
+/// (everything else is zeroed).
+pub fn test_chunk_header(
+    prev_block_hash: CryptoHash,
+    signer: &ValidatorSigner,
+) -> ShardChunkHeader {
+    ShardChunkHeader::V3(ShardChunkHeaderV3::new(
+        prev_block_hash,
+        CryptoHash::default(),
+        CryptoHash::default(),
+        CryptoHash::default(),
+        0,
+        1,
+        ShardId::new(0),
+        Gas::ZERO,
+        Gas::ZERO,
+        Balance::ZERO,
+        CryptoHash::default(),
+        CryptoHash::default(),
+        vec![],
+        CongestionInfo::default(),
+        BandwidthRequests::empty(),
+        None,
+        signer,
+    ))
 }
 
 /// Helper function that creates a new signer for a given account, that uses the account name as seed.

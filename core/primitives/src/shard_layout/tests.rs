@@ -1,14 +1,11 @@
-use crate::epoch_manager::EpochConfigStore;
+use super::{ShardsSplitMapV1, ShardsSplitMapV2};
 use crate::shard_layout::{ShardLayout, ShardUId};
 use itertools::Itertools;
-use near_primitives_core::types::ProtocolVersion;
 use near_primitives_core::types::{AccountId, ShardId};
 use rand::distributions::Alphanumeric;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::{BTreeMap, HashMap};
-
-use super::{ShardsSplitMapV1, ShardsSplitMapV2};
 
 fn new_shard_ids_vec(shard_ids: Vec<u64>) -> Vec<ShardId> {
     shard_ids.into_iter().map(Into::into).collect()
@@ -20,14 +17,6 @@ fn new_shards_split_map_v1(shards_split_map: Vec<Vec<u64>>) -> ShardsSplitMapV1 
 
 fn new_shards_split_map_v2(shards_split_map: BTreeMap<u64, Vec<u64>>) -> ShardsSplitMapV2 {
     shards_split_map.into_iter().map(|(k, v)| (k.into(), new_shard_ids_vec(v))).collect()
-}
-
-impl ShardLayout {
-    /// Constructor for tests that need a shard layout for a specific protocol version.
-    pub fn for_protocol_version(protocol_version: ProtocolVersion) -> Self {
-        let config_store = EpochConfigStore::for_chain_id("mainnet", None).unwrap();
-        config_store.get_config(protocol_version).static_shard_layout()
-    }
 }
 
 #[test]
@@ -249,6 +238,10 @@ fn to_shards_split_map<const N: usize>(
     xs.into_iter().map(to_shard_split).collect()
 }
 
+fn to_shard_uids<const N: usize>(ids: [u32; N]) -> Vec<ShardUId> {
+    ids.into_iter().map(|id| ShardUId::new(3, ShardId::new(id as u64))).collect()
+}
+
 #[test]
 fn derive_layout() {
     // [] -> ["test1"]
@@ -320,10 +313,6 @@ fn derive_layout() {
 
 #[test]
 fn derive_v3() {
-    fn to_shard_uids<const N: usize>(ids: [u32; N]) -> Vec<ShardUId> {
-        ids.into_iter().map(|id| ShardUId::new(3, ShardId::new(id as u64))).collect()
-    }
-
     // base layout: shards 1 & 2 split from 0 on account "test1"
     let base_layout = ShardLayout::v3(
         to_boundary_accounts(["test1.near"]),
@@ -334,7 +323,7 @@ fn derive_v3() {
 
     // derive layout: split shard 2 into 3 & 4 on account "test3"
     let boundary: AccountId = "test3.near".parse().unwrap();
-    let derived_layout = ShardLayout::derive_v3(&base_layout, boundary).unwrap();
+    let derived_layout = base_layout.derive_v3(boundary, || unreachable!()).unwrap();
 
     assert_eq!(derived_layout.shard_ids().collect_vec(), to_shard_ids([1, 3, 4]));
     assert_eq!(
@@ -368,10 +357,10 @@ fn derive_v3() {
     assert_eq!(derived_layout.ancestor_uids(ShardId::new(3)), Some(to_shard_uids([2, 0])));
     assert_eq!(derived_layout.ancestor_uids(ShardId::new(4)), Some(to_shard_uids([2, 0])));
 
-    // derive layout: split shard 3 into 5 & 6 on account  "test2"
+    // derive layout: split shard 3 into 5 & 6 on account "test2"
     let base_layout = derived_layout;
     let boundary: AccountId = "test2.near".parse().unwrap();
-    let derived_layout = ShardLayout::derive_v3(&base_layout, boundary).unwrap();
+    let derived_layout = base_layout.derive_v3(boundary, || unreachable!()).unwrap();
 
     assert_eq!(derived_layout.shard_ids().collect_vec(), to_shard_ids([1, 5, 6, 4]));
     assert_eq!(
@@ -411,6 +400,63 @@ fn derive_v3() {
     assert_eq!(derived_layout.ancestor_uids(ShardId::new(4)), Some(to_shard_uids([2, 0])));
     assert_eq!(derived_layout.ancestor_uids(ShardId::new(5)), Some(to_shard_uids([3, 2, 0])));
     assert_eq!(derived_layout.ancestor_uids(ShardId::new(6)), Some(to_shard_uids([3, 2, 0])));
+
+    assert_eq!(derived_layout.resolve_to_current_shard(ShardId::new(0)), Some(ShardId::new(1)));
+    assert_eq!(derived_layout.resolve_to_current_shard(ShardId::new(1)), Some(ShardId::new(1)));
+    assert_eq!(derived_layout.resolve_to_current_shard(ShardId::new(2)), Some(ShardId::new(5)));
+    assert_eq!(derived_layout.resolve_to_current_shard(ShardId::new(3)), Some(ShardId::new(5)));
+    assert_eq!(derived_layout.resolve_to_current_shard(ShardId::new(4)), Some(ShardId::new(4)));
+    assert_eq!(derived_layout.resolve_to_current_shard(ShardId::new(5)), Some(ShardId::new(5)));
+    assert_eq!(derived_layout.resolve_to_current_shard(ShardId::new(6)), Some(ShardId::new(6)));
+    assert_eq!(derived_layout.resolve_to_current_shard(ShardId::new(99)), None);
+}
+
+#[test]
+fn derive_v3_from_history() {
+    let layout0 = ShardLayout::v2(vec![], vec![ShardId::new(0)], None);
+    // split shard 0 into 1 & 2 on account "bbb"
+    let layout1 = ShardLayout::derive_shard_layout(&layout0, "bbb".parse().unwrap());
+    // split shard 2 into 3 & 4 on account "ccc"
+    let layout2 = ShardLayout::derive_shard_layout(&layout1, "ccc".parse().unwrap());
+
+    let boundary = "aaa".parse().unwrap();
+    let history = vec![layout2.clone(), layout1, layout0];
+    let layout3 = layout2.derive_v3(boundary, || history).unwrap();
+
+    assert_eq!(layout3.shard_ids().collect_vec(), to_shard_ids([5, 6, 3, 4]));
+    assert_eq!(layout3.boundary_accounts(), &to_boundary_accounts(["aaa", "bbb", "ccc"]));
+
+    assert_eq!(layout3.get_children_shards_ids(ShardId::new(1)), Some(to_shard_ids([5, 6])));
+    assert_eq!(layout3.get_children_shards_ids(ShardId::new(3)), Some(to_shard_ids([3])));
+    assert_eq!(layout3.get_children_shards_ids(ShardId::new(4)), Some(to_shard_ids([4])));
+
+    assert_eq!(layout3.try_get_parent_shard_id(ShardId::new(5)).unwrap(), Some(ShardId::new(1)));
+    assert_eq!(layout3.try_get_parent_shard_id(ShardId::new(6)).unwrap(), Some(ShardId::new(1)));
+    assert_eq!(layout3.try_get_parent_shard_id(ShardId::new(3)).unwrap(), Some(ShardId::new(3)));
+    assert_eq!(layout3.try_get_parent_shard_id(ShardId::new(4)).unwrap(), Some(ShardId::new(4)));
+
+    assert_eq!(layout3.get_split_parent_shard_ids(), to_shard_ids([1]).into_iter().collect());
+
+    assert_eq!(layout3.ancestor_uids(ShardId::new(5)), Some(to_shard_uids([1, 0])));
+    assert_eq!(layout3.ancestor_uids(ShardId::new(6)), Some(to_shard_uids([1, 0])));
+    assert_eq!(layout3.ancestor_uids(ShardId::new(3)), Some(to_shard_uids([2, 0])));
+    assert_eq!(layout3.ancestor_uids(ShardId::new(4)), Some(to_shard_uids([2, 0])));
+}
+
+/// Verify that `derive_v3` returns an error when given a boundary account that already exists
+/// in the base shard layout.
+#[test]
+fn derive_v3_duplicate_boundary() {
+    let base_layout = ShardLayout::v3(
+        to_boundary_accounts(["test1.near"]),
+        to_shard_ids([1, 2]),
+        to_shards_split_map([(0, vec![1, 2])]),
+        ShardId::new(0),
+    );
+
+    let duplicate_boundary: AccountId = "test1.near".parse().unwrap();
+    let result = base_layout.derive_v3(duplicate_boundary, || unreachable!());
+    assert!(result.is_err());
 }
 
 // Check that the ShardLayout::multi_shard method returns interesting shard
@@ -422,4 +468,30 @@ fn multi_shard_non_contiguous() {
         let shard_layout = ShardLayout::multi_shard(n, 0);
         assert!(!shard_layout.shard_ids().is_sorted());
     }
+}
+
+#[test]
+fn build_shard_split_map_v3() {
+    use crate::shard_layout::v3::build_shard_split_map;
+
+    #[allow(deprecated)]
+    let layout0 = ShardLayout::v1(vec![], None, 2);
+    let layout1 = ShardLayout::v2(
+        to_boundary_accounts(["test1.near"]),
+        to_shard_ids([1, 2]),
+        Some(to_shards_split_map([(0, vec![1, 2])])),
+    );
+    let layout2 = ShardLayout::v2(
+        to_boundary_accounts(["test1.near", "test2.near"]),
+        to_shard_ids([1, 3, 4]),
+        Some(to_shards_split_map([(1, vec![1]), (2, vec![3, 4])])),
+    );
+
+    let layouts = vec![layout2, layout1, layout0]; // sorted from newest to oldest
+
+    assert!(build_shard_split_map(&[]).is_empty());
+    assert!(build_shard_split_map(&layouts[1..]).is_empty());
+    assert!(build_shard_split_map(&layouts[2..]).is_empty());
+    // layout0 has version 2 so split 0 -> (1, 2) is omitted from history
+    assert_eq!(build_shard_split_map(&layouts), to_shards_split_map([(2, vec![3, 4])]));
 }

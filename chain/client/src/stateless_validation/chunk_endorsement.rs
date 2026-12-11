@@ -40,7 +40,7 @@ impl ChunkEndorsementTracker {
     }
 
     // Validate the chunk endorsement and store it in the cache.
-    pub fn process_chunk_endorsement(&self, endorsement: ChunkEndorsement) -> Result<(), Error> {
+    pub fn process_chunk_endorsement(&self, endorsement: &ChunkEndorsement) -> Result<(), Error> {
         // Check if we have already received chunk endorsement from this validator.
         let key = endorsement.chunk_production_key();
         let account_id = endorsement.account_id();
@@ -48,13 +48,13 @@ impl ChunkEndorsementTracker {
         {
             let cache = self.chunk_endorsements.lock();
             if cache.peek(&key).is_some_and(|entry| entry.contains_key(account_id)) {
-                tracing::debug!(target: "client", ?endorsement, "already received chunk endorsement");
+                tracing::trace!(target: "client", ?endorsement, "already received chunk endorsement");
                 return Ok(());
             }
         }
 
         // Validate the chunk endorsement and store it in the cache.
-        match validate_chunk_endorsement(self.epoch_manager.as_ref(), &endorsement, &self.store)? {
+        match validate_chunk_endorsement(self.epoch_manager.as_ref(), endorsement, &self.store)? {
             ChunkRelevance::Relevant => {
                 let mut cache = self.chunk_endorsements.lock();
                 cache.get_or_insert_mut(key, || HashMap::new()).insert(
@@ -68,7 +68,10 @@ impl ChunkEndorsementTracker {
             }
             irrelevant => {
                 metrics::CHUNK_ENDORSEMENTS_REJECTED
-                    .with_label_values(&[&endorsement.shard_id().to_string(), irrelevant.into()])
+                    .with_label_values::<&str>(&[
+                        endorsement.shard_id().to_string().as_str(),
+                        irrelevant.into(),
+                    ])
                     .inc();
             }
         };

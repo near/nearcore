@@ -2,11 +2,7 @@
 //!
 //! See [FlatStorageResharder] for more details about how the resharding takes place.
 
-use std::collections::VecDeque;
-use std::fmt::{Debug, Formatter};
-use std::iter;
-use std::sync::Arc;
-
+use crate::metrics::{ReshardingStatus, set_resharding_status};
 use crate::resharding::event_type::ReshardingSplitShardParams;
 use crate::types::RuntimeAdapter;
 use itertools::Itertools;
@@ -26,11 +22,15 @@ use near_primitives::types::{AccountId, BlockHeight};
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::flat_store::{FlatStoreAdapter, FlatStoreUpdateAdapter};
 use near_store::flat::{
-    BlockInfo, FlatStateChanges, FlatStorageError, FlatStorageReadyStatus,
+    BlockInfo, FlatHeadHold, FlatStateChanges, FlatStorageReadyStatus,
     FlatStorageReshardingShardCatchUpMetrics, FlatStorageReshardingShardSplitMetrics,
     FlatStorageReshardingStatus, FlatStorageStatus, ParentSplitParameters,
 };
 use near_store::{ShardUId, StorageError};
+use std::collections::VecDeque;
+use std::fmt::{Debug, Formatter};
+use std::iter;
+use std::sync::Arc;
 
 /// `FlatStorageResharder` takes care of updating flat storage when a resharding event happens.
 ///
@@ -48,7 +48,7 @@ use near_store::{ShardUId, StorageError};
 ///
 /// The resharder has also the following properties:
 /// - Background processing: the bulk of resharding is done in separate tasks, see
-///   [FlatStorageResharder::split_shard_task] and [FlatStorageResharder::shard_catchup_task].
+///   [FlatStorageResharder::split_shard_task_blocking] and [FlatStorageResharder::shard_catchup_task_interleaved].
 /// - Interruptible: a reshard operation can be cancelled through a
 ///   [ReshardingHandle].
 ///     - In the case of event `Split` the state of flat storage will go back to what it was
@@ -74,6 +74,30 @@ impl FlatStorageResharder {
         Self { epoch_manager, runtime, handle: controller, resharding_config }
     }
 
+    /// TEST ONLY. Sets child shard flat storage statuses to `CreatingChild` without
+    /// starting the heavy resharding work. This is used when `adv_task_delay_by_blocks`
+    /// artificially delays resharding: it ensures the `StateSnapshotActor` can detect
+    /// pending resharding via `should_wait_for_resharding_split` even before the actual
+    /// resharding begins.
+    #[cfg(feature = "test_features")]
+    pub fn set_child_shard_statuses_to_creating(
+        &self,
+        left_child_shard: ShardUId,
+        right_child_shard: ShardUId,
+    ) {
+        let flat_store = self.runtime.store().flat_store();
+        let mut store_update = flat_store.store_update();
+        store_update.set_flat_storage_status(
+            left_child_shard,
+            FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild),
+        );
+        store_update.set_flat_storage_status(
+            right_child_shard,
+            FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild),
+        );
+        store_update.commit();
+    }
+
     /// Main function to start resharding. This function is a long running cancellable task.
     /// This is called from the resharding actor and is blocking till the resharding of flat storage
     /// is completed.
@@ -82,7 +106,7 @@ impl FlatStorageResharder {
         event: &ReshardingSplitShardParams,
     ) -> Result<(), Error> {
         let status = self.runtime.store().flat_store().get_flat_storage_status(event.parent_shard);
-        let Ok(FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head })) = status else {
+        let FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head }) = status else {
             tracing::error!(target: "resharding", ?status, ?event, "flat storage shard split task: parent shard is not ready");
             panic!("impossible to recover from a flat storage split shard failure!");
         };
@@ -110,22 +134,27 @@ impl FlatStorageResharder {
     ) {
         let left_child_shard = split_params.left_child_shard;
         let right_child_shard = split_params.right_child_shard;
+        set_resharding_status(&parent_shard, ReshardingStatus::SplittingFlatStorage);
         match self.split_shard_task_blocking(parent_shard, split_params) {
             // All good.
             FlatStorageReshardingTaskResult::Successful { .. } => {}
             // The task has been cancelled. Nothing else to do.
             FlatStorageReshardingTaskResult::Cancelled => {
+                set_resharding_status(&parent_shard, ReshardingStatus::Cancelled);
                 return;
             }
             FlatStorageReshardingTaskResult::Failed => {
+                set_resharding_status(&parent_shard, ReshardingStatus::Failed);
                 tracing::error!(target: "resharding", "impossible to recover from a flat storage shard split failure");
                 panic!("impossible to recover from a flat storage split shard failure!")
             }
         }
 
         // Process both children in an interleaved manner
+        set_resharding_status(&parent_shard, ReshardingStatus::CatchingUp);
         match self.shard_catchup_task_interleaved(&[left_child_shard, right_child_shard]) {
             FlatStorageReshardingTaskResult::Failed => {
+                set_resharding_status(&parent_shard, ReshardingStatus::Failed);
                 panic!("impossible to recover from a flat storage shard catchup failure!")
             }
             FlatStorageReshardingTaskResult::Successful { .. } => {
@@ -133,6 +162,7 @@ impl FlatStorageResharder {
             }
             FlatStorageReshardingTaskResult::Cancelled => {
                 // The task has been cancelled. Nothing else to do.
+                set_resharding_status(&parent_shard, ReshardingStatus::Cancelled);
             }
         }
     }
@@ -143,7 +173,7 @@ impl FlatStorageResharder {
     ///
     /// # Args:
     /// * `shard_uid`: UId of the shard
-    pub fn resume(&self, shard_uid: ShardUId) -> Result<(), Error> {
+    pub fn resume(&self, shard_uid: ShardUId) {
         let status = self.runtime.get_flat_storage_manager().get_flat_storage_status(shard_uid);
         let resharding_status = match status {
             FlatStorageStatus::Disabled
@@ -151,7 +181,7 @@ impl FlatStorageResharder {
             | FlatStorageStatus::Creation(_)
             | FlatStorageStatus::Ready(_) => {
                 tracing::info!(target: "resharding", ?shard_uid, ?status, "did not resume resharding");
-                return Ok(());
+                return;
             }
             // We only need to resume resharding if the status is `Resharding`.
             FlatStorageStatus::Resharding(status) => status,
@@ -179,18 +209,21 @@ impl FlatStorageResharder {
 
                 if all_children_done {
                     tracing::info!(target: "resharding", ?parent_shard_uid, ?status, "all children shards are ready, skipping resharding");
-                    return Ok(());
+                    return;
                 } else {
                     tracing::info!(target: "resharding", ?parent_shard_uid, ?status, "resuming flat storage shard split");
                     // On resume, flat storage status is already set correctly and read from DB.
                     // Thus, we don't need to care about cancelling other existing resharding events.
                     // Children are not both ready, so we need to clean them and restart resharding.
-                    self.clean_children_shards(&status)?;
+                    self.clean_children_shards(&status);
                     self.start_resharding_blocking_impl(parent_shard_uid, status);
                 }
             }
             FlatStorageReshardingStatus::CatchingUp(_) => {
                 tracing::info!(target: "resharding", ?shard_uid, ?resharding_status, "resuming flat storage shard catchup");
+                // No `near_resharding_status` updates here: `shard_uid` is a child shard while
+                // the metric is keyed by parent, and this path only runs in the offline
+                // `resume-resharding` tool, which is not scraped.
                 match self.shard_catchup_task_interleaved(&[shard_uid]) {
                     // All good.
                     FlatStorageReshardingTaskResult::Successful { .. } => {}
@@ -202,16 +235,18 @@ impl FlatStorageResharder {
                 }
             }
         }
-        Ok(())
     }
 
     /// The preprocessing step sets the appropriate flat storage status for the parent and children shards.
+    /// Returns a guard that holds the parent's flat head frozen for the
+    /// duration of resharding. The caller must keep it alive until the
+    /// resharding completes or is cancelled.
     fn split_shard_task_preprocessing(
         &self,
         parent_shard: ShardUId,
         split_params: &ParentSplitParameters,
         metrics: &FlatStorageReshardingShardSplitMetrics,
-    ) {
+    ) -> FlatHeadHold {
         // Change parent and children shards flat storage status.
         let mut store_update = self.runtime.store().flat_store().store_update();
         store_update.set_flat_storage_status(
@@ -222,11 +257,12 @@ impl FlatStorageResharder {
         );
         // Do not update parent flat head, to avoid overriding the resharding status.
         // In any case, at the end of resharding the parent shard will completely disappear.
-        self.runtime
+        let hold = self
+            .runtime
             .get_flat_storage_manager()
             .get_flat_storage_for_shard(parent_shard)
             .expect("flat storage of the parent shard must exist!")
-            .set_flat_head_update_mode(false);
+            .hold_flat_head();
         store_update.set_flat_storage_status(
             split_params.left_child_shard,
             FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild),
@@ -235,9 +271,10 @@ impl FlatStorageResharder {
             split_params.right_child_shard,
             FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
 
         metrics.update_shards_status(&self.runtime.get_flat_storage_manager());
+        hold
     }
 
     /// Cleans up children shards flat storage's content (status and deltas are excluded).
@@ -248,15 +285,14 @@ impl FlatStorageResharder {
         skip_all,
         fields(left_child_shard = ?status.left_child_shard, right_child_shard = ?status.right_child_shard)
     )]
-    fn clean_children_shards(&self, status: &ParentSplitParameters) -> Result<(), Error> {
+    fn clean_children_shards(&self, status: &ParentSplitParameters) {
         let ParentSplitParameters { left_child_shard, right_child_shard, .. } = status;
         tracing::info!(target: "resharding", ?left_child_shard, ?right_child_shard, "cleaning up children shards flat storage's content");
         let mut store_update = self.runtime.store().flat_store().store_update();
         for child in [left_child_shard, right_child_shard] {
             store_update.remove_all_values(*child);
         }
-        store_update.commit()?;
-        Ok(())
+        store_update.commit();
     }
 
     /// Task to perform the actual split of a flat storage shard. This may be a long operation
@@ -277,16 +313,18 @@ impl FlatStorageResharder {
             split_params.right_child_shard,
         );
 
-        self.split_shard_task_preprocessing(parent_shard, &split_params, &metrics);
+        let _flat_head_hold =
+            self.split_shard_task_preprocessing(parent_shard, &split_params, &metrics);
 
         let task_status =
             self.split_shard_task_blocking_impl(parent_shard, &split_params, &metrics);
         self.split_shard_task_postprocessing(parent_shard, split_params, &metrics, task_status);
+        // _flat_head_hold is dropped here, releasing the parent's flat head hold.
         tracing::info!(target: "resharding", ?task_status, "flat storage shard split task finished");
         task_status
     }
 
-    /// Performs the bulk of [split_shard_task]. This method splits the flat storage of the parent shard.
+    /// Performs the bulk of [split_shard_task_blocking]. This method splits the flat storage of the parent shard.
     ///
     /// Returns `true` if the routine completed successfully.
     fn split_shard_task_blocking_impl(
@@ -342,7 +380,7 @@ impl FlatStorageResharder {
                 match iter.next() {
                     // Stop iterating and commit the batch.
                     Some(FlatStorageAndDeltaIterItem::CommitPoint) => break,
-                    Some(FlatStorageAndDeltaIterItem::Entry(Ok((key, value)))) => {
+                    Some(FlatStorageAndDeltaIterItem::Entry((key, value))) => {
                         processed_size += key.len() + value.as_ref().map_or(0, |v| v.size());
                         if let Err(err) = shard_split_handle_key_value(
                             key,
@@ -354,10 +392,6 @@ impl FlatStorageResharder {
                             return FlatStorageReshardingTaskResult::Failed;
                         }
                     }
-                    Some(FlatStorageAndDeltaIterItem::Entry(Err(err))) => {
-                        tracing::error!(target: "resharding", ?err, "failed to read flat storage value from parent shard");
-                        return FlatStorageReshardingTaskResult::Failed;
-                    }
                     None => {
                         iter_exhausted = true;
                     }
@@ -365,10 +399,7 @@ impl FlatStorageResharder {
             }
 
             // Make a pause to commit and check if the routine should stop.
-            if let Err(err) = store_update.commit() {
-                tracing::error!(target: "resharding", ?err, "failed to commit store update");
-                return FlatStorageReshardingTaskResult::Failed;
-            }
+            store_update.commit();
 
             num_batches_done += 1;
             metrics.set_split_shard_processed_batches(num_batches_done);
@@ -444,14 +475,12 @@ impl FlatStorageResharder {
                     parent_shard,
                     FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head }),
                 );
-                self.runtime
-                    .get_flat_storage_manager()
-                    .get_flat_storage_for_shard(parent_shard)
-                    .map(|flat_storage| flat_storage.set_flat_head_update_mode(true));
                 // Remove children shards entirely.
                 for child_shard in [left_child_shard, right_child_shard] {
                     store_update.remove_flat_storage(child_shard);
                 }
+                // The flat head hold is released by the caller dropping
+                // the FlatHeadHold guard returned from preprocessing.
             }
             FlatStorageReshardingTaskResult::Cancelled => {
                 // Remove children shards leftovers, but keep intact their current status and deltas
@@ -461,7 +490,7 @@ impl FlatStorageResharder {
                 }
             }
         }
-        store_update.commit().unwrap();
+        store_update.commit();
         metrics.update_shards_status(&self.runtime.get_flat_storage_manager());
     }
 
@@ -478,9 +507,7 @@ impl FlatStorageResharder {
                 .iter(*shard_uid)
                 // Get the flat storage iter and wrap the value in Optional::Some to
                 // match the delta iterator so that they can be chained.
-                .map_ok(|(key, value)| (key, Some(value)))
-                // Wrap the iterator's item into an Entry.
-                .map(|entry| FlatStorageAndDeltaIterItem::Entry(entry)),
+                .map(|(key, value)| FlatStorageAndDeltaIterItem::Entry((key, Some(value)))),
         );
 
         // Get all the blocks from flat head to the wanted block hash.
@@ -504,19 +531,14 @@ impl FlatStorageResharder {
         // Get all the delta iterators and wrap the items in Result to match the flat
         // storage iter so that they can be chained.
         for block in blocks_to_head {
-            let deltas = flat_store.get_delta(*shard_uid, block).map_err(|err| {
-                StorageError::StorageInconsistentState(format!(
-                    "can't retrieve deltas for flat storage at {block}/{shard_uid:?}({err})"
-                ))
-            })?;
-            let Some(deltas) = deltas else {
+            let Some(deltas) = flat_store.get_delta(*shard_uid, block) else {
                 continue;
             };
             // Chain the iterators effectively adding a block worth of deltas.
             // Before doing so insert a commit point to separate changes to the same key in different transactions.
             iter = Box::new(iter.chain(iter::once(FlatStorageAndDeltaIterItem::CommitPoint)));
             let deltas_iter = deltas.0.into_iter();
-            let deltas_iter = deltas_iter.map(|item| FlatStorageAndDeltaIterItem::Entry(Ok(item)));
+            let deltas_iter = deltas_iter.map(|item| FlatStorageAndDeltaIterItem::Entry(item));
             iter = Box::new(iter.chain(deltas_iter));
         }
 
@@ -637,19 +659,14 @@ impl FlatStorageResharder {
 
         tracing::info!(target: "resharding", ?shard_uid, ?catch_up_blocks, "flat storage shard catchup: delta application");
 
-        let status = self
-            .runtime
-            .store()
-            .flat_store()
-            .get_flat_storage_status(shard_uid)
-            .map_err(|e| Into::<StorageError>::into(e))?;
+        let status = self.runtime.store().flat_store().get_flat_storage_status(shard_uid);
 
         let FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(mut flat_head)) =
             status
         else {
             return Err(Error::Other(format!(
                 "unexpected resharding catchup flat storage status for {}: {:?}",
-                shard_uid, &status
+                shard_uid, status
             )));
         };
 
@@ -678,7 +695,7 @@ impl FlatStorageResharder {
             debug_assert!(
                 flat_head.height <= chain_final_head.height,
                 "flat head: {:?}",
-                &flat_head,
+                flat_head,
             );
 
             if is_flat_head_on_par_with_chain(&flat_head.hash, &chain_final_head) {
@@ -697,10 +714,7 @@ impl FlatStorageResharder {
                 prev_hash: *next_header.prev_hash(),
             };
 
-            if let Some(changes) = store
-                .get_delta(shard_uid, flat_head.hash)
-                .map_err(|err| Into::<StorageError>::into(err))?
-            {
+            if let Some(changes) = store.get_delta(shard_uid, flat_head.hash) {
                 merged_changes.merge(changes);
                 store_update.remove_delta(shard_uid, flat_head.hash);
             }
@@ -712,7 +726,7 @@ impl FlatStorageResharder {
             shard_uid,
             FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(flat_head)),
         );
-        store_update.commit()?;
+        store_update.commit();
 
         // Update metrics with current head height progress.
         metrics.set_head_height(flat_head.height);
@@ -754,9 +768,7 @@ impl FlatStorageResharder {
         let store = self.runtime.store().flat_store();
         let mut store_update = store.store_update();
         // Deltas must exist because we applied them previously.
-        let deltas_metadata = store.get_all_deltas_metadata(shard_uid).unwrap_or_else(|_| {
-            panic!("Cannot read flat state deltas metadata for shard {shard_uid} from storage")
-        });
+        let deltas_metadata = store.get_all_deltas_metadata(shard_uid);
         let mut deltas_gc_count = 0;
         for delta_metadata in deltas_metadata {
             if delta_metadata.block.height <= flat_head.height {
@@ -773,10 +785,9 @@ impl FlatStorageResharder {
             },
         });
         store_update.set_flat_storage_status(shard_uid, flat_storage_status.clone());
-        store_update.commit()?;
+        store_update.commit();
         metrics.set_status(&flat_storage_status);
         tracing::info!(target: "resharding", ?shard_uid, %deltas_gc_count, "garbage collected flat storage deltas");
-        // Create the flat storage entry for this shard in the manager.
         self.runtime.get_flat_storage_manager().create_flat_storage_for_shard(shard_uid)?;
         tracing::info!(target: "resharding", ?shard_uid, ?flat_head, "flat storage creation done");
         Ok(())
@@ -788,7 +799,7 @@ impl FlatStorageResharder {
 /// necessary because otherwise deltas might set again the value of a flat storage entry inside the
 /// same transaction.
 enum FlatStorageAndDeltaIterItem {
-    Entry(Result<(Vec<u8>, Option<FlatStateValue>), FlatStorageError>),
+    Entry((Vec<u8>, Option<FlatStateValue>)),
     CommitPoint,
 }
 
@@ -851,7 +862,10 @@ fn shard_split_handle_key_value(
         col::POSTPONED_RECEIPT_ID
         | col::PENDING_DATA_COUNT
         | col::POSTPONED_RECEIPT
-        | col::PROMISE_YIELD_RECEIPT => {
+        | col::PROMISE_YIELD_RECEIPT
+        | col::PROMISE_YIELD_STATUS
+        | col::YIELD_ID_TO_DATA_ID
+        | col::DATA_ID_TO_YIELD_ID => {
             copy_kv_to_child(&split_params, key, value, store_update, |raw_key: &[u8]| {
                 parse_account_id_from_trie_key_with_separator(
                     key_column_prefix,
@@ -864,7 +878,9 @@ fn shard_split_handle_key_value(
         | col::PROMISE_YIELD_INDICES
         | col::PROMISE_YIELD_TIMEOUT
         | col::BANDWIDTH_SCHEDULER_STATE
-        | col::GLOBAL_CONTRACT_CODE => {
+        | col::GLOBAL_CONTRACT_CODE
+        | col::GLOBAL_CONTRACT_NONCE
+        | col::CONTRACT_COMPILATION_STATUS => {
             copy_kv_to_all_children(&split_params, key, value, store_update)
         }
         col::BUFFERED_RECEIPT_INDICES
@@ -980,9 +996,13 @@ enum ShardCatchupBatchResult {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
+    use super::FlatStorageResharder;
+    use crate::resharding::flat_storage_resharder::FlatStorageReshardingTaskResult;
+    use crate::runtime::NightshadeRuntime;
+    use crate::types::{ChainConfig, RuntimeAdapter};
+    use crate::{Chain, ChainGenesis, DoomslugThresholdMode};
     use assert_matches::assert_matches;
+    use borsh::to_vec;
     use near_async::messaging::{IntoMultiSender, noop};
     use near_async::time::Clock;
     use near_chain_configs::{Genesis, MutableConfigValue, ReshardingHandle, TrackedShardsConfig};
@@ -993,7 +1013,7 @@ mod tests {
     use near_primitives::shard_layout::ShardLayout;
     use near_primitives::state::FlatStateValue;
     use near_primitives::trie_key::TrieKey;
-    use near_primitives::types::{AccountId, ShardId};
+    use near_primitives::types::{AccountId, ContractCompilationStatus, ShardId, VmGeneration};
     use near_store::ShardUId;
     use near_store::adapter::StoreAdapter;
     use near_store::adapter::flat_store::FlatStoreAdapter;
@@ -1003,13 +1023,7 @@ mod tests {
     };
     use near_store::genesis::initialize_genesis_state;
     use near_store::test_utils::create_test_store;
-
-    use crate::resharding::flat_storage_resharder::FlatStorageReshardingTaskResult;
-    use crate::runtime::NightshadeRuntime;
-    use crate::types::{ChainConfig, RuntimeAdapter};
-    use crate::{Chain, ChainGenesis, DoomslugThresholdMode};
-
-    use super::FlatStorageResharder;
+    use std::collections::BTreeMap;
 
     /// Simple shard layout with two shards.
     fn simple_shard_layout() -> ShardLayout {
@@ -1102,7 +1116,7 @@ mod tests {
             parent_shard,
             FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head: split_params.flat_head }),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
 
         // Check task execution
         let task_result =
@@ -1113,11 +1127,11 @@ mod tests {
         let store = flat_storage_resharder.runtime.store().flat_store();
         assert_matches!(
             store.get_flat_storage_status(split_params.left_child_shard),
-            Ok(FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(_)))
+            FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(_))
         );
         assert_matches!(
             store.get_flat_storage_status(split_params.right_child_shard),
-            Ok(FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(_)))
+            FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(_))
         );
     }
 
@@ -1156,16 +1170,16 @@ mod tests {
                 );
             }
         }
-        store_update.commit().unwrap();
+        store_update.commit();
 
         // Resume resharding
-        assert!(flat_storage_resharder.resume(parent_shard).is_ok(), "Resume should succeed");
+        flat_storage_resharder.resume(parent_shard);
 
         // Verify all dirty values are cleaned up from both children
         let store = flat_storage_resharder.runtime.store().flat_store();
         for (key, _) in &test_keys {
             for child_shard in [split_params.left_child_shard, split_params.right_child_shard] {
-                assert!(store.get(child_shard, key).unwrap().is_none());
+                assert!(store.get(child_shard, key).is_none());
             }
         }
     }
@@ -1183,7 +1197,7 @@ mod tests {
             parent_shard,
             FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head: split_params.flat_head }),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
 
         // Cancel the task before executing it
         flat_storage_resharder.handle.0.stop();
@@ -1199,12 +1213,12 @@ mod tests {
         let flat_store = flat_storage_resharder.runtime.store().flat_store();
         assert_matches!(
             flat_store.get_flat_storage_status(parent_shard),
-            Ok(FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(_)))
+            FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(_))
         );
         for child_shard in [split_params.left_child_shard, split_params.right_child_shard] {
             assert_eq!(
                 flat_store.get_flat_storage_status(child_shard),
-                Ok(FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild))
+                FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild)
             );
             assert_eq!(flat_store.iter(child_shard).count(), 0);
         }
@@ -1224,7 +1238,7 @@ mod tests {
             FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head: split_params.flat_head }),
         );
 
-        store_update.commit().unwrap();
+        store_update.commit();
 
         // Set up initial state for shard catchup from split task
         let split_task_result =
@@ -1242,7 +1256,7 @@ mod tests {
         for child_shard in [split_params.left_child_shard, split_params.right_child_shard] {
             assert_matches!(
                 store.get_flat_storage_status(child_shard),
-                Ok(FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(_)))
+                FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(_))
             );
         }
     }
@@ -1308,17 +1322,17 @@ mod tests {
         let account_mm_keys = inject("mm".parse().unwrap());
         let account_vv_keys = inject("vv".parse().unwrap());
 
-        store_update.commit().unwrap();
+        store_update.commit();
 
         Box::new(move |left_child_shard: ShardUId, right_child_shard: ShardUId| {
             // Check each child has the correct keys assigned to itself.
             for key in &account_mm_keys {
-                assert_eq!(flat_store.get(left_child_shard, key), Ok(test_value.clone()));
-                assert_eq!(flat_store.get(right_child_shard, key), Ok(None));
+                assert_eq!(flat_store.get(left_child_shard, key), test_value.clone());
+                assert_eq!(flat_store.get(right_child_shard, key), None);
             }
             for key in &account_vv_keys {
-                assert_eq!(flat_store.get(left_child_shard, key), Ok(None));
-                assert_eq!(flat_store.get(right_child_shard, key), Ok(test_value.clone()));
+                assert_eq!(flat_store.get(left_child_shard, key), None);
+                assert_eq!(flat_store.get(right_child_shard, key), test_value.clone());
             }
         })
     }
@@ -1344,18 +1358,18 @@ mod tests {
         let delayed_receipt_value = Some(FlatStateValue::Inlined(vec![1]));
         store_update.set(parent_shard, delayed_receipt_key.clone(), delayed_receipt_value.clone());
 
-        store_update.commit().unwrap();
+        store_update.commit();
 
         Box::new(move |left_child_shard: ShardUId, right_child_shard: ShardUId| {
             // Check that flat storages of both children contain the delayed receipt.
             for child_shard in [left_child_shard, right_child_shard] {
                 assert_eq!(
                     flat_store.get(child_shard, &delayed_receipt_indices_key),
-                    Ok(delayed_receipt_indices_value.clone())
+                    delayed_receipt_indices_value.clone()
                 );
                 assert_eq!(
                     flat_store.get(child_shard, &delayed_receipt_key),
-                    Ok(delayed_receipt_value.clone())
+                    delayed_receipt_value.clone()
                 );
             }
         })
@@ -1408,30 +1422,30 @@ mod tests {
             promise_yield_receipt_value.clone(),
         );
 
-        store_update.commit().unwrap();
+        store_update.commit();
 
         Box::new(move |left_child_shard: ShardUId, right_child_shard: ShardUId| {
             // Check that flat storages of both children contain the promise yield timeout and indices.
             for child_shard in [left_child_shard, right_child_shard] {
                 assert_eq!(
                     flat_store.get(child_shard, &promise_yield_indices_key),
-                    Ok(promise_yield_indices_value.clone())
+                    promise_yield_indices_value.clone()
                 );
                 assert_eq!(
                     flat_store.get(child_shard, &promise_yield_timeout_key),
-                    Ok(promise_yield_timeout_value.clone())
+                    promise_yield_timeout_value.clone()
                 );
             }
             // Receipts work differently: these should be split depending on the account.
             assert_eq!(
                 flat_store.get(left_child_shard, &promise_yield_receipt_mm_key),
-                Ok(promise_yield_receipt_value.clone())
+                promise_yield_receipt_value.clone()
             );
-            assert_eq!(flat_store.get(left_child_shard, &promise_yield_receipt_vv_key), Ok(None));
-            assert_eq!(flat_store.get(right_child_shard, &promise_yield_receipt_mm_key), Ok(None));
+            assert_eq!(flat_store.get(left_child_shard, &promise_yield_receipt_vv_key), None);
+            assert_eq!(flat_store.get(right_child_shard, &promise_yield_receipt_mm_key), None);
             assert_eq!(
                 flat_store.get(right_child_shard, &promise_yield_receipt_vv_key),
-                Ok(promise_yield_receipt_value)
+                promise_yield_receipt_value
             );
         })
     }
@@ -1462,20 +1476,20 @@ mod tests {
             buffered_receipt_value.clone(),
         );
 
-        store_update.commit().unwrap();
+        store_update.commit();
 
         Box::new(move |left_child_shard: ShardUId, right_child_shard: ShardUId| {
             // Check that only the first child contain the buffered receipt.
             assert_eq!(
                 flat_store.get(left_child_shard, &buffered_receipt_indices_key),
-                Ok(buffered_receipt_indices_value)
+                buffered_receipt_indices_value
             );
-            assert_eq!(flat_store.get(right_child_shard, &buffered_receipt_indices_key), Ok(None));
+            assert_eq!(flat_store.get(right_child_shard, &buffered_receipt_indices_key), None);
             assert_eq!(
                 flat_store.get(left_child_shard, &buffered_receipt_key),
-                Ok(buffered_receipt_value)
+                buffered_receipt_value
             );
-            assert_eq!(flat_store.get(right_child_shard, &buffered_receipt_key), Ok(None));
+            assert_eq!(flat_store.get(right_child_shard, &buffered_receipt_key), None);
         })
     }
 
@@ -1496,6 +1510,15 @@ mod tests {
             insert_promise_yield(&store, parent_shard),
             insert_buffered_receipts(&store, parent_shard),
         ];
+        let status_key =
+            TrieKey::ContractCompilationStatus { code_hash: CryptoHash::default() }.to_vec();
+        let status_value = Some(FlatStateValue::Inlined(
+            to_vec(&ContractCompilationStatus::Cached { vm_generation: VmGeneration(158) })
+                .unwrap(),
+        ));
+        let mut update = store.store_update();
+        update.set(parent_shard, status_key.clone(), status_value.clone());
+        update.commit();
 
         // Do the resharding.
         flat_storage_resharder.start_resharding_blocking_impl(parent_shard, split_params.clone());
@@ -1504,15 +1527,16 @@ mod tests {
         // Parent flat storage cleanup happens in trie_state_resharder, not here.
         assert_matches!(
             store.get_flat_storage_status(parent_shard),
-            Ok(FlatStorageStatus::Resharding(_))
+            FlatStorageStatus::Resharding(_)
         );
 
         // Both children shards should be in Ready state
         for child_shard in [split_params.left_child_shard, split_params.right_child_shard] {
             assert_matches!(
                 store.get_flat_storage_status(child_shard),
-                Ok(FlatStorageStatus::Ready(_))
+                FlatStorageStatus::Ready(_)
             );
+            assert_eq!(store.get(child_shard, &status_key), status_value);
         }
 
         for validate_fn in validate_fns {

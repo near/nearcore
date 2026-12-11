@@ -22,11 +22,14 @@ pub(crate) struct ActionCalledCountMetric {
     pub(crate) deploy_global_contract: IntCounter,
     pub(crate) use_global_contract: IntCounter,
     pub(crate) deterministic_state_init: IntCounter,
+    pub(crate) universal_state_init: IntCounter,
     pub(crate) function_call: IntCounter,
     pub(crate) transfer: IntCounter,
     pub(crate) stake: IntCounter,
     pub(crate) delete_key: IntCounter,
     pub(crate) delete_account: IntCounter,
+    pub(crate) transfer_to_gas_key: IntCounter,
+    pub(crate) withdraw_from_gas_key: IntCounter,
 }
 
 pub(crate) static ACTION_CALLED_COUNT: LazyLock<ActionCalledCountMetric> = LazyLock::new(|| {
@@ -44,12 +47,44 @@ pub(crate) static ACTION_CALLED_COUNT: LazyLock<ActionCalledCountMetric> = LazyL
         deploy_global_contract: vec.with_label_values(&["DeployGlobalContract"]),
         use_global_contract: vec.with_label_values(&["UseGlobalContract"]),
         deterministic_state_init: vec.with_label_values(&["DeterministicStateInit"]),
+        universal_state_init: vec.with_label_values(&["UniversalStateInit"]),
         function_call: vec.with_label_values(&["FunctionCall"]),
         transfer: vec.with_label_values(&["Transfer"]),
         stake: vec.with_label_values(&["Stake"]),
         delete_key: vec.with_label_values(&["DeleteKey"]),
         delete_account: vec.with_label_values(&["DeleteAccount"]),
+        transfer_to_gas_key: vec.with_label_values(&["TransferToGasKey"]),
+        withdraw_from_gas_key: vec.with_label_values(&["WithdrawFromGasKey"]),
     }
+});
+
+pub static COMPILATION_CACHE_WARMING_TOTAL_SUBMISSIONS: LazyLock<IntCounter> =
+    LazyLock::new(|| {
+        try_create_int_counter(
+            "near_contract_cache_warming_compiles_total",
+            "Warming compilations that produced a fresh cache entry. Duplicate \
+         submissions short-circuited as `ContractAlreadyInCache` are not counted.",
+        )
+        .unwrap()
+    });
+
+pub static COMPILATION_CACHE_WARMING_FAILURES: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_contract_cache_warming_failures_total",
+        "Warming compilations that did not produce a usable cache entry. \
+         Covers both cache infrastructure errors (disk, fd limits) and \
+         compilation errors under the next epoch's VM.",
+    )
+    .unwrap()
+});
+
+pub static COMPILATION_CACHE_WARMING_DROPPED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_contract_cache_warming_dropped_total",
+        "Warming submissions dropped because the pool's queue was at \
+         its configured max-item cap.",
+    )
+    .unwrap()
 });
 
 pub static TRANSACTION_APPLIED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
@@ -59,26 +94,6 @@ pub static TRANSACTION_APPLIED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     )
     .unwrap()
 });
-
-pub static TRANSACTION_BATCH_SIGNATURE_VERIFY_SUCCESS_TOTAL: LazyLock<IntCounter> = LazyLock::new(
-    || {
-        try_create_int_counter(
-        "near_transaction_batch_signature_verify_success_total",
-        "The number of successful transaction batch signature verifications since starting this node",
-    )
-    .unwrap()
-    },
-);
-
-pub static TRANSACTION_BATCH_SIGNATURE_VERIFY_FAILURE_TOTAL: LazyLock<IntCounter> = LazyLock::new(
-    || {
-        try_create_int_counter(
-        "near_transaction_batch_signature_verify_failure_total",
-        "The number of transaction batch signature verifications that failed since starting this node",
-    )
-    .unwrap()
-    },
-);
 
 pub static TRANSACTION_PROCESSED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     try_create_int_counter(
@@ -201,6 +216,14 @@ pub static PREFETCH_QUEUE_FULL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
     .unwrap()
 });
+pub static EXTERNAL_CALL_PROCESSED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "near_ecc_processed_total",
+        "The number of external calls applied since starting this node, by verdict: accepted, or why the call was refused",
+        &["result"],
+    )
+    .unwrap()
+});
 pub static FUNCTION_CALL_PROCESSED: LazyLock<IntCounterVec> = LazyLock::new(|| {
     try_create_int_counter_vec(
         "near_function_call_processed",
@@ -250,6 +273,20 @@ pub static FUNCTION_CALL_PROCESSED_HOST_ERRORS: LazyLock<IntCounterVec> = LazyLo
         "near_function_call_processed_host_errors",
         "The number of function calls resulting in host errors, since starting this node",
         &["error_type"],
+    )
+    .unwrap()
+});
+pub static FUNCTION_CALL_PROCESSED_LINK_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_function_call_processed_link_errors",
+        "The number of function calls resulting in link errors, since starting this node",
+    )
+    .unwrap()
+});
+pub static FUNCTION_CALL_PROCESSED_LOADING_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_function_call_processed_loading_errors",
+        "The number of function calls resulting in loading errors, since starting this node",
     )
     .unwrap()
 });
@@ -397,6 +434,16 @@ pub static RECEIPT_RECORDED_SIZE_UPPER_BOUND_RATIO: LazyLock<HistogramVec> = Laz
     )
     .unwrap()
 });
+pub static CHUNK_COLD_CONTRACT_BYTES: LazyLock<HistogramVec> = LazyLock::new(|| {
+    try_create_histogram_vec(
+        "near_chunk_cold_contract_bytes",
+        "cold code bytes touched in a chunk",
+        &["shard_id"],
+        Some(buckets_for_chunk_cold_contract_bytes()),
+    )
+    .unwrap()
+});
+
 pub static CHUNK_RECORDED_SIZE: LazyLock<HistogramVec> = LazyLock::new(|| {
     try_create_histogram_vec(
         "near_chunk_recorded_size",
@@ -618,6 +665,11 @@ fn buckets_for_recorded_trie_column_size() -> Vec<f64> {
     buckets
 }
 
+/// Buckets from 0 to 16 MiB in 1 MiB steps.
+fn buckets_for_chunk_cold_contract_bytes() -> Vec<f64> {
+    linear_buckets(0., 1024. * 1024., 17).unwrap()
+}
+
 /// Buckets from 0 to 15.2MB
 fn buckets_for_chunk_storage_proof_size() -> Vec<f64> {
     linear_buckets(0., 800_000., 20).unwrap()
@@ -656,6 +708,12 @@ pub struct ApplyMetrics {
 }
 
 impl ApplyMetrics {
+    /// The gas and the compute that the chunk's transactions counted toward the chunk's limits.
+    #[cfg(test)]
+    pub(crate) fn tx_gas_and_compute(&self) -> (u64, u64) {
+        (self.tx_gas, self.tx_compute_usage)
+    }
+
     /// Updates the internal accumulated counters and returns the difference to
     /// the old counters.
     fn update_accumulated(&mut self, gas: u64, compute: u64) -> (u64, u64) {

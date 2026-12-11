@@ -17,20 +17,19 @@ anyhow = { workspace = true, optional = true }
 blst.workspace = true
 bn.workspace = true
 borsh.workspace = true
+dashmap.workspace = true
 ed25519-dalek.workspace = true
 enum-map.workspace = true
-finite-wasm = { workspace = true, features = ["instrument"], optional = true }
 finite-wasm-6 = { workspace = true, optional = true }
-lru.workspace = true
-memoffset = { workspace = true, optional = true }
 num-rational.workspace = true
+object = { workspace = true, features = ["elf", "read_core", "unaligned"], optional = true }
+p256.workspace = true
 parking_lot.workspace = true
 prefix-sum-vec = { workspace = true, optional = true }
 prometheus = { workspace = true, optional = true }
 rand.workspace = true
-rayon.workspace = true
+rayon = { workspace = true, optional = true }
 ripemd.workspace = true
-rustix = { workspace = true, features = ["fs"] }
 serde.workspace = true
 sha2.workspace = true
 sha3.workspace = true
@@ -40,7 +39,6 @@ tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 wasm-encoder = { workspace = true, features = ["wasmparser"], optional = true }
-wasmparser = { workspace = true, optional = true }
 wasmparser-236 = { workspace = true, optional = true }
 wasmtime = { workspace = true, features = [
     "call-hook",
@@ -49,6 +47,7 @@ wasmtime = { workspace = true, features = [
     "runtime",
 ], optional = true }
 
+near-cache.workspace = true
 near-crypto.workspace = true
 near-o11y = { workspace = true, optional = true }
 near-parameters.workspace = true
@@ -57,12 +56,11 @@ near-schema-checker-lib.workspace = true
 
 bytesize.workspace = true
 
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-near-vm-compiler = { workspace = true, optional = true }
-near-vm-compiler-singlepass = { workspace = true, optional = true }
-near-vm-engine = { workspace = true, optional = true }
-near-vm-types = { workspace = true, optional = true }
-near-vm-vm = { workspace = true, optional = true }
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
 
 [dev-dependencies]
 arbitrary.workspace = true
@@ -84,27 +82,15 @@ wasm-smith.workspace = true
 wat.workspace = true
 
 [features]
-wasmtime_vm = ["wasmtime", "anyhow", "prepare"]
-near_vm = [
-    "near-vm-compiler",
-    "near-vm-compiler-singlepass",
-    "near-vm-engine",
-    "near-vm-types",
-    "near-vm-vm",
-    "memoffset",
-    "prepare",
-]
+default = ["wasmtime_vm"]
+wasmtime_vm = ["wasmtime", "anyhow", "object", "prepare", "rayon"]
 prepare = [
-    "finite-wasm",
     "finite-wasm-6",
     "wasm-encoder",
-    "wasmparser",
     "wasmparser-236",
     "prefix-sum-vec",
     "metrics",
 ]
-
-no_cpu_compatibility_checks = []
 
 metrics = ["prometheus", "near-o11y"]
 
@@ -114,7 +100,7 @@ nightly = [
     "near-primitives-core/nightly",
 ]
 sandbox = ["near-o11y/sandbox"]
-test_features = []
+test_features = ["near-cache/test_features"]
 protocol_schema = [
     "near-crypto/protocol_schema",
     "near-parameters/protocol_schema",
@@ -124,6 +110,16 @@ protocol_schema = [
 
 # Use this feature to enable counting of fees and costs applied.
 costs_counting = []
+
+[[bin]]
+name = "bench-contracts-compilation"
+path = "benchmarks/compile_contracts.rs"
+required-features = ["wasmtime_vm"]
+
+[[test]]
+name = "compiler_daemon"
+harness = false
+required-features = ["wasmtime_vm", "test_features"]
 
 [package.metadata.cargo-machete]
 ignored = ["prometheus"]

@@ -46,7 +46,7 @@ fn load_trie_from_flat_state(
             shard_uid.to_string(),
         )?
     } else {
-        load_memtrie_single_thread(store, shard_uid)?
+        load_memtrie_single_thread(store, shard_uid)
     };
 
     tracing::info!(target: "memtrie", shard_uid=%shard_uid, duration = ?load_start.elapsed(), "done loading trie from flat state");
@@ -60,16 +60,12 @@ fn load_trie_from_flat_state(
     Ok(MemTries::new_from_arena_and_root(shard_uid, block_height, arena, root_id))
 }
 
-fn load_memtrie_single_thread(
-    store: &Store,
-    shard_uid: ShardUId,
-) -> Result<(STArena, MemTrieNodeId), StorageError> {
+fn load_memtrie_single_thread(store: &Store, shard_uid: ShardUId) -> (STArena, MemTrieNodeId) {
     tracing::info!(target: "memtrie", shard_uid=%shard_uid, "loading trie from flat state");
     let mut arena = STArena::new(shard_uid.to_string());
     let mut recon = TrieConstructor::new(&mut arena);
     let mut num_keys_loaded = 0;
-    for item in store.flat_store().iter(shard_uid) {
-        let (key, value) = item?;
+    for (key, value) in store.flat_store().iter(shard_uid) {
         recon.add_leaf(NibbleSlice::new(&key), value);
         num_keys_loaded += 1;
         if num_keys_loaded % 1000000 == 0 {
@@ -83,7 +79,7 @@ fn load_memtrie_single_thread(
         }
     }
     let root_id = recon.finalize().expect("state root cannot be empty");
-    Ok((arena, root_id))
+    (arena, root_id)
 }
 
 fn get_state_root(
@@ -93,12 +89,6 @@ fn get_state_root(
 ) -> Result<StateRoot, StorageError> {
     let chunk_extra = store
         .get_ser::<ChunkExtra>(DBCol::ChunkExtra, &get_block_shard_uid(&block_hash, &shard_uid))
-        .map_err(|err| {
-            StorageError::StorageInconsistentState(format!(
-                "Cannot fetch ChunkExtra for block {} in shard {}: {:?}",
-                block_hash, shard_uid, err
-            ))
-        })?
         .ok_or_else(|| {
             StorageError::StorageInconsistentState(format!(
                 "No ChunkExtra for block {} in shard {}",
@@ -114,15 +104,19 @@ fn get_state_root(
 /// flat storage currently has, i.e. one for the final block, and one for each
 /// block that flat storage has a delta for, possibly in more than one fork.
 /// `state_root` parameter is required if `ChunkExtra` is not available, e.g. on catchup.
+///
+/// Returns the loaded memtries, the height up to which deltas have been applied,
+/// and the number of deltas applied during loading (i.e. those that accumulated
+/// above the flat head while the base trie was being loaded).
 pub fn load_trie_from_flat_state_and_delta(
     store: &Store,
     shard_uid: ShardUId,
     state_root: Option<StateRoot>,
     parallelize: bool,
-) -> Result<MemTries, StorageError> {
+) -> Result<(MemTries, BlockHeight, usize), StorageError> {
     tracing::debug!(target: "memtrie", %shard_uid, "loading base trie from flat state");
     let flat_store = store.flat_store();
-    let flat_head = match flat_store.get_flat_storage_status(shard_uid)? {
+    let flat_head = match flat_store.get_flat_storage_status(shard_uid) {
         FlatStorageStatus::Ready(status) => status.flat_head,
         FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(status)) => {
             tracing::warn!(
@@ -144,43 +138,68 @@ pub fn load_trie_from_flat_state_and_delta(
     };
 
     let mut memtries =
-        load_trie_from_flat_state(&store, shard_uid, state_root, flat_head.height, parallelize)
-            .unwrap();
+        load_trie_from_flat_state(&store, shard_uid, state_root, flat_head.height, parallelize)?;
 
-    tracing::debug!(target: "memtrie", %shard_uid, "loading flat state deltas");
+    let (max_height, num_deltas) =
+        apply_deltas_to_memtries(store, shard_uid, &mut memtries, flat_head.height)?;
+
+    tracing::debug!(target: "memtrie", %shard_uid, "done loading memtries for shard");
+    Ok((memtries, max_height, num_deltas))
+}
+
+/// Applies all flat state deltas to the given memtries that are not already
+/// present. This is used both during initial loading and for catch-up after
+/// background memtrie loading.
+///
+/// `base_height` is the height up to which deltas have already been applied.
+/// Deltas at or below this height are skipped. Returns the height of the
+/// highest delta that was applied (or `base_height` if no deltas were applied)
+/// and the number of deltas applied.
+pub fn apply_deltas_to_memtries(
+    store: &Store,
+    shard_uid: ShardUId,
+    memtries: &mut MemTries,
+    base_height: BlockHeight,
+) -> Result<(BlockHeight, usize), StorageError> {
+    let flat_store = store.flat_store();
+
+    tracing::debug!(target: "memtrie", %shard_uid, %base_height, "loading flat state deltas");
     // We load the deltas in order of height, so that we always have the previous state root
-    // already loaded.
-    let mut sorted_deltas: BTreeSet<(BlockHeight, CryptoHash, CryptoHash)> = Default::default();
-    for delta in flat_store.get_all_deltas_metadata(shard_uid).unwrap() {
-        sorted_deltas.insert((delta.block.height, delta.block.hash, delta.block.prev_hash));
-    }
+    // already loaded. Deltas without changes are skipped, as are deltas at or below the base
+    // height (already incorporated into the base state).
+    let sorted_deltas: BTreeSet<_> = flat_store
+        .get_all_deltas_metadata(shard_uid)
+        .into_iter()
+        .filter(|delta| delta.has_changes() && delta.block.height > base_height)
+        .map(|delta| (delta.block.height, delta.block.hash, delta.block.prev_hash))
+        .collect();
 
     tracing::debug!(target: "memtrie", %shard_uid, num_deltas = sorted_deltas.len(), "deltas to apply");
+    let num_deltas = sorted_deltas.len();
+    let max_height = sorted_deltas.last().map(|(height, _, _)| *height).unwrap_or(base_height);
     for (height, hash, prev_hash) in sorted_deltas {
-        let delta = flat_store.get_delta(shard_uid, hash).unwrap();
-        if let Some(changes) = delta {
-            let old_state_root = get_state_root(store, prev_hash, shard_uid)?;
-            let new_state_root = get_state_root(store, hash, shard_uid)?;
+        let Some(changes) = flat_store.get_delta(shard_uid, hash) else { continue };
 
-            let mut trie_update = memtries.update(old_state_root, TrackingMode::None)?;
-            for (key, value) in changes.0 {
-                match value {
-                    Some(value) => {
-                        trie_update.insert_memtrie_only(&key, value)?;
-                    }
-                    None => trie_update.generic_delete(0, &key, AccessOptions::DEFAULT)?,
-                };
-            }
+        let new_state_root = get_state_root(store, hash, shard_uid)?;
+        let old_state_root = get_state_root(store, prev_hash, shard_uid)?;
 
-            let memtrie_changes = trie_update.to_memtrie_changes_only();
-            let new_root_after_apply = memtries.apply_memtrie_changes(height, &memtrie_changes);
-            assert_eq!(new_root_after_apply, new_state_root);
+        let mut trie_update = memtries.update(old_state_root, TrackingMode::None)?;
+        for (key, value) in changes.0 {
+            match value {
+                Some(value) => {
+                    trie_update.insert_memtrie_only(&key, value)?;
+                }
+                None => trie_update.generic_delete(0, &key, AccessOptions::DEFAULT)?,
+            };
         }
+
+        let memtrie_changes = trie_update.to_memtrie_changes_only();
+        let new_root_after_apply = memtries.apply_memtrie_changes(height, &memtrie_changes);
+        assert_eq!(new_root_after_apply, new_state_root);
         tracing::debug!(target: "memtrie", %shard_uid, %height, "applied memtrie changes for height");
     }
 
-    tracing::debug!(target: "memtrie", %shard_uid, "done loading memtries for shard");
-    Ok(memtries)
+    Ok((max_height, num_deltas))
 }
 
 #[cfg(test)]
@@ -195,6 +214,7 @@ mod tests {
     };
     use crate::trie::mem::loading::load_trie_from_flat_state;
     use crate::trie::mem::lookup::memtrie_lookup;
+    use crate::trie::mem::memtrie_update::TrackingMode;
     use crate::trie::mem::nibbles_utils::{all_two_nibble_nibbles, multi_hex_to_nibbles};
     use crate::trie::update::TrieUpdateResult;
     use crate::trie::{AccessOptions, AccessTracker};
@@ -207,6 +227,7 @@ mod tests {
     use near_primitives::types::{StateChangeCause, StateRoot};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
+    use std::thread::Builder;
 
     fn check_maybe_parallelize(keys: Vec<Vec<u8>>, parallelize: bool) {
         let (shard_tries, shard_layout) = TestTriesBuilder::new().with_flat_storage(true).build2();
@@ -414,7 +435,7 @@ mod tests {
             FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head: chain.get_block(0) }),
         );
         store_update.set(shard_uid, test_key.to_vec(), Some(FlatStateValue::inlined(&test_val0)));
-        store_update.commit().unwrap();
+        store_update.commit();
 
         // Populate the initial trie at block 0 too.
         let state_root_0 = test_populate_trie(
@@ -465,7 +486,10 @@ mod tests {
         // Load into memory. It should load the base flat state (block 0), plus all
         // four deltas. We'll check against the state roots at each block; they should
         // all exist in the loaded memtrie.
-        let memtries = load_trie_from_flat_state_and_delta(&store, shard_uid, None, true).unwrap();
+        let (memtries, max_height, num_deltas) =
+            load_trie_from_flat_state_and_delta(&store, shard_uid, None, true).unwrap();
+        assert_eq!(max_height, 4);
+        assert_eq!(num_deltas, 4);
 
         assert_eq!(
             memtrie_lookup(memtries.get_root(&state_root_0).unwrap(), &test_key.to_vec(), None)
@@ -524,9 +548,124 @@ mod tests {
                 .unwrap()
                 .into(),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
 
         trie_changes.new_root
+    }
+
+    /// The longest key there is: a `ContractData` column byte, a 64 byte account, the
+    /// separator and a 2048 byte storage key. 2114 bytes is 4228 nibbles of depth.
+    const MAX_TRIE_KEY_LEN: usize = 1 + 64 + 1 + 2048;
+
+    /// One sibling per nibble of an all-zero key, each diverging exactly there, which
+    /// puts the key under a chain of `2 * key_len` branch nodes.
+    fn long_path_changes(key_len: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        let deep_key = vec![0u8; key_len];
+        let mut keys = vec![deep_key.clone()];
+        for nibble in 0..2 * key_len {
+            let mut sibling = deep_key[..nibble / 2].to_vec();
+            sibling.push(if nibble.is_multiple_of(2) { 0x10 } else { 0x01 });
+            keys.push(sibling);
+        }
+        keys.into_iter().map(|key| (key, Some(b"v".to_vec()))).collect()
+    }
+
+    /// The parallel loader plans from State and loads subtrees from FlatState, so the
+    /// path has to go into both.
+    fn populate_long_path(shard_tries: &ShardTries, shard_uid: ShardUId) -> StateRoot {
+        let changes = long_path_changes(MAX_TRIE_KEY_LEN);
+        test_populate_flat_storage(
+            shard_tries,
+            shard_uid,
+            &CryptoHash::default(),
+            &CryptoHash::default(),
+            &changes,
+        );
+        // Under `cfg(test)` `Trie::update` runs a recursive `memory_usage_verify` that
+        // would itself blow the stack here. Recording reads skips it; a node never runs it.
+        let trie = shard_tries
+            .get_trie_for_shard(shard_uid, Trie::EMPTY_ROOT)
+            .recording_reads_new_recorder();
+        let trie_changes = trie.update(changes.into_iter(), AccessOptions::DEFAULT).unwrap();
+        let mut store_update = shard_tries.store_update();
+        let state_root = shard_tries.apply_all(&trie_changes, shard_uid, &mut store_update);
+        store_update.commit();
+        state_root
+    }
+
+    /// Loads and frees a trie whose path is as deep as a key can make it, on the stacks the
+    /// code gets in production: a default 2 MiB thread for the single-threaded loader and
+    /// `delete_root`, 8 MiB rayon workers for the parallel loader.
+    #[test]
+    fn test_memtrie_load_longest_path() {
+        let (shard_tries, shard_layout) = TestTriesBuilder::new().with_flat_storage(true).build2();
+        let shard_uid = shard_layout.shard_uids().next().unwrap();
+        let state_root = populate_long_path(&shard_tries, shard_uid);
+
+        let tries = shard_tries.clone();
+        Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let mut memtries = load_trie_from_flat_state(
+                    &tries.store().store(),
+                    shard_uid,
+                    state_root,
+                    123,
+                    false,
+                )
+                .unwrap();
+                memtries.delete_root(&state_root);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        // neard gives the global rayon pool 8 MiB stacks.
+        let pool = rayon::ThreadPoolBuilder::new().stack_size(8 << 20).build().unwrap();
+        pool.install(|| {
+            load_trie_from_flat_state(
+                &shard_tries.store().store(),
+                shard_uid,
+                state_root,
+                123,
+                true,
+            )
+            .unwrap();
+        });
+    }
+
+    /// Updates the deepest key, which rewrites every node on the longest path, on the default
+    /// 2 MiB stack that chunk application threads get. Finalizing an update recurses once per
+    /// rewritten node.
+    #[test]
+    fn test_memtrie_update_longest_path() {
+        let (shard_tries, shard_layout) = TestTriesBuilder::new().with_flat_storage(true).build2();
+        let shard_uid = shard_layout.shard_uids().next().unwrap();
+        let state_root = populate_long_path(&shard_tries, shard_uid);
+
+        Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let mut memtries = load_trie_from_flat_state(
+                    &shard_tries.store().store(),
+                    shard_uid,
+                    state_root,
+                    123,
+                    false,
+                )
+                .unwrap();
+                let mut update = memtries.update(state_root, TrackingMode::Refcounts).unwrap();
+                update.insert(&vec![0u8; MAX_TRIE_KEY_LEN], b"w".to_vec()).unwrap();
+                let trie_changes = update.to_trie_changes();
+                let memtrie_changes = trie_changes.memtrie_changes.as_ref().unwrap();
+                // One branch per nibble of the key, plus its leaf.
+                assert_eq!(memtrie_changes.node_ids_with_hashes.len(), 2 * MAX_TRIE_KEY_LEN + 1);
+                let new_root = memtries.apply_memtrie_changes(124, memtrie_changes);
+                assert_eq!(new_root, trie_changes.new_root);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// Writes the state root into chunk extra for the given block and shard,
@@ -539,9 +678,11 @@ mod tests {
     ) {
         let chunk_extra = ChunkExtra::new_with_only_state_root(&state_root);
         let mut store_update = store.store_update();
-        store_update
-            .set_ser(DBCol::ChunkExtra, &get_block_shard_uid(&block_hash, &shard_uid), &chunk_extra)
-            .unwrap();
-        store_update.commit().unwrap();
+        store_update.set_ser(
+            DBCol::ChunkExtra,
+            &get_block_shard_uid(&block_hash, &shard_uid),
+            &chunk_extra,
+        );
+        store_update.commit();
     }
 }

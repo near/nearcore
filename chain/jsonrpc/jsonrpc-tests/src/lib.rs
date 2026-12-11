@@ -1,17 +1,24 @@
-use std::sync::Arc;
-
 use axum::Router;
-use axum_test::TestServer;
 use near_async::ActorSystem;
-use near_async::messaging::{IntoMultiSender, IntoSender, noop};
-use near_chain::ChainGenesis;
+use near_async::messaging::{IntoMultiSender, IntoSender, LateBoundSender, noop};
+use near_chain::spice::chunk_application::ChunkPersistenceConfig;
+use near_chain::spice::core::SpiceCoreReader;
+use near_chain::spice::core_writer_actor::SpiceCoreWriterActor;
+use near_chain::types::RuntimeAdapter;
+use near_chain::{ApplyChunksSpawner, ChainGenesis};
 use near_chain_configs::test_utils::TestClientConfigParams;
-use near_chain_configs::{ClientConfig, Genesis, MutableConfigValue, TrackedShardsConfig};
+use near_chain_configs::{
+    AdversarialMode, ClientConfig, Genesis, MutableConfigValue, TrackedShardsConfig,
+};
 use near_client::adversarial::Controls;
 use near_client::client_actor::SpiceClientConfig;
+use near_client::spice::chunk_executor_actor::ChunkExecutorActor;
+use near_client::spice::chunk_validator_actor::SpiceChunkValidatorActor;
+use near_client::spice::data_distributor_actor::SpiceDataDistributorActor;
 use near_client::{RpcHandlerConfig, ViewClientActor, spawn_rpc_handler_actor, start_client};
 use near_crypto::{KeyType, PublicKey};
 use near_epoch_manager::{EpochManager, shard_tracker::ShardTracker};
+use near_jsonrpc::sharded_rpc::ShardedRpcPool;
 use near_jsonrpc::{RpcConfig, create_jsonrpc_app};
 use near_jsonrpc_primitives::types::entity_debug::DummyEntityDebugHandler;
 use near_network::tcp;
@@ -19,10 +26,15 @@ use near_primitives::epoch_info::RngSeed;
 use near_primitives::network::PeerId;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, NumSeats};
+use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
+use near_store::adapter::StoreAdapter as _;
 use near_store::genesis::initialize_genesis_state;
 use near_store::test_utils::create_test_store;
 use near_time::Clock;
 use nearcore::NightshadeRuntime;
+use parking_lot::RwLock;
+use std::sync::Arc;
+use tokio::task::JoinHandle;
 
 pub const TEST_SEED: RngSeed = [3; 32];
 
@@ -37,11 +49,12 @@ pub struct TestSetup {
     pub server_addr: String,
     pub tempdir: Arc<tempfile::TempDir>,
     pub actor_system: Option<ActorSystem>,
-    _test_server: TestServer, // Keep server alive but don't expose it
+    server_task: JoinHandle<()>,
 }
 
 impl Drop for TestSetup {
     fn drop(&mut self) {
+        self.server_task.abort();
         self.actor_system.take().unwrap().stop();
     }
 }
@@ -50,8 +63,7 @@ impl Drop for TestSetup {
 ///
 /// This function creates:
 /// - Real ClientActor, ViewClientActor, and RpcHandlerActor (no mocking)
-/// - Axum Router for testing (no TCP binding)
-/// - TestServer for in-memory HTTP testing
+/// - Axum Router served over HTTP on a free local port
 /// - Minimal dependencies (no complex network mocking)
 ///
 /// # Parameters
@@ -95,6 +107,7 @@ pub fn create_test_setup_with_accounts_and_validity(
 
     // 2. Create runtime
     let tempdir = tempfile::TempDir::new().expect("Failed to create temp directory");
+    let chain_store = store.chain_store();
     let runtime =
         NightshadeRuntime::test(tempdir.path(), store, &genesis.config, epoch_manager.clone());
 
@@ -121,7 +134,7 @@ pub fn create_test_setup_with_accounts_and_validity(
         max_block_prod_time: 200,
         num_block_producer_seats: num_validator_seats,
         archive: false,
-        state_sync_enabled: true,
+        transaction_pool_size_limit: None,
     });
 
     // 6. Create ViewClientActor
@@ -140,11 +153,30 @@ pub fn create_test_setup_with_accounts_and_validity(
     );
 
     // 7. Create ClientActor
+    let chunk_executor_adapter = LateBoundSender::new();
+    let spice_chunk_validator_adapter = LateBoundSender::new();
+    let spice_data_distributor_adapter = LateBoundSender::new();
+    let spice_core_writer_adapter = LateBoundSender::new();
+    let spice_client_config = if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
+        SpiceClientConfig {
+            chunk_executor_sender: chunk_executor_adapter.as_multi_sender(),
+            spice_chunk_validator_sender: spice_chunk_validator_adapter.as_sender(),
+            spice_data_distributor_sender: spice_data_distributor_adapter.as_sender(),
+            spice_core_writer_sender: spice_core_writer_adapter.as_sender(),
+        }
+    } else {
+        SpiceClientConfig {
+            chunk_executor_sender: noop().into_multi_sender(),
+            spice_chunk_validator_sender: noop().into_sender(),
+            spice_data_distributor_sender: noop().into_sender(),
+            spice_core_writer_sender: noop().into_sender(),
+        }
+    };
     let client_result = start_client(
         Clock::real(),
         actor_system.clone(),
         client_config.clone(),
-        chain_genesis,
+        chain_genesis.clone(),
         epoch_manager.clone(),
         shard_tracker.clone(),
         runtime.clone(),
@@ -163,13 +195,79 @@ pub fn create_test_setup_with_accounts_and_validity(
         Some(TEST_SEED),
         noop().into_multi_sender(),
         block_notification_watch_sender,
-        SpiceClientConfig {
-            chunk_executor_sender: noop().into_sender(),
-            spice_chunk_validator_sender: noop().into_sender(),
-            spice_data_distributor_sender: noop().into_sender(),
-            spice_core_writer_sender: noop().into_sender(),
-        },
+        spice_client_config,
     );
+
+    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
+        let spice_core_reader = SpiceCoreReader::new(
+            runtime.store().chain_store(),
+            epoch_manager.clone(),
+            chain_genesis.gas_limit,
+        );
+        let spice_core_writer_actor = SpiceCoreWriterActor::new(
+            runtime.store().chain_store(),
+            epoch_manager.clone(),
+            shard_tracker.clone(),
+            signer.clone(),
+            spice_core_reader.clone(),
+            chunk_executor_adapter.as_sender(),
+            spice_chunk_validator_adapter.as_sender(),
+        );
+        let spice_core_writer_addr = actor_system.spawn_tokio_actor(spice_core_writer_actor);
+        spice_core_writer_adapter.bind(spice_core_writer_addr);
+
+        let spice_data_distributor_actor = SpiceDataDistributorActor::new(
+            Clock::real(),
+            epoch_manager.clone(),
+            runtime.store().chain_store(),
+            signer.clone(),
+            shard_tracker.clone(),
+            spice_core_reader,
+            noop().into_multi_sender(),
+            chunk_executor_adapter.as_sender(),
+            spice_chunk_validator_adapter.as_sender(),
+            spice_chunk_validator_adapter.as_sender(),
+            spice_chunk_validator_adapter.as_sender(),
+        );
+        let spice_data_distributor_addr =
+            actor_system.spawn_tokio_actor(spice_data_distributor_actor);
+        spice_data_distributor_adapter.bind(spice_data_distributor_addr);
+
+        let chunk_executor_actor = ChunkExecutorActor::new(
+            runtime.store().clone(),
+            &chain_genesis,
+            runtime.clone(),
+            epoch_manager.clone(),
+            shard_tracker.clone(),
+            noop().into_multi_sender(),
+            signer.clone(),
+            {
+                let thread_limit = runtime.get_shard_limit(PROTOCOL_VERSION) as usize * 3;
+                ApplyChunksSpawner::default().into_spawner(thread_limit)
+            },
+            chunk_executor_adapter.as_sender(),
+            spice_core_writer_adapter.as_sender(),
+            spice_data_distributor_adapter.as_multi_sender(),
+            ChunkPersistenceConfig::default(),
+            None,
+        );
+        let chunk_executor_addr = actor_system.spawn_tokio_actor(chunk_executor_actor);
+        chunk_executor_adapter.bind(chunk_executor_addr);
+
+        let spice_chunk_validator_actor = SpiceChunkValidatorActor::new(
+            runtime.store().clone(),
+            &chain_genesis,
+            runtime.clone(),
+            epoch_manager.clone(),
+            noop().into_multi_sender(),
+            signer.clone(),
+            spice_core_writer_adapter.as_sender(),
+            ApplyChunksSpawner::default(),
+        );
+        let spice_chunk_validator_addr =
+            actor_system.spawn_tokio_actor(spice_chunk_validator_actor);
+        spice_chunk_validator_adapter.bind(spice_chunk_validator_addr);
+    }
 
     // 8. Create RpcHandlerActor
     let rpc_handler_config = RpcHandlerConfig {
@@ -178,14 +276,17 @@ pub fn create_test_setup_with_accounts_and_validity(
         epoch_length: client_config.epoch_length,
         transaction_validity_period,
         disable_tx_routing: client_config.disable_tx_routing,
+        spice_pending_transaction_queue_enabled: client_config
+            .spice_pending_transaction_queue_enabled(),
     };
 
     let rpc_handler_actor = spawn_rpc_handler_actor(
         actor_system.clone(),
         rpc_handler_config,
         client_result.tx_pool,
+        client_result.pending_transaction_queue,
         epoch_manager,
-        shard_tracker,
+        shard_tracker.clone(),
         signer,
         runtime,
         noop().into_multi_sender(),
@@ -199,10 +300,20 @@ pub fn create_test_setup_with_accounts_and_validity(
         polling_config: Default::default(),
         limits_config: Default::default(),
         enable_debug_rpc: false,
+        enable_indexer_rpc: false,
         experimental_debug_pages_src_path: None,
+        indexer_max_concurrent_requests: 1,
+        sharded_rpc: None,
     };
 
+    let pool = Arc::new(RwLock::new(ShardedRpcPool::new(
+        rpc_config.sharded_rpc.clone(),
+        shard_tracker,
+        chain_store,
+    )));
+
     let app = create_jsonrpc_app(
+        Clock::real(),
         rpc_config,
         genesis.config,
         client_result.client_actor.into_multi_sender(),
@@ -210,23 +321,25 @@ pub fn create_test_setup_with_accounts_and_validity(
         rpc_handler_actor.into_multi_sender(),
         noop().into_multi_sender(),
         block_notification_watch_receiver,
-        #[cfg(feature = "test_features")]
         noop().into_multi_sender(),
+        AdversarialMode::Rpc,
         Arc::new(DummyEntityDebugHandler {}),
+        pool,
     );
 
-    // 10. Create TestServer with real HTTP transport to get an address
-    let test_server: TestServer = TestServer::builder()
-        .http_transport()
-        .build(app.clone())
-        .expect("Failed to create TestServer");
-    let server_addr = test_server.server_address().unwrap().to_string();
+    // 10. Serve the app on a free local port
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server_addr = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let server_app = app.clone();
+    let server_task = tokio::spawn(async move { axum::serve(listener, server_app).await.unwrap() });
 
     TestSetup {
         app,
         server_addr,
         tempdir: Arc::new(tempdir),
         actor_system: Some(actor_system),
-        _test_server: test_server,
+        server_task,
     }
 }

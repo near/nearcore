@@ -1,19 +1,19 @@
 use crate::account::{AccessKey, Account};
 use crate::hash::{CryptoHash, hash};
-use crate::receipt::{Receipt, ReceiptOrStateStoredReceipt, ReceivedData};
+use crate::receipt::{Receipt, ReceivedData, StateStoredReceipt};
 use crate::shard_layout::ShardLayout;
 use crate::trie_key::trie_key_parsers::{
     parse_account_id_from_access_key_key, parse_account_id_from_account_key,
     parse_account_id_from_contract_code_key, parse_account_id_from_contract_data_key,
     parse_account_id_from_received_data_key, parse_data_id_from_received_data_key,
     parse_data_key_from_contract_data_key, parse_index_from_delayed_receipt_key,
-    parse_public_key_from_access_key_key,
+    parse_key_handle_from_access_key_key, parse_nonce_index_from_gas_key_key,
 };
 use crate::trie_key::{TrieKey, col};
 use crate::types::{AccountId, StoreKey, StoreValue};
 use borsh::BorshDeserialize;
-use near_crypto::PublicKey;
-use near_primitives_core::types::ShardId;
+use near_crypto::PublicKeyHandle;
+use near_primitives_core::types::{Nonce, NonceIndex, ShardId};
 use serde_with::base64::Base64;
 use serde_with::serde_as;
 use std::fmt::{Display, Formatter};
@@ -45,7 +45,7 @@ pub enum StateRecord {
         code: Vec<u8>,
     },
     /// Access key associated with some account.
-    AccessKey { account_id: AccountId, public_key: PublicKey, access_key: AccessKey },
+    AccessKey { account_id: AccountId, public_key: PublicKeyHandle, access_key: AccessKey },
     /// Postponed Action Receipt.
     PostponedReceipt(Box<Receipt>),
     /// Received data from DataReceipt encoded in base64 for the given account_id and data_id.
@@ -59,9 +59,39 @@ pub enum StateRecord {
     /// Delayed Receipt.
     /// The receipt was delayed because the shard was overwhelmed.
     DelayedReceipt(DelayedReceipt),
+    /// Nonce for a gas key index.
+    GasKeyNonce {
+        account_id: AccountId,
+        public_key: PublicKeyHandle,
+        index: NonceIndex,
+        nonce: Nonce,
+    },
 }
 
 impl StateRecord {
+    /// Constructor for [`StateRecord::AccessKey`] that accepts anything
+    /// convertible into [`PublicKeyHandle`] (notably a `PublicKey` or `&PublicKey`).
+    /// Encapsulates the pubkey → trie-storage-handle conversion so call
+    /// sites don't have to remember the `.into()`.
+    pub fn access_key(
+        account_id: AccountId,
+        public_key: impl Into<PublicKeyHandle>,
+        access_key: AccessKey,
+    ) -> Self {
+        Self::AccessKey { account_id, public_key: public_key.into(), access_key }
+    }
+
+    /// Constructor for [`StateRecord::GasKeyNonce`] that accepts anything
+    /// convertible into [`PublicKeyHandle`].
+    pub fn gas_key_nonce(
+        account_id: AccountId,
+        public_key: impl Into<PublicKeyHandle>,
+        index: NonceIndex,
+        nonce: Nonce,
+    ) -> Self {
+        Self::GasKeyNonce { account_id, public_key: public_key.into(), index, nonce }
+    }
+
     /// NOTE: This function is not safe to be running during block production. It contains a lot
     /// of `unwrap` and should only be used during `state_dump`.
     /// Most `unwrap()` here are because the implementation of columns and data are internal and
@@ -93,10 +123,16 @@ impl StateRecord {
                 code: value,
             }),
             col::ACCESS_KEY => {
-                let access_key = AccessKey::try_from_slice(&value)?;
                 let account_id = parse_account_id_from_access_key_key(key)?;
-                let public_key = parse_public_key_from_access_key_key(key, &account_id)?;
-                Some(StateRecord::AccessKey { account_id, public_key, access_key })
+                let key_handle = parse_key_handle_from_access_key_key(key, &account_id)?;
+                let index = parse_nonce_index_from_gas_key_key(key, &account_id, &key_handle)?;
+                if let Some(index) = index {
+                    let nonce = u64::try_from_slice(&value)?;
+                    Some(StateRecord::gas_key_nonce(account_id, key_handle, index, nonce))
+                } else {
+                    let access_key = AccessKey::try_from_slice(&value)?;
+                    Some(StateRecord::access_key(account_id, key_handle, access_key))
+                }
             }
             col::RECEIVED_DATA => {
                 let data = ReceivedData::try_from_slice(&value)?.data;
@@ -104,6 +140,7 @@ impl StateRecord {
                 let data_id = parse_data_id_from_received_data_key(key, &account_id)?;
                 Some(StateRecord::ReceivedData { account_id, data_id, data })
             }
+            col::CONTRACT_COMPILATION_STATUS => None,
             col::POSTPONED_RECEIPT_ID => None,
             col::PENDING_DATA_COUNT => None,
             col::POSTPONED_RECEIPT => {
@@ -116,7 +153,7 @@ impl StateRecord {
                 None
             }
             col::DELAYED_RECEIPT_OR_INDICES => {
-                let receipt = ReceiptOrStateStoredReceipt::try_from_slice(&value)?.into_receipt();
+                let receipt = StateStoredReceipt::try_from_slice(&value)?.into_receipt();
                 let index = Some(parse_index_from_delayed_receipt_key(key)?);
                 Some(StateRecord::DelayedReceipt(DelayedReceipt {
                     index,
@@ -136,6 +173,7 @@ impl StateRecord {
             StateRecord::Data { .. } => "Data",
             StateRecord::Contract { .. } => "Contract",
             StateRecord::AccessKey { .. } => "AccessKey",
+            StateRecord::GasKeyNonce { .. } => "GasKeyNonce",
             StateRecord::PostponedReceipt { .. } => "PostponedReceipt",
             StateRecord::ReceivedData { .. } => "ReceivedData",
             StateRecord::DelayedReceipt { .. } => "DelayedReceipt",
@@ -172,6 +210,9 @@ impl Display for StateRecord {
             ),
             StateRecord::PostponedReceipt(receipt) => write!(f, "Postponed receipt {:?}", receipt),
             StateRecord::DelayedReceipt(receipt) => write!(f, "Delayed receipt {:?}", receipt),
+            StateRecord::GasKeyNonce { account_id, public_key, index, nonce } => {
+                write!(f, "Gas key nonce {:?},{:?}[{}]: {}", account_id, public_key, index, nonce)
+            }
         }
     }
 }
@@ -195,6 +236,7 @@ pub fn state_record_to_shard_id(state_record: &StateRecord, shard_layout: &Shard
     match state_record {
         StateRecord::Account { account_id, .. }
         | StateRecord::AccessKey { account_id, .. }
+        | StateRecord::GasKeyNonce { account_id, .. }
         | StateRecord::Contract { account_id, .. }
         | StateRecord::ReceivedData { account_id, .. }
         | StateRecord::Data { account_id, .. } => shard_layout.account_id_to_shard_id(account_id),
@@ -209,6 +251,7 @@ pub fn state_record_to_account_id(state_record: &StateRecord) -> &AccountId {
     match state_record {
         StateRecord::Account { account_id, .. }
         | StateRecord::AccessKey { account_id, .. }
+        | StateRecord::GasKeyNonce { account_id, .. }
         | StateRecord::Contract { account_id, .. }
         | StateRecord::ReceivedData { account_id, .. }
         | StateRecord::Data { account_id, .. } => account_id,
@@ -220,4 +263,48 @@ pub fn state_record_to_account_id(state_record: &StateRecord) -> &AccountId {
 pub fn is_contract_code_key(key: &[u8]) -> bool {
     debug_assert!(!key.is_empty());
     key[0] == col::CONTRACT_CODE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use near_primitives_core::types::Balance;
+
+    #[test]
+    fn test_gas_key_nonce_from_raw_key_value() {
+        let account_id: AccountId = "alice.near".parse().unwrap();
+        let public_key = near_crypto::PublicKey::from_seed(near_crypto::KeyType::ED25519, "test");
+        let key_handle: PublicKeyHandle = (&public_key).into();
+        let nonce_index: NonceIndex = 42;
+        let nonce: Nonce = 123;
+
+        let trie_key = TrieKey::gas_key_nonce(account_id.clone(), key_handle.clone(), nonce_index);
+        let raw_key = trie_key.to_vec();
+        let raw_value = borsh::to_vec(&nonce).unwrap();
+
+        let record = StateRecord::from_raw_key_value(&raw_key, raw_value);
+        assert_eq!(
+            record,
+            Some(StateRecord::gas_key_nonce(account_id, key_handle, nonce_index, nonce))
+        );
+    }
+
+    /// State dumps and fork-network move accounts around as `StateRecord`s, the
+    /// former through json and the latter through borsh. An uninitialized
+    /// account has to survive both.
+    #[test]
+    fn test_uninitialized_account_state_record_round_trip() {
+        let account_id: AccountId = "alice.near".parse().unwrap();
+        let account = Account::new_uninitialized(Balance::from_yoctonear(100), 300, 7_000_000);
+        let record =
+            StateRecord::Account { account_id: account_id.clone(), account: account.clone() };
+
+        let raw_key = TrieKey::Account { account_id }.to_vec();
+        let raw_value = borsh::to_vec(&account).unwrap();
+        assert_eq!(StateRecord::from_raw_key_value(&raw_key, raw_value), Some(record.clone()));
+
+        let json = serde_json::to_string(&record).unwrap();
+        let deserialized: StateRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized, record);
+    }
 }

@@ -1,3 +1,5 @@
+use crate::cli::StorageSource;
+use crate::util::check_apply_block_result;
 use anyhow::{Context, anyhow};
 use borsh::BorshDeserialize;
 use near_chain::chain::collect_receipts_from_response;
@@ -17,17 +19,14 @@ use near_primitives::state_sync::ReceiptProofResponse;
 use near_primitives::types::{BlockHeight, ShardId};
 use near_primitives_core::hash::hash;
 use near_primitives_core::types::Gas;
+use near_runtime::SignedValidPeriodTransactions;
 use near_store::DBCol;
 use near_store::Store;
 use near_store::adapter::StoreAdapter;
-use node_runtime::SignedValidPeriodTransactions;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-
-use crate::cli::StorageSource;
-use crate::util::check_apply_block_result;
 
 // `get_incoming_receipts_for_shard` implementation for the case when we don't
 // know of a block containing the target chunk
@@ -43,7 +42,7 @@ fn get_incoming_receipts(
 ) -> anyhow::Result<Vec<Receipt>> {
     let mut receipt_proofs = vec![];
 
-    let chunk_hashes = chain_store.chunk_store().get_all_chunk_hashes_by_height(target_height)?;
+    let chunk_hashes = chain_store.chunk_store().get_all_chunk_hashes_by_height(target_height);
     if !chunk_hashes.contains(chunk_hash) {
         return Err(anyhow!(
             "given chunk hash is not listed in DBCol::ChunkHashesByHeight[{}]",
@@ -166,24 +165,33 @@ pub fn apply_chunk(
         runtime.get_flat_storage_manager().create_flat_storage_for_shard(shard_uid).unwrap();
     }
 
-    let valid_txs = chain_store.compute_transaction_validity(prev_block.header(), &chunk);
+    let valid_txs =
+        chain_store.compute_transaction_validity(prev_block.header(), chunk.to_transactions());
 
+    let target_epoch_id = epoch_manager.get_epoch_id_from_prev_block(prev_block_hash)?;
+    let shard_uid = shard_id_to_uid(epoch_manager, shard_id, &target_epoch_id)?;
     Ok((
         runtime.apply_chunk(
             storage.create_runtime_storage(prev_state_root),
             ApplyChunkReason::UpdateTrackedShard,
             ApplyChunkShardContext {
-                shard_id,
+                shard_uid,
                 last_validator_proposals: chunk_header.prev_validator_proposals(),
                 gas_limit: chunk_header.gas_limit(),
                 is_new_chunk: true,
                 on_post_state_ready: None,
+                memtrie_pin: runtime
+                    .get_tries()
+                    .maybe_pin_memtrie_root(shard_uid, prev_state_root)
+                    .expect("failed to pin memtrie root"),
             },
             ApplyChunkBlockContext {
                 block_type: BlockType::Normal,
                 height: target_height,
                 block_timestamp: prev_timestamp + 1_000_000_000,
                 prev_block_hash: *prev_block_hash,
+                prev_block_height: prev_block.header().height(),
+                prev_block_timestamp: prev_timestamp,
                 gas_price,
                 random_seed: hash("random seed".as_ref()),
                 congestion_info: block_congestion_info,
@@ -248,7 +256,7 @@ fn apply_tx_in_block(
             HashType::Tx => {
                 println!(
                     "Found tx in block {} shard {}. equivalent command:\nview_state apply --height {} --shard-id {}\n",
-                    &block_hash,
+                    block_hash,
                     shard_id,
                     chain_store.get_block_header(&block_hash)?.height(),
                     shard_id
@@ -292,7 +300,7 @@ fn apply_tx_in_chunk(
     tx_hash: &CryptoHash,
     storage: StorageSource,
 ) -> anyhow::Result<Vec<ApplyChunkResult>> {
-    if chain_store.get_transaction(tx_hash)?.is_none() {
+    if chain_store.get_transaction(tx_hash).is_none() {
         return Err(anyhow!("tx with hash {} not known", tx_hash));
     }
 
@@ -336,7 +344,7 @@ fn apply_tx_in_chunk(
     for chunk_hash in chunk_hashes {
         println!(
             "found tx in chunk {}. Equivalent command (which will run faster than apply_tx):\nview_state apply_chunk --chunk_hash {}\n",
-            &chunk_hash.0, &chunk_hash.0
+            chunk_hash.0, chunk_hash.0
         );
         let (apply_result, gas_limit) =
             apply_chunk(epoch_manager, runtime, chain_store, &chunk_hash, None, None, storage)?;
@@ -390,7 +398,7 @@ fn apply_receipt_in_block(
             HashType::Receipt => {
                 println!(
                     "Found receipt in block {}. Receiver is in shard {}. equivalent command:\nview_state apply --height {} --shard-id {}\n",
-                    &block_hash,
+                    block_hash,
                     shard_id,
                     chain_store.get_block_header(&block_hash)?.height(),
                     shard_id
@@ -460,7 +468,7 @@ fn apply_receipt_in_chunk(
                         to_apply.insert((height, to_shard));
                         println!(
                             "found receipt in chunk {}. Receiver is in shard {}",
-                            &chunk_hash.0, to_shard
+                            chunk_hash.0, to_shard
                         );
                         break;
                     }

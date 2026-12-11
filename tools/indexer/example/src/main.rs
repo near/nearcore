@@ -1,9 +1,8 @@
 use anyhow::Result;
 use clap::Parser;
-use tokio::sync::mpsc;
-
 use configs::{Opts, SubCommand};
 use near_indexer;
+use tokio::sync::mpsc;
 
 mod configs;
 
@@ -275,6 +274,7 @@ async fn main() -> Result<()> {
                 await_for_node_synced: near_indexer::AwaitForNodeSyncedEnum::WaitForFullSync,
                 finality: near_primitives::types::Finality::Final,
                 validate_genesis: true,
+                skip_broken_blocks: false,
             };
             let tokio_runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

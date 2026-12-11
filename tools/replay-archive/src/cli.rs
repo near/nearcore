@@ -8,7 +8,7 @@ use near_chain::chain::{
 };
 use near_chain::sharding::{get_receipts_shuffle_salt, shuffle_receipt_proofs};
 use near_chain::stateless_validation::chunk_endorsement::validate_chunk_endorsements_in_block;
-use near_chain::types::StorageDataSource;
+use near_chain::types::{MaybePinnedMemtrieRoot, StorageDataSource};
 use near_chain::update_shard::{ShardUpdateReason, ShardUpdateResult, process_shard_update};
 use near_chain::validate::{validate_chunk_proofs, validate_chunk_with_chunk_extra};
 use near_chain::{
@@ -26,10 +26,10 @@ use near_primitives::receipt::Receipt;
 use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardChunkHeader, ShardProof};
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{BlockHeight, Gas, ShardId};
+use near_runtime::SignedValidPeriodTransactions;
 use near_state_viewer::progress_reporter::ProgressReporter;
 use near_store::{ShardUId, Store, get_genesis_state_roots};
 use nearcore::{NearConfig, NightshadeRuntime, NightshadeRuntimeExt, load_config};
-use node_runtime::SignedValidPeriodTransactions;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -253,7 +253,7 @@ impl ReplayController {
                 shard_id,
                 replay_output.outgoing_receipts,
             );
-            let _ = store_update.commit()?;
+            store_update.commit();
         }
 
         Ok(ReplayBlockOutput::Replayed(block, total_gas_burnt))
@@ -296,7 +296,7 @@ impl ReplayController {
         )?;
 
         let shard_id = shard_uid.shard_id();
-        let shard_context = self.get_shard_context(shard_uid)?;
+        let shard_context = self.get_shard_context(shard_uid);
 
         let storage_context = StorageContext {
             storage_data_source: StorageDataSource::DbTrieOnly,
@@ -304,7 +304,7 @@ impl ReplayController {
         };
 
         let block_context =
-            Chain::get_apply_chunk_block_context(block, prev_block.header(), is_new_chunk)?;
+            Chain::get_apply_chunk_block_context(block, prev_block.header(), is_new_chunk);
 
         let update_reason = if is_new_chunk {
             let receipts = self.collect_incoming_receipts(
@@ -336,8 +336,15 @@ impl ReplayController {
             })
         };
 
-        let shard_update_result =
-            process_shard_update(&span, self.runtime.as_ref(), update_reason, shard_context, None)?;
+        let shard_update_result = process_shard_update(
+            &span,
+            self.runtime.as_ref(),
+            update_reason,
+            shard_context,
+            // Replay uses `DbTrieOnly` storage; no memtrie path.
+            MaybePinnedMemtrieRoot::no_memtries(),
+            None,
+        )?;
 
         let output = match shard_update_result {
             ShardUpdateResult::NewChunk(NewChunkResult {
@@ -350,8 +357,7 @@ impl ReplayController {
                 ReplayChunkOutput { chunk_extra, outgoing_receipts }
             }
             ShardUpdateResult::OldChunk(OldChunkResult { shard_uid: _, apply_result }) => {
-                let mut chunk_extra = ChunkExtra::clone(&prev_chunk_extra.as_ref());
-                *chunk_extra.state_root_mut() = apply_result.new_root;
+                let chunk_extra = prev_chunk_extra.next_for_old_chunk(apply_result.new_root);
                 let outgoing_receipts = apply_result.outgoing_receipts;
                 ReplayChunkOutput { chunk_extra: chunk_extra.into(), outgoing_receipts }
             }
@@ -426,11 +432,13 @@ impl ReplayController {
     fn update_epoch_manager(&self, block: &Block) -> Result<()> {
         let last_finalized_height =
             self.chain_store.get_block_height(block.header().last_final_block())?;
-        let store_update = self.epoch_manager.add_validator_proposals(
-            BlockInfo::from_header(block.header(), last_finalized_height),
+        let current_protocol_version =
+            self.epoch_manager.get_epoch_protocol_version(block.header().epoch_id())?;
+        let epoch_manager_update = self.epoch_manager.record_block_info(
+            BlockInfo::from_header(block.header(), last_finalized_height, current_protocol_version),
             *block.header().random_value(),
         )?;
-        let _ = store_update.commit()?;
+        epoch_manager_update.store_update.commit();
         Ok(())
     }
 
@@ -462,22 +470,22 @@ impl ReplayController {
             shuffle_receipt_proofs(&mut receipts, get_receipts_shuffle_salt(block));
             store_update.save_incoming_receipt(&block_hash, shard_id, Arc::new(receipts));
         }
-        store_update.commit().unwrap();
+        store_update.commit();
         Ok(())
     }
 
     /// Generates a ShardContext specific to replaying the blocks, which indicates that
     /// we care about all the shards and should always apply chunk.
-    fn get_shard_context(&self, shard_uid: ShardUId) -> Result<ShardContext> {
+    fn get_shard_context(&self, shard_uid: ShardUId) -> ShardContext {
         let shard_context = ShardContext { shard_uid, should_apply_chunk: true };
-        Ok(shard_context)
+        shard_context
     }
 
     /// Saves the ChunkExtras for the shards in the genesis block.
     /// Note that there are no chunks in the genesis block, so we directly generate the ChunkExtras
     /// from the information in the genesis block without applying any transactions or receipts.
     fn save_genesis_chunk_extras(&mut self, genesis_block: &Block) -> Result<()> {
-        let state_roots = get_genesis_state_roots(&self.chain_store.store())?
+        let state_roots = get_genesis_state_roots(&self.chain_store.store())
             .ok_or_else(|| anyhow!("genesis state roots do not exist in the db".to_owned()))?;
         let mut store_update = self.chain_store.store_update();
         Chain::save_genesis_chunk_extras(
@@ -486,7 +494,7 @@ impl ReplayController {
             self.epoch_manager.as_ref(),
             &mut store_update,
         )?;
-        let _ = store_update.commit()?;
+        store_update.commit();
         Ok(())
     }
 }

@@ -13,16 +13,14 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-assert_matches.workspace = true
+base64.workspace = true
 bytesize.workspace = true
 borsh.workspace = true
-chrono.workspace = true
 futures.workspace = true
 hex.workspace = true
 itertools.workspace = true
 num-rational.workspace = true
 parking_lot.workspace = true
-primitive-types.workspace = true
 rand.workspace = true
 serde_json.workspace = true
 stdx.workspace = true
@@ -49,6 +47,7 @@ near-jsonrpc-client-internal.workspace = true
 near-jsonrpc-primitives.workspace = true
 near-network.workspace = true
 near-parameters.workspace = true
+near-pool.workspace = true
 near-primitives.workspace = true
 near-primitives-core.workspace = true
 near-store.workspace = true
@@ -57,16 +56,15 @@ near-telemetry.workspace = true
 near-test-contracts.workspace = true
 near-rosetta-rpc.workspace = true
 near-vm-runner = { workspace = true, features = ["prepare"] }
-near-wallet-contract.workspace = true
-nearcore.workspace = true
-node-runtime.workspace = true
+nearcore = { workspace = true, features = ["json_rpc"] }
+near-runtime.workspace = true
 testlib.workspace = true
 
 [dev-dependencies]
 near-primitives = { workspace = true, features = ["clock", "solomon", "rand"] }
+assert_matches.workspace = true
 aurora-engine-transactions.workspace = true
 aurora-engine-types.workspace = true
-derive_builder.workspace = true
 ethabi.workspace = true
 insta.workspace = true
 near-state-viewer.workspace = true
@@ -74,7 +72,7 @@ near-undo-block.workspace = true
 rlp.workspace = true
 sha3.workspace = true
 regex.workspace = true
-rand_chacha.workspace = true
+reed-solomon-erasure.workspace = true
 
 [features]
 test_features = [
@@ -114,15 +112,13 @@ nightly = [
   "near-telemetry/nightly",
   "near-undo-block/nightly",
   "near-vm-runner/nightly",
-  "near-wallet-contract/nightly",
   "nearcore/nightly",
-  "node-runtime/nightly",
+  "near-runtime/nightly",
   "testlib/nightly",
 ]
 sandbox = [
   "near-chain/sandbox",
   "near-client/sandbox",
   "near-o11y/sandbox",
-  "node-runtime/sandbox",
+  "near-runtime/sandbox",
 ]
-calimero_zero_storage = []

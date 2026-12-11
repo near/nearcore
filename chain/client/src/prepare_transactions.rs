@@ -1,11 +1,6 @@
-use std::collections::HashSet;
-use std::num::NonZeroUsize;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-use near_async::time::Duration;
 use near_chain::types::{
-    PrepareTransactionsBlockContext, PrepareTransactionsLimit, PreparedTransactions, RuntimeAdapter,
+    ParentPostStateNodes, PendingTxCheckResult, PrepareTransactionsBlockContext,
+    PrepareTransactionsLimit, PrepareTransactionsTimeLimits, PreparedTransactions, RuntimeAdapter,
 };
 use near_chunks::client::ShardedTransactionPool;
 use near_client_primitives::types::Error;
@@ -16,17 +11,25 @@ use near_primitives::types::ShardId;
 use near_store::adapter::StoreAdapter;
 use near_store::{ShardUId, TrieUpdate};
 use parking_lot::Mutex;
+use std::collections::HashSet;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Inputs required to create a `PrepareTransactionsJob`.
 pub struct PrepareTransactionsJobInputs {
     pub runtime_adapter: Arc<dyn RuntimeAdapter>,
     pub state: TrieUpdate,
+    /// The trie nodes that the apply of the parent chunk adds, which ECCs run on. `state` is the
+    /// parent's post state before they are in a trie.
+    pub post_state_nodes: Option<ParentPostStateNodes>,
     pub shard_uid: ShardUId,
     pub prev_block_context: PrepareTransactionsBlockContext,
     pub tx_pool: Arc<Mutex<ShardedTransactionPool>>,
     pub tx_validity_period_check: Box<dyn Fn(&SignedTransaction) -> bool + Send + 'static>,
+    pub validate_tx_ttl: Box<dyn Fn(&SignedTransaction) -> bool + Send + 'static>,
     pub prev_chunk_tx_hashes: HashSet<CryptoHash>,
-    pub time_limit: Option<Duration>,
+    pub time_limits: PrepareTransactionsTimeLimits,
 }
 
 impl PrepareTransactionsJobInputs {
@@ -40,23 +43,33 @@ impl PrepareTransactionsJobInputs {
         let prev_block_context = PrepareTransactionsBlockContext {
             next_gas_price: Default::default(),
             height: 0,
+            timestamp: 0,
+            epoch_id: Default::default(),
+            epoch_height: 0,
             next_epoch_id: Default::default(),
+            starts_new_epoch: false,
             congestion_info: Default::default(),
+            gas_limit: Default::default(),
         };
 
         Self {
             runtime_adapter: runtime,
             state,
+            post_state_nodes: None,
             shard_uid,
             prev_block_context,
             tx_pool,
             tx_validity_period_check: Box::new(|_| true),
+            validate_tx_ttl: Box::new(|_| true),
             prev_chunk_tx_hashes: HashSet::new(),
-            time_limit: None,
+            time_limits: PrepareTransactionsTimeLimits::unlimited_without_eccs(),
         }
     }
 }
 
+// Lint: `PrepareTransactionsJobInputs` is 1280 bytes
+// while `PreparedTransactions` is only 48 bytes.
+#[allow(clippy::large_enum_variant)]
 enum PrepareTransactionsJobState {
     /// Job created, but not running yet
     NotStarted(PrepareTransactionsJobInputs),
@@ -135,9 +148,12 @@ impl PrepareTransactionsJob {
             inputs.prev_block_context,
             &mut iter,
             &inputs.tx_validity_period_check,
+            &inputs.validate_tx_ttl,
             inputs.prev_chunk_tx_hashes,
-            inputs.time_limit,
+            &mut PendingTxCheckResult::always_admit(),
+            inputs.time_limits,
             Some((&self).cancel.clone()),
+            inputs.post_state_nodes,
         );
         drop(iter);
         match result {
@@ -151,8 +167,11 @@ impl PrepareTransactionsJob {
                 // Allow `take_result` to proceed before we reintroduce transactions. The
                 // transaction pools are still locked so there is no risk of inconsistent data.
                 drop(state);
-                tx_pool_guard.reintroduce_transactions(inputs.shard_uid, prepared.transactions);
-                tx_pool_guard.reintroduce_transactions(inputs.shard_uid, skipped.0);
+                tx_pool_guard.reintroduce_prepared(
+                    inputs.shard_uid,
+                    prepared.transactions,
+                    skipped.0,
+                );
             }
             Err(e) => {
                 *state = PrepareTransactionsJobState::Finished(Err(e.into()));
@@ -249,8 +268,10 @@ impl PrepareTransactionsManager {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
+    use crate::prepare_transactions::{
+        PrepareTransactionsJob, PrepareTransactionsJobInputs, PrepareTransactionsJobKey,
+        PrepareTransactionsJobState, PrepareTransactionsManager,
+    };
     use near_chain::runtime::NightshadeRuntime;
     use near_chain::types::{PrepareTransactionsBlockContext, PrepareTransactionsLimit};
     use near_chain_configs::test_genesis::TestGenesisBuilder;
@@ -267,11 +288,7 @@ mod tests {
     use near_store::test_utils::{TestTriesBuilder, create_test_store};
     use near_store::{ShardUId, TrieUpdate, get_genesis_state_roots};
     use parking_lot::Mutex;
-
-    use crate::prepare_transactions::{
-        PrepareTransactionsJob, PrepareTransactionsJobInputs, PrepareTransactionsJobKey,
-        PrepareTransactionsJobState, PrepareTransactionsManager,
-    };
+    use std::sync::Arc;
 
     fn insert_tx(
         pool: &mut ShardedTransactionPool,
@@ -288,7 +305,6 @@ mod tests {
                 "other".parse().unwrap(),
                 nonce,
                 CryptoHash::default(),
-                0,
             ),
         );
         let validated_tx = ValidatedTransaction::new_for_test(signed_tx);
@@ -311,9 +327,7 @@ mod tests {
         let epoch_manager = EpochManager::new_arc_handle(store.clone(), &genesis.config, None);
         let runtime =
             NightshadeRuntime::test(tempdir.path(), store.clone(), &genesis.config, epoch_manager);
-        let roots = get_genesis_state_roots(&store)
-            .expect("Error getting genesis state roots")
-            .expect("Genesis state roots must exist");
+        let roots = get_genesis_state_roots(&store).expect("Genesis state roots must exist");
         let root = roots.iter().next().expect("Genesis state root for shard must exist");
         let tries = TestTriesBuilder::new().with_store(store).build();
         (runtime, tries.new_trie_update(ShardUId::single_shard(), *root))
@@ -391,8 +405,13 @@ mod tests {
         let prev_block_context = PrepareTransactionsBlockContext {
             next_gas_price: Default::default(),
             height,
+            timestamp: 0,
+            epoch_id: Default::default(),
+            epoch_height: 0,
             next_epoch_id: Default::default(),
+            starts_new_epoch: false,
             congestion_info: Default::default(),
+            gas_limit: Default::default(),
         };
         PrepareTransactionsJobKey {
             shard_uid,

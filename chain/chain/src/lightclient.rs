@@ -1,3 +1,4 @@
+use crate::ChainStoreAccess;
 use near_chain_primitives::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::block::BlockHeader;
@@ -5,8 +6,6 @@ use near_primitives::hash::hash;
 use near_primitives::types::EpochId;
 use near_primitives::views::validator_stake_view::ValidatorStakeView;
 use near_primitives::views::{BlockHeaderInnerLiteView, LightClientBlockView};
-
-use crate::ChainStoreAccess;
 
 pub fn get_epoch_block_producers_view(
     epoch_id: &EpochId,
@@ -19,10 +18,10 @@ pub fn get_epoch_block_producers_view(
         .collect::<Vec<_>>())
 }
 
-/// Creates the `LightClientBlock` from the information in the chain store for a given block.
+/// Creates the `LightClientBlockView` from the information in the chain store for a given block.
 ///
 /// # Arguments
-///  * `block_header` - block header of the block for which the `LightClientBlock` is computed
+///  * `block_header` - block header of the block for which the `LightClientBlockView` is computed
 ///  * `chain_store`
 ///  * `block_producers` - the ordered list of block producers in the epoch of the block that
 ///                   corresponds to `block_header`
@@ -30,7 +29,7 @@ pub fn get_epoch_block_producers_view(
 ///                   client should contain them (otherwise `None`)
 ///
 /// # Requirements:
-///    `get_next_final_block_hash` in the chain is set for the block that `block_header` corresponds
+///    `get_next_block_hash` in the chain is set for the block that `block_header` corresponds
 ///                   to and for the next block, and the three blocks must have sequential heights.
 pub fn create_light_client_block_view(
     block_header: &BlockHeader,
@@ -47,6 +46,7 @@ pub fn create_light_client_block_view(
         timestamp_nanosec: block_header.raw_timestamp(),
         next_bp_hash: *block_header.next_bp_hash(),
         block_merkle_root: *block_header.block_merkle_root(),
+        chunk_execution_root: block_header.chunk_execution_root(),
     };
     let inner_rest_hash = hash(&block_header.inner_rest_bytes());
 

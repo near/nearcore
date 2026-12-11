@@ -33,7 +33,6 @@ from configured_logger import logger
 from key import Key
 import state_sync_lib
 
-# cspell:ignore nretry pmap preemptible proxify uefi useragent
 os.environ["ADVERSARY_CONSENT"] = "1"
 
 remote_nodes = []
@@ -43,7 +42,6 @@ cleanup_remote_nodes_atexit_registered = False
 Config = typing.Dict[str, typing.Any]
 
 # Example value: [
-#   ("num_block_producer_seats_per_shard", [100]),
 #   ("epoch_length", 100)
 # ]
 # Note that we also support using list instead of a tuple here, but that
@@ -99,6 +97,10 @@ def atexit_cleanup_remote():
             rc.pmap(atexit_cleanup, remote_nodes)
 
 
+class StoreCheckFailed(AssertionError):
+    """A node's store check failed. Retries and start-up error handling let it through."""
+
+
 # custom retry that is used in wait_for_rpc() and get_status()
 def nretry(fn, timeout):
     started = time.time()
@@ -106,6 +108,8 @@ def nretry(fn, timeout):
     while True:
         try:
             return fn()
+        except StoreCheckFailed:
+            raise
         except:
             if time.time() - started >= timeout:
                 raise
@@ -187,8 +191,26 @@ class BlockId(typing.NamedTuple):
 class BaseNode(object):
 
     def __init__(self):
-        self.store_tests = 0
-        self.is_check_store = True
+        self._rpc_sessions = threading.local()
+
+    def check_store(self):
+        """Only a `LocalNode` checks its store."""
+
+    def stop_checking_store(self):
+        """Only a `LocalNode` checks its store."""
+
+    def rpc_session(self, timeout, max_retries=5) -> Session:
+        """Return this node's session for these timeouts, kept per thread.
+
+        The session keeps its connection alive. Opening a new connection per
+        request leaves a socket in TIME_WAIT each time, and a test that polls
+        fast runs out of local ports.
+        """
+        sessions = self._rpc_sessions.__dict__
+        key = (timeout, max_retries)
+        if key not in sessions:
+            sessions[key] = session(timeout, max_retries)
+        return sessions[key]
 
     def change_config(self, overrides: typing.Dict[str, typing.Any]) -> None:
         """Change client config.json of a node by applying given overrides.
@@ -261,9 +283,9 @@ class BaseNode(object):
             'id': 'dontcare',
             'jsonrpc': '2.0'
         }
-        with session(timeout, max_retries) as s:
-            r = s.post("http://%s:%s" % self.rpc_addr(), json=j)
-            r.raise_for_status()
+        url = "http://%s:%s" % self.rpc_addr()
+        r = self.rpc_session(timeout, max_retries).post(url, json=j)
+        r.raise_for_status()
         return json.loads(r.content)
 
     def send_tx(self, signed_tx):
@@ -282,21 +304,13 @@ class BaseNode(object):
         }
         return self.json_rpc('send_tx', params, timeout=timeout)
 
-    def get_status(self,
-                   check_storage: bool = True,
-                   timeout: float = 4,
-                   verbose: bool = False):
-        with session(timeout) as s:
-            r = s.get("http://%s:%s/status" % self.rpc_addr())
-            r.raise_for_status()
-            status = json.loads(r.content)
+    def get_status(self, timeout: float = 4, verbose: bool = False):
+        url = "http://%s:%s/status" % self.rpc_addr()
+        r = self.rpc_session(timeout).get(url)
+        r.raise_for_status()
+        status = json.loads(r.content)
         if verbose:
             logger.info(f'Status: {status}')
-        if check_storage and status['sync_info']['syncing'] == False:
-            # Storage is not guaranteed to be in consistent state while syncing
-            self.check_store()
-        if verbose:
-            logger.info(status)
         return status
 
     def get_metrics(self, timeout: float = 4):
@@ -313,6 +327,16 @@ class BaseNode(object):
         sync_info = self.get_status(**kw)['sync_info']
         return BlockId(height=sync_info['latest_block_height'],
                        hash=sync_info['latest_block_hash'])
+
+    def get_final_block_id(self, **kw) -> BlockId:
+        """
+        Get the hash and height of the latest final block.
+        Prefer this over `.get_latest_block()` as the base block of a
+        transaction: the latest block may not have reached the node that the
+        transaction is forwarded to, which drops it as expired.
+        """
+        return BlockId.from_header(
+            self.get_final_block(**kw)['result']['header'])
 
     def get_all_heights(self):
 
@@ -417,8 +441,11 @@ class BaseNode(object):
             time.sleep(0.2)
 
     def get_nonce_for_pk(self, acc, pk, finality='optimistic'):
-        for access_key in self.get_access_key_list(acc,
-                                                   finality)['result']['keys']:
+        resp = self.get_access_key_list(acc, finality)
+        error_name = resp.get('error', {}).get('cause', {}).get('name')
+        if error_name in ('UNKNOWN_ACCOUNT', 'UNINITIALIZED_ACCOUNT'):
+            return None
+        for access_key in resp['result']['keys']:
             if access_key['public_key'] == pk:
                 return access_key['access_key']['nonce']
         return None
@@ -430,7 +457,7 @@ class BaseNode(object):
         return self.json_rpc('block', {'block_id': block_height}, **kwargs)
 
     def get_final_block(self, **kwargs):
-        return self.get_block_by_finality('final')
+        return self.get_block_by_finality('final', **kwargs)
 
     def get_block_by_finality(self, finality, **kwargs):
         assert finality in ('final', 'optimistic'), \
@@ -471,10 +498,18 @@ class BaseNode(object):
     # node's default polling_timeout. It's done this way to differentiate
     # between the case when the transaction is not found on the node and when
     # the node is dead or not responding.
-    def get_tx(self, tx_hash, tx_recipient_id, timeout=15):
+    def get_tx(self,
+               tx_hash,
+               sender_account_id,
+               timeout=15,
+               wait_until='EXECUTED_OPTIMISTIC'):
         return self.json_rpc(
             'tx',
-            [tx_hash, tx_recipient_id],
+            {
+                'tx_hash': tx_hash,
+                'sender_account_id': sender_account_id,
+                'wait_until': wait_until,
+            },
             timeout=timeout,
             max_retries=0,
         )
@@ -498,28 +533,6 @@ class BaseNode(object):
         return set(
             map(lambda v: v['account_id'],
                 self.get_status()['validators']))
-
-    def stop_checking_store(self):
-        logger.warning("Stopping checking Storage for inconsistency for %s:%s" %
-                       self.addr())
-        self.is_check_store = False
-
-    def check_store(self):
-        if self.is_check_store:
-            try:
-                res = self.json_rpc('adv_check_store', [])
-                if not 'result' in res:
-                    # cannot check Storage Consistency for the node, possibly not Adversarial Mode is running
-                    pass
-                else:
-                    if res['result'] == 0:
-                        logger.error(
-                            "Storage for %s:%s in inconsistent state, stopping"
-                            % self.addr())
-                        self.kill()
-                    self.store_tests += res['result']
-            except useragent.BadStatusCode:
-                pass
 
 
 class RpcNode(BaseNode):
@@ -546,8 +559,10 @@ class LocalNode(BaseNode):
         binary_name=None,
         single_node=False,
         ordinal=None,
+        check_store=True,
     ):
         super(LocalNode, self).__init__()
+        self.store_tests = 0
         self.port = port
         self.rpc_port = rpc_port
         self.near_root = str(near_root)
@@ -566,7 +581,9 @@ class LocalNode(BaseNode):
         self.change_config({
             'network': {
                 'addr': f'0.0.0.0:{port}',
-                'blacklist': list(blacklist)
+                'blacklist': list(blacklist),
+                'public_addrs': [self._public_addr()],
+                'allow_private_ip_in_public_addrs': True,
             },
             'rpc': {
                 'addr': f'0.0.0.0:{rpc_port}',
@@ -575,14 +592,67 @@ class LocalNode(BaseNode):
                 'min_num_peers': int(not single_node)
             },
         })
+        # Accept the `adv_*` RPC methods, which `check_store` and the
+        # adversarial tests call, unless the test set another mode.
+        if 'adversarial_mode' not in get_config_json(node_dir):
+            self.change_config({'adversarial_mode': 'Rpc'})
+        self._store_check_stopped = False
+        self._set_check_store(check_store)
 
         atexit.register(atexit_cleanup, self)
 
     def change_config(self, overrides: typing.Dict[str, typing.Any]) -> None:
         apply_config_changes(self.node_dir, overrides)
 
+    def _set_check_store(self, check_store: bool) -> None:
+        self.is_check_store = (check_store and not self._store_check_stopped and
+                               get_config_json(
+                                   self.node_dir)['adversarial_mode'] == 'Rpc')
+
+    def use_binary(self, executables) -> None:
+        """Runs the node with `executables` from its next start."""
+        self.near_root = executables.root
+        self.binary_name = executables.neard
+        self._set_check_store(executables.check_store)
+
+    def get_status(self, check_storage: bool = True, **kwargs):
+        status = super().get_status(**kwargs)
+        if check_storage and status['sync_info']['syncing'] == False:
+            # Storage is not guaranteed to be in consistent state while syncing
+            self.check_store()
+        return status
+
+    def stop_checking_store(self):
+        logger.warning("Stopping checking Storage for inconsistency for %s:%s" %
+                       self.addr())
+        self._store_check_stopped = True
+        self.is_check_store = False
+
+    def check_store(self):
+        if not self.is_check_store:
+            return
+        try:
+            res = self.json_rpc('adv_check_store', [])
+        except useragent.BadStatusCode as e:
+            raise StoreCheckFailed(
+                f'adv_check_store failed on {self.addr()}: {e}') from e
+        if 'result' not in res:
+            raise StoreCheckFailed(
+                f'adv_check_store failed on {self.addr()}: {res}')
+        if res['result'] == 0:
+            logger.error("Storage for %s:%s in inconsistent state, stopping" %
+                         self.addr())
+            self.kill()
+            raise StoreCheckFailed(
+                f'Storage for {self.addr()} is in inconsistent state')
+        self.store_tests += res['result']
+
     def addr(self):
         return ("127.0.0.1", self.port)
+
+    def _public_addr(self) -> str:
+        host, port = self.addr()
+        return f'{self.node_key.pk}@{host}:{port}'
 
     def rpc_addr(self):
         return ("127.0.0.1", self.rpc_port)
@@ -618,6 +688,8 @@ class LocalNode(BaseNode):
 
         try:
             self.wait_for_rpc(10)
+        except StoreCheckFailed:
+            raise
         except:
             logger.error(
                 '=== failed to start node, rpc is not ready in 10 seconds')
@@ -638,21 +710,28 @@ class LocalNode(BaseNode):
                                              stdin=subprocess.DEVNULL,
                                              stdout=stdout,
                                              stderr=stderr,
-                                             env=env)
+                                             env=env,
+                                             start_new_session=True)
         self._pid = self._process.pid
 
     def kill(self, *, gentle=False):
+        """Kills the process and its entire process group."""
         logger.info(f"Killing node {self.ordinal}.")
-        """Kills the process.  If `gentle` sends SIGINT before killing."""
         if self._process and gentle:
-            self._process.send_signal(signal.SIGINT)
+            try:
+                os.killpg(self._process.pid, signal.SIGINT)
+            except OSError:
+                pass
             try:
                 self._process.wait(5)
                 self._process = None
             except subprocess.TimeoutExpired:
                 pass
         if self._process:
-            self._process.kill()
+            try:
+                os.killpg(self._process.pid, signal.SIGKILL)
+            except OSError:
+                pass
             self._process.wait(5)
             self._process = None
 
@@ -681,6 +760,7 @@ class LocalNode(BaseNode):
         self.node_key = new_key
         with open(os.path.join(self.node_dir, "node_key.json"), 'w+') as f:
             json.dump(new_key.to_json(), f)
+        self.change_config({'network': {'public_addrs': [self._public_addr()]}})
 
     def cleanup(self):
         if self.cleaned:
@@ -766,6 +846,7 @@ class GCloudNode(BaseNode):
         return instances
 
     def __init__(self, *args, username=None, project=None, ssh_key_path=None):
+        super().__init__()
         self.port = 24567
         self.rpc_port = 3030
         # Everything you need to know about the GCloud instance
@@ -957,7 +1038,8 @@ def spin_up_node(
                          blacklist,
                          config.get('binary_name'),
                          single_node,
-                         ordinal=ordinal)
+                         ordinal=ordinal,
+                         check_store=config.get('check_store', True))
     else:
         # TODO: Figure out how to know IP address beforehand for remote deployment.
         assert len(
@@ -1047,10 +1129,10 @@ def init_cluster(
 
     logger.info("Search for stdout and stderr in %s" % node_dirs)
 
-    # if extra_state_dumper is True, we added 1 to num_observers above and we will enable
-    # state dumping to a local tmp dir on the last node in node_dirs. The other nodes will have their
-    # state_sync configs point to this tmp dir
-    # TODO: remove this extra_state_dumper option when centralized state sync is no longer used
+    # if extra_state_dumper is True, we added 1 to num_observers above and we
+    # designate the last node in node_dirs as a state-part server: it tracks all
+    # shards and takes state snapshots so the other nodes can sync state from it
+    # over the peer-to-peer network.
     if extra_state_dumper:
         (node_config_dump,
          node_config_sync) = state_sync_lib.get_state_sync_configs_pair(
@@ -1106,10 +1188,6 @@ def configure_cold_storage_for_archival_node(node_dir: str):
     if "split_storage" not in config_json:
         config_json["split_storage"] = {
             "enable_split_storage_view_client": True,
-            "cold_store_initial_migration_loop_sleep_duration": {
-                "secs": 0,
-                "nanos": 100000000
-            },
             "cold_store_loop_sleep_duration": {
                 "secs": 0,
                 "nanos": 100000000
@@ -1164,14 +1242,13 @@ def apply_config_changes(node_dir: str,
     # file.  Those are often Option<T> types which are not stored in JSON file
     # when None.
     allowed_missing_configs = (
+        'adversarial_mode',
         'archive',
-        'consensus.block_fetch_horizon',
         'consensus.block_header_fetch_horizon',
         'consensus.min_block_production_delay',
         'consensus.max_block_production_delay',
         'consensus.max_block_wait_delay',
-        'consensus.state_sync_external_timeout',
-        'consensus.state_sync_external_backoff',
+        'consensus.block_request_timeout',
         'consensus.state_sync_p2p_timeout',
         'expected_shutdown',
         'log_summary_period',
@@ -1181,8 +1258,6 @@ def apply_config_changes(node_dir: str,
         'save_tx_outcomes',
         'split_storage',
         'state_sync',
-        'state_sync_enabled',
-        'store.state_snapshot_config.state_snapshot_type',
         'tracked_shard_schedule',
         'tracked_shards_config.Schedule',
         'tracked_shards_config.ShadowValidator',
@@ -1274,15 +1349,26 @@ def start_cluster(
 
     boot_node = spin_up_node_and_push(0, None)
 
+    # A thread's exception does not reach `join()`, so keep it to raise after all threads end.
+    errors = []
+
+    def spin_up_node_in_thread(i: int, boot_node: BootNode) -> None:
+        try:
+            spin_up_node_and_push(i, boot_node)
+        except BaseException as e:
+            errors.append(e)
+
     handles = []
     for i in range(1, len(node_dirs)):
-        handle = threading.Thread(target=spin_up_node_and_push,
+        handle = threading.Thread(target=spin_up_node_in_thread,
                                   args=(i, boot_node))
         handle.start()
         handles.append(handle)
 
     for handle in handles:
         handle.join()
+    if errors:
+        raise errors[0]
 
     nodes = [node for _, node in sorted(ret)]
 
@@ -1347,27 +1433,3 @@ def get_binary_protocol_version(config) -> typing.Optional[int]:
         if tokens[i] == "protocol" and i + 1 < n:
             return int(tokens[i + 1])
     return None
-
-
-def corrupt_state_snapshot(config, node_dir, shard_layout_version):
-    near_root = config['near_root']
-    binary_name = config.get('binary_name', 'neard')
-    binary_path = os.path.join(near_root, binary_name)
-
-    cmd = [
-        binary_path,
-        "--home",
-        node_dir,
-        "database",
-        "corrupt-state-snapshot",
-        "--shard-layout-version",
-        str(shard_layout_version),
-    ]
-
-    env = os.environ.copy()
-    env["RUST_BACKTRACE"] = "1"
-    env["RUST_LOG"] = "db=warn,db_opener=warn," + env.get("RUST_LOG", "debug")
-
-    out = subprocess.check_output(cmd, text=True, env=env)
-
-    return out

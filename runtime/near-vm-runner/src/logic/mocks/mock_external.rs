@@ -7,8 +7,12 @@ use crate::logic::{External, HostError, ValuePtr};
 use near_primitives_core::deterministic_account_id::{
     DeterministicAccountStateInit, DeterministicAccountStateInitV1,
 };
-use near_primitives_core::hash::{CryptoHash, hash};
+use near_primitives_core::hash::{CryptoHash, YieldId, hash};
 use near_primitives_core::types::{AccountId, Balance, Gas, GasWeight};
+use near_primitives_core::universal_state_init::{
+    DecodeMode, RawStateInit, StateInitError, UniversalStateInitCounts,
+};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,7 +21,7 @@ use std::sync::Arc;
 #[allow(dead_code)] // The value is never read because this is a mock.
 struct GasWeightSer(u64);
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum MockAction {
     CreateReceipt {
         receipt_indices: Vec<ReceiptIndex>,
@@ -44,6 +48,11 @@ pub enum MockAction {
         state_init: DeterministicAccountStateInit,
         amount: Balance,
     },
+    UniversalStateInit {
+        receipt_index: ReceiptIndex,
+        state_init: Vec<u8>,
+        amount: Balance,
+    },
     FunctionCallWeight {
         receipt_index: ReceiptIndex,
         method_name: Vec<u8>,
@@ -55,6 +64,11 @@ pub enum MockAction {
     },
     Transfer {
         receipt_index: ReceiptIndex,
+        deposit: Balance,
+    },
+    TransferToGasKey {
+        receipt_index: ReceiptIndex,
+        public_key: near_crypto::PublicKey,
         deposit: Balance,
     },
     Stake {
@@ -83,9 +97,23 @@ pub enum MockAction {
         public_key: near_crypto::PublicKey,
         nonce: u64,
     },
+    AddGasKeyWithFullAccess {
+        receipt_index: ReceiptIndex,
+        public_key: near_crypto::PublicKey,
+        num_nonces: u16,
+    },
+    AddGasKeyWithFunctionCall {
+        receipt_index: ReceiptIndex,
+        public_key: near_crypto::PublicKey,
+        num_nonces: u16,
+        allowance: Option<Balance>,
+        receiver_id: AccountId,
+        method_names: Vec<Vec<u8>>,
+    },
     YieldCreate {
         data_id: CryptoHash,
         receiver_id: AccountId,
+        yield_id: Option<YieldId>,
     },
     YieldResume {
         data_id: CryptoHash,
@@ -105,6 +133,24 @@ pub struct MockedExternal {
     pub action_log: Vec<MockAction>,
     pub code: Option<std::sync::Arc<ContractCode>>,
     pub code_hash: CryptoHash,
+    /// Entry and key counts `state_init_send_counts` reports. The byte count always
+    /// comes from the payload, but these two need the typed `UniversalStateInit`,
+    /// which lives in `near-primitives`, out of this crate's reach. Tests set them
+    /// to exercise the per-entry and per-key fees.
+    pub universal_state_init_entries: u64,
+    pub universal_state_init_keys: u64,
+    /// What `check_state_init` reports. Real decoding needs the typed
+    /// `UniversalStateInit`, out of this crate's reach, so tests just pick the answer.
+    pub state_init_error: Option<StateInitError>,
+    /// How many times `check_state_init` was asked, so a test can assert the
+    /// per-byte fee is charged before the host does that work.
+    pub check_state_init_calls: Cell<u64>,
+    /// How many times `state_init_send_counts` was asked for a decode, so a test can
+    /// assert the per-byte fee is charged before the host does that work.
+    pub state_init_send_counts_calls: Cell<u64>,
+    /// The mode of the last `state_init_send_counts` call, so a test can assert the host
+    /// asks for the one its config calls for.
+    pub state_init_send_counts_mode: Cell<Option<DecodeMode>>,
     data_count: u64,
 }
 
@@ -195,6 +241,10 @@ impl External for MockedExternal {
         0
     }
 
+    fn storage_proof_size_before_receipt(&self) -> usize {
+        0
+    }
+
     fn validator_stake(&self, account_id: &AccountId) -> Result<Option<Balance>> {
         Ok(self.validators.get(account_id).cloned())
     }
@@ -204,6 +254,10 @@ impl External for MockedExternal {
             .validators
             .values()
             .fold(Balance::ZERO, |sum, item| sum.checked_add(*item).unwrap()))
+    }
+
+    fn chain_id(&self) -> String {
+        "test".to_string()
     }
 
     fn create_action_receipt(
@@ -222,8 +276,31 @@ impl External for MockedExternal {
     ) -> Result<(ReceiptIndex, CryptoHash), crate::logic::VMLogicError> {
         let index = self.action_log.len();
         let data_id = self.generate_data_id();
-        self.action_log.push(MockAction::YieldCreate { data_id, receiver_id });
+        self.action_log.push(MockAction::YieldCreate { data_id, receiver_id, yield_id: None });
         Ok((index as u64, data_id))
+    }
+
+    fn create_promise_yield_receipt_with_id(
+        &mut self,
+        receiver_id: AccountId,
+        user_yield_id: YieldId,
+    ) -> Result<Option<(ReceiptIndex, CryptoHash)>, crate::logic::VMLogicError> {
+        // Check for duplicate yield_id
+        for action in &self.action_log {
+            if let MockAction::YieldCreate { yield_id: Some(existing), .. } = action {
+                if *existing == user_yield_id {
+                    return Ok(None);
+                }
+            }
+        }
+        let index = self.action_log.len();
+        let data_id = self.generate_data_id();
+        self.action_log.push(MockAction::YieldCreate {
+            data_id,
+            receiver_id,
+            yield_id: Some(user_yield_id),
+        });
+        Ok(Some((index as u64, data_id)))
     }
 
     fn submit_promise_resume_data(
@@ -246,21 +323,32 @@ impl External for MockedExternal {
         Ok(false)
     }
 
-    fn append_action_create_account(
+    fn submit_promise_resume_data_with_yield_id(
         &mut self,
-        receipt_index: ReceiptIndex,
-    ) -> Result<(), crate::logic::VMLogicError> {
-        self.action_log.push(MockAction::CreateAccount { receipt_index });
-        Ok(())
+        user_yield_id: YieldId,
+        data: Vec<u8>,
+    ) -> Result<bool, crate::logic::VMLogicError> {
+        // Look up data_id for the given yield_id
+        let data_id = self.action_log.iter().find_map(|action| match action {
+            MockAction::YieldCreate { data_id, yield_id: Some(yid), .. }
+                if *yid == user_yield_id =>
+            {
+                Some(*data_id)
+            }
+            _ => None,
+        });
+        match data_id {
+            Some(data_id) => self.submit_promise_resume_data(data_id, data),
+            None => Ok(false),
+        }
     }
 
-    fn append_action_deploy_contract(
-        &mut self,
-        receipt_index: ReceiptIndex,
-        code: Vec<u8>,
-    ) -> Result<(), crate::logic::VMLogicError> {
+    fn append_action_create_account(&mut self, receipt_index: ReceiptIndex) {
+        self.action_log.push(MockAction::CreateAccount { receipt_index });
+    }
+
+    fn append_action_deploy_contract(&mut self, receipt_index: ReceiptIndex, code: Vec<u8>) {
         self.action_log.push(MockAction::DeployContract { receipt_index, code });
-        Ok(())
     }
 
     fn append_action_deploy_global_contract(
@@ -268,18 +356,16 @@ impl External for MockedExternal {
         receipt_index: ReceiptIndex,
         code: Vec<u8>,
         mode: crate::logic::types::GlobalContractDeployMode,
-    ) -> Result<(), crate::logic::VMLogicError> {
+    ) {
         self.action_log.push(MockAction::DeployGlobalContract { receipt_index, code, mode });
-        Ok(())
     }
 
     fn append_action_use_global_contract(
         &mut self,
         receipt_index: ReceiptIndex,
         contract_id: crate::logic::types::GlobalContractIdentifier,
-    ) -> Result<(), crate::logic::VMLogicError> {
+    ) {
         self.action_log.push(MockAction::UseGlobalContract { receipt_index, contract_id });
-        Ok(())
     }
 
     fn append_action_deterministic_state_init(
@@ -287,7 +373,7 @@ impl External for MockedExternal {
         receipt_index: ReceiptIndex,
         contract_id: crate::logic::types::GlobalContractIdentifier,
         amount: Balance,
-    ) -> Result<ActionIndex, crate::logic::VMLogicError> {
+    ) -> ActionIndex {
         let action_index = self.action_log.len();
         let state_init = DeterministicAccountStateInit::V1(DeterministicAccountStateInitV1 {
             code: contract_id.into(),
@@ -298,7 +384,7 @@ impl External for MockedExternal {
             state_init,
             amount,
         });
-        Ok(action_index as u64)
+        action_index as u64
     }
 
     fn set_deterministic_state_init_data_entry(
@@ -326,6 +412,41 @@ impl External for MockedExternal {
         }
     }
 
+    fn check_state_init(&self, _state_init: &RawStateInit) -> Result<(), StateInitError> {
+        self.check_state_init_calls.set(self.check_state_init_calls.get() + 1);
+        self.state_init_error.map_or(Ok(()), Err)
+    }
+
+    /// The byte count comes from the payload; the entry and key counts are
+    /// whatever the test asked for, since decoding needs `near-primitives`.
+    fn state_init_send_counts(
+        &self,
+        state_init: &RawStateInit,
+        mode: DecodeMode,
+    ) -> UniversalStateInitCounts {
+        self.state_init_send_counts_calls.set(self.state_init_send_counts_calls.get() + 1);
+        self.state_init_send_counts_mode.set(Some(mode));
+        UniversalStateInitCounts {
+            num_bytes: state_init.0.len() as u64,
+            num_entries: self.universal_state_init_entries,
+            num_keys: self.universal_state_init_keys,
+        }
+    }
+
+    /// Records the state init verbatim.
+    fn append_action_universal_state_init(
+        &mut self,
+        receipt_index: ReceiptIndex,
+        state_init: RawStateInit,
+        amount: Balance,
+    ) {
+        self.action_log.push(MockAction::UniversalStateInit {
+            receipt_index,
+            state_init: state_init.0,
+            amount,
+        });
+    }
+
     fn append_action_function_call_weight(
         &mut self,
         receipt_index: ReceiptIndex,
@@ -346,12 +467,49 @@ impl External for MockedExternal {
         Ok(())
     }
 
-    fn append_action_transfer(
+    fn append_action_transfer(&mut self, receipt_index: ReceiptIndex, deposit: Balance) {
+        self.action_log.push(MockAction::Transfer { receipt_index, deposit });
+    }
+
+    fn append_action_transfer_to_gas_key(
         &mut self,
         receipt_index: ReceiptIndex,
+        public_key: near_crypto::PublicKey,
         deposit: Balance,
+    ) {
+        self.action_log.push(MockAction::TransferToGasKey { receipt_index, public_key, deposit });
+    }
+
+    fn append_action_add_gas_key_with_full_access(
+        &mut self,
+        receipt_index: ReceiptIndex,
+        public_key: near_crypto::PublicKey,
+        num_nonces: near_primitives_core::types::NonceIndex,
+    ) {
+        self.action_log.push(MockAction::AddGasKeyWithFullAccess {
+            receipt_index,
+            public_key,
+            num_nonces,
+        });
+    }
+
+    fn append_action_add_gas_key_with_function_call(
+        &mut self,
+        receipt_index: ReceiptIndex,
+        public_key: near_crypto::PublicKey,
+        num_nonces: near_primitives_core::types::NonceIndex,
+        allowance: Option<Balance>,
+        receiver_id: AccountId,
+        method_names: Vec<Vec<u8>>,
     ) -> Result<(), crate::logic::VMLogicError> {
-        self.action_log.push(MockAction::Transfer { receipt_index, deposit });
+        self.action_log.push(MockAction::AddGasKeyWithFunctionCall {
+            receipt_index,
+            public_key,
+            num_nonces,
+            allowance,
+            receiver_id,
+            method_names,
+        });
         Ok(())
     }
 
@@ -405,9 +563,8 @@ impl External for MockedExternal {
         &mut self,
         receipt_index: ReceiptIndex,
         beneficiary_id: AccountId,
-    ) -> Result<(), crate::logic::VMLogicError> {
+    ) {
         self.action_log.push(MockAction::DeleteAccount { receipt_index, beneficiary_id });
-        Ok(())
     }
 
     fn get_receipt_receiver(&self, receipt_index: ReceiptIndex) -> &AccountId {
@@ -420,6 +577,16 @@ impl External for MockedExternal {
 
     fn set_refund_to(&mut self, receipt_index: ReceiptIndex, refund_to: AccountId) {
         self.action_log.push(MockAction::SetRefundTo { receipt_index, refund_to });
+    }
+
+    fn post_quantum_keys_enabled(&self) -> bool {
+        true
+    }
+}
+
+impl MockedExternal {
+    pub fn code_len(&self) -> u64 {
+        self.code.as_ref().expect("mocked external has no code").code().len() as u64
     }
 }
 

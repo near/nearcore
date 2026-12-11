@@ -6,7 +6,6 @@ use futures::{StreamExt, TryStreamExt};
 use itertools::any;
 use near_async::futures::{FutureSpawner, respawn_for_parallelism};
 use near_async::messaging::AsyncSender;
-use near_async::time::Duration;
 use near_chain::BlockHeader;
 use near_chain::types::RuntimeAdapter;
 use near_client_primitives::types::ShardSyncStatus;
@@ -14,11 +13,9 @@ use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_o11y::span_wrapped_msg::{SpanWrapped, SpanWrappedMessageExt};
 use near_primitives::hash::CryptoHash;
-use near_primitives::sharding::ShardChunk;
-use near_primitives::state_part::{PartId, StatePart};
+use near_primitives::state_part::{StatePart, StatePartId, StatePartIndex};
 use near_primitives::state_sync::StatePartKey;
 use near_primitives::types::{EpochId, ShardId};
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolVersion};
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::flat::{FlatStorageReadyStatus, FlatStorageStatus};
 use near_store::{DBCol, ShardUId, Store};
@@ -71,27 +68,26 @@ pub(super) async fn run_state_sync_for_shard(
     cancel: CancellationToken,
     future_spawner: Arc<dyn FutureSpawner>,
     concurrency_limit: u8,
-    min_delay_before_reattempt: Duration,
 ) -> Result<(), near_chain::Error> {
-    tracing::info!(%shard_id, "running state sync");
+    tracing::info!(target: "sync", %shard_id, "running state sync");
     *status.lock() = ShardSyncStatus::StateDownloadHeader;
     let header = downloader.ensure_shard_header(shard_id, sync_hash, cancel.clone()).await?;
-    let state_root = header.chunk_prev_state_root();
+    let state_root = header.synced_state_root();
     let num_parts = header.num_state_parts();
     let block_header =
-        store.get_ser::<BlockHeader>(DBCol::BlockHeader, sync_hash.as_bytes())?.ok_or_else(
+        store.get_ser::<BlockHeader>(DBCol::BlockHeader, sync_hash.as_bytes()).ok_or_else(
             || near_chain::Error::DBNotFoundErr(format!("No block header {}", sync_hash)),
         )?;
     let epoch_id = *block_header.epoch_id();
-    let protocol_version = epoch_manager.get_epoch_protocol_version(&epoch_id)?;
     let shard_uid = shard_id_to_uid(epoch_manager.as_ref(), shard_id, &epoch_id)?;
     metrics::STATE_SYNC_PARTS_TOTAL
         .with_label_values(&[&shard_id.to_string()])
         .set(num_parts as i64);
 
     return_if_cancelled!(cancel);
-    *status.lock() = ShardSyncStatus::StateDownloadParts;
-    let mut parts_to_download: Vec<u64> = (0..num_parts).collect();
+    let mut parts_downloaded: u64 = 0;
+    *status.lock() = ShardSyncStatus::StateDownloadParts { done: 0, total: num_parts };
+    let mut parts_to_download: Vec<StatePartIndex> = (0..num_parts).collect();
     {
         // Peer selection is designed such that different nodes downloading the same part will tend
         // to send the requests to the same host. It allows the host to benefit from caching the part.
@@ -102,70 +98,77 @@ pub(super) async fn run_state_sync_for_shard(
         let mut rng = thread_rng();
         parts_to_download.shuffle(&mut rng);
     }
-    let mut attempt_count = 0;
     while !parts_to_download.is_empty() {
         return_if_cancelled!(cancel);
+        // `buffer_unordered`, not `buffered`: the latter holds completed futures in their slots
+        // until all earlier ones yield, so one part stuck until the p2p timeout would block new
+        // requests and drop this shard's parallelism to one. Download order carries no meaning.
         let results = tokio_stream::iter(parts_to_download.clone())
-            .map(|part_id| {
+            .map(|part_idx| {
                 let future = downloader.ensure_shard_part_downloaded_single_attempt(
                     shard_id,
                     sync_hash,
                     state_root,
                     num_parts,
-                    part_id,
-                    attempt_count,
+                    part_idx,
                     cancel.clone(),
-                    protocol_version,
                 );
-                respawn_for_parallelism(&*future_spawner, "state sync download part", future)
+                let future =
+                    respawn_for_parallelism(&*future_spawner, "state sync download part", future);
+                // Results arrive in completion order, so the part id can't be recovered from
+                // the position in the output. Carry it in the error, the only branch that
+                // needs it, so the stream stays a `TryStream`.
+                async move { future.await.map_err(|err| (part_idx, err)) }
             })
-            .buffered(concurrency_limit.into())
+            .buffer_unordered(concurrency_limit.into())
+            .inspect_ok(|_| {
+                parts_downloaded += 1;
+                *status.lock() = ShardSyncStatus::StateDownloadParts {
+                    done: parts_downloaded,
+                    total: num_parts,
+                };
+            })
+            .inspect_err(|(part_id, err)| {
+                tracing::debug!(target: "sync", ?shard_id, part_id, ?err, "state part download failed");
+            })
             .collect::<Vec<_>>()
             .await;
-        attempt_count += 1;
-        // Update the list of parts_to_download retaining only the ones that failed
-        parts_to_download = results
-            .iter()
-            .enumerate()
-            .filter_map(|(task_index, res)| {
-                res.as_ref().err().map(|_| parts_to_download[task_index])
-            })
-            .collect();
-        // Wait before retrying the failed parts
-        if !parts_to_download.is_empty() {
-            let deadline = downloader.clock.now() + min_delay_before_reattempt;
-            tokio::select! {
-                _ = downloader.clock.sleep_until(deadline) => {}
-                _ = cancel.cancelled() => {}
-            }
-        }
+        // Update the list of parts_to_download retaining only the ones that failed.
+        // Failed single attempts already wait `retry_backoff` inside the downloader
+        // before returning, so the next round is paced without an extra delay here.
+        parts_to_download =
+            results.into_iter().filter_map(|res| res.err().map(|(part_id, _)| part_id)).collect();
     }
 
     return_if_cancelled!(cancel);
-    *status.lock() = ShardSyncStatus::StateApplyInProgress;
+    *status.lock() = ShardSyncStatus::StateApplyInProgress { done: 0, total: num_parts };
     runtime.get_tries().unload_memtrie(&shard_uid);
 
-    // Clear flat storage, but only if we haven't started applying parts yet.
-    // (Otherwise we will delete the parts we already applied)
-    let apply_parts_started = any(0..num_parts, |part_id| {
-        let key = StatePartKey(sync_hash, shard_id, part_id);
-        let key_bytes = borsh::to_vec(&key).unwrap();
-        store.exists(DBCol::StatePartsApplied, &key_bytes)
-    });
-    if apply_parts_started {
-        tracing::debug!(target: "sync", ?shard_id, ?sync_hash, "not clearing flat storage before applying state parts because some parts were already applied");
+    let flat_storage_manager = runtime.get_flat_storage_manager();
+    if keep_applied_state_parts(&store, shard_uid, sync_hash, num_parts) {
+        tracing::debug!(target: "sync", ?shard_id, ?sync_hash, "resuming an unfinished apply, keeping the state parts already applied");
     } else {
         tracing::debug!(target: "sync", ?shard_id, ?sync_hash, "clearing flat storage before applying state parts");
         let mut store_update = store.store_update();
-        runtime
-            .get_flat_storage_manager()
-            .remove_flat_storage_for_shard(shard_uid, &mut store_update.flat_store_update())?;
-        store_update.commit()?;
+        // A shard being state synced is usually absent from the registry, and then this
+        // clears nothing.
+        let cleared_via_registry = flat_storage_manager
+            .remove_flat_storage_for_shard(shard_uid, &mut store_update.flat_store_update());
+        if !cleared_via_registry {
+            store_update.flat_store_update().remove_flat_storage(shard_uid);
+        }
+        for part_idx in 0..num_parts {
+            let key = StatePartKey(sync_hash, shard_id, part_idx);
+            let key_bytes = borsh::to_vec(&key).unwrap();
+            store_update.delete(DBCol::StatePartsApplied, &key_bytes);
+        }
+        store_update.commit();
     }
 
     return_if_cancelled!(cancel);
-    let _results = tokio_stream::iter(0..num_parts)
-        .map(|part_id| {
+    let mut parts_done: u64 = 0;
+    tokio_stream::iter(0..num_parts)
+        .map(|part_idx| {
             let store = store.clone();
             let runtime = runtime.clone();
             let computation_task_tracker = computation_task_tracker.clone();
@@ -177,15 +180,19 @@ pub(super) async fn run_state_sync_for_shard(
                 cancel,
                 sync_hash,
                 shard_id,
-                part_id,
+                part_idx,
                 num_parts,
                 state_root,
                 epoch_id,
-                protocol_version,
             );
             respawn_for_parallelism(&*future_spawner, "state sync apply part", future)
         })
         .buffer_unordered(concurrency_limit.into())
+        .inspect_ok(|_| {
+            parts_done += 1;
+            *status.lock() =
+                ShardSyncStatus::StateApplyInProgress { done: parts_done, total: num_parts };
+        })
         .try_collect::<Vec<_>>()
         .await?;
 
@@ -194,30 +201,33 @@ pub(super) async fn run_state_sync_for_shard(
     // (Otherwise we will try to create flat storage second time and fail)
     let flat_storage_manager = runtime.get_flat_storage_manager();
     if flat_storage_manager.get_flat_storage_for_shard(shard_uid).is_none() {
-        let chunk = header.cloned_chunk();
-        let block_hash = chunk.prev_block();
+        // The flat head is the block the downloaded state belongs to. Non-spice syncs the state
+        // from before the header's chunk ran, which is the state as of that chunk's prev block;
+        // spice syncs the state the sync block's own chunk left behind, and writes its flat
+        // state delta under that block, so the sync block is the head.
+        let flat_head_hash = match header.cloned_chunk() {
+            Some(chunk) => *chunk.prev_block(),
+            None => sync_hash,
+        };
 
-        // We synced shard state on top of _previous_ block for chunk in shard state header and applied state parts to
-        // flat storage. Now we can set flat head to hash of this block and create flat storage.
-        // If block_hash is equal to default - this means that we're all the way back at genesis.
+        // If flat_head_hash is equal to default - this means that we're all the way back at genesis.
         // So we don't have to add the storage state for shard in such case.
         // TODO(8438) - add additional test scenarios for this case.
-        if *block_hash != CryptoHash::default() {
-            create_flat_storage_for_shard(&store, &*runtime, shard_uid, &chunk)?;
+        if flat_head_hash != CryptoHash::default() {
+            create_flat_storage_for_shard(&store, &*runtime, shard_uid, flat_head_hash)?;
         }
     }
     return_if_cancelled!(cancel);
     // Load memtrie.
     {
         let handle = computation_task_tracker.get_handle(&format!("shard {}", shard_id)).await;
-        let head_protocol_version = epoch_manager.get_epoch_protocol_version(&epoch_id)?;
-        let shard_uids_pending_resharding = epoch_manager
-            .get_shard_uids_pending_resharding(head_protocol_version, PROTOCOL_VERSION)?;
+        let shard_uid_pending_resharding =
+            epoch_manager.get_resharding_parent_shard_uid(&epoch_id, &sync_hash)?;
         handle.set_status("Loading memtrie");
         runtime.get_tries().load_memtrie_on_catchup(
             &shard_uid,
             &state_root,
-            &shard_uids_pending_resharding,
+            shard_uid_pending_resharding.as_ref(),
         )?;
     }
 
@@ -237,19 +247,45 @@ pub(super) async fn run_state_sync_for_shard(
     Ok(())
 }
 
+/// Whether the parts recorded in `StatePartsApplied` still describe the state on disk.
+///
+/// They do only while an apply is unfinished. `Ready` means an earlier sync already applied
+/// every part, after which finalize applies a chunk on top and refcount-deletes the base nodes
+/// the new root does not share, so the parts must be applied again.
+///
+/// The status comes from the database rather than the flat storage registry: the registry is
+/// empty after a restart, and `init_flat_storage` only fills it for the head epoch's layout,
+/// which excludes a shard being state synced while the head is still at genesis.
+fn keep_applied_state_parts(
+    store: &Store,
+    shard_uid: ShardUId,
+    sync_hash: CryptoHash,
+    num_parts: u64,
+) -> bool {
+    let previous_apply_completed = matches!(
+        store.flat_store().get_flat_storage_status(shard_uid),
+        FlatStorageStatus::Ready(_)
+    );
+    let apply_parts_started = any(0..num_parts, |part_idx| {
+        let key = StatePartKey(sync_hash, shard_uid.shard_id(), part_idx);
+        let key_bytes = borsh::to_vec(&key).unwrap();
+        store.exists(DBCol::StatePartsApplied, &key_bytes)
+    });
+    apply_parts_started && !previous_apply_completed
+}
+
 fn create_flat_storage_for_shard(
     store: &Store,
     runtime: &dyn RuntimeAdapter,
     shard_uid: ShardUId,
-    chunk: &ShardChunk,
+    flat_head_hash: CryptoHash,
 ) -> Result<(), near_chain::Error> {
     let flat_storage_manager = runtime.get_flat_storage_manager();
     // Flat storage must not exist at this point because leftover keys corrupt its state.
     assert!(flat_storage_manager.get_flat_storage_for_shard(shard_uid).is_none());
 
-    let flat_head_hash = *chunk.prev_block();
     let flat_head_header =
-        store.get_ser::<BlockHeader>(DBCol::BlockHeader, flat_head_hash.as_bytes())?.ok_or_else(
+        store.get_ser::<BlockHeader>(DBCol::BlockHeader, flat_head_hash.as_bytes()).ok_or_else(
             || near_chain::Error::DBNotFoundErr(format!("No block header {}", flat_head_hash)),
         )?;
     let flat_head_prev_hash = *flat_head_header.prev_hash();
@@ -268,7 +304,7 @@ fn create_flat_storage_for_shard(
             },
         }),
     );
-    store_update.commit()?;
+    store_update.commit();
     flat_storage_manager.create_flat_storage_for_shard(shard_uid).unwrap();
     Ok(())
 }
@@ -286,13 +322,12 @@ async fn apply_state_part(
     cancel: CancellationToken,
     sync_hash: CryptoHash,
     shard_id: ShardId,
-    part_id: u64,
+    part_idx: StatePartIndex,
     num_parts: u64,
     state_root: CryptoHash,
     epoch_id: EpochId,
-    protocol_version: ProtocolVersion,
 ) -> Result<StatePartApplyResult, near_chain::Error> {
-    let key = StatePartKey(sync_hash, shard_id, part_id);
+    let key = StatePartKey(sync_hash, shard_id, part_idx);
     let key_bytes = borsh::to_vec(&key).unwrap();
     let already_applied = store.exists(DBCol::StatePartsApplied, &key_bytes);
     if already_applied {
@@ -301,7 +336,7 @@ async fn apply_state_part(
     }
     return_if_cancelled!(cancel);
     let handle =
-        computation_task_tracker.get_handle(&format!("shard {} part {}", shard_id, part_id)).await;
+        computation_task_tracker.get_handle(&format!("shard {} part {}", shard_id, part_idx)).await;
     return_if_cancelled!(cancel);
     handle.set_status("Loading part data from store");
     let bytes = store
@@ -309,16 +344,16 @@ async fn apply_state_part(
         .ok_or_else(|| {
             near_chain::Error::DBNotFoundErr(format!(
                 "No state part {} for shard {}",
-                part_id, shard_id
+                part_idx, shard_id
             ))
         })?
         .to_vec();
-    let state_part = StatePart::from_bytes(bytes, protocol_version)?;
+    let state_part = StatePart::from_bytes(bytes)?;
     handle.set_status("Applying part data to runtime");
     runtime.apply_state_part(
         shard_id,
         &state_root,
-        PartId { idx: part_id, total: num_parts },
+        StatePartId { index: part_idx, total: num_parts },
         &state_part,
         &epoch_id,
     )?;
@@ -326,8 +361,8 @@ async fn apply_state_part(
 
     // Mark part as applied.
     let mut store_update = store.store_update();
-    store_update.set_ser(DBCol::StatePartsApplied, &key_bytes, &true)?;
-    store_update.commit()?;
+    store_update.set_ser(DBCol::StatePartsApplied, &key_bytes, &true);
+    store_update.commit();
 
     Ok(StatePartApplyResult::Applied)
 }
@@ -341,6 +376,7 @@ mod tests {
     use near_primitives::state::PartialState;
     use near_primitives::state_sync::StatePartKey;
     use near_primitives::types::EpochId;
+    use near_store::flat::BlockInfo;
     use near_store::genesis::initialize_genesis_state;
     use near_store::test_utils::create_test_store;
     use std::sync::Arc;
@@ -351,7 +387,7 @@ mod tests {
         let dummy_trie_values =
             vec![Arc::from("test_value_1".as_bytes()), Arc::from("test_value_2".as_bytes())];
         let partial_state = PartialState::TrieValues(dummy_trie_values);
-        StatePart::from_partial_state(partial_state, PROTOCOL_VERSION, 1)
+        StatePart::from_partial_state(partial_state, 1)
     }
 
     fn create_test_runtime_and_store() -> (Arc<dyn RuntimeAdapter>, Store, TempDir) {
@@ -371,6 +407,32 @@ mod tests {
         (runtime, store, tmp_dir)
     }
 
+    #[test]
+    fn applied_parts_kept_only_while_apply_is_unfinished() {
+        let store = create_test_store();
+        let shard_uid = ShardUId::single_shard();
+        let sync_hash = CryptoHash::default();
+        let key_bytes = borsh::to_vec(&StatePartKey(sync_hash, shard_uid.shard_id(), 0)).unwrap();
+        let mut store_update = store.store_update();
+        store_update.set_ser(DBCol::StatePartsApplied, &key_bytes, &true);
+        store_update.commit();
+        assert!(keep_applied_state_parts(&store, shard_uid, sync_hash, 2));
+
+        let mut store_update = store.flat_store().store_update();
+        store_update.set_flat_storage_status(
+            shard_uid,
+            FlatStorageStatus::Ready(FlatStorageReadyStatus {
+                flat_head: BlockInfo {
+                    hash: CryptoHash::default(),
+                    prev_hash: CryptoHash::default(),
+                    height: 1,
+                },
+            }),
+        );
+        store_update.commit();
+        assert!(!keep_applied_state_parts(&store, shard_uid, sync_hash, 2));
+    }
+
     #[tokio::test]
     async fn test_apply_state() {
         let (runtime, store, _tmp_dir) = create_test_runtime_and_store();
@@ -380,20 +442,20 @@ mod tests {
         // Some arbitrary values for use in the test
         let sync_hash = CryptoHash::default();
         let shard_id = ShardLayout::single_shard().get_shard_id(0).unwrap();
-        let part_id = 0;
+        let part_idx = 0;
         let num_parts = 1;
         let state_root = CryptoHash::default();
         let epoch_id = EpochId::default();
 
         // Create and store a state part
         let state_part = create_dummy_state_part();
-        let key = StatePartKey(sync_hash, shard_id, part_id);
+        let key = StatePartKey(sync_hash, shard_id, part_idx);
         let key_bytes = borsh::to_vec(&key).unwrap();
-        let part_bytes = state_part.to_bytes(PROTOCOL_VERSION);
+        let part_bytes = state_part.to_bytes();
 
         let mut store_update = store.store_update();
         store_update.set(DBCol::StateParts, &key_bytes, &part_bytes);
-        store_update.commit().unwrap();
+        store_update.commit();
 
         // Apply the state part for the first time
         let result = apply_state_part(
@@ -403,11 +465,10 @@ mod tests {
             cancel.clone(),
             sync_hash,
             shard_id,
-            part_id,
+            part_idx,
             num_parts,
             state_root,
             epoch_id,
-            PROTOCOL_VERSION,
         )
         .await
         .unwrap();
@@ -426,11 +487,10 @@ mod tests {
             cancel.clone(),
             sync_hash,
             shard_id,
-            part_id,
+            part_idx,
             num_parts,
             state_root,
             epoch_id,
-            PROTOCOL_VERSION,
         )
         .await
         .unwrap();

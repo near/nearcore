@@ -1,13 +1,7 @@
-use std::ops::ControlFlow;
-
+use near_chain_configs::default_view_access_keys_limit;
 use near_chain_configs::test_utils::TESTING_INIT_BALANCE;
-use near_primitives::action::GlobalContractDeployMode;
-use near_primitives::transaction::SignedTransaction;
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
-use reqwest::StatusCode;
-
-use near_crypto::{InMemorySigner, Signature};
-use near_jsonrpc::client::{ChunkId, JsonRpcClient, new_client};
+use near_crypto::{InMemorySigner, KeyType, PublicKey, Signature};
+use near_jsonrpc::client::{ChunkId, JSONRPC_RESPONSE_LIMIT, JsonRpcClient, new_client};
 use near_jsonrpc_primitives::errors::RpcError;
 use near_jsonrpc_primitives::errors::RpcErrorKind;
 use near_jsonrpc_primitives::types::call_function::RpcCallFunctionRequest;
@@ -17,18 +11,24 @@ use near_jsonrpc_primitives::types::view_access_key::RpcViewAccessKeyRequest;
 use near_jsonrpc_primitives::types::view_access_key_list::RpcViewAccessKeyListRequest;
 use near_jsonrpc_primitives::types::view_account::RpcViewAccountRequest;
 use near_jsonrpc_primitives::types::view_code::RpcViewCodeRequest;
+use near_jsonrpc_primitives::types::view_gas_key_nonces::RpcViewGasKeyNoncesRequest;
 use near_jsonrpc_primitives::types::view_state::RpcViewStateRequest;
+use near_jsonrpc_tests::{NodeType, create_test_setup_with_node_type};
 use near_network::test_utils::wait_or_timeout;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::account::{AccessKey, AccessKeyPermission};
+use near_primitives::action::{AddKeyAction, GlobalContractDeployMode};
 use near_primitives::hash::CryptoHash;
+use near_primitives::transaction::{Action, SignedTransaction};
 use near_primitives::types::{
     AccountId, Balance, BlockId, BlockReference, EpochId, Gas, ShardId, SyncCheckpoint,
 };
+use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{FinalExecutionStatus, QueryRequest};
+use reqwest::StatusCode;
 use serde_json::Value;
-
-use near_jsonrpc_tests::{NodeType, create_test_setup_with_node_type};
+use std::num::NonZeroU32;
+use std::ops::ControlFlow;
 
 /// Retrieve blocks via json rpc
 #[tokio::test]
@@ -250,7 +250,7 @@ async fn test_query_by_path_access_keys() {
     };
     assert_eq!(access_keys.keys.len(), 1);
     assert_eq!(access_keys.keys[0].access_key, AccessKey::full_access().into());
-    assert_eq!(access_keys.keys[0].public_key, signer.public_key());
+    assert_eq!(access_keys.keys[0].public_key, (&signer.public_key()).into());
 }
 
 // here
@@ -263,7 +263,11 @@ async fn test_query_access_keys() {
     let query_response = client
         .query(near_jsonrpc_primitives::types::query::RpcQueryRequest {
             block_reference: BlockReference::latest(),
-            request: QueryRequest::ViewAccessKeyList { account_id: "test1".parse().unwrap() },
+            request: QueryRequest::ViewAccessKeyList {
+                account_id: "test1".parse().unwrap(),
+                after_key: None,
+                limit: None,
+            },
         })
         .await
         .unwrap();
@@ -277,7 +281,7 @@ async fn test_query_access_keys() {
     let signer = InMemorySigner::test_signer(&"test1".parse().unwrap());
     assert_eq!(access_keys.keys.len(), 1);
     assert_eq!(access_keys.keys[0].access_key, AccessKey::full_access().into());
-    assert_eq!(access_keys.keys[0].public_key, signer.public_key());
+    assert_eq!(access_keys.keys[0].public_key, (&signer.public_key()).into());
 }
 
 /// Connect to json rpc and query account info with soft-deprecated query API.
@@ -344,6 +348,8 @@ async fn test_query_state() {
             request: QueryRequest::ViewState {
                 account_id: "test1".parse().unwrap(),
                 prefix: vec![].into(),
+                after_key: None,
+                limit: None,
                 include_proof: false,
             },
         })
@@ -361,8 +367,6 @@ async fn test_query_state() {
 
 /// Connect to json rpc and call function
 #[tokio::test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 async fn test_query_call_function() {
     let setup = create_test_setup_with_node_type(NodeType::Validator);
     let client = new_client(&setup.server_addr);
@@ -378,6 +382,7 @@ async fn test_query_call_function() {
                 account_id: "test1".parse().unwrap(),
                 method_name: "run_test".to_string(),
                 args: vec![].into(),
+                state_init: None,
             },
         })
         .await
@@ -394,10 +399,7 @@ async fn test_query_call_function() {
     assert_eq!(call_result.logs.len(), 0);
 }
 
-/// query contract code
 #[tokio::test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 async fn test_query_contract_code() {
     let setup = create_test_setup_with_node_type(NodeType::Validator);
     let client = new_client(&setup.server_addr);
@@ -595,20 +597,20 @@ async fn test_invalid_methods() {
             "method": &method_name,
             "params": serde_json::json!([]),
         });
-        let response = client
-            .client
-            .post(&client.server_addr)
-            .header("Content-Type", "application/json")
-            .json(&json)
-            .send()
+        let (status, response_bytes) = client
+            .transport
+            .send_http_request(
+                "/",
+                json.to_string().as_bytes().to_vec(),
+                JSONRPC_RESPONSE_LIMIT,
+                &[],
+            )
             .await
             .unwrap();
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        let response =
-            serde_json::from_value::<serde_json::Value>(response.json().await.unwrap()).unwrap();
-
+        let response: serde_json::Value = serde_json::from_slice(&response_bytes).unwrap();
         assert!(
             response["error"] != serde_json::json!(null),
             "Invalid method {:?} must return error",
@@ -633,16 +635,13 @@ async fn test_parse_error_status_code() {
         }),
     });
 
-    let response = &mut client
-        .client
-        .post(&client.server_addr)
-        .header("Content-Type", "application/json")
-        .json(&json)
-        .send()
+    let (status, _response_bytes) = client
+        .transport
+        .send_http_request("/", json.to_string().as_bytes().to_vec(), JSONRPC_RESPONSE_LIMIT, &[])
         .await
         .unwrap();
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -660,16 +659,13 @@ async fn slow_test_bad_handler_error_status_code() {
         }),
     });
 
-    let response = &mut client
-        .client
-        .post(&client.server_addr)
-        .header("Content-Type", "application/json")
-        .json(&json)
-        .send()
+    let (status, _response_bytes) = client
+        .transport
+        .send_http_request("/", json.to_string().as_bytes().to_vec(), JSONRPC_RESPONSE_LIMIT, &[])
         .await
         .unwrap();
 
-    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
 }
 
 #[tokio::test]
@@ -684,16 +680,76 @@ async fn test_good_handler_error_status_code() {
         "params": serde_json::json!({"receipt_id": CryptoHash::new().to_string()})
     });
 
-    let response = &mut client
-        .client
-        .post(&client.server_addr)
-        .header("Content-Type", "application/json")
-        .json(&json)
-        .send()
+    let (status, _response_bytes) = client
+        .transport
+        .send_http_request("/", json.to_string().as_bytes().to_vec(), JSONRPC_RESPONSE_LIMIT, &[])
         .await
         .unwrap();
 
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_receipt_to_tx_handler_error_status_code() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    let json = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "dontcare",
+        "method": "EXPERIMENTAL_receipt_to_tx",
+        "params": serde_json::json!({"receipt_id": CryptoHash::new().to_string()})
+    });
+
+    let (status, response_bytes) = client
+        .transport
+        .send_http_request("/", json.to_string().as_bytes().to_vec(), JSONRPC_RESPONSE_LIMIT, &[])
+        .await
+        .unwrap();
+
+    assert_eq!(status, StatusCode::OK);
+
+    let response: serde_json::Value = serde_json::from_slice(&response_bytes).unwrap();
+    let error_data = &response["error"]["data"];
+    // The jsonrpc test setup uses ClientConfig::test(), which sets
+    // tracked_shards_config = NoShards, so receipt_to_tx returns Unsupported
+    // before attempting the lookup.
+    assert_eq!(error_data["name"].as_str().unwrap(), "UNSUPPORTED");
+}
+
+#[tokio::test]
+async fn test_receipt_to_tx_hint_window_too_large() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    // Pick deterministic error: window > receipt_to_tx_max_hint_window
+    // (default 20) → rejected at request validation before tracking check
+    // or scan work.
+    let json = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "dontcare",
+        "method": "EXPERIMENTAL_receipt_to_tx",
+        "params": serde_json::json!({
+            "receipt_id": CryptoHash::new().to_string(),
+            "block_height": 1u64,
+            "shard_id": 0u64,
+            "window": 999u64,
+        })
+    });
+
+    let (status, response_bytes) = client
+        .transport
+        .send_http_request("/", json.to_string().as_bytes().to_vec(), JSONRPC_RESPONSE_LIMIT, &[])
+        .await
+        .unwrap();
+
+    assert_eq!(status, StatusCode::OK);
+
+    let response: serde_json::Value = serde_json::from_slice(&response_bytes).unwrap();
+    let error_data = &response["error"]["data"];
+    assert_eq!(error_data["name"].as_str().unwrap(), "WINDOW_TOO_LARGE");
+    assert_eq!(error_data["info"]["requested"].as_u64().unwrap(), 999);
+    assert_eq!(error_data["info"]["maximum"].as_u64().unwrap(), 20);
 }
 
 #[tokio::test]
@@ -701,43 +757,43 @@ async fn test_get_chunk_with_object_in_params() {
     let setup = create_test_setup_with_node_type(NodeType::NonValidator);
     let client = new_client(&setup.server_addr);
 
-    let chunk =
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "dontcare",
+        "method": "chunk",
+        "params": serde_json::json!({
+            "block_id": 0u64,
+            "shard_id": 0u64,
+        })
+    });
+
+    let (status, response_bytes) = client
+        .transport
+        .send_http_request(
+            "/",
+            request.to_string().as_bytes().to_vec(),
+            JSONRPC_RESPONSE_LIMIT,
+            &[],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(status, StatusCode::OK);
+    let response: Value = serde_json::from_slice(&response_bytes).unwrap();
+    assert_eq!(response["error"], serde_json::json!(null));
+
+    // test_chunk_by_hash checks the fields of the chunk returned by positional params.
+    let chunk_from_positional_params =
         client.chunk(ChunkId::BlockShardId(BlockId::Height(0), ShardId::new(0))).await.unwrap();
-    assert_eq!(chunk.author, "test1");
-    assert!(chunk.header.balance_burnt.is_zero());
-    assert_eq!(chunk.header.chunk_hash.as_ref().len(), 32);
-    assert_eq!(chunk.header.encoded_length, 8);
-    assert_eq!(chunk.header.encoded_merkle_root.as_ref().len(), 32);
-    // In spice gas_limit isn't part of the chunk.
-    if !ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        assert_eq!(chunk.header.gas_limit, Gas::from_teragas(1000));
-    }
-    assert_eq!(chunk.header.gas_used, Gas::ZERO);
-    assert_eq!(chunk.header.height_created, 0);
-    assert_eq!(chunk.header.height_included, 0);
-    assert_eq!(chunk.header.outgoing_receipts_root.as_ref().len(), 32);
-    assert_eq!(chunk.header.prev_block_hash.as_ref().len(), 32);
-    assert_eq!(chunk.header.prev_state_root.as_ref().len(), 32);
-    assert!(chunk.header.rent_paid.is_zero());
-    assert_eq!(chunk.header.shard_id, ShardId::new(0));
-    assert!(if let Signature::ED25519(_) = chunk.header.signature { true } else { false });
-    assert_eq!(chunk.header.tx_root.as_ref(), &[0; 32]);
-    assert_eq!(chunk.header.validator_proposals, vec![]);
-    assert!(chunk.header.validator_reward.is_zero());
-    let same_chunk = client.chunk(ChunkId::Hash(chunk.header.chunk_hash)).await.unwrap();
-    assert_eq!(chunk.header.chunk_hash, same_chunk.header.chunk_hash);
+    assert_eq!(response["result"], serde_json::to_value(&chunk_from_positional_params).unwrap());
 }
 
 #[tokio::test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 async fn test_query_global_contract_code_by_hash() {
     test_query_global_contract_code(GlobalContractDeployMode::CodeHash).await;
 }
 
 #[tokio::test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 async fn test_query_global_contract_code_by_account_id() {
     test_query_global_contract_code(GlobalContractDeployMode::AccountId).await;
 }
@@ -853,7 +909,6 @@ fn assert_unknown_block_error<T: std::fmt::Debug>(result: Result<T, RpcError>, m
     );
 }
 
-/// Test EXPERIMENTAL_view_account method
 #[tokio::test]
 async fn test_experimental_view_account() {
     let setup = create_test_setup_with_node_type(NodeType::NonValidator);
@@ -877,7 +932,6 @@ async fn test_experimental_view_account() {
     assert_eq!(response.account.storage_paid_at, 0);
 }
 
-/// Test EXPERIMENTAL_view_account with different block references
 #[tokio::test]
 async fn test_experimental_view_account_block_references() {
     let setup = create_test_setup_with_node_type(NodeType::NonValidator);
@@ -919,7 +973,6 @@ async fn test_experimental_view_account_block_references() {
     }
 }
 
-/// Test EXPERIMENTAL_view_account error on missing account
 #[tokio::test]
 async fn test_experimental_view_account_missing_account() {
     let setup = create_test_setup_with_node_type(NodeType::NonValidator);
@@ -936,9 +989,6 @@ async fn test_experimental_view_account_missing_account() {
     assert_missing_account_error(result, &missing_account, "EXPERIMENTAL_view_account");
 }
 
-/// Test EXPERIMENTAL_view_code method
-// TODO(spice): Fix test setup to support SPICE's async chunk execution.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 #[tokio::test]
 async fn test_experimental_view_code() {
     let setup = create_test_setup_with_node_type(NodeType::Validator);
@@ -962,7 +1012,6 @@ async fn test_experimental_view_code() {
     assert_eq!(response.code.hash, CryptoHash::hash_bytes(&code));
 }
 
-/// Test EXPERIMENTAL_view_code error when code is missing
 #[tokio::test]
 async fn test_experimental_view_code_missing_code_error() {
     let setup = create_test_setup_with_node_type(NodeType::NonValidator);
@@ -984,7 +1033,6 @@ async fn test_experimental_view_code_missing_code_error() {
     assert_eq!(contract_account, account.as_str());
 }
 
-/// Test EXPERIMENTAL_view_state method
 #[tokio::test]
 async fn test_experimental_view_state() {
     let setup = create_test_setup_with_node_type(NodeType::NonValidator);
@@ -995,6 +1043,8 @@ async fn test_experimental_view_state() {
             block_reference: BlockReference::latest(),
             account_id: "test1".parse().unwrap(),
             prefix: vec![].into(),
+            after_key: None,
+            limit: None,
             include_proof: false,
         })
         .await
@@ -1005,7 +1055,6 @@ async fn test_experimental_view_state() {
     assert_eq!(response.state.values.len(), 0);
 }
 
-/// Test EXPERIMENTAL_view_state with include_proof
 #[tokio::test]
 async fn test_experimental_view_state_with_proof() {
     let setup = create_test_setup_with_node_type(NodeType::NonValidator);
@@ -1016,6 +1065,8 @@ async fn test_experimental_view_state_with_proof() {
             block_reference: BlockReference::latest(),
             account_id: "test1".parse().unwrap(),
             prefix: vec![].into(),
+            after_key: None,
+            limit: None,
             include_proof: true,
         })
         .await
@@ -1025,7 +1076,90 @@ async fn test_experimental_view_state_with_proof() {
     assert_ne!(response.block_hash, CryptoHash::default());
 }
 
-/// Test EXPERIMENTAL_view_access_key method
+#[tokio::test]
+async fn test_experimental_view_state_paginated() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    let response = client
+        .EXPERIMENTAL_view_state(RpcViewStateRequest {
+            block_reference: BlockReference::latest(),
+            account_id: "test1".parse().unwrap(),
+            prefix: vec![].into(),
+            after_key: None,
+            limit: Some(NonZeroU32::new(5).unwrap()),
+            include_proof: false,
+        })
+        .await
+        .unwrap();
+
+    // test1 has no contract data, so a single empty page with no cursor.
+    assert_eq!(response.state.values.len(), 0);
+    assert_eq!(response.state.last_key, None);
+}
+
+/// Test EXPERIMENTAL_view_state rejects include_proof combined with pagination
+#[tokio::test]
+async fn test_experimental_view_state_proof_with_pagination_rejected() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    let result = client
+        .EXPERIMENTAL_view_state(RpcViewStateRequest {
+            block_reference: BlockReference::latest(),
+            account_id: "test1".parse().unwrap(),
+            prefix: vec![].into(),
+            after_key: None,
+            limit: Some(NonZeroU32::new(5).unwrap()),
+            include_proof: true,
+        })
+        .await;
+
+    result.expect_err("include_proof + pagination must be rejected");
+}
+
+/// Test `query` rejects ViewState combining include_proof with pagination.
+#[tokio::test]
+async fn test_query_view_state_proof_with_pagination_rejected() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    let result = client
+        .query(near_jsonrpc_primitives::types::query::RpcQueryRequest {
+            block_reference: BlockReference::latest(),
+            request: QueryRequest::ViewState {
+                account_id: "test1".parse().unwrap(),
+                prefix: vec![].into(),
+                after_key: None,
+                limit: Some(NonZeroU32::new(5).unwrap()),
+                include_proof: true,
+            },
+        })
+        .await;
+
+    result.expect_err("include_proof + pagination must be rejected");
+}
+
+/// Test EXPERIMENTAL_view_state rejects an after_key that doesn't start with prefix.
+#[tokio::test]
+async fn test_experimental_view_state_after_key_outside_prefix_rejected() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    let result = client
+        .EXPERIMENTAL_view_state(RpcViewStateRequest {
+            block_reference: BlockReference::latest(),
+            account_id: "test1".parse().unwrap(),
+            prefix: b"aaa".to_vec().into(),
+            after_key: Some(b"bbb".to_vec().into()),
+            limit: None,
+            include_proof: false,
+        })
+        .await;
+
+    result.expect_err("after_key outside prefix range must be rejected");
+}
+
 #[tokio::test]
 async fn test_experimental_view_access_key() {
     let setup = create_test_setup_with_node_type(NodeType::NonValidator);
@@ -1049,7 +1183,6 @@ async fn test_experimental_view_access_key() {
     assert_eq!(response.access_key.permission, AccessKeyPermission::FullAccess.into());
 }
 
-/// Test EXPERIMENTAL_view_access_key error on unknown key
 #[tokio::test]
 async fn test_experimental_view_access_key_unknown_key() {
     let setup = create_test_setup_with_node_type(NodeType::NonValidator);
@@ -1077,7 +1210,133 @@ async fn test_experimental_view_access_key_unknown_key() {
     );
 }
 
-/// Test EXPERIMENTAL_view_access_key_list method
+/// A missing account must report the account, not the key. See nearcore#16185.
+#[tokio::test]
+async fn test_experimental_view_access_key_missing_account() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    let missing_account: AccountId = "missing.test".parse().unwrap();
+    let signer = InMemorySigner::test_signer(&missing_account);
+
+    let result = client
+        .EXPERIMENTAL_view_access_key(RpcViewAccessKeyRequest {
+            block_reference: BlockReference::latest(),
+            account_id: missing_account.clone(),
+            public_key: signer.public_key(),
+        })
+        .await;
+
+    assert_missing_account_error(result, &missing_account, "EXPERIMENTAL_view_access_key");
+}
+
+/// A missing account must report the account, not the gas key. See nearcore#16185.
+#[tokio::test]
+async fn test_experimental_view_gas_key_nonces_missing_account() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    let missing_account: AccountId = "missing.test".parse().unwrap();
+    let signer = InMemorySigner::test_signer(&missing_account);
+
+    let result = client
+        .EXPERIMENTAL_view_gas_key_nonces(RpcViewGasKeyNoncesRequest {
+            block_reference: BlockReference::latest(),
+            account_id: missing_account.clone(),
+            public_key: signer.public_key(),
+        })
+        .await;
+
+    assert_missing_account_error(result, &missing_account, "EXPERIMENTAL_view_gas_key_nonces");
+}
+
+/// A missing account must be a structured error, not the legacy flat shape.
+/// Clients such as near-jsonrpc-client-rs word-match the flat message and read an
+/// unrecognized one as a contract execution error. See nearcore#16185.
+#[tokio::test]
+async fn test_query_access_key_missing_account() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    let missing_account: AccountId = "missing.test".parse().unwrap();
+    let signer = InMemorySigner::test_signer(&missing_account);
+
+    let result = client
+        .query(near_jsonrpc_primitives::types::query::RpcQueryRequest {
+            block_reference: BlockReference::latest(),
+            request: QueryRequest::ViewAccessKey {
+                account_id: missing_account.clone(),
+                public_key: signer.public_key(),
+            },
+        })
+        .await;
+
+    assert_missing_account_error(result, &missing_account, "query view_access_key");
+}
+
+/// Gas-key queries have no legacy flat shape, so this stays a structured error.
+#[tokio::test]
+async fn test_query_gas_key_nonces_missing_account() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    let missing_account: AccountId = "missing.test".parse().unwrap();
+    let signer = InMemorySigner::test_signer(&missing_account);
+
+    let result = client
+        .query(near_jsonrpc_primitives::types::query::RpcQueryRequest {
+            block_reference: BlockReference::latest(),
+            request: QueryRequest::ViewGasKeyNonces {
+                account_id: missing_account.clone(),
+                public_key: signer.public_key(),
+            },
+        })
+        .await;
+
+    assert_missing_account_error(result, &missing_account, "query view_gas_key_nonces");
+}
+
+/// A missing account must report the account, not an empty key list. See nearcore#16185.
+#[tokio::test]
+async fn test_query_access_key_list_missing_account() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    let missing_account: AccountId = "missing.test".parse().unwrap();
+
+    let result = client
+        .query(near_jsonrpc_primitives::types::query::RpcQueryRequest {
+            block_reference: BlockReference::latest(),
+            request: QueryRequest::ViewAccessKeyList {
+                account_id: missing_account.clone(),
+                after_key: None,
+                limit: None,
+            },
+        })
+        .await;
+
+    assert_missing_account_error(result, &missing_account, "query view_access_key_list");
+}
+
+#[tokio::test]
+async fn test_experimental_view_access_key_list_missing_account() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    let missing_account: AccountId = "missing.test".parse().unwrap();
+
+    let result = client
+        .EXPERIMENTAL_view_access_key_list(RpcViewAccessKeyListRequest {
+            block_reference: BlockReference::latest(),
+            account_id: missing_account.clone(),
+            after_key: None,
+            limit: None,
+        })
+        .await;
+
+    assert_missing_account_error(result, &missing_account, "EXPERIMENTAL_view_access_key_list");
+}
+
 #[tokio::test]
 async fn test_experimental_view_access_key_list() {
     let setup = create_test_setup_with_node_type(NodeType::NonValidator);
@@ -1090,6 +1349,8 @@ async fn test_experimental_view_access_key_list() {
         .EXPERIMENTAL_view_access_key_list(RpcViewAccessKeyListRequest {
             block_reference: BlockReference::latest(),
             account_id: account,
+            after_key: None,
+            limit: None,
         })
         .await
         .unwrap();
@@ -1098,7 +1359,7 @@ async fn test_experimental_view_access_key_list() {
     assert_ne!(response.block_hash, CryptoHash::default());
     assert_eq!(response.access_key_list.keys.len(), 1);
     assert_eq!(response.access_key_list.keys[0].access_key, AccessKey::full_access().into());
-    assert_eq!(response.access_key_list.keys[0].public_key, signer.public_key());
+    assert_eq!(response.access_key_list.keys[0].public_key, (&signer.public_key()).into());
 }
 
 /// Test EXPERIMENTAL_view_access_key_list error on unknown block
@@ -1111,15 +1372,66 @@ async fn test_experimental_view_access_key_list_unknown_block() {
         .EXPERIMENTAL_view_access_key_list(RpcViewAccessKeyListRequest {
             block_reference: BlockReference::BlockId(BlockId::Hash(CryptoHash::new())),
             account_id: "test1".parse().unwrap(),
+            after_key: None,
+            limit: None,
         })
         .await;
 
     assert_unknown_block_error(result, "EXPERIMENTAL_view_access_key_list");
 }
 
-/// Test EXPERIMENTAL_call_function method
-// TODO(spice): Fix test setup to support SPICE's async chunk execution.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[tokio::test]
+async fn test_experimental_view_access_key_list_too_many_access_keys() {
+    let setup = create_test_setup_with_node_type(NodeType::Validator);
+    let client = new_client(&setup.server_addr);
+
+    let account: AccountId = "test1".parse().unwrap();
+    let signer = InMemorySigner::test_signer(&account);
+    let access_keys_limit = default_view_access_keys_limit();
+    let add_key_actions: Vec<Action> = (0..access_keys_limit)
+        .map(|index| {
+            Action::AddKey(Box::new(AddKeyAction {
+                public_key: PublicKey::from_seed(KeyType::ED25519, &format!("extra{index}")),
+                access_key: AccessKey::full_access(),
+            }))
+        })
+        .collect();
+    let block_hash = client.block(BlockReference::latest()).await.unwrap().header.hash;
+    let add_keys_tx = SignedTransaction::from_actions(
+        1,
+        account.clone(),
+        account.clone(),
+        &signer,
+        add_key_actions,
+        block_hash,
+    );
+    let add_keys_tx_bytes = borsh::to_vec(&add_keys_tx).unwrap();
+    let add_keys_result = client
+        .broadcast_tx_commit(near_primitives::serialize::to_base64(&add_keys_tx_bytes))
+        .await
+        .unwrap();
+    assert_eq!(
+        add_keys_result.final_execution_outcome.unwrap().into_outcome().status,
+        FinalExecutionStatus::SuccessValue(Vec::new())
+    );
+
+    let result = client
+        .EXPERIMENTAL_view_access_key_list(RpcViewAccessKeyListRequest {
+            block_reference: BlockReference::latest(),
+            account_id: account.clone(),
+            after_key: None,
+            limit: None,
+        })
+        .await;
+
+    let err = result.expect_err("expected RPC error");
+    assert!(matches!(err.error_struct.as_ref(), Some(RpcErrorKind::HandlerError(_))));
+    let (name, info) = error_name_and_info(&err);
+    assert_eq!(name, "TOO_MANY_ACCESS_KEYS", "unexpected error: {err:?}");
+    assert_eq!(info["requested_account_id"].as_str(), Some(account.as_str()));
+    assert_eq!(info["limit"].as_u64(), Some(u64::from(access_keys_limit)));
+}
+
 #[tokio::test]
 async fn test_experimental_call_function() {
     let setup = create_test_setup_with_node_type(NodeType::Validator);
@@ -1135,6 +1447,7 @@ async fn test_experimental_call_function() {
             account_id: "test1".parse().unwrap(),
             method_name: "run_test".to_string(),
             args: vec![].into(),
+            state_init: None,
         })
         .await
         .unwrap();
@@ -1146,8 +1459,6 @@ async fn test_experimental_call_function() {
 }
 
 /// Test EXPERIMENTAL_call_function error on missing method (MethodNotFound)
-// TODO(spice): Fix test setup to support SPICE's async chunk execution.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 #[tokio::test]
 async fn test_experimental_call_function_nonexisting_method() {
     let setup = create_test_setup_with_node_type(NodeType::Validator);
@@ -1163,6 +1474,7 @@ async fn test_experimental_call_function_nonexisting_method() {
             account_id: account,
             method_name: "nonexisting".to_string(),
             args: vec![].into(),
+            state_init: None,
         })
         .await;
 

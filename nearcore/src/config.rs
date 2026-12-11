@@ -1,24 +1,27 @@
+use crate::config_validate::RECOMMENDED_GC_RATE_MULTIPLIER;
 use crate::download_file::{FileDownloadError, run_download_file};
 use crate::dyn_config::LOG_CONFIG_FILENAME;
 use anyhow::{Context, anyhow, bail};
 use bytesize::ByteSize;
+use near_async::thread_pool::background_runtime_tasks;
 use near_async::time::{Clock, Duration};
-use near_chain::runtime::NightshadeRuntime;
+use near_chain::runtime::{ExternalCallCache, NightshadeRuntime, RuntimeOptions};
 use near_chain_configs::test_utils::{
     TESTING_INIT_BALANCE, TESTING_INIT_STAKE, add_account_with_key, add_protocol_account,
     random_chain_id,
 };
 use near_chain_configs::{
-    BLOCK_PRODUCER_KICKOUT_THRESHOLD, CHUNK_PRODUCER_KICKOUT_THRESHOLD,
+    AdversarialMode, BLOCK_PRODUCER_KICKOUT_THRESHOLD, CHUNK_PRODUCER_KICKOUT_THRESHOLD,
     CHUNK_VALIDATOR_ONLY_KICKOUT_THRESHOLD, ChunkDistributionNetworkConfig, ClientConfig,
-    CloudArchivalWriterConfig, EXPECTED_EPOCH_LENGTH, EpochSyncConfig, FAST_EPOCH_LENGTH,
-    FISHERMEN_THRESHOLD, GAS_PRICE_ADJUSTMENT_RATE, GCConfig, GENESIS_CONFIG_FILENAME, Genesis,
-    GenesisConfig, GenesisValidationMode, INITIAL_GAS_LIMIT, LogSummaryStyle, MAX_INFLATION_RATE,
+    EXPECTED_EPOCH_LENGTH, EpochSyncConfig, FAST_EPOCH_LENGTH, FISHERMEN_THRESHOLD,
+    GAS_PRICE_ADJUSTMENT_RATE, GCConfig, GENESIS_CONFIG_FILENAME, Genesis, GenesisConfig,
+    GenesisValidationMode, INITIAL_GAS_LIMIT, LogSummaryStyle, MAX_INFLATION_RATE,
     MIN_BLOCK_PRODUCTION_DELAY, MIN_GAS_PRICE, MutableConfigValue, MutableValidatorSigner,
     NUM_BLOCK_PRODUCER_SEATS, NUM_BLOCKS_PER_YEAR, PROTOCOL_REWARD_RATE,
     PROTOCOL_UPGRADE_STAKE_THRESHOLD, ProtocolVersionCheckConfig, ReshardingConfig,
     StateSyncConfig, TRANSACTION_VALIDITY_PERIOD, TrackedShardsConfig,
-    default_chunk_validation_threads, default_chunk_wait_mult, default_chunks_cache_height_horizon,
+    default_block_request_timeout, default_chunk_validation_threads, default_chunk_wait_mult,
+    default_chunks_cache_height_horizon, default_ecc_pool_size_share, default_ecc_time_share,
     default_enable_early_prepare_transactions, default_enable_multiline_logging,
     default_epoch_sync, default_header_sync_expected_height_per_second,
     default_header_sync_initial_timeout, default_header_sync_progress_timeout,
@@ -26,12 +29,11 @@ use near_chain_configs::{
     default_orphan_state_witness_max_size, default_orphan_state_witness_pool_size,
     default_produce_chunk_add_transactions_time_limit, default_state_request_server_threads,
     default_state_request_throttle_period, default_state_requests_per_throttle_period,
-    default_state_sync_enabled, default_state_sync_external_backoff,
-    default_state_sync_external_timeout, default_state_sync_p2p_timeout,
-    default_state_sync_retry_backoff, default_sync_check_period, default_sync_height_threshold,
-    default_sync_max_block_requests, default_sync_step_period, default_transaction_pool_size_limit,
+    default_state_sync_p2p_timeout, default_state_sync_retry_backoff, default_sync_check_period,
+    default_sync_height_threshold, default_sync_max_block_requests, default_sync_step_period,
+    default_transaction_pool_size_limit, default_transaction_pool_strict_nonce_ttl_blocks,
     default_trie_viewer_state_size_limit, default_tx_routing_height_horizon,
-    default_view_client_threads, get_initial_supply,
+    default_view_access_keys_limit, default_view_client_threads, get_initial_supply,
 };
 use near_config_utils::{DownloadConfigType, ValidationError, ValidationErrors};
 use near_crypto::{InMemorySigner, KeyFile, KeyType, PublicKey, Signer};
@@ -47,15 +49,16 @@ use near_primitives::network::PeerId;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{
-    AccountId, AccountInfo, BlockHeight, BlockHeightDelta, Gas, NumSeats, NumShards, ShardId,
+    AccountId, AccountInfo, BlockHeight, BlockHeightDelta, Gas, NumBlocks, NumSeats, NumShards,
+    ShardId,
 };
-use near_primitives::utils::{from_timestamp, get_num_seats_per_shard};
+use near_primitives::utils::from_timestamp;
 use near_primitives::validator_signer::{InMemoryValidatorSigner, ValidatorSigner};
 use near_primitives::version::PROTOCOL_VERSION;
 #[cfg(feature = "rosetta_rpc")]
 use near_rosetta_rpc::RosettaRpcConfig;
 use near_store::archive::cloud_storage::config::{CloudArchivalConfig, CloudStorageContext};
-use near_store::config::{SplitStorageConfig, StateSnapshotType};
+use near_store::config::SplitStorageConfig;
 use near_store::{StateSnapshotConfig, Store, TrieConfig};
 use near_telemetry::TelemetryConfig;
 use near_vm_runner::{ContractRuntimeCache, FilesystemContractRuntimeCache};
@@ -67,7 +70,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Block production tracking delay.
 pub const BLOCK_PRODUCTION_TRACKING_DELAY: i64 = 10;
 
 /// Mainnet and testnet validators are configured with a different value due to
@@ -86,12 +88,6 @@ pub const TESTNET_MAX_BLOCK_PRODUCTION_DELAY: i64 = 1_800;
 /// Maximum time until skipping the previous block is ms.
 pub const MAX_BLOCK_WAIT_DELAY: i64 = 6_000;
 
-/// Multiplier for the wait time for all chunks to be received.
-pub const CHUNK_WAIT_DENOMINATOR: i32 = 3;
-
-/// Horizon at which instead of fetching block, fetch full state.
-const BLOCK_FETCH_HORIZON: BlockHeightDelta = 50;
-
 /// Behind this horizon header fetch kicks in.
 const BLOCK_HEADER_FETCH_HORIZON: BlockHeightDelta = 50;
 
@@ -104,9 +100,6 @@ const CHUNK_REQUEST_RETRY_PERIOD: i64 = 400;
 /// Fast mode constants for testing/developing.
 pub const FAST_MIN_BLOCK_PRODUCTION_DELAY: i64 = 120;
 pub const FAST_MAX_BLOCK_PRODUCTION_DELAY: i64 = 500;
-
-/// The minimum stake required for staking is last seat price divided by this number.
-pub const MINIMUM_STAKE_DIVISOR: u64 = 10;
 
 pub const CONFIG_FILENAME: &str = "config.json";
 pub const NODE_KEY_FILE: &str = "node_key.json";
@@ -139,8 +132,6 @@ pub struct Consensus {
     pub chunk_wait_mult: Rational32,
     /// Produce empty blocks, use `false` for testing.
     pub produce_empty_blocks: bool,
-    /// Horizon at which instead of fetching block, fetch full state.
-    pub block_fetch_horizon: BlockHeightDelta,
     /// Behind this horizon header fetch kicks in.
     pub block_header_fetch_horizon: BlockHeightDelta,
     /// Time between check to perform catchup.
@@ -161,19 +152,19 @@ pub struct Consensus {
     #[serde(default = "default_header_sync_stall_ban_timeout")]
     #[serde(with = "near_async::time::serde_duration_as_std")]
     pub header_sync_stall_ban_timeout: Duration,
-    /// How much to wait for a state sync response before re-requesting
-    #[serde(default = "default_state_sync_external_timeout")]
+    /// How much to wait for a state sync block response before re-requesting
+    #[serde(default = "default_block_request_timeout")]
     #[serde(with = "near_async::time::serde_duration_as_std")]
-    pub state_sync_external_timeout: Duration,
+    #[serde(alias = "state_sync_external_timeout")]
+    pub block_request_timeout: Duration,
+    /// How long to wait for a response from p2p state sync. Values above 15s don't help, because
+    /// a connection is closed once nothing has been sent or received on it for 15s.
     #[serde(default = "default_state_sync_p2p_timeout")]
     #[serde(with = "near_async::time::serde_duration_as_std")]
     pub state_sync_p2p_timeout: Duration,
     #[serde(default = "default_state_sync_retry_backoff")]
     #[serde(with = "near_async::time::serde_duration_as_std")]
     pub state_sync_retry_backoff: Duration,
-    #[serde(default = "default_state_sync_external_backoff")]
-    #[serde(with = "near_async::time::serde_duration_as_std")]
-    pub state_sync_external_backoff: Duration,
     /// Expected increase of header head weight per second during header sync
     #[serde(default = "default_header_sync_expected_height_per_second")]
     pub header_sync_expected_height_per_second: u64,
@@ -206,19 +197,17 @@ impl Default for Consensus {
             min_block_production_delay: Duration::milliseconds(MIN_BLOCK_PRODUCTION_DELAY),
             max_block_production_delay: Duration::milliseconds(MAX_BLOCK_PRODUCTION_DELAY),
             max_block_wait_delay: Duration::milliseconds(MAX_BLOCK_WAIT_DELAY),
-            chunk_wait_mult: Rational32::new(1, CHUNK_WAIT_DENOMINATOR),
+            chunk_wait_mult: default_chunk_wait_mult(),
             produce_empty_blocks: true,
-            block_fetch_horizon: BLOCK_FETCH_HORIZON,
             block_header_fetch_horizon: BLOCK_HEADER_FETCH_HORIZON,
             catchup_step_period: Duration::milliseconds(CATCHUP_STEP_PERIOD),
             chunk_request_retry_period: Duration::milliseconds(CHUNK_REQUEST_RETRY_PERIOD),
             header_sync_initial_timeout: default_header_sync_initial_timeout(),
             header_sync_progress_timeout: default_header_sync_progress_timeout(),
             header_sync_stall_ban_timeout: default_header_sync_stall_ban_timeout(),
-            state_sync_external_timeout: default_state_sync_external_timeout(),
+            block_request_timeout: default_block_request_timeout(),
             state_sync_p2p_timeout: default_state_sync_p2p_timeout(),
             state_sync_retry_backoff: default_state_sync_retry_backoff(),
-            state_sync_external_backoff: default_state_sync_external_backoff(),
             header_sync_expected_height_per_second: default_header_sync_expected_height_per_second(
             ),
             sync_check_period: default_sync_check_period(),
@@ -245,6 +234,8 @@ pub struct Config {
     pub rosetta_rpc: Option<RosettaRpcConfig>,
     #[cfg(feature = "tx_generator")]
     pub tx_generator: Option<near_transactions_generator::Config>,
+    #[cfg(feature = "rpc_probe")]
+    pub rpc_probe: Option<near_rpc_probe::Config>,
     pub telemetry: TelemetryConfig,
     pub network: near_network::config_json::Config,
     pub consensus: Consensus,
@@ -274,10 +265,6 @@ pub struct Config {
     /// Configuration for a cloud-based archival node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloud_archival: Option<CloudArchivalConfig>,
-    /// Configuration for a cloud-based archival writer. If this config is present, the writer is enabled and
-    /// writes chunk-related data based on the tracked shards.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cloud_archival_writer: Option<CloudArchivalWriterConfig>,
 
     /// If save_trie_changes is not set it will get inferred from the `archive` field as follows:
     /// save_trie_changes = !archive
@@ -296,6 +283,31 @@ pub struct Config {
     /// - All shards are tracked (i.e. node is an RPC node).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_tx_outcomes: Option<bool>,
+    /// Whether to persist `ReceiptToTxInfo` objects into `DBCol::ReceiptToTx`.
+    /// Enables reverse lookups from receipt_id to originating transaction hash.
+    /// If set to `None`, defaults to the same value as `save_tx_outcomes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_receipt_to_tx: Option<bool>,
+    /// Max `±window` accepted on `EXPERIMENTAL_receipt_to_tx` requests.
+    /// Caps caller's `window`. Applies to pre-first-scan `CenterOut`
+    /// against caller's literal hint; ancestor scans use
+    /// `receipt_to_tx_max_hop_distance` instead. Requests over this
+    /// rejected with `WindowTooLarge`. `None` → 20.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_to_tx_max_hint_window: Option<BlockHeightDelta>,
+    /// Max block-distance the ancestor scan walks per hop once any scan in
+    /// an `EXPERIMENTAL_receipt_to_tx` walk refreshed `current_height`.
+    /// Subsequent column-miss scans visit `h, h-1, ..., h-max_hop_distance`
+    /// from most-recent scan-refreshed anchor, regardless of column hits
+    /// between. `None` → 20.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_to_tx_max_hop_distance: Option<BlockHeightDelta>,
+    /// Per-request ceiling on outcome rows the `EXPERIMENTAL_receipt_to_tx`
+    /// hint-fallback scanner reads across hops + shards. Caps cold-RocksDB
+    /// worst case on unauthenticated public endpoint. `None` → 20_000.
+    /// Mid-scan exhaustion fails with `BudgetExceeded`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_to_tx_max_outcomes_per_request: Option<u64>,
     /// Whether to persist state changes on disk or not.
     /// If `None`, defaults to true (persist).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -320,12 +332,18 @@ pub struct Config {
     #[serde(with = "near_async::time::serde_duration_as_std")]
     #[serde(alias = "view_client_throttle_period")]
     pub state_request_throttle_period: Duration,
-    /// Maximum number of state requests served per throttle period
+    /// Maximum number of state requests admitted per throttle period, per state request server
+    /// thread. All the threads share one window, which admits this value times
+    /// `state_request_server_threads` requests.
     #[serde(alias = "view_client_num_state_requests_per_throttle_period")]
     pub state_requests_per_throttle_period: usize,
     /// Number of threads for StateRequestActor pool.
     pub state_request_server_threads: usize,
     pub trie_viewer_state_size_limit: Option<u64>,
+    /// Upper bound on the number of access keys returned by a
+    /// `view_access_key_list` query.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_access_keys_limit: Option<u32>,
     /// If set, overrides value in genesis configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_gas_burnt_view: Option<Gas>,
@@ -341,8 +359,6 @@ pub struct Config {
     /// The node usually stops within several seconds after reaching the target height.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_shutdown: Option<BlockHeight>,
-    /// Whether to use state sync (unreliable and corrupts the DB if fails) or do a block sync instead.
-    pub state_sync_enabled: bool,
     /// Options for syncing state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_sync: Option<StateSyncConfig>,
@@ -356,6 +372,9 @@ pub struct Config {
     /// Setting this value too low (<1MB) on the validator might lead to production of smaller
     /// chunks and underutilized the capacity of the network.
     pub transaction_pool_size_limit: Option<u64>,
+    /// TTL in blocks for gapped strict-nonce transactions in the pool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transaction_pool_strict_nonce_ttl_blocks: Option<BlockHeightDelta>,
     // Configuration for resharding.
     pub resharding_config: ReshardingConfig,
     /// If the node is not a chunk producer within that many blocks, then route
@@ -371,6 +390,16 @@ pub struct Config {
     #[serde(default)]
     #[serde(with = "near_async::time::serde_opt_duration_as_std")]
     pub produce_chunk_add_transactions_time_limit: Option<Duration>,
+    /// The share of `produce_chunk_add_transactions_time_limit` that ECCs may take when a chunk is
+    /// produced, as `[numerator, denominator]`. Signed transactions go first, and ECCs get what
+    /// they leave of the limit, but no more than this share of it. 1/2 if not set. Zero keeps ECCs
+    /// out of chunks. Can be changed while the node is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecc_time_share: Option<Rational32>,
+    /// The share of `transaction_pool_size_limit` that ECCs may fill, as `[numerator,
+    /// denominator]`. 1/10 if not set. Zero keeps ECCs out of the pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecc_pool_size_share: Option<Rational32>,
     /// Optional config for the Chunk Distribution Network feature.
     ///
     /// If set to `None` then this node does not participate in the Chunk Distribution Network.
@@ -392,6 +421,8 @@ pub struct Config {
     ///
     /// Each loaded contract will increase the baseline memory use of the node appreciably.
     pub max_loaded_contracts: usize,
+    /// Maximum allowed total size of the on-disk compiled-contract cache entries.
+    pub contract_cache_max_size: ByteSize,
     /// Save observed instances of ChunkStateWitness to the database in DBCol::LatestChunkStateWitnesses.
     /// Saving the latest witnesses is useful for analysis and debugging.
     /// This option can cause extra load on the database and is not recommended for production use.
@@ -407,6 +438,11 @@ pub struct Config {
     /// If set to Next, node will exit only if the next epoch's protocol version is not supported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_version_check_config_override: Option<ProtocolVersionCheckConfig>,
+
+    /// Whether to use the isolated compiler-daemon subprocesses.
+    ///
+    /// Disabled by default.
+    pub enable_compiler_daemon: bool,
 
     /// Location where to store a cache of compiled contracts.
     ///
@@ -427,12 +463,30 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Height horizon for the chunk cache. A chunk is removed from the cache
     /// if its height + chunks_cache_height_horizon < largest_seen_height.
-    /// The default value is DEFAULT_CHUNKS_CACHE_HEIGHT_HORIZON.
+    /// The default value is given by default_chunks_cache_height_horizon().
     pub chunks_cache_height_horizon: Option<BlockHeightDelta>,
+    /// If true, SPICE nodes track uncertified transactions in a pending
+    /// transaction queue to enforce P_MAX, nonce, and gas-key constraints
+    /// during chunk production and RPC validation. Disabled by default; only
+    /// meaningful when SPICE is active.
+    #[cfg(feature = "protocol_feature_spice")]
+    pub spice_pending_transaction_queue_enabled: bool,
+    /// Adversarial behavior. Do not enable in production.
+    /// Not written to config.json when it is the default.
+    #[serde(skip_serializing_if = "is_default_adversarial_mode")]
+    pub adversarial_mode: AdversarialMode,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn default_adversarial_mode() -> AdversarialMode {
+    AdversarialMode::None
+}
+
+fn is_default_adversarial_mode(mode: &AdversarialMode) -> bool {
+    *mode == default_adversarial_mode()
 }
 impl Default for Config {
     fn default() -> Self {
@@ -448,6 +502,8 @@ impl Default for Config {
             rosetta_rpc: None,
             #[cfg(feature = "tx_generator")]
             tx_generator: None,
+            #[cfg(feature = "rpc_probe")]
+            rpc_probe: None,
             telemetry: TelemetryConfig::default(),
             network: Default::default(),
             consensus: Consensus::default(),
@@ -458,10 +514,13 @@ impl Default for Config {
             tracked_shard_schedule: None,
             archive: false,
             cloud_archival: None,
-            cloud_archival_writer: None,
             save_trie_changes: None,
             save_state_changes: None,
             save_tx_outcomes: None,
+            save_receipt_to_tx: None,
+            receipt_to_tx_max_hint_window: None,
+            receipt_to_tx_max_hop_distance: None,
+            receipt_to_tx_max_outcomes_per_request: None,
             save_untracked_partial_chunks_parts: None,
             log_summary_style: LogSummaryStyle::Colored,
             log_summary_period: default_log_summary_period(),
@@ -472,6 +531,7 @@ impl Default for Config {
             state_requests_per_throttle_period: default_state_requests_per_throttle_period(),
             state_request_server_threads: default_state_request_server_threads(),
             trie_viewer_state_size_limit: default_trie_viewer_state_size_limit(),
+            view_access_keys_limit: None,
             max_gas_burnt_view: None,
             store,
             cold_store: None,
@@ -479,18 +539,22 @@ impl Default for Config {
             expected_shutdown: None,
             state_sync: None,
             epoch_sync: default_epoch_sync(),
-            state_sync_enabled: default_state_sync_enabled(),
             transaction_pool_size_limit: default_transaction_pool_size_limit(),
+            transaction_pool_strict_nonce_ttl_blocks: None,
             enable_multiline_logging: default_enable_multiline_logging(),
             resharding_config: ReshardingConfig::default(),
             tx_routing_height_horizon: default_tx_routing_height_horizon(),
             disable_tx_routing: false,
             produce_chunk_add_transactions_time_limit:
                 default_produce_chunk_add_transactions_time_limit(),
+            ecc_time_share: None,
+            ecc_pool_size_share: None,
             chunk_distribution_network: None,
             orphan_state_witness_pool_size: default_orphan_state_witness_pool_size(),
             orphan_state_witness_max_size: default_orphan_state_witness_max_size(),
             max_loaded_contracts: 256,
+            contract_cache_max_size: ByteSize::gb(128),
+            enable_compiler_daemon: false,
             contract_cache_path: None,
             save_latest_witnesses: false,
             save_invalid_witnesses: false,
@@ -498,6 +562,9 @@ impl Default for Config {
             protocol_version_check_config_override: None,
             enable_early_prepare_transactions: None,
             chunks_cache_height_horizon: None,
+            #[cfg(feature = "protocol_feature_spice")]
+            spice_pending_transaction_queue_enabled: false,
+            adversarial_mode: default_adversarial_mode(),
         }
     }
 }
@@ -612,10 +679,11 @@ impl Config {
         None
     }
 
+    #[cfg_attr(not(feature = "json_rpc"), allow(unused_variables))]
     pub fn set_rpc_addr(&mut self, addr: tcp::ListenerAddr) {
         #[cfg(feature = "json_rpc")]
         {
-            self.rpc.get_or_insert(Default::default()).addr = addr;
+            self.rpc.get_or_insert_with(Default::default).addr = addr;
         }
     }
 
@@ -643,13 +711,11 @@ impl Config {
     /// Returns the state sync configuration, deriving it from cloud archival settings
     /// when archival is enabled, or using the configured/default value otherwise.
     fn state_sync_config(&self) -> StateSyncConfig {
-        if self.cloud_archival_writer.is_some() {
-            let cloud_archival_config = self
-                .cloud_archival
-                .clone()
-                .expect("cloud storage must be configured on cloud archive writer");
+        if let Some(cloud_archival) = &self.cloud_archival
+            && cloud_archival.writer.is_some()
+        {
             let mut config = StateSyncConfig::default();
-            config.dump = Some(cloud_archival_config.into_default_dump_config());
+            config.dump = Some(cloud_archival.clone().into_default_dump_config());
             return config;
         }
         self.state_sync.clone().unwrap_or_default()
@@ -662,6 +728,8 @@ pub struct NearConfig {
     pub client_config: ClientConfig,
     #[cfg(feature = "tx_generator")]
     pub tx_generator: Option<near_transactions_generator::Config>,
+    #[cfg(feature = "rpc_probe")]
+    pub rpc_probe: Option<near_rpc_probe::Config>,
     pub network_config: NetworkConfig,
     #[cfg(feature = "json_rpc")]
     pub rpc_config: Option<RpcConfig>,
@@ -693,11 +761,26 @@ impl NearConfig {
                     config.expected_shutdown,
                     "expected_shutdown",
                 ),
-                block_production_tracking_delay: config.consensus.block_production_tracking_delay,
-                min_block_production_delay: config.consensus.min_block_production_delay,
-                max_block_production_delay: config.consensus.max_block_production_delay,
-                max_block_wait_delay: config.consensus.max_block_wait_delay,
-                chunk_wait_mult: config.consensus.chunk_wait_mult,
+                block_production_tracking_delay: MutableConfigValue::new(
+                    config.consensus.block_production_tracking_delay,
+                    "block_production_tracking_delay",
+                ),
+                min_block_production_delay: MutableConfigValue::new(
+                    config.consensus.min_block_production_delay,
+                    "min_block_production_delay",
+                ),
+                max_block_production_delay: MutableConfigValue::new(
+                    config.consensus.max_block_production_delay,
+                    "max_block_production_delay",
+                ),
+                max_block_wait_delay: MutableConfigValue::new(
+                    config.consensus.max_block_wait_delay,
+                    "max_block_wait_delay",
+                ),
+                chunk_wait_mult: MutableConfigValue::new(
+                    config.consensus.chunk_wait_mult,
+                    "chunk_wait_mult",
+                ),
                 skip_sync_wait: config.network.skip_sync_wait,
                 sync_check_period: config.consensus.sync_check_period,
                 sync_step_period: config.consensus.sync_step_period,
@@ -709,28 +792,38 @@ impl NearConfig {
                 header_sync_expected_height_per_second: config
                     .consensus
                     .header_sync_expected_height_per_second,
-                state_sync_external_timeout: config.consensus.state_sync_external_timeout,
+                block_request_timeout: config.consensus.block_request_timeout,
                 state_sync_p2p_timeout: config.consensus.state_sync_p2p_timeout,
                 state_sync_retry_backoff: config.consensus.state_sync_retry_backoff,
-                state_sync_external_backoff: config.consensus.state_sync_external_backoff,
                 min_num_peers: config.consensus.min_num_peers,
                 log_summary_period: config.log_summary_period,
                 produce_empty_blocks: config.consensus.produce_empty_blocks,
                 epoch_length: genesis.config.epoch_length,
                 num_block_producer_seats: genesis.config.num_block_producer_seats,
-                ttl_account_id_router: config.network.ttl_account_id_router,
-                // TODO(1047): this should be adjusted depending on the speed of sync of state.
-                block_fetch_horizon: config.consensus.block_fetch_horizon,
                 block_header_fetch_horizon: config.consensus.block_header_fetch_horizon,
                 catchup_step_period: config.consensus.catchup_step_period,
                 chunk_request_retry_period: config.consensus.chunk_request_retry_period,
-                doomslug_step_period: config.consensus.doomslug_step_period,
+                doomslug_step_period: MutableConfigValue::new(
+                    config.consensus.doomslug_step_period,
+                    "doomslug_step_period",
+                ),
                 tracked_shards_config: config.tracked_shards_config(),
                 state_sync: config.state_sync_config(),
                 archive: config.archive,
-                cloud_archival_writer: config.cloud_archival_writer,
+                cloud_archival_writer: config
+                    .cloud_archival
+                    .as_ref()
+                    .and_then(|c| c.writer.clone()),
                 save_trie_changes: config.save_trie_changes.unwrap_or(!config.archive),
                 save_tx_outcomes: config.save_tx_outcomes.unwrap_or(is_archive_or_rpc),
+                save_receipt_to_tx: config
+                    .save_receipt_to_tx
+                    .unwrap_or_else(|| config.save_tx_outcomes.unwrap_or(is_archive_or_rpc)),
+                receipt_to_tx_max_hint_window: config.receipt_to_tx_max_hint_window.unwrap_or(20),
+                receipt_to_tx_max_hop_distance: config.receipt_to_tx_max_hop_distance.unwrap_or(20),
+                receipt_to_tx_max_outcomes_per_request: config
+                    .receipt_to_tx_max_outcomes_per_request
+                    .unwrap_or(20_000),
                 save_state_changes: config.save_state_changes.unwrap_or(true),
                 save_untracked_partial_chunks_parts: config
                     .save_untracked_partial_chunks_parts
@@ -745,12 +838,17 @@ impl NearConfig {
                 state_requests_per_throttle_period: config.state_requests_per_throttle_period,
                 state_request_server_threads: config.state_request_server_threads,
                 trie_viewer_state_size_limit: config.trie_viewer_state_size_limit,
+                view_access_keys_limit: config
+                    .view_access_keys_limit
+                    .unwrap_or_else(default_view_access_keys_limit),
                 max_gas_burnt_view: config.max_gas_burnt_view,
                 enable_statistics_export: config.store.enable_statistics_export,
                 client_background_migration_threads: 8,
-                state_sync_enabled: config.state_sync_enabled,
                 epoch_sync: config.epoch_sync.unwrap_or_default(),
                 transaction_pool_size_limit: config.transaction_pool_size_limit,
+                transaction_pool_strict_nonce_ttl_blocks: config
+                    .transaction_pool_strict_nonce_ttl_blocks
+                    .unwrap_or_else(default_transaction_pool_strict_nonce_ttl_blocks),
                 enable_multiline_logging: config.enable_multiline_logging.unwrap_or(true),
                 resharding_config: MutableConfigValue::new(
                     config.resharding_config,
@@ -762,6 +860,13 @@ impl NearConfig {
                     config.produce_chunk_add_transactions_time_limit,
                     "produce_chunk_add_transactions_time_limit",
                 ),
+                ecc_time_share: MutableConfigValue::new(
+                    config.ecc_time_share.unwrap_or_else(default_ecc_time_share),
+                    "ecc_time_share",
+                ),
+                ecc_pool_size_share: config
+                    .ecc_pool_size_share
+                    .unwrap_or_else(default_ecc_pool_size_share),
                 chunk_distribution_network: config.chunk_distribution_network,
                 orphan_state_witness_pool_size: config.orphan_state_witness_pool_size,
                 orphan_state_witness_max_size: config.orphan_state_witness_max_size,
@@ -777,9 +882,14 @@ impl NearConfig {
                 chunks_cache_height_horizon: config
                     .chunks_cache_height_horizon
                     .unwrap_or_else(default_chunks_cache_height_horizon),
+                #[cfg(feature = "protocol_feature_spice")]
+                spice_pending_transaction_queue_enabled: config
+                    .spice_pending_transaction_queue_enabled,
             },
             #[cfg(feature = "tx_generator")]
             tx_generator: config.tx_generator,
+            #[cfg(feature = "rpc_probe")]
+            rpc_probe: config.rpc_probe,
             network_config: NetworkConfig::new(
                 config.network,
                 network_key_pair.secret_key,
@@ -810,7 +920,8 @@ impl NearConfig {
             return None;
         };
         let cloud_storage_context = CloudStorageContext {
-            cloud_archive: cloud_archive_config.clone(),
+            location: cloud_archive_config.location.clone(),
+            credentials_file: cloud_archive_config.credentials_file.clone(),
             chain_id: self.client_config.chain_id.clone(),
         };
         Some(cloud_storage_context)
@@ -851,14 +962,52 @@ impl NightshadeRuntime {
         config: &NearConfig,
         epoch_manager: Arc<EpochManagerHandle>,
     ) -> std::io::Result<Arc<NightshadeRuntime>> {
+        Self::from_config_with_external_call_cache(home_dir, store, config, epoch_manager, None)
+    }
+
+    /// Like [`NightshadeRuntimeExt::from_config`], sharing `external_call_cache` if it is given.
+    pub fn from_config_with_external_call_cache(
+        home_dir: &Path,
+        store: Store,
+        config: &NearConfig,
+        epoch_manager: Arc<EpochManagerHandle>,
+        external_call_cache: Option<ExternalCallCache>,
+    ) -> std::io::Result<Arc<NightshadeRuntime>> {
         #[allow(clippy::or_fun_call)] // Closure cannot return reference to a temporary value
-        let state_snapshot_config =
-            match config.config.store.state_snapshot_config.state_snapshot_type {
-                StateSnapshotType::Enabled => StateSnapshotConfig::enabled(
-                    home_dir.join(config.config.store.path.as_ref().unwrap_or(&"data".into())),
-                ),
-                StateSnapshotType::Disabled => StateSnapshotConfig::Disabled,
-            };
+        let hot_store_path =
+            home_dir.join(config.config.store.path.as_ref().unwrap_or(&"data".into()));
+        // State snapshots are always enabled for a running node; they let it serve
+        // state parts to peers and are required by cloud archival. Offline tools that
+        // must run without snapshots use `from_config_with_state_snapshot` instead.
+        let state_snapshot_config = match &config.client_config.cloud_archival_writer {
+            Some(writer_config) => StateSnapshotConfig::enabled_with_cadence(
+                hot_store_path,
+                writer_config.snapshot_every_n_epochs,
+            ),
+            None => StateSnapshotConfig::enabled(hot_store_path),
+        };
+        Self::from_config_with_state_snapshot(
+            home_dir,
+            store,
+            config,
+            epoch_manager,
+            state_snapshot_config,
+            external_call_cache,
+        )
+    }
+
+    /// Like [`NightshadeRuntimeExt::from_config`] but with an explicitly provided
+    /// state snapshot config. Regular nodes should use `from_config`, which always
+    /// enables snapshots. This entry point exists for offline tools (e.g.
+    /// fork-network) that need to run with `StateSnapshotConfig::Disabled`.
+    pub fn from_config_with_state_snapshot(
+        home_dir: &Path,
+        store: Store,
+        config: &NearConfig,
+        epoch_manager: Arc<EpochManagerHandle>,
+        state_snapshot_config: StateSnapshotConfig,
+        external_call_cache: Option<ExternalCallCache>,
+    ) -> std::io::Result<Arc<NightshadeRuntime>> {
         // FIXME: this (and other contract runtime resources) should probably get constructed by
         // the caller and passed into this `NightshadeRuntime::from_config` here. But that's a big
         // refactor...
@@ -867,6 +1016,9 @@ impl NightshadeRuntime {
             config.config.store.path.as_ref(),
             &config.config.contract_cache_path(),
             config.config.max_loaded_contracts,
+            Some("filesystem".to_string()),
+            config.config.contract_cache_max_size.as_u64(),
+            Arc::new(|task| background_runtime_tasks().spawn_boxed(task)),
         )?;
         Ok(NightshadeRuntime::new(
             store,
@@ -874,13 +1026,18 @@ impl NightshadeRuntime {
             &config.genesis.config,
             epoch_manager,
             config.client_config.trie_viewer_state_size_limit,
+            config.client_config.view_access_keys_limit,
             config.client_config.max_gas_burnt_view,
             None,
             config.config.gc.gc_num_epochs_to_keep(),
             TrieConfig::from_store_config(&config.config.store),
             state_snapshot_config,
             config.client_config.state_sync.parts_compression_lvl,
-            config.client_config.cloud_archival_writer.is_some(),
+            RuntimeOptions {
+                is_cloud_archival_writer: config.client_config.cloud_archival_writer.is_some(),
+                save_receipt_to_tx: config.client_config.save_receipt_to_tx,
+                external_call_cache,
+            },
         ))
     }
 }
@@ -955,7 +1112,7 @@ fn generate_or_load_keys(
     Ok(())
 }
 
-fn set_block_production_delay(chain_id: &str, fast: bool, config: &mut Config) {
+pub(crate) fn set_block_production_delay(chain_id: &str, fast: bool, config: &mut Config) {
     match chain_id {
         near_primitives::chains::MAINNET => {
             config.consensus.min_block_production_delay =
@@ -975,9 +1132,32 @@ fn set_block_production_delay(chain_id: &str, fast: bool, config: &mut Config) {
                     Duration::milliseconds(FAST_MIN_BLOCK_PRODUCTION_DELAY);
                 config.consensus.max_block_production_delay =
                     Duration::milliseconds(FAST_MAX_BLOCK_PRODUCTION_DELAY);
+                // Garbage collection has to outpace block production.
+                config.gc.gc_blocks_limit = recommended_gc_blocks_limit_for_block_delay(
+                    config.gc.gc_step_period,
+                    config.consensus.min_block_production_delay,
+                );
             }
         }
     }
+}
+
+/// The `gc_blocks_limit` that keeps garbage collection comfortably ahead of block production,
+/// i.e. reclaiming blocks about twice as fast as they are produced. This is the recommended
+/// value, not the minimum one that passes validation.
+pub(crate) fn recommended_gc_blocks_limit_for_block_delay(
+    gc_step_period: Duration,
+    min_block_production_delay: Duration,
+) -> NumBlocks {
+    let block_delay = min_block_production_delay.whole_nanoseconds();
+    if block_delay <= 0 {
+        return GCConfig::default().gc_blocks_limit;
+    }
+    let chain_time_per_step = gc_step_period.whole_nanoseconds().max(0) as u128;
+    let limit = chain_time_per_step
+        .saturating_mul(RECOMMENDED_GC_RATE_MULTIPLIER)
+        .div_ceil(block_delay as u128);
+    NumBlocks::try_from(limit).unwrap_or(NumBlocks::MAX).max(GCConfig::default().gc_blocks_limit)
 }
 
 /// Initializes Genesis, client Config, node and validator keys, and stores in the specified folder.
@@ -1003,7 +1183,6 @@ pub fn init_configs(
     download_config_url: Option<&str>,
     boot_nodes: Option<&str>,
     max_gas_burnt_view: Option<Gas>,
-    state_sync_bucket: Option<&str>,
 ) -> anyhow::Result<()> {
     fs::create_dir_all(dir).with_context(|| anyhow!("Failed to create directory {:?}", dir))?;
 
@@ -1045,10 +1224,6 @@ pub fn init_configs(
             .context(format!("Failed to download the config file from {}", url))?;
         config = Config::from_file(&dir.join(CONFIG_FILENAME))?;
     }
-    if let Some(bucket) = state_sync_bucket {
-        config.state_sync = Some(StateSyncConfig::gcs_with_bucket(bucket.to_string()));
-    }
-
     if let Some(nodes) = boot_nodes {
         config.network.boot_nodes = nodes.to_string();
     }
@@ -1163,11 +1338,6 @@ pub fn init_configs(
                 chain_id,
                 genesis_height: 0,
                 num_block_producer_seats: NUM_BLOCK_PRODUCER_SEATS,
-                num_block_producer_seats_per_shard: get_num_seats_per_shard(
-                    num_shards,
-                    NUM_BLOCK_PRODUCER_SEATS,
-                ),
-                avg_hidden_validator_seats_per_shard: (0..num_shards).map(|_| 0).collect(),
                 dynamic_resharding: false,
                 protocol_upgrade_stake_threshold: PROTOCOL_UPGRADE_STAKE_THRESHOLD,
                 epoch_length: if fast { FAST_EPOCH_LENGTH } else { EXPECTED_EPOCH_LENGTH },
@@ -1341,6 +1511,13 @@ pub fn create_localnet_configs_from_seeds(
     (configs, validator_signers, network_signers, genesis)
 }
 
+/// Makes the node its own TIER1 proxy at `addr`, the local address it listens on. A validator
+/// advertises the address in its account data, and the other validators connect to it over TIER1.
+fn set_local_tier1_proxy(config: &mut Config, addr: SocketAddr, node_key: PublicKey) {
+    config.network.public_addrs = vec![PeerAddr { addr, peer_id: PeerId::new(node_key) }];
+    config.network.allow_private_ip_in_public_addrs = true;
+}
+
 fn create_localnet_config(
     num_validators: NumSeats,
     tracked_shards_config: &TrackedShardsConfig,
@@ -1357,13 +1534,12 @@ fn create_localnet_config(
         std::cmp::min(num_validators as usize - 1, config.consensus.min_num_peers);
 
     // Configure networking and RPC endpoint. Enable debug-RPC by default for all nodes.
-    config.rpc.get_or_insert(Default::default()).enable_debug_rpc = true;
+    #[cfg(feature = "json_rpc")]
+    {
+        config.rpc.get_or_insert_with(Default::default).enable_debug_rpc = true;
+    }
     config.network.addr = network_config.0.to_string();
-    config.network.public_addrs = vec![PeerAddr {
-        addr: network_config.0,
-        peer_id: PeerId::new(network_config.1.public_key()),
-    }];
-    config.network.allow_private_ip_in_public_addrs = true;
+    set_local_tier1_proxy(&mut config, network_config.0, network_config.1.public_key());
     config.network.tier1.connect_interval = Duration::seconds(5);
     config.set_rpc_addr(tcp::ListenerAddr::reserve_for_test());
     config.network.boot_nodes = if params.is_boot {
@@ -1376,10 +1552,12 @@ fn create_localnet_config(
     // Configure archival node with split storage (hot + cold DB).
     if params.is_archival {
         config.archive = true;
-        config.cold_store.get_or_insert(config.store.clone()).path =
+        config.cold_store.get_or_insert_with(|| config.store.clone()).path =
             Some(PathBuf::from("cold-data"));
-        config.split_storage.get_or_insert(Default::default()).enable_split_storage_view_client =
-            true;
+        config
+            .split_storage
+            .get_or_insert_with(Default::default)
+            .enable_split_storage_view_client = true;
         config.save_trie_changes = Some(true);
     }
 
@@ -1623,6 +1801,21 @@ pub fn load_config(
         }
     };
 
+    // A writer would archive its own chunk rows under an inclusion height the chain has not
+    // given them yet.
+    let archives_as_writer = config
+        .cloud_archival
+        .as_ref()
+        .is_some_and(|cloud_archival| cloud_archival.writer.is_some());
+    if validator_signer.is_some() && archives_as_writer {
+        validation_errors.push_cross_file_semantics_error(
+            "a cloud archival writer must not produce chunks: it would archive its own chunk \
+             rows under an inclusion height the chain has not given them yet. Remove the \
+             validator key file, or unset cloud_archival.writer."
+                .to_string(),
+        );
+    }
+
     let node_key_path = dir.join(&config.node_key_file);
     let network_signer_result = NodeKeyFile::from_file(&node_key_path);
     let network_signer = match network_signer_result {
@@ -1690,6 +1883,8 @@ pub fn load_test_config(seed: &str, addr: tcp::ListenerAddr, genesis: Genesis) -
         let validator_signer = Arc::new(create_test_signer(seed)) as Arc<ValidatorSigner>;
         (signer, Some(validator_signer))
     };
+    set_local_tier1_proxy(&mut config, *addr, signer.public_key());
+    config.network.tier1.connect_interval = Duration::seconds(1);
     NearConfig::new(
         config,
         genesis,
@@ -1701,22 +1896,51 @@ pub fn load_test_config(seed: &str, addr: tcp::ListenerAddr, genesis: Genesis) -
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-    use std::path::{Path, PathBuf};
-    use std::str::FromStr;
-
+    use crate::config::{
+        CONFIG_FILENAME, Config, create_localnet_configs, generate_or_load_key, init_configs,
+    };
     use itertools::Itertools;
     use near_async::time::Duration;
-    use near_chain_configs::{GCConfig, Genesis, GenesisValidationMode, TrackedShardsConfig};
+    use near_chain_configs::{
+        AdversarialMode, GCConfig, Genesis, GenesisValidationMode, TrackedShardsConfig,
+    };
     use near_crypto::InMemorySigner;
     use near_primitives::types::{AccountId, NumShards, ShardId};
     use near_store::ShardUId;
     use serde_json::json;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::str::FromStr;
     use tempfile::tempdir;
 
-    use crate::config::{
-        CONFIG_FILENAME, Config, create_localnet_configs, generate_or_load_key, init_configs,
-    };
+    #[test]
+    fn config_deserialization_with_missing_receipt_to_tx_fields() {
+        // Locks serde-default migration contract: old config.json without
+        // receipt_to_tx hint knobs must deserialize → `None`, so
+        // `ClientConfig` mapper falls back to defaults. Failure here means
+        // operator upgrade rejects old config at load time.
+        let json_data = json!({});
+        let config: Config = serde_json::from_value(json_data).unwrap();
+        assert_eq!(config.receipt_to_tx_max_hint_window, None);
+        assert_eq!(config.receipt_to_tx_max_hop_distance, None);
+        assert_eq!(config.receipt_to_tx_max_outcomes_per_request, None);
+    }
+
+    #[test]
+    fn test_adversarial_mode_config() {
+        let config: Config = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(config.adversarial_mode, AdversarialMode::None);
+        let value = serde_json::to_value(&config).unwrap();
+        assert!(value.get("adversarial_mode").is_none());
+
+        for mode in [AdversarialMode::None, AdversarialMode::Rpc] {
+            let config: Config =
+                serde_json::from_value(json!({ "adversarial_mode": mode })).unwrap();
+            assert_eq!(config.adversarial_mode, mode);
+            let value = serde_json::to_value(&config).unwrap();
+            assert_eq!(value.get("adversarial_mode").is_some(), mode != AdversarialMode::None);
+        }
+    }
 
     #[test]
     fn test_old_tracked_config_fields_are_parsed() {
@@ -1754,7 +1978,6 @@ mod tests {
             false,
             None,
             false,
-            None,
             None,
             None,
             None,
@@ -1818,7 +2041,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
         .unwrap();
 
@@ -1846,7 +2068,6 @@ mod tests {
             false,
             None,
             false,
-            None,
             None,
             None,
             None,

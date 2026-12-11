@@ -1,365 +1,58 @@
+use crate::access_keys::initial_nonce_value;
+use crate::cache_warming::precompile_contract_with_warming;
 use crate::config::{
-    safe_add_compute, total_prepaid_exec_fees, total_prepaid_gas, total_prepaid_send_fees,
+    delegate_signature_verification_compute, safe_add_compute, storage_removes_compute,
+    total_prepaid_exec_fees, total_prepaid_gas,
 };
 use crate::deterministic_account_id::create_deterministic_account;
-use crate::ext::{ExternalError, RuntimeExt};
-use crate::receipt_manager::ReceiptManager;
-use crate::{ActionResult, ApplyState, metrics};
+use crate::receipt_runtime_configs::ReceiptRuntimeConfigs;
+use crate::wallet_contract::eth_wallet_global_contract_hash;
+use crate::{ActionResult, ApplyState};
 use near_crypto::PublicKey;
-use near_parameters::{AccountCreationConfig, ActionCosts, RuntimeConfig, RuntimeFeesConfig};
-use near_primitives::account::{AccessKey, AccessKeyPermission, Account, AccountContract};
-use near_primitives::action::delegate::{DelegateAction, SignedDelegateAction};
-use near_primitives::config::ViewConfig;
+use near_parameters::vm::Config as VmConfig;
+use near_parameters::{
+    AccountCreationConfig, ActionCosts, ParameterCost, RuntimeConfig, RuntimeFeesConfig,
+};
+use near_primitives::account::{
+    AccessKey, AccessKeyPermission, Account, AccountContract, GasKeyInfo, InvalidAccountState,
+};
+use near_primitives::action::delegate::{
+    VersionedDelegateActionRef, VersionedSignedDelegateActionRef,
+};
 use near_primitives::errors::{ActionError, ActionErrorKind, InvalidAccessKeyError, RuntimeError};
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{
-    ActionReceipt, ActionReceiptV2, DataReceipt, Receipt, ReceiptEnum, ReceiptPriority, ReceiptV0,
-    VersionedActionReceipt, VersionedReceiptEnum,
+    Receipt, ReceiptEnum, ReceiptV0, VersionedActionReceipt, VersionedReceiptEnum,
 };
 use near_primitives::transaction::{
-    Action, AddKeyAction, DeleteAccountAction, DeleteKeyAction, DeployContractAction,
-    FunctionCallAction, StakeAction,
+    Action, DeleteAccountAction, DeployContractAction, StakeAction, TransactionNonce,
 };
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{
-    AccountId, Balance, BlockHeight, EpochInfoProvider, Gas, Nonce, StorageUsage,
+    AccountId, Balance, BlockHeight, EpochInfoProvider, NonceIndex, StorageUsage,
 };
-use near_primitives::utils::account_is_implicit;
 use near_primitives::version::ProtocolVersion;
 use near_primitives_core::account::id::AccountType;
-use near_primitives_core::version::ProtocolFeature;
-use near_store::trie::AccessOptions;
 use near_store::{
-    StorageError, TrieAccess, TrieUpdate, enqueue_promise_yield_timeout, get_access_key,
-    get_promise_yield_indices, remove_access_key, remove_account, set_access_key,
-    set_promise_yield_indices,
+    StorageError, TrieUpdate, compute_gas_key_balance_sum, get_access_key, get_gas_key_nonce,
+    remove_account, set_access_key, set_gas_key_nonce,
 };
-use near_vm_runner::logic::errors::{
-    CompilationError, FunctionCallError, InconsistentStateError, VMRunnerError,
-};
-use near_vm_runner::logic::{VMContext, VMOutcome};
 use near_vm_runner::{ContractCode, ContractRuntimeCache};
-use near_vm_runner::{PreparedContract, precompile_contract};
-use near_wallet_contract::{wallet_contract, wallet_contract_magic_bytes};
-use std::rc::Rc;
 use std::sync::Arc;
 
-/// Runs given function call with given context / apply state.
-pub(crate) fn execute_function_call(
-    contract: Box<dyn near_vm_runner::PreparedContract>,
-    apply_state: &ApplyState,
-    runtime_ext: &mut RuntimeExt,
-    predecessor_id: &AccountId,
-    action_receipt: &VersionedActionReceipt,
-    promise_results: Arc<[near_vm_runner::logic::types::PromiseResult]>,
-    function_call: &FunctionCallAction,
-    action_hash: &CryptoHash,
-    config: &RuntimeConfig,
-    is_last_action: bool,
-    view_config: Option<ViewConfig>,
-) -> Result<VMOutcome, RuntimeError> {
-    let account_id = runtime_ext.account_id().clone();
-    tracing::debug!(target: "runtime", %account_id, "calling the contract");
-    // Output data receipts are ignored if the function call is not the last action in the batch.
-    let output_data_receivers: Vec<_> = if is_last_action {
-        action_receipt.output_data_receivers().iter().map(|r| r.receiver_id.clone()).collect()
-    } else {
-        vec![]
-    };
-    let random_seed =
-        near_primitives::utils::create_random_seed(*action_hash, apply_state.random_seed);
-    let context = VMContext {
-        current_account_id: runtime_ext.account_id().clone(),
-        signer_account_id: action_receipt.signer_id().clone(),
-        signer_account_pk: borsh::to_vec(&action_receipt.signer_public_key())
-            .expect("Failed to serialize"),
-        predecessor_account_id: predecessor_id.clone(),
-        refund_to_account_id: action_receipt.refund_to().as_ref().unwrap_or(predecessor_id).clone(),
-        input: Rc::from(function_call.args.clone()),
-        promise_results,
-        block_height: apply_state.block_height,
-        block_timestamp: apply_state.block_timestamp,
-        epoch_height: apply_state.epoch_height,
-        account_balance: runtime_ext.account().amount(),
-        account_locked_balance: runtime_ext.account().locked(),
-        storage_usage: runtime_ext.account().storage_usage(),
-        account_contract: runtime_ext.account().contract().into_owned(),
-        attached_deposit: function_call.deposit,
-        prepaid_gas: function_call.gas,
-        random_seed,
-        view_config,
-        output_data_receivers,
-    };
-
-    near_vm_runner::reset_metrics();
-    let result = near_vm_runner::run(contract, runtime_ext, &context, Arc::clone(&config.fees));
-    near_vm_runner::report_metrics(
-        &apply_state.shard_id.to_string(),
-        &apply_state.apply_reason.to_string(),
-    );
-
-    // There are many specific errors that the runtime can encounter.
-    // Some can be translated to the more general `RuntimeError`, which allows to pass
-    // the error up to the caller. For all other cases, panicking here is better
-    // than leaking the exact details further up.
-    // Note that this does not include errors caused by user code / input, those are
-    // stored in outcome.aborted.
-    let mut outcome = match result {
-        Err(VMRunnerError::ContractCodeNotPresent) => {
-            let error = FunctionCallError::CompilationError(CompilationError::CodeDoesNotExist {
-                account_id: account_id.as_str().into(),
-            });
-            return Ok(VMOutcome::nop_outcome(error));
-        }
-        Err(VMRunnerError::ExternalError(any_err)) => {
-            let err: ExternalError =
-                any_err.downcast().expect("Downcasting AnyError should not fail");
-            return Err(match err {
-                ExternalError::StorageError(err) => err.into(),
-                ExternalError::ValidatorError(err) => RuntimeError::ValidatorError(err),
-            });
-        }
-        Err(VMRunnerError::InconsistentStateError(
-            err @ InconsistentStateError::IntegerOverflow,
-        )) => return Err(StorageError::StorageInconsistentState(err.to_string()).into()),
-        Err(VMRunnerError::CacheError(err)) => {
-            metrics::FUNCTION_CALL_PROCESSED_CACHE_ERRORS.with_label_values(&[(&err).into()]).inc();
-            return Err(StorageError::StorageInconsistentState(err.to_string()).into());
-        }
-        Err(VMRunnerError::LoadingError(msg)) => {
-            panic!("Contract runtime failed to load a contract: {msg}")
-        }
-        Err(VMRunnerError::Nondeterministic(msg)) => {
-            panic!("Contract runner returned non-deterministic error '{}', aborting", msg)
-        }
-        Err(VMRunnerError::WasmUnknownError { debug_message }) => {
-            panic!("Wasmer returned unknown message: {}", debug_message)
-        }
-        Ok(r) => r,
-    };
-
-    if !context.view_config.is_some() {
-        let unused_gas = function_call.gas.saturating_sub(outcome.used_gas);
-        let distributed = runtime_ext.receipt_manager.distribute_gas(unused_gas)?;
-        outcome.used_gas = outcome.used_gas.checked_add_result(distributed)?;
-    }
-
-    Ok(outcome)
+/// Reports a rejected account-state change as a storage inconsistency.
+///
+/// An uninitialized account has no access keys, so no receipt can name one as its
+/// actor. Reaching any of these call sites means the state is corrupt, not that a
+/// user did something wrong.
+pub(crate) trait OrInconsistentState {
+    fn or_inconsistent_state(self, account_id: &AccountId) -> Result<(), StorageError>;
 }
 
-pub(crate) fn action_function_call(
-    state_update: &mut TrieUpdate,
-    apply_state: &ApplyState,
-    account: &mut Account,
-    receipt: &Receipt,
-    action_receipt: &VersionedActionReceipt,
-    promise_results: Arc<[near_vm_runner::logic::types::PromiseResult]>,
-    result: &mut ActionResult,
-    account_id: &AccountId,
-    function_call: &FunctionCallAction,
-    action_hash: &CryptoHash,
-    code_hash: CryptoHash,
-    config: &RuntimeConfig,
-    is_last_action: bool,
-    epoch_info_provider: &dyn EpochInfoProvider,
-    contract: Box<dyn PreparedContract>,
-) -> Result<(), RuntimeError> {
-    if account.amount().checked_add(function_call.deposit).is_none() {
-        return Err(StorageError::StorageInconsistentState(
-            "Account balance integer overflow during function call deposit".to_string(),
-        )
-        .into());
+impl OrInconsistentState for Result<(), InvalidAccountState> {
+    fn or_inconsistent_state(self, account_id: &AccountId) -> Result<(), StorageError> {
+        self.map_err(|err| StorageError::StorageInconsistentState(format!("{account_id}: {err}")))
     }
-
-    let account_contract = account.contract();
-    state_update.record_contract_call(
-        account_id.clone(),
-        code_hash,
-        account_contract.as_ref(),
-        apply_state.apply_reason.clone(),
-    )?;
-
-    #[cfg(feature = "test_features")]
-    apply_recorded_storage_garbage(function_call, state_update);
-
-    let mut receipt_manager = ReceiptManager::default();
-    let mut runtime_ext = RuntimeExt::new(
-        state_update,
-        &mut receipt_manager,
-        account_id.clone(),
-        account.clone(),
-        *action_hash,
-        apply_state.epoch_id,
-        apply_state.block_height,
-        epoch_info_provider,
-        apply_state.current_protocol_version,
-        config.wasm_config.storage_get_mode,
-        Arc::clone(&apply_state.trie_access_tracker_state),
-    );
-    let outcome = execute_function_call(
-        contract,
-        apply_state,
-        &mut runtime_ext,
-        receipt.predecessor_id(),
-        action_receipt,
-        promise_results,
-        function_call,
-        action_hash,
-        config,
-        is_last_action,
-        None,
-    )?;
-
-    match &outcome.aborted {
-        None => {
-            metrics::FUNCTION_CALL_PROCESSED.with_label_values(&["ok"]).inc();
-        }
-        Some(err) => {
-            metrics::FUNCTION_CALL_PROCESSED.with_label_values(&[err.into()]).inc();
-        }
-    }
-
-    let execution_succeeded = outcome.aborted.is_none();
-    if let Some(err) = outcome.aborted {
-        // collect metrics for failed function calls
-        metrics::FUNCTION_CALL_PROCESSED_FUNCTION_CALL_ERRORS
-            .with_label_values(&[(&err).into()])
-            .inc();
-        match &err {
-            FunctionCallError::CompilationError(err) => {
-                metrics::FUNCTION_CALL_PROCESSED_COMPILATION_ERRORS
-                    .with_label_values(&[err.into()])
-                    .inc();
-            }
-            FunctionCallError::LinkError { .. } => (),
-            FunctionCallError::MethodResolveError(err) => {
-                metrics::FUNCTION_CALL_PROCESSED_METHOD_RESOLVE_ERRORS
-                    .with_label_values(&[err.into()])
-                    .inc();
-            }
-            FunctionCallError::WasmTrap(inner_err) => {
-                metrics::FUNCTION_CALL_PROCESSED_WASM_TRAP_ERRORS
-                    .with_label_values(&[inner_err.into()])
-                    .inc();
-            }
-            FunctionCallError::HostError(inner_err) => {
-                metrics::FUNCTION_CALL_PROCESSED_HOST_ERRORS
-                    .with_label_values(&[inner_err.into()])
-                    .inc();
-            }
-        }
-        // Update action result with the abort error converted to the
-        // transaction runtime's format of errors.
-        let action_err: ActionError =
-            ActionErrorKind::FunctionCallError(crate::conversions::Convert::convert(err)).into();
-        result.result = Err(action_err);
-    }
-    result.gas_burnt = result.gas_burnt.checked_add_result(outcome.burnt_gas)?;
-    result.gas_burnt_for_function_call =
-        result.gas_burnt_for_function_call.checked_add_result(outcome.burnt_gas)?;
-    // Runtime in `generate_refund_receipts` takes care of using proper value for refunds.
-    // It uses `gas_used` for success and `gas_burnt` for failures. So it's not an issue to
-    // return a real `gas_used` instead of the `gas_burnt` into `ActionResult` even for
-    // `FunctionCall`s error.
-    result.gas_used = result.gas_used.checked_add_result(outcome.used_gas)?;
-    result.compute_usage = safe_add_compute(result.compute_usage, outcome.compute_usage)?;
-    result.logs.extend(outcome.logs);
-    result.profile.merge(&outcome.profile);
-    if execution_succeeded {
-        // Fetch metadata for PromiseYield timeout queue
-        let mut promise_yield_indices = get_promise_yield_indices(state_update).unwrap_or_default();
-        let initial_promise_yield_indices = promise_yield_indices.clone();
-
-        let mut new_receipts: Vec<_> = receipt_manager
-            .action_receipts
-            .into_iter()
-            .map(|receipt| {
-                // If the newly created receipt is a PromiseYield, enqueue a timeout for it
-                if receipt.is_promise_yield {
-                    enqueue_promise_yield_timeout(
-                        state_update,
-                        &mut promise_yield_indices,
-                        account_id.clone(),
-                        receipt.input_data_ids[0],
-                        apply_state.block_height
-                            + config.wasm_config.limit_config.yield_timeout_length_in_blocks,
-                    );
-                }
-
-                let new_receipt = if ProtocolFeature::DeterministicAccountIds
-                    .enabled(apply_state.current_protocol_version)
-                {
-                    let new_action_receipt = ActionReceiptV2 {
-                        signer_id: action_receipt.signer_id().clone(),
-                        signer_public_key: action_receipt.signer_public_key().clone(),
-                        refund_to: receipt.refund_to,
-                        gas_price: action_receipt.gas_price(),
-                        output_data_receivers: receipt.output_data_receivers,
-                        input_data_ids: receipt.input_data_ids,
-                        actions: receipt.actions,
-                    };
-                    if receipt.is_promise_yield {
-                        ReceiptEnum::PromiseYieldV2(new_action_receipt)
-                    } else {
-                        ReceiptEnum::ActionV2(new_action_receipt)
-                    }
-                } else {
-                    let new_action_receipt = ActionReceipt {
-                        signer_id: action_receipt.signer_id().clone(),
-                        signer_public_key: action_receipt.signer_public_key().clone(),
-                        gas_price: action_receipt.gas_price(),
-                        output_data_receivers: receipt.output_data_receivers,
-                        input_data_ids: receipt.input_data_ids,
-                        actions: receipt.actions,
-                    };
-                    if receipt.is_promise_yield {
-                        ReceiptEnum::PromiseYield(new_action_receipt)
-                    } else {
-                        ReceiptEnum::Action(new_action_receipt)
-                    }
-                };
-
-                Receipt::V0(ReceiptV0 {
-                    predecessor_id: account_id.clone(),
-                    receiver_id: receipt.receiver_id,
-                    // Actual receipt ID is set in the Runtime.apply_action_receipt(...) in the
-                    // "Generating receipt IDs" section
-                    receipt_id: CryptoHash::default(),
-                    receipt: new_receipt,
-                })
-            })
-            .collect();
-
-        // Create data receipts for resumed yields
-        new_receipts.extend(receipt_manager.data_receipts.into_iter().map(|receipt| {
-            let new_data_receipt = DataReceipt { data_id: receipt.data_id, data: receipt.data };
-
-            Receipt::V0(ReceiptV0 {
-                predecessor_id: account_id.clone(),
-                receiver_id: account_id.clone(),
-                // Actual receipt ID is set in the Runtime.apply_action_receipt(...) in the
-                // "Generating receipt IDs" section
-                receipt_id: CryptoHash::default(),
-                receipt: if receipt.is_promise_resume {
-                    ReceiptEnum::PromiseResume(new_data_receipt)
-                } else {
-                    ReceiptEnum::Data(new_data_receipt)
-                },
-            })
-        }));
-
-        // Commit metadata for yielded promises queue
-        if promise_yield_indices != initial_promise_yield_indices {
-            set_promise_yield_indices(state_update, &promise_yield_indices);
-        }
-
-        account.set_amount(outcome.balance);
-        account.set_storage_usage(outcome.storage_usage);
-        result.result = Ok(outcome.return_data);
-        result.new_receipts.extend(new_receipts);
-    }
-
-    Ok(())
 }
 
 pub(crate) fn action_stake(
@@ -401,7 +94,7 @@ pub(crate) fn action_stake(
         if stake.stake > account.locked() {
             // We've checked above `account.amount >= increment`
             account.set_amount(new_balance);
-            account.set_locked(stake.stake);
+            account.set_locked(stake.stake).or_inconsistent_state(account_id)?;
         }
     } else {
         result.result = Err(ActionErrorKind::TriesToStake {
@@ -415,7 +108,28 @@ pub(crate) fn action_stake(
     Ok(())
 }
 
-/// Tries to refunds the allowance of the access key for a gas refund action.
+/// Tries to refund gas to a gas key's balance.
+/// Returns true if the key exists and is a gas key (balance was credited).
+/// Returns false otherwise (key not found or is not a gas key).
+pub(crate) fn try_refund_gas_key_balance(
+    state_update: &mut TrieUpdate,
+    account_id: &AccountId,
+    public_key: &PublicKey,
+    deposit: Balance,
+) -> Result<bool, StorageError> {
+    let Some(mut access_key) = get_access_key(state_update, account_id, public_key)? else {
+        return Ok(false);
+    };
+    let Some(gas_key_info) = access_key.gas_key_info_mut() else {
+        return Ok(false);
+    };
+    gas_key_info.balance = gas_key_info.balance.checked_add(deposit).ok_or_else(|| {
+        StorageError::StorageInconsistentState("gas key balance integer overflow".to_string())
+    })?;
+    set_access_key(state_update, account_id.clone(), public_key.clone(), &access_key);
+    Ok(true)
+}
+
 pub(crate) fn try_refund_allowance(
     state_update: &mut TrieUpdate,
     account_id: &AccountId,
@@ -495,24 +209,34 @@ pub(crate) fn action_create_account(
 }
 
 /// Can only be used for implicit accounts.
+///
+/// The account is created without claiming `actor_id`, which stays the receipt's
+/// predecessor. A `0u` id can be created by a transfer inside a batch (see
+/// [`implicit_creation_allowed`]), and claiming it would hand the
+/// rest of that batch the new account's own authority: a relayer sending
+/// `[Transfer, UniversalStateInit, AddKey]` would install a key the id does not
+/// commit to, and one ending in `DeleteAccount` would take the balance. For the
+/// other implicit kinds the transfer is the whole receipt, so there is nothing
+/// after it to authorize either way.
 pub(crate) fn action_implicit_account_creation_transfer(
     state_update: &mut TrieUpdate,
     apply_state: &ApplyState,
     fee_config: &RuntimeFeesConfig,
     account: &mut Option<Account>,
-    actor_id: &mut AccountId,
     account_id: &AccountId,
     deposit: Balance,
     block_height: BlockHeight,
     epoch_info_provider: &dyn EpochInfoProvider,
+    protocol_version: ProtocolVersion,
 ) {
-    *actor_id = account_id.clone();
-    match account_id.get_account_type() {
+    // Config-aware: account type whose feature is off reads as `NamedAccount` and panics
+    // below rather than being created. Only `universal_accounts` can still be off.
+    match get_account_type(account_id, apply_state.config.as_ref()) {
         AccountType::NearImplicitAccount => {
             let mut access_key = AccessKey::full_access();
-            access_key.nonce = initial_nonce_value(block_height);
+            access_key.nonce = initial_nonce_value(block_height, protocol_version);
 
-            // unwrap: here it's safe because the `account_id` has already been determined to be implicit by `get_account_type`
+            // unwrap: the arm we are in means `account_id` is 64 hex characters.
             let public_key = PublicKey::from_near_implicit_account(account_id).unwrap();
 
             *account = Some(Account::new(
@@ -520,7 +244,7 @@ pub(crate) fn action_implicit_account_creation_transfer(
                 Balance::ZERO,
                 AccountContract::None,
                 fee_config.storage_usage_config.num_bytes_account
-                    + public_key.len() as u64
+                    + public_key.trie_id_len() as u64
                     + borsh::object_length(&access_key).unwrap() as u64
                     + fee_config.storage_usage_config.num_extra_bytes_record,
             ));
@@ -532,33 +256,17 @@ pub(crate) fn action_implicit_account_creation_transfer(
         AccountType::EthImplicitAccount => {
             let chain_id = epoch_info_provider.chain_id();
 
-            // We deploy "near[wallet contract hash]" magic bytes as the contract code,
-            // to mark that this is a neard-defined contract. It will not be used on a function call.
-            // Instead, neard-defined Wallet Contract implementation will be used.
-            let magic_bytes = wallet_contract_magic_bytes(&chain_id);
-
+            // Use a deployed global contract for ETH implicit accounts.
+            let global_contract_hash = eth_wallet_global_contract_hash(&chain_id, protocol_version);
             let storage_usage = fee_config.storage_usage_config.num_bytes_account
-                + magic_bytes.code().len() as u64
-                + fee_config.storage_usage_config.num_extra_bytes_record;
+                + global_contract_hash.as_bytes().len() as u64;
 
-            let contract_hash = *magic_bytes.hash();
             *account = Some(Account::new(
                 deposit,
                 Balance::ZERO,
-                AccountContract::from_local_code_hash(contract_hash),
+                AccountContract::Global(global_contract_hash),
                 storage_usage,
             ));
-            state_update.set_code(account_id.clone(), &magic_bytes);
-
-            // Precompile Wallet Contract and store result (compiled code or error) in the database.
-            // Note this contract is shared among ETH-implicit accounts and `precompile_contract`
-            // is a no-op if the contract was already compiled.
-            precompile_contract(
-                &wallet_contract(contract_hash).expect("should definitely exist"),
-                Arc::clone(&apply_state.config.wasm_config),
-                apply_state.cache.as_deref(),
-            )
-            .ok();
         }
         AccountType::NearDeterministicAccount => {
             *account = Some(create_deterministic_account(
@@ -566,8 +274,16 @@ pub(crate) fn action_implicit_account_creation_transfer(
                 &apply_state.config.fees.storage_usage_config,
             ));
         }
-        // This panic is unreachable as this is an implicit account creation transfer.
-        // `check_account_existence` would fail because `account_is_implicit` would return false for a Named account.
+        AccountType::UniversalAccount => {
+            *account = Some(Account::new_uninitialized(
+                deposit,
+                fee_config.storage_usage_config.num_bytes_account,
+                initial_nonce_value(block_height, protocol_version),
+            ));
+        }
+        // Unreachable: this is an implicit account creation transfer, so
+        // `check_account_existence` has already turned away every receiver that
+        // `implicit_creation_allowed` refuses.
         AccountType::NamedAccount => panic!("must be implicit"),
     }
 }
@@ -577,17 +293,12 @@ pub(crate) fn action_deploy_contract(
     account: &mut Account,
     account_id: &AccountId,
     deploy_contract: &DeployContractAction,
-    config: Arc<near_parameters::vm::Config>,
+    config: Arc<VmConfig>,
+    next_config: Option<Arc<VmConfig>>,
     cache: Option<&dyn ContractRuntimeCache>,
-    current_protocol_version: ProtocolVersion,
 ) -> Result<(), StorageError> {
     let _span = tracing::debug_span!(target: "runtime", "action_deploy_contract").entered();
-    clear_account_contract_storage_usage(
-        state_update,
-        account_id,
-        account,
-        current_protocol_version,
-    )?;
+    clear_account_contract_storage_usage(state_update, account_id, account)?;
 
     let code = ContractCode::new(deploy_contract.code.clone(), None);
     account.set_storage_usage(
@@ -598,17 +309,18 @@ pub(crate) fn action_deploy_contract(
             ))
         })?,
     );
-    account.set_contract(AccountContract::Local(*code.hash()));
+    account.set_contract(AccountContract::Local(*code.hash())).or_inconsistent_state(account_id)?;
     // Legacy: populate the mapping from `AccountId => sha256(code)` thus making contracts part of
     // The State. For the time being we are also relying on the `TrieUpdate` to actually write the
     // contracts into the storage as part of the commit routine, however no code should be relying
     // that the contracts are written to The State.
     state_update.set_code(account_id.clone(), &code);
-    // Precompile the contract and store result (compiled code or error) in the contract runtime
-    // cache.
-    // Note, that contract compilation costs are already accounted in deploy cost using special
-    // logic in estimator (see get_runtime_config() function).
-    precompile_contract(&code, config, cache).ok();
+    // Precompile the contract under the current `wasm_config`. If a protocol upgrade with a
+    // different `wasm_config` is scheduled for the next epoch, also schedule a fire-and-forget
+    // warming compile under the new config so the on-disk cache is hot at the boundary.
+    // Note: contract compilation costs are already accounted in deploy cost using special logic
+    // in estimator (see get_runtime_config() function).
+    precompile_contract_with_warming(&code, config, next_config, cache);
     // Inform the `store::contract::Storage` about the new deploy (so that the `get` method can
     // return the contract before the contract is written out to the underlying storage as part of
     // the `TrieUpdate` commit.)
@@ -624,39 +336,55 @@ pub(crate) fn action_delete_account(
     result: &mut ActionResult,
     account_id: &AccountId,
     delete_account: &DeleteAccountAction,
+    config: &RuntimeConfig,
     current_protocol_version: ProtocolVersion,
 ) -> Result<(), StorageError> {
     let account_ref = account.as_ref().unwrap();
-    let mut account_storage_usage = account_ref.storage_usage();
-    let code_len = get_code_len_or_default(
-        state_update,
-        account_id.clone(),
-        account_ref.local_contract_hash().unwrap_or_default(),
-        current_protocol_version,
-    )?;
-    debug_assert!(
-        code_len == 0 || account_storage_usage > code_len,
-        "Account storage usage should be larger than code size. Storage usage: {}, code size: {}",
-        account_storage_usage,
-        code_len
-    );
-    account_storage_usage = account_storage_usage.saturating_sub(code_len);
+    let contract_storage = get_contract_storage_usage(state_update, account_id, account_ref)?;
+    let account_storage_usage = account_ref.storage_usage().saturating_sub(contract_storage);
     if account_storage_usage > Account::MAX_ACCOUNT_DELETION_STORAGE_USAGE {
         result.result =
             Err(ActionErrorKind::DeleteAccountWithLargeState { account_id: account_id.clone() }
                 .into());
         return Ok(());
     }
+    let gas_key_balance_to_burn = compute_gas_key_balance_sum(state_update, account_id)?;
+    if gas_key_balance_to_burn > GasKeyInfo::MAX_BALANCE_TO_BURN {
+        result.result = Err(ActionErrorKind::GasKeyBalanceTooHigh {
+            account_id: account_id.clone(),
+            public_key: None,
+            balance: gas_key_balance_to_burn,
+        }
+        .into());
+        return Ok(());
+    }
     // We use current amount as a pay out to beneficiary.
     let account_balance = account_ref.amount();
     if account_balance > Balance::ZERO {
-        result.new_receipts.push(Receipt::new_balance_refund(
+        let receipt = Receipt::new_balance_refund(
             &delete_account.beneficiary_id,
             account_balance,
-            ReceiptPriority::NoPriority,
-        ));
+            current_protocol_version,
+        );
+        result.new_receipts.push(receipt);
     }
-    remove_account(state_update, account_id)?;
+    let remove_result = remove_account(state_update, account_id)?;
+    result.tokens_burnt =
+        result.tokens_burnt.checked_add(gas_key_balance_to_burn).ok_or_else(|| {
+            StorageError::StorageInconsistentState("tokens_burnt overflow".to_string())
+        })?;
+    if remove_result.gas_key_nonce_count > 0 {
+        let compute = storage_removes_compute(
+            &config.wasm_config.ext_costs,
+            remove_result.gas_key_nonce_count,
+            remove_result.gas_key_nonce_total_key_bytes,
+            AccessKey::NONCE_VALUE_LEN * remove_result.gas_key_nonce_count,
+        );
+        result.compute_usage = safe_add_compute(result.compute_usage, compute).map_err(|_| {
+            StorageError::StorageInconsistentState("compute_usage overflow".to_string())
+        })?;
+        result.gas_key_nonces_removed = remove_result.gas_key_nonce_count as u64;
+    }
     *actor_id = receipt.predecessor_id().clone();
     *account = None;
     Ok(())
@@ -665,22 +393,13 @@ pub(crate) fn action_delete_account(
 /// Returns the storage usage for the contract code with the given `code_hash` and deployed to the
 /// given `account_id`. If no contract was deployed to the account, returns `0`.
 ///
-/// This implements different behaviors based on the protocol version:
-/// If `ExcludeExistingCodeFromWitnessForCodeLen` is enabled then the code-length is obtained without reading
-/// the code but from the value-ref in the trie leaf node, otherwise it reads the code and returns its size.
+/// The code-length is obtained without reading the code but from the value-ref in the trie leaf node.
 fn get_code_len_or_default(
     state_update: &TrieUpdate,
     account_id: AccountId,
     code_hash: CryptoHash,
-    protocol_version: ProtocolVersion,
 ) -> Result<StorageUsage, StorageError> {
-    let code_len =
-        if ProtocolFeature::ExcludeExistingCodeFromWitnessForCodeLen.enabled(protocol_version) {
-            state_update.get_code_len(account_id, code_hash)?
-        } else {
-            let key = near_primitives::trie_key::TrieKey::ContractCode { account_id };
-            state_update.get(&key, AccessOptions::DEFAULT)?.map(|code| code.len())
-        };
+    let code_len = state_update.get_code_len(account_id, code_hash)?;
     debug_assert!(
         code_len.is_some() || code_hash == CryptoHash::default(),
         "Non-default code hash for account with no contract deployed: {:?}",
@@ -689,98 +408,30 @@ fn get_code_len_or_default(
     Ok(code_len.unwrap_or_default().try_into().unwrap())
 }
 
+fn get_contract_storage_usage(
+    state_update: &TrieUpdate,
+    account_id: &AccountId,
+    account: &Account,
+) -> Result<StorageUsage, StorageError> {
+    Ok(match account.contract().as_ref() {
+        AccountContract::None => 0,
+        AccountContract::Local(code_hash) => {
+            get_code_len_or_default(state_update, account_id.clone(), *code_hash)?
+        }
+        AccountContract::Global(_) | AccountContract::GlobalByAccount(_) => {
+            account.contract().identifier_storage_usage()
+        }
+    })
+}
+
 /// Clears the contract storage usage based on type for an account.
 pub(crate) fn clear_account_contract_storage_usage(
     state_update: &TrieUpdate,
     account_id: &AccountId,
     account: &mut Account,
-    current_protocol_version: ProtocolVersion,
 ) -> Result<(), StorageError> {
-    match account.contract().as_ref() {
-        AccountContract::None => {}
-        AccountContract::Local(code_hash) => {
-            let prev_code_len = get_code_len_or_default(
-                state_update,
-                account_id.clone(),
-                *code_hash,
-                current_protocol_version,
-            )?;
-            account.set_storage_usage(account.storage_usage().saturating_sub(prev_code_len));
-        }
-        AccountContract::Global(_) | AccountContract::GlobalByAccount(_) => {
-            account.set_storage_usage(
-                account
-                    .storage_usage()
-                    .saturating_sub(account.contract().identifier_storage_usage()),
-            );
-        }
-    };
-    Ok(())
-}
-
-pub(crate) fn action_delete_key(
-    fee_config: &RuntimeFeesConfig,
-    state_update: &mut TrieUpdate,
-    account: &mut Account,
-    result: &mut ActionResult,
-    account_id: &AccountId,
-    delete_key: &DeleteKeyAction,
-) -> Result<(), StorageError> {
-    let access_key = get_access_key(state_update, account_id, &delete_key.public_key)?;
-    if let Some(access_key) = access_key {
-        let storage_usage_config = &fee_config.storage_usage_config;
-        let storage_usage = borsh::object_length(&delete_key.public_key).unwrap() as u64
-            + borsh::object_length(&access_key).unwrap() as u64
-            + storage_usage_config.num_extra_bytes_record;
-        // Remove access key
-        remove_access_key(state_update, account_id.clone(), delete_key.public_key.clone());
-        account.set_storage_usage(account.storage_usage().saturating_sub(storage_usage));
-    } else {
-        result.result = Err(ActionErrorKind::DeleteKeyDoesNotExist {
-            public_key: delete_key.public_key.clone().into(),
-            account_id: account_id.clone(),
-        }
-        .into());
-    }
-    Ok(())
-}
-
-pub(crate) fn action_add_key(
-    apply_state: &ApplyState,
-    state_update: &mut TrieUpdate,
-    account: &mut Account,
-    result: &mut ActionResult,
-    account_id: &AccountId,
-    add_key: &AddKeyAction,
-) -> Result<(), StorageError> {
-    if get_access_key(state_update, account_id, &add_key.public_key)?.is_some() {
-        result.result = Err(ActionErrorKind::AddKeyAlreadyExists {
-            account_id: account_id.to_owned(),
-            public_key: add_key.public_key.clone().into(),
-        }
-        .into());
-        return Ok(());
-    }
-    let mut access_key = add_key.access_key.clone();
-    access_key.nonce = initial_nonce_value(apply_state.block_height);
-    set_access_key(state_update, account_id.clone(), add_key.public_key.clone(), &access_key);
-
-    let storage_config = &apply_state.config.fees.storage_usage_config;
-    account.set_storage_usage(
-        account
-            .storage_usage()
-            .checked_add(
-                borsh::object_length(&add_key.public_key).unwrap() as u64
-                    + borsh::object_length(&add_key.access_key).unwrap() as u64
-                    + storage_config.num_extra_bytes_record,
-            )
-            .ok_or_else(|| {
-                StorageError::StorageInconsistentState(format!(
-                    "Storage usage integer overflow for account {}",
-                    account_id
-                ))
-            })?,
-    );
+    let contract_storage = get_contract_storage_usage(state_update, account_id, account)?;
+    account.set_storage_usage(account.storage_usage().saturating_sub(contract_storage));
     Ok(())
 }
 
@@ -788,24 +439,36 @@ pub(crate) fn apply_delegate_action(
     state_update: &mut TrieUpdate,
     apply_state: &ApplyState,
     action_receipt: &VersionedActionReceipt,
+    receipt_runtime_configs: &ReceiptRuntimeConfigs,
     sender_id: &AccountId,
-    signed_delegate_action: &SignedDelegateAction,
+    signed_delegate_action: VersionedSignedDelegateActionRef<'_>,
     result: &mut ActionResult,
-    _priority: ReceiptPriority,
 ) -> Result<(), RuntimeError> {
-    let delegate_action = &signed_delegate_action.delegate_action;
-
+    // The inner delegate signature is verified below, here on the receiver shard.
+    // Meter its verification compute against this shard's `compute_limit`; the gas
+    // for it was already burnt at tx conversion on the signer shard. Without the
+    // fix the compute is instead mis-charged on the signer shard (which never runs
+    // this verify), letting the work escape the receiver shard's budget. See
+    // `signature_verification_cost`.
+    if apply_state.config.wasm_config.fix_ml_dsa_cost_charging {
+        let verify_compute = delegate_signature_verification_compute(
+            &apply_state.config.fees,
+            signed_delegate_action.delegate_action().public_key(),
+        );
+        result.compute_usage = safe_add_compute(result.compute_usage, verify_compute)?;
+    }
     if !signed_delegate_action.verify() {
         result.result = Err(ActionErrorKind::DelegateActionInvalidSignature.into());
         return Ok(());
     }
-    if apply_state.block_height > delegate_action.max_block_height {
+    let delegate_action = signed_delegate_action.delegate_action();
+    if apply_state.block_height > delegate_action.max_block_height() {
         result.result = Err(ActionErrorKind::DelegateActionExpired.into());
         return Ok(());
     }
-    if delegate_action.sender_id.as_str() != sender_id.as_str() {
+    if delegate_action.sender_id().as_str() != sender_id.as_str() {
         result.result = Err(ActionErrorKind::DelegateActionSenderDoesNotMatchTxReceiver {
-            sender_id: delegate_action.sender_id.clone(),
+            sender_id: delegate_action.sender_id().clone(),
             receiver_id: sender_id.clone(),
         }
         .into());
@@ -819,20 +482,26 @@ pub(crate) fn apply_delegate_action(
         return Ok(());
     }
 
+    // For the delegate action, the new receipt should inherit the creation
+    // protocol version from the relayer's receipt that prepaid the static fees.
+    let creation_protocol_version = receipt_runtime_configs.creation_protocol_version();
+    // The new receipt stays in the chain that authorized the relayer's receipt,
+    // such as the chain of an external call.
+    let authorization_context = action_receipt.authorization_context().into_owned();
     // Generate a new receipt from DelegateAction.
+    let receipt = ReceiptEnum::new_action_receipt(
+        apply_state.current_protocol_version,
+        creation_protocol_version,
+        action_receipt.signer_id().clone(),
+        authorization_context,
+        action_receipt.gas_price(),
+        delegate_action.get_actions(),
+    );
     let new_receipt = Receipt::V0(ReceiptV0 {
         predecessor_id: sender_id.clone(),
-        receiver_id: delegate_action.receiver_id.clone(),
+        receiver_id: delegate_action.receiver_id().clone(),
         receipt_id: CryptoHash::default(),
-
-        receipt: ReceiptEnum::Action(ActionReceipt {
-            signer_id: action_receipt.signer_id().clone(),
-            signer_public_key: action_receipt.signer_public_key().clone(),
-            gas_price: action_receipt.gas_price(),
-            output_data_receivers: vec![],
-            input_data_ids: vec![],
-            actions: delegate_action.get_actions(),
-        }),
+        receipt,
     });
 
     // Note, Relayer prepaid all fees and all things required by actions: attached deposits and attached gas.
@@ -841,48 +510,55 @@ pub(crate) fn apply_delegate_action(
     // Some contracts refund the deposit. Usually they refund the deposit to the predecessor and this is sender_id/Sender from DelegateAction.
     // Therefore Relayer should verify DelegateAction before submitting it because it spends the attached deposit.
 
-    let prepaid_send_fees = total_prepaid_send_fees(&apply_state.config, action_receipt.actions())?;
-    let required_gas = receipt_required_gas(apply_state, &new_receipt)?;
-    // This gas will be burnt by the receiver of the created receipt,
-    result.gas_used = result.gas_used.checked_add_result(required_gas)?;
+    let prepaid_send_fees =
+        receipt_runtime_configs.total_prepaid_send_fees(action_receipt.actions())?;
+    let required_cost = receipt_required_cost(receipt_runtime_configs, &new_receipt)?;
+    // This gas will be burnt by the receiver of the created receipt.
+    // Compute costs of that are not relevant at this point, the "used" gas is
+    // only reserved for execution later, potentially on a different shard.
+    result.gas_used = result.gas_used.checked_add_result(required_cost.gas)?;
     // This gas was prepaid on Relayer shard. Need to burn it because the receipt is going to be sent.
     // gas_used is incremented because otherwise the gas will be refunded. Refund function checks only gas_used.
-    result.gas_used = result.gas_used.checked_add_result(prepaid_send_fees)?;
-    result.gas_burnt = result.gas_burnt.checked_add_result(prepaid_send_fees)?;
-    // TODO(#8806): Support compute costs for actions. For now they match burnt gas.
-    result.compute_usage = safe_add_compute(result.compute_usage, prepaid_send_fees.as_gas())?;
+    result.gas_used = result.gas_used.checked_add_result(prepaid_send_fees.gas)?;
+    result.gas_burnt = result.gas_burnt.checked_add_result(prepaid_send_fees.gas)?;
+    result.compute_usage = safe_add_compute(result.compute_usage, prepaid_send_fees.compute)?;
     result.new_receipts.push(new_receipt);
 
     Ok(())
 }
 
-/// Returns Gas amount is required to execute Receipt and all actions it contains
-fn receipt_required_gas(apply_state: &ApplyState, receipt: &Receipt) -> Result<Gas, RuntimeError> {
+/// Returns the cost required to execute the Receipt and all actions it contains, priced with the
+/// creation config of `receipt_runtime_configs`.
+fn receipt_required_cost(
+    receipt_runtime_configs: &ReceiptRuntimeConfigs,
+    receipt: &Receipt,
+) -> Result<ParameterCost, RuntimeError> {
+    let config = receipt_runtime_configs.creation_config();
     Ok(match receipt.versioned_receipt() {
         VersionedReceiptEnum::Action(action_receipt)
         | VersionedReceiptEnum::PromiseYield(action_receipt) => {
-            action_receipt_required_gas(apply_state, receipt, action_receipt.into())?
+            action_receipt_required_cost(config, receipt, action_receipt.into())?
         }
         VersionedReceiptEnum::GlobalContractDistribution(_)
         | VersionedReceiptEnum::Data(_)
-        | VersionedReceiptEnum::PromiseResume(_) => Gas::ZERO,
+        | VersionedReceiptEnum::PromiseResume(_) => ParameterCost::ZERO,
     })
 }
 
-fn action_receipt_required_gas(
-    apply_state: &ApplyState,
+fn action_receipt_required_cost(
+    config: &RuntimeConfig,
     receipt: &Receipt,
     action_receipt: VersionedActionReceipt,
-) -> Result<Gas, RuntimeError> {
-    let mut required_gas = total_prepaid_exec_fees(
-        &apply_state.config,
-        &action_receipt.actions(),
-        receipt.receiver_id(),
-    )?
-    .checked_add_result(total_prepaid_gas(&action_receipt.actions())?)?;
-    required_gas = required_gas.checked_add_result(
-        apply_state.config.fees.fee(ActionCosts::new_action_receipt).exec_fee(),
-    )?;
+) -> Result<ParameterCost, RuntimeError> {
+    let mut required_gas =
+        total_prepaid_exec_fees(config, &action_receipt.actions(), receipt.receiver_id())?;
+    let attached_gas = total_prepaid_gas(&action_receipt.actions())?;
+    // Gas attached to outgoing function calls have no associated compute costs.
+    // Compute costs are only relevant when burning gas.
+    let attached_gas_cost = ParameterCost { gas: attached_gas, compute: 0 };
+    required_gas = required_gas.checked_add_result(attached_gas_cost)?;
+    required_gas = required_gas
+        .checked_add_result(config.fees.fee(ActionCosts::new_action_receipt).exec_fee())?;
     Ok(required_gas)
 }
 
@@ -894,21 +570,19 @@ fn action_receipt_required_gas(
 fn validate_delegate_action_key(
     state_update: &mut TrieUpdate,
     apply_state: &ApplyState,
-    delegate_action: &DelegateAction,
+    delegate_action: VersionedDelegateActionRef<'_>,
     result: &mut ActionResult,
 ) -> Result<(), RuntimeError> {
-    // 'delegate_action.sender_id' account existence must be checked by a caller
-    let mut access_key = match get_access_key(
-        state_update,
-        &delegate_action.sender_id,
-        &delegate_action.public_key,
-    )? {
+    let sender_id = delegate_action.sender_id();
+    let public_key = delegate_action.public_key();
+    // 'sender_id' account existence must be checked by a caller
+    let mut access_key = match get_access_key(state_update, sender_id, public_key)? {
         Some(access_key) => access_key,
         None => {
             result.result = Err(ActionErrorKind::DelegateActionAccessKeyError(
                 InvalidAccessKeyError::AccessKeyNotFound {
-                    account_id: delegate_action.sender_id.clone(),
-                    public_key: delegate_action.public_key.clone().into(),
+                    account_id: sender_id.clone(),
+                    public_key: public_key.clone().into(),
                 },
             )
             .into());
@@ -916,10 +590,56 @@ fn validate_delegate_action_key(
         }
     };
 
-    if delegate_action.nonce <= access_key.nonce {
+    // A plain nonce advances the single access_key.nonce and forbids gas keys;
+    // a gas key nonce advances one of the gas key's nonces selected by
+    // nonce_index.
+    let delegate_nonce = delegate_action.nonce();
+    let (current_nonce, nonce_update) = match delegate_nonce {
+        TransactionNonce::Nonce { .. } => {
+            if access_key.gas_key_info().is_some() {
+                result.result = Err(ActionErrorKind::DelegateActionAccessKeyError(
+                    InvalidAccessKeyError::DelegateActionRequiresNonGasKey,
+                )
+                .into());
+                return Ok(());
+            }
+            (access_key.nonce, DelegateNonceUpdate::AccessKey)
+        }
+        TransactionNonce::GasKeyNonce { nonce_index, .. } => {
+            let Some(gas_key_info) = access_key.gas_key_info() else {
+                result.result = Err(ActionErrorKind::DelegateActionAccessKeyError(
+                    InvalidAccessKeyError::DelegateActionRequiresGasKey,
+                )
+                .into());
+                return Ok(());
+            };
+            if nonce_index >= gas_key_info.num_nonces {
+                result.result = Err(ActionErrorKind::DelegateActionInvalidNonceIndex {
+                    nonce_index,
+                    num_nonces: gas_key_info.num_nonces,
+                }
+                .into());
+                return Ok(());
+            }
+            // The index is range-checked above and gas keys initialize every
+            // nonce row at creation, so a missing row is inconsistent state.
+            let current_nonce =
+                get_gas_key_nonce(state_update, sender_id, public_key, nonce_index)?.ok_or_else(
+                    || {
+                        StorageError::StorageInconsistentState(format!(
+                            "gas key nonce row missing for {} {} at in-range index {nonce_index} (num_nonces {})",
+                            sender_id, public_key, gas_key_info.num_nonces,
+                        ))
+                    },
+                )?;
+            (current_nonce, DelegateNonceUpdate::GasKey { nonce_index })
+        }
+    };
+
+    if delegate_nonce.nonce() <= current_nonce {
         result.result = Err(ActionErrorKind::DelegateActionInvalidNonce {
-            delegate_nonce: delegate_action.nonce,
-            ak_nonce: access_key.nonce,
+            delegate_nonce: delegate_nonce.nonce(),
+            ak_nonce: current_nonce,
         }
         .into());
         return Ok(());
@@ -927,22 +647,20 @@ fn validate_delegate_action_key(
 
     let upper_bound = apply_state.block_height
         * near_primitives::account::AccessKey::ACCESS_KEY_NONCE_RANGE_MULTIPLIER;
-    if delegate_action.nonce >= upper_bound {
+    if delegate_nonce.nonce() >= upper_bound {
         result.result = Err(ActionErrorKind::DelegateActionNonceTooLarge {
-            delegate_nonce: delegate_action.nonce,
+            delegate_nonce: delegate_nonce.nonce(),
             upper_bound,
         }
         .into());
         return Ok(());
     }
 
-    access_key.nonce = delegate_action.nonce;
-
     let actions = delegate_action.get_actions();
 
     // The restriction of "function call" access keys:
     // the transaction must contain the only `FunctionCall` if "function call" access key is used
-    if let AccessKeyPermission::FunctionCall(ref function_call_permission) = access_key.permission {
+    if let Some(function_call_permission) = access_key.permission.function_call_permission() {
         if actions.len() != 1 {
             result.result = Err(ActionErrorKind::DelegateActionAccessKeyError(
                 InvalidAccessKeyError::RequiresFullAccess,
@@ -956,11 +674,12 @@ fn validate_delegate_action_key(
                     InvalidAccessKeyError::DepositWithFunctionCall,
                 )
                 .into());
+                return Ok(());
             }
-            if delegate_action.receiver_id != function_call_permission.receiver_id {
+            if delegate_action.receiver_id() != &function_call_permission.receiver_id {
                 result.result = Err(ActionErrorKind::DelegateActionAccessKeyError(
                     InvalidAccessKeyError::ReceiverMismatch {
-                        tx_receiver: delegate_action.receiver_id.clone(),
+                        tx_receiver: delegate_action.receiver_id().clone(),
                         ak_receiver: function_call_permission.receiver_id.clone(),
                     },
                 )
@@ -991,14 +710,30 @@ fn validate_delegate_action_key(
         }
     };
 
-    set_access_key(
-        state_update,
-        delegate_action.sender_id.clone(),
-        delegate_action.public_key.clone(),
-        &access_key,
-    );
+    match nonce_update {
+        DelegateNonceUpdate::AccessKey => {
+            access_key.nonce = delegate_nonce.nonce();
+            set_access_key(state_update, sender_id.clone(), public_key.clone(), &access_key);
+        }
+        DelegateNonceUpdate::GasKey { nonce_index } => {
+            set_gas_key_nonce(
+                state_update,
+                sender_id.clone(),
+                public_key.clone(),
+                nonce_index,
+                delegate_nonce.nonce(),
+            );
+        }
+    }
 
     Ok(())
+}
+
+/// How a validated delegate action's nonce is persisted: a plain action bumps
+/// the access key nonce, a gas key action bumps the selected gas key nonce.
+enum DelegateNonceUpdate {
+    AccessKey,
+    GasKey { nonce_index: NonceIndex },
 }
 
 pub(crate) fn check_actor_permissions(
@@ -1013,7 +748,8 @@ pub(crate) fn check_actor_permissions(
         | Action::AddKey(_)
         | Action::DeleteKey(_)
         | Action::DeployGlobalContract(_)
-        | Action::UseGlobalContract(_) => {
+        | Action::UseGlobalContract(_)
+        | Action::WithdrawFromGasKey(_) => {
             if actor_id != account_id {
                 return Err(ActionErrorKind::ActorNoPermission {
                     account_id: account_id.clone(),
@@ -1038,11 +774,25 @@ pub(crate) fn check_actor_permissions(
                 .into());
             }
         }
-        Action::CreateAccount(_) | Action::FunctionCall(_) | Action::Transfer(_) => (),
-        Action::Delegate(_) => (),
-        Action::DeterministicStateInit(_) => (),
+        Action::CreateAccount(_)
+        | Action::FunctionCall(_)
+        | Action::Transfer(_)
+        | Action::TransferToGasKey(_) => (),
+        Action::Delegate(_) | Action::DelegateV2(_) => (),
+        Action::DeterministicStateInit(_) | Action::UniversalStateInit(_) => (),
     };
     Ok(())
+}
+
+/// The bits of the enclosing receipt that decide whether a transfer to a
+/// nonexistent account may create it. Named fields, because the two flags are
+/// both `bool` and swapping them would still compile.
+#[derive(Clone, Copy)]
+pub(crate) struct ReceiptShape {
+    /// The receipt was produced by the system, i.e. it is a refund.
+    pub is_refund: bool,
+    /// The action is the receipt's only one.
+    pub is_the_only_action: bool,
 }
 
 pub(crate) fn check_account_existence(
@@ -1050,7 +800,7 @@ pub(crate) fn check_account_existence(
     account: &Option<Account>,
     account_id: &AccountId,
     config: &RuntimeConfig,
-    implicit_account_creation_eligible: bool,
+    receipt_shape: ReceiptShape,
 ) -> Result<(), ActionError> {
     match action {
         Action::CreateAccount(_) => {
@@ -1059,38 +809,39 @@ pub(crate) fn check_account_existence(
                     account_id: account_id.clone(),
                 }
                 .into());
-            } else {
-                if account_is_implicit(account_id, config.wasm_config.eth_implicit_accounts) {
-                    // If the account doesn't exist and it's implicit, then you
-                    // should only be able to create it using single transfer action.
-                    // Because you should not be able to add another access key to the account in
-                    // the same transaction.
-                    // Otherwise you can hijack an account without having the private key for the
-                    // public key. We've decided to make it an invalid transaction to have any other
-                    // actions on the implicit hex accounts.
-                    // The easiest way is to reject the `CreateAccount` action.
-                    // See https://github.com/nearprotocol/NEPs/pull/71
-                    return Err(ActionErrorKind::OnlyImplicitAccountCreationAllowed {
-                        account_id: account_id.clone(),
-                    }
-                    .into());
+            }
+            if get_account_type(account_id, config).is_implicit() {
+                // Implicit accounts can only be created implicitly.
+                // `CreateAccount` claims `actor_id` for the new account, which
+                // would let the rest of the receipt add an access key to an id
+                // whose private key the sender does not hold. Rejecting the action
+                // is the simplest way to close that.
+                // See https://github.com/nearprotocol/NEPs/pull/71
+                return Err(ActionErrorKind::OnlyImplicitAccountCreationAllowed {
+                    account_id: account_id.clone(),
                 }
+                .into());
             }
         }
         Action::Transfer(_) => {
-            if account.is_none() {
-                return check_transfer_to_nonexisting_account(
-                    config,
-                    account_id,
-                    implicit_account_creation_eligible,
-                );
+            let account_type = get_account_type(account_id, config);
+            if account.is_none() && !implicit_creation_allowed(account_type, receipt_shape) {
+                return Err(ActionErrorKind::AccountDoesNotExist {
+                    account_id: account_id.clone(),
+                }
+                .into());
             }
         }
         Action::DeterministicStateInit(_) => {
-            // Existing and non existing is valid for DeterministicStateInit.
+            // Both existing and non-existing is valid for DeterministicStateInit.
             // Does not exist => The account will be created by the action.
             // Does exist => Nothing happens but the receipt is not aborted to
             // allow optional init before other actions.
+        }
+        Action::UniversalStateInit(_) => {
+            // A missing account is created by the action, an uninitialized one
+            // (funded by an earlier transfer) gets its state installed, and an
+            // initialized one is left untouched.
         }
         Action::DeployContract(_)
         | Action::FunctionCall(_)
@@ -1099,10 +850,22 @@ pub(crate) fn check_account_existence(
         | Action::DeleteKey(_)
         | Action::DeleteAccount(_)
         | Action::Delegate(_)
+        | Action::DelegateV2(_)
         | Action::DeployGlobalContract(_)
-        | Action::UseGlobalContract(_) => {
-            if account.is_none() {
+        | Action::UseGlobalContract(_)
+        | Action::TransferToGasKey(_)
+        | Action::WithdrawFromGasKey(_) => {
+            let Some(account) = account else {
                 return Err(ActionErrorKind::AccountDoesNotExist {
+                    account_id: account_id.clone(),
+                }
+                .into());
+            };
+            // An uninitialized `0u` account has no access keys, code or data, so
+            // for everything but its own state init and a transfer it is as good
+            // as absent.
+            if !account.is_initialized() {
+                return Err(ActionErrorKind::AccountNotInitialized {
                     account_id: account_id.clone(),
                 }
                 .into());
@@ -1112,65 +875,95 @@ pub(crate) fn check_account_existence(
     Ok(())
 }
 
-fn check_transfer_to_nonexisting_account(
-    config: &RuntimeConfig,
-    account_id: &AccountId,
-    implicit_account_creation_eligible: bool,
-) -> Result<(), ActionError> {
-    if implicit_account_creation_eligible
-        && account_is_implicit(account_id, config.wasm_config.eth_implicit_accounts)
-    {
-        // OK. It's implicit account creation.
-        // Notes:
-        // - Transfer action has to be the only action in the transaction to avoid
-        // abuse by hijacking this account with other public keys or contracts.
-        // - Refunds don't automatically create accounts, because refunds are free and
-        // we don't want some type of abuse.
-        // - Account deletion with beneficiary creates a refund, so it'll not create a
-        // new account.
-        Ok(())
-    } else {
-        Err(ActionErrorKind::AccountDoesNotExist { account_id: account_id.clone() }.into())
-    }
-}
-
-/// See #11703 for more details
-#[cfg(feature = "test_features")]
-fn apply_recorded_storage_garbage(function_call: &FunctionCallAction, state_update: &TrieUpdate) {
-    if let Some(garbage_size_mbs) = function_call
-        .method_name
-        .strip_prefix("internal_record_storage_garbage_")
-        .and_then(|suf| suf.parse::<usize>().ok())
-    {
-        if state_update.trie.record_storage_garbage(garbage_size_mbs) {
-            tracing::warn!(target: "runtime", %garbage_size_mbs, "generated storage proof garbage");
+/// As which account type should this `account_id` be treated, given the
+/// flags in `config`. This exists because support for new account types
+/// is added via config flags and depends on protocol version. This should
+/// be used instead of raw `AccountId::get_account_type` to avoid implicit
+/// protocol upgrade.
+fn get_account_type(account_id: &AccountId, config: &RuntimeConfig) -> AccountType {
+    match account_id.get_account_type() {
+        AccountType::NamedAccount => AccountType::NamedAccount,
+        AccountType::NearImplicitAccount => AccountType::NearImplicitAccount,
+        AccountType::EthImplicitAccount => AccountType::EthImplicitAccount,
+        AccountType::NearDeterministicAccount => AccountType::NearDeterministicAccount,
+        AccountType::UniversalAccount => {
+            if config.wasm_config.universal_accounts {
+                AccountType::UniversalAccount
+            } else {
+                AccountType::NamedAccount
+            }
         }
     }
 }
 
-pub(crate) fn initial_nonce_value(block_height: BlockHeight) -> Nonce {
-    // Set default nonce for newly created access key to avoid transaction hash collision.
-    // See <https://github.com/near/nearcore/issues/3779>.
-    (block_height - 1) * near_primitives::account::AccessKey::ACCESS_KEY_NONCE_RANGE_MULTIPLIER
+/// Whether a transfer to an account that does not exist yet may create it.
+fn implicit_creation_allowed(account_type: AccountType, receipt_shape: ReceiptShape) -> bool {
+    let ReceiptShape { is_refund, is_the_only_action } = receipt_shape;
+    if is_refund {
+        return false; // Refund can never create an account
+    }
+
+    match account_type {
+        // Named accounts can never be implicitly created by transfer
+        AccountType::NamedAccount => false,
+        // Near-implicit, Eth-implicit, and deterministic accounts can only be created
+        // if transfer is the only action, to avoid account hijacking.
+        AccountType::NearImplicitAccount
+        | AccountType::EthImplicitAccount
+        | AccountType::NearDeterministicAccount => is_the_only_action,
+        // Universal account creation does NOT require transfer to be the only action.
+        // It cannot be hijacked by other actions batched with the transfer.
+        AccountType::UniversalAccount => true,
+    }
 }
 
 #[cfg(test)]
 mod tests {
 
     use super::*;
-    use crate::actions_test_utils::{setup_account, test_delete_large_account};
+    use crate::actions_test_utils::{setup_account, test_delete_account};
     use crate::near_primitives::shard_layout::ShardUId;
+    use crate::tests::set_config;
+    use crate::universal_account_id::action_universal_state_init;
+    use crate::{StorageStakingError, check_storage_stake};
+    use near_crypto::{KeyType, Signature};
+    use near_parameters::RuntimeConfigStore;
     use near_primitives::account::FunctionCallPermission;
-    use near_primitives::action::delegate::NonDelegateAction;
+    use near_primitives::action::delegate::{
+        DelegateAction, DelegateActionV2, NonDelegateAction, SignedDelegateAction,
+        VersionedDelegateActionPayload, VersionedSignedDelegateAction,
+    };
+    use near_primitives::action::{
+        AddKeyAction, DeleteKeyAction, DeployGlobalContractAction, GlobalContractDeployMode,
+        GlobalContractIdentifier, TransferToGasKeyAction, UniversalStateInitAction,
+        UseGlobalContractAction, WithdrawFromGasKeyAction,
+    };
     use near_primitives::apply::ApplyChunkReason;
     use near_primitives::bandwidth_scheduler::BlockBandwidthRequests;
     use near_primitives::congestion_info::BlockCongestionInfo;
     use near_primitives::errors::InvalidAccessKeyError;
+    use near_primitives::receipt::ActionReceipt;
     use near_primitives::transaction::CreateAccountAction;
+    use near_primitives::transaction::TransferAction;
     use near_primitives::types::EpochId;
     use near_primitives::types::Gas;
+    use near_primitives::types::Nonce;
+    use near_primitives::universal_account_id::encode_universal_account_id;
+    use near_primitives::universal_state_init::RawStateInit;
+    use near_primitives::version::PROTOCOL_VERSION;
+    use near_primitives::version::ProtocolFeature;
     use near_store::test_utils::TestTriesBuilder;
     use std::sync::Arc;
+
+    const TEST_GAS_KEY_NUM_NONCES: u16 = 1;
+    /// Seed for an uninitialized account's pre-key nonce; its value is
+    /// irrelevant to these tests, which never check a nonce.
+    const TEST_BOOTSTRAP_NONCE: Nonce = 1_000_000;
+    /// The receipt shape `check_account_existence` is called with below. Only
+    /// the transfer-to-a-nonexistent-account path reads it, and none of these
+    /// tests take it.
+    const TEST_RECEIPT_SHAPE: ReceiptShape =
+        ReceiptShape { is_refund: false, is_the_only_action: false };
 
     fn test_action_create_account(
         account_id: AccountId,
@@ -1275,9 +1068,9 @@ mod tests {
         let tries = TestTriesBuilder::new().build();
         let mut state_update =
             tries.new_trie_update(ShardUId::single_shard(), CryptoHash::default());
-        let action_result = test_delete_large_account(
+        let action_result = test_delete_account(
             &"alice".parse().unwrap(),
-            &CryptoHash::default(),
+            AccountContract::from_local_code_hash(CryptoHash::default()),
             Account::MAX_ACCOUNT_DELETION_STORAGE_USAGE + 1,
             &mut state_update,
         );
@@ -1312,15 +1105,40 @@ mod tests {
             &deploy_action,
             Arc::clone(&apply_state.config.wasm_config),
             None,
-            apply_state.current_protocol_version,
+            None,
         );
         assert!(res.is_ok());
-        test_delete_large_account(
+        test_delete_account(
             &account_id,
-            &account.local_contract_hash().unwrap_or_default(),
+            AccountContract::from_local_code_hash(
+                account.local_contract_hash().unwrap_or_default(),
+            ),
             storage_usage,
             &mut state_update,
         )
+    }
+
+    fn expect_delete_account_too_large(action_result: &ActionResult) {
+        assert_eq!(
+            action_result.result,
+            Err(ActionError {
+                index: None,
+                kind: ActionErrorKind::DeleteAccountWithLargeState {
+                    account_id: "alice".parse().unwrap()
+                }
+            })
+        );
+    }
+
+    fn test_delete_account_in_empty_trie(
+        account_id: &AccountId,
+        contract: AccountContract,
+        storage_usage: u64,
+    ) -> ActionResult {
+        let tries = TestTriesBuilder::new().build();
+        let mut state_update =
+            tries.new_trie_update(ShardUId::single_shard(), CryptoHash::default());
+        test_delete_account(account_id, contract, storage_usage, &mut state_update)
     }
 
     #[test]
@@ -1334,15 +1152,111 @@ mod tests {
     fn test_delete_account_with_contract_and_large_state() {
         let action_result =
             test_delete_account_with_contract(10 * Account::MAX_ACCOUNT_DELETION_STORAGE_USAGE);
-        assert_eq!(
-            action_result.result,
-            Err(ActionError {
-                index: None,
-                kind: ActionErrorKind::DeleteAccountWithLargeState {
-                    account_id: "alice".parse().unwrap()
-                }
-            })
+        expect_delete_account_too_large(&action_result);
+    }
+
+    #[test]
+    fn test_delete_account_with_local_contract_fix_enabled() {
+        let action_result =
+            test_delete_account_with_contract(Account::MAX_ACCOUNT_DELETION_STORAGE_USAGE + 100);
+        assert!(action_result.result.is_ok());
+    }
+
+    /// `MAX + 33`: still over the limit after subtracting the 32-byte identifier.
+    #[test]
+    fn test_delete_account_global_contract_fix_enabled_over_boundary() {
+        let action_result = test_delete_account_in_empty_trie(
+            &"alice".parse().unwrap(),
+            AccountContract::Global(CryptoHash::default()),
+            Account::MAX_ACCOUNT_DELETION_STORAGE_USAGE + 33,
         );
+        expect_delete_account_too_large(&action_result);
+    }
+
+    /// `GlobalByAccount` identifiers are sized by the referenced account id length
+    /// rather than a fixed 32 bytes.
+    #[test]
+    fn test_delete_account_global_by_account_fix_enabled() {
+        let global_id: AccountId = "global-contract.near".parse().unwrap();
+        let identifier_len = global_id.len() as u64;
+        let action_result = test_delete_account_in_empty_trie(
+            &"alice".parse().unwrap(),
+            AccountContract::GlobalByAccount(global_id),
+            Account::MAX_ACCOUNT_DELETION_STORAGE_USAGE + identifier_len,
+        );
+        assert!(action_result.result.is_ok());
+    }
+
+    /// Storage below the identifier size must `saturating_sub` to 0, not underflow-panic.
+    #[test]
+    fn test_delete_account_global_contract_storage_smaller_than_identifier() {
+        let action_result = test_delete_account_in_empty_trie(
+            &"alice".parse().unwrap(),
+            AccountContract::Global(CryptoHash::default()),
+            10,
+        );
+        assert!(action_result.result.is_ok());
+    }
+
+    /// No contract: nothing subtracted; strict `>` means exactly `MAX` is still ok.
+    #[test]
+    fn test_delete_account_no_contract_fix_enabled_at_limit() {
+        let at_limit = test_delete_account_in_empty_trie(
+            &"alice".parse().unwrap(),
+            AccountContract::None,
+            Account::MAX_ACCOUNT_DELETION_STORAGE_USAGE,
+        );
+        assert!(at_limit.result.is_ok());
+    }
+
+    /// No contract: nothing subtracted; one byte over `MAX` is rejected.
+    #[test]
+    fn test_delete_account_no_contract_fix_enabled_over_limit() {
+        let over_limit = test_delete_account_in_empty_trie(
+            &"alice".parse().unwrap(),
+            AccountContract::None,
+            Account::MAX_ACCOUNT_DELETION_STORAGE_USAGE + 1,
+        );
+        expect_delete_account_too_large(&over_limit);
+    }
+
+    #[test]
+    fn test_delete_account_over_limit_leaves_account_unchanged() {
+        let tries = TestTriesBuilder::new().build();
+        let mut state_update =
+            tries.new_trie_update(ShardUId::single_shard(), CryptoHash::default());
+        let account_id: AccountId = "alice".parse().unwrap();
+        let storage_usage = Account::MAX_ACCOUNT_DELETION_STORAGE_USAGE + 33;
+        let mut account = Some(Account::new(
+            Balance::from_yoctonear(100),
+            Balance::ZERO,
+            AccountContract::Global(CryptoHash::default()),
+            storage_usage,
+        ));
+        let mut actor_id = account_id.clone();
+        let mut action_result = ActionResult::default();
+        let receipt = Receipt::new_balance_refund(
+            &"alice.near".parse().unwrap(),
+            Balance::ZERO,
+            PROTOCOL_VERSION,
+        );
+        let config = RuntimeConfig::test();
+
+        let res = action_delete_account(
+            &mut state_update,
+            &mut account,
+            &mut actor_id,
+            &receipt,
+            &mut action_result,
+            &account_id,
+            &DeleteAccountAction { beneficiary_id: "bob".parse().unwrap() },
+            &config,
+            PROTOCOL_VERSION,
+        );
+        assert!(res.is_ok());
+        expect_delete_account_too_large(&action_result);
+        let account_after = account.as_ref().expect("account must remain on failure");
+        assert_eq!(account_after.storage_usage(), storage_usage);
     }
 
     fn create_delegate_action_receipt() -> (ActionReceipt, SignedDelegateAction) {
@@ -1351,16 +1265,12 @@ mod tests {
                 sender_id: "bob.test.near".parse().unwrap(),
                 receiver_id: "token.test.near".parse().unwrap(),
                 actions: vec![
-                    non_delegate_action(
-                        Action::FunctionCall(
-                            Box::new(FunctionCallAction {
-                                 method_name: "ft_transfer".parse().unwrap(),
-                                 args: vec![123, 34, 114, 101, 99, 101, 105, 118, 101, 114, 95, 105, 100, 34, 58, 34, 106, 97, 110, 101, 46, 116, 101, 115, 116, 46, 110, 101, 97, 114, 34, 44, 34, 97, 109, 111, 117, 110, 116, 34, 58, 34, 52, 34, 125],
-                                 gas: Gas::from_teragas(30),
-                                 deposit: Balance::from_yoctonear(1),
-                            })
-                        )
-                    )
+                    non_delegate_action(Action::function_call_with_deposit(
+                        "ft_transfer",
+                        br#"{"receiver_id":"jane.test.near","amount":"4"}"#,
+                        Gas::from_teragas(30),
+                        Balance::from_yoctonear(1),
+                    ))
                 ],
                 nonce: 19000001,
                 max_block_height: 57,
@@ -1381,11 +1291,17 @@ mod tests {
         (action_receipt, signed_delegate_action)
     }
 
+    fn receipt_runtime_configs<'a>(
+        apply_state: &'a ApplyState,
+        action_receipt: &ActionReceipt,
+    ) -> ReceiptRuntimeConfigs<'a> {
+        ReceiptRuntimeConfigs::new(apply_state, &action_receipt.into())
+    }
+
     fn create_apply_state(block_height: BlockHeight) -> ApplyState {
         ApplyState {
             apply_reason: ApplyChunkReason::UpdateTrackedShard,
             block_height,
-            prev_block_hash: CryptoHash::default(),
             shard_id: ShardUId::single_shard().shard_id(),
             epoch_id: EpochId::default(),
             epoch_height: 3,
@@ -1393,10 +1309,15 @@ mod tests {
             block_timestamp: 1,
             gas_limit: None,
             random_seed: CryptoHash::default(),
+            prev_block: Default::default(),
             current_protocol_version: 1,
             config: Arc::new(RuntimeConfig::test()),
+            config_store: Arc::new(RuntimeConfigStore::test()),
+            next_wasm_config: None,
+            vm_generation: Default::default(),
             cache: None,
             is_new_chunk: false,
+            save_receipt_to_tx: false,
             congestion_info: BlockCongestionInfo::default(),
             bandwidth_requests: BlockBandwidthRequests::empty(),
             trie_access_tracker_state: Default::default(),
@@ -1425,10 +1346,10 @@ mod tests {
             &mut state_update,
             &apply_state,
             &VersionedActionReceipt::from(&action_receipt),
+            &receipt_runtime_configs(&apply_state, &action_receipt),
             &sender_id,
-            &signed_delegate_action,
+            (&signed_delegate_action).into(),
             &mut result,
-            ReceiptPriority::NoPriority,
         )
         .expect("Expect ok");
 
@@ -1451,6 +1372,52 @@ mod tests {
         );
     }
 
+    // The inner-delegate signature is verified on the receiver shard, so its
+    // verification compute must be metered there against the shard's
+    // `compute_limit` once `FixMlDsaCostCharging` is enabled (before the fix it
+    // was mis-charged on the signer shard, letting the work escape the budget).
+    #[test]
+    fn test_delegate_action_meters_inner_verify_compute() {
+        use near_parameters::cost::SignatureKind;
+        use near_primitives::types::Gas;
+        use std::sync::Arc;
+
+        let (action_receipt, sda) = create_delegate_action_receipt();
+        let sender_id = sda.delegate_action.sender_id.clone();
+        let sender_pub_key = sda.delegate_action.public_key.clone();
+        let access_key = AccessKey { nonce: 19000000, permission: AccessKeyPermission::FullAccess };
+        let verify_compute: u64 = 777_000_000_000;
+
+        let run = |fix_enabled: bool| -> u64 {
+            let mut apply_state = create_apply_state(sda.delegate_action.max_block_height);
+            let mut cfg = (*apply_state.config).clone();
+            Arc::make_mut(&mut cfg.fees).signature_verification_costs[SignatureKind::Ed25519] =
+                ParameterCost::new(Gas::from_gas(0), verify_compute);
+            Arc::make_mut(&mut cfg.wasm_config).fix_ml_dsa_cost_charging = fix_enabled;
+            set_config(&mut apply_state, Arc::new(cfg));
+            let mut state_update = setup_account(&sender_id, &sender_pub_key, &access_key);
+            let mut result = ActionResult::default();
+            apply_delegate_action(
+                &mut state_update,
+                &apply_state,
+                &VersionedActionReceipt::from(&action_receipt),
+                &receipt_runtime_configs(&apply_state, &action_receipt),
+                &sender_id,
+                (&sda).into(),
+                &mut result,
+            )
+            .expect("apply ok");
+            assert!(result.result.is_ok(), "inner verify should pass: {:?}", result.result.err());
+            result.compute_usage
+        };
+
+        assert_eq!(
+            run(true) - run(false),
+            verify_compute,
+            "receiver shard must meter the inner-delegate verify compute when the fix is enabled"
+        );
+    }
+
     #[test]
     fn test_delegate_action_signature_verification() {
         let mut result = ActionResult::default();
@@ -1469,11 +1436,11 @@ mod tests {
         apply_delegate_action(
             &mut state_update,
             &apply_state,
-            &VersionedActionReceipt::from(action_receipt),
+            &VersionedActionReceipt::from(&action_receipt),
+            &receipt_runtime_configs(&apply_state, &action_receipt),
             &sender_id,
-            &signed_delegate_action,
+            (&signed_delegate_action).into(),
             &mut result,
-            ReceiptPriority::NoPriority,
         )
         .expect("Expect ok");
 
@@ -1496,11 +1463,11 @@ mod tests {
         apply_delegate_action(
             &mut state_update,
             &apply_state,
-            &VersionedActionReceipt::from(action_receipt),
+            &VersionedActionReceipt::from(&action_receipt),
+            &receipt_runtime_configs(&apply_state, &action_receipt),
             &sender_id,
-            &signed_delegate_action,
+            (&signed_delegate_action).into(),
             &mut result,
-            ReceiptPriority::NoPriority,
         )
         .expect("Expect ok");
 
@@ -1523,11 +1490,11 @@ mod tests {
         apply_delegate_action(
             &mut state_update,
             &apply_state,
-            &VersionedActionReceipt::from(action_receipt),
+            &VersionedActionReceipt::from(&action_receipt),
+            &receipt_runtime_configs(&apply_state, &action_receipt),
             &"www.test.near".parse().unwrap(),
-            &signed_delegate_action,
+            (&signed_delegate_action).into(),
             &mut result,
-            ReceiptPriority::NoPriority,
         )
         .expect("Expect ok");
 
@@ -1547,7 +1514,7 @@ mod tests {
                 &mut None,
                 &sender_id,
                 &RuntimeConfig::test(),
-                false,
+                TEST_RECEIPT_SHAPE,
             ),
             Err(ActionErrorKind::AccountDoesNotExist { account_id: sender_id.clone() }.into())
         );
@@ -1569,7 +1536,7 @@ mod tests {
         validate_delegate_action_key(
             &mut state_update,
             &apply_state,
-            &signed_delegate_action.delegate_action,
+            (&signed_delegate_action.delegate_action).into(),
             &mut result,
         )
         .expect("Expect ok");
@@ -1580,7 +1547,7 @@ mod tests {
         validate_delegate_action_key(
             &mut state_update,
             &apply_state,
-            &signed_delegate_action.delegate_action,
+            (&signed_delegate_action.delegate_action).into(),
             &mut result,
         )
         .expect("Expect ok");
@@ -1600,7 +1567,7 @@ mod tests {
         validate_delegate_action_key(
             &mut state_update,
             &apply_state,
-            &delegate_action,
+            (&delegate_action).into(),
             &mut result,
         )
         .expect("Expect ok");
@@ -1626,7 +1593,7 @@ mod tests {
         validate_delegate_action_key(
             &mut state_update,
             &apply_state,
-            &signed_delegate_action.delegate_action,
+            (&signed_delegate_action.delegate_action).into(),
             &mut result,
         )
         .expect("Expect ok");
@@ -1660,7 +1627,7 @@ mod tests {
         validate_delegate_action_key(
             &mut state_update,
             &apply_state,
-            &signed_delegate_action.delegate_action,
+            (&signed_delegate_action.delegate_action).into(),
             &mut result,
         )
         .expect("Expect ok");
@@ -1688,7 +1655,7 @@ mod tests {
         validate_delegate_action_key(
             &mut state_update,
             &apply_state,
-            &signed_delegate_action.delegate_action,
+            (&signed_delegate_action.delegate_action).into(),
             &mut result,
         )
         .expect("Expect ok");
@@ -1716,7 +1683,7 @@ mod tests {
         validate_delegate_action_key(
             &mut state_update,
             &apply_state,
-            &delegate_action,
+            delegate_action.into(),
             &mut result,
         )
         .expect("Expect ok");
@@ -1737,13 +1704,11 @@ mod tests {
         };
 
         let mut delegate_action = signed_delegate_action.delegate_action;
-        delegate_action.actions =
-            vec![non_delegate_action(Action::FunctionCall(Box::new(FunctionCallAction {
-                args: Vec::new(),
-                deposit: Balance::ZERO,
-                gas: Gas::from_gas(300),
-                method_name: "test_method".parse().unwrap(),
-            })))];
+        delegate_action.actions = vec![non_delegate_action(Action::function_call(
+            "test_method",
+            Vec::new(),
+            Gas::from_gas(300),
+        ))];
         let result = test_delegate_action_key_permissions(&access_key, &delegate_action);
         assert!(result.result.is_ok(), "Result error {:?}", result.result);
     }
@@ -1789,18 +1754,16 @@ mod tests {
 
         let mut delegate_action = signed_delegate_action.delegate_action;
         delegate_action.actions = vec![
-            non_delegate_action(Action::FunctionCall(Box::new(FunctionCallAction {
-                args: Vec::new(),
-                deposit: Balance::ZERO,
-                gas: Gas::from_gas(300),
-                method_name: "test_method".parse().unwrap(),
-            }))),
-            non_delegate_action(Action::FunctionCall(Box::new(FunctionCallAction {
-                args: Vec::new(),
-                deposit: Balance::ZERO,
-                method_name: "test_method".parse().unwrap(),
-                gas: Gas::from_gas(300),
-            }))),
+            non_delegate_action(Action::function_call(
+                "test_method",
+                Vec::new(),
+                Gas::from_gas(300),
+            )),
+            non_delegate_action(Action::function_call(
+                "test_method",
+                Vec::new(),
+                Gas::from_gas(300),
+            )),
         ];
 
         let result = test_delegate_action_key_permissions(&access_key, &delegate_action);
@@ -1827,13 +1790,12 @@ mod tests {
         };
 
         let mut delegate_action = signed_delegate_action.delegate_action;
-        delegate_action.actions =
-            vec![non_delegate_action(Action::FunctionCall(Box::new(FunctionCallAction {
-                args: Vec::new(),
-                deposit: Balance::from_yoctonear(1),
-                gas: Gas::from_gas(300),
-                method_name: "test_method".parse().unwrap(),
-            })))];
+        delegate_action.actions = vec![non_delegate_action(Action::function_call_with_deposit(
+            "test_method",
+            Vec::new(),
+            Gas::from_gas(300),
+            Balance::from_yoctonear(1),
+        ))];
 
         let result = test_delegate_action_key_permissions(&access_key, &delegate_action);
 
@@ -1843,6 +1805,67 @@ mod tests {
                 InvalidAccessKeyError::DepositWithFunctionCall,
             )
             .into())
+        );
+    }
+
+    /// Build a delegate action that triggers both DepositWithFunctionCall
+    /// (deposit > 0) and ReceiverMismatch (receiver differs from the function
+    /// call permission).
+    fn deposit_with_function_call_and_receiver_mismatch(
+        protocol_version: ProtocolVersion,
+    ) -> ActionResult {
+        let (_, signed_delegate_action) = create_delegate_action_receipt();
+        let sender_id = signed_delegate_action.delegate_action.sender_id.clone();
+        let sender_pub_key = signed_delegate_action.delegate_action.public_key.clone();
+
+        let initial_nonce: u64 = 19_000_000;
+        let access_key = AccessKey {
+            nonce: initial_nonce,
+            permission: AccessKeyPermission::FunctionCall(FunctionCallPermission {
+                allowance: None,
+                // Use a different receiver than the delegate action to trigger
+                // ReceiverMismatch after DepositWithFunctionCall.
+                receiver_id: "other.test.near".to_string(),
+                method_names: Vec::new(),
+            }),
+        };
+
+        let mut apply_state =
+            create_apply_state(signed_delegate_action.delegate_action.max_block_height);
+        apply_state.current_protocol_version = protocol_version;
+        let mut state_update = setup_account(&sender_id, &sender_pub_key, &access_key);
+
+        let mut delegate_action = signed_delegate_action.delegate_action;
+        delegate_action.nonce = initial_nonce + 1;
+        delegate_action.actions = vec![non_delegate_action(Action::function_call_with_deposit(
+            "any_method",
+            Vec::new(),
+            Gas::from_gas(300),
+            Balance::from_yoctonear(1),
+        ))];
+
+        let mut result = ActionResult::default();
+        validate_delegate_action_key(
+            &mut state_update,
+            &apply_state,
+            (&delegate_action).into(),
+            &mut result,
+        )
+        .expect("validate_delegate_action_key must not return a RuntimeError");
+
+        result
+    }
+
+    #[test]
+    fn test_delegate_deposit_with_function_call_reports_deposit_error() {
+        let result = deposit_with_function_call_and_receiver_mismatch(PROTOCOL_VERSION);
+
+        assert_eq!(
+            result.result,
+            Err(ActionErrorKind::DelegateActionAccessKeyError(
+                InvalidAccessKeyError::DepositWithFunctionCall,
+            )
+            .into()),
         );
     }
 
@@ -1859,13 +1882,11 @@ mod tests {
         };
 
         let mut delegate_action = signed_delegate_action.delegate_action;
-        delegate_action.actions =
-            vec![non_delegate_action(Action::FunctionCall(Box::new(FunctionCallAction {
-                args: Vec::new(),
-                deposit: Balance::ZERO,
-                gas: Gas::from_gas(300),
-                method_name: "test_method".parse().unwrap(),
-            })))];
+        delegate_action.actions = vec![non_delegate_action(Action::function_call(
+            "test_method",
+            Vec::new(),
+            Gas::from_gas(300),
+        ))];
 
         let result = test_delegate_action_key_permissions(&access_key, &delegate_action);
 
@@ -1894,13 +1915,11 @@ mod tests {
         };
 
         let mut delegate_action = signed_delegate_action.delegate_action;
-        delegate_action.actions =
-            vec![non_delegate_action(Action::FunctionCall(Box::new(FunctionCallAction {
-                args: Vec::new(),
-                deposit: Balance::ZERO,
-                gas: Gas::from_gas(300),
-                method_name: "test_method".parse().unwrap(),
-            })))];
+        delegate_action.actions = vec![non_delegate_action(Action::function_call(
+            "test_method",
+            Vec::new(),
+            Gas::from_gas(300),
+        ))];
 
         let result = test_delegate_action_key_permissions(&access_key, &delegate_action);
 
@@ -1913,5 +1932,677 @@ mod tests {
             )
             .into())
         );
+    }
+
+    #[test]
+    fn test_delegate_action_gas_key_function_call_rejected() {
+        let (_, signed_delegate_action) = create_delegate_action_receipt();
+        let access_key = AccessKey::gas_key_function_call(
+            TEST_GAS_KEY_NUM_NONCES,
+            FunctionCallPermission {
+                allowance: None,
+                receiver_id: signed_delegate_action.delegate_action.receiver_id.to_string(),
+                method_names: vec!["test_method".parse().unwrap()],
+            },
+        );
+
+        let mut delegate_action = signed_delegate_action.delegate_action;
+        delegate_action.actions = vec![non_delegate_action(Action::function_call(
+            "test_method",
+            Vec::new(),
+            Gas::from_gas(300),
+        ))];
+        let result = test_delegate_action_key_permissions(&access_key, &delegate_action);
+        assert_eq!(
+            result.result,
+            Err(ActionErrorKind::DelegateActionAccessKeyError(
+                InvalidAccessKeyError::DelegateActionRequiresNonGasKey,
+            )
+            .into())
+        );
+    }
+
+    #[test]
+    fn test_delegate_action_gas_key_full_access_rejected() {
+        let (_, signed_delegate_action) = create_delegate_action_receipt();
+        let access_key = AccessKey::gas_key_full_access(TEST_GAS_KEY_NUM_NONCES);
+
+        let mut delegate_action = signed_delegate_action.delegate_action;
+        delegate_action.actions =
+            vec![non_delegate_action(Action::CreateAccount(CreateAccountAction {}))];
+        let result = test_delegate_action_key_permissions(&access_key, &delegate_action);
+        assert_eq!(
+            result.result,
+            Err(ActionErrorKind::DelegateActionAccessKeyError(
+                InvalidAccessKeyError::DelegateActionRequiresNonGasKey,
+            )
+            .into())
+        );
+    }
+
+    // Validates a delegate action with a gas key nonce index, returning the
+    // result and the state so the test can inspect the gas key nonce.
+    fn validate_gas_key_delegate(
+        access_key: &AccessKey,
+        delegate_action: &DelegateAction,
+        nonce_index: NonceIndex,
+    ) -> (ActionResult, TrieUpdate) {
+        let sender_id = delegate_action.sender_id.clone();
+        let sender_pub_key = delegate_action.public_key.clone();
+        let apply_state = create_apply_state(delegate_action.max_block_height);
+        let mut state_update = setup_account(&sender_id, &sender_pub_key, access_key);
+
+        // Real gas keys seed every nonce row at creation; mirror that so
+        // validation reads an existing row rather than treating it as missing.
+        // Seed below the action's nonce so the action remains valid.
+        if let Some(gas_key_info) = access_key.gas_key_info() {
+            for index in 0..gas_key_info.num_nonces {
+                set_gas_key_nonce(
+                    &mut state_update,
+                    sender_id.clone(),
+                    sender_pub_key.clone(),
+                    index,
+                    delegate_action.nonce - 1,
+                );
+            }
+        }
+
+        let delegate_action_v2 = DelegateActionV2 {
+            sender_id,
+            receiver_id: delegate_action.receiver_id.clone(),
+            actions: delegate_action.actions.clone(),
+            nonce: TransactionNonce::from_nonce_and_index(delegate_action.nonce, nonce_index),
+            max_block_height: delegate_action.max_block_height,
+            public_key: sender_pub_key,
+        };
+        let mut result = ActionResult::default();
+        validate_delegate_action_key(
+            &mut state_update,
+            &apply_state,
+            (&delegate_action_v2).into(),
+            &mut result,
+        )
+        .expect("Expect ok");
+        (result, state_update)
+    }
+
+    #[test]
+    fn test_gas_key_delegate_action_full_access_advances_nonce() {
+        let (_, signed_delegate_action) = create_delegate_action_receipt();
+        let access_key = AccessKey::gas_key_full_access(TEST_GAS_KEY_NUM_NONCES);
+        let delegate_action = signed_delegate_action.delegate_action;
+        let nonce_index = 0;
+
+        let (result, state_update) =
+            validate_gas_key_delegate(&access_key, &delegate_action, nonce_index);
+        assert!(result.result.is_ok(), "result error: {:?}", result.result);
+
+        let stored = get_gas_key_nonce(
+            &state_update,
+            &delegate_action.sender_id,
+            &delegate_action.public_key,
+            nonce_index,
+        )
+        .unwrap();
+        assert_eq!(stored, Some(delegate_action.nonce));
+    }
+
+    #[test]
+    fn test_gas_key_delegate_action_requires_gas_key() {
+        let (_, signed_delegate_action) = create_delegate_action_receipt();
+        let access_key = AccessKey::full_access();
+        let delegate_action = signed_delegate_action.delegate_action;
+        let nonce_index = 0;
+
+        let (result, _) = validate_gas_key_delegate(&access_key, &delegate_action, nonce_index);
+        assert_eq!(
+            result.result,
+            Err(ActionErrorKind::DelegateActionAccessKeyError(
+                InvalidAccessKeyError::DelegateActionRequiresGasKey,
+            )
+            .into())
+        );
+    }
+
+    #[test]
+    fn test_gas_key_delegate_action_invalid_nonce_index() {
+        let (_, signed_delegate_action) = create_delegate_action_receipt();
+        let access_key = AccessKey::gas_key_full_access(TEST_GAS_KEY_NUM_NONCES);
+        let delegate_action = signed_delegate_action.delegate_action;
+        let nonce_index = TEST_GAS_KEY_NUM_NONCES; // invalid
+
+        let (result, _) = validate_gas_key_delegate(&access_key, &delegate_action, nonce_index);
+        assert_eq!(
+            result.result,
+            Err(ActionErrorKind::DelegateActionInvalidNonceIndex {
+                nonce_index,
+                num_nonces: TEST_GAS_KEY_NUM_NONCES,
+            }
+            .into())
+        );
+    }
+
+    // A gas key delegate action with `GasKeyFunctionCall` permission runs the
+    // same function call restrictions as a regular function call access key.
+    fn gas_key_function_call_delegate_result(
+        permission: FunctionCallPermission,
+        actions: Vec<NonDelegateAction>,
+    ) -> ActionResult {
+        let (_, signed_delegate_action) = create_delegate_action_receipt();
+        let access_key = AccessKey::gas_key_function_call(TEST_GAS_KEY_NUM_NONCES, permission);
+        let mut delegate_action = signed_delegate_action.delegate_action;
+        delegate_action.actions = actions;
+        let nonce_index = 0;
+        validate_gas_key_delegate(&access_key, &delegate_action, nonce_index).0
+    }
+
+    fn function_call_action(method_name: &str, deposit: Balance) -> NonDelegateAction {
+        non_delegate_action(Action::function_call_with_deposit(
+            method_name,
+            Vec::new(),
+            Gas::from_gas(300),
+            deposit,
+        ))
+    }
+
+    fn function_call_permission(
+        receiver_id: &str,
+        method_names: Vec<String>,
+    ) -> FunctionCallPermission {
+        FunctionCallPermission {
+            allowance: None,
+            receiver_id: receiver_id.to_string(),
+            method_names,
+        }
+    }
+
+    #[test]
+    fn test_gas_key_delegate_function_call_ok() {
+        let result = gas_key_function_call_delegate_result(
+            function_call_permission("token.test.near", vec!["test_method".to_string()]),
+            vec![function_call_action("test_method", Balance::ZERO)],
+        );
+        assert!(result.result.is_ok(), "result error: {:?}", result.result);
+    }
+
+    #[test]
+    fn test_gas_key_delegate_function_call_incorrect_action() {
+        let result = gas_key_function_call_delegate_result(
+            function_call_permission("token.test.near", vec!["test_method".to_string()]),
+            vec![non_delegate_action(Action::CreateAccount(CreateAccountAction {}))],
+        );
+        assert_eq!(
+            result.result,
+            Err(ActionErrorKind::DelegateActionAccessKeyError(
+                InvalidAccessKeyError::RequiresFullAccess,
+            )
+            .into())
+        );
+    }
+
+    #[test]
+    fn test_gas_key_delegate_function_call_actions_number() {
+        let result = gas_key_function_call_delegate_result(
+            function_call_permission("token.test.near", vec!["test_method".to_string()]),
+            vec![
+                function_call_action("test_method", Balance::ZERO),
+                function_call_action("test_method", Balance::ZERO),
+            ],
+        );
+        assert_eq!(
+            result.result,
+            Err(ActionErrorKind::DelegateActionAccessKeyError(
+                InvalidAccessKeyError::RequiresFullAccess,
+            )
+            .into())
+        );
+    }
+
+    #[test]
+    fn test_gas_key_delegate_function_call_deposit() {
+        let result = gas_key_function_call_delegate_result(
+            function_call_permission("token.test.near", Vec::new()),
+            vec![function_call_action("test_method", Balance::from_yoctonear(1))],
+        );
+        assert_eq!(
+            result.result,
+            Err(ActionErrorKind::DelegateActionAccessKeyError(
+                InvalidAccessKeyError::DepositWithFunctionCall,
+            )
+            .into())
+        );
+    }
+
+    #[test]
+    fn test_gas_key_delegate_function_call_receiver_id() {
+        let result = gas_key_function_call_delegate_result(
+            function_call_permission("another.near", Vec::new()),
+            vec![function_call_action("test_method", Balance::ZERO)],
+        );
+        assert_eq!(
+            result.result,
+            Err(ActionErrorKind::DelegateActionAccessKeyError(
+                InvalidAccessKeyError::ReceiverMismatch {
+                    tx_receiver: "token.test.near".parse().unwrap(),
+                    ak_receiver: "another.near".parse().unwrap(),
+                },
+            )
+            .into())
+        );
+    }
+
+    #[test]
+    fn test_gas_key_delegate_function_call_method() {
+        let result = gas_key_function_call_delegate_result(
+            function_call_permission("token.test.near", vec!["another_method".to_string()]),
+            vec![function_call_action("test_method", Balance::ZERO)],
+        );
+        assert_eq!(
+            result.result,
+            Err(ActionErrorKind::DelegateActionAccessKeyError(
+                InvalidAccessKeyError::MethodNameMismatch {
+                    method_name: "test_method".parse().unwrap(),
+                },
+            )
+            .into())
+        );
+    }
+
+    fn account_id() -> AccountId {
+        // cspell:disable-next-line
+        "0u4bwt6zbknvvcyzmfnfhitcfzatxtthkbzdcm4zwezyf7zwe6pnc4c".parse().unwrap()
+    }
+
+    fn public_key() -> PublicKey {
+        PublicKey::empty(KeyType::ED25519)
+    }
+
+    fn signed_delegate_action() -> SignedDelegateAction {
+        SignedDelegateAction {
+            delegate_action: DelegateAction {
+                sender_id: account_id(),
+                receiver_id: account_id(),
+                actions: vec![
+                    NonDelegateAction::try_from(Action::Transfer(TransferAction {
+                        deposit: Balance::from_yoctonear(1),
+                    }))
+                    .unwrap(),
+                ],
+                nonce: 1,
+                max_block_height: 1000,
+                public_key: public_key(),
+            },
+            signature: Signature::empty(KeyType::ED25519),
+        }
+    }
+
+    /// Every action that needs a set-up account, i.e. the arm of
+    /// `check_account_existence` that rejects a missing one.
+    fn actions_requiring_an_account() -> Vec<Action> {
+        vec![
+            Action::DeployContract(DeployContractAction { code: vec![] }),
+            Action::function_call("foo", vec![], Gas::from_teragas(1)),
+            Action::Stake(Box::new(StakeAction {
+                stake: Balance::from_yoctonear(1),
+                public_key: public_key(),
+            })),
+            Action::AddKey(Box::new(AddKeyAction {
+                public_key: public_key(),
+                access_key: AccessKey::full_access(),
+            })),
+            Action::DeleteKey(Box::new(DeleteKeyAction { public_key: public_key() })),
+            Action::DeleteAccount(DeleteAccountAction {
+                beneficiary_id: "bob.near".parse().unwrap(),
+            }),
+            Action::DeployGlobalContract(DeployGlobalContractAction {
+                code: vec![].into(),
+                deploy_mode: GlobalContractDeployMode::CodeHash,
+            }),
+            Action::UseGlobalContract(Box::new(UseGlobalContractAction {
+                contract_identifier: GlobalContractIdentifier::CodeHash(CryptoHash::default()),
+            })),
+            Action::TransferToGasKey(Box::new(TransferToGasKeyAction {
+                public_key: public_key(),
+                deposit: Balance::from_yoctonear(1),
+            })),
+            Action::WithdrawFromGasKey(Box::new(WithdrawFromGasKeyAction {
+                public_key: public_key(),
+                amount: Balance::from_yoctonear(1),
+            })),
+            // Meta-transactions: a delegate whose sender is an uninitialized
+            // account is stopped here, before `validate_delegate_action_key`
+            // would look for a key it does not have. Gasless self-init through a
+            // delegate is an explicit non-goal, so this pins it shut.
+            Action::Delegate(Box::new(signed_delegate_action())),
+            Action::DelegateV2(Box::new(VersionedSignedDelegateAction {
+                delegate_action: VersionedDelegateActionPayload::V2(DelegateActionV2 {
+                    sender_id: account_id(),
+                    receiver_id: account_id(),
+                    actions: vec![],
+                    nonce: TransactionNonce::from_nonce(1),
+                    max_block_height: 1000,
+                    public_key: public_key(),
+                }),
+                signature: Signature::empty(KeyType::ED25519),
+            })),
+        ]
+    }
+
+    /// An uninitialized account has no access keys, code or data, so for
+    /// anything but its own state init and a transfer it is as good as absent.
+    #[test]
+    fn uninitialized_account_rejects_actions_needing_state() {
+        let account_id = account_id();
+        let config = RuntimeConfig::test();
+        let uninitialized =
+            Some(Account::new_uninitialized(Balance::from_near(1), 100, TEST_BOOTSTRAP_NONCE));
+        let expected: Result<(), ActionError> =
+            Err(ActionErrorKind::AccountNotInitialized { account_id: account_id.clone() }.into());
+
+        for action in actions_requiring_an_account() {
+            assert_eq!(
+                check_account_existence(
+                    &action,
+                    &uninitialized,
+                    &account_id,
+                    &config,
+                    TEST_RECEIPT_SHAPE
+                ),
+                expected,
+                "expected rejection for {action:?}",
+            );
+        }
+    }
+
+    /// The same actions are fine once the state is installed. Guards against the
+    /// check rejecting more than the uninitialized case.
+    #[test]
+    fn initialized_account_accepts_actions_needing_state() {
+        let account_id = account_id();
+        let config = RuntimeConfig::test();
+        let initialized =
+            Some(Account::new(Balance::from_near(1), Balance::ZERO, AccountContract::None, 100));
+
+        for action in actions_requiring_an_account() {
+            assert_eq!(
+                check_account_existence(
+                    &action,
+                    &initialized,
+                    &account_id,
+                    &config,
+                    TEST_RECEIPT_SHAPE
+                ),
+                Ok(()),
+                "expected acceptance for {action:?}",
+            );
+        }
+    }
+
+    /// A missing account still reports `AccountDoesNotExist`, so the new variant
+    /// does not swallow the pre-existing case.
+    #[test]
+    fn missing_account_still_reports_does_not_exist() {
+        let account_id = account_id();
+        let config = RuntimeConfig::test();
+
+        for action in actions_requiring_an_account() {
+            assert_eq!(
+                check_account_existence(&action, &None, &account_id, &config, TEST_RECEIPT_SHAPE),
+                Err(ActionErrorKind::AccountDoesNotExist { account_id: account_id.clone() }.into()),
+                "expected AccountDoesNotExist for {action:?}",
+            );
+        }
+    }
+
+    /// The actions an uninitialized account must still accept: the state init that
+    /// sets it up, and a transfer that funds it further. A deterministic state init
+    /// passes the check too, but its receiver is pinned to a `0s` id, so it cannot
+    /// reach an uninitialized account.
+    #[test]
+    fn uninitialized_account_accepts_state_init_and_transfer() {
+        let account_id = account_id();
+        let config = RuntimeConfig::test();
+        let uninitialized =
+            Some(Account::new_uninitialized(Balance::from_near(1), 100, TEST_BOOTSTRAP_NONCE));
+
+        let state_init = Action::UniversalStateInit(Box::new(UniversalStateInitAction {
+            state_init: RawStateInit(vec![]),
+            deposit: Balance::ZERO,
+        }));
+        let transfer = Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(1) });
+
+        for action in [state_init, transfer] {
+            assert_eq!(
+                check_account_existence(
+                    &action,
+                    &uninitialized,
+                    &account_id,
+                    &config,
+                    TEST_RECEIPT_SHAPE
+                ),
+                Ok(()),
+                "expected acceptance for {action:?}",
+            );
+        }
+
+        // Creating it again is still the pre-existing "already exists", not the new error.
+        assert_eq!(
+            check_account_existence(
+                &Action::CreateAccount(CreateAccountAction {}),
+                &uninitialized,
+                &account_id,
+                &config,
+                TEST_RECEIPT_SHAPE,
+            ),
+            Err(ActionErrorKind::AccountAlreadyExists { account_id }.into())
+        );
+    }
+
+    /// Applies a universal state init carrying `deposit` to an initialized account that lacks
+    /// balance for its storage staking, under `protocol_version`.
+    fn apply_repeated_universal_state_init(
+        protocol_version: ProtocolVersion,
+        receipt: &Receipt,
+        deposit: Balance,
+    ) -> (Account, ActionResult) {
+        let mut apply_state = create_apply_state(1);
+        apply_state.current_protocol_version = protocol_version;
+        let tries = TestTriesBuilder::new().build();
+        let mut state_update =
+            tries.new_trie_update(ShardUId::single_shard(), CryptoHash::default());
+        let balance = Balance::from_yoctonear(1);
+        let mut account =
+            Some(Account::new(balance, Balance::ZERO, AccountContract::None, 1_000_000));
+        let missing =
+            match check_storage_stake(account.as_ref().unwrap(), balance, &apply_state.config) {
+                Err(StorageStakingError::LackBalanceForStorageStaking(missing)) => missing,
+                _ => panic!("the account must lack balance for storage staking"),
+            };
+        assert!(missing > deposit, "the deposit must not cover the missing storage stake");
+        let action = UniversalStateInitAction { state_init: RawStateInit(vec![]), deposit };
+        let mut result = ActionResult::default();
+
+        action_universal_state_init(
+            &mut state_update,
+            &apply_state,
+            &mut account,
+            &account_id(),
+            receipt,
+            &action,
+            &mut result,
+        )
+        .unwrap();
+        (account.unwrap(), result)
+    }
+
+    /// A state init on an already initialized account refunds the whole deposit,
+    /// even when the account lacks balance for its storage staking. The deposit
+    /// only covers storage staking for the action that initializes the account.
+    #[test]
+    fn repeated_universal_state_init_refunds_whole_deposit() {
+        let receipt = Receipt::new_balance_refund(
+            &"refund.near".parse().unwrap(),
+            Balance::ZERO,
+            PROTOCOL_VERSION,
+        );
+        let deposit = Balance::from_near(1);
+        let protocol_version =
+            ProtocolFeature::RefundRepeatedUniversalStateInitDeposit.protocol_version();
+        let (account, result) =
+            apply_repeated_universal_state_init(protocol_version, &receipt, deposit);
+
+        assert!(result.result.is_ok());
+        assert_eq!(
+            account.amount(),
+            Balance::from_yoctonear(1),
+            "the account must not be topped up"
+        );
+        assert_eq!(
+            result.new_receipts,
+            vec![Receipt::new_balance_refund(
+                receipt.balance_refund_receiver(),
+                deposit,
+                protocol_version
+            )]
+        );
+    }
+
+    /// Before the refund feature, the deposit of a repeated state init still settles the
+    /// storage stake, so a deposit short of the missing stake fails the action.
+    #[test]
+    fn repeated_universal_state_init_settles_storage_before_refund_feature() {
+        let receipt = Receipt::new_balance_refund(
+            &"refund.near".parse().unwrap(),
+            Balance::ZERO,
+            PROTOCOL_VERSION,
+        );
+        let (account, result) = apply_repeated_universal_state_init(
+            ProtocolFeature::RefundRepeatedUniversalStateInitDeposit.protocol_version() - 1,
+            &receipt,
+            Balance::from_near(1),
+        );
+
+        assert!(matches!(
+            result.result,
+            Err(ActionError { kind: ActionErrorKind::LackBalanceForState { .. }, .. })
+        ));
+        assert_eq!(account.amount(), Balance::from_yoctonear(1));
+        assert!(result.new_receipts.is_empty());
+    }
+
+    fn config_with(universal_accounts: bool) -> RuntimeConfig {
+        let mut config = RuntimeConfig::test();
+        let wasm_config = Arc::make_mut(&mut config.wasm_config);
+        wasm_config.universal_accounts = universal_accounts;
+        config
+    }
+
+    /// `get_account_type` decides which rules an id is judged by, so every kind
+    /// and every flag that gates one is pinned here. Reading as `NamedAccount`
+    /// while the flag is off is the whole point: it is what stops a kind from
+    /// coming into being before the protocol version that introduces it.
+    #[test]
+    fn test_get_account_type_follows_the_config_flags() {
+        let named: AccountId = "alice.near".parse().unwrap();
+        let near_implicit: AccountId = "ab".repeat(32).parse().unwrap();
+        let eth: AccountId = format!("0x{}", "ab".repeat(20)).parse().unwrap();
+        let deterministic: AccountId = format!("0s{}", "ab".repeat(20)).parse().unwrap();
+        let universal = encode_universal_account_id(&[0x33; 32]);
+
+        let cases = [
+            (&named, false, AccountType::NamedAccount),
+            (&named, true, AccountType::NamedAccount),
+            // These kinds are enabled in every supported protocol version and have
+            // no flag of their own.
+            (&near_implicit, false, AccountType::NearImplicitAccount),
+            (&near_implicit, true, AccountType::NearImplicitAccount),
+            (&eth, false, AccountType::EthImplicitAccount),
+            (&eth, true, AccountType::EthImplicitAccount),
+            (&deterministic, false, AccountType::NearDeterministicAccount),
+            (&deterministic, true, AccountType::NearDeterministicAccount),
+            (&universal, true, AccountType::UniversalAccount),
+            (&universal, false, AccountType::NamedAccount),
+        ];
+
+        for (account_id, universal_accounts, expected) in cases {
+            let config = config_with(universal_accounts);
+            assert_eq!(
+                get_account_type(account_id, &config),
+                expected,
+                "{account_id} with universal_accounts={universal_accounts}"
+            );
+        }
+    }
+
+    /// The transfer arm has to judge a `0u` id by the config-aware type, not the
+    /// raw one: with the flag off the id reads as a named account and a transfer
+    /// creates nothing. Reading it raw would instead admit the transfer and hand
+    /// it to `action_implicit_account_creation_transfer`, whose `must be implicit`
+    /// panic is unreachable only because of this check.
+    #[test]
+    fn transfer_to_missing_universal_account_follows_the_flag() {
+        let account_id = encode_universal_account_id(&[0x33; 32]);
+        let transfer = Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(1) });
+        let alone = ReceiptShape { is_refund: false, is_the_only_action: true };
+
+        assert_eq!(
+            check_account_existence(&transfer, &None, &account_id, &config_with(false), alone),
+            Err(ActionErrorKind::AccountDoesNotExist { account_id: account_id.clone() }.into())
+        );
+        assert_eq!(
+            check_account_existence(&transfer, &None, &account_id, &config_with(true), alone),
+            Ok(())
+        );
+    }
+
+    /// Every path through `implicit_creation_allowed`: a refund creates nothing
+    /// whatever it is addressed to, a named id is never created by a transfer,
+    /// the three older implicit kinds need the transfer to be the whole receipt,
+    /// and a `0u` id is the one exception to that.
+    #[test]
+    fn test_implicit_creation_allowed() {
+        const ALL: [AccountType; 5] = [
+            AccountType::NamedAccount,
+            AccountType::NearImplicitAccount,
+            AccountType::EthImplicitAccount,
+            AccountType::NearDeterministicAccount,
+            AccountType::UniversalAccount,
+        ];
+        let alone = ReceiptShape { is_refund: false, is_the_only_action: true };
+        let batched = ReceiptShape { is_refund: false, is_the_only_action: false };
+        let refund = ReceiptShape { is_refund: true, is_the_only_action: true };
+
+        // Refunds are free, and account deletion with a beneficiary makes one, so
+        // no kind may be created by one however lonely the transfer is.
+        for account_type in ALL {
+            assert!(
+                !implicit_creation_allowed(account_type, refund),
+                "{account_type:?} must not be created by a refund"
+            );
+        }
+
+        // A name has to be claimed by whoever is entitled to it.
+        assert!(!implicit_creation_allowed(AccountType::NamedAccount, alone));
+        assert!(!implicit_creation_allowed(AccountType::NamedAccount, batched));
+
+        // These are usable the moment they exist, so a batch could take one over.
+        for account_type in [
+            AccountType::NearImplicitAccount,
+            AccountType::EthImplicitAccount,
+            AccountType::NearDeterministicAccount,
+        ] {
+            assert!(
+                implicit_creation_allowed(account_type, alone),
+                "{account_type:?} must be created by a transfer of its own"
+            );
+            assert!(
+                !implicit_creation_allowed(account_type, batched),
+                "{account_type:?} must not be created by a batched transfer"
+            );
+        }
+
+        // A `0u` id commits to its own state init, so a batch cannot take it over.
+        assert!(implicit_creation_allowed(AccountType::UniversalAccount, alone));
+        assert!(implicit_creation_allowed(AccountType::UniversalAccount, batched));
     }
 }

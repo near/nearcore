@@ -1,15 +1,18 @@
 use super::config::{AccountCreationConfig, RuntimeConfig};
-use crate::config::{BandwidthSchedulerConfig, CongestionControlConfig, WitnessConfig};
+use crate::config::{
+    BandwidthSchedulerConfig, CongestionControlConfig, ExternalCallsConfig, WitnessConfig,
+};
 use crate::cost::{
-    ActionCosts, ExtCostsConfig, Fee, ParameterCost, RuntimeFeesConfig, StorageUsageConfig,
+    ActionCosts, ExtCostsConfig, Fee, ParameterCost, RuntimeFeesConfig, SignatureKind,
+    StorageUsageConfig,
 };
 use crate::parameter::{FeeParameter, Parameter};
-use crate::vm::VMKind;
-use crate::vm::{Config, StorageGetMode};
+use crate::vm::{Config, VMKind};
 use near_primitives_core::account::id::ParseAccountError;
-use near_primitives_core::types::{AccountId, Balance, Gas, ShardId};
+use near_primitives_core::types::{AccountId, Balance, Compute, Gas, ShardId};
 use num_rational::Rational32;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 /// Represents values supported by parameter config.
@@ -19,13 +22,43 @@ pub(crate) enum ParameterValue {
     U64(u64),
     Rational { numerator: i32, denominator: i32 },
     ParameterCost { gas: u64, compute: u64 },
-    Fee { send_sir: Gas, send_not_sir: Gas, execution: Gas },
+    Fee { send_sir: FeeComponent, send_not_sir: FeeComponent, execution: FeeComponent },
     // Can be used to store either a string or u128. Ideally, we would use a dedicated enum member
     // for u128, but this is currently impossible to express in YAML (see
     // `canonicalize_yaml_string`).
     String(String),
     Flag(bool),
     Vec(Vec<ParameterValue>),
+}
+
+/// A single component of a `Fee` (send_sir, send_not_sir, exec), specified as
+/// either a plain gas value or as separate gas and compute costs.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum FeeComponent {
+    Gas(Gas),
+    GasAndCompute { gas: Gas, compute: Compute },
+}
+
+impl FeeComponent {
+    pub fn gas(&self) -> Gas {
+        match self {
+            FeeComponent::Gas(gas) => *gas,
+            FeeComponent::GasAndCompute { gas, .. } => *gas,
+        }
+    }
+
+    pub fn compute(&self) -> Compute {
+        match self {
+            // if not specified separately, compute = gas
+            FeeComponent::Gas(gas) => Compute::from(gas.as_gas()),
+            FeeComponent::GasAndCompute { compute, .. } => *compute,
+        }
+    }
+
+    pub fn cost(&self) -> ParameterCost {
+        ParameterCost::new(self.gas(), self.compute())
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -68,7 +101,20 @@ macro_rules! implement_conversion_to {
     }
 }
 
-implement_conversion_to!(u64, u32, u16, u8, i64, i32, i16, i8, usize, isize);
+implement_conversion_to!(u32, u16, u8, i64, i32, i16, i8, usize, isize);
+
+// Not part of `implement_conversion_to!`: its `TryFromInt` branch is unreachable
+// for `u64`, because the conversion from `u64` to `u64` cannot fail.
+impl TryFrom<&ParameterValue> for u64 {
+    type Error = ValueConversionError;
+
+    fn try_from(value: &ParameterValue) -> Result<Self, Self::Error> {
+        match value {
+            ParameterValue::U64(v) => Ok(*v),
+            _ => Err(ValueConversionError::ParseType(std::any::type_name::<u64>(), value.clone())),
+        }
+    }
+}
 
 impl TryFrom<&ParameterValue> for u128 {
     type Error = ValueConversionError;
@@ -168,7 +214,7 @@ impl TryFrom<&ParameterValue> for Fee {
     fn try_from(value: &ParameterValue) -> Result<Self, Self::Error> {
         match value {
             &ParameterValue::Fee { send_sir, send_not_sir, execution } => {
-                Ok(Fee { send_sir, send_not_sir, execution })
+                Ok(Fee { send_sir: send_sir, send_not_sir: send_not_sir, execution: execution })
             }
             _ => Err(ValueConversionError::ParseType(std::any::type_name::<Fee>(), value.clone())),
         }
@@ -238,37 +284,70 @@ where
     }
 }
 
-fn format_number(mut n: u64) -> String {
-    let mut parts = Vec::new();
-    while n >= 1000 {
-        parts.push(format!("{:03?}", n % 1000));
-        n /= 1000;
+struct FormattedNumber(u64);
+
+impl fmt::Display for FormattedNumber {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut n = self.0;
+        let mut parts = Vec::new();
+        while n >= 1000 {
+            parts.push(format!("{:03}", n % 1000));
+            n /= 1000;
+        }
+        parts.push(n.to_string());
+        parts.reverse();
+        f.pad(&parts.join("_"))
     }
-    parts.push(n.to_string());
-    parts.reverse();
-    parts.join("_")
+}
+
+struct FormattedGasComputePair {
+    gas: u64,
+    compute: u64,
+}
+
+impl fmt::Display for FormattedGasComputePair {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "{:>20}, compute: {:>20}",
+            FormattedNumber(self.gas),
+            FormattedNumber(self.compute)
+        )
+    }
+}
+
+struct FormattedFeeComponent(FeeComponent);
+
+impl fmt::Display for FormattedFeeComponent {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.0 {
+            FeeComponent::Gas(gas) => write!(f, "{:>20}", FormattedNumber(gas.as_gas())),
+            FeeComponent::GasAndCompute { gas, compute } => {
+                write!(f, "{}", FormattedGasComputePair { gas: gas.as_gas(), compute })
+            }
+        }
+    }
 }
 
 impl core::fmt::Display for ParameterValue {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         match self {
-            ParameterValue::U64(v) => write!(f, "{:>20}", format_number(*v)),
+            ParameterValue::U64(v) => write!(f, "{:>20}", FormattedNumber(*v)),
             ParameterValue::Rational { numerator, denominator } => {
                 write!(f, "{numerator} / {denominator}")
             }
             ParameterValue::ParameterCost { gas, compute } => {
-                write!(f, "{:>20}, compute: {:>20}", format_number(*gas), format_number(*compute))
+                write!(f, "{}", FormattedGasComputePair { gas: *gas, compute: *compute })
             }
             ParameterValue::Fee { send_sir, send_not_sir, execution } => {
                 write!(
                     f,
-                    r#"
-- send_sir:     {:>20}
-- send_not_sir: {:>20}
-- execution:    {:>20}"#,
-                    format_number((*send_sir).as_gas()),
-                    format_number((*send_not_sir).as_gas()),
-                    format_number((*execution).as_gas())
+                    "\n- send_sir:     {}\
+                    \n- send_not_sir: {}\
+                    \n- execution:    {}",
+                    FormattedFeeComponent(*send_sir),
+                    FormattedFeeComponent(*send_not_sir),
+                    FormattedFeeComponent(*execution),
                 )
             }
             ParameterValue::String(v) => write!(f, "{v}"),
@@ -308,13 +387,13 @@ pub(crate) enum InvalidConfigError {
     #[error("could not parse YAML that defines the structure of the config")]
     InvalidYaml(#[source] serde_yaml::Error),
     #[error("config diff expected to contain old value `{1:?}` for parameter `{0}`")]
-    OldValueExists(Parameter, ParameterValue),
+    OldValueExists(Parameter, Box<ParameterValue>),
     #[error(
         "unexpected old value `{1:?}` for parameter `{0}` in config diff, previous version does not have such a value"
     )]
-    NoOldValueExists(Parameter, ParameterValue),
+    NoOldValueExists(Parameter, Box<ParameterValue>),
     #[error("expected old value `{1:?}` but found `{2:?}` for parameter `{0}` in config diff")]
-    WrongOldValue(Parameter, ParameterValue, ParameterValue),
+    WrongOldValue(Parameter, Box<ParameterValue>, Box<ParameterValue>),
     #[error("expected a value for `{0}` but found none")]
     MissingParameter(Parameter),
     #[error("failed to convert a value for `{1}`")]
@@ -362,6 +441,19 @@ impl TryFrom<&ParameterTable> for RuntimeConfig {
                     global_contract_storage_amount_per_byte: params
                         .get(Parameter::GlobalContractStorageAmountPerByte)?,
                 },
+                deploy_global_contract_execution_base: params
+                    .get(Parameter::DeployGlobalContractExecutionBase)?,
+                deploy_global_contract_execution_per_byte: params
+                    .get(Parameter::DeployGlobalContractExecutionPerByte)?,
+                signature_verification_costs: enum_map::enum_map! {
+                    // Extra verification cost relative to the classical
+                    // schemes, whose base verification cost is already part of
+                    // `action_receipt_creation`. They stay 0 for backwards
+                    // compatibility; only ML-DSA-65 carries a charge. Adding a
+                    // new `SignatureKind` variant forces a decision here.
+                    SignatureKind::Ed25519 | SignatureKind::Secp256k1 => ParameterCost::ZERO,
+                    SignatureKind::MlDsa65 => params.get(Parameter::MlDsa65VerificationCost)?,
+                },
             }),
             wasm_config: Arc::new(Config {
                 ext_costs: ExtCostsConfig {
@@ -374,18 +466,18 @@ impl TryFrom<&ParameterTable> for RuntimeConfig {
                 regular_op_cost: params.get(Parameter::WasmRegularOpCost)?,
                 linear_op_base_cost: params.get(Parameter::WasmLinearOpBaseCost)?,
                 linear_op_unit_cost: params.get(Parameter::WasmLinearOpUnitCost)?,
-                discard_custom_sections: params.get(Parameter::DiscardCustomSections)?,
-                reftypes_bulk_memory: params.get(Parameter::ReftypesBulkMemory)?,
                 limit_config: serde_yaml::from_value(params.yaml_map(Parameter::vm_limits()))
                     .map_err(InvalidConfigError::InvalidYaml)?,
                 fix_contract_loading_cost: params.get(Parameter::FixContractLoadingCost)?,
-                storage_get_mode: match params.get(Parameter::FlatStorageReads)? {
-                    true => StorageGetMode::FlatStorage,
-                    false => StorageGetMode::Trie,
-                },
-                eth_implicit_accounts: params.get(Parameter::EthImplicitAccounts)?,
-                global_contract_host_fns: params.get(Parameter::GlobalContractHostFns)?,
-                deterministic_account_ids: params.get(Parameter::DeterministicAccountIds)?,
+                fix_contract_loading_error: params.get(Parameter::FixContractLoadingError)?,
+                universal_accounts: params.get(Parameter::UniversalAccounts)?,
+                canonical_universal_state_init: params
+                    .get(Parameter::CanonicalUniversalStateInit)?,
+                fix_ml_dsa_cost_charging: params.get(Parameter::FixMlDsaCostCharging)?,
+                fix_register_input_charging: params.get(Parameter::FixRegisterInputCharging)?,
+                ml_dsa_verify_host_fn: params.get(Parameter::MlDsaVerifyHostFn)?,
+                sha3_host_fns: params.get(Parameter::Sha3HostFns)?,
+                bls12381_not_in_group_fix: params.get(Parameter::Bls12381NotInGroupFix)?,
             }),
             account_creation_config: AccountCreationConfig {
                 min_allowed_top_level_account_length: params
@@ -401,13 +493,26 @@ impl TryFrom<&ParameterTable> for RuntimeConfig {
                 new_transactions_validation_state_size_soft_limit: params
                     .get(Parameter::NewTransactionsValidationStateSizeSoftLimit)?,
             },
+            external_calls_config: ExternalCallsConfig {
+                max_call_size: params.get(Parameter::MaxExternalCallSize)?,
+                max_call_recorded_size: params.get(Parameter::MaxExternalCallRecordedSize)?,
+                chunk_compute_share: params.get(Parameter::ExternalCallsChunkComputeShare)?,
+                chunk_storage_proof_share: params
+                    .get(Parameter::ExternalCallsChunkStorageProofShare)?,
+                chunk_transactions_size_share: params
+                    .get(Parameter::ExternalCallsChunkTransactionsSizeShare)?,
+                max_calls_per_chunk: params.get(Parameter::MaxExternalCallsPerChunk)?,
+            },
             bandwidth_scheduler_config: BandwidthSchedulerConfig {
                 max_shard_bandwidth: params.get(Parameter::MaxShardBandwidth)?,
                 max_single_grant: params.get(Parameter::MaxSingleGrant)?,
                 max_allowance: params.get(Parameter::MaxAllowance)?,
                 max_base_bandwidth: params.get(Parameter::MaxBaseBandwidth)?,
             },
-            use_state_stored_receipt: params.get(Parameter::UseStateStoredReceipt)?,
+            min_gas_purchase_price: params.get(Parameter::MinGasPurchasePrice)?,
+            account_creation_charge: params.get(Parameter::AccountCreationCharge)?,
+            max_cold_contract_bytes_per_chunk: params
+                .get(Parameter::MaxColdContractBytesPerChunk)?,
         })
     }
 }
@@ -429,9 +534,7 @@ fn get_congestion_control_config(
             let rational: Rational32 = params.get(Parameter::RejectTxCongestionThreshold)?;
             *rational.numer() as f64 / *rational.denom() as f64
         },
-        outgoing_receipts_usual_size_limit: params
-            .get(Parameter::OutgoingReceiptsUsualSizeLimit)?,
-        outgoing_receipts_big_size_limit: params.get(Parameter::OutgoingReceiptsBigSizeLimit)?,
+        min_receipt_congestion_size: params.get(Parameter::MinReceiptCongestionSize)?,
     };
     Ok(congestion_control_config)
 }
@@ -445,18 +548,21 @@ impl ParameterTable {
             let old_value = self.parameters.get(&key);
             if old_value != before.as_ref() {
                 if old_value.is_none() {
-                    return Err(InvalidConfigError::NoOldValueExists(key, before.unwrap()));
+                    return Err(InvalidConfigError::NoOldValueExists(
+                        key,
+                        Box::new(before.unwrap()),
+                    ));
                 }
                 if before.is_none() {
                     return Err(InvalidConfigError::OldValueExists(
                         key,
-                        old_value.unwrap().clone(),
+                        Box::new(old_value.unwrap().clone()),
                     ));
                 }
                 return Err(InvalidConfigError::WrongOldValue(
                     key,
-                    old_value.unwrap().clone(),
-                    before.unwrap(),
+                    Box::new(old_value.unwrap().clone()),
+                    Box::new(before.unwrap()),
                 ));
             }
 
@@ -637,9 +743,7 @@ mod tests {
     static DIFF_0: &str = include_str!("fixture_diff_0.yml");
     static DIFF_1: &str = include_str!("fixture_diff_1.yml");
 
-    // Tests synthetic small example configurations. For tests with "real"
-    // input data, we already have
-    // `test_old_and_new_runtime_config_format_match` in `configs_store.rs`.
+    // Tests synthetic small example configurations.
 
     /// Check empty input
     #[test]
@@ -816,8 +920,8 @@ mod tests {
                 expected,
                 found
             ) => {
-                assert_eq!(expected, ParameterValue::U64(3200000000));
-                assert_eq!(found, ParameterValue::U64(3200000));
+                assert_eq!(expected, Box::new(ParameterValue::U64(3200000000)));
+                assert_eq!(found, Box::new(ParameterValue::U64(3200000)));
             }
         );
     }
@@ -830,7 +934,7 @@ mod tests {
                 &["min_allowed_top_level_account_length: { new: 1_600_000 }"]
             ),
             InvalidConfigError::OldValueExists(Parameter::MinAllowedTopLevelAccountLength, expected) => {
-                assert_eq!(expected, ParameterValue::U64(3200000000));
+                assert_eq!(expected, Box::new(ParameterValue::U64(3200000000)));
             }
         );
     }
@@ -843,8 +947,84 @@ mod tests {
                 &["wasm_regular_op_cost: { old: 3_200_000, new: 1_600_000 }"]
             ),
             InvalidConfigError::NoOldValueExists(Parameter::WasmRegularOpCost, found) => {
-                assert_eq!(found, ParameterValue::U64(3200000));
+                assert_eq!(found, Box::new(ParameterValue::U64(3200000)));
             }
+        );
+    }
+
+    /// Fee with specified compute limits.
+    #[test]
+    fn test_fee_gas_and_compute_format() {
+        check_parameter_table(
+            "action_receipt_creation: {
+                send_sir: { gas: 10_000, compute: 20_000 },
+                send_not_sir: { gas: 30_000, compute: 40_000 },
+                execution: { gas: 50_000, compute: 60_000 }
+            }",
+            &[],
+            [(
+                Parameter::ActionReceiptCreation,
+                "{ 
+                    send_sir: { gas: 10_000, compute: 20_000 },
+                    send_not_sir: { gas: 30_000, compute: 40_000 },
+                    execution: { gas: 50_000, compute: 60_000 }
+                }",
+            )],
+        );
+    }
+
+    /// Change a fee from gas only to new value with specified compute limits.
+    #[test]
+    fn test_fee_diff_plain_to_gas_and_compute() {
+        check_parameter_table(
+            "action_receipt_creation: { send_sir: 10_000, send_not_sir: 10_000, execution: 10_000 }",
+            &["action_receipt_creation: {
+                    old: { send_sir: 10_000, send_not_sir: 10_000, execution: 10_000 },
+                    new: {
+                        send_sir: { gas: 10_000, compute: 20_000 },
+                        send_not_sir: { gas: 10_000, compute: 20_000 },
+                        execution: { gas: 10_000, compute: 20_000 }
+                    }
+                }"],
+            [(
+                Parameter::ActionReceiptCreation,
+                "{ send_sir: { gas: 10_000, compute: 20_000 },
+                   send_not_sir: { gas: 10_000, compute: 20_000 },
+                   execution: { gas: 10_000, compute: 20_000 }
+                }",
+            )],
+        );
+    }
+
+    /// Fee diff with a mix of specified compute limits and plain gas values.
+    #[test]
+    fn test_fee_diff_gas_and_compute_to_gas_and_compute() {
+        check_parameter_table(
+            "action_receipt_creation: {
+                send_sir: { gas: 10_000, compute: 20_000 },
+                send_not_sir: { gas: 30_000, compute: 40_000 },
+                execution: 50_000
+            }",
+            &["action_receipt_creation: {
+                old: {
+                    send_sir: { gas: 10_000, compute: 20_000 },
+                    send_not_sir: { gas: 30_000, compute: 40_000 },
+                    execution: 50_000
+                },
+                new: {
+                    send_sir: { gas: 100_000, compute: 200_000 },
+                    send_not_sir: { gas: 300_000, compute: 400_000 },
+                    execution: { gas: 500_000, compute: 600_000 }
+                }
+            }"],
+            [(
+                Parameter::ActionReceiptCreation,
+                "{ 
+                    send_sir: { gas: 100_000, compute: 200_000 },
+                    send_not_sir: { gas: 300_000, compute: 400_000 },
+                    execution: { gas: 500_000, compute: 600_000 }
+                }",
+            )],
         );
     }
 

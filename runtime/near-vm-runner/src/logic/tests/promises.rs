@@ -1,19 +1,49 @@
-use crate::logic::mocks::mock_external::MockedExternal;
+use crate::logic::HostError;
+use crate::logic::mocks::mock_external::MockAction;
 use crate::logic::tests::helpers::*;
 use crate::logic::tests::vm_logic_builder::VMLogicBuilder;
-use crate::logic::types::PromiseResult;
+use crate::logic::types::{GlobalContractDeployMode, GlobalContractIdentifier, PromiseResult};
 use crate::map;
-
 use near_crypto::PublicKey;
-use near_parameters::{ActionCosts, ExtCosts};
-use near_primitives_core::config::AccountIdValidityRulesVersion;
+use near_parameters::{ActionCosts, ExtCosts, Fee};
+use near_primitives_core::deterministic_account_id::{
+    DeterministicAccountStateInit, DeterministicAccountStateInitV1,
+};
 use near_primitives_core::hash::CryptoHash;
-use near_primitives_core::types::Gas;
-use near_primitives_core::version::{PROTOCOL_VERSION, ProtocolFeature};
-use serde_json;
+use near_primitives_core::types::{Balance, Gas, GasWeight};
+use near_primitives_core::universal_state_init::DecodeMode;
 
-fn vm_receipts<'a>(ext: &'a MockedExternal) -> Vec<impl serde::Serialize + 'a> {
-    ext.action_log.clone()
+fn test_public_key() -> PublicKey {
+    "ed25519:5do5nkAEVhL8iteDvXNgxi4pWK78Y7DDadX11ArFNyrf".parse().unwrap()
+}
+
+/// Asserts the common promise_create preamble (CreateReceipt + FunctionCallWeight) in the
+/// action log. Returns the remaining actions after the preamble.
+#[track_caller]
+fn assert_promise_create_preamble<'a>(
+    action_log: &'a [MockAction],
+    expected_receiver: &str,
+) -> &'a [MockAction] {
+    assert!(action_log.len() >= 2, "expected at least 2 actions, got {}", action_log.len());
+    assert_eq!(
+        action_log[0],
+        MockAction::CreateReceipt {
+            receipt_indices: vec![],
+            receiver_id: expected_receiver.parse().unwrap(),
+        }
+    );
+    assert_eq!(
+        action_log[1],
+        MockAction::FunctionCallWeight {
+            receipt_index: 0,
+            method_name: b"promise_create".to_vec(),
+            args: b"args".to_vec(),
+            attached_deposit: Balance::ZERO,
+            prepaid_gas: Gas::ZERO,
+            gas_weight: GasWeight(0),
+        }
+    );
+    &action_log[2..]
 }
 
 #[test]
@@ -48,18 +78,10 @@ fn test_promise_result_per_byte_gas_fee() {
 
     logic.promise_result(0, 0).expect("promise_result should succeed");
 
-    if ProtocolFeature::DeterministicAccountIds.enabled(PROTOCOL_VERSION) {
-        assert_costs(map! {
-          ExtCosts::base: 1,
-          ExtCosts::write_register_base: 1,
-        });
-    } else {
-        assert_costs(map! {
-          ExtCosts::base: 1,
-          ExtCosts::write_register_base: 1,
-          ExtCosts::write_register_byte: RESULT_SIZE as u64,
-        });
-    }
+    assert_costs(map! {
+      ExtCosts::base: 1,
+      ExtCosts::write_register_base: 1,
+    });
 }
 
 #[test]
@@ -78,110 +100,23 @@ fn test_promise_batch_action_function_call() {
 
     promise_batch_action_function_call(&mut logic, index, 0, Gas::ZERO)
         .expect("should add an action to receipt");
-    expect_test::expect![[r#"
-        [
-          {
-            "CreateReceipt": {
-              "receipt_indices": [],
-              "receiver_id": "rick.test"
-            }
-          },
-          {
-            "FunctionCallWeight": {
-              "receipt_index": 0,
-              "method_name": [
-                112,
-                114,
-                111,
-                109,
-                105,
-                115,
-                101,
-                95,
-                99,
-                114,
-                101,
-                97,
-                116,
-                101
-              ],
-              "args": [
-                97,
-                114,
-                103,
-                115
-              ],
-              "attached_deposit": "0",
-              "prepaid_gas": 0,
-              "gas_weight": 0
-            }
-          },
-          {
-            "FunctionCallWeight": {
-              "receipt_index": 0,
-              "method_name": [
-                112,
-                114,
-                111,
-                109,
-                105,
-                115,
-                101,
-                95,
-                98,
-                97,
-                116,
-                99,
-                104,
-                95,
-                97,
-                99,
-                116,
-                105,
-                111,
-                110
-              ],
-              "args": [
-                112,
-                114,
-                111,
-                109,
-                105,
-                115,
-                101,
-                95,
-                98,
-                97,
-                116,
-                99,
-                104,
-                95,
-                97,
-                99,
-                116,
-                105,
-                111,
-                110,
-                95,
-                97,
-                114,
-                103,
-                115
-              ],
-              "attached_deposit": "0",
-              "prepaid_gas": 0,
-              "gas_weight": 0
-            }
-          }
-        ]"#]]
-    .assert_eq(&serde_json::to_string_pretty(&vm_receipts(&logic_builder.ext)).unwrap());
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    assert_eq!(
+        actions,
+        &[MockAction::FunctionCallWeight {
+            receipt_index: 0,
+            method_name: b"promise_batch_action".to_vec(),
+            args: b"promise_batch_action_args".to_vec(),
+            attached_deposit: Balance::ZERO,
+            prepaid_gas: Gas::ZERO,
+            gas_weight: GasWeight(0),
+        }]
+    );
 }
 
 #[test]
 fn test_promise_batch_action_use_global_contract_by_account_id_with_invalid_account() {
     let mut logic_builder = VMLogicBuilder::default();
-    logic_builder.config.limit_config.account_id_validity_rules_version =
-        AccountIdValidityRulesVersion::V2;
     let mut logic = logic_builder.build();
     let index = promise_create(&mut logic, b"rick.test", 0, 0).expect("should create a promise");
 
@@ -220,51 +155,8 @@ fn test_promise_batch_action_create_account() {
         .promise_batch_action_create_account(index)
         .expect("should add an action to create account");
     assert_eq!(logic.used_gas().unwrap(), 12578263688564);
-    expect_test::expect![[r#"
-        [
-          {
-            "CreateReceipt": {
-              "receipt_indices": [],
-              "receiver_id": "rick.test"
-            }
-          },
-          {
-            "FunctionCallWeight": {
-              "receipt_index": 0,
-              "method_name": [
-                112,
-                114,
-                111,
-                109,
-                105,
-                115,
-                101,
-                95,
-                99,
-                114,
-                101,
-                97,
-                116,
-                101
-              ],
-              "args": [
-                97,
-                114,
-                103,
-                115
-              ],
-              "attached_deposit": "0",
-              "prepaid_gas": 0,
-              "gas_weight": 0
-            }
-          },
-          {
-            "CreateAccount": {
-              "receipt_index": 0
-            }
-          }
-        ]"#]]
-    .assert_eq(&serde_json::to_string_pretty(&vm_receipts(&logic_builder.ext)).unwrap());
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    assert_eq!(actions, &[MockAction::CreateAccount { receipt_index: 0 }]);
 }
 
 #[test]
@@ -289,59 +181,11 @@ fn test_promise_batch_action_deploy_contract() {
         .promise_batch_action_deploy_contract(index, code.len, code.ptr)
         .expect("should add an action to deploy contract");
     assert_eq!(logic.used_gas().unwrap(), 5255774958146);
-    expect_test::expect![[r#"
-        [
-          {
-            "CreateReceipt": {
-              "receipt_indices": [],
-              "receiver_id": "rick.test"
-            }
-          },
-          {
-            "FunctionCallWeight": {
-              "receipt_index": 0,
-              "method_name": [
-                112,
-                114,
-                111,
-                109,
-                105,
-                115,
-                101,
-                95,
-                99,
-                114,
-                101,
-                97,
-                116,
-                101
-              ],
-              "args": [
-                97,
-                114,
-                103,
-                115
-              ],
-              "attached_deposit": "0",
-              "prepaid_gas": 0,
-              "gas_weight": 0
-            }
-          },
-          {
-            "DeployContract": {
-              "receipt_index": 0,
-              "code": [
-                115,
-                97,
-                109,
-                112,
-                108,
-                101
-              ]
-            }
-          }
-        ]"#]]
-    .assert_eq(&serde_json::to_string_pretty(&vm_receipts(&logic_builder.ext)).unwrap());
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    assert_eq!(
+        actions,
+        &[MockAction::DeployContract { receipt_index: 0, code: b"sample".to_vec() }]
+    );
 }
 
 #[test]
@@ -366,60 +210,15 @@ fn test_promise_batch_action_deploy_global_contract() {
         .promise_batch_action_deploy_global_contract(index, code.len, code.ptr)
         .expect("should add an action to deploy contract");
     assert_eq!(logic.used_gas().unwrap(), 5256154080152);
-    expect_test::expect![[r#"
-        [
-          {
-            "CreateReceipt": {
-              "receipt_indices": [],
-              "receiver_id": "rick.test"
-            }
-          },
-          {
-            "FunctionCallWeight": {
-              "receipt_index": 0,
-              "method_name": [
-                112,
-                114,
-                111,
-                109,
-                105,
-                115,
-                101,
-                95,
-                99,
-                114,
-                101,
-                97,
-                116,
-                101
-              ],
-              "args": [
-                97,
-                114,
-                103,
-                115
-              ],
-              "attached_deposit": "0",
-              "prepaid_gas": 0,
-              "gas_weight": 0
-            }
-          },
-          {
-            "DeployGlobalContract": {
-              "receipt_index": 0,
-              "code": [
-                115,
-                97,
-                109,
-                112,
-                108,
-                101
-              ],
-              "mode": "CodeHash"
-            }
-          }
-        ]"#]]
-    .assert_eq(&serde_json::to_string_pretty(&vm_receipts(&logic_builder.ext)).unwrap());
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    assert_eq!(
+        actions,
+        &[MockAction::DeployGlobalContract {
+            receipt_index: 0,
+            code: b"sample".to_vec(),
+            mode: GlobalContractDeployMode::CodeHash,
+        }]
+    );
 }
 
 #[test]
@@ -452,54 +251,14 @@ fn test_promise_batch_action_use_global_contract() {
         .promise_batch_action_use_global_contract(index, code_hash.len, code_hash.ptr)
         .expect("should add an action to deploy contract");
     assert_eq!(logic.used_gas().unwrap(), 5262559186522);
-    expect_test::expect![[r#"
-        [
-          {
-            "CreateReceipt": {
-              "receipt_indices": [],
-              "receiver_id": "rick.test"
-            }
-          },
-          {
-            "FunctionCallWeight": {
-              "receipt_index": 0,
-              "method_name": [
-                112,
-                114,
-                111,
-                109,
-                105,
-                115,
-                101,
-                95,
-                99,
-                114,
-                101,
-                97,
-                116,
-                101
-              ],
-              "args": [
-                97,
-                114,
-                103,
-                115
-              ],
-              "attached_deposit": "0",
-              "prepaid_gas": 0,
-              "gas_weight": 0
-            }
-          },
-          {
-            "UseGlobalContract": {
-              "receipt_index": 0,
-              "contract_id": {
-                "CodeHash": "A6buRpeED4eLGiYvbboigf7WSicK52xwKtdRNFwKcFgv"
-              }
-            }
-          }
-        ]"#]]
-    .assert_eq(&serde_json::to_string_pretty(&vm_receipts(&logic_builder.ext)).unwrap());
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    assert_eq!(
+        actions,
+        &[MockAction::UseGlobalContract {
+            receipt_index: 0,
+            contract_id: GlobalContractIdentifier::CodeHash(CryptoHash::hash_bytes(b"arbitrary")),
+        }]
+    );
 }
 
 #[test]
@@ -526,52 +285,49 @@ fn test_promise_batch_action_transfer() {
         .expect("should add an action to transfer money");
     logic.promise_batch_action_transfer(index, num_1u128.ptr).expect_err("not enough money");
     assert_eq!(logic.used_gas().unwrap(), 5349703444787);
-    expect_test::expect![[r#"
-        [
-          {
-            "CreateReceipt": {
-              "receipt_indices": [],
-              "receiver_id": "rick.test"
-            }
-          },
-          {
-            "FunctionCallWeight": {
-              "receipt_index": 0,
-              "method_name": [
-                112,
-                114,
-                111,
-                109,
-                105,
-                115,
-                101,
-                95,
-                99,
-                114,
-                101,
-                97,
-                116,
-                101
-              ],
-              "args": [
-                97,
-                114,
-                103,
-                115
-              ],
-              "attached_deposit": "0",
-              "prepaid_gas": 0,
-              "gas_weight": 0
-            }
-          },
-          {
-            "Transfer": {
-              "receipt_index": 0,
-              "deposit": "110"
-            }
-          }
-        ]"#]]
-    .assert_eq(&serde_json::to_string_pretty(&vm_receipts(&logic_builder.ext)).unwrap());
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    assert_eq!(
+        actions,
+        &[MockAction::Transfer { receipt_index: 0, deposit: Balance::from_yoctonear(110) }]
+    );
+}
+
+#[test]
+fn test_promise_batch_action_transfer_to_gas_key() {
+    let mut logic_builder = VMLogicBuilder::default();
+    let mut logic = logic_builder.build();
+    let index = promise_create(&mut logic, b"rick.test", 0, 0).expect("should create a promise");
+    let key = borsh::to_vec(&test_public_key()).unwrap();
+
+    let key = logic.internal_mem_write(&key);
+    let index_ptr = logic.internal_mem_write(&index.to_le_bytes()).ptr;
+    let num_110u128 = logic.internal_mem_write(&110u128.to_le_bytes());
+    let num_1u128 = logic.internal_mem_write(&1u128.to_le_bytes());
+
+    logic
+        .promise_batch_action_transfer_to_gas_key(123, key.len, key.ptr, num_110u128.ptr)
+        .expect_err("shouldn't accept not existent promise index");
+    let non_receipt =
+        logic.promise_and(index_ptr, 1u64).expect("should create a non-receipt promise");
+    logic
+        .promise_batch_action_transfer_to_gas_key(non_receipt, key.len, key.ptr, num_110u128.ptr)
+        .expect_err("shouldn't accept non-receipt promise index");
+
+    logic
+        .promise_batch_action_transfer_to_gas_key(index, key.len, key.ptr, num_110u128.ptr)
+        .expect("should add an action to transfer to gas key");
+    logic
+        .promise_batch_action_transfer_to_gas_key(index, key.len, key.ptr, num_1u128.ptr)
+        .expect_err("not enough money");
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    assert_eq!(
+        actions,
+        &[MockAction::TransferToGasKey {
+            receipt_index: 0,
+            public_key: test_public_key(),
+            deposit: Balance::from_yoctonear(110),
+        }]
+    );
 }
 
 #[test]
@@ -579,10 +335,7 @@ fn test_promise_batch_action_stake() {
     let mut logic_builder = VMLogicBuilder::default();
     let mut logic = logic_builder.build();
     let index = promise_create(&mut logic, b"rick.test", 0, 0).expect("should create a promise");
-    let key = borsh::to_vec(
-        &"ed25519:5do5nkAEVhL8iteDvXNgxi4pWK78Y7DDadX11ArFNyrf".parse::<PublicKey>().unwrap(),
-    )
-    .unwrap();
+    let key = borsh::to_vec(&test_public_key()).unwrap();
 
     let key = logic.internal_mem_write(&key);
     let index_ptr = logic.internal_mem_write(&index.to_le_bytes()).ptr;
@@ -601,53 +354,15 @@ fn test_promise_batch_action_stake() {
         .promise_batch_action_stake(index, num_110u128.ptr, key.len, key.ptr)
         .expect("should add an action to stake");
     assert_eq!(logic.used_gas().unwrap(), 5138414976215);
-    expect_test::expect![[r#"
-        [
-          {
-            "CreateReceipt": {
-              "receipt_indices": [],
-              "receiver_id": "rick.test"
-            }
-          },
-          {
-            "FunctionCallWeight": {
-              "receipt_index": 0,
-              "method_name": [
-                112,
-                114,
-                111,
-                109,
-                105,
-                115,
-                101,
-                95,
-                99,
-                114,
-                101,
-                97,
-                116,
-                101
-              ],
-              "args": [
-                97,
-                114,
-                103,
-                115
-              ],
-              "attached_deposit": "0",
-              "prepaid_gas": 0,
-              "gas_weight": 0
-            }
-          },
-          {
-            "Stake": {
-              "receipt_index": 0,
-              "stake": "110",
-              "public_key": "ed25519:5do5nkAEVhL8iteDvXNgxi4pWK78Y7DDadX11ArFNyrf"
-            }
-          }
-        ]"#]]
-    .assert_eq(&serde_json::to_string_pretty(&vm_receipts(&logic_builder.ext)).unwrap());
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    assert_eq!(
+        actions,
+        &[MockAction::Stake {
+            receipt_index: 0,
+            stake: Balance::from_yoctonear(110),
+            public_key: test_public_key(),
+        }]
+    );
 }
 
 #[test]
@@ -656,10 +371,7 @@ fn test_promise_batch_action_add_key_with_function_call() {
     let mut logic = logic_builder.build();
     let index = promise_create(&mut logic, b"rick.test", 0, 0).expect("should create a promise");
     let index_ptr = logic.internal_mem_write(&index.to_le_bytes()).ptr;
-    let key = borsh::to_vec(
-        &"ed25519:5do5nkAEVhL8iteDvXNgxi4pWK78Y7DDadX11ArFNyrf".parse::<PublicKey>().unwrap(),
-    )
-    .unwrap();
+    let key = borsh::to_vec(&test_public_key()).unwrap();
     let nonce = 1;
     let allowance = 999u128;
     let receiver_id = b"sam";
@@ -699,67 +411,18 @@ fn test_promise_batch_action_add_key_with_function_call() {
     )
     .expect("should add allowance");
     assert_eq!(logic.used_gas().unwrap(), 5126680499695);
-    expect_test::expect![[r#"
-        [
-          {
-            "CreateReceipt": {
-              "receipt_indices": [],
-              "receiver_id": "rick.test"
-            }
-          },
-          {
-            "FunctionCallWeight": {
-              "receipt_index": 0,
-              "method_name": [
-                112,
-                114,
-                111,
-                109,
-                105,
-                115,
-                101,
-                95,
-                99,
-                114,
-                101,
-                97,
-                116,
-                101
-              ],
-              "args": [
-                97,
-                114,
-                103,
-                115
-              ],
-              "attached_deposit": "0",
-              "prepaid_gas": 0,
-              "gas_weight": 0
-            }
-          },
-          {
-            "AddKeyWithFunctionCall": {
-              "receipt_index": 0,
-              "public_key": "ed25519:5do5nkAEVhL8iteDvXNgxi4pWK78Y7DDadX11ArFNyrf",
-              "nonce": 1,
-              "allowance": "999",
-              "receiver_id": "sam",
-              "method_names": [
-                [
-                  102,
-                  111,
-                  111
-                ],
-                [
-                  98,
-                  97,
-                  114
-                ]
-              ]
-            }
-          }
-        ]"#]]
-    .assert_eq(&serde_json::to_string_pretty(&vm_receipts(&logic_builder.ext)).unwrap());
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    assert_eq!(
+        actions,
+        &[MockAction::AddKeyWithFunctionCall {
+            receipt_index: 0,
+            public_key: test_public_key(),
+            nonce: 1,
+            allowance: Some(Balance::from_yoctonear(999)),
+            receiver_id: "sam".parse().unwrap(),
+            method_names: vec![b"foo".to_vec(), b"bar".to_vec()],
+        }]
+    );
 }
 
 #[test]
@@ -786,69 +449,224 @@ fn test_promise_batch_then() {
         .promise_batch_then(index, account_id.len, account_id.ptr)
         .expect("promise batch should run ok");
     assert_eq!(logic.used_gas().unwrap(), 24124999601771);
-    expect_test::expect![[r#"
-        [
-          {
-            "CreateReceipt": {
-              "receipt_indices": [],
-              "receiver_id": "rick.test"
-            }
-          },
-          {
-            "FunctionCallWeight": {
-              "receipt_index": 0,
-              "method_name": [
-                112,
-                114,
-                111,
-                109,
-                105,
-                115,
-                101,
-                95,
-                99,
-                114,
-                101,
-                97,
-                116,
-                101
-              ],
-              "args": [
-                97,
-                114,
-                103,
-                115
-              ],
-              "attached_deposit": "0",
-              "prepaid_gas": 0,
-              "gas_weight": 0
-            }
-          },
-          {
-            "CreateReceipt": {
-              "receipt_indices": [
-                0
-              ],
-              "receiver_id": "rick.test"
-            }
-          },
-          {
-            "CreateReceipt": {
-              "receipt_indices": [
-                0
-              ],
-              "receiver_id": "rick.test"
-            }
-          }
-        ]"#]]
-    .assert_eq(&serde_json::to_string_pretty(&vm_receipts(&logic_builder.ext)).unwrap());
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    let expected_receipt = MockAction::CreateReceipt {
+        receipt_indices: vec![0],
+        receiver_id: "rick.test".parse().unwrap(),
+    };
+    assert_eq!(actions, &[expected_receipt.clone(), expected_receipt]);
+}
+
+/// The smallest well-formed `UniversalStateInit::V1`: version tag, `code: None`,
+/// an empty data map and an empty access-key set, all borsh zeroes.
+const EMPTY_STATE_INIT: [u8; 10] = [0; 10];
+
+#[test]
+fn test_promise_batch_action_universal_state_init() {
+    let mut logic_builder = VMLogicBuilder::default();
+    // The mock cannot decode the payload, so the entry and key counts are dialled
+    // in here. Without them the per-entry and per-key terms are pinned nowhere.
+    logic_builder.ext.universal_state_init_entries = 2;
+    logic_builder.ext.universal_state_init_keys = 1;
+    let mut logic = logic_builder.build();
+
+    // The receiver is not the account this state init identifies. The VM does not
+    // check that; validating the receipt it creates does.
+    let receiver = "rick.test";
+    let index = promise_batch_create(&mut logic, &receiver).expect("should create a promise");
+
+    let state_init = logic.internal_mem_write(&EMPTY_STATE_INIT);
+    let amount = logic.internal_mem_write(&110u128.to_le_bytes());
+
+    logic
+        .promise_batch_action_universal_state_init(123, state_init.len, state_init.ptr, amount.ptr)
+        .expect_err("shouldn't accept a non-existent promise index");
+    let index_ptr = logic.internal_mem_write(&index.to_le_bytes()).ptr;
+    let non_receipt =
+        logic.promise_and(index_ptr, 1u64).expect("should create a non-receipt promise");
+    logic
+        .promise_batch_action_universal_state_init(
+            non_receipt,
+            state_init.len,
+            state_init.ptr,
+            amount.ptr,
+        )
+        .expect_err("shouldn't accept a joint promise index");
+
+    reset_costs_counter();
+
+    logic
+        .promise_batch_action_universal_state_init(
+            index,
+            state_init.len,
+            state_init.ptr,
+            amount.ptr,
+        )
+        .expect("should append a universal state init action");
+
+    assert_costs(map! {
+      ExtCosts::base: 1,
+      ExtCosts::read_memory_base: 2,
+      ExtCosts::read_memory_byte: state_init.len + amount.len,
+    });
+
+    let profile = logic.gas_counter().profile_data();
+    // action_universal_state_init
+    //    send 0.50 Tgas
+    //    exec 7.43 Tgas
+    assert_eq!(
+        profile.actions_profile[ActionCosts::universal_state_init_base].as_gigagas(),
+        500,
+        "unexpected action gas usage {profile:?}"
+    );
+    // action_universal_state_init_per_byte, over the payload's own length
+    //    send 0.000_078 per byte
+    //    exec 0.000_074 per byte
+    assert_eq!(
+        profile.actions_profile[ActionCosts::universal_state_init_byte].as_gas(),
+        78_000_000 * EMPTY_STATE_INIT.len() as u64,
+        "unexpected action gas usage {profile:?}"
+    );
+    // action_add_full_access_key, one per installed key
+    //    send 0.101_765_125 Tgas
+    //    exec 0.101_765_125 Tgas
+    assert_eq!(
+        profile.actions_profile[ActionCosts::add_full_access_key].as_gas(),
+        101_765_125_000,
+        "unexpected action gas usage {profile:?}"
+    );
+    // action_universal_state_init_per_entry, one send fee per entry (two here)
+    //    send 3.1 Ggas
+    //    exec 200 Ggas, which shows up in `used_gas` below
+    assert_eq!(
+        profile.actions_profile[ActionCosts::universal_state_init_entry].as_gas(),
+        2 * 3_100_000_000,
+        "unexpected action gas usage {profile:?}"
+    );
+    // Pins the exec halves too, including the two per-entry terms the burnt
+    // profile cannot show. The action terms account for
+    //   base  7.930 Tgas + byte 1.52 Ggas + entry 406.2 Ggas + key 203.53 Ggas
+    //   = 8_541_250_250_000
+    // and the remaining ~246 Ggas is the ext costs of getting here.
+    assert_eq!(logic.used_gas().unwrap(), 8_787_442_525_081, "{profile:?}");
+
+    assert_eq!(
+        logic_builder.ext.action_log,
+        &[
+            MockAction::CreateReceipt {
+                receipt_indices: vec![],
+                receiver_id: "rick.test".parse().unwrap(),
+            },
+            MockAction::UniversalStateInit {
+                receipt_index: 0,
+                state_init: EMPTY_STATE_INIT.to_vec(),
+                amount: Balance::from_yoctonear(110),
+            },
+        ]
+    );
+}
+
+/// The payload's own length is paid for before the host is handed the payload, so
+/// a call that cannot afford the per-byte fee never reaches the decode. Charging
+/// the other way round would leave the decode bounded only by the much cheaper
+/// cost of reading the bytes in.
+#[test]
+fn test_promise_batch_action_universal_state_init_pays_before_decoding() {
+    let gas_limit = 10u64.pow(13);
+    let mut logic_builder = VMLogicBuilder::default();
+    logic_builder.config.limit_config.max_gas_burnt = Gas::from_gas(gas_limit);
+    logic_builder.context.prepaid_gas = Gas::from_gas(gas_limit);
+    // Priced so that the payload's ten bytes alone exhaust the whole limit.
+    let per_byte = gas_limit / EMPTY_STATE_INIT.len() as u64 + 1;
+    logic_builder.fees_config.action_fees[ActionCosts::universal_state_init_byte] =
+        Fee::new(per_byte, per_byte, 1);
+    let mut logic = logic_builder.build();
+
+    let index = promise_batch_create(&mut logic, &"rick.test").expect("should create a promise");
+    let state_init = logic.internal_mem_write(&EMPTY_STATE_INIT);
+    let amount = logic.internal_mem_write(&0u128.to_le_bytes());
+
+    logic
+        .promise_batch_action_universal_state_init(
+            index,
+            state_init.len,
+            state_init.ptr,
+            amount.ptr,
+        )
+        .expect_err("the per-byte fee should exhaust the gas");
+
+    assert_eq!(
+        logic_builder.ext.action_log,
+        &[MockAction::CreateReceipt {
+            receipt_indices: vec![],
+            receiver_id: "rick.test".parse().unwrap(),
+        }],
+        "the state init must not reach the host before its bytes are paid for"
+    );
+    assert_eq!(
+        logic_builder.ext.state_init_send_counts_calls.get(),
+        0,
+        "the host must not be asked to decode before the bytes are paid for"
+    );
+}
+
+/// The host asks for the counts in the mode its protocol version calls for, so the
+/// charge for a payload that is not canonical changes only when the feature does.
+#[test]
+fn test_promise_batch_action_universal_state_init_asks_for_the_configured_mode() {
+    for (canonical, expected_mode) in [(false, DecodeMode::Lenient), (true, DecodeMode::Strict)] {
+        let mut logic_builder = VMLogicBuilder::default();
+        logic_builder.config.canonical_universal_state_init = canonical;
+        let mut logic = logic_builder.build();
+
+        let index =
+            promise_batch_create(&mut logic, &"rick.test").expect("should create a promise");
+        let state_init = logic.internal_mem_write(&EMPTY_STATE_INIT);
+        let amount = logic.internal_mem_write(&0u128.to_le_bytes());
+        logic
+            .promise_batch_action_universal_state_init(
+                index,
+                state_init.len,
+                state_init.ptr,
+                amount.ptr,
+            )
+            .expect("should attach the action");
+
+        assert_eq!(
+            logic_builder.ext.state_init_send_counts_mode.get(),
+            Some(expected_mode),
+            "canonical_universal_state_init: {canonical}"
+        );
+    }
+}
+
+#[test]
+fn test_promise_batch_action_universal_state_init_prohibited_in_view() {
+    let mut logic_builder = VMLogicBuilder::view();
+    let mut logic = logic_builder.build();
+
+    let state_init = logic.internal_mem_write(&EMPTY_STATE_INIT);
+    let amount = logic.internal_mem_write(&0u128.to_le_bytes());
+
+    assert_eq!(
+        logic
+            .promise_batch_action_universal_state_init(
+                0,
+                state_init.len,
+                state_init.ptr,
+                amount.ptr
+            )
+            .unwrap_err(),
+        HostError::ProhibitedInView {
+            method_name: "promise_batch_action_universal_state_init".to_string()
+        }
+        .into()
+    );
 }
 
 #[test]
 fn test_promise_batch_action_state_init() {
     let mut logic_builder = VMLogicBuilder::default();
-    logic_builder.config.deterministic_account_ids = true;
-
     let mut logic = logic_builder.build();
 
     // Note: Sending to an invalid receiver here, "rick.test" is not a
@@ -961,31 +779,180 @@ fn test_promise_batch_action_state_init() {
         "unexpected action gas usage {profile:?}"
     );
 
-    expect_test::expect![[r#"
-        [
-          {
-            "CreateReceipt": {
-              "receipt_indices": [],
-              "receiver_id": "rick.test"
-            }
-          },
-          {
-            "DeterministicStateInit": {
-              "receipt_index": 0,
-              "state_init": {
-                "V1": {
-                  "code": {
-                    "AccountId": "global.near"
-                  },
-                  "data": {
-                    "a2V5": "dmFsdWU=",
-                    "a2V5Mg==": "dmFsdWUy"
-                  }
-                }
-              },
-              "amount": "110"
-            }
-          }
-        ]"#]]
-    .assert_eq(&serde_json::to_string_pretty(&vm_receipts(&logic_builder.ext)).unwrap());
+    assert_eq!(
+        logic_builder.ext.action_log,
+        &[
+            MockAction::CreateReceipt {
+                receipt_indices: vec![],
+                receiver_id: "rick.test".parse().unwrap(),
+            },
+            MockAction::DeterministicStateInit {
+                receipt_index: 0,
+                state_init: DeterministicAccountStateInit::V1(DeterministicAccountStateInitV1 {
+                    code:
+                        near_primitives_core::global_contract::GlobalContractIdentifier::AccountId(
+                            "global.near".parse().unwrap(),
+                        ),
+                    data: [
+                        (b"key".to_vec(), b"value".to_vec()),
+                        (b"key2".to_vec(), b"value2".to_vec()),
+                    ]
+                    .into(),
+                }),
+                amount: Balance::from_yoctonear(110),
+            },
+        ]
+    );
+}
+
+#[test]
+fn test_promise_batch_action_add_gas_key_with_full_access() {
+    let mut logic_builder = VMLogicBuilder::default();
+    let mut logic = logic_builder.build();
+    let index = promise_create(&mut logic, b"rick.test", 0, 0).expect("should create a promise");
+    let index_ptr = logic.internal_mem_write(&index.to_le_bytes()).ptr;
+    let key = borsh::to_vec(&test_public_key()).unwrap();
+    let num_nonces = 4u64;
+
+    promise_batch_action_add_gas_key_with_full_access(&mut logic, 123, &key, num_nonces)
+        .expect_err("shouldn't accept non-existent promise index");
+    let non_receipt =
+        logic.promise_and(index_ptr, 1u64).expect("should create a non-receipt promise");
+    promise_batch_action_add_gas_key_with_full_access(&mut logic, non_receipt, &key, num_nonces)
+        .expect_err("shouldn't accept non-receipt promise index");
+
+    promise_batch_action_add_gas_key_with_full_access(&mut logic, index, &key, num_nonces)
+        .expect("should add gas key");
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    assert_eq!(
+        actions,
+        &[MockAction::AddGasKeyWithFullAccess {
+            receipt_index: 0,
+            public_key: test_public_key(),
+            num_nonces: 4,
+        }]
+    );
+}
+
+#[test]
+fn test_promise_batch_action_add_gas_key_with_function_call() {
+    let mut logic_builder = VMLogicBuilder::default();
+    let mut logic = logic_builder.build();
+    let index = promise_create(&mut logic, b"rick.test", 0, 0).expect("should create a promise");
+    let index_ptr = logic.internal_mem_write(&index.to_le_bytes()).ptr;
+    let key = borsh::to_vec(&test_public_key()).unwrap();
+    let num_nonces = 2u64;
+    let allowance = 999u128;
+    let receiver_id = b"sam";
+    let method_names = b"foo,bar";
+
+    promise_batch_action_add_gas_key_with_function_call(
+        &mut logic,
+        123,
+        &key,
+        num_nonces,
+        allowance,
+        receiver_id,
+        method_names,
+    )
+    .expect_err("shouldn't accept non-existent promise index");
+    let non_receipt =
+        logic.promise_and(index_ptr, 1u64).expect("should create a non-receipt promise");
+    promise_batch_action_add_gas_key_with_function_call(
+        &mut logic,
+        non_receipt,
+        &key,
+        num_nonces,
+        allowance,
+        receiver_id,
+        method_names,
+    )
+    .expect_err("shouldn't accept non-receipt promise index");
+
+    promise_batch_action_add_gas_key_with_function_call(
+        &mut logic,
+        index,
+        &key,
+        num_nonces,
+        allowance,
+        receiver_id,
+        method_names,
+    )
+    .expect("should add gas key");
+    let actions = assert_promise_create_preamble(&logic_builder.ext.action_log, "rick.test");
+    assert_eq!(
+        actions,
+        &[MockAction::AddGasKeyWithFunctionCall {
+            receipt_index: 0,
+            public_key: test_public_key(),
+            num_nonces: 2,
+            allowance: Some(Balance::from_yoctonear(999)),
+            receiver_id: "sam".parse().unwrap(),
+            method_names: vec![b"foo".to_vec(), b"bar".to_vec()],
+        }]
+    );
+}
+
+#[test]
+fn test_one_yocto_on_promise_enabled() {
+    let mut logic_builder = VMLogicBuilder::default();
+    logic_builder.context.account_balance = Balance::ZERO;
+    logic_builder.context.attached_deposit = Balance::ZERO;
+    let mut logic = logic_builder.build();
+
+    let index = promise_create(&mut logic, b"rick.test", 0, 0).expect("should create a promise");
+
+    // 1 yoctoNEAR should succeed even with zero balance
+    promise_batch_action_function_call_weight(&mut logic, index, 1, Gas::ZERO, 0)
+        .expect("1 yoctoNEAR should succeed with feature enabled");
+
+    // 2 yoctoNEAR should still fail
+    promise_batch_action_function_call_weight(&mut logic, index, 2, Gas::ZERO, 0)
+        .expect_err("2 yoctoNEAR should fail with zero balance");
+
+    // Transfer with 1 yoctoNEAR should still fail (feature only applies to function calls)
+    let num_1u128 = logic.internal_mem_write(&1u128.to_le_bytes());
+    logic
+        .promise_batch_action_transfer(index, num_1u128.ptr)
+        .expect_err("transfer should still fail with zero balance");
+
+    assert_eq!(
+        logic.result_state().subsidized_amount,
+        Balance::from_yoctonear(1),
+        "subsidized_amount should track the skipped deduction"
+    );
+}
+
+/// When the contract has non-zero balance, 1 yoctoNEAR is deducted normally.
+#[test]
+fn test_one_yocto_on_promise_deducts_with_nonzero_balance() {
+    let mut logic_builder = VMLogicBuilder::default();
+    logic_builder.context.account_balance = Balance::from_yoctonear(1);
+    logic_builder.context.attached_deposit = Balance::ZERO;
+    let mut logic = logic_builder.build();
+
+    let index = promise_create(&mut logic, b"rick.test", 0, 0).expect("should create a promise");
+
+    // Deducts the 1 yoctoNEAR from balance
+    promise_batch_action_function_call_weight(&mut logic, index, 1, Gas::ZERO, 0)
+        .expect("should succeed with sufficient balance");
+    assert!(
+        logic.result_state().current_account_balance.is_zero(),
+        "balance should be zero after deduction"
+    );
+    assert_eq!(
+        logic.result_state().subsidized_amount,
+        Balance::ZERO,
+        "the first call should not be subsidized"
+    );
+
+    // Balance is now zero, so the skip kicks in
+    promise_batch_action_function_call_weight(&mut logic, index, 1, Gas::ZERO, 0)
+        .expect("should succeed via zero-balance exemption");
+
+    assert_eq!(
+        logic.result_state().subsidized_amount,
+        Balance::from_yoctonear(1),
+        "subsidized balance should be tracked correctly"
+    );
 }

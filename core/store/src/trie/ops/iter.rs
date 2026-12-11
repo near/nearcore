@@ -1,17 +1,14 @@
 //! Iterator implementation that is shared between DiskTrieIterator and MemTrieIterator.
-use std::ops::Bound;
-use std::sync::Arc;
-
-use itertools::Itertools;
-use near_primitives::errors::StorageError;
-use near_primitives::hash::CryptoHash;
-
+use super::interface::{GenericTrieInternalStorage, GenericTrieNode};
 use crate::NibbleSlice;
 use crate::trie::iterator::DiskTrieIteratorInner;
 use crate::trie::trie_storage_update::TrieStorageNodePtr;
 use crate::trie::{AccessOptions, ValueHandle};
-
-use super::interface::{GenericTrieInternalStorage, GenericTrieNode};
+use itertools::Itertools;
+use near_primitives::errors::StorageError;
+use near_primitives::hash::CryptoHash;
+use std::ops::Bound;
+use std::sync::Arc;
 
 /// The TrieItem is a tuple of (key, value) of the node.
 pub type TrieItem = (Vec<u8>, Vec<u8>);
@@ -111,18 +108,14 @@ where
     /// Create a new iterator.
     /// If `start` is specified, the iterator will be positioned on the first element
     /// with key >= `start`, without recording nodes accessed during the seek.
-    pub fn new(
-        trie_interface: I,
-        prune_condition: Option<Box<dyn Fn(&Vec<u8>) -> bool>>,
-    ) -> Result<Self, StorageError> {
-        let iter = Self {
+    pub fn new(trie_interface: I, prune_condition: Option<Box<dyn Fn(&Vec<u8>) -> bool>>) -> Self {
+        Self {
             trail: Vec::with_capacity(8),
             key_nibbles: Vec::with_capacity(64),
             initialized: false,
             trie_interface,
             prune_condition,
-        };
-        Ok(iter)
+        }
     }
 
     /// Position the iterator on the first element with key >= `key`.

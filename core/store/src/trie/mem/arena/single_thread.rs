@@ -37,10 +37,8 @@ pub struct STArena {
 }
 
 impl STArena {
-    /// Creates a new memory region of the given size to store trie nodes.
-    /// The `max_size_in_bytes` can be conservatively large as long as it
-    /// can fit into virtual memory (which there are terabytes of). The actual
-    /// memory usage will only be as much as is needed.
+    /// Creates a new memory region to store trie nodes. The actual memory usage
+    /// will only be as much as is needed.
     pub fn new(name: String) -> Self {
         Self { memory: Default::default(), allocator: Allocator::new(name) }
     }
@@ -57,6 +55,7 @@ impl STArena {
                 name,
                 active_allocs_bytes,
                 active_allocs_count,
+                0,
             ),
         };
         arena.allocator.update_memory_usage_gauge(&arena.memory);
@@ -90,7 +89,7 @@ impl ArenaMut for STArena {
         &mut self.memory
     }
 
-    fn alloc(&mut self, size: usize) -> ArenaSliceMut<Self::Memory> {
+    fn alloc(&mut self, size: usize) -> ArenaSliceMut<'_, Self::Memory> {
         self.allocator.allocate(&mut self.memory, size)
     }
 }

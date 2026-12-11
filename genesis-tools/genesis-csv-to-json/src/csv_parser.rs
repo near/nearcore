@@ -10,7 +10,7 @@ use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::receipt::ReceiptV0;
 use near_primitives::receipt::{ActionReceipt, Receipt, ReceiptEnum};
 use near_primitives::state_record::StateRecord;
-use near_primitives::transaction::{Action, FunctionCallAction};
+use near_primitives::transaction::Action;
 use near_primitives::types::{AccountId, AccountInfo, Balance, Gas};
 use std::fs::File;
 use std::io::Read;
@@ -204,10 +204,10 @@ fn account_records(row: &Row, gas_price: Balance) -> Vec<StateRecord> {
         (row.foundation_pks.clone(), FOUNDATION_METHOD_NAMES),
     ] {
         for pk in pks {
-            res.push(StateRecord::AccessKey {
-                account_id: row.account_id.clone(),
-                public_key: pk,
-                access_key: AccessKey {
+            res.push(StateRecord::access_key(
+                row.account_id.clone(),
+                pk,
+                AccessKey {
                     nonce: 0,
                     permission: AccessKeyPermission::FunctionCall(FunctionCallPermission {
                         allowance: None,
@@ -215,17 +215,13 @@ fn account_records(row: &Row, gas_price: Balance) -> Vec<StateRecord> {
                         method_names: method_names.iter().map(|x| (*x).to_string()).collect(),
                     }),
                 },
-            })
+            ))
         }
     }
 
     // Add full access keys.
     for pk in row.full_pks.clone() {
-        res.push(StateRecord::AccessKey {
-            account_id: row.account_id.clone(),
-            public_key: pk,
-            access_key: AccessKey::full_access(),
-        })
+        res.push(StateRecord::access_key(row.account_id.clone(), pk, AccessKey::full_access()))
     }
 
     // Add smart contract code if was specified.
@@ -265,12 +261,7 @@ fn account_records(row: &Row, gas_price: Balance) -> Vec<StateRecord> {
                 gas_price,
                 output_data_receivers: vec![],
                 input_data_ids: vec![],
-                actions: vec![Action::FunctionCall(Box::new(FunctionCallAction {
-                    method_name: "init".to_string(),
-                    args,
-                    gas: INIT_GAS,
-                    deposit: Balance::ZERO,
-                }))],
+                actions: vec![Action::function_call("init", args, INIT_GAS)],
             }),
         });
         res.push(StateRecord::PostponedReceipt(Box::new(receipt)));
@@ -280,16 +271,13 @@ fn account_records(row: &Row, gas_price: Balance) -> Vec<StateRecord> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
+    use super::*;
     use chrono::TimeZone;
     use csv::WriterBuilder;
-    use tempfile::NamedTempFile;
-
     use near_crypto::KeyType;
-
-    use super::*;
     use near_primitives::network::PeerId;
+    use std::path::Path;
+    use tempfile::NamedTempFile;
 
     #[test]
     fn test_with_file() {

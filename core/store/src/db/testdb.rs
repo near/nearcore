@@ -1,10 +1,9 @@
+use crate::db::{DBIterator, DBOp, DBSlice, DBTransaction, Database, refcount};
+use crate::{DBCol, StoreStatistics, deserialized_column};
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
-
-use crate::db::{DBIterator, DBOp, DBSlice, DBTransaction, Database, refcount};
-use crate::{DBCol, StoreStatistics, deserialized_column};
 
 /// An in-memory database intended for tests and IO-agnostic estimations.
 pub struct TestDB {
@@ -104,7 +103,7 @@ impl Database for TestDB {
                 DBOp::UpdateRefcount { col, key, value } => {
                     let existing = db[col].get(&key).map(Vec::as_slice);
                     let operands = [value.as_slice()];
-                    let merged = refcount::refcount_merge(existing, operands);
+                    let merged = refcount::refcount_merge(col, existing, operands);
                     if merged.is_empty() {
                         db[col].remove(&key);
                     } else {

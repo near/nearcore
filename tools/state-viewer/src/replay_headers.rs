@@ -1,13 +1,9 @@
-use itertools::Itertools;
 use near_chain::BlockHeader;
 use near_chain::ChainStore;
 use near_chain::ChainStoreAccess;
-use near_chain_primitives::error::Error;
 use near_epoch_manager::EpochManager;
 use near_epoch_manager::EpochManagerAdapter;
-use near_epoch_manager::EpochManagerHandle;
 use near_primitives::epoch_block_info::BlockInfo;
-use near_primitives::stateless_validation::chunk_endorsements_bitmap::ChunkEndorsementsBitmap;
 use near_primitives::types::AccountId;
 use near_primitives::types::ValidatorKickoutReason;
 use near_primitives::types::{BlockHeight, ValidatorInfoIdentifier};
@@ -21,7 +17,7 @@ use std::path::Path;
 
 /// Replays the headers for the blocks between `start_height` and `end-height`.
 /// If `start_height` is not set, uses the genesis height. If `end_height` is not set, uses the chain head.
-/// The headers are replayed by updating the [`EpochManager`] with the headers (by calling `add_validator_proposals`)
+/// The headers are replayed by updating the [`EpochManager`] with the headers (by calling `record_block_info`)
 /// and then comparing the resulting validator information ([`EpochValidatorInfo`]) in the original operation of
 /// the chain (from the read-only store) and from the replay of the headers.
 pub(crate) fn replay_headers(
@@ -48,28 +44,25 @@ pub(crate) fn replay_headers(
 
     for height in start_height..=end_height {
         if let Ok(block_hash) = chain_store.get_block_hash_by_height(height) {
-            let header = chain_store.get_block_header(&block_hash).unwrap().clone();
+            let header = chain_store.get_block_header(&block_hash).unwrap();
             tracing::trace!(%height, ?header, "height and header");
 
-            let block_info = get_block_info(&header, &chain_store, epoch_manager.as_ref())
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "Failed to add chunk endorsements for block height {}: {:#}",
-                        header.height(),
-                        e
-                    )
-                });
+            let block_info = get_block_info(&header, &chain_store, epoch_manager.as_ref());
             epoch_manager_replay
-                .add_validator_proposals(block_info, *header.random_value())
+                .record_block_info(block_info, *header.random_value())
                 .unwrap()
-                .commit()
-                .unwrap();
+                .store_update
+                .commit();
 
-            if epoch_manager
-                .is_last_block_in_finished_epoch(&block_hash)
-                .expect("Could not determine if block is last block in epoch")
+            // Genesis has an `EpochInfo` for its hash but no epoch summary.
+            if !header.is_genesis()
+                && epoch_manager
+                    .is_last_block_in_finished_epoch(&block_hash)
+                    .expect("Could not determine if block is last block in epoch")
             {
-                let identifier = ValidatorInfoIdentifier::BlockHash(block_hash);
+                // `EpochId` reads the epoch summary (`DBCol::EpochValidatorInfo`), which is not
+                // GC'd, so it works for every finished epoch.
+                let identifier = ValidatorInfoIdentifier::EpochId(*header.epoch_id());
                 let original_validators =
                     epoch_manager.get_validator_info(identifier.clone()).unwrap();
                 let replayed_validators =
@@ -211,59 +204,15 @@ fn get_validator_kickouts(
 }
 
 /// Returns the [`BlockInfo`] corresponding to the header.
-/// This function may override the resulting [`BlockInfo`] based on certain protocol versions.
 fn get_block_info(
     header: &BlockHeader,
     chain_store: &ChainStore,
-    epoch_manager: &EpochManagerHandle,
-) -> Result<BlockInfo, Error> {
-    // Note(#11900): Until the chunk endorsements in block header are enabled, we generate the chunk endorsement bitmap
-    // in the following from the chunk endorsement signatures in the block body.
-    // TODO(#11900): Remove this code after ChunkEndorsementsInBlockHeader is stabilized.
-    let chunk_endorsements_bitmap: Option<ChunkEndorsementsBitmap> =
-        if header.chunk_endorsements().is_none() {
-            let block = chain_store.get_block(header.hash())?;
-            let chunks = block.chunks();
-            let epoch_id = block.header().epoch_id();
-            let shard_layout = epoch_manager.get_shard_layout(epoch_id)?;
-
-            let endorsement_signatures = block.chunk_endorsements().to_vec();
-            assert_eq!(endorsement_signatures.len(), chunks.len());
-
-            let mut bitmap = ChunkEndorsementsBitmap::new(chunks.len());
-
-            let prev_block_epoch_id =
-                epoch_manager.get_epoch_id_from_prev_block(header.prev_hash())?;
-            for (shard_index, chunk_header) in chunks.iter().enumerate() {
-                let shard_id = shard_layout.get_shard_id(shard_index).unwrap();
-                let endorsements = &endorsement_signatures[shard_index];
-                if !chunk_header.is_new_chunk() {
-                    assert_eq!(endorsements.len(), 0);
-                    bitmap.add_endorsements(shard_index, vec![]);
-                } else {
-                    let assignments = epoch_manager
-                        .get_chunk_validator_assignments(
-                            &prev_block_epoch_id,
-                            shard_id,
-                            chunk_header.height_created(),
-                        )?
-                        .ordered_chunk_validators();
-                    assert_eq!(endorsements.len(), assignments.len());
-                    bitmap.add_endorsements(
-                        shard_index,
-                        endorsements.iter().map(|signature| signature.is_some()).collect_vec(),
-                    );
-                }
-            }
-            Some(bitmap)
-        } else {
-            None
-        };
-    Ok(BlockInfo::from_header_and_endorsements(
-        &header,
-        chain_store.get_block_height(header.last_final_block()).unwrap(),
-        chunk_endorsements_bitmap,
-    ))
+    epoch_manager: &dyn EpochManagerAdapter,
+) -> BlockInfo {
+    let last_finalized_height = chain_store.get_block_height(header.last_final_block()).unwrap();
+    let current_protocol_version =
+        epoch_manager.get_epoch_protocol_version(header.epoch_id()).unwrap();
+    BlockInfo::from_header(&header, last_finalized_height, current_protocol_version)
 }
 
 /// Returns a stored that reads from the original chain store, but also allows writes to a temporary DB.

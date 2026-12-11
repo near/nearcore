@@ -1,11 +1,10 @@
-use std::collections::BTreeMap;
-
 use crate::errors::RuntimeError;
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_parameters::config::CongestionControlConfig;
 use near_primitives_core::types::{Gas, ShardId};
 use near_schema_checker_lib::ProtocolSchema;
 use ordered_float::NotNan;
+use std::collections::BTreeMap;
 
 /// This class combines the congestion control config, congestion info and
 /// missed chunks count. It contains the main congestion control logic and
@@ -98,17 +97,6 @@ impl CongestionControl {
         // `clamped_f64_fraction` clamps to exactly 1.0.
         debug_assert!(congestion_level <= 1.0);
         congestion_level == 1.0
-    }
-
-    /// How much data another shard can send to us in the next block.
-    pub fn outgoing_size_limit(&self, sender_shard: ShardId) -> u64 {
-        if sender_shard == ShardId::from(self.info.allowed_shard()) {
-            // The allowed shard is allowed to send more data to us.
-            self.config.outgoing_receipts_big_size_limit
-        } else {
-            // Other shards have a low standard limit.
-            self.config.outgoing_receipts_usual_size_limit
-        }
     }
 
     /// How much gas we accept for executing new transactions going to any
@@ -354,10 +342,6 @@ impl CongestionInfo {
     /// of the shards from sending anything to `own_shard`. But to guarantee
     /// progress, we allow one shard to send `allowed_shard_outgoing_gas`
     /// in the next chunk.
-    ///
-    /// It is also used to determine the size limit for outgoing receipts from sender shards.
-    /// Only the allowed shard can send receipts of size `outgoing_receipts_big_size_limit`.
-    /// Other shards can only send receipts of size `outgoing_receipts_usual_size_limit`.
     pub fn finalize_allowed_shard(
         &mut self,
         own_shard: ShardId,
@@ -518,15 +502,14 @@ impl ShardAcceptsTransactions {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use itertools::Itertools;
     use near_parameters::RuntimeConfigStore;
     use near_primitives_core::version::PROTOCOL_VERSION;
 
-    use super::*;
-
     fn get_config() -> CongestionControlConfig {
         // Fix the initial configuration of congestion control for the tests.
-        let runtime_config_store = RuntimeConfigStore::new(None);
+        let runtime_config_store = RuntimeConfigStore::new();
         let runtime_config = runtime_config_store.get_config(PROTOCOL_VERSION);
         runtime_config.congestion_control_config
     }

@@ -1,9 +1,7 @@
 use crate::{TrieAccess, TrieUpdate, get, get_pure, set};
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_primitives::errors::{IntegerOverflowError, StorageError};
-use near_primitives::receipt::{
-    BufferedReceiptIndices, ReceiptOrStateStoredReceipt, TrieQueueIndices,
-};
+use near_primitives::receipt::{BufferedReceiptIndices, StateStoredReceipt, TrieQueueIndices};
 use near_primitives::trie_key::TrieKey;
 use near_primitives::types::ShardId;
 
@@ -256,10 +254,23 @@ impl DelayedReceiptQueue {
         let indices = crate::get_delayed_receipt_indices(trie)?;
         Ok(Self { indices: indices.into() })
     }
+
+    /// Restores the item removed by the most recent `pop_front` call.
+    pub fn undo_last_pop(
+        &mut self,
+        state_update: &mut TrieUpdate,
+        item: &StateStoredReceipt<'_>,
+    ) -> Result<(), IntegerOverflowError> {
+        let index = self.indices.first_index.checked_sub(1).ok_or(IntegerOverflowError)?;
+        set(state_update, self.trie_key(index), item);
+        self.indices.first_index = index;
+        self.write_indices(state_update);
+        Ok(())
+    }
 }
 
 impl TrieQueue for DelayedReceiptQueue {
-    type Item<'a> = ReceiptOrStateStoredReceipt<'a>;
+    type Item<'a> = StateStoredReceipt<'a>;
 
     fn load_indices(&self, trie: &dyn TrieAccess) -> Result<TrieQueueIndices, StorageError> {
         crate::get_delayed_receipt_indices(trie).map(TrieQueueIndices::from)
@@ -288,7 +299,7 @@ impl ShardsOutgoingReceiptBuffer {
         Ok(Self { shards_indices })
     }
 
-    pub fn to_shard(&mut self, shard_id: ShardId) -> OutgoingReceiptBuffer {
+    pub fn to_shard(&mut self, shard_id: ShardId) -> OutgoingReceiptBuffer<'_> {
         OutgoingReceiptBuffer { shard_id, parent: self }
     }
 
@@ -307,7 +318,7 @@ impl ShardsOutgoingReceiptBuffer {
 }
 
 impl TrieQueue for OutgoingReceiptBuffer<'_> {
-    type Item<'a> = ReceiptOrStateStoredReceipt<'a>;
+    type Item<'a> = StateStoredReceipt<'a>;
 
     fn load_indices(&self, trie: &dyn TrieAccess) -> Result<TrieQueueIndices, StorageError> {
         let all_indices: BufferedReceiptIndices =
@@ -377,17 +388,16 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
-    use std::collections::VecDeque;
-
     use super::*;
     use crate::Trie;
     use crate::test_utils::{TestTriesBuilder, gen_receipts};
-    use near_primitives::receipt::Receipt;
+    use near_parameters::RuntimeConfig;
+    use near_primitives::receipt::{Receipt, StateStoredReceiptMetadata};
     use near_primitives::shard_layout::ShardLayout;
     use rand::seq::SliceRandom;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha20Rng;
+    use std::collections::VecDeque;
 
     #[test]
     fn test_delayed_receipts_queue() {
@@ -402,7 +412,7 @@ mod tests {
     }
 
     /// Add given receipts to the delayed receipts queue, then use
-    /// `ReceiptIterator` to read them back and assert it has the same receipts
+    /// `TrieQueueIterator` to read them back and assert it has the same receipts
     /// in the same order. Then pop from the queue and check they are the same
     /// receipts.
     #[track_caller]
@@ -493,19 +503,19 @@ mod tests {
         }
     }
 
-    /// Add given receipts to the  receipts queue, then use `ReceiptIterator` to
+    /// Add given receipts to the  receipts queue, then use `TrieQueueIterator` to
     /// read them back and assert it has the same receipts in the same order.
     #[track_caller]
     fn check_push_to_receipt_queue(
         input_receipts: &[Receipt],
         trie: &mut TrieUpdate,
-        queue: &mut impl for<'a> TrieQueue<Item<'a> = ReceiptOrStateStoredReceipt<'a>>,
+        queue: &mut impl for<'a> TrieQueue<Item<'a> = StateStoredReceipt<'a>>,
     ) {
         for receipt in input_receipts {
-            let receipt = ReceiptOrStateStoredReceipt::Receipt(Cow::Borrowed(receipt));
+            let receipt = state_stored_receipt(receipt);
             queue.push_back(trie, &receipt).expect("pushing must not fail");
         }
-        let iterated_receipts: Vec<ReceiptOrStateStoredReceipt> =
+        let iterated_receipts: Vec<StateStoredReceipt> =
             queue.iter(trie, true).collect::<Result<_, _>>().expect("iterating should not fail");
         let iterated_receipts: Vec<Receipt> =
             iterated_receipts.into_iter().map(|receipt| receipt.into_receipt()).collect();
@@ -520,10 +530,10 @@ mod tests {
     fn check_receipt_queue_contains_receipts(
         input_receipts: &[Receipt],
         trie: &mut TrieUpdate,
-        queue: &mut impl for<'a> TrieQueue<Item<'a> = ReceiptOrStateStoredReceipt<'a>>,
+        queue: &mut impl for<'a> TrieQueue<Item<'a> = StateStoredReceipt<'a>>,
     ) {
         // check 2: assert newly loaded queue still contains the receipts
-        let iterated_receipts: Vec<ReceiptOrStateStoredReceipt> =
+        let iterated_receipts: Vec<StateStoredReceipt> =
             queue.iter(trie, true).collect::<Result<_, _>>().expect("iterating should not fail");
         let iterated_receipts: Vec<Receipt> =
             iterated_receipts.into_iter().map(|receipt| receipt.into_receipt()).collect();
@@ -536,6 +546,12 @@ mod tests {
             popped.push(receipt);
         }
         assert_eq!(input_receipts, popped, "receipts were not popped correctly");
+    }
+
+    fn state_stored_receipt(receipt: &Receipt) -> StateStoredReceipt<'_> {
+        let metadata = StateStoredReceiptMetadata::compute(receipt, &RuntimeConfig::test())
+            .expect("computing receipt metadata must not fail");
+        StateStoredReceipt::new_borrowed(receipt, metadata)
     }
 
     fn init_state() -> TrieUpdate {
@@ -628,7 +644,7 @@ mod tests {
     /// And so on, the phases repeat.
     fn generate_random_operation(rng: &mut impl Rng, i: usize) -> RandomOperation {
         // The mode of operations switches every 100 operations.
-        let mode = if (i / 100) % 2 == 0 { "random_balanced" } else { "mostly_pops" };
+        let mode = if (i / 100).is_multiple_of(2) { "random_balanced" } else { "mostly_pops" };
 
         let weighted_items = match mode {
             "random_balanced" => {

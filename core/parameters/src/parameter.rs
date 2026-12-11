@@ -23,6 +23,14 @@ pub enum Parameter {
     GasRefundPenalty,
     /// Minimum gas refund tax.
     MinGasRefundPenalty,
+    /// Minimum price at which the gas attached to a receipt is purchased. The price at which it is
+    /// burned might be lower, in which case the difference is refunded after execution.
+    MinGasPurchasePrice,
+    /// How much creating an account should cost in NEAR. Taken into account when burning gas for
+    /// account creation.
+    AccountCreationCharge,
+    /// Limits access to uncached contracts in executed receipts per chunk.
+    MaxColdContractBytesPerChunk,
 
     /// Stateless validation config
     /// Size limit for storage proof generated while executing receipts in a chunk.
@@ -36,14 +44,21 @@ pub enum Parameter {
     /// A witness contains transactions from both the previous chunk and the current one.
     /// This parameter limits the sum of sizes of transactions from both of those chunks.
     CombinedTransactionsSizeLimit,
-    /// The standard size limit for outgoing receipts aimed at a single shard.
-    /// This limit is pretty small to keep the size of source_receipt_proofs under control.
-    /// It limits the total sum of outgoing receipts, not individual receipts.
-    OutgoingReceiptsUsualSizeLimit,
-    /// Large size limit for outgoing receipts to a shard, used when it's safe
-    /// to send a lot of receipts without making the state witness too large.
-    /// It limits the total sum of outgoing receipts, not individual receipts.
-    OutgoingReceiptsBigSizeLimit,
+
+    // External contract calls config
+    /// Max size of an external contract call, in bytes.
+    MaxExternalCallSize,
+    /// Max storage proof an external call's run may record, in bytes.
+    MaxExternalCallRecordedSize,
+    /// The share of the chunk's compute limit that its external calls may use.
+    ExternalCallsChunkComputeShare,
+    /// The share of `main_storage_proof_size_soft_limit` that a chunk's external calls may
+    /// record.
+    ExternalCallsChunkStorageProofShare,
+    /// The share of `combined_transactions_size_limit` that a chunk's external calls may take.
+    ExternalCallsChunkTransactionsSizeShare,
+    /// Max number of external contract calls in a chunk.
+    MaxExternalCallsPerChunk,
 
     // Account creation config
     MinAllowedTopLevelAccountLength,
@@ -77,6 +92,12 @@ pub enum Parameter {
     ActionDeterministicStateInit,
     ActionDeterministicStateInitPerEntry,
     ActionDeterministicStateInitPerByte,
+    ActionUniversalStateInit,
+    ActionUniversalStateInitPerEntry,
+    ActionUniversalStateInitPerByte,
+    ActionGasKeyTransfer,
+    ActionGasKeyByte,
+    ActionGasKeyNonceWriteBase,
 
     // Smart contract dynamic gas costs
     WasmRegularOpCost,
@@ -105,11 +126,29 @@ pub enum Parameter {
     WasmKeccak256Byte,
     WasmKeccak512Base,
     WasmKeccak512Byte,
+    #[strum(serialize = "wasm_sha3_256_base")]
+    WasmSha3256Base,
+    #[strum(serialize = "wasm_sha3_256_byte")]
+    WasmSha3256Byte,
+    #[strum(serialize = "wasm_sha3_384_base")]
+    WasmSha3384Base,
+    #[strum(serialize = "wasm_sha3_384_byte")]
+    WasmSha3384Byte,
+    #[strum(serialize = "wasm_sha3_512_base")]
+    WasmSha3512Base,
+    #[strum(serialize = "wasm_sha3_512_byte")]
+    WasmSha3512Byte,
     WasmRipemd160Base,
     WasmRipemd160Block,
     WasmEcrecoverBase,
     WasmEd25519VerifyBase,
     WasmEd25519VerifyByte,
+    WasmP256VerifyBase,
+    WasmP256VerifyByte,
+    WasmMlDsaVerifyBase,
+    WasmMlDsaVerifyByte,
+    WasmUniversalStateInitToAccountIdBase,
+    WasmUniversalStateInitToAccountIdByte,
     WasmLogBase,
     WasmLogByte,
     WasmStorageWriteBase,
@@ -149,6 +188,7 @@ pub enum Parameter {
     WasmAltBn128G1SumElement,
     WasmYieldCreateBase,
     WasmYieldCreateByte,
+    WasmYieldCreateWithIdBase,
     WasmYieldResumeBase,
     WasmYieldResumeByte,
     WasmBls12381P1SumBase,
@@ -172,6 +212,7 @@ pub enum Parameter {
 
     // Smart contract limits
     MaxGasBurnt,
+    MaxGasBurntExternal,
     MaxGasBurntView,
     MaxStackHeight,
     InitialMemoryPages,
@@ -183,6 +224,7 @@ pub enum Parameter {
     MaxTotalLogLength,
     MaxTotalPrepaidGas,
     MaxActionsPerReceipt,
+    MaxDeployActionsPerReceipt,
     MaxNumberBytesMethodNames,
     MaxLengthMethodName,
     MaxArgumentsLength,
@@ -194,21 +236,44 @@ pub enum Parameter {
     MaxLengthStorageValue,
     MaxPromisesPerFunctionCallAction,
     MaxNumberInputDataDependencies,
+    MaxReceiptTotalInputSize,
+    /// Max number of access keys the state-init actions in one receipt may commit to, in total.
+    MaxUniversalStateInitKeys,
+    /// Max number of storage entries the state-init actions in one receipt may carry, in total.
+    MaxStateInitEntries,
+    /// Max number of gas key nonces the actions in one receipt may add, in total.
+    MaxGasKeyNoncesAddedPerReceipt,
+    /// Max number of gas key nonces the actions in one receipt may remove, in total.
+    MaxGasKeyNoncesRemovedPerReceipt,
     MaxFunctionsNumberPerContract,
     MaxLocalsPerContract,
-    AccountIdValidityRulesVersion,
+    MinContractSizePerLocal,
     YieldTimeoutLengthInBlocks,
     MaxYieldPayloadSize,
     MaxTablesPerContract,
     MaxElementsPerContractTable,
+    MaxFunctionBodySize,
+    MaxInstrumentedCodeSize,
+    MaxBlocksPerFunction,
+    MaxBlocksPerContract,
+    MaxTypesPerContract,
+    MaxParamsPerFunction,
+    MaxParamsPerContract,
+    MaxOperandStackBytesPerFunction,
+    MaxGlobalsPerContract,
 
     // Contract runtime features
-    FlatStorageReads,
     FixContractLoadingCost,
+    FixContractLoadingError,
     VmKind,
-    EthImplicitAccounts,
-    DiscardCustomSections,
-    ReftypesBulkMemory,
+    // TODO(universal-accounts): delete this once MIN_SUPPORTED_PROTOCOL_VERSION is
+    // past protocol version 88, where the feature is enabled.
+    UniversalAccounts,
+    // Flag for the `CanonicalUniversalStateInit` protocol feature.
+    CanonicalUniversalStateInit,
+    FixMlDsaCostCharging,
+    // Flag for the `FixRegisterInputCharging` protocol feature.
+    FixRegisterInputCharging,
 
     // Congestion Control
     MaxCongestionIncomingGas,
@@ -222,9 +287,7 @@ pub enum Parameter {
     MaxTxGas,
     MinTxGas,
     RejectTxCongestionThreshold,
-
-    // Use the StateStoredReceipt structure when storing receipts in State.
-    UseStateStoredReceipt,
+    MinReceiptCongestionSize,
 
     // Bandwidth scheduler
     MaxShardBandwidth,
@@ -236,13 +299,39 @@ pub enum Parameter {
     ActionDeployGlobalContract,
     ActionDeployGlobalContractPerByte,
     GlobalContractStorageAmountPerByte,
+    /// Compute cost charged when applying a `GlobalContractDistribution`
+    /// receipt on the receiver shard (covers precompilation overhead).
+    DeployGlobalContractExecutionBase,
+    /// Per-byte compute cost charged when applying a
+    /// `GlobalContractDistribution` receipt, scaled by deployed code size.
+    DeployGlobalContractExecutionPerByte,
+    /// Gas charged at transaction conversion for each ML-DSA-65 signature the
+    /// transaction triggers verification of: its own signature (if signed with
+    /// an ML-DSA-65 key) plus each `Delegate` action carrying an ML-DSA-65
+    /// inner signer. ML-DSA-65 verification is materially slower than the
+    /// classical schemes, so this charges its extra cost; the signer pays for
+    /// that work as part of buying the transaction. Accepts the
+    /// `{gas: ..., compute: ...}` form to set the compute cost independently
+    /// of the gas cost.
+    #[strum(serialize = "ml_dsa_65_verification_cost")]
+    MlDsa65VerificationCost,
 
     ActionUseGlobalContract,
     ActionUseGlobalContractPerIdentifierByte,
-    GlobalContractHostFns,
 
-    // Flag to enabled deterministic account ids
-    DeterministicAccountIds,
+    // Flag to enable the ML-DSA-65 verification host function
+    MlDsaVerifyHostFn,
+
+    // Flag to enable the sha3_256, sha3_384 and sha3_512 host functions
+    #[strum(serialize = "sha3_host_fns")]
+    Sha3HostFns,
+
+    // Fix the (0, ±2) corner case in BLS12-381 sum and decompress host
+    // functions (NEP-488). These points lie on the curve but outside the G1/G2
+    // subgroup; previously the host function returned an error for them, now
+    // they are handled correctly. All other inputs were already handled
+    // correctly.
+    Bls12381NotInGroupFix,
 }
 
 #[derive(
@@ -282,6 +371,12 @@ pub enum FeeParameter {
     ActionDeterministicStateInit,
     ActionDeterministicStateInitPerByte,
     ActionDeterministicStateInitPerEntry,
+    ActionUniversalStateInit,
+    ActionUniversalStateInitPerByte,
+    ActionUniversalStateInitPerEntry,
+    ActionGasKeyTransfer,
+    ActionGasKeyByte,
+    ActionGasKeyNonceWriteBase,
 }
 
 impl Parameter {
@@ -290,6 +385,7 @@ impl Parameter {
     pub fn vm_limits() -> slice::Iter<'static, Parameter> {
         [
             Parameter::MaxGasBurnt,
+            Parameter::MaxGasBurntExternal,
             Parameter::MaxStackHeight,
             Parameter::InitialMemoryPages,
             Parameter::MaxMemoryPages,
@@ -300,6 +396,7 @@ impl Parameter {
             Parameter::MaxTotalLogLength,
             Parameter::MaxTotalPrepaidGas,
             Parameter::MaxActionsPerReceipt,
+            Parameter::MaxDeployActionsPerReceipt,
             Parameter::MaxNumberBytesMethodNames,
             Parameter::MaxLengthMethodName,
             Parameter::MaxArgumentsLength,
@@ -311,14 +408,28 @@ impl Parameter {
             Parameter::MaxLengthStorageValue,
             Parameter::MaxPromisesPerFunctionCallAction,
             Parameter::MaxNumberInputDataDependencies,
+            Parameter::MaxReceiptTotalInputSize,
+            Parameter::MaxUniversalStateInitKeys,
+            Parameter::MaxStateInitEntries,
+            Parameter::MaxGasKeyNoncesAddedPerReceipt,
+            Parameter::MaxGasKeyNoncesRemovedPerReceipt,
             Parameter::MaxFunctionsNumberPerContract,
             Parameter::MaxLocalsPerContract,
-            Parameter::AccountIdValidityRulesVersion,
+            Parameter::MinContractSizePerLocal,
             Parameter::YieldTimeoutLengthInBlocks,
             Parameter::MaxYieldPayloadSize,
             Parameter::PerReceiptStorageProofSizeLimit,
             Parameter::MaxTablesPerContract,
             Parameter::MaxElementsPerContractTable,
+            Parameter::MaxFunctionBodySize,
+            Parameter::MaxInstrumentedCodeSize,
+            Parameter::MaxBlocksPerFunction,
+            Parameter::MaxBlocksPerContract,
+            Parameter::MaxTypesPerContract,
+            Parameter::MaxParamsPerFunction,
+            Parameter::MaxParamsPerContract,
+            Parameter::MaxOperandStackBytesPerFunction,
+            Parameter::MaxGlobalsPerContract,
         ]
         .iter()
     }
@@ -354,6 +465,12 @@ impl From<ActionCosts> for FeeParameter {
             ActionCosts::deterministic_state_init_entry => {
                 Self::ActionDeterministicStateInitPerEntry
             }
+            ActionCosts::universal_state_init_base => Self::ActionUniversalStateInit,
+            ActionCosts::universal_state_init_byte => Self::ActionUniversalStateInitPerByte,
+            ActionCosts::universal_state_init_entry => Self::ActionUniversalStateInitPerEntry,
+            ActionCosts::gas_key_transfer_base => Self::ActionGasKeyTransfer,
+            ActionCosts::gas_key_byte => Self::ActionGasKeyByte,
+            ActionCosts::gas_key_nonce_write_base => Self::ActionGasKeyNonceWriteBase,
         }
     }
 }

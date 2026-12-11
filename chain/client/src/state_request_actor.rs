@@ -1,46 +1,86 @@
-use std::collections::VecDeque;
-use std::sync::Arc;
-
+use crate::metrics;
+use near_async::ActorSystem;
 use near_async::messaging::{Actor, Handler};
+use near_async::multithread::MultithreadRuntimeHandle;
 use near_async::time::{Clock, Duration, Instant};
 use near_chain::Error;
 use near_chain::state_sync::ChainStateSyncAdapter;
 use near_chain::types::RuntimeAdapter;
+use near_chain_configs::ClientConfig;
 use near_epoch_manager::EpochManagerAdapter;
-use near_network::client::{StatePartOrHeader, StateRequestHeader, StateRequestPart};
-use near_network::types::{StateResponseInfo, StateResponseInfoV2};
-use near_primitives::errors::EpochError;
-use near_primitives::hash::CryptoHash;
-use near_primitives::state_part::StatePart;
-use near_primitives::state_sync::{
-    ShardStateSyncResponse, ShardStateSyncResponseHeader, ShardStateSyncResponseHeaderV2,
+use near_network::client::{
+    StatePartOrHeader, StateRequestHeader, StateRequestPart, StateRequestResponse,
 };
+use near_network::types::{StateResponseInfo, StateResponseInfoV2};
+use near_primitives::hash::CryptoHash;
+use near_primitives::state_part::{StatePart, StatePartIndex};
+use near_primitives::state_sync::{ShardStateSyncResponse, ShardStateSyncResponseHeader};
 use near_primitives::types::ShardId;
-use near_primitives::version::ProtocolVersion;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::sync::Arc;
 
-use crate::metrics;
+/// Clones share one sliding window.
+#[derive(Clone)]
+pub struct StateRequestThrottle {
+    clock: Clock,
+    period: Duration,
+    limit: usize,
+    /// Admission times, oldest first.
+    admitted: Arc<Mutex<VecDeque<Instant>>>,
+}
+
+impl StateRequestThrottle {
+    fn new(clock: Clock, period: Duration, limit: usize) -> Self {
+        Self { clock, period, limit, admitted: Arc::new(Mutex::new(VecDeque::new())) }
+    }
+
+    pub fn from_config(clock: Clock, config: &ClientConfig) -> Self {
+        let limit = config
+            .state_requests_per_throttle_period
+            .saturating_mul(config.state_request_server_threads);
+        Self::new(clock, config.state_request_throttle_period, limit)
+    }
+
+    fn try_admit(&self) -> bool {
+        let mut admitted = self.admitted.lock();
+        // Read under the lock to keep the timestamps ordered.
+        let now = self.clock.now();
+        while let Some(&instant) = admitted.front() {
+            if now - instant > self.period {
+                admitted.pop_front();
+            } else {
+                break;
+            }
+        }
+        if admitted.len() >= self.limit {
+            drop(admitted);
+            tracing::debug!(target: "sync", "throttling state sync request");
+            metrics::STATE_SYNC_REQUESTS_THROTTLED_TOTAL.inc();
+            return false;
+        }
+        admitted.push_back(now);
+        true
+    }
+}
 
 /// Actor that handles state sync requests.
 pub struct StateRequestActor {
-    clock: Clock,
     state_sync_adapter: ChainStateSyncAdapter,
     epoch_manager: Arc<dyn EpochManagerAdapter>,
     chain_store: ChainStoreAdapter,
     genesis_hash: CryptoHash,
-    throttle_period: Duration,
-    num_state_requests_per_throttle_period: usize,
-    state_request_timestamps: Arc<Mutex<VecDeque<Instant>>>,
+    throttle: StateRequestThrottle,
 }
 
 impl Actor for StateRequestActor {}
 
 /// Result of sync hash validation for request processing
+#[derive(PartialEq)]
 enum SyncHashValidationResult {
-    Valid,      // Proceed with operation
-    Invalid,    // Return None response, continue processing
-    BadRequest, // Don't respond to the node, because the request is malformed.
+    Valid,    // Proceed with operation
+    Rejected, // Don't respond; the sync hash is invalid, from an old epoch, or can't be verified.
 }
 
 impl StateRequestActor {
@@ -49,49 +89,46 @@ impl StateRequestActor {
         runtime: Arc<dyn RuntimeAdapter>,
         epoch_manager: Arc<dyn EpochManagerAdapter>,
         genesis_hash: CryptoHash,
-        throttle_period: Duration,
-        num_state_requests_per_throttle_period: usize,
+        throttle: StateRequestThrottle,
     ) -> Self {
         let chain_store = ChainStoreAdapter::new(runtime.store().clone());
-        let state_sync_adapter = ChainStateSyncAdapter::new(
-            clock.clone(),
-            chain_store.clone(),
-            epoch_manager.clone(),
-            runtime.clone(),
-        );
-        Self {
-            clock,
-            state_sync_adapter,
-            epoch_manager,
-            chain_store,
-            genesis_hash,
-            throttle_period,
-            num_state_requests_per_throttle_period,
-            state_request_timestamps: Arc::new(Mutex::new(VecDeque::with_capacity(
-                num_state_requests_per_throttle_period,
-            ))),
-        }
+        let state_sync_adapter =
+            ChainStateSyncAdapter::new(clock, chain_store.clone(), epoch_manager.clone(), runtime);
+        Self { state_sync_adapter, epoch_manager, chain_store, genesis_hash, throttle }
     }
 
-    /// Returns true if this request needs to be **dropped** due to exceeding a
-    /// rate limit of state sync requests.
-    fn throttle_state_sync_request(&self) -> bool {
-        let mut timestamps = self.state_request_timestamps.lock();
-        let now = self.clock.now();
-        while let Some(&instant) = timestamps.front() {
-            // Assume that time is linear. While in different threads there might be some small differences,
-            // it should not matter in practice.
-            if now - instant > self.throttle_period {
-                timestamps.pop_front();
-            } else {
-                break;
-            }
+    /// The actors share one throttle, so that it limits the node as a whole.
+    pub fn spawn_multithread_actor(
+        clock: Clock,
+        actor_system: ActorSystem,
+        runtime: Arc<dyn RuntimeAdapter>,
+        epoch_manager: Arc<dyn EpochManagerAdapter>,
+        genesis_hash: CryptoHash,
+        config: &ClientConfig,
+    ) -> MultithreadRuntimeHandle<Self> {
+        actor_system.spawn_multithread_actor(
+            config.state_request_server_threads,
+            Self::make_actor_fn(clock, runtime, epoch_manager, genesis_hash, config),
+        )
+    }
+
+    fn make_actor_fn(
+        clock: Clock,
+        runtime: Arc<dyn RuntimeAdapter>,
+        epoch_manager: Arc<dyn EpochManagerAdapter>,
+        genesis_hash: CryptoHash,
+        config: &ClientConfig,
+    ) -> impl Fn() -> Self + Send + Sync + 'static {
+        let throttle = StateRequestThrottle::from_config(clock.clone(), config);
+        move || {
+            Self::new(
+                clock.clone(),
+                runtime.clone(),
+                epoch_manager.clone(),
+                genesis_hash,
+                throttle.clone(),
+            )
         }
-        if timestamps.len() >= self.num_state_requests_per_throttle_period {
-            return true;
-        }
-        timestamps.push_back(now);
-        false
     }
 
     fn get_sync_hash(
@@ -103,105 +140,87 @@ impl StateRequestActor {
             return Ok(None);
         }
         let header = self.chain_store.get_block_header(block_hash)?;
-        self.chain_store.get_current_epoch_sync_hash(header.epoch_id())
+        Ok(self.chain_store.get_current_epoch_sync_hash(header.epoch_id()))
     }
 
-    // TODO(darioush): Remove the code duplication with Chain.
-    fn check_sync_hash_validity(
-        &self,
-        sync_hash: &near_primitives::hash::CryptoHash,
-    ) -> Result<bool, near_chain::Error> {
-        // It's important to check that Block exists because we will sync with it.
-        // Do not replace with `get_block_header()`.
-        let _sync_block = self.chain_store.get_block(sync_hash)?;
-
-        let good_sync_hash = self.get_sync_hash(sync_hash)?;
-        Ok(good_sync_hash.as_ref() == Some(sync_hash))
-    }
-
-    /// Checks if the sync_hash belongs to an epoch that is too old.
+    /// Checks if the sync_hash belongs to an epoch that we know.
     /// We allow sync_hash from the current epoch and the immediately previous epoch.
-    fn is_sync_hash_from_old_epoch(&self, sync_hash: &CryptoHash) -> Result<bool, Error> {
+    fn is_sync_hash_from_known_recent_epoch(&self, sync_hash: &CryptoHash) -> Result<bool, Error> {
         let head = self.chain_store.head()?;
-        let sync_block_header = self.chain_store.get_block_header(sync_hash)?;
-        let sync_epoch_id = sync_block_header.epoch_id();
+        let sync_block = match self.chain_store.get_block(sync_hash) {
+            Ok(block) => block,
+            Err(near_chain::Error::DBNotFoundErr(_)) => {
+                // The block may be missing because it was garbage-collected or because
+                // this node hasn't switched to the new epoch yet. Either way, we can't
+                // determine the epoch, so treat it as unknown and drop the request.
+                tracing::debug!(target: "sync", ?sync_hash, "can't get sync_hash block for state request");
+                return Ok(false);
+            }
+            Err(err) => {
+                return Err(err);
+            }
+        };
+        let sync_epoch_id = sync_block.header().epoch_id();
 
         if sync_epoch_id == &head.epoch_id {
-            return Ok(false);
+            return Ok(true);
         }
 
         if let Ok(prev_epoch_id) =
             self.epoch_manager.get_prev_epoch_id_from_prev_block(&head.prev_block_hash)
         {
             if sync_epoch_id == &prev_epoch_id {
-                return Ok(false);
+                return Ok(true);
             }
         }
 
-        Ok(true)
+        Ok(false)
     }
 
     /// Validates sync hash and returns appropriate action to take.
     fn validate_sync_hash(&self, sync_hash: &CryptoHash) -> SyncHashValidationResult {
-        if self.is_sync_hash_from_old_epoch(sync_hash).unwrap_or(false) {
-            tracing::info!(
-                target: "sync",
-                "sync_hash didn't pass validation; belongs to an old epoch"
-            );
-            return SyncHashValidationResult::BadRequest;
-        }
-
-        match self.check_sync_hash_validity(sync_hash) {
-            Ok(true) => SyncHashValidationResult::Valid,
+        match self.is_sync_hash_from_known_recent_epoch(sync_hash) {
+            Ok(true) => {}
             Ok(false) => {
-                tracing::warn!(
+                tracing::info!(
                     target: "sync",
-                    "sync_hash didn't pass validation; possible divergence in sync hash computation"
+                    ?sync_hash,
+                    "sync_hash didn't pass validation; belongs to an unknown epoch"
                 );
-                SyncHashValidationResult::BadRequest
-            }
-            Err(near_chain::Error::DBNotFoundErr(_)) => {
-                // This case may appear in case of latency in epoch switching.
-                // Request sender is ready to sync but we still didn't get the block.
-                tracing::info!(target: "sync", "can't get sync_hash block for state request");
-                SyncHashValidationResult::Invalid
+                return SyncHashValidationResult::Rejected;
             }
             Err(err) => {
-                tracing::error!(target: "sync", ?err, "failed to verify sync_hash validity");
-                SyncHashValidationResult::Invalid
+                tracing::warn!(target: "sync", ?err, "failed to check sync_hash epoch");
+                return SyncHashValidationResult::Rejected;
             }
         }
-    }
 
-    /// Returns the protocol version used in the epoch containing the sync block.
-    /// This is used for synchronization related to the state parts format (see #14013 for details).
-    fn get_protocol_version_from_sync_hash(
-        &self,
-        sync_hash: &CryptoHash,
-    ) -> Result<ProtocolVersion, EpochError> {
-        let epoch_id = self.epoch_manager.get_epoch_id(sync_hash)?;
-        self.epoch_manager.get_epoch_protocol_version(&epoch_id)
+        let good_sync_hash = match self.get_sync_hash(sync_hash) {
+            Ok(sync_hash) => sync_hash,
+            Err(err) => {
+                tracing::debug!(target: "sync", ?err, "failed to get sync_hash for state request");
+                return SyncHashValidationResult::Rejected;
+            }
+        };
+
+        if good_sync_hash.as_ref() == Some(sync_hash) {
+            SyncHashValidationResult::Valid
+        } else {
+            tracing::warn!(
+                target: "sync",
+                "sync_hash didn't pass validation; possible divergence in sync hash computation"
+            );
+            SyncHashValidationResult::Rejected
+        }
     }
 }
 
 fn new_header_response(
     shard_id: ShardId,
     sync_hash: CryptoHash,
-    header: ShardStateSyncResponseHeaderV2,
-    protocol_version: ProtocolVersion,
+    header: ShardStateSyncResponseHeader,
 ) -> StatePartOrHeader {
-    let state_response = ShardStateSyncResponse::new_from_header(Some(header), protocol_version);
-    let state_response_info = StateResponseInfoV2 { shard_id, sync_hash, state_response };
-    let info = StateResponseInfo::V2(Box::new(state_response_info));
-    StatePartOrHeader(Box::new(info))
-}
-
-fn new_header_response_empty(
-    shard_id: ShardId,
-    sync_hash: CryptoHash,
-    protocol_version: ProtocolVersion,
-) -> StatePartOrHeader {
-    let state_response = ShardStateSyncResponse::new_from_header(None, protocol_version);
+    let state_response = ShardStateSyncResponse::new_from_header(header);
     let state_response_info = StateResponseInfoV2 { shard_id, sync_hash, state_response };
     let info = StateResponseInfo::V2(Box::new(state_response_info));
     StatePartOrHeader(Box::new(info))
@@ -210,30 +229,17 @@ fn new_header_response_empty(
 fn new_part_response(
     shard_id: ShardId,
     sync_hash: CryptoHash,
-    part_id: u64,
-    part: Option<StatePart>,
-    protocol_version: ProtocolVersion,
+    part_idx: StatePartIndex,
+    part: StatePart,
 ) -> StatePartOrHeader {
-    let part = part.map(|part| (part_id, part));
-    let state_response = ShardStateSyncResponse::new_from_part(part, protocol_version);
+    let state_response = ShardStateSyncResponse::new_from_part(part_idx, part);
     let state_response_info = StateResponseInfoV2 { shard_id, sync_hash, state_response };
     let info = StateResponseInfo::V2(Box::new(state_response_info));
     StatePartOrHeader(Box::new(info))
 }
 
-fn new_part_response_empty(
-    shard_id: ShardId,
-    sync_hash: CryptoHash,
-    protocol_version: ProtocolVersion,
-) -> StatePartOrHeader {
-    let state_response = ShardStateSyncResponse::new_from_part(None, protocol_version);
-    let state_response_info = StateResponseInfoV2 { shard_id, sync_hash, state_response };
-    let info = StateResponseInfo::V2(Box::new(state_response_info));
-    StatePartOrHeader(Box::new(info))
-}
-
-impl Handler<StateRequestHeader, Option<StatePartOrHeader>> for StateRequestActor {
-    fn handle(&mut self, msg: StateRequestHeader) -> Option<StatePartOrHeader> {
+impl Handler<StateRequestHeader, StateRequestResponse> for StateRequestActor {
+    fn handle(&mut self, msg: StateRequestHeader) -> StateRequestResponse {
         let StateRequestHeader { shard_id, sync_hash } = msg;
         let _timer = metrics::STATE_SYNC_REQUEST_TIME
             .with_label_values(&["StateRequestHeader"])
@@ -242,95 +248,197 @@ impl Handler<StateRequestHeader, Option<StatePartOrHeader>> for StateRequestActo
             tracing::debug_span!(target: "sync", "StateRequestHeader", ?shard_id, ?sync_hash)
                 .entered();
 
-        if self.throttle_state_sync_request() {
-            tracing::debug!(target: "sync", "throttling state sync request for shard");
-            metrics::STATE_SYNC_REQUESTS_THROTTLED_TOTAL.inc();
-            return None;
+        if !self.throttle.try_admit() {
+            return StateRequestResponse::Busy;
         }
 
-        let protocol_version = self
-            .get_protocol_version_from_sync_hash(&sync_hash)
-            .inspect_err(|err| {
-                tracing::error!(target: "sync", ?err, "failed to get sync_hash protocol version");
-            })
-            .ok()?;
-
-        match self.validate_sync_hash(&sync_hash) {
-            SyncHashValidationResult::Valid => {
-                // The request is valid - proceed.
-            }
-            SyncHashValidationResult::Invalid => {
-                // The request is invalid - could not be validated - return empty response.
-                return Some(new_header_response_empty(shard_id, sync_hash, protocol_version));
-            }
-            SyncHashValidationResult::BadRequest => {
-                // The request is malformed - do not respond.
-                return None;
-            }
-        };
+        if self.validate_sync_hash(&sync_hash) == SyncHashValidationResult::Rejected {
+            metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL
+                .with_label_values(&["header", "failed"])
+                .inc();
+            return StateRequestResponse::Error;
+        }
 
         let header = self.state_sync_adapter.get_state_response_header(shard_id, sync_hash);
         let Ok(header) = header else {
-            tracing::error!(target: "sync", "cannot build state sync header");
-            return Some(new_header_response_empty(shard_id, sync_hash, protocol_version));
+            tracing::warn!(target: "sync", "cannot build state sync header");
+            metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL
+                .with_label_values(&["header", "failed"])
+                .inc();
+            return StateRequestResponse::Error;
         };
-        let ShardStateSyncResponseHeader::V2(header) = header else {
-            tracing::error!(target: "sync", "invalid state sync header format");
-            return None;
-        };
-
-        let response = new_header_response(shard_id, sync_hash, header, protocol_version);
-        Some(response)
+        metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL.with_label_values(&["header", "success"]).inc();
+        let response = new_header_response(shard_id, sync_hash, header);
+        StateRequestResponse::Respond(response)
     }
 }
 
-impl Handler<StateRequestPart, Option<StatePartOrHeader>> for StateRequestActor {
-    fn handle(&mut self, msg: StateRequestPart) -> Option<StatePartOrHeader> {
-        let StateRequestPart { shard_id, sync_hash, part_id } = msg;
+impl Handler<StateRequestPart, StateRequestResponse> for StateRequestActor {
+    fn handle(&mut self, msg: StateRequestPart) -> StateRequestResponse {
+        let StateRequestPart { shard_id, sync_hash, part_idx } = msg;
         let _timer =
             metrics::STATE_SYNC_REQUEST_TIME.with_label_values(&["StateRequestPart"]).start_timer();
         let _span =
-            tracing::debug_span!(target: "sync", "StateRequestPart", ?shard_id, ?sync_hash, part_id)
+            tracing::debug_span!(target: "sync", "StateRequestPart", ?shard_id, ?sync_hash, part_idx)
                 .entered();
 
         tracing::debug!(target: "sync", "handle state request part");
 
-        if self.throttle_state_sync_request() {
-            metrics::STATE_SYNC_REQUESTS_THROTTLED_TOTAL.inc();
-            return None;
+        if !self.throttle.try_admit() {
+            return StateRequestResponse::Busy;
         }
 
-        let protocol_version = self
-            .get_protocol_version_from_sync_hash(&sync_hash)
-            .inspect_err(|err| {
-                tracing::error!(target: "sync", ?err, "failed to get sync_hash protocol version");
-            })
-            .ok()?;
+        if self.validate_sync_hash(&sync_hash) == SyncHashValidationResult::Rejected {
+            metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL.with_label_values(&["part", "failed"]).inc();
+            return StateRequestResponse::Error;
+        }
 
         tracing::debug!(target: "sync", "computing state request part");
-        match self.validate_sync_hash(&sync_hash) {
-            SyncHashValidationResult::Valid => {
-                // The request is valid - proceed.
-            }
-            SyncHashValidationResult::BadRequest => {
-                // Do not respond; likely too old.
-                return None;
-            }
-            SyncHashValidationResult::Invalid => {
-                // The request is invalid - could not be validated - return empty response.
-                return Some(new_part_response_empty(shard_id, sync_hash, protocol_version));
-            }
-        };
-
-        let part = self.state_sync_adapter.get_state_response_part(shard_id, part_id, sync_hash);
+        let part = self.state_sync_adapter.get_state_response_part(shard_id, part_idx, sync_hash);
         let Ok(part) = part else {
-            tracing::error!(target: "sync", ?part, "cannot build state part");
-            return Some(new_part_response_empty(shard_id, sync_hash, protocol_version));
+            tracing::warn!(target: "sync", ?part, "cannot build state part");
+            metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL.with_label_values(&["part", "failed"]).inc();
+            return StateRequestResponse::Error;
         };
         tracing::trace!(target: "sync", "finished computation for state request part");
 
-        let response =
-            new_part_response(shard_id, sync_hash, part_id, Some(part), protocol_version);
-        Some(response)
+        metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL.with_label_values(&["part", "success"]).inc();
+        let response = new_part_response(shard_id, sync_hash, part_idx, part);
+        StateRequestResponse::Respond(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StateRequestActor, StateRequestThrottle};
+    use near_async::messaging::Handler;
+    use near_async::time::{Duration, FakeClock};
+    use near_chain::test_utils::setup;
+    use near_chain_configs::ClientConfig;
+    use near_chain_configs::test_utils::TestClientConfigParams;
+    use near_network::client::{StateRequestHeader, StateRequestPart, StateRequestResponse};
+    use near_primitives::hash::CryptoHash;
+    use near_primitives::types::ShardId;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    /// Not the default period, so that a throttle which ignores the config fails.
+    const PERIOD: Duration = Duration::seconds(20);
+
+    fn config(per_thread: usize, threads: usize) -> ClientConfig {
+        let mut config = ClientConfig::test(TestClientConfigParams {
+            skip_sync_wait: false,
+            min_block_prod_time: 100,
+            max_block_prod_time: 200,
+            num_block_producer_seats: 1,
+            archive: false,
+            transaction_pool_size_limit: None,
+        });
+        config.state_request_throttle_period = PERIOD;
+        config.state_requests_per_throttle_period = per_thread;
+        config.state_request_server_threads = threads;
+        config
+    }
+
+    #[test]
+    fn window_admits_again_after_period() {
+        let clock = FakeClock::default();
+        let throttle = StateRequestThrottle::new(clock.clock(), PERIOD, 1);
+        assert!(throttle.try_admit());
+        // A request admitted exactly `PERIOD` ago still counts.
+        clock.advance(PERIOD);
+        assert!(!throttle.try_admit());
+        clock.advance(Duration::nanoseconds(1));
+        assert!(throttle.try_admit());
+    }
+
+    #[test]
+    fn zero_limit_admits_nothing() {
+        let clock = FakeClock::default();
+        let throttle = StateRequestThrottle::new(clock.clock(), PERIOD, 0);
+        assert!(!throttle.try_admit());
+        clock.advance(PERIOD + Duration::nanoseconds(1));
+        assert!(!throttle.try_admit());
+    }
+
+    #[test]
+    fn expiry_frees_only_expired_requests() {
+        let clock = FakeClock::default();
+        let throttle = StateRequestThrottle::new(clock.clock(), PERIOD, 2);
+        assert!(throttle.try_admit());
+        clock.advance(PERIOD / 2);
+        assert!(throttle.try_admit());
+        assert!(!throttle.try_admit());
+        clock.advance(PERIOD / 2 + Duration::nanoseconds(1));
+        assert!(throttle.try_admit());
+        assert!(!throttle.try_admit());
+    }
+
+    #[test]
+    fn actors_share_throttle() {
+        let clock = FakeClock::default();
+        let (chain, epoch_manager, runtime, _) = setup(clock.clock());
+        let make_actor = StateRequestActor::make_actor_fn(
+            clock.clock(),
+            runtime,
+            epoch_manager,
+            *chain.genesis().hash(),
+            &config(1, 2),
+        );
+        let mut first = make_actor();
+        let mut second = make_actor();
+
+        // Admitted requests fail for their unknown sync hash.
+        let (shard_id, sync_hash) = (ShardId::new(0), CryptoHash::hash_bytes(&[1]));
+        let header = StateRequestHeader { shard_id, sync_hash };
+        let part = StateRequestPart { shard_id, sync_hash, part_idx: 0 };
+        assert_eq!(first.handle(header.clone()), StateRequestResponse::Error);
+        assert_eq!(second.handle(header.clone()), StateRequestResponse::Error);
+        assert_eq!(first.handle(part.clone()), StateRequestResponse::Busy);
+        assert_eq!(second.handle(part.clone()), StateRequestResponse::Busy);
+
+        clock.advance(PERIOD + Duration::nanoseconds(1));
+        assert_eq!(second.handle(part.clone()), StateRequestResponse::Error);
+        assert_eq!(second.handle(part.clone()), StateRequestResponse::Error);
+        assert_eq!(first.handle(part), StateRequestResponse::Busy);
+        assert_eq!(first.handle(header), StateRequestResponse::Busy);
+    }
+
+    #[test]
+    fn config_limit_scales_with_threads() {
+        let clock = FakeClock::default();
+        let throttle = StateRequestThrottle::from_config(clock.clock(), &config(3, 4));
+        assert_eq!(throttle.period, PERIOD);
+        for _ in 0..12 {
+            assert!(throttle.try_admit());
+        }
+        assert!(!throttle.try_admit());
+
+        let throttle = StateRequestThrottle::from_config(clock.clock(), &config(usize::MAX, 4));
+        assert_eq!(throttle.limit, usize::MAX);
+    }
+
+    #[test]
+    fn concurrent_threads_admit_up_to_limit() {
+        const THREADS: usize = 8;
+        let clock = FakeClock::default();
+        let throttle = StateRequestThrottle::new(clock.clock(), PERIOD, 100);
+        let admitted = AtomicUsize::new(0);
+        let barrier = Barrier::new(THREADS);
+        thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let (throttle, admitted, barrier) = (throttle.clone(), &admitted, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..50 {
+                        if throttle.try_admit() {
+                            admitted.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(admitted.into_inner(), 100);
     }
 }

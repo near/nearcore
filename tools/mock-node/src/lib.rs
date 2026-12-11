@@ -1,5 +1,4 @@
-//! Implements `ChainHistoryAccess` and `MockPeerManagerActor`, which is the main
-//! components of the mock network.
+//! Implements `MockPeer`, which is the main component of the mock network.
 
 use anyhow::{Context as AnyhowContext, anyhow};
 use near_chain::{Block, Error, retrieve_headers};
@@ -18,7 +17,6 @@ use near_primitives::types::{BlockHeight, ShardId};
 use near_primitives::version::ProtocolVersion;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
@@ -111,7 +109,7 @@ fn retrieve_starting_chunk_hash(
     head_height: BlockHeight,
 ) -> anyhow::Result<ChunkHash> {
     let mut last_err = None;
-    for height in (chain.tail().context("failed fetching chain tail")? + 1..=head_height).rev() {
+    for height in (chain.tail() + 1..=head_height).rev() {
         match chain
             .get_block_hash_by_height(height)
             .and_then(|hash| chain.get_block(&hash))
@@ -139,7 +137,7 @@ fn get_head_block(
     chain: &ChainStoreAdapter,
     max_height: BlockHeight,
 ) -> anyhow::Result<Arc<Block>> {
-    let tail = chain.tail().context("failed fetching chain tail")?;
+    let tail = chain.tail();
     for height in (tail + 1..=max_height).rev() {
         let hash = match chain.get_block_hash_by_height(height) {
             Ok(h) => h,
@@ -149,7 +147,7 @@ fn get_head_block(
                     .with_context(|| format!("get_block_hash_by_height #{} failed", height));
             }
         };
-        return chain.get_block(&hash).with_context(|| format!("get_block {} failed", &hash));
+        return chain.get_block(&hash).with_context(|| format!("get_block {} failed", hash));
     }
     anyhow::bail!("No blocks between tail #{} and head #{}", tail, max_height);
 }
@@ -328,8 +326,7 @@ impl MockPeer {
                     tracing::info!(?conn, "disconnected");
                     return Ok(false);
                 }
-                return Err(e)
-                    .with_context(|| format!("failed receiving message from {:?}", &conn));
+                return Err(e).with_context(|| format!("failed receiving message from {:?}", conn));
             }
         };
         tracing::debug!(%message, "mock peer received message");
@@ -351,7 +348,7 @@ impl MockPeer {
                         let block = self
                             .chain
                             .get_block(&hash)
-                            .with_context(|| format!("failed getting block {}", &hash))?;
+                            .with_context(|| format!("failed getting block {}", hash))?;
                         outbound.queue_message(Message::Direct(DirectMessage::Block(block)));
                     }
                     _ => {}
@@ -368,7 +365,7 @@ impl MockPeer {
                         .with_context(|| {
                             format!(
                                 "failed getting partial encoded chunk response for {:?}",
-                                &request
+                                request
                             )
                         })?;
                         outbound.queue_message(Message::Routed(
@@ -397,7 +394,7 @@ impl MockPeer {
                     .with_context(|| format!("get_block_hash_by_height #{} failed", height));
             }
         };
-        self.chain.get_block(&hash).with_context(|| format!("get_block {} failed", &hash)).map(Some)
+        self.chain.get_block(&hash).with_context(|| format!("get_block {} failed", hash)).map(Some)
     }
 
     // returns a message produced by this mock peer. Right now this includes a new block

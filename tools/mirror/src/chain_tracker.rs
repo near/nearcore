@@ -1,18 +1,21 @@
 use crate::{
     ChainAccess, ChainError, LatestTargetNonce, MappedBlock, MappedTx, MappedTxProvenance,
-    NonceUpdater, TargetChainTx, TargetNonce, TxBatch, TxRef,
+    NonceKind, NonceLookupKey, NonceUpdater, SignedTransaction, TargetChainTx, TargetNonce,
+    TxBatch, TxRef,
 };
 use anyhow::Context;
 use near_async::multithread::MultithreadRuntimeHandle;
 use near_client::ViewClientActor;
-use near_crypto::{PublicKey, SecretKey};
+use near_crypto::PublicKey;
 use near_indexer::StreamerMessage;
 use near_indexer_primitives::{IndexerExecutionOutcomeWithReceipt, IndexerTransactionWithOutcome};
 use near_primitives::hash::CryptoHash;
 use near_primitives::transaction::Transaction;
 use near_primitives::types::{AccountId, Balance, BlockHeight};
-use near_primitives::views::{ActionView, ExecutionStatusView, ReceiptEnumView};
-use near_primitives_core::types::Nonce;
+use near_primitives::views::{
+    ActionView, ExecutionStatusView, ReceiptEnumView, SignedTransactionView,
+};
+use near_primitives_core::types::{Nonce, NonceIndex};
 use parking_lot::Mutex;
 use rocksdb::DB;
 use std::cmp::Ordering;
@@ -27,6 +30,7 @@ use std::time::{Duration, Instant};
 // makes it easy to print out human-friendly info later on when we find this
 // transaction on chain.
 struct TxSendInfo {
+    target_tx: SignedTransaction,
     sent_at: Instant,
     source_height: Option<BlockHeight>,
     provenance: MappedTxProvenance,
@@ -39,24 +43,27 @@ struct TxSendInfo {
 }
 
 impl TxSendInfo {
+    // `tx` must have been sent, so that `tx.sent_target_tx` is set
     fn new(
         tx: &MappedTx,
         source_height: Option<BlockHeight>,
         target_height: BlockHeight,
         now: Instant,
-    ) -> Self {
-        let target_signer_id = if &tx.source_signer_id != tx.target_tx.transaction.signer_id() {
-            Some(tx.target_tx.transaction.signer_id().clone())
+    ) -> anyhow::Result<Self> {
+        let sent_target_tx =
+            tx.sent_target_tx.as_deref().cloned().context("transaction was not sent")?;
+        let target_signer_id = if &tx.source_signer_id != tx.target_tx.signer_id() {
+            Some(tx.target_tx.signer_id().clone())
         } else {
             None
         };
-        let target_receiver_id = if &tx.source_receiver_id != tx.target_tx.transaction.receiver_id()
-        {
-            Some(tx.target_tx.transaction.receiver_id().clone())
+        let target_receiver_id = if &tx.source_receiver_id != tx.target_tx.receiver_id() {
+            Some(tx.target_tx.receiver_id().clone())
         } else {
             None
         };
-        Self {
+        Ok(Self {
+            target_tx: sent_target_tx,
             source_height,
             provenance: tx.provenance,
             source_signer_id: tx.source_signer_id.clone(),
@@ -67,12 +74,11 @@ impl TxSendInfo {
             sent_at_target_height: target_height,
             actions: tx
                 .target_tx
-                .transaction
                 .actions()
                 .iter()
                 .map(|a| a.as_ref().to_string())
                 .collect::<Vec<_>>(),
-        }
+        })
     }
 }
 
@@ -110,11 +116,9 @@ pub(crate) enum SentBatch {
     ExtraTxs(Vec<TargetChainTx>),
 }
 
-// an access key's account ID and public key, along with the id of the tx or receipt that might
-// have updated it
+// a nonce lookup key along with the id of the tx or receipt that might have updated it
 pub(crate) struct UpdatedKey {
-    pub(crate) account_id: AccountId,
-    pub(crate) public_key: PublicKey,
+    pub(crate) nonce_key: NonceLookupKey,
     pub(crate) id: CryptoHash,
 }
 
@@ -132,11 +136,11 @@ pub(crate) struct TargetBlockInfo {
 // that clear and doesn't make that much sense. Should refactor
 pub(crate) struct TxTracker {
     sent_txs: HashMap<CryptoHash, TxSendInfo>,
-    txs_by_signer: HashMap<(AccountId, PublicKey), BTreeSet<TxId>>,
+    txs_by_signer: HashMap<NonceLookupKey, BTreeSet<TxId>>,
     // for each updater (a tx or receipt hash, or a queued transaction we haven't sent yet), keeps
-    // a set of access keys who might be updated by it
-    updater_to_keys: HashMap<NonceUpdater, HashSet<(AccountId, PublicKey)>>,
-    nonces: HashMap<(AccountId, PublicKey), NonceInfo>,
+    // a set of nonce lookup keys who might be updated by it
+    updater_to_keys: HashMap<NonceUpdater, HashSet<NonceLookupKey>>,
+    nonces: HashMap<NonceLookupKey, NonceInfo>,
     next_heights: VecDeque<BlockHeight>,
     height_queued: Option<BlockHeight>,
     // the reason we have these (nonempty_height_queued, height_seen, etc) is so that we can
@@ -203,27 +207,55 @@ impl TxTracker {
             match source_chain.get_next_block_height(h).await {
                 Ok(h) => next_heights.push_back(h),
                 Err(ChainError::Unknown) => break,
-                Err(ChainError::Other(e)) => {
-                    return Err(e)
+                Err(e) => {
+                    return Err(anyhow::Error::from(e))
                         .with_context(|| format!("failed fetching next height after {}", h));
                 }
             };
         }
         let mut t = me.lock();
         t.next_heights = next_heights;
-        let next_height = t.next_heights.get(0).cloned();
+        // Blocks above the stop height are read for the create account lookahead, but not sent.
+        let stop_height = t.stop_height;
+        let next_height =
+            t.next_heights.get(0).cloned().filter(|h| stop_height.is_none_or(|stop| *h <= stop));
         let create_account_height = t.next_heights.get(crate::CREATE_ACCOUNT_DELTA).cloned();
         Ok((next_height, create_account_height))
     }
 
     pub(crate) fn finished(&self) -> bool {
         match self.stop_height {
-            Some(_) => {
-                self.height_popped >= self.stop_height
-                    && self.height_seen >= self.nonempty_height_queued
+            Some(stop_height) => {
+                // Every block up to the stop height was sent. There may be no block at the
+                // stop height itself, so also check that the next block is above it.
+                let all_sent = self.height_popped >= self.stop_height
+                    || (self.height_popped == self.height_queued
+                        && self.next_heights.front().is_some_and(|h| *h > stop_height));
+                all_sent && self.height_seen >= self.nonempty_height_queued
             }
             None => false,
         }
+    }
+
+    // Transactions sent to the target chain but not yet seen in a target block.
+    pub(crate) fn sent_txs_remaining(&self) -> usize {
+        self.sent_txs.len()
+    }
+
+    // Sent txs not observed on chain within REFORWARD_AFTER_BLOCKS target blocks.
+    pub(crate) fn reforward_candidates(
+        &mut self,
+        target_height: BlockHeight,
+    ) -> Vec<SignedTransaction> {
+        const REFORWARD_AFTER_BLOCKS: BlockHeight = 10;
+        let mut txs = Vec::new();
+        for info in self.sent_txs.values_mut() {
+            if target_height.saturating_sub(info.sent_at_target_height) >= REFORWARD_AFTER_BLOCKS {
+                info.sent_at_target_height = target_height;
+                txs.push(info.target_tx.clone());
+            }
+        }
+        txs
     }
 
     // Makes sure that there's something written in the DB for this access key.
@@ -232,31 +264,70 @@ impl TxTracker {
     // But since we can't hold the lock across awaits, we need to do this separately first if we want to
     // keep the lock on Self for the entirety of sections of code that make updates to it.
     //
-    // So this function must be called before calling initialize_target_nonce() for a given access key
+    // So this function must be called before calling initialize_target_nonce() for a given `NonceLookupKey`
     async fn store_target_nonce(
         target_view_client: &MultithreadRuntimeHandle<ViewClientActor>,
         db: &DB,
-        access_key: &(AccountId, PublicKey),
+        nonce_key: &NonceLookupKey,
     ) -> anyhow::Result<()> {
-        if crate::read_target_nonce(db, &access_key.0, &access_key.1)?.is_some() {
-            return Ok(());
+        let existing = crate::read_target_nonce(db, nonce_key)?;
+        if let Some(t) = &existing {
+            if t.nonce.is_some() {
+                return Ok(());
+            }
+            // the run that stored this entry died before resolving the nonce, so
+            // query again; pending outcomes are kept for the resumed indexer
         }
-        let nonce =
-            crate::fetch_access_key_nonce(target_view_client, &access_key.0, &access_key.1).await?;
-        let t = LatestTargetNonce { nonce, pending_outcomes: HashSet::new() };
-        crate::put_target_nonce(db, &access_key.0, &access_key.1, &t)?;
-
+        match &nonce_key.kind {
+            NonceKind::AccessKey => {
+                let nonce = crate::fetch_access_key_nonce(
+                    target_view_client,
+                    &nonce_key.account_id,
+                    &nonce_key.public_key,
+                )
+                .await?;
+                let t = LatestTargetNonce::from_stored_and_queried(existing, nonce);
+                crate::put_target_nonce(db, nonce_key, &t)?;
+            }
+            NonceKind::GasKey(_) => {
+                // Bulk fetch all gas key nonces at once and write them all to DB.
+                // Subsequent calls for other indices of the same key will find
+                // their entry in DB and skip the RPC.
+                let nonces = crate::fetch_gas_key_nonces(
+                    target_view_client,
+                    &nonce_key.account_id,
+                    &nonce_key.public_key,
+                )
+                .await?;
+                if let Some(nonces) = nonces {
+                    for (i, nonce) in nonces.iter().enumerate() {
+                        let key = NonceLookupKey {
+                            account_id: nonce_key.account_id.clone(),
+                            public_key: nonce_key.public_key.clone(),
+                            kind: NonceKind::GasKey(i as NonceIndex),
+                        };
+                        let stored = crate::read_target_nonce(db, &key)?;
+                        let t = LatestTargetNonce::from_stored_and_queried(stored, Some(*nonce));
+                        crate::put_target_nonce(db, &key, &t)?;
+                    }
+                } else if existing.is_none() {
+                    // Gas key doesn't exist on target chain yet
+                    let t = LatestTargetNonce { nonce: None, pending_outcomes: HashSet::new() };
+                    crate::put_target_nonce(db, nonce_key, &t)?;
+                }
+            }
+        }
         Ok(())
     }
 
     fn initialize_target_nonce(
         &mut self,
         db: &DB,
-        access_key: &(AccountId, PublicKey),
+        nonce_key: &NonceLookupKey,
         source_height: Option<BlockHeight>,
     ) -> anyhow::Result<()> {
         // We unwrap() because store_target_nonce() must be called before calling this function.
-        let t = crate::read_target_nonce(db, &access_key.0, &access_key.1)?.unwrap();
+        let t = crate::read_target_nonce(db, nonce_key)?.unwrap();
         let info = NonceInfo {
             target_nonce: TargetNonce {
                 nonce: t.nonce,
@@ -270,35 +341,33 @@ impl TxTracker {
             txs_awaiting_nonce: BTreeSet::new(),
             queued_txs: BTreeSet::new(),
         };
-        self.nonces.insert(access_key.clone(), info);
+        self.nonces.insert(nonce_key.clone(), info);
         Ok(())
     }
 
     fn get_target_nonce<'a>(
         &'a mut self,
         db: &DB,
-        access_key: &(AccountId, PublicKey),
+        nonce_key: &NonceLookupKey,
         source_height: Option<BlockHeight>,
     ) -> anyhow::Result<&'a mut NonceInfo> {
-        if !self.nonces.contains_key(access_key) {
-            self.initialize_target_nonce(db, &access_key, source_height)?;
+        if !self.nonces.contains_key(nonce_key) {
+            self.initialize_target_nonce(db, nonce_key, source_height)?;
         }
-        Ok(self.nonces.get_mut(access_key).unwrap())
+        Ok(self.nonces.get_mut(nonce_key).unwrap())
     }
 
     pub(crate) async fn next_nonce(
         lock: &Mutex<Self>,
         target_view_client: &MultithreadRuntimeHandle<ViewClientActor>,
         db: &DB,
-        signer_id: &AccountId,
-        public_key: &PublicKey,
+        nonce_key: &NonceLookupKey,
         source_height: BlockHeight,
     ) -> anyhow::Result<TargetNonce> {
         let source_height = Some(source_height);
-        let access_key = (signer_id.clone(), public_key.clone());
-        Self::store_target_nonce(target_view_client, db, &access_key).await?;
+        Self::store_target_nonce(target_view_client, db, nonce_key).await?;
         let mut me = lock.lock();
-        let info = me.get_target_nonce(db, &access_key, source_height).unwrap();
+        let info = me.get_target_nonce(db, nonce_key, source_height).unwrap();
         if source_height > info.last_height {
             info.last_height = source_height;
         }
@@ -318,23 +387,20 @@ impl TxTracker {
         tx_block_queue: &Mutex<VecDeque<MappedBlock>>,
         target_view_client: &MultithreadRuntimeHandle<ViewClientActor>,
         db: &DB,
-        signer_id: &AccountId,
-        public_key: &PublicKey,
-        secret_key: &SecretKey,
+        nonce_key: &NonceLookupKey,
     ) -> anyhow::Result<TargetNonce> {
-        let access_key = (signer_id.clone(), public_key.clone());
-        Self::store_target_nonce(target_view_client, db, &access_key).await?;
+        Self::store_target_nonce(target_view_client, db, nonce_key).await?;
         let mut me = lock.lock();
-        if !me.nonces.contains_key(&access_key) {
-            me.initialize_target_nonce(db, &access_key, None)?;
-            let info = me.nonces.get_mut(&access_key).unwrap();
+        if !me.nonces.contains_key(nonce_key) {
+            me.initialize_target_nonce(db, nonce_key, None)?;
+            let info = me.nonces.get_mut(nonce_key).unwrap();
             if let Some(nonce) = &mut info.target_nonce.nonce {
                 *nonce += 1;
             }
             return Ok(info.target_nonce.clone());
         }
         let mut first_nonce = None;
-        let txs = me.nonces.get(&access_key).unwrap().queued_txs.clone();
+        let txs = me.nonces.get(nonce_key).unwrap().queued_txs.clone();
         if !txs.is_empty() {
             let mut tx_block_queue = tx_block_queue.lock();
             for tx_ref in txs {
@@ -342,19 +408,18 @@ impl TxTracker {
                 if first_nonce.is_none() {
                     first_nonce = Some(tx.target_nonce());
                 }
-                tx.inc_target_nonce(secret_key)
+                tx.inc_target_nonce()
             }
         }
         match first_nonce {
             Some(n) => {
-                if let Some(nonce) = &mut me.nonces.get_mut(&access_key).unwrap().target_nonce.nonce
-                {
+                if let Some(nonce) = &mut me.nonces.get_mut(nonce_key).unwrap().target_nonce.nonce {
                     *nonce += 1;
                 }
                 Ok(n)
             }
             None => {
-                tracing::warn!(target: "mirror", ?access_key, "info for access key was cached but there are no upcoming transactions queued for it");
+                tracing::warn!(target: "mirror", ?nonce_key, "info for nonce key was cached but there are no upcoming transactions queued for it");
                 Ok(TargetNonce::default())
             }
         }
@@ -378,12 +443,12 @@ impl TxTracker {
         &mut self,
         db: &DB,
         tx_ref: &TxRef,
-        nonce_updates: &HashSet<(AccountId, PublicKey)>,
+        nonce_updates: &HashSet<NonceLookupKey>,
         source_height: BlockHeight,
-    ) -> anyhow::Result<()> {
+    ) {
         let source_height = Some(source_height);
-        for access_key in nonce_updates {
-            let info = self.get_target_nonce(db, &access_key, source_height).unwrap();
+        for nonce_key in nonce_updates {
+            let info = self.get_target_nonce(db, nonce_key, source_height).unwrap();
 
             if info.last_height < source_height {
                 info.last_height = source_height;
@@ -397,7 +462,6 @@ impl TxTracker {
                     .is_none()
             );
         }
-        Ok(())
     }
 
     async fn store_access_key_updates(
@@ -411,15 +475,15 @@ impl TxTracker {
                     crate::TargetChainTx::Ready(tx) => &tx.nonce_updates,
                     crate::TargetChainTx::AwaitingNonce(tx) => &tx.nonce_updates,
                 };
-                for access_key in updates {
-                    Self::store_target_nonce(target_view_client, db, access_key).await?;
+                for nonce_key in updates {
+                    Self::store_target_nonce(target_view_client, db, nonce_key).await?;
                 }
             }
         }
         Ok(())
     }
 
-    fn queue_txs(&mut self, block: &MappedBlock, db: &DB) -> anyhow::Result<()> {
+    fn queue_txs(&mut self, block: &MappedBlock, db: &DB) {
         self.height_queued = Some(block.source_height);
         self.next_heights.pop_front().unwrap();
 
@@ -432,29 +496,19 @@ impl TxTracker {
                     TxRef { source_height: block.source_height, shard_id: c.shard_id, tx_idx };
                 match tx {
                     crate::TargetChainTx::Ready(tx) => {
-                        let info = self
-                            .nonces
-                            .get_mut(&(
-                                tx.target_tx.transaction.signer_id().clone(),
-                                tx.target_tx.transaction.public_key().clone(),
-                            ))
-                            .unwrap();
+                        let nonce_key = NonceLookupKey::from_tx(&tx.target_tx);
+                        let info = self.nonces.get_mut(&nonce_key).unwrap();
                         info.queued_txs.insert(tx_ref.clone());
                         self.insert_access_key_updates(
                             db,
                             &tx_ref,
                             &tx.nonce_updates,
                             block.source_height,
-                        )?;
+                        );
                     }
                     crate::TargetChainTx::AwaitingNonce(tx) => {
-                        let info = self
-                            .nonces
-                            .get_mut(&(
-                                tx.target_tx.signer_id().clone(),
-                                tx.target_tx.public_key().clone(),
-                            ))
-                            .unwrap();
+                        let nonce_key = NonceLookupKey::from_tx(&tx.target_tx);
+                        let info = self.nonces.get_mut(&nonce_key).unwrap();
                         info.txs_awaiting_nonce.insert(tx_ref.clone());
                         info.queued_txs.insert(tx_ref.clone());
                         self.insert_access_key_updates(
@@ -462,12 +516,11 @@ impl TxTracker {
                             &tx_ref,
                             &tx.nonce_updates,
                             block.source_height,
-                        )?;
+                        );
                     }
                 };
             }
         }
-        Ok(())
     }
 
     pub(crate) async fn queue_block(
@@ -479,31 +532,29 @@ impl TxTracker {
     ) -> anyhow::Result<()> {
         Self::store_access_key_updates(&block, target_view_client, db).await?;
         let mut me = lock.lock();
-        me.queue_txs(&block, db)?;
+        me.queue_txs(&block, db);
         tx_block_queue.lock().push_back(block);
         Ok(())
     }
 
-    fn remove_tx(&mut self, tx: &IndexerTransactionWithOutcome) {
-        let k = (tx.transaction.signer_id.clone(), tx.transaction.public_key.clone());
-        match self.txs_by_signer.entry(k.clone()) {
+    fn remove_tx(&mut self, tx: &SignedTransactionView) {
+        let nonce_key = NonceLookupKey::from_tx_view(tx);
+        match self.txs_by_signer.entry(nonce_key.clone()) {
             hash_map::Entry::Occupied(mut e) => {
                 let txs = e.get_mut();
-                if !txs.remove(&TxId { hash: tx.transaction.hash, nonce: tx.transaction.nonce }) {
-                    tracing::warn!(target: "mirror", tx_hash = %tx.transaction.hash, "tried to remove nonexistent tx from txs_by_signer");
+                if !txs.remove(&TxId { hash: tx.hash, nonce: tx.nonce }) {
+                    tracing::warn!(target: "mirror", tx_hash = %tx.hash, "tried to remove nonexistent tx from txs_by_signer");
                 }
                 // split off from hash: default() since that's the smallest hash, which will leave us with every tx with nonce
                 // greater than this one in txs_left.
-                let txs_left = txs.split_off(&TxId {
-                    hash: CryptoHash::default(),
-                    nonce: tx.transaction.nonce + 1,
-                });
+                let txs_left =
+                    txs.split_off(&TxId { hash: CryptoHash::default(), nonce: tx.nonce + 1 });
                 if !txs.is_empty() {
                     tracing::debug!(
                         target: "mirror",
-                        tx_signer_id = %tx.transaction.signer_id,
-                        tx_public_key = ?tx.transaction.public_key,
-                        tx_nonce = tx.transaction.nonce,
+                        tx_signer_id = %tx.signer_id,
+                        tx_public_key = ?tx.public_key,
+                        tx_nonce = tx.nonce,
                         skip_txs = ?txs,
                         "skip txs by tx inclusion",
                     );
@@ -519,16 +570,15 @@ impl TxTracker {
                 }
                 *txs = txs_left;
                 if txs.is_empty() {
-                    self.txs_by_signer.remove(&k);
+                    self.txs_by_signer.remove(&nonce_key);
                 }
             }
             hash_map::Entry::Vacant(_) => {
                 tracing::warn!(
                     target: "mirror",
-                    tx_hash = ?tx.transaction.hash,
-                    signer_id = ?tx.transaction.signer_id,
-                    public_key = ?tx.transaction.public_key,
-                    "recently removed tx, but signer and public key not in txs_by_signer"
+                    tx_hash = ?tx.hash,
+                    ?nonce_key,
+                    "recently removed tx, but nonce key not in txs_by_signer"
                 );
                 return;
             }
@@ -567,7 +617,7 @@ impl TxTracker {
                     )
                     .unwrap();
                     for tx in &c.transactions {
-                        if let Some(info) = self.sent_txs.get(&tx.transaction.hash) {
+                        if let Some(info) = self.sent_txs.get(&tx.transaction.id()) {
                             write!(
                             log_message,
                             "{} signer: \"{}\"{} receiver: \"{}\"{} actions: <{}> sent {:?} ago @ target #{}\n",
@@ -616,24 +666,24 @@ impl TxTracker {
         db: &DB,
         tx_hash: &CryptoHash,
         receipt_id: &CryptoHash,
-        access_keys: HashSet<(AccountId, PublicKey)>,
+        nonce_keys: HashSet<NonceLookupKey>,
     ) -> anyhow::Result<()> {
         crate::delete_pending_outcome(db, tx_hash)?;
 
         let updater = NonceUpdater::ChainObjectId(*tx_hash);
         if let Some(keys) = self.updater_to_keys.remove(&updater) {
-            assert!(access_keys == keys);
+            assert!(nonce_keys == keys);
         }
 
         let new_updater = NonceUpdater::ChainObjectId(*receipt_id);
 
-        for access_key in &access_keys {
-            let mut n = crate::read_target_nonce(db, &access_key.0, &access_key.1)?.unwrap();
+        for nonce_key in &nonce_keys {
+            let mut n = crate::read_target_nonce(db, nonce_key)?.unwrap();
             assert!(n.pending_outcomes.remove(tx_hash));
             n.pending_outcomes.insert(*receipt_id);
-            crate::put_target_nonce(db, &access_key.0, &access_key.1, &n)?;
+            crate::put_target_nonce(db, nonce_key, &n)?;
 
-            if let Some(info) = self.nonces.get(access_key) {
+            if let Some(info) = self.nonces.get(nonce_key) {
                 let txs_awaiting_nonce = info.txs_awaiting_nonce.clone();
 
                 if !txs_awaiting_nonce.is_empty() {
@@ -651,14 +701,14 @@ impl TxTracker {
                     }
                 }
 
-                let info = self.nonces.get_mut(access_key).unwrap();
+                let info = self.nonces.get_mut(nonce_key).unwrap();
                 assert!(info.target_nonce.pending_outcomes.remove(&updater));
                 info.target_nonce.pending_outcomes.insert(new_updater.clone());
             }
         }
-        crate::put_pending_outcome(db, *receipt_id, access_keys.clone())?;
-        if !access_keys.is_empty() {
-            self.updater_to_keys.insert(new_updater, access_keys);
+        crate::put_pending_outcome(db, *receipt_id, nonce_keys.clone())?;
+        if !nonce_keys.is_empty() {
+            self.updater_to_keys.insert(new_updater, nonce_keys);
         }
         Ok(())
     }
@@ -670,17 +720,16 @@ impl TxTracker {
         updated_key: UpdatedKey,
         mut nonce: Option<Nonce>,
     ) -> anyhow::Result<()> {
-        let mut n = crate::read_target_nonce(db, &updated_key.account_id, &updated_key.public_key)?
-            .unwrap();
+        let mut n = crate::read_target_nonce(db, &updated_key.nonce_key)?.unwrap();
         n.pending_outcomes.remove(&updated_key.id);
         n.nonce = std::cmp::max(n.nonce, nonce);
 
-        crate::put_target_nonce(db, &updated_key.account_id, &updated_key.public_key, &n)?;
+        crate::put_target_nonce(db, &updated_key.nonce_key, &n)?;
 
         let updater = NonceUpdater::ChainObjectId(updated_key.id);
-        let access_key = (updated_key.account_id.clone(), updated_key.public_key.clone());
+        let nonce_key = updated_key.nonce_key;
 
-        if let Some(info) = self.nonces.get_mut(&access_key) {
+        if let Some(info) = self.nonces.get_mut(&nonce_key) {
             info.target_nonce.pending_outcomes.remove(&updater);
             let txs_awaiting_nonce = info.txs_awaiting_nonce.clone();
             let mut to_remove = Vec::new();
@@ -702,10 +751,10 @@ impl TxTracker {
                                 tx.try_set_nonce(nonce);
                                 match tx {
                                     TargetChainTx::Ready(t) => {
-                                        tracing::debug!(target: "mirror", ?access_key, tx_ref = %r, nonce = %t.target_tx.transaction.nonce(), "set nonce for access key");
+                                        tracing::debug!(target: "mirror", ?nonce_key, tx_ref = %r, nonce = %t.target_tx.nonce().nonce(), "set nonce for key");
                                     }
                                     _ => {
-                                        tracing::warn!(target: "mirror", ?access_key, tx_ref = %r, "couldn't set nonce for access key");
+                                        tracing::warn!(target: "mirror", ?nonce_key, tx_ref = %r, "couldn't set nonce for key");
                                     }
                                 }
                             } else {
@@ -717,7 +766,7 @@ impl TxTracker {
                 }
             }
 
-            let info = self.nonces.get_mut(&access_key).unwrap();
+            let info = self.nonces.get_mut(&nonce_key).unwrap();
             for r in &to_remove {
                 info.txs_awaiting_nonce.remove(r);
             }
@@ -730,11 +779,11 @@ impl TxTracker {
         &mut self,
         db: &DB,
         id: &CryptoHash,
-        access_keys: &HashSet<(AccountId, PublicKey)>,
+        nonce_keys: &HashSet<NonceLookupKey>,
     ) -> anyhow::Result<()> {
         let updater = NonceUpdater::ChainObjectId(*id);
         if let Some(keys) = self.updater_to_keys.remove(&updater) {
-            assert!(access_keys == &keys);
+            assert!(nonce_keys == &keys);
         }
 
         crate::delete_pending_outcome(db, id)
@@ -746,29 +795,32 @@ impl TxTracker {
         db: &DB,
         tx: IndexerTransactionWithOutcome,
     ) -> anyhow::Result<()> {
-        if let Some(info) = self.sent_txs.remove(&tx.transaction.hash) {
+        // The mirror sends signed transactions only.
+        // TODO(ecc): track external calls once the mirror sends them.
+        let Some(signed_tx) = tx.transaction.as_signed() else { return Ok(()) };
+        if let Some(info) = self.sent_txs.remove(&signed_tx.hash) {
             crate::metrics::TRANSACTIONS_INCLUDED.inc();
-            self.remove_tx(&tx);
+            self.remove_tx(signed_tx);
             if info.source_height > self.height_seen {
                 self.height_seen = info.source_height;
             }
         }
-        if let Some(access_keys) = crate::read_pending_outcome(db, &tx.transaction.hash)? {
+        if let Some(nonce_keys) = crate::read_pending_outcome(db, &signed_tx.hash)? {
             match tx.outcome.execution_outcome.outcome.status {
                 ExecutionStatusView::SuccessReceiptId(receipt_id) => {
                     self.tx_to_receipt(
                         tx_block_queue,
                         db,
-                        &tx.transaction.hash,
+                        &signed_tx.hash,
                         &receipt_id,
-                        access_keys,
+                        nonce_keys,
                     )?;
                 }
                 ExecutionStatusView::SuccessValue(_) | ExecutionStatusView::Unknown => {
                     unreachable!()
                 }
                 ExecutionStatusView::Failure(_) => {
-                    self.on_outcome_finished(db, &tx.transaction.hash, &access_keys)?;
+                    self.on_outcome_finished(db, &signed_tx.hash, &nonce_keys)?;
                 }
             };
         }
@@ -782,15 +834,17 @@ impl TxTracker {
         staked_accounts: &mut HashMap<(AccountId, PublicKey), AccountId>,
         access_key_updates: &mut Vec<UpdatedKey>,
     ) -> anyhow::Result<()> {
-        let access_keys = match crate::read_pending_outcome(db, &outcome.execution_outcome.id)? {
+        let nonce_keys = match crate::read_pending_outcome(db, &outcome.execution_outcome.id)? {
             Some(a) => a,
             None => return Ok(()),
         };
 
-        self.on_outcome_finished(db, &outcome.execution_outcome.id, &access_keys)?;
-        access_key_updates.extend(access_keys.into_iter().map(|(account_id, public_key)| {
-            UpdatedKey { account_id, public_key, id: outcome.execution_outcome.id }
-        }));
+        self.on_outcome_finished(db, &outcome.execution_outcome.id, &nonce_keys)?;
+        access_key_updates.extend(
+            nonce_keys
+                .into_iter()
+                .map(|nonce_key| UpdatedKey { nonce_key, id: outcome.execution_outcome.id }),
+        );
 
         for receipt_id in outcome.execution_outcome.outcome.receipt_ids {
             // we don't carry over the access keys here, because we set pending access keys when we send a tx with
@@ -863,9 +917,11 @@ impl TxTracker {
         tx: MappedTx,
         target_height: BlockHeight,
         now: Instant,
-        access_keys_to_remove: &mut HashSet<(AccountId, PublicKey)>,
+        keys_to_remove: &mut HashSet<NonceLookupKey>,
     ) -> anyhow::Result<()> {
-        let hash = tx.target_tx.get_hash();
+        let source_height = tx_ref.as_ref().map(|t| t.source_height);
+        let send_info = TxSendInfo::new(&tx, source_height, target_height, now)?;
+        let hash = send_info.target_tx.get_hash();
         if self.sent_txs.contains_key(&hash) {
             tracing::warn!(target: "mirror", ?hash, "transaction sent twice");
             return Ok(());
@@ -879,32 +935,28 @@ impl TxTracker {
                 target: "mirror",
                 ?hash,
                 provenance = %tx.provenance,
-                actions = ?tx.target_tx.transaction.actions(),
+                actions = ?tx.target_tx.actions(),
                 "successfully sent transaction"
             );
         }
-        let access_key = (
-            tx.target_tx.transaction.signer_id().clone(),
-            tx.target_tx.transaction.public_key().clone(),
-        );
-        let source_height = tx_ref.as_ref().map(|t| t.source_height);
+        let nonce_key = NonceLookupKey::from_tx(&tx.target_tx);
         // TODO: don't keep adding txs if we're not ever finding them on chain, since we'll OOM eventually
         // if that happens.
-        self.sent_txs.insert(hash, TxSendInfo::new(&tx, source_height, target_height, now));
-        let txs = self.txs_by_signer.entry(access_key.clone()).or_default();
+        self.sent_txs.insert(hash, send_info);
+        let txs = self.txs_by_signer.entry(nonce_key.clone()).or_default();
 
         if let Some(highest_nonce) = txs.iter().next_back() {
-            if highest_nonce.nonce > tx.target_tx.transaction.nonce() {
+            if highest_nonce.nonce > tx.target_tx.nonce().nonce() {
                 tracing::warn!(
                     target: "mirror",
                     ?hash,
-                    nonce = %tx.target_tx.transaction.nonce(),
+                    nonce = %tx.target_tx.nonce().nonce(),
                     ?txs,
                     "transaction sent with out of order nonce, sent so far"
                 );
             }
         }
-        if !txs.insert(TxId { hash, nonce: tx.target_tx.transaction.nonce() }) {
+        if !txs.insert(TxId { hash, nonce: tx.target_tx.nonce().nonce() }) {
             tracing::warn!(target: "mirror", ?hash, "inserted tx twice into txs_by_signer");
         }
 
@@ -915,18 +967,17 @@ impl TxTracker {
                 assert!(
                     &tx.nonce_updates == &self.updater_to_keys.remove(&updater).unwrap_or_default()
                 );
-                for access_key in &tx.nonce_updates {
-                    let mut t =
-                        crate::read_target_nonce(db, &access_key.0, &access_key.1)?.unwrap();
+                for nonce_key in &tx.nonce_updates {
+                    let mut t = crate::read_target_nonce(db, nonce_key)?.unwrap();
                     t.pending_outcomes.insert(hash);
-                    crate::put_target_nonce(db, &access_key.0, &access_key.1, &t)?;
+                    crate::put_target_nonce(db, nonce_key, &t)?;
 
-                    let info = self.nonces.get_mut(access_key).unwrap();
+                    let info = self.nonces.get_mut(nonce_key).unwrap();
                     assert!(info.target_nonce.pending_outcomes.remove(&updater));
                     info.target_nonce.pending_outcomes.insert(new_updater.clone());
                     let txs_awaiting_nonce = info.txs_awaiting_nonce.clone();
                     if info.last_height <= source_height {
-                        access_keys_to_remove.insert(access_key.clone());
+                        keys_to_remove.insert(nonce_key.clone());
                     }
 
                     if !txs_awaiting_nonce.is_empty() {
@@ -954,22 +1005,12 @@ impl TxTracker {
 
         crate::put_pending_outcome(db, hash, tx.nonce_updates)?;
 
-        let mut t = crate::read_target_nonce(
-            db,
-            tx.target_tx.transaction.signer_id(),
-            tx.target_tx.transaction.public_key(),
-        )?
-        .unwrap();
-        t.nonce = std::cmp::max(t.nonce, Some(tx.target_tx.transaction.nonce()));
-        crate::put_target_nonce(
-            db,
-            tx.target_tx.transaction.signer_id(),
-            tx.target_tx.transaction.public_key(),
-            &t,
-        )?;
-        let info = self.nonces.get_mut(&access_key).unwrap();
+        let mut t = crate::read_target_nonce(db, &nonce_key)?.unwrap();
+        t.nonce = std::cmp::max(t.nonce, Some(tx.target_tx.nonce().nonce()));
+        crate::put_target_nonce(db, &nonce_key, &t)?;
+        let info = self.nonces.get_mut(&nonce_key).unwrap();
         if info.last_height <= source_height {
-            access_keys_to_remove.insert(access_key);
+            keys_to_remove.insert(nonce_key);
         }
         if let Some(tx_ref) = tx_ref {
             assert!(info.queued_txs.remove(&tx_ref));
@@ -1035,19 +1076,19 @@ impl TxTracker {
         tx_block_queue: &Mutex<VecDeque<MappedBlock>>,
         tx_ref: &Option<TxRef>,
         tx: &Transaction,
-        nonce_updates: &HashSet<(AccountId, PublicKey)>,
-        access_keys_to_remove: &mut HashSet<(AccountId, PublicKey)>,
-    ) -> anyhow::Result<()> {
+        nonce_updates: &HashSet<NonceLookupKey>,
+        keys_to_remove: &mut HashSet<NonceLookupKey>,
+    ) {
         let tx_ref = match tx_ref {
             Some(t) => t,
-            None => return Ok(()),
+            None => return,
         };
         let updater = NonceUpdater::TxRef(tx_ref.clone());
         if let Some(keys) = self.updater_to_keys.remove(&updater) {
             assert!(&keys == nonce_updates);
 
-            for access_key in keys {
-                if let Some(info) = self.nonces.get(&access_key) {
+            for nonce_key in keys {
+                if let Some(info) = self.nonces.get(&nonce_key) {
                     let txs_awaiting_nonce = info.txs_awaiting_nonce.clone();
                     let mut to_remove = Vec::new();
                     if !txs_awaiting_nonce.is_empty() {
@@ -1061,10 +1102,10 @@ impl TxTracker {
                                         target_tx.try_set_nonce(None);
                                         match target_tx {
                                             TargetChainTx::Ready(t) => {
-                                                tracing::debug!(target: "mirror", %tx_ref, ?access_key, tx_awaiting_nonce = %r, nonce = %t.target_tx.transaction.nonce(), "after skipping setting nonce for access key");
+                                                tracing::debug!(target: "mirror", %tx_ref, ?nonce_key, tx_awaiting_nonce = %r, nonce = %t.target_tx.nonce().nonce(), "after skipping setting nonce for key");
                                             }
                                             _ => {
-                                                tracing::warn!(target: "mirror", %tx_ref, ?access_key, tx_awaiting_nonce = %r, "after skipping could not set nonce for access key");
+                                                tracing::warn!(target: "mirror", %tx_ref, ?nonce_key, tx_awaiting_nonce = %r, "after skipping could not set nonce for key");
                                             }
                                         }
                                         to_remove.push(r.clone());
@@ -1075,24 +1116,23 @@ impl TxTracker {
                         }
                     }
 
-                    let info = self.nonces.get_mut(&access_key).unwrap();
+                    let info = self.nonces.get_mut(&nonce_key).unwrap();
                     for r in &to_remove {
                         info.txs_awaiting_nonce.remove(r);
                     }
 
                     if info.last_height <= Some(tx_ref.source_height) {
-                        access_keys_to_remove.insert(access_key);
+                        keys_to_remove.insert(nonce_key);
                     }
                 }
             }
         }
-        let access_key = (tx.signer_id().clone(), tx.public_key().clone());
-        let info = self.nonces.get_mut(&access_key).unwrap();
+        let nonce_key = NonceLookupKey::from_tx(tx);
+        let info = self.nonces.get_mut(&nonce_key).unwrap();
         if info.last_height <= Some(tx_ref.source_height) {
-            access_keys_to_remove.insert(access_key);
+            keys_to_remove.insert(nonce_key);
         }
         assert!(info.queued_txs.remove(tx_ref));
-        Ok(())
     }
 
     // We just successfully sent some transactions. Remember them so we can see if they really show up on chain.
@@ -1106,7 +1146,7 @@ impl TxTracker {
     ) -> anyhow::Result<Duration> {
         let mut total_sent = 0;
         let now = Instant::now();
-        let mut access_keys_to_remove = HashSet::new();
+        let mut keys_to_remove = HashSet::new();
 
         let (txs_sent, provenance) = match sent_batch {
             SentBatch::MappedBlock(b) => {
@@ -1114,11 +1154,9 @@ impl TxTracker {
                 for (tx_ref, tx) in &b.txs {
                     match tx {
                         TargetChainTx::AwaitingNonce(t) => {
+                            let nonce_key = NonceLookupKey::from_tx(&t.target_tx);
                             self.nonces
-                                .get_mut(&(
-                                    t.target_tx.signer_id().clone(),
-                                    t.target_tx.public_key().clone(),
-                                ))
+                                .get_mut(&nonce_key)
                                 .unwrap()
                                 .txs_awaiting_nonce
                                 .remove(&tx_ref);
@@ -1138,7 +1176,7 @@ impl TxTracker {
         for (tx_ref, tx) in txs_sent {
             match tx {
                 crate::TargetChainTx::Ready(t) => {
-                    if t.sent_successfully {
+                    if t.sent_target_tx.is_some() {
                         self.on_tx_sent(
                             tx_block_queue,
                             db,
@@ -1146,17 +1184,17 @@ impl TxTracker {
                             t,
                             target_height,
                             now,
-                            &mut access_keys_to_remove,
+                            &mut keys_to_remove,
                         )?;
                         total_sent += 1;
                     } else {
                         self.on_tx_skipped(
                             tx_block_queue,
                             &tx_ref,
-                            &t.target_tx.transaction,
+                            &t.target_tx,
                             &t.nonce_updates,
-                            &mut access_keys_to_remove,
-                        )?;
+                            &mut keys_to_remove,
+                        );
                     }
                 }
                 crate::TargetChainTx::AwaitingNonce(t) => {
@@ -1165,14 +1203,14 @@ impl TxTracker {
                         &tx_ref,
                         &t.target_tx,
                         &t.nonce_updates,
-                        &mut access_keys_to_remove,
-                    )?;
+                        &mut keys_to_remove,
+                    );
                 }
             }
         }
 
-        for access_key in access_keys_to_remove {
-            assert!(self.nonces.remove(&access_key).is_some());
+        for nonce_key in keys_to_remove {
+            assert!(self.nonces.remove(&nonce_key).is_some());
         }
         tracing::info!(
             target: "mirror",

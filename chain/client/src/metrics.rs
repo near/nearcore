@@ -1,3 +1,5 @@
+use itertools::Itertools;
+use near_epoch_manager::EpochManagerAdapter;
 use near_o11y::metrics::{
     Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramVec, IntCounter, IntCounterVec,
     IntGauge, IntGaugeVec, exponential_buckets, fine_grained_time_buckets, linear_buckets,
@@ -5,6 +7,7 @@ use near_o11y::metrics::{
     try_create_histogram, try_create_histogram_vec, try_create_int_counter,
     try_create_int_counter_vec, try_create_int_gauge, try_create_int_gauge_vec,
 };
+use near_primitives::types::{EpochId, ShardId};
 use near_store::db::metadata::DB_VERSION;
 use std::sync::LazyLock;
 
@@ -193,25 +196,47 @@ pub(crate) static VALIDATORS_CHUNKS_EXPECTED_BY_SHARD: LazyLock<IntGaugeVec> =
         .unwrap()
     });
 
-pub(crate) static VALIDATORS_CHUNK_ENDORSEMENTS_PRODUCED_BY_SHARD: LazyLock<IntGaugeVec> =
+pub(crate) static VALIDATORS_CHUNK_ENDORSEMENTS_PRODUCED: LazyLock<IntGaugeVec> =
     LazyLock::new(|| {
         try_create_int_gauge_vec(
-            "near_validators_chunk_endorsements_produced_by_shard",
-            "Number of chunk endorsements produced by a chunk validator (currently calculated solely based on chunk production)",
-            &["account_id", "shard_id"],
+            "near_validators_chunk_endorsements_produced",
+            "Number of chunk endorsements produced by a chunk validator",
+            &["account_id"],
         )
         .unwrap()
     });
 
-pub(crate) static VALIDATORS_CHUNK_ENDORSEMENTS_EXPECTED_BY_SHARD: LazyLock<IntGaugeVec> =
+pub(crate) static VALIDATORS_CHUNK_ENDORSEMENTS_EXPECTED: LazyLock<IntGaugeVec> =
     LazyLock::new(|| {
         try_create_int_gauge_vec(
-            "near_validators_chunk_endorsements_expected_by_shard",
-            "Number of chunk endorsements expected to be produced by a chunk validator (currently calculated solely based on chunk production)",
-            &["account_id", "shard_id"],
+            "near_validators_chunk_endorsements_expected",
+            "Number of chunk endorsements expected to be produced by a chunk validator",
+            &["account_id"],
         )
         .unwrap()
     });
+
+pub(crate) static CHUNK_ENDORSEMENTS_PRODUCED_BY_SHARD: LazyLock<IntGaugeVec> = LazyLock::new(
+    || {
+        try_create_int_gauge_vec(
+            "near_chunk_endorsements_produced_by_shard",
+            "Number of chunk endorsements recorded for a shard in the current epoch, summed over its chunk validators",
+            &["shard_id"],
+        )
+        .unwrap()
+    },
+);
+
+pub(crate) static CHUNK_ENDORSEMENTS_EXPECTED_BY_SHARD: LazyLock<IntGaugeVec> = LazyLock::new(
+    || {
+        try_create_int_gauge_vec(
+            "near_chunk_endorsements_expected_by_shard",
+            "Number of chunk endorsements expected for a shard in the current epoch, summed over its chunk validators",
+            &["shard_id"],
+        )
+        .unwrap()
+    },
+);
 
 pub(crate) static VALIDATORS_CHUNKS_EXPECTED_IN_EPOCH: LazyLock<IntGaugeVec> =
     LazyLock::new(|| {
@@ -469,12 +494,55 @@ pub(crate) static VIEW_CLIENT_MESSAGE_TIME: LazyLock<HistogramVec> = LazyLock::n
     .unwrap()
 });
 
+/// `EXPERIMENTAL_receipt_to_tx` requests by terminal outcome (ok / error
+/// variant). Operators read column vs scanner mix + error rates from labels.
+pub(crate) static RECEIPT_TO_TX_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "near_receipt_to_tx_total",
+        "EXPERIMENTAL_receipt_to_tx requests by terminal outcome",
+        &["outcome"],
+    )
+    .unwrap()
+});
+
+/// `(shard, block height)` pairs inspected by hint-scan fallback across
+/// all requests. Combine with `receipt_to_tx_hint_outcomes_scanned_total`
+/// for average scanner cost per request.
+pub(crate) static RECEIPT_TO_TX_HINT_HEIGHTS_SCANNED_TOTAL: LazyLock<IntCounter> =
+    LazyLock::new(|| {
+        try_create_int_counter(
+            "near_receipt_to_tx_hint_heights_scanned_total",
+            "Total block heights visited by EXPERIMENTAL_receipt_to_tx hint-fallback scans",
+        )
+        .unwrap()
+    });
+
+/// Outcome rows read by hint-scan fallback across all `(shard, block height)`
+/// visits + requests.
+pub(crate) static RECEIPT_TO_TX_HINT_OUTCOMES_SCANNED_TOTAL: LazyLock<IntCounter> =
+    LazyLock::new(|| {
+        try_create_int_counter(
+            "near_receipt_to_tx_hint_outcomes_scanned_total",
+            "Total outcome rows read by EXPERIMENTAL_receipt_to_tx hint-fallback scans",
+        )
+        .unwrap()
+    });
+
 pub(crate) static STATE_SYNC_REQUEST_TIME: LazyLock<HistogramVec> = LazyLock::new(|| {
     try_create_histogram_vec(
         "near_state_sync_request_time",
         "Time taken to process state sync requests",
         &["type"],
         Some(exponential_buckets(0.001, 2.0, 16).unwrap()),
+    )
+    .unwrap()
+});
+
+pub(crate) static STATE_SYNC_REQUESTS_SERVED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "near_state_sync_requests_served_total",
+        "Count of state sync requests processed by type (header, part) and status (success, failed)",
+        &["type", "status"],
     )
     .unwrap()
 });
@@ -539,11 +607,28 @@ pub(crate) static STATE_SYNC_DOWNLOAD_RESULT: LazyLock<IntCounterVec> = LazyLock
     .unwrap()
 });
 
+/// Renders `shard_id` as a metric label, bucketing anything outside `epoch_id`'s shard
+/// layout as [`UNKNOWN_SHARD_LABEL`].
+pub(crate) fn shard_id_metric_label(
+    epoch_manager: &dyn EpochManagerAdapter,
+    epoch_id: &EpochId,
+    shard_id: ShardId,
+) -> String {
+    match epoch_manager.get_shard_layout(epoch_id) {
+        Ok(layout) if layout.shard_ids().contains(&shard_id) => shard_id.to_string(),
+        _ => UNKNOWN_SHARD_LABEL.to_string(),
+    }
+}
+
+/// Label used for a `shard_id` that we have not confirmed belongs to the current shard
+/// layout, or that arrived on a message we never asked for.
+pub(crate) const UNKNOWN_SHARD_LABEL: &str = "unknown";
+
 pub(crate) static STATE_SYNC_PEER_MSGS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     try_create_int_counter_vec(
         "near_state_sync_peer_msgs",
         "Count of number of state sync peer messages by state type (header, part),
-               and message content (will_respond, busy, error, state)",
+               and message content (will_respond, busy, error, state, not_sent)",
         &["shard_id", "type", "content"],
     )
     .unwrap()
@@ -746,6 +831,30 @@ pub(crate) static PARTIAL_WITNESS_CACHE_SIZE: LazyLock<GaugeVec> = LazyLock::new
     .unwrap()
 });
 
+pub(crate) static PARTIAL_WITNESS_PART_MESSAGES_EMITTED_TOTAL: LazyLock<IntCounterVec> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "near_partial_witness_part_messages_emitted_total",
+            "Partial state witness part-messages emitted to chunk validators, \
+             labeled by wire version. Increments once per (chunk_validator, part).",
+            &["shard_id", "version"],
+        )
+        .unwrap()
+    });
+
+pub(crate) static PARTIAL_WITNESS_PART_MESSAGES_RECEIVED_TOTAL: LazyLock<IntCounterVec> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "near_partial_witness_part_messages_received_total",
+            "Partial state witness part-messages received from chunk producers, \
+             labeled by wire version. Increments once per part-message. The shard_id \
+             label is peer-supplied and counted before validation, so shards outside \
+             the epoch's layout are bucketed as \"unknown\" to bound cardinality.",
+            &["shard_id", "version"],
+        )
+        .unwrap()
+    });
+
 pub(crate) static RECEIVE_WITNESS_ACCESSED_CONTRACT_CODES_TIME: LazyLock<HistogramVec> =
     LazyLock::new(|| {
         try_create_histogram_vec(
@@ -801,6 +910,61 @@ pub(crate) static COLD_STORE_COPY_RESULT: LazyLock<IntCounterVec> = LazyLock::ne
         "near_cold_store_copy_result",
         "The result of a cold store copy iteration in the cold store loop.",
         &["result"],
+    )
+    .unwrap()
+});
+
+pub(crate) static SPICE_BLOCK_PRODUCTION_DELAY_MS: LazyLock<IntGauge> = LazyLock::new(|| {
+    try_create_int_gauge(
+        "near_spice_block_production_delay_ms",
+        "Spice-induced block production delay in milliseconds",
+    )
+    .unwrap()
+});
+
+pub static SPICE_INVALID_CHUNK_REPLACED_WITH_EMPTY_TOTAL: LazyLock<IntCounterVec> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "near_spice_invalid_chunk_replaced_with_empty_total",
+            "Number of invalid chunks replaced with empty chunks under SPICE",
+            &["shard_id"],
+        )
+        .unwrap()
+    });
+
+pub static SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES: LazyLock<IntCounterVec> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "near_spice_data_serve_over_cap_requested_bytes_total",
+            "Bytes requested by spice data requests over the requester's serve cap, by kind",
+            &["kind"],
+        )
+        .unwrap()
+    });
+
+pub static SPICE_DATA_REQUEST_FAULTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "near_spice_data_request_faults_total",
+        "Number of spice data requests rejected as the requester's fault, by reason",
+        &["reason"],
+    )
+    .unwrap()
+});
+
+pub static SPICE_DATA_REJECTED_MESSAGES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "near_spice_data_rejected_messages_total",
+        "Number of spice data messages dropped before the data manager, blaming no sender, by message and reason",
+        &["message", "reason"],
+    )
+    .unwrap()
+});
+
+pub static SPICE_DATA_SENDER_FAULTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "near_spice_data_sender_faults_total",
+        "Number of spice data messages from an authenticated sender rejected as its fault, by message and reason",
+        &["message", "reason"],
     )
     .unwrap()
 });

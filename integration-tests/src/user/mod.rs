@@ -1,5 +1,4 @@
-use std::sync::Arc;
-
+pub use crate::user::runtime_user::RuntimeUser;
 use near_crypto::{PublicKey, Signer};
 use near_jsonrpc_primitives::errors::ServerError;
 use near_primitives::account::AccessKey;
@@ -9,15 +8,14 @@ use near_primitives::receipt::Receipt;
 use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::transaction::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction,
-    DeployContractAction, FunctionCallAction, SignedTransaction, StakeAction, TransferAction,
+    DeployContractAction, SignedTransaction, StakeAction, TransferAction,
 };
 use near_primitives::types::{AccountId, Balance, BlockHeight, Gas, ShardId};
 use near_primitives::views::{
     AccessKeyView, AccountView, BlockView, CallResult, ChunkView, ContractCodeView,
-    ExecutionOutcomeView, FinalExecutionOutcomeView, ViewStateResult,
+    ExecutionOutcomeView, ExecutionOutcomeWithIdView, FinalExecutionOutcomeView, ViewStateResult,
 };
-
-pub use crate::user::runtime_user::RuntimeUser;
+use std::sync::Arc;
 
 pub mod rpc_user;
 pub mod runtime_user;
@@ -76,11 +74,7 @@ pub trait User {
         signed_transaction: Vec<SignedTransaction>,
     ) -> Result<Vec<Result<FinalExecutionOutcomeView, CommitError>>, ServerError>;
 
-    fn add_receipts(
-        &self,
-        receipts: Vec<Receipt>,
-        _use_flat_storage: bool,
-    ) -> Result<(), ServerError>;
+    fn add_receipts(&self, receipts: Vec<Receipt>) -> Result<(), ServerError>;
 
     fn get_access_key_nonce_for_signer(&self, account_id: &AccountId) -> Result<u64, String> {
         self.get_access_key(account_id, &self.signer().public_key())
@@ -94,6 +88,11 @@ pub trait User {
     fn get_block_by_height(&self, height: BlockHeight) -> Option<BlockView>;
 
     fn get_block(&self, block_hash: CryptoHash) -> Option<BlockView>;
+
+    /// Height of the block in which `outcome` was executed.
+    fn get_outcome_height(&self, outcome: &ExecutionOutcomeWithIdView) -> Option<BlockHeight> {
+        self.get_block(outcome.block_hash).map(|block| block.header.height)
+    }
 
     fn get_chunk_by_height(&self, height: BlockHeight, shard_id: ShardId) -> Option<ChunkView>;
 
@@ -127,7 +126,6 @@ pub trait User {
             &*self.signer(),
             actions,
             block_hash,
-            0,
         )
     }
 
@@ -177,12 +175,7 @@ pub trait User {
         self.sign_and_commit_actions(
             signer_id,
             contract_id,
-            vec![Action::FunctionCall(Box::new(FunctionCallAction {
-                method_name: method_name.to_string(),
-                args,
-                gas,
-                deposit,
-            }))],
+            vec![Action::function_call_with_deposit(method_name, args, gas, deposit)],
         )
     }
 

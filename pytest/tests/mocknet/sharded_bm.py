@@ -19,7 +19,7 @@ from rc import pmap
 from types import SimpleNamespace
 from mirror import CommandContext, get_nodes_status, init_cmd, new_test_cmd, \
     reset_cmd, run_env_cmd, run_remote_cmd, run_remote_download_file, run_remote_upload_file, \
-    start_nodes_cmd, stop_nodes_cmd, update_binaries_cmd
+    start_nodes_cmd, stop_nodes_cmd, upload_local_neard
 
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[2] / 'lib'))
 from configured_logger import logger
@@ -44,32 +44,55 @@ CONFIG_PATH = f"{NEAR_HOME}/config.json"
 FUNGIBLE_TOKEN_WASM_LOCAL_PATH = f"{BENCHNET_DIR}/contracts/fungible_token.wasm"
 
 
-def fetch_forknet_details(forknet_name, bm_params):
-    """Fetch the forknet details from GCP."""
-    find_instances_cmd = [
+def all_node_names(args):
+    """Return a list of all node instance names (CPs + RPCs)."""
+    return (args.forknet_details['cp_instance_names'] +
+            args.forknet_details['rpc_instance_names'])
+
+
+def get_num_shards(args):
+    """Read the number of shards from the genesis patch."""
+    genesis_patch_path = f"{SOURCE_BENCHNET_DIR}/{args.case}/{args.bm_params['base_genesis_patch']}"
+    with open(genesis_patch_path) as f:
+        genesis_patch = json.load(f)
+    return len(genesis_patch['shard_layout']['V2']['shard_ids'])
+
+
+def find_instances(forknet_name, filter_expr, expected_count, label):
+    """Query GCP for instances matching a filter and validate the count.
+
+    Returns a list of (name, internal_ip) tuples.
+    """
+    cmd = [
         "gcloud", "compute", "instances", "list", f"--project={PROJECT}",
-        f"--filter=name~'-{forknet_name}-' AND -name~'traffic' AND -name~'tracing' AND -name~'prometheus'",
+        f"--filter=name~'-{forknet_name}-' AND {filter_expr}",
         "--format=table(name,networkInterfaces[0].networkIP,zone)"
     ]
-    find_instances_cmd_result = subprocess.run(
-        find_instances_cmd,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-
-    # drop the table header line in the output
-    nodes_data = find_instances_cmd_result.stdout.splitlines()[1:]
-
-    num_cp_instances = bm_params['chunk_producers']
-    if len(nodes_data) != num_cp_instances:
+    result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    data = result.stdout.splitlines()[1:]
+    if len(data) != expected_count:
         logger.error(
-            f"Expected {num_cp_instances} instances, got {len(nodes_data)}")
+            f"Expected {expected_count} {label} instances, got {len(data)}")
         sys.exit(1)
+    return [(row.split()[0], row.split()[1]) for row in data]
 
-    cp_instances = list(map(lambda x: x.split(), nodes_data[:num_cp_instances]))
-    cp_instance_names = [instance[0] for instance in cp_instances]
 
+def fetch_forknet_details(forknet_name, bm_params):
+    """Fetch the forknet details from GCP."""
+    cp_instances = find_instances(
+        forknet_name,
+        "-labels.role=rpc AND -name~'traffic' AND -name~'tracing' AND -name~'prometheus'",
+        bm_params['chunk_producers'],
+        "CP",
+    )
+    cp_instance_names = [name for name, _ip in cp_instances]
+
+    num_rpcs = bm_params.get('rpcs', 0)
+    rpc_instances = (find_instances(forknet_name, "labels.role=rpc", num_rpcs,
+                                    "RPC") if num_rpcs > 0 else [])
+    rpc_instance_names = [name for name, _ip in rpc_instances]
+
+    # Discover tracing server
     find_tracing_server_cmd = [
         "gcloud", "compute", "instances", "list", f"--project={PROJECT}",
         f"--filter=name~'-{forknet_name}-' AND name~'tracing'",
@@ -85,8 +108,10 @@ def fetch_forknet_details(forknet_name, bm_params):
     internal_ip, external_ip = output.split() if output else (None, None)
     return {
         "cp_instance_names": cp_instance_names,
+        "rpc_instance_names": rpc_instance_names,
+        "rpc_instances": rpc_instances,
         "tracing_server_internal_ip": internal_ip,
-        "tracing_server_external_ip": external_ip
+        "tracing_server_external_ip": external_ip,
     }
 
 
@@ -103,20 +128,6 @@ def upload_ft_contract(args):
     run_cmd_args = copy.deepcopy(args)
     run_cmd_args.cmd = f"gcloud storage cp {args.ft_contract_path} {FUNGIBLE_TOKEN_WASM_LOCAL_PATH}"
     run_remote_cmd(CommandContext(run_cmd_args))
-
-
-def upload_local_neard(args):
-    """
-    uploads the local `neard` binary to every node to the ${BENCHNET_DIR}.
-    @return the absolute path (local to the remote node) to the uploaded `neard`
-
-    """
-    logger.info("uploading the neard ")
-    upload_file_args = copy.deepcopy(args)
-    upload_file_args.src = args.neard_binary_url
-    upload_file_args.dst = BENCHNET_DIR
-    run_remote_upload_file(CommandContext(upload_file_args))
-    return os.path.join(BENCHNET_DIR, "neard")
 
 
 def upload_json_patches(args):
@@ -156,8 +167,8 @@ def handle_init(args):
     is_local_neard = os.path.isfile(args.neard_binary_url)
     if is_local_neard:
         logger.info(f"handling local `neard` at {args.neard_binary_url}")
-        local_path_on_remote = upload_local_neard(args)
-        args.neard_binary_url = local_path_on_remote
+        args.neard_binary_url = upload_local_neard(args, args.neard_binary_url,
+                                                   BENCHNET_DIR)
         logger.info(f"`neard` local path on remote: {args.neard_binary_url}")
     else:
         logger.info("no local `neard` found, continue assuming the remote url")
@@ -171,9 +182,6 @@ def handle_init(args):
     )
     init_cmd(CommandContext(init_args))
 
-    update_binaries_args = copy.deepcopy(args)
-    update_binaries_cmd(CommandContext(update_binaries_args))
-
     # TODO: check neard binary version
 
     # Grant CAP_SYS_NICE to neard binaries for realtime thread scheduling
@@ -181,7 +189,7 @@ def handle_init(args):
     if is_local_neard:
         run_cmd_args.cmd = f"sudo setcap cap_sys_nice+ep \"{args.neard_binary_url}\""
     else:
-        run_cmd_args.cmd = "sudo setcap cap_sys_nice+ep ~/.near/neard-runner/binaries/neard*"
+        run_cmd_args.cmd = "sudo setcap cap_sys_nice+ep ~/.near/forknet/binaries/neard[0-9]*"
     run_remote_cmd(CommandContext(run_cmd_args))
 
     upload_json_patches(args)
@@ -235,9 +243,11 @@ def handle_init(args):
     # This ensures that chunks produced during init are persisted to disk and
     # survive the node restart that happens when the benchmark actually starts.
     run_cmd_args = copy.deepcopy(args)
-    run_cmd_args.host_filter = f"({'|'.join(args.forknet_details['cp_instance_names'])})"
+    run_cmd_args.host_filter = f"({'|'.join(all_node_names(args))})"
     run_cmd_args.cmd = f"jq '.save_untracked_partial_chunks_parts = true' {CONFIG_PATH} > tmp.json && mv tmp.json {CONFIG_PATH}"
     run_remote_cmd(CommandContext(run_cmd_args))
+
+    configure_rpc_nodes(args)
 
     start_nodes(args)
 
@@ -300,6 +310,102 @@ def handle_init(args):
     # so the benchmark runs with the intended settings.
     apply_json_patches(args)
 
+    # Re-apply RPC config since apply_json_patches overwrites settings like
+    # save_tx_outcomes and disable_tx_routing back to their CP-oriented values.
+    configure_rpc_nodes(args)
+    configure_rpc_probe(args)
+
+
+def configure_rpc_nodes(args):
+    """Configure RPC nodes with shard tracking, RPC-specific config overrides,
+    and the sharded RPC pool so nodes can forward queries to each other.
+
+    Applies base_rpc_config_patch.json, sets tracked_shards_config to divide
+    shards across the RPC nodes evenly, and writes rpc.sharded_rpc into each
+    node's config.json with the full list of all RPC node addresses.
+    """
+    rpc_instances = args.forknet_details['rpc_instances']
+    if not rpc_instances:
+        return
+
+    num_rpcs = len(rpc_instances)
+    num_shards = get_num_shards(args)
+    rpc_config_patch = f"{BENCHNET_DIR}/cases/base_rpc_config_patch.json"
+    rpc_port = 3030
+
+    # Pre-compute shard assignments and addresses for all RPC nodes.
+    sorted_instances = sorted(rpc_instances, key=lambda x: x[0])
+    rpc_assignments = []
+    for i, (name, ip) in enumerate(sorted_instances):
+        start_shard = i * num_shards // num_rpcs
+        end_shard = (i + 1) * num_shards // num_rpcs
+        shard_ids = list(range(start_shard, end_shard))
+        rpc_assignments.append({
+            'name':
+                name,
+            'ip':
+                ip,
+            'address':
+                f"http://[{ip}]:{rpc_port}"
+                if ':' in ip else f"http://{ip}:{rpc_port}",
+            'tracked_shards':
+                shard_ids,
+        })
+
+    sharded_rpc_nodes = [{
+        "address": r['address'],
+        "tracked_shards": r['tracked_shards']
+    } for r in rpc_assignments]
+    sharded_rpc_config = json.dumps({"nodes": sharded_rpc_nodes})
+
+    for rpc in rpc_assignments:
+        shard_ids = rpc['tracked_shards']
+
+        if len(shard_ids) == num_shards:
+            tracked_shards_jq = '.tracked_shards_config = "AllShards"'
+        else:
+            tracked_shards_jq = f'.tracked_shards_config = {{"Schedule": [{json.dumps(shard_ids)}]}}'
+
+        run_cmd_args = copy.deepcopy(args)
+        run_cmd_args.host_filter = rpc['name']
+        run_cmd_args.cmd = (
+            f"python3 {BENCHNET_DIR}/helpers/json_updater.py {CONFIG_PATH} {rpc_config_patch}"
+            f" && jq '{tracked_shards_jq}' {CONFIG_PATH} > tmp.json && mv tmp.json {CONFIG_PATH}"
+            f" && jq --argjson sharded_rpc '{sharded_rpc_config}'"
+            f" '.rpc.sharded_rpc = $sharded_rpc' {CONFIG_PATH} > tmp.json && mv tmp.json {CONFIG_PATH}"
+        )
+        run_remote_cmd(CommandContext(run_cmd_args))
+        logger.info(f"Configured RPC {rpc['name']}: shards {shard_ids}")
+
+
+def configure_rpc_probe(args):
+    """Copy per-RPC probe account files and write rpc_probe config into config.json."""
+    rpc_names = args.forknet_details['rpc_instance_names']
+    if not rpc_names:
+        return
+
+    probe_accounts_path = f"{BENCHNET_DIR}/user-data/probe_accounts.json"
+
+    # Copy the per-RPC probe accounts file to each RPC node.
+    for i, rpc_name in enumerate(sorted(rpc_names)):
+        src_file = f"{NEAR_HOME}/user-data/probe_accounts_rpc_{i}.json"
+        run_cmd_args = copy.deepcopy(args)
+        run_cmd_args.host_filter = rpc_name
+        run_cmd_args.cmd = (f"mkdir -p {BENCHNET_DIR}/user-data"
+                            f" && cp {src_file} {probe_accounts_path}")
+        run_remote_cmd(CommandContext(run_cmd_args))
+
+    # Write rpc_probe config into config.json on RPC nodes only.
+    run_cmd_args2 = copy.deepcopy(args)
+    run_cmd_args2.host_filter = f"({'|'.join(rpc_names)})"
+    run_cmd_args2.cmd = (
+        f"jq --arg accounts_path {probe_accounts_path}"
+        f" '.rpc_probe.accounts_path = $accounts_path'"
+        f" {CONFIG_PATH} > tmp.$$.json && mv tmp.$$.json {CONFIG_PATH}")
+    run_remote_cmd(CommandContext(run_cmd_args2))
+
+    logger.info(f"Configured RPC probe on {len(rpc_names)} RPC nodes")
+
 
 def apply_json_patches(args):
     """Apply the json patches to the genesis, config and log_config."""
@@ -332,7 +438,7 @@ def stop_nodes(args, disable_tx_generator=False):
     """Stop the benchmark nodes."""
     logger.info("Stopping nodes")
     stop_nodes_cmd_args = copy.deepcopy(args)
-    stop_nodes_cmd_args.host_filter = f"({'|'.join(args.forknet_details['cp_instance_names'])})"
+    stop_nodes_cmd_args.host_filter = f"({'|'.join(all_node_names(args))})"
     stop_nodes_cmd(CommandContext(stop_nodes_cmd_args))
 
     if disable_tx_generator:
@@ -350,11 +456,13 @@ def handle_tweak_config(args):
 
     Used when you want to tweak non-critical parameters of the benchmark, such
     as block production time, load schedule, log levels.
-    Note that for critical parameters like number of accounts per shard you 
+    Note that for critical parameters like number of accounts per shard you
     must reinitialize the benchmark!
     """
     upload_json_patches(args)
     apply_json_patches(args)
+    configure_rpc_nodes(args)
+    configure_rpc_probe(args)
 
 
 def handle_stop(args):
@@ -371,7 +479,7 @@ def handle_reset(args):
     run_cmd_args.cmd = f"\
         find {NEAR_HOME}/data -mindepth 1 -delete && \
         rm -rf {BENCHNET_DIR} && \
-        jq 'del(.tx_generator)' {CONFIG_PATH} > tmp.$$.json && mv tmp.$$.json {CONFIG_PATH} || rm tmp.$$.json \
+        jq 'del(.tx_generator) | del(.rpc_probe)' {CONFIG_PATH} > tmp.$$.json && mv tmp.$$.json {CONFIG_PATH} || rm tmp.$$.json \
     "
 
     run_remote_cmd(CommandContext(run_cmd_args))
@@ -381,7 +489,6 @@ def handle_reset(args):
     run_env_cmd(CommandContext(env_cmd_args))
 
     reset_cmd_args = copy.deepcopy(args)
-    reset_cmd_args.backup_id = "start"
     reset_cmd_args.yes = True
     reset_cmd(CommandContext(reset_cmd_args))
 
@@ -420,7 +527,7 @@ def start_nodes(args):
     """Start the benchmark nodes with the given parameters."""
     logger.info("Starting nodes")
     start_nodes_cmd_args = copy.deepcopy(args)
-    start_nodes_cmd_args.host_filter = f"({'|'.join(args.forknet_details['cp_instance_names'])})"
+    start_nodes_cmd_args.host_filter = f"({'|'.join(all_node_names(args))})"
     start_nodes_cmd(CommandContext(start_nodes_cmd_args))
 
 
@@ -485,22 +592,27 @@ def handle_get_traces(args):
 
     trace_file = os.path.join(args.output_dir, f"trace_{start_time}.json")
 
-    response = requests.post(
-        f"http://{args.forknet_details['tracing_server_external_ip']}:8080/raw_trace",
-        headers={
-            'Content-Type': 'application/json',
-            'Accept-Encoding': 'gzip, deflate',
-            'Accept': '*/*'
-        },
-        json={
-            "start_timestamp_unix_ms": start_time,
-            "end_timestamp_unix_ms": end_time,
-            "filter": {
-                "nodes": [],
-                "threads": []
-            }
-        },
-        stream=True)
+    try:
+        response = requests.post(
+            f"http://{args.forknet_details['tracing_server_external_ip']}:8080/raw_trace",
+            headers={
+                'Content-Type': 'application/json',
+                'Accept-Encoding': 'gzip, deflate',
+                'Accept': '*/*'
+            },
+            json={
+                "start_timestamp_unix_ms": start_time,
+                "end_timestamp_unix_ms": end_time,
+                "filter": {
+                    "nodes": [],
+                    "threads": []
+                }
+            },
+            stream=True)
+    except requests.exceptions.RequestException as e:
+        logger.error(
+            f"failed to download traces from the tracing server, skipping: {e}")
+        return
 
     if response.status_code == 200:
         content_encoding = response.headers.get('content-encoding', 'none')
@@ -630,7 +742,6 @@ def main():
         case=case,
         bm_params=bm_params,
         forknet_details=forknet_details,
-        local_test=False,
         host_filter=None,
         host_type="nodes",
         select_partition=None,

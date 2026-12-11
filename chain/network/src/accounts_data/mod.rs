@@ -26,8 +26,11 @@
 //!       lot of peers
 use crate::concurrency;
 use crate::concurrency::arc_mutex::ArcMutex;
+use crate::config::NetworkTransitionConfig;
 use crate::network_protocol;
-use crate::network_protocol::{AccountData, SignedAccountData, VersionedAccountData};
+use crate::network_protocol::{
+    AccountData, SignedAccountData, VersionedAccountData, to_unix_nanos,
+};
 use crate::types::AccountKeys;
 use near_async::time;
 use near_crypto::PublicKey;
@@ -69,14 +72,16 @@ pub struct AccountDataCacheSnapshot {
     /// rather than with a specific account ID.
     pub keys_by_id: Arc<AccountKeys>,
     /// Set of account keys allowed on TIER1 network.
-    pub keys: im::HashSet<PublicKey>,
+    pub keys: imbl::HashSet<PublicKey>,
     /// Current state of knowledge about an account.
     /// `data.keys()` is a subset of `keys` at all times,
     /// as cache is collecting data only about the accounts from `keys`,
     /// and data about the particular account might be not known at the given moment.
-    pub data: im::HashMap<PublicKey, Arc<SignedAccountData>>,
+    pub data: imbl::HashMap<PublicKey, Arc<SignedAccountData>>,
 
     pub local: Option<LocalAccountData>,
+    /// Determines how the local AccountData is signed and which signed data is accepted.
+    transition: NetworkTransitionConfig,
 }
 
 impl AccountDataCacheSnapshot {
@@ -139,9 +144,9 @@ impl AccountDataCacheSnapshot {
                     data: local.data.as_ref().clone(),
                     account_key: local.signer.public_key(),
                     version: d.version + 1,
-                    timestamp: clock.now_utc(),
+                    timestamp: to_unix_nanos(clock.now_utc()),
                 }
-                .sign(local.signer.as_ref())
+                .sign(local.signer.as_ref(), self.transition.signing_encoding())
                 .unwrap(),
             ),
             _ => d,
@@ -177,9 +182,9 @@ impl AccountDataCacheSnapshot {
                         data: local.data.as_ref().clone(),
                         account_key: account_key.clone(),
                         version: self.data.get(&account_key).map_or(0, |d| d.version) + 1,
-                        timestamp: clock.now_utc(),
+                        timestamp: to_unix_nanos(clock.now_utc()),
                     }
-                    .sign(local.signer.as_ref())
+                    .sign(local.signer.as_ref(), self.transition.signing_encoding())
                     .unwrap(),
                 );
                 self.data.insert(account_key, d.clone());
@@ -194,12 +199,13 @@ impl AccountDataCacheSnapshot {
 pub(crate) struct AccountDataCache(ArcMutex<AccountDataCacheSnapshot>);
 
 impl AccountDataCache {
-    pub fn new() -> Self {
+    pub fn new(transition: NetworkTransitionConfig) -> Self {
         Self(ArcMutex::new(AccountDataCacheSnapshot {
             keys_by_id: Arc::new(AccountKeys::default()),
-            keys: im::HashSet::new(),
-            data: im::HashMap::new(),
+            keys: imbl::HashSet::new(),
+            data: imbl::HashMap::new(),
             local: None,
+            transition,
         }))
     }
 
@@ -241,7 +247,7 @@ impl AccountDataCache {
         for d in data {
             // There is a limit on the amount of RAM occupied by per-account datasets.
             // Broadcasting larger datasets is considered malicious behavior.
-            if d.payload().len() > network_protocol::MAX_ACCOUNT_DATA_SIZE_BYTES {
+            if d.signed_len() > network_protocol::MAX_ACCOUNT_DATA_SIZE_BYTES {
                 return (vec![], Some(AccountDataError::DataTooLarge));
             }
             // We want the communication needed for broadcasting per-account data to be minimal.
@@ -249,6 +255,12 @@ impl AccountDataCache {
             // behavior, since all but one are obviously outdated.
             if new_data.contains_key(&d.account_key) {
                 return (vec![], Some(AccountDataError::SingleAccountMultipleData));
+            }
+            // Data signed in an encoding we don't accept is dropped, but it is not considered
+            // malicious: it might have been signed by a node running another release and relayed
+            // by a node which accepts it. It has to be dropped here, as `verify` rejects it.
+            if !inner.transition.accepts_signed_encoding(d.encoding()) {
+                continue;
             }
             // It is fine to broadcast data we already know about.
             // It is fine to broadcast account data that we don't care about.
@@ -259,9 +271,10 @@ impl AccountDataCache {
 
         // Verify the signatures in parallel.
         // Verification will stop at the first encountered error.
+        let transition = inner.transition;
         let (data, ok) = concurrency::rayon::run(move || {
             concurrency::rayon::try_map(new_data.into_values().par_bridge(), |d| {
-                match d.payload().verify(&d.account_key) {
+                match d.verify(&transition) {
                     Ok(()) => Some(d),
                     Err(()) => None,
                 }

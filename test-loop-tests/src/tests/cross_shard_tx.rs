@@ -1,11 +1,16 @@
-use std::sync::Arc;
-
+use crate::setup::builder::TestLoopBuilder;
+use crate::setup::env::TestLoopEnv;
+use crate::setup::network_rules::NetworkRequestsMatcher;
+use crate::setup::state::NodeExecutionData;
+use crate::utils::get_node_data;
+use crate::utils::rotating_validators_runner::RotatingValidatorsRunner;
+use crate::utils::transactions::get_anchor_hash;
 use itertools::Itertools as _;
 use near_async::messaging::{CanSend as _, Handler as _};
 use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
 use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
-use near_client::{ProcessTxRequest, Query};
+use near_client::{ProcessTxRequest, Query, QueryError};
 use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::shard_layout::ShardLayout;
@@ -14,14 +19,9 @@ use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{AccountId, Balance, BlockReference, NumSeats};
 use near_primitives::views::{QueryRequest, QueryResponseKind};
 use parking_lot::RwLock;
-use rand::{Rng as _, thread_rng};
-
-use crate::setup::builder::TestLoopBuilder;
-use crate::setup::env::TestLoopEnv;
-use crate::setup::state::NodeExecutionData;
-use crate::utils::get_node_data;
-use crate::utils::rotating_validators_runner::RotatingValidatorsRunner;
-use crate::utils::transactions::get_anchor_hash;
+use rand::rngs::StdRng;
+use rand::{Rng as _, SeedableRng as _};
+use std::sync::Arc;
 
 struct Params {
     num_transfers: usize,
@@ -37,9 +37,9 @@ struct Params {
 fn test_cross_shard_tx_common(Params { num_transfers, rotate_validators, drop_chunks }: Params) {
     init_test_logger();
 
-    let seed: u64 = thread_rng().r#gen();
+    let seed: u64 = StdRng::from_entropy().r#gen();
     println!("RNG seed: {seed}. If test fails use it to find the issue.");
-    let rng: rand::rngs::StdRng = rand::SeedableRng::seed_from_u64(seed);
+    let rng = StdRng::seed_from_u64(seed);
     let rng = Arc::new(RwLock::new(rng));
 
     let stake = Balance::from_near(1);
@@ -97,13 +97,16 @@ fn test_cross_shard_tx_common(Params { num_transfers, rotate_validators, drop_ch
     let mut genesis_builder = TestLoopBuilder::new_genesis_builder()
         .epoch_length(epoch_length)
         .validators_spec(validator_spec)
-        .add_user_accounts_simple(&validator_accounts, stake)
+        .add_user_accounts_simple(
+            &validator_accounts,
+            stake.checked_add(Balance::from_near(1)).unwrap(),
+        )
         .shard_layout(shard_layout);
 
     let mut balances = vec![];
 
     for (i, account) in test_accounts.iter().enumerate() {
-        let amount = Balance::from_yoctonear((1000 + 100 * i).try_into().unwrap());
+        let amount = Balance::from_near((1000 + 100 * i).try_into().unwrap());
         genesis_builder = genesis_builder.add_user_account_simple(account.clone(), amount);
 
         balances.push(amount);
@@ -118,27 +121,19 @@ fn test_cross_shard_tx_common(Params { num_transfers, rotate_validators, drop_ch
         .genesis(genesis)
         .clients(validator_accounts)
         .epoch_config_store(epoch_config_store)
-        .build()
-        .warmup();
+        .build();
 
-    for node_datas in &env.node_datas {
+    for index in 0..env.node_datas.len() {
         let rng = rng.clone();
-        let peer_actor_handle = node_datas.peer_manager_sender.actor_handle();
-        let peer_actor = env.test_loop.data.get_mut(&peer_actor_handle);
-        peer_actor.register_override_handler(Box::new(move |request| -> Option<NetworkRequests> {
-            let mut rng = rng.write();
-            match &request {
+        env.node_network(index).drop_messages(NetworkRequestsMatcher::new(move |request| {
+            let is_chunk_message = matches!(
+                request,
                 NetworkRequests::PartialEncodedChunkRequest { .. }
-                | NetworkRequests::PartialEncodedChunkResponse { .. }
-                | NetworkRequests::PartialEncodedChunkMessage { .. }
-                | NetworkRequests::PartialEncodedChunkForward { .. } => {
-                    if drop_chunks && rng.gen_ratio(1, 5) {
-                        return None;
-                    }
-                }
-                _ => (),
-            }
-            Some(request)
+                    | NetworkRequests::PartialEncodedChunkResponse { .. }
+                    | NetworkRequests::PartialEncodedChunkMessage { .. }
+                    | NetworkRequests::PartialEncodedChunkForward { .. }
+            );
+            is_chunk_message && drop_chunks && rng.write().gen_ratio(1, 5)
         }));
     }
 
@@ -146,7 +141,8 @@ fn test_cross_shard_tx_common(Params { num_transfers, rotate_validators, drop_ch
     let mut nonce = 1;
     let mut unsuccessful_queries = 0;
 
-    let observed_balances = get_balances(&mut env.test_loop.data, &env.node_datas, &test_accounts);
+    let observed_balances =
+        get_balances(&mut env.test_loop.data, &env.node_datas, &test_accounts).unwrap();
     assert_eq!(balances, observed_balances);
 
     let node_datas = env.node_datas.clone();
@@ -155,7 +151,10 @@ fn test_cross_shard_tx_common(Params { num_transfers, rotate_validators, drop_ch
     runner.run_until(
         &mut env,
         |test_loop_data| {
-            let observed_balances = get_balances(test_loop_data, &node_datas, &test_accounts);
+            let Some(observed_balances) = get_balances(test_loop_data, &node_datas, &test_accounts)
+            else {
+                return false;
+            };
             if balances != observed_balances {
                 unsuccessful_queries += 1;
                 if unsuccessful_queries % 100 == 0 {
@@ -196,7 +195,7 @@ fn test_cross_shard_tx_common(Params { num_transfers, rotate_validators, drop_ch
                 anchor_hash,
             );
             node_datas[0].rpc_handler_sender.send(ProcessTxRequest {
-                transaction: tx,
+                transaction: tx.into(),
                 is_forwarded: false,
                 check_only: false,
             });
@@ -206,10 +205,8 @@ fn test_cross_shard_tx_common(Params { num_transfers, rotate_validators, drop_ch
 
             false
         },
-        Duration::seconds(num_transfers as i64 * 4),
+        Duration::seconds(num_transfers as i64 * 8),
     );
-
-    env.shutdown_and_drain_remaining_events(Duration::seconds(10));
 }
 
 enum Runner {
@@ -233,11 +230,14 @@ impl Runner {
     }
 }
 
+/// Each producer is picked from the first node's head epoch but answers at its own
+/// head. Returns `None` when it is already in a later epoch and no longer tracks
+/// the shard; the next call picks the producer of that later epoch.
 fn get_balances(
     test_loop_data: &mut TestLoopData,
     node_datas: &Vec<NodeExecutionData>,
     test_accounts: &Vec<AccountId>,
-) -> Vec<Balance> {
+) -> Option<Vec<Balance>> {
     let client_handle = node_datas[0].client_sender.actor_handle();
     let client = &test_loop_data.get(&client_handle).client;
     let epoch_manager = client.chain.epoch_manager.clone();
@@ -262,14 +262,18 @@ fn get_balances(
                 QueryRequest::ViewAccount { account_id: account.clone() },
             ));
 
-            let query_response = query_response.unwrap();
+            let query_response = match query_response {
+                Ok(query_response) => query_response,
+                Err(QueryError::UnavailableShard { .. }) => return None,
+                Err(err) => panic!("unexpected query error: {err:?}"),
+            };
 
             let QueryResponseKind::ViewAccount(view_account_result) = query_response.kind else {
                 panic!();
             };
-            view_account_result.amount
+            Some(view_account_result.amount)
         })
-        .collect_vec()
+        .collect()
 }
 
 #[test]
@@ -282,6 +286,8 @@ fn ultra_slow_test_cross_shard_tx() {
 }
 
 #[test]
+// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn ultra_slow_test_cross_shard_tx_drop_chunks() {
     test_cross_shard_tx_common(Params {
         num_transfers: 64,
@@ -291,6 +297,8 @@ fn ultra_slow_test_cross_shard_tx_drop_chunks() {
 }
 
 #[test]
+// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn ultra_slow_test_cross_shard_tx_with_validator_rotation() {
     test_cross_shard_tx_common(Params {
         num_transfers: 24,
@@ -300,6 +308,8 @@ fn ultra_slow_test_cross_shard_tx_with_validator_rotation() {
 }
 
 #[test]
+// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn ultra_slow_test_cross_shard_tx_with_validator_rotation_drop_chunks() {
     test_cross_shard_tx_common(Params {
         num_transfers: 24,

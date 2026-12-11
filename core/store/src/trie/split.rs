@@ -41,6 +41,7 @@ const ATTACHED_DATA: [(SubtreeIdx, u8); 2] = [
     (SubtreeIdx::ContractData, ACCOUNT_DATA_SEPARATOR),
 ];
 
+/// Errors that can occur when finding the optimal trie split point.
 #[derive(Error, Debug)]
 pub enum FindSplitError {
     #[error(transparent)]
@@ -389,7 +390,7 @@ where
         // The split path needs to be convertible into an account ID, which means an even number
         // of nibbles is required. If we ended with an odd number of nibbles, we can try descending
         // into the first child.
-        if self.nibbles.len() % 2 != 0 {
+        if !self.nibbles.len().is_multiple_of(2) {
             self.force_next_step()?;
             if let Some(current_split) = self.best_split_at_current_path()? {
                 if current_split.mem_diff() < best_split.mem_diff() {
@@ -571,7 +572,7 @@ fn nibbles_to_bytes(nibbles: &[u8]) -> Vec<u8> {
 }
 
 fn nibbles_to_account_id(nibbles: &[u8]) -> Option<AccountId> {
-    if nibbles.len() % 2 != 0 {
+    if !nibbles.len().is_multiple_of(2) {
         return None;
     }
     let bytes = nibbles_to_bytes(nibbles);
@@ -583,6 +584,9 @@ fn extension_to_nibbles(extension: &[u8]) -> SmallVec<[u8; MAX_NIBBLES]> {
     nibble_slice.iter().collect()
 }
 
+/// Find the boundary account that splits the trie into two roughly equal parts by memory usage.
+/// Works with both in-memory and disk-based tries. Used during chunk application to compute
+/// a proposed shard split for dynamic resharding.
 pub fn find_trie_split(trie: &Trie) -> FindSplitResult<TrieSplit> {
     match trie.lock_memtries() {
         Some(memtries) => {
@@ -596,6 +600,8 @@ pub fn find_trie_split(trie: &Trie) -> FindSplitResult<TrieSplit> {
     }
 }
 
+/// Return the total memory usage of the trie (the root node's `memory_usage` field).
+/// Used as a quick check before running the more expensive `find_trie_split`.
 pub fn total_mem_usage(trie: &Trie) -> FindSplitResult<u64> {
     match trie.lock_memtries() {
         Some(memtries) => {
@@ -1275,7 +1281,7 @@ mod tests {
             let mut store_update = shard_tries.store_update();
             let new_root = shard_tries.apply_all(&trie_changes, shard_uid, &mut store_update);
             shard_tries.apply_memtrie_changes(&trie_changes, shard_uid, 0);
-            store_update.commit().unwrap();
+            store_update.commit();
 
             new_root
         }
@@ -1298,7 +1304,7 @@ mod tests {
 
             // Verify if running the algorithm on recorded storage gives the same result
             let recorded_storage = trie.recorded_storage().unwrap();
-            let recorded_trie = Trie::from_recorded_storage(recorded_storage, root, true);
+            let recorded_trie = Trie::from_recorded_storage(recorded_storage, root);
             let recorded_trie_split = find_trie_split(&recorded_trie)?;
             assert_eq!(trie_split, recorded_trie_split);
 

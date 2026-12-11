@@ -60,10 +60,9 @@ impl LoadMemTrieCommand {
         let genesis_config = &near_config.genesis.config;
         // Note: this is not necessarily correct; it's just an estimate of the shard layout,
         // so that users of this tool doesn't have to specify the full shard UID.
-        let head =
-            store.get_ser::<Tip>(DBCol::BlockMisc, HEAD_KEY).unwrap().unwrap().last_block_hash;
+        let head = store.get_ser::<Tip>(DBCol::BlockMisc, HEAD_KEY).unwrap().last_block_hash;
         let block_header = store
-            .get_ser::<BlockHeader>(DBCol::BlockHeader, &borsh::to_vec(&head).unwrap())?
+            .get_ser::<BlockHeader>(DBCol::BlockHeader, &borsh::to_vec(&head).unwrap())
             .ok_or_else(|| anyhow::anyhow!("Block header not found"))?;
         let epoch_manager =
             EpochManager::new_arc_handle(store.clone(), &genesis_config, Some(home));
@@ -86,7 +85,7 @@ impl LoadMemTrieCommand {
         let start_time = std::time::Instant::now();
         runtime.get_tries().load_memtries_for_enabled_shards(
             &selected_shard_uids,
-            &[].into(),
+            None,
             !self.no_parallel,
         )?;
         println!(
@@ -399,10 +398,12 @@ impl ArchivalDataLossRecoveryCommand {
 
         // Get the shard layout and ensure the protocol version upgrade actually
         // contains a resharding.
-        let shard_layout =
-            epoch_manager.get_shard_layout_from_protocol_version(self.protocol_version);
-        let prev_shard_layout =
-            epoch_manager.get_shard_layout_from_protocol_version(self.protocol_version - 1);
+        let shard_layout = epoch_manager
+            .get_static_shard_layout_for_protocol_version(self.protocol_version)
+            .context("dynamic resharding protocol versions are not supported")?;
+        let prev_shard_layout = epoch_manager
+            .get_static_shard_layout_for_protocol_version(self.protocol_version - 1)
+            .context("dynamic resharding protocol versions are not supported")?;
         assert_ne!(
             shard_layout, prev_shard_layout,
             "The provided protocol version does not contain a resharding."
@@ -536,7 +537,7 @@ impl ArchivalDataLossRecoveryCommand {
 
         let state_root = chunk_header.prev_state_root();
         let trie = shard_tries.get_trie_for_shard(shard_uid, state_root);
-        let iter = trie.disk_iter_with_max_depth(6).expect("could not create disk iter");
+        let iter = trie.disk_iter_with_max_depth(6);
         for item in iter {
             item.unwrap();
             leaf_node_count += 1;

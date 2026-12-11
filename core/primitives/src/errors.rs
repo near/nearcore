@@ -7,7 +7,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use near_crypto::PublicKey;
 pub use near_primitives_core::errors::IntegerOverflowError;
 use near_primitives_core::types::Gas;
-use near_primitives_core::types::{BlockHeight, ProtocolVersion, ShardId};
+use near_primitives_core::types::{BlockHeight, Compute, NonceIndex, ProtocolVersion, ShardId};
 use near_schema_checker_lib::ProtocolSchema;
 use std::fmt::{Debug, Display};
 use std::io;
@@ -69,8 +69,16 @@ pub enum RuntimeError {
     StorageError(StorageError),
     /// The incoming receipt didn't pass the validation, it's likely a malicious behavior.
     ReceiptValidationError(ReceiptValidationError),
+    /// An invariant of the execution was broken, e.g. by a receipt that honest execution never
+    /// produces. Unlike `StorageError::StorageInconsistentState`, it does not mean that the
+    /// storage is corrupted. The message is for debugging purposes only.
+    ExecutionInvariantBroken(String),
     /// Error when accessing validator information. Happens inside epoch manager.
     ValidatorError(EpochError),
+    /// An external contract call was run on a trie that doesn't record the storage proof, so
+    /// what the call records can't be capped. A bug in the node: a chunk is always applied on a
+    /// trie that records, by its producer and by the validators that replay it.
+    ExternalCallWithoutRecorder,
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -172,6 +180,12 @@ pub enum StorageError {
     FlatStorageBlockNotSupported(String) = 4,
     /// In-memory trie could not be loaded for some reason.
     MemTrieLoadingError(String) = 5,
+    /// A read would record more of the trie than the recording budget set on it allows.
+    /// See `TrieUpdate::with_recording_budget`.
+    RecordingBudgetExceeded {
+        /// The budget, in bytes of recorded storage proof.
+        limit: u64,
+    } = 6,
 }
 
 impl std::fmt::Display for StorageError {
@@ -181,6 +195,52 @@ impl std::fmt::Display for StorageError {
 }
 
 impl std::error::Error for StorageError {}
+
+/// Reason why a gas key transaction failed at the deposit/account level.
+/// In these cases, gas is still charged from the gas key.
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Deserialize,
+    serde::Serialize,
+    ProtocolSchema,
+)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum DepositCostFailureReason {
+    NotEnoughBalance = 0,
+    LackBalanceForState = 1,
+}
+
+/// A share of a chunk's limits that its external calls used up, with what the chunk's earlier
+/// external calls used and the share.
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Deserialize,
+    serde::Serialize,
+    ProtocolSchema,
+)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum ExternalCallChunkLimit {
+    /// The compute used by the chunk's earlier external calls reached their share of the chunk's
+    /// compute limit.
+    Compute { used: Compute, limit: Compute } = 0,
+    /// The storage proof recorded by the chunk's earlier external calls reached their share of
+    /// the chunk's storage proof limit.
+    StorageProof { used: u64, limit: u64 } = 1,
+}
 
 /// An error happened during TX execution
 #[derive(
@@ -193,6 +253,7 @@ impl std::error::Error for StorageError {}
     serde::Deserialize,
     serde::Serialize,
     ProtocolSchema,
+    strum::IntoStaticStr,
 )]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
@@ -271,6 +332,72 @@ pub enum InvalidTxError {
         /// The number of blocks since the last included chunk of the shard.
         missed_chunks: u64,
     } = 17,
+    /// Transaction is specifying an invalid nonce index. Gas key transactions
+    /// must have a nonce_index in valid range, regular transactions must not.
+    InvalidNonceIndex {
+        /// The nonce_index from the transaction (None if missing).
+        tx_nonce_index: Option<NonceIndex>,
+        /// Number of nonces supported by the key. 0 means no nonce_index allowed (regular key).
+        num_nonces: NonceIndex,
+    } = 18,
+    /// Gas key does not have enough balance to cover gas costs.
+    NotEnoughGasKeyBalance {
+        signer_id: AccountId,
+        balance: Balance,
+        cost: Balance,
+    } = 19,
+    /// Gas key transaction failed because the account could not cover the deposit cost.
+    /// Gas is still charged from the gas key in this case.
+    NotEnoughBalanceForDeposit {
+        signer_id: AccountId,
+        balance: Balance,
+        cost: Balance,
+        reason: DepositCostFailureReason,
+    } = 20,
+    /// The target of an external contract call has no contract, or no account.
+    ContractNotFound {
+        contract_id: AccountId,
+    } = 21,
+    /// An external contract call didn't run because the chunk's external calls reached one of
+    /// their shares of the chunk's limits.
+    ExternalCallChunkShareReached {
+        /// The share that was reached: what the chunk's earlier external calls used, and the
+        /// share.
+        share: ExternalCallChunkLimit,
+    } = 22,
+}
+
+impl InvalidTxError {
+    /// Whether a transaction that fails with this error still uses its nonce. Only a gas key
+    /// transaction whose deposit fails does: it pays for its gas. Any other failure leaves the
+    /// state as it was.
+    pub fn uses_nonce(&self) -> bool {
+        match self {
+            InvalidTxError::NotEnoughBalanceForDeposit { .. } => true,
+            InvalidTxError::InvalidAccessKeyError(_)
+            | InvalidTxError::InvalidSignerId { .. }
+            | InvalidTxError::SignerDoesNotExist { .. }
+            | InvalidTxError::InvalidNonce { .. }
+            | InvalidTxError::NonceTooLarge { .. }
+            | InvalidTxError::InvalidReceiverId { .. }
+            | InvalidTxError::InvalidSignature
+            | InvalidTxError::NotEnoughBalance { .. }
+            | InvalidTxError::LackBalanceForState { .. }
+            | InvalidTxError::CostOverflow
+            | InvalidTxError::InvalidChain
+            | InvalidTxError::Expired
+            | InvalidTxError::ActionsValidation(_)
+            | InvalidTxError::TransactionSizeExceeded { .. }
+            | InvalidTxError::InvalidTransactionVersion
+            | InvalidTxError::StorageError(_)
+            | InvalidTxError::ShardCongested { .. }
+            | InvalidTxError::ShardStuck { .. }
+            | InvalidTxError::InvalidNonceIndex { .. }
+            | InvalidTxError::NotEnoughGasKeyBalance { .. }
+            | InvalidTxError::ContractNotFound { .. }
+            | InvalidTxError::ExternalCallChunkShareReached { .. } => false,
+        }
+    }
 }
 
 impl From<StorageError> for InvalidTxError {
@@ -313,6 +440,12 @@ pub enum InvalidAccessKeyError {
     } = 4,
     /// Having a deposit with a function call action is not allowed with a function call access key.
     DepositWithFunctionCall = 5,
+    /// A plain access key nonce does not select one of the gas key's nonces.
+    /// `DelegateV2` was intended to carry a gas key nonce, however gas key
+    /// meta transactions are disabled. See `ProtocolFeature::RejectDelegateV2`.
+    DelegateActionRequiresNonGasKey = 6,
+    /// A delegate action with a gas key nonce must be signed by a gas key.
+    DelegateActionRequiresGasKey = 7,
 }
 
 /// Describes the error for validating a list of actions.
@@ -404,6 +537,73 @@ pub enum ActionsValidationError {
         length: u64,
         limit: u64,
     } = 16,
+    GasKeyInvalidNumNonces {
+        requested_nonces: NonceIndex,
+        limit: NonceIndex,
+    } = 17,
+    AddGasKeyWithNonZeroBalance {
+        balance: Balance,
+    } = 18,
+    /// Gas keys with FunctionCall permission cannot have an allowance set.
+    GasKeyFunctionCallAllowanceNotAllowed = 19,
+    /// The combined number of `DeployContract` and `DeployGlobalContract`
+    /// actions in one receipt exceeded the limit.
+    TotalNumberOfDeployActionsExceeded {
+        number_of_deploy_actions: u64,
+        limit: u64,
+    } = 20,
+    /// The method name in a FunctionCall action must not be empty.
+    FunctionCallEmptyMethodName = 21,
+    /// The receiver id of a `UniversalStateInit` action does not match the id
+    /// derived from its state init.
+    InvalidUniversalStateInitReceiver {
+        receiver_id: AccountId,
+        derived_id: AccountId,
+    } = 22,
+    /// A storage key in a `UniversalStateInit` state init exceeds the limit.
+    UniversalStateInitKeyLengthExceeded {
+        length: u64,
+        limit: u64,
+    } = 23,
+    /// A storage value in a `UniversalStateInit` state init exceeds the limit.
+    UniversalStateInitValueLengthExceeded {
+        length: u64,
+        limit: u64,
+    } = 24,
+    /// The bytes in `RawStateInit` do not decode into `UniversalStateInit`, or they are not the
+    /// canonical representation of the struct.
+    MalformedUniversalStateInit = 25,
+    /// The transaction includes a feature that was removed at or before the
+    /// current protocol version. The counterpart of
+    /// `UnsupportedProtocolFeature`, which covers features not yet available.
+    RemovedProtocolFeature {
+        protocol_feature: String,
+        version: ProtocolVersion,
+    } = 26,
+    /// A `WithdrawFromGasKey` action must not be nested inside a delegate action.
+    WithdrawFromGasKeyNotAllowedInDelegate = 27,
+    /// The state-init actions in one receipt commit to more access keys in total
+    /// than allowed.
+    TotalNumberOfStateInitKeysExceeded {
+        number_of_keys: u64,
+        limit: u64,
+    } = 28,
+    /// The state-init actions in one receipt carry more storage entries in total
+    /// than allowed.
+    TotalNumberOfStateInitEntriesExceeded {
+        number_of_entries: u64,
+        limit: u64,
+    } = 29,
+    /// A transfer to a universal account while transfers to them are banned.
+    TransferToUniversalAccountNotAllowed {
+        account_id: AccountId,
+    } = 30,
+    /// The `AddKey` actions in one receipt add more gas key nonces in total than
+    /// allowed.
+    TotalNumberOfGasKeyNoncesAddedExceeded {
+        number_of_nonces: u64,
+        limit: u64,
+    } = 31,
 }
 
 /// Describes the error for validating a receipt.
@@ -440,6 +640,10 @@ pub enum ReceiptValidationError {
     ReceiptSizeExceeded { size: u64, limit: u64 } = 7,
     /// The `refund_to` of an ActionReceipt is not valid.
     InvalidRefundTo { account_id: String } = 8,
+    /// A `PromiseYield` receipt must have exactly one input data dependency.
+    InvalidPromiseYieldInputDataCount { number_of_input_data_dependencies: u64 } = 9,
+    /// The same input data id is listed more than once in an ActionReceipt.
+    DuplicateInputDataId { data_id: CryptoHash } = 10,
 }
 
 impl Display for ReceiptValidationError {
@@ -478,6 +682,20 @@ impl Display for ReceiptValidationError {
             }
             ReceiptValidationError::InvalidRefundTo { account_id } => {
                 write!(f, "The refund_to `{}` of an ActionReceipt is not valid.", account_id)
+            }
+            ReceiptValidationError::InvalidPromiseYieldInputDataCount {
+                number_of_input_data_dependencies,
+            } => write!(
+                f,
+                "A PromiseYield receipt must have exactly one input data dependency, got {}",
+                number_of_input_data_dependencies
+            ),
+            ReceiptValidationError::DuplicateInputDataId { data_id } => {
+                write!(
+                    f,
+                    "The input data id {} is listed more than once in an ActionReceipt",
+                    data_id
+                )
             }
         }
     }
@@ -561,6 +779,16 @@ impl Display for ActionsValidationError {
                     protocol_feature, version,
                 )
             }
+            ActionsValidationError::RemovedProtocolFeature { protocol_feature, version } => {
+                write!(
+                    f,
+                    "Transaction requires protocol feature {} which was removed and is not supported at protocol version {}",
+                    protocol_feature, version,
+                )
+            }
+            ActionsValidationError::WithdrawFromGasKeyNotAllowedInDelegate => {
+                write!(f, "A WithdrawFromGasKey action is not allowed inside a delegate action")
+            }
             ActionsValidationError::InvalidDeterministicStateInitReceiver {
                 receiver_id,
                 derived_id,
@@ -580,6 +808,91 @@ impl Display for ActionsValidationError {
                 write!(
                     f,
                     "DeterministicStateInit contains value of length {length} but at most {limit} is allowed",
+                )
+            }
+            ActionsValidationError::GasKeyInvalidNumNonces { requested_nonces, limit } => {
+                write!(
+                    f,
+                    "gas key requested invalid number of nonces: {} (must be between 1 and {})",
+                    requested_nonces, limit
+                )
+            }
+            ActionsValidationError::AddGasKeyWithNonZeroBalance { balance } => {
+                write!(
+                    f,
+                    "Adding a gas key with non-zero balance is not allowed: balance = {}",
+                    balance
+                )
+            }
+            ActionsValidationError::GasKeyFunctionCallAllowanceNotAllowed => {
+                write!(f, "Gas keys with FunctionCall permission cannot have an allowance set")
+            }
+            ActionsValidationError::TotalNumberOfDeployActionsExceeded {
+                number_of_deploy_actions,
+                limit,
+            } => write!(
+                f,
+                "The total number of deploy actions {} exceeds the per-receipt limit {}",
+                number_of_deploy_actions, limit
+            ),
+            ActionsValidationError::FunctionCallEmptyMethodName => {
+                write!(f, "The method name in a FunctionCall action must not be empty")
+            }
+            ActionsValidationError::InvalidUniversalStateInitReceiver {
+                receiver_id,
+                derived_id,
+            } => {
+                write!(
+                    f,
+                    "UniversalStateInit action payload is invalid for account {receiver_id}, derived id is {derived_id}",
+                )
+            }
+            ActionsValidationError::UniversalStateInitKeyLengthExceeded { length, limit } => {
+                write!(
+                    f,
+                    "UniversalStateInit contains key of length {length} but at most {limit} is allowed",
+                )
+            }
+            ActionsValidationError::UniversalStateInitValueLengthExceeded { length, limit } => {
+                write!(
+                    f,
+                    "UniversalStateInit contains value of length {length} but at most {limit} is allowed",
+                )
+            }
+            ActionsValidationError::MalformedUniversalStateInit => {
+                write!(
+                    f,
+                    "RawStateInit bytes are not a canonical borsh encoding of UniversalStateInit"
+                )
+            }
+            ActionsValidationError::TotalNumberOfStateInitKeysExceeded {
+                number_of_keys,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "the state inits in this receipt commit to {number_of_keys} access keys in total but at most {limit} is allowed",
+                )
+            }
+            ActionsValidationError::TotalNumberOfStateInitEntriesExceeded {
+                number_of_entries,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "the state inits in this receipt carry {number_of_entries} storage entries in total but at most {limit} is allowed",
+                )
+            }
+            ActionsValidationError::TransferToUniversalAccountNotAllowed { account_id } => {
+                write!(f, "transfers to the universal account {account_id} are not allowed yet")
+            }
+            ActionsValidationError::TotalNumberOfGasKeyNoncesAddedExceeded {
+                number_of_nonces,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "the actions in this receipt add {number_of_nonces} gas key nonces in total but at most {limit} is allowed",
                 )
             }
         }
@@ -621,6 +934,7 @@ impl std::error::Error for ActionError {}
     serde::Deserialize,
     serde::Serialize,
     ProtocolSchema,
+    strum::IntoStaticStr,
 )]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
@@ -731,6 +1045,62 @@ pub enum ActionErrorKind {
     GlobalContractDoesNotExist {
         identifier: GlobalContractIdentifier,
     } = 22,
+    /// Gas key does not exist for the specified public key
+    GasKeyDoesNotExist {
+        account_id: AccountId,
+        public_key: Box<PublicKey>,
+    } = 23,
+    /// Gas key does not have sufficient balance for the requested withdrawal
+    InsufficientGasKeyBalance {
+        account_id: AccountId,
+        public_key: Box<PublicKey>,
+        balance: Balance,
+        required: Balance,
+    } = 24,
+    /// Gas key balance is too high to burn during deletion
+    GasKeyBalanceTooHigh {
+        account_id: AccountId,
+        /// Set for DeleteKey (specific key), None for DeleteAccount (aggregate)
+        public_key: Option<Box<PublicKey>>,
+        balance: Balance,
+    } = 25,
+    /// DelegateAction nonce index is outside the gas key's nonce range
+    DelegateActionInvalidNonceIndex {
+        nonce_index: NonceIndex,
+        num_nonces: NonceIndex,
+    } = 26,
+    /// The combined size of the resolved promise inputs (the `DataReceipt`s
+    /// referenced by the receipt's `input_data_ids`) exceeded the limit.
+    TotalPromiseInputSizeExceeded {
+        size: u64,
+        limit: u64,
+    } = 27,
+    /// The receipt recorded more storage proof than
+    /// `per_receipt_storage_proof_size_limit` allows.
+    ReceiptStorageProofSizeExceeded {
+        limit: u64,
+    } = 28,
+    /// The bytes of a `UniversalStateInit` action are not the canonical borsh of a
+    /// state init. Action validation rejects such an action before it runs, so this
+    /// only fires if that check was bypassed.
+    MalformedUniversalStateInit = 29,
+    /// The action needs a set-up account, but the receiver is an uninitialized
+    /// universal account. Distinct from `AccountDoesNotExist`: the account is
+    /// there, it just has no access keys, code or data yet.
+    AccountNotInitialized {
+        account_id: AccountId,
+    } = 30,
+    /// A `FunctionCall` action called the method reserved for external contract calls.
+    /// That method only runs in an external call or a view call.
+    ReservedMethodName {
+        method_name: String,
+    } = 31,
+    /// The actions in the receipt removed more gas key nonces than
+    /// `max_gas_key_nonces_removed_per_receipt` allows.
+    TotalNumberOfGasKeyNoncesRemovedExceeded {
+        number_of_nonces: u64,
+        limit: u64,
+    } = 32,
 }
 
 impl From<ActionErrorKind> for ActionError {
@@ -814,6 +1184,47 @@ impl Display for InvalidTxError {
                     "Shard {shard_id} missed {missed_chunks} chunks and rejects new transactions."
                 )
             }
+            InvalidTxError::InvalidNonceIndex { tx_nonce_index, num_nonces } => {
+                write!(f, "Invalid nonce_index {tx_nonce_index:?} for key with {num_nonces} nonces")
+            }
+            InvalidTxError::NotEnoughGasKeyBalance { signer_id, balance, cost } => write!(
+                f,
+                "Gas key for {:?} does not have enough balance {} for gas cost {}",
+                signer_id, balance, cost
+            ),
+            InvalidTxError::NotEnoughBalanceForDeposit { signer_id, balance, cost, reason } => {
+                match reason {
+                    DepositCostFailureReason::NotEnoughBalance => write!(
+                        f,
+                        "Sender {:?} does not have enough balance {} to cover deposit cost {}",
+                        signer_id, balance, cost
+                    ),
+                    DepositCostFailureReason::LackBalanceForState => write!(
+                        f,
+                        "Sender {:?} would not have enough balance for storage after covering deposit (required {} more)",
+                        signer_id, cost
+                    ),
+                }
+            }
+            InvalidTxError::ContractNotFound { contract_id } => {
+                write!(f, "account {:?} does not hold a contract", contract_id)
+            }
+            InvalidTxError::ExternalCallChunkShareReached {
+                share: ExternalCallChunkLimit::Compute { used, limit },
+            } => write!(
+                f,
+                "external calls in the chunk used {} of compute, reaching their share of {}",
+                Gas::from_gas(*used),
+                Gas::from_gas(*limit)
+            ),
+            InvalidTxError::ExternalCallChunkShareReached {
+                share: ExternalCallChunkLimit::StorageProof { used, limit },
+            } => write!(
+                f,
+                "external calls in the chunk recorded {} bytes of storage proof, reaching their \
+                 share of {} bytes",
+                used, limit
+            ),
         }
     }
 }
@@ -862,6 +1273,15 @@ impl Display for InvalidAccessKeyError {
                 write!(
                     f,
                     "Having a deposit with a function call action is not allowed with a function call access key."
+                )
+            }
+            InvalidAccessKeyError::DelegateActionRequiresGasKey => {
+                write!(f, "Gas key delegate action requires a gas key")
+            }
+            InvalidAccessKeyError::DelegateActionRequiresNonGasKey => {
+                write!(
+                    f,
+                    "Gas keys can't sign a delegate action with a plain nonce; use a DelegateV2 with a gas key nonce"
                 )
             }
         }
@@ -1006,9 +1426,73 @@ impl Display for ActionErrorKind {
                 "DelegateAction nonce {} must be smaller than the access key nonce upper bound {}",
                 delegate_nonce, upper_bound
             ),
+            ActionErrorKind::DelegateActionInvalidNonceIndex { nonce_index, num_nonces } => write!(
+                f,
+                "DelegateAction nonce index {} must be smaller than the gas key nonce count {}",
+                nonce_index, num_nonces
+            ),
+            ActionErrorKind::TotalPromiseInputSizeExceeded { size, limit } => write!(
+                f,
+                "The combined size of the receipt's promise inputs {} exceeded the limit {}",
+                size, limit
+            ),
             ActionErrorKind::GlobalContractDoesNotExist { identifier } => {
                 write!(f, "Global contract identifier {:?} not found", identifier)
             }
+            ActionErrorKind::GasKeyDoesNotExist { account_id, public_key } => {
+                write!(f, "Gas key {} does not exist for account {}", public_key, account_id)
+            }
+            ActionErrorKind::InsufficientGasKeyBalance {
+                account_id,
+                public_key,
+                balance,
+                required,
+            } => {
+                write!(
+                    f,
+                    "Gas key {} for account {} has insufficient balance: {} available, {} required",
+                    public_key, account_id, balance, required
+                )
+            }
+            ActionErrorKind::GasKeyBalanceTooHigh { account_id, public_key, balance } => {
+                if let Some(pk) = public_key {
+                    write!(
+                        f,
+                        "Gas key {} for account {} has balance {} which is too high to burn on deletion",
+                        pk, account_id, balance
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Account {} has total gas key balance {} which is too high to burn on deletion",
+                        account_id, balance
+                    )
+                }
+            }
+            ActionErrorKind::ReceiptStorageProofSizeExceeded { limit } => {
+                write!(f, "Receipt exceeded the storage proof size limit of {} bytes", limit)
+            }
+            ActionErrorKind::MalformedUniversalStateInit => {
+                write!(f, "UniversalStateInit payload is not a valid state init")
+            }
+            ActionErrorKind::AccountNotInitialized { account_id } => write!(
+                f,
+                "Can't complete the action because account {:?} is uninitialized",
+                account_id
+            ),
+            ActionErrorKind::ReservedMethodName { method_name } => write!(
+                f,
+                "Method {:?} is reserved for external contract calls and can't be called by a FunctionCall action",
+                method_name
+            ),
+            ActionErrorKind::TotalNumberOfGasKeyNoncesRemovedExceeded {
+                number_of_nonces,
+                limit,
+            } => write!(
+                f,
+                "Receipt removed {} gas key nonces but at most {} is allowed",
+                number_of_nonces, limit
+            ),
         }
     }
 }
@@ -1039,6 +1523,10 @@ pub enum EpochError {
     ChunkValidatorSelectionError(String),
     /// Error selecting chunk producer for a shard.
     ChunkProducerSelectionError(String),
+    /// Chunk producer entry not found in the ChunkProducers DB column. The
+    /// `CryptoHash` is the chunk's grandparent anchor. This is transient during
+    /// initial sync — the entry is populated when the anchor block is processed.
+    ChunkProducerNotInDB(CryptoHash, ShardId),
 }
 
 impl std::error::Error for EpochError {}
@@ -1073,6 +1561,9 @@ impl Display for EpochError {
             EpochError::ChunkProducerSelectionError(err) => {
                 write!(f, "Error selecting chunk producer: {}", err)
             }
+            EpochError::ChunkProducerNotInDB(hash, shard_id) => {
+                write!(f, "chunk producer not in DB for block {} shard {}", hash, shard_id)
+            }
         }
     }
 }
@@ -1098,6 +1589,9 @@ impl Debug for EpochError {
             }
             EpochError::ChunkProducerSelectionError(err) => {
                 write!(f, "ChunkProducerSelectionError({})", err)
+            }
+            EpochError::ChunkProducerNotInDB(hash, shard_id) => {
+                write!(f, "ChunkProducerNotInDB({}, {})", hash, shard_id)
             }
         }
     }
@@ -1160,6 +1654,25 @@ pub enum PrepareError {
     TooManyTables = 9,
     /// Contract contains too many table elements.
     TooManyTableElements = 10,
+    /// A function body in the contract exceeds the size limit.
+    FunctionBodyTooLarge = 11,
+    /// The instrumented code exceeds the size limit.
+    InstrumentedCodeTooLarge = 12,
+    /// A function contains too many basic blocks.
+    TooManyBlocksPerFunction = 13,
+    /// A contract contains too many basic blocks.
+    TooManyBlocksPerContract = 14,
+    /// Contract declares too many entries in the wasm type section.
+    TooManyTypes = 15,
+    /// All contract functions combined have more than `max_params_per_contract` parameters.
+    TooManyParamsPerFunction = 16,
+    /// A function has more than `max_params_per_function` parameters.
+    TooManyParamsPerContract = 17,
+    /// A function's max operand-stack size (in bytes) exceeds
+    /// `max_operand_stack_bytes_per_function`.
+    OperandStackTooLarge = 18,
+    /// Contract declares too many entries in the wasm global section.
+    TooManyGlobals = 19,
 }
 
 /// A kind of a trap happened during execution of a binary
@@ -1283,6 +1796,19 @@ pub enum HostError {
     /// Invalid input to ed25519 signature verification function (e.g. signature cannot be
     /// derived from bytes).
     Ed25519VerifyInvalidInput { msg: String } = 32,
+    /// Input length mismatch for p256 signature verification (signature is not 64
+    /// bytes or public key is not 33 bytes). Parse failures of otherwise
+    /// well-sized inputs return 0 from the host function instead of aborting.
+    P256VerifyInvalidInput { msg: String } = 33,
+    /// Input length mismatch for ML-DSA-65 signature verification (signature is
+    /// not 3309 bytes or public key is not 1952 bytes). Parse failures of
+    /// otherwise well-sized inputs return 0 from the host function instead of
+    /// aborting.
+    MlDsaVerifyInvalidInput { msg: String } = 34,
+    /// `method_name` is not allowed in external contract calls, or in the receipts they lead to
+    ProhibitedInExternalCall { method_name: String } = 35,
+    /// An external contract call has an attached deposit, which it cannot have
+    DepositInExternalCall = 36,
 }
 
 #[derive(
@@ -1399,6 +1925,14 @@ pub enum InvalidSpiceCoreStatementsError {
     InvalidCoreStatement { index: usize, reason: &'static str },
     /// Spice core statements skipped over execution result for chunk.
     SkippedExecutionResult { chunk_id: SpiceChunkId },
+    /// Spice core statements reference more distinct chunks than a single block is allowed to.
+    TooManyReferencedChunks { limit: usize },
+    /// A block carries more spice core statements than a single block is allowed to.
+    TooManyCoreStatements { limit: usize },
+    /// Could not resolve the epoch.
+    UnknownEpoch { epoch_id: EpochId },
+    /// Could not resolve the epoch preceding the block's epoch.
+    UnknownPrevEpoch { prev_hash: CryptoHash },
     /// Could not find validator assignment for chunk.
     NoValidatorAssignments {
         shard_id: ShardId,

@@ -1,13 +1,11 @@
+use super::{Params, RpcFrom, RpcRequest};
 use near_async::messaging::AsyncSendError;
-use serde_json::Value;
-
 use near_client_primitives::types::QueryError;
 use near_jsonrpc_primitives::errors::RpcParseError;
 use near_jsonrpc_primitives::types::query::{RpcQueryError, RpcQueryRequest, RpcQueryResponse};
 use near_primitives::types::BlockReference;
 use near_primitives::views::{QueryRequest, QueryResponse};
-
-use super::{Params, RpcFrom, RpcRequest};
+use serde_json::Value;
 
 /// Max size of the query path (soft-deprecated)
 const QUERY_DATA_MAX_SIZE: usize = 10 * 1024;
@@ -31,7 +29,18 @@ fn parse_bs58_data(max_len: usize, encoded: String) -> Result<Vec<u8>, RpcParseE
 
 impl RpcRequest for RpcQueryRequest {
     fn parse(value: Value) -> Result<Self, RpcParseError> {
-        Params::new(value).try_pair(parse_path_data).unwrap_or_parse()
+        let request: Self = Params::new(value).try_pair(parse_path_data).unwrap_or_parse()?;
+        if let QueryRequest::ViewState { prefix, after_key, limit, include_proof, .. } =
+            &request.request
+        {
+            super::validate_view_state_pagination(
+                prefix.as_slice(),
+                after_key.as_ref().map(|k| k.as_slice()),
+                *limit,
+                *include_proof,
+            )?;
+        }
+        Ok(request)
     }
 }
 
@@ -60,7 +69,7 @@ fn parse_path_data(path: String, data: String) -> Result<RpcQueryRequest, RpcPar
     let request = match query_command {
         "account" => QueryRequest::ViewAccount { account_id },
         "access_key" => match maybe_extra_arg {
-            None => QueryRequest::ViewAccessKeyList { account_id },
+            None => QueryRequest::ViewAccessKeyList { account_id, after_key: None, limit: None },
             Some(pk) => QueryRequest::ViewAccessKey {
                 account_id,
                 public_key: pk
@@ -72,6 +81,8 @@ fn parse_path_data(path: String, data: String) -> Result<RpcQueryRequest, RpcPar
         "contract" => QueryRequest::ViewState {
             account_id,
             prefix: parse_data()?.into(),
+            after_key: None,
+            limit: None,
             include_proof: false,
         },
         "call" => match maybe_extra_arg {
@@ -79,6 +90,7 @@ fn parse_path_data(path: String, data: String) -> Result<RpcQueryRequest, RpcPar
                 account_id,
                 method_name: method_name.to_string(),
                 args: parse_data()?.into(),
+                state_init: None,
             },
             None => return Err(RpcParseError("Method name is missing".to_string())),
         },
@@ -112,14 +124,32 @@ impl RpcFrom<QueryError> for RpcQueryError {
             QueryError::UnknownAccount { requested_account_id, block_height, block_hash } => {
                 Self::UnknownAccount { requested_account_id, block_height, block_hash }
             }
+            QueryError::UninitializedAccount { requested_account_id, block_height, block_hash } => {
+                Self::UninitializedAccount { requested_account_id, block_height, block_hash }
+            }
+            QueryError::InvalidStateInit { error, block_height, block_hash } => {
+                Self::InvalidStateInit { error, block_height, block_hash }
+            }
             QueryError::NoContractCode { contract_account_id, block_height, block_hash } => {
                 Self::NoContractCode { contract_account_id, block_height, block_hash }
             }
             QueryError::UnknownAccessKey { public_key, block_height, block_hash } => {
                 Self::UnknownAccessKey { public_key, block_height, block_hash }
             }
+            QueryError::UnknownGasKey { public_key, block_height, block_hash } => {
+                Self::UnknownGasKey { public_key, block_height, block_hash }
+            }
+            QueryError::TooManyAccessKeys {
+                requested_account_id,
+                limit,
+                block_height,
+                block_hash,
+            } => Self::TooManyAccessKeys { requested_account_id, limit, block_height, block_hash },
             QueryError::ContractExecutionError { vm_error, error, block_height, block_hash } => {
                 Self::ContractExecutionError { vm_error, error, block_height, block_hash }
+            }
+            QueryError::ExternalCallRefused { error, logs, block_height, block_hash } => {
+                Self::ExternalCallRefused { error, logs, block_height, block_hash }
             }
             QueryError::Unreachable { ref error_message } => {
                 tracing::warn!(target: "jsonrpc", %error_message, "unreachable error occurred");
@@ -170,6 +200,9 @@ impl RpcFrom<near_primitives::views::QueryResponseKind>
             }
             near_primitives::views::QueryResponseKind::AccessKeyList(access_key_list) => {
                 Self::AccessKeyList(access_key_list)
+            }
+            near_primitives::views::QueryResponseKind::GasKeyNonces(nonces) => {
+                Self::GasKeyNonces(nonces)
             }
         }
     }

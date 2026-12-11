@@ -4,60 +4,74 @@
 //! type gets changed, the view should preserve the old shape and only re-map the necessary bits
 //! from the source structure in the relevant `From<SourceStruct>` impl.
 use crate::account::{AccessKey, AccessKeyPermission, Account, FunctionCallPermission};
-use crate::action::delegate::{DelegateAction, SignedDelegateAction};
+use crate::action::delegate::{
+    DelegateAction, SignedDelegateAction, VersionedDelegateActionPayload,
+    VersionedSignedDelegateAction,
+};
 use crate::action::{
     DeployGlobalContractAction, DeterministicStateInitAction, GlobalContractDeployMode,
-    GlobalContractIdentifier, UseGlobalContractAction,
+    GlobalContractIdentifier, TransferToGasKeyAction, UniversalStateInitAction,
+    UseGlobalContractAction, WithdrawFromGasKeyAction,
 };
 use crate::bandwidth_scheduler::BandwidthRequests;
 use crate::block::{Block, BlockHeader, Tip};
-use crate::block_header::BlockHeaderInnerLite;
+use crate::block_header::{BlockHeaderInnerLite, BlockHeaderInnerLiteV2};
 use crate::challenge::SlashedValidator;
 use crate::congestion_info::{CongestionInfo, CongestionInfoV1};
 use crate::errors::TxExecutionError;
 use crate::hash::{CryptoHash, hash};
 use crate::merkle::{MerklePath, combine_hash};
 use crate::network::PeerId;
+use crate::profile_data_v3::ProfileDataV3;
 use crate::receipt::{
-    ActionReceipt, ActionReceiptV2, DataReceipt, DataReceiver, GlobalContractDistributionReceipt,
-    Receipt, ReceiptEnum, ReceiptV1, VersionedActionReceipt, VersionedReceiptEnum,
+    ActionReceipt, ActionReceiptV2, ActionReceiptV3, AuthorizationContext, CreationProtocolVersion,
+    DataReceipt, DataReceiver, GlobalContractDistributionReceipt, Receipt, ReceiptEnum, ReceiptV0,
+    VersionedActionReceipt, VersionedReceiptEnum,
 };
 use crate::serialize::dec_format;
-use crate::sharding::shard_chunk_header_inner::ShardChunkHeaderInnerV4;
+use crate::sharding::shard_chunk_header_inner::{ShardChunkHeaderInnerV4, ShardChunkHeaderInnerV5};
 use crate::sharding::{
     ChunkHash, ShardChunk, ShardChunkHeader, ShardChunkHeaderInner, ShardChunkHeaderInnerV2,
     ShardChunkHeaderInnerV3, ShardChunkHeaderV3,
 };
+use crate::state_part::StatePartIndex;
 use crate::stateless_validation::chunk_endorsements_bitmap::ChunkEndorsementsBitmap;
 use crate::transaction::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction,
-    DeployContractAction, ExecutionMetadata, ExecutionOutcome, ExecutionOutcomeWithIdAndProof,
-    ExecutionStatus, FunctionCallAction, PartialExecutionOutcome, PartialExecutionStatus,
-    SignedTransaction, StakeAction, TransferAction,
+    DeployContractAction, ECC_ESCAPE_BYTE, EccTransaction, ExecutionMetadata, ExecutionOutcome,
+    ExecutionOutcomeWithIdAndProof, ExecutionStatus, NonceMode, PartialExecutionOutcome,
+    PartialExecutionStatus, SignedTransaction, StakeAction, TransactionEnvelope, TransferAction,
 };
+use crate::trie_key::TrieKey;
+use crate::trie_split::TrieSplit;
 use crate::types::{
-    AccountId, AccountWithPublicKey, Balance, BlockHeight, EpochHeight, EpochId, FunctionArgs, Gas,
-    Nonce, NumBlocks, ShardId, StateChangeCause, StateChangeKind, StateChangeValue,
-    StateChangeWithCause, StateChangesRequest, StateRoot, StorageUsage, StoreKey, StoreValue,
-    ValidatorKickoutReason,
+    AccountId, AccountWithPublicKey, Balance, BlockHeight, ChunkExecutionRoots, EpochHeight,
+    EpochId, FunctionArgs, Gas, Nonce, NumBlocks, ShardId, SpiceChunkEndorsementStats,
+    StateChangeCause, StateChangeKind, StateChangeValue, StateChangeWithCause, StateChangesRequest,
+    StateRoot, StorageUsage, StoreKey, StoreValue, ValidatorKickoutReason,
 };
+use crate::universal_state_init::RawStateInit;
+use crate::utils::create_ecc_outcome_id;
 use crate::version::{ProtocolVersion, Version};
 use borsh::{BorshDeserialize, BorshSerialize};
-use near_crypto::{PublicKey, Signature};
+use near_crypto::{PublicKey, PublicKeyHandle, Signature};
 use near_fmt::{AbbrBytes, Slice};
 use near_parameters::config::CongestionControlConfig;
 use near_parameters::view::CongestionControlConfigView;
 use near_parameters::{ActionCosts, ExtCosts};
-use near_primitives_core::account::AccountContract;
+use near_primitives_core::account::{AccountContract, AccountState, GasKeyInfo};
 use near_primitives_core::deterministic_account_id::{
     DeterministicAccountStateInit, DeterministicAccountStateInitV1,
 };
-use near_schema_checker_lib::ProtocolSchema;
+use near_primitives_core::types::NonceIndex;
 use near_time::Utc;
 use serde_with::base64::Base64;
+use serde_with::rust::double_option;
 use serde_with::serde_as;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::io::{Error as IoError, Read, Write};
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::Arc;
 use strum::IntoEnumIterator;
@@ -67,17 +81,34 @@ use validator_stake_view::ValidatorStakeView;
 #[derive(serde::Serialize, serde::Deserialize, Debug, Eq, PartialEq, Clone)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct AccountView {
+    /// Liquid (non-staked) account balance, in yoctoNEAR.
     pub amount: Balance,
+    /// Staked balance locked for validation, in yoctoNEAR.
     pub locked: Balance,
+    /// Hash of the deployed contract code; the all-`1`s hash when no contract is deployed.
     pub code_hash: CryptoHash,
+    /// Total storage used by the account, in bytes.
     pub storage_usage: StorageUsage,
-    /// TODO(2271): deprecated.
+    /// Deprecated and unused. TODO(2271): remove.
     #[serde(default)]
     pub storage_paid_at: BlockHeight,
+    /// Set when the account uses a global contract referenced by code hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_contract_hash: Option<CryptoHash>,
+    /// Set when the account uses a global contract referenced by the deploying account id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_contract_account_id: Option<AccountId>,
+    /// Whether the account is initialized. Only a universal account can be
+    /// uninitialized: it has no access keys, code or data until a
+    /// `UniversalStateInit` arrives. Omitted for initialized accounts.
+    #[serde(default, skip_serializing_if = "AccountState::is_initialized")]
+    pub state: AccountState,
+    /// The account's current bootstrap nonce, present only while it is
+    /// uninitialized. A self-signed state init, the one transaction such an
+    /// account can send, must use exactly `bootstrap_nonce + 1`. This is the
+    /// only way for a client to learn it: there is no access key to query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_nonce: Option<Nonce>,
 }
 
 /// A view of the contract code.
@@ -108,6 +139,8 @@ impl From<&Account> for AccountView {
             storage_paid_at: 0,
             global_contract_hash,
             global_contract_account_id,
+            state: account.state(),
+            bootstrap_nonce: account.bootstrap_nonce(),
         }
     }
 }
@@ -115,25 +148,6 @@ impl From<&Account> for AccountView {
 impl From<Account> for AccountView {
     fn from(account: Account) -> Self {
         (&account).into()
-    }
-}
-
-impl From<&AccountView> for Account {
-    fn from(view: &AccountView) -> Self {
-        let contract = match &view.global_contract_account_id {
-            Some(account_id) => AccountContract::GlobalByAccount(account_id.clone()),
-            None => match view.global_contract_hash {
-                Some(hash) => AccountContract::Global(hash),
-                None => AccountContract::from_local_code_hash(view.code_hash),
-            },
-        };
-        Account::new(view.amount, view.locked, contract, view.storage_usage)
-    }
-}
-
-impl From<AccountView> for Account {
-    fn from(view: AccountView) -> Self {
-        (&view).into()
     }
 }
 
@@ -152,8 +166,23 @@ impl From<AccountView> for Account {
 #[repr(u8)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum AccessKeyPermissionView {
-    FunctionCall { allowance: Option<Balance>, receiver_id: String, method_names: Vec<String> } = 0,
+    FunctionCall {
+        allowance: Option<Balance>,
+        receiver_id: String,
+        method_names: Vec<String>,
+    } = 0,
     FullAccess = 1,
+    GasKeyFunctionCall {
+        balance: Balance,
+        num_nonces: NonceIndex,
+        allowance: Option<Balance>,
+        receiver_id: String,
+        method_names: Vec<String>,
+    } = 2,
+    GasKeyFullAccess {
+        balance: Balance,
+        num_nonces: NonceIndex,
+    } = 3,
 }
 
 impl From<AccessKeyPermission> for AccessKeyPermissionView {
@@ -165,6 +194,21 @@ impl From<AccessKeyPermission> for AccessKeyPermissionView {
                 method_names: func_call.method_names,
             },
             AccessKeyPermission::FullAccess => AccessKeyPermissionView::FullAccess,
+            AccessKeyPermission::GasKeyFunctionCall(gas_key_info, func_call) => {
+                AccessKeyPermissionView::GasKeyFunctionCall {
+                    balance: gas_key_info.balance,
+                    num_nonces: gas_key_info.num_nonces,
+                    allowance: func_call.allowance,
+                    receiver_id: func_call.receiver_id,
+                    method_names: func_call.method_names,
+                }
+            }
+            AccessKeyPermission::GasKeyFullAccess(gas_key_info) => {
+                AccessKeyPermissionView::GasKeyFullAccess {
+                    balance: gas_key_info.balance,
+                    num_nonces: gas_key_info.num_nonces,
+                }
+            }
         }
     }
 }
@@ -180,6 +224,19 @@ impl From<AccessKeyPermissionView> for AccessKeyPermission {
                 })
             }
             AccessKeyPermissionView::FullAccess => AccessKeyPermission::FullAccess,
+            AccessKeyPermissionView::GasKeyFunctionCall {
+                balance,
+                num_nonces,
+                allowance,
+                receiver_id,
+                method_names,
+            } => AccessKeyPermission::GasKeyFunctionCall(
+                GasKeyInfo { balance, num_nonces },
+                FunctionCallPermission { allowance, receiver_id, method_names },
+            ),
+            AccessKeyPermissionView::GasKeyFullAccess { balance, num_nonces } => {
+                AccessKeyPermission::GasKeyFullAccess(GasKeyInfo { balance, num_nonces })
+            }
         }
     }
 }
@@ -197,7 +254,9 @@ impl From<AccessKeyPermissionView> for AccessKeyPermission {
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct AccessKeyView {
+    /// Current nonce; each transaction signed with this key must use a strictly greater value.
     pub nonce: Nonce,
+    /// Access scope: full access, or a function-call permission with an optional allowance and method/receiver limits.
     pub permission: AccessKeyPermissionView,
 }
 
@@ -231,6 +290,9 @@ pub struct ViewStateResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schemars", schemars(with = "Vec<String>"))]
     pub proof: Vec<Arc<[u8]>>,
+    /// Cursor to resume from: present when more entries remain, absent when the listing is complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_key: Option<StoreKey>,
 }
 
 /// A result returned by contract method
@@ -241,18 +303,26 @@ pub struct CallResult {
     pub logs: Vec<String>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
-pub struct QueryError {
-    pub error: String,
-    pub logs: Vec<String>,
-}
-
-/// Describes information about an access key including the public key.
+/// Describes information about an access key including its on-trie
+/// identifier. For ed25519/secp256k1 access keys the `public_key` field
+/// is the full public key (string form unchanged from before); for
+/// ML-DSA-65 access keys it is a `ml-dsa-65-hash:...` SHA3-256 digest
+/// (the full pubkey is not stored on-chain).
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct AccessKeyInfoView {
-    pub public_key: PublicKey,
+    pub public_key: PublicKeyHandle,
     pub access_key: AccessKeyView,
+}
+
+impl AccessKeyInfoView {
+    /// Build an `AccessKeyInfoView` from anything convertible into
+    /// `PublicKeyHandle` (notably `PublicKey`). Encapsulates the conversion
+    /// so call sites can pass a `PublicKey` directly without
+    /// remembering the `.into()`.
+    pub fn new(public_key: impl Into<PublicKeyHandle>, access_key: AccessKeyView) -> Self {
+        Self { public_key: public_key.into(), access_key }
+    }
 }
 
 /// Lists access keys
@@ -260,16 +330,26 @@ pub struct AccessKeyInfoView {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct AccessKeyList {
     pub keys: Vec<AccessKeyInfoView>,
+    /// Pagination cursor. When `Some`, the listing was truncated and the caller
+    /// should issue another request with `after_key` set to this handle to fetch
+    /// the next page. `None` means this was the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_key: Option<PublicKeyHandle>,
 }
 
 impl FromIterator<AccessKeyInfoView> for AccessKeyList {
     fn from_iter<I: IntoIterator<Item = AccessKeyInfoView>>(iter: I) -> Self {
-        Self { keys: iter.into_iter().collect() }
+        Self { keys: iter.into_iter().collect(), last_key: None }
     }
 }
 
-// cspell:words deepsize
-#[cfg_attr(feature = "deepsize_feature", derive(deepsize::DeepSizeOf))]
+/// Gas key nonces view returned by the `view_gas_key_nonces` RPC query.
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct GasKeyNoncesView {
+    pub nonces: Vec<Nonce>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct KnownPeerStateView {
@@ -281,7 +361,6 @@ pub struct KnownPeerStateView {
     pub last_attempt: Option<(i64, String)>,
 }
 
-#[cfg_attr(feature = "deepsize_feature", derive(deepsize::DeepSizeOf))]
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ConnectionInfoView {
@@ -291,7 +370,6 @@ pub struct ConnectionInfoView {
     pub time_connected_until: i64,
 }
 
-#[cfg_attr(feature = "deepsize_feature", derive(deepsize::DeepSizeOf))]
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SnapshotHostInfoView {
@@ -301,7 +379,6 @@ pub struct SnapshotHostInfoView {
     pub shards: Vec<u64>,
 }
 
-#[cfg_attr(feature = "deepsize_feature", derive(deepsize::DeepSizeOf))]
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum QueryResponseKind {
     ViewAccount(AccountView),
@@ -310,6 +387,22 @@ pub enum QueryResponseKind {
     CallResult(CallResult),
     AccessKey(AccessKeyView),
     AccessKeyList(AccessKeyList),
+    GasKeyNonces(GasKeyNoncesView),
+}
+
+/// The initial state of a `0s` or `0u` account, as its state-init action carries it.
+#[serde_as]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum StateInitView {
+    Deterministic {
+        code: GlobalContractIdentifierView,
+        #[serde_as(as = "BTreeMap<Base64, Base64>")]
+        #[cfg_attr(feature = "schemars", schemars(with = "BTreeMap<String, String>"))]
+        data: BTreeMap<Vec<u8>, Vec<u8>>,
+    },
+    Universal(RawStateInit),
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
@@ -326,6 +419,10 @@ pub enum QueryRequest {
         account_id: AccountId,
         #[serde(rename = "prefix_base64")]
         prefix: StoreKey,
+        #[serde(default, rename = "after_key_base64", skip_serializing_if = "Option::is_none")]
+        after_key: Option<StoreKey>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<NonZeroU32>,
         #[serde(default, skip_serializing_if = "is_false")]
         include_proof: bool,
     },
@@ -335,12 +432,23 @@ pub enum QueryRequest {
     },
     ViewAccessKeyList {
         account_id: AccountId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_key: Option<PublicKeyHandle>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<NonZeroU32>,
+    },
+    ViewGasKeyNonces {
+        account_id: AccountId,
+        public_key: PublicKey,
     },
     CallFunction {
         account_id: AccountId,
         method_name: String,
         #[serde(rename = "args_base64")]
         args: FunctionArgs,
+        /// Runs the call as if this were installed, unless the account already has its state.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_init: Option<StateInitView>,
     },
     ViewGlobalContractCode {
         code_hash: CryptoHash,
@@ -468,18 +576,21 @@ pub struct NetworkInfoView {
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum EpochSyncStatusView {
+    NotStarted,
+    InProgress { source_peer_height: BlockHeight, source_peer_id: String, attempt_time: String },
+    Done,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum SyncStatusView {
     /// Initial state. Not enough peers to do anything yet.
     AwaitingPeers,
     /// Not syncing / Done syncing.
     NoSync,
     /// Syncing using light-client headers to a recent epoch
-    EpochSync {
-        source_peer_height: BlockHeight,
-        source_peer_id: String,
-        attempt_time: String,
-    },
-    EpochSyncDone,
+    EpochSync(EpochSyncStatusView),
     /// Downloading block headers for fast sync.
     HeaderSync {
         start_height: BlockHeight,
@@ -488,8 +599,6 @@ pub enum SyncStatusView {
     },
     /// State sync, with different states of state sync for different shards.
     StateSync(StateSyncStatusView),
-    /// Sync state across all shards is done.
-    StateSyncDone,
     /// Download and process blocks until the head reaches the head of the network.
     BlockSync {
         start_height: BlockHeight,
@@ -538,51 +647,6 @@ pub struct EdgeView {
 pub struct NetworkGraphView {
     pub edges: Vec<EdgeView>,
     pub next_hops: HashMap<PeerId, Vec<PeerId>>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct LabeledEdgeView {
-    pub peer0: u32,
-    pub peer1: u32,
-    pub nonce: u64,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct EdgeCacheView {
-    pub peer_labels: HashMap<PeerId, u32>,
-    pub spanning_trees: HashMap<u32, Vec<LabeledEdgeView>>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct PeerDistancesView {
-    pub distance: Vec<Option<u32>>,
-    pub min_nonce: u64,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct NetworkRoutesView {
-    pub edge_cache: EdgeCacheView,
-    pub local_edges: HashMap<PeerId, EdgeView>,
-    pub peer_distances: HashMap<PeerId, PeerDistancesView>,
-    pub my_distances: HashMap<PeerId, u32>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct ShardSyncDownloadView {
-    pub downloads: Vec<DownloadStatusView>,
-    pub status: String,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct DownloadStatusView {
-    pub error: bool,
-    pub done: bool,
 }
 
 /// Status of the [catchup](https://near.github.io/nearcore/architecture/how/sync.html#catchup) process
@@ -636,23 +700,14 @@ impl From<&Tip> for BlockStatusView {
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct PartElapsedTimeView {
-    pub part_id: u64,
+    pub part_id: StatePartIndex,
     pub elapsed_ms: u128,
 }
 
 impl PartElapsedTimeView {
-    pub fn new(part_id: &u64, elapsed_ms: u128) -> PartElapsedTimeView {
+    pub fn new(part_id: &StatePartIndex, elapsed_ms: u128) -> PartElapsedTimeView {
         Self { part_id: *part_id, elapsed_ms }
     }
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct BlockByChunksView {
-    pub height: BlockHeight,
-    pub hash: CryptoHash,
-    pub block_status: String,
-    pub chunk_status: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
@@ -879,6 +934,13 @@ pub struct BlockHeaderView {
     pub signature: Signature,
     pub latest_protocol_version: ProtocolVersion,
     pub chunk_endorsements: Option<Vec<Vec<u8>>>,
+    pub shard_split: Option<(ShardId, AccountId)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_last_certified_block_epoch_id: Option<EpochId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spice_chunk_endorsement_stats: Option<Vec<SpiceChunkEndorsementStats>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_execution_root: Option<CryptoHash>,
 }
 
 impl From<&BlockHeader> for BlockHeaderView {
@@ -922,6 +984,14 @@ impl From<&BlockHeader> for BlockHeaderView {
             signature: header.signature().clone(),
             latest_protocol_version: header.latest_protocol_version(),
             chunk_endorsements: header.chunk_endorsements().map(|bitmap| bitmap.bytes()),
+            shard_split: header.shard_split().cloned(),
+            prev_last_certified_block_epoch_id: header
+                .prev_last_certified_block_epoch_id()
+                .cloned(),
+            spice_chunk_endorsement_stats: header
+                .spice_chunk_endorsement_stats()
+                .map(<[SpiceChunkEndorsementStats]>::to_vec),
+            chunk_execution_root: header.chunk_execution_root(),
         }
     }
 }
@@ -957,21 +1027,16 @@ impl From<BlockHeaderView> for BlockHeader {
             view.block_merkle_root,
             view.prev_height.unwrap_or_default(),
             view.chunk_endorsements.map(|bytes| ChunkEndorsementsBitmap::from_bytes(bytes)),
+            view.shard_split,
+            view.prev_last_certified_block_epoch_id,
+            view.spice_chunk_endorsement_stats,
+            view.chunk_execution_root,
         )
     }
 }
 
 /// A part of a state for the current head of a light client. More info [here](https://nomicon.io/ChainSpec/LightClient).
-#[derive(
-    PartialEq,
-    Eq,
-    Debug,
-    Clone,
-    BorshDeserialize,
-    BorshSerialize,
-    serde::Serialize,
-    serde::Deserialize,
-)]
+#[derive(PartialEq, Eq, Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct BlockHeaderInnerLiteView {
     pub height: BlockHeight,
@@ -990,21 +1055,25 @@ pub struct BlockHeaderInnerLiteView {
     pub next_bp_hash: CryptoHash,
     /// The merkle root of all the block hashes
     pub block_merkle_root: CryptoHash,
+    /// Merkle root over the block's certified chunk execution results.
+    /// `None` for pre-spice headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_execution_root: Option<CryptoHash>,
 }
 
 impl From<BlockHeader> for BlockHeaderInnerLiteView {
     fn from(header: BlockHeader) -> Self {
-        let inner_lite = header.inner_lite();
         BlockHeaderInnerLiteView {
-            height: inner_lite.height,
-            epoch_id: inner_lite.epoch_id.0,
-            next_epoch_id: inner_lite.next_epoch_id.0,
-            prev_state_root: inner_lite.prev_state_root,
-            outcome_root: inner_lite.prev_outcome_root,
-            timestamp: inner_lite.timestamp,
-            timestamp_nanosec: inner_lite.timestamp,
-            next_bp_hash: inner_lite.next_bp_hash,
-            block_merkle_root: inner_lite.block_merkle_root,
+            height: header.height(),
+            epoch_id: header.epoch_id().0,
+            next_epoch_id: header.next_epoch_id().0,
+            prev_state_root: *header.prev_state_root(),
+            outcome_root: *header.outcome_root(),
+            timestamp: header.raw_timestamp(),
+            timestamp_nanosec: header.raw_timestamp(),
+            next_bp_hash: *header.next_bp_hash(),
+            block_merkle_root: *header.block_merkle_root(),
+            chunk_execution_root: header.chunk_execution_root(),
         }
     }
 }
@@ -1020,6 +1089,22 @@ impl From<BlockHeaderInnerLiteView> for BlockHeaderInnerLite {
             timestamp: view.timestamp_nanosec,
             next_bp_hash: view.next_bp_hash,
             block_merkle_root: view.block_merkle_root,
+        }
+    }
+}
+
+impl From<&BlockHeaderInnerLiteView> for BlockHeaderInnerLiteV2 {
+    fn from(view: &BlockHeaderInnerLiteView) -> Self {
+        BlockHeaderInnerLiteV2 {
+            height: view.height,
+            epoch_id: EpochId(view.epoch_id),
+            next_epoch_id: EpochId(view.next_epoch_id),
+            prev_state_root: view.prev_state_root,
+            prev_outcome_root: view.outcome_root,
+            timestamp: view.timestamp_nanosec,
+            next_bp_hash: view.next_bp_hash,
+            block_merkle_root: view.block_merkle_root,
+            chunk_execution_root: view.chunk_execution_root.unwrap_or_default(),
         }
     }
 }
@@ -1052,6 +1137,16 @@ pub struct ChunkHeaderView {
     pub validator_proposals: Vec<ValidatorStakeView>,
     pub congestion_info: Option<CongestionInfoView>,
     pub bandwidth_requests: Option<BandwidthRequests>,
+    /// Proposed trie split for dynamic resharding
+    /// `None`: field missing (`ShardChunkHeaderInnerV4` or earlier)
+    /// `Some(None)`: field present, but not set (`ChunkHeaderInnerV5` or later)
+    /// `Some(Some(split))`: field present and set
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "double_option::deserialize"
+    )]
+    pub proposed_split: Option<Option<TrieSplit>>,
     pub signature: Signature,
 }
 
@@ -1091,6 +1186,9 @@ impl From<ShardChunkHeader> for ChunkHeaderView {
             validator_proposals: inner.prev_validator_proposals().map(Into::into).collect(),
             congestion_info: Some(inner.congestion_info().into()),
             bandwidth_requests: inner.bandwidth_requests().cloned(),
+            proposed_split: inner
+                .has_proposed_split_field()
+                .then(|| inner.proposed_split().cloned()),
             signature,
         }
     }
@@ -1098,95 +1196,99 @@ impl From<ShardChunkHeader> for ChunkHeaderView {
 
 impl From<ChunkHeaderView> for ShardChunkHeader {
     fn from(view: ChunkHeaderView) -> Self {
-        match (view.bandwidth_requests, view.congestion_info) {
-            (Some(bandwidth_requests), Some(congestion_info)) => {
-                let mut header = ShardChunkHeaderV3 {
-                    inner: ShardChunkHeaderInner::V4(ShardChunkHeaderInnerV4 {
-                        prev_block_hash: view.prev_block_hash,
-                        prev_state_root: view.prev_state_root,
-                        prev_outcome_root: view.outcome_root,
-                        encoded_merkle_root: view.encoded_merkle_root,
-                        encoded_length: view.encoded_length,
-                        height_created: view.height_created,
-                        shard_id: view.shard_id,
-                        prev_gas_used: view.gas_used,
-                        gas_limit: view.gas_limit,
-                        prev_balance_burnt: view.balance_burnt,
-                        prev_outgoing_receipts_root: view.outgoing_receipts_root,
-                        tx_root: view.tx_root,
-                        prev_validator_proposals: view
-                            .validator_proposals
-                            .into_iter()
-                            .map(Into::into)
-                            .collect(),
-                        congestion_info: congestion_info.into(),
-                        bandwidth_requests,
-                    }),
-                    height_included: view.height_included,
-                    signature: view.signature,
-                    hash: ChunkHash::default(),
-                };
-                header.init();
-                ShardChunkHeader::V3(header)
+        let prev_validator_proposals =
+            view.validator_proposals.into_iter().map(Into::into).collect();
+        // TODO: store the version in ChunkHeaderView instead of guessing it
+        // from which fields are populated.
+        let inner = match (view.proposed_split, view.bandwidth_requests, view.congestion_info) {
+            (Some(proposed_split), Some(bandwidth_requests), Some(congestion_info)) => {
+                ShardChunkHeaderInner::V5(ShardChunkHeaderInnerV5 {
+                    prev_block_hash: view.prev_block_hash,
+                    prev_state_root: view.prev_state_root,
+                    prev_outcome_root: view.outcome_root,
+                    encoded_merkle_root: view.encoded_merkle_root,
+                    encoded_length: view.encoded_length,
+                    height_created: view.height_created,
+                    shard_id: view.shard_id,
+                    prev_gas_used: view.gas_used,
+                    gas_limit: view.gas_limit,
+                    prev_balance_burnt: view.balance_burnt,
+                    prev_outgoing_receipts_root: view.outgoing_receipts_root,
+                    tx_root: view.tx_root,
+                    prev_validator_proposals,
+                    congestion_info: congestion_info.into(),
+                    bandwidth_requests,
+                    proposed_split,
+                })
             }
-            (None, Some(congestion_info)) => {
-                let mut header = ShardChunkHeaderV3 {
-                    inner: ShardChunkHeaderInner::V3(ShardChunkHeaderInnerV3 {
-                        prev_block_hash: view.prev_block_hash,
-                        prev_state_root: view.prev_state_root,
-                        prev_outcome_root: view.outcome_root,
-                        encoded_merkle_root: view.encoded_merkle_root,
-                        encoded_length: view.encoded_length,
-                        height_created: view.height_created,
-                        shard_id: view.shard_id,
-                        prev_gas_used: view.gas_used,
-                        gas_limit: view.gas_limit,
-                        prev_balance_burnt: view.balance_burnt,
-                        prev_outgoing_receipts_root: view.outgoing_receipts_root,
-                        tx_root: view.tx_root,
-                        prev_validator_proposals: view
-                            .validator_proposals
-                            .into_iter()
-                            .map(Into::into)
-                            .collect(),
-                        congestion_info: congestion_info.into(),
-                    }),
-                    height_included: view.height_included,
-                    signature: view.signature,
-                    hash: ChunkHash::default(),
-                };
-                header.init();
-                ShardChunkHeader::V3(header)
+            (None, Some(bandwidth_requests), Some(congestion_info)) => {
+                ShardChunkHeaderInner::V4(ShardChunkHeaderInnerV4 {
+                    prev_block_hash: view.prev_block_hash,
+                    prev_state_root: view.prev_state_root,
+                    prev_outcome_root: view.outcome_root,
+                    encoded_merkle_root: view.encoded_merkle_root,
+                    encoded_length: view.encoded_length,
+                    height_created: view.height_created,
+                    shard_id: view.shard_id,
+                    prev_gas_used: view.gas_used,
+                    gas_limit: view.gas_limit,
+                    prev_balance_burnt: view.balance_burnt,
+                    prev_outgoing_receipts_root: view.outgoing_receipts_root,
+                    tx_root: view.tx_root,
+                    prev_validator_proposals,
+                    congestion_info: congestion_info.into(),
+                    bandwidth_requests,
+                })
             }
-            _ => {
-                let mut header = ShardChunkHeaderV3 {
-                    inner: ShardChunkHeaderInner::V2(ShardChunkHeaderInnerV2 {
-                        prev_block_hash: view.prev_block_hash,
-                        prev_state_root: view.prev_state_root,
-                        prev_outcome_root: view.outcome_root,
-                        encoded_merkle_root: view.encoded_merkle_root,
-                        encoded_length: view.encoded_length,
-                        height_created: view.height_created,
-                        shard_id: view.shard_id,
-                        prev_gas_used: view.gas_used,
-                        gas_limit: view.gas_limit,
-                        prev_balance_burnt: view.balance_burnt,
-                        prev_outgoing_receipts_root: view.outgoing_receipts_root,
-                        tx_root: view.tx_root,
-                        prev_validator_proposals: view
-                            .validator_proposals
-                            .into_iter()
-                            .map(Into::into)
-                            .collect(),
-                    }),
-                    height_included: view.height_included,
-                    signature: view.signature,
-                    hash: ChunkHash::default(),
-                };
-                header.init();
-                ShardChunkHeader::V3(header)
+            (None, None, Some(congestion_info)) => {
+                ShardChunkHeaderInner::V3(ShardChunkHeaderInnerV3 {
+                    prev_block_hash: view.prev_block_hash,
+                    prev_state_root: view.prev_state_root,
+                    prev_outcome_root: view.outcome_root,
+                    encoded_merkle_root: view.encoded_merkle_root,
+                    encoded_length: view.encoded_length,
+                    height_created: view.height_created,
+                    shard_id: view.shard_id,
+                    prev_gas_used: view.gas_used,
+                    gas_limit: view.gas_limit,
+                    prev_balance_burnt: view.balance_burnt,
+                    prev_outgoing_receipts_root: view.outgoing_receipts_root,
+                    tx_root: view.tx_root,
+                    prev_validator_proposals,
+                    congestion_info: congestion_info.into(),
+                })
             }
-        }
+            (None, None, None) => ShardChunkHeaderInner::V2(ShardChunkHeaderInnerV2 {
+                prev_block_hash: view.prev_block_hash,
+                prev_state_root: view.prev_state_root,
+                prev_outcome_root: view.outcome_root,
+                encoded_merkle_root: view.encoded_merkle_root,
+                encoded_length: view.encoded_length,
+                height_created: view.height_created,
+                shard_id: view.shard_id,
+                prev_gas_used: view.gas_used,
+                gas_limit: view.gas_limit,
+                prev_balance_burnt: view.balance_burnt,
+                prev_outgoing_receipts_root: view.outgoing_receipts_root,
+                tx_root: view.tx_root,
+                prev_validator_proposals,
+            }),
+            (proposed_split, bandwidth_requests, congestion_info) => unreachable!(
+                "unexpected combination of chunk header view fields: \
+                 proposed_split={}, bandwidth_requests={}, congestion_info={}",
+                proposed_split.is_some(),
+                bandwidth_requests.is_some(),
+                congestion_info.is_some(),
+            ),
+        };
+        let mut header = ShardChunkHeaderV3 {
+            inner,
+            height_included: view.height_included,
+            signature: view.signature,
+            hash: ChunkHash::default(),
+        };
+        header.init();
+        ShardChunkHeader::V3(header)
     }
 }
 
@@ -1214,23 +1316,30 @@ impl BlockView {
 pub struct ChunkView {
     pub author: AccountId,
     pub header: ChunkHeaderView,
-    pub transactions: Vec<SignedTransactionView>,
+    pub transactions: Vec<ChunkTransactionView>,
     pub receipts: Vec<ReceiptView>,
 }
 
 impl ChunkView {
-    pub fn from_author_chunk(author: AccountId, chunk: ShardChunk) -> Self {
+    /// The view of `chunk`. `height_included`, the height of the block that includes it, gives
+    /// its external calls their unique ids; without it they have none.
+    pub fn from_author_chunk(
+        author: AccountId,
+        chunk: ShardChunk,
+        height_included: Option<BlockHeight>,
+    ) -> Self {
+        let transaction_view = |tx| ChunkTransactionView::new(tx, height_included);
         match chunk {
             ShardChunk::V1(chunk) => Self {
                 author,
                 header: ShardChunkHeader::V1(chunk.header).into(),
-                transactions: chunk.transactions.into_iter().map(Into::into).collect(),
+                transactions: chunk.transactions.into_iter().map(transaction_view).collect(),
                 receipts: chunk.prev_outgoing_receipts.into_iter().map(Into::into).collect(),
             },
             ShardChunk::V2(chunk) => Self {
                 author,
                 header: chunk.header.into(),
-                transactions: chunk.transactions.into_iter().map(Into::into).collect(),
+                transactions: chunk.transactions.into_iter().map(transaction_view).collect(),
                 receipts: chunk.prev_outgoing_receipts.into_iter().map(Into::into).collect(),
             },
         }
@@ -1294,6 +1403,54 @@ impl From<GlobalContractIdentifier> for GlobalContractIdentifierView {
             }
             GlobalContractIdentifier::AccountId(account_id) => {
                 GlobalContractIdentifierView::AccountId(account_id)
+            }
+        }
+    }
+}
+
+/// RPC view of a non-empty [`AccountContract`]. The `AccountContract::None`
+/// variant is represented externally as a JSON `null` via `Option`, so this
+/// enum only carries the three "contract is present" cases. Serializes as
+/// an externally-tagged object:
+///
+/// - `Local(hash)` → `{"local": "<CryptoHash>"}`
+/// - `GlobalHash(hash)` → `{"global_hash": "<CryptoHash>"}`
+/// - `GlobalAccountId(id)` → `{"global_account_id": "<AccountId>"}`
+///
+/// Mirrors [`AccountContract`] 1:1 (minus `None`) so consumers can preserve
+/// the distinction between a global-by-hash and global-by-account contract
+/// without descending into a nested identifier.
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
+pub enum AccountContractView {
+    Local(CryptoHash) = 0,
+    GlobalHash(CryptoHash) = 1,
+    GlobalAccountId(AccountId) = 2,
+}
+
+impl AccountContractView {
+    /// Project an [`AccountContract`] into its RPC view, with
+    /// `AccountContract::None` mapping to `Option::None` so the JSON layer
+    /// can render it as `null`.
+    pub fn from_account_contract(contract: AccountContract) -> Option<Self> {
+        match contract {
+            AccountContract::None => None,
+            AccountContract::Local(hash) => Some(AccountContractView::Local(hash)),
+            AccountContract::Global(hash) => Some(AccountContractView::GlobalHash(hash)),
+            AccountContract::GlobalByAccount(account_id) => {
+                Some(AccountContractView::GlobalAccountId(account_id))
             }
         }
     }
@@ -1363,6 +1520,10 @@ pub enum ActionView {
         delegate_action: DelegateAction,
         signature: Signature,
     } = 8,
+    DelegateV2 {
+        delegate_action: VersionedDelegateActionPayload,
+        signature: Signature,
+    } = 16,
     DeployGlobalContract {
         #[serde_as(as = "Base64")]
         #[cfg_attr(
@@ -1392,6 +1553,59 @@ pub enum ActionView {
         data: BTreeMap<Vec<u8>, Vec<u8>>,
         deposit: Balance,
     } = 13,
+    TransferToGasKey {
+        public_key: PublicKey,
+        deposit: Balance,
+    } = 14,
+    WithdrawFromGasKey {
+        public_key: PublicKey,
+        amount: Balance,
+    } = 15,
+    UniversalStateInit {
+        state_init: RawStateInit,
+        deposit: Balance,
+    } = 17,
+}
+
+impl ActionView {
+    /// Total NEAR deposit this action carries, recursing into the inner
+    /// actions of delegate-style actions. Mirrors
+    /// [`near_primitives::fees::total_deposit`] so consumers of transaction
+    /// views (such as the Rosetta adapter) see every deposit the runtime
+    /// charges the payer for. The exhaustive match ensures a new action
+    /// variant with a deposit cannot be silently missed.
+    pub fn get_deposit_balance(&self) -> Balance {
+        match self {
+            ActionView::Transfer { deposit }
+            | ActionView::FunctionCall { deposit, .. }
+            | ActionView::TransferToGasKey { deposit, .. }
+            | ActionView::DeterministicStateInit { deposit, .. }
+            | ActionView::UniversalStateInit { deposit, .. } => *deposit,
+            ActionView::Delegate { delegate_action, .. } => {
+                sum_inner_deposits(&delegate_action.get_actions())
+            }
+            ActionView::DelegateV2 { delegate_action, .. } => {
+                sum_inner_deposits(&delegate_action.get_actions())
+            }
+            ActionView::CreateAccount
+            | ActionView::DeployContract { .. }
+            | ActionView::Stake { .. }
+            | ActionView::AddKey { .. }
+            | ActionView::DeleteKey { .. }
+            | ActionView::DeleteAccount { .. }
+            | ActionView::DeployGlobalContract { .. }
+            | ActionView::DeployGlobalContractByAccountId { .. }
+            | ActionView::UseGlobalContract { .. }
+            | ActionView::UseGlobalContractByAccountId { .. }
+            | ActionView::WithdrawFromGasKey { .. } => Balance::ZERO,
+        }
+    }
+}
+
+fn sum_inner_deposits(actions: &[Action]) -> Balance {
+    actions.iter().fold(Balance::ZERO, |sum, action| {
+        sum.checked_add(action.get_deposit_balance()).expect("deposit sum overflowed Balance")
+    })
 }
 
 impl From<Action> for ActionView {
@@ -1424,6 +1638,10 @@ impl From<Action> for ActionView {
                 delegate_action: action.delegate_action,
                 signature: action.signature,
             },
+            Action::DelegateV2(action) => ActionView::DelegateV2 {
+                delegate_action: action.delegate_action,
+                signature: action.signature,
+            },
             Action::DeployGlobalContract(action) => {
                 let code = hash(&action.code).as_ref().to_vec();
                 match action.deploy_mode {
@@ -1450,6 +1668,18 @@ impl From<Action> for ActionView {
                     deposit: action.deposit,
                 }
             }
+            Action::TransferToGasKey(action) => ActionView::TransferToGasKey {
+                public_key: action.public_key,
+                deposit: action.deposit,
+            },
+            Action::WithdrawFromGasKey(action) => ActionView::WithdrawFromGasKey {
+                public_key: action.public_key,
+                amount: action.amount,
+            },
+            Action::UniversalStateInit(action) => ActionView::UniversalStateInit {
+                state_init: action.state_init,
+                deposit: action.deposit,
+            },
         }
     }
 }
@@ -1464,12 +1694,7 @@ impl TryFrom<ActionView> for Action {
                 Action::DeployContract(DeployContractAction { code })
             }
             ActionView::FunctionCall { method_name, args, gas, deposit } => {
-                Action::FunctionCall(Box::new(FunctionCallAction {
-                    method_name,
-                    args: args.into(),
-                    gas,
-                    deposit,
-                }))
+                Action::function_call_with_deposit(method_name, args, gas, deposit)
             }
             ActionView::Transfer { deposit } => Action::Transfer(TransferAction { deposit }),
             ActionView::Stake { stake, public_key } => {
@@ -1486,6 +1711,12 @@ impl TryFrom<ActionView> for Action {
             }
             ActionView::Delegate { delegate_action, signature } => {
                 Action::Delegate(Box::new(SignedDelegateAction { delegate_action, signature }))
+            }
+            ActionView::DelegateV2 { delegate_action, signature } => {
+                Action::DelegateV2(Box::new(VersionedSignedDelegateAction {
+                    delegate_action,
+                    signature,
+                }))
             }
             ActionView::DeployGlobalContract { code } => {
                 Action::DeployGlobalContract(DeployGlobalContractAction {
@@ -1518,6 +1749,21 @@ impl TryFrom<ActionView> for Action {
                     deposit,
                 }))
             }
+            ActionView::TransferToGasKey { public_key, deposit } => {
+                Action::TransferToGasKey(Box::new(TransferToGasKeyAction { public_key, deposit }))
+            }
+            ActionView::WithdrawFromGasKey { public_key, amount } => {
+                Action::WithdrawFromGasKey(Box::new(WithdrawFromGasKeyAction {
+                    public_key,
+                    amount,
+                }))
+            }
+            ActionView::UniversalStateInit { state_init, deposit } => {
+                Action::UniversalStateInit(Box::new(UniversalStateInitAction {
+                    state_init,
+                    deposit,
+                }))
+            }
         })
     }
 }
@@ -1539,30 +1785,268 @@ pub struct SignedTransactionView {
     pub nonce: Nonce,
     pub receiver_id: AccountId,
     pub actions: Vec<ActionView>,
-    // Default value used when deserializing SignedTransactionView which are missing the `priority_fee` field.
-    // Data which is missing this field was serialized before the introduction of priority_fee.
-    // priority_fee for Transaction::V0 => None, SignedTransactionView => 0
-    #[serde(default)]
-    pub priority_fee: u64,
+    /// Deprecated, retained for backward compatibility.
+    #[serde(default, rename = "priority_fee")]
+    pub _priority_fee: u64,
     pub signature: Signature,
     pub hash: CryptoHash,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub nonce_index: Option<NonceIndex>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub nonce_mode: Option<NonceMode>,
 }
 
 impl From<SignedTransaction> for SignedTransactionView {
     fn from(signed_tx: SignedTransaction) -> Self {
         let hash = signed_tx.get_hash();
         let transaction = signed_tx.transaction;
-        let priority_fee = transaction.priority_fee().unwrap_or_default();
+        let nonce_mode = match transaction.nonce_mode() {
+            NonceMode::Monotonic => None,
+            mode => Some(mode),
+        };
         SignedTransactionView {
             signer_id: transaction.signer_id().clone(),
             public_key: transaction.public_key().clone(),
-            nonce: transaction.nonce(),
+            nonce: transaction.nonce().nonce(),
+            nonce_index: transaction.nonce().nonce_index(),
             receiver_id: transaction.receiver_id().clone(),
             actions: transaction.take_actions().into_iter().map(|action| action.into()).collect(),
             signature: signed_tx.signature,
             hash,
-            priority_fee,
+            _priority_fee: 0,
+            nonce_mode,
         }
+    }
+}
+
+#[serde_as]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    Debug,
+    PartialEq,
+    Eq,
+    Clone,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct EccTransactionView {
+    pub contract_id: AccountId,
+    #[serde_as(as = "Base64")]
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
+    pub payload: Vec<u8>,
+    /// The unique id of this copy of the call, its outcome id.
+    pub transaction_id: CryptoHash,
+    /// The universal account state init this copy of the call carries.
+    #[serde_as(as = "Option<Base64>")]
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<String>"))]
+    pub state_init: Option<Vec<u8>>,
+}
+
+impl EccTransactionView {
+    /// The view of the copy of `tx` whose unique id is `transaction_id`.
+    pub fn new(tx: EccTransaction, transaction_id: CryptoHash) -> Self {
+        let (contract_id, payload, state_init) = tx.into_parts();
+        let state_init = state_init.map(|state_init| state_init.0);
+        Self { contract_id, payload, transaction_id, state_init }
+    }
+}
+
+/// Reads transaction views written before they carried `kind`, as signed transactions.
+#[derive(serde::Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+enum BackwardCompatibleTransactionEnvelopeView {
+    Tagged(TaggedTransactionEnvelopeView),
+    Signed(SignedTransactionView),
+}
+
+#[derive(serde::Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TaggedTransactionEnvelopeView {
+    Signed(SignedTransactionView),
+    ExternalCall(EccTransactionView),
+}
+
+/// A transaction of either kind, in a chunk, a tx status result or an indexer message.
+#[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(!from))]
+#[serde(tag = "kind", from = "BackwardCompatibleTransactionEnvelopeView")]
+pub enum TransactionEnvelopeView {
+    #[serde(rename = "signed")]
+    Signed(SignedTransactionView),
+    #[serde(rename = "external_call")]
+    Unsigned(EccTransactionView),
+}
+
+impl From<BackwardCompatibleTransactionEnvelopeView> for TransactionEnvelopeView {
+    fn from(view: BackwardCompatibleTransactionEnvelopeView) -> Self {
+        match view {
+            BackwardCompatibleTransactionEnvelopeView::Tagged(
+                TaggedTransactionEnvelopeView::Signed(tx),
+            )
+            | BackwardCompatibleTransactionEnvelopeView::Signed(tx) => Self::Signed(tx),
+            BackwardCompatibleTransactionEnvelopeView::Tagged(
+                TaggedTransactionEnvelopeView::ExternalCall(tx),
+            ) => Self::Unsigned(tx),
+        }
+    }
+}
+
+impl From<SignedTransactionView> for TransactionEnvelopeView {
+    fn from(tx: SignedTransactionView) -> Self {
+        Self::Signed(tx)
+    }
+}
+
+impl TransactionEnvelopeView {
+    /// The id of the transaction's outcome. A signed transaction's is its hash, and an external
+    /// call's is the unique id of its copy.
+    pub fn id(&self) -> CryptoHash {
+        match self {
+            Self::Signed(tx) => tx.hash,
+            Self::Unsigned(tx) => tx.transaction_id,
+        }
+    }
+
+    pub fn as_signed(&self) -> Option<&SignedTransactionView> {
+        match self {
+            Self::Signed(tx) => Some(tx),
+            Self::Unsigned(_) => None,
+        }
+    }
+}
+
+/// An external call as a chunk holds it. Its unique id is unknown in a chunk that no block on the
+/// canonical chain includes.
+#[serde_as]
+#[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ChunkEccTransactionView {
+    pub contract_id: AccountId,
+    #[serde_as(as = "Base64")]
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
+    pub payload: Vec<u8>,
+    /// The unique id of this copy of the call, its outcome id. `None` when no block on the
+    /// canonical chain includes the chunk.
+    pub transaction_id: Option<CryptoHash>,
+    /// The universal account state init the call carries.
+    #[serde_as(as = "Option<Base64>")]
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<String>"))]
+    pub state_init: Option<Vec<u8>>,
+}
+
+/// Reads chunk transactions from nodes that write them without `kind`, as signed transactions.
+// TODO(ecc): remove after the protocol upgrade, once every node writes `kind`.
+#[derive(serde::Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+enum BackwardCompatibleChunkTransactionView {
+    Tagged(TaggedChunkTransactionView),
+    Signed(SignedTransactionView),
+}
+
+#[derive(serde::Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TaggedChunkTransactionView {
+    Signed(SignedTransactionView),
+    ExternalCall(ChunkEccTransactionView),
+}
+
+/// A transaction as a chunk holds it, written like a `TransactionEnvelopeView`.
+#[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(!from))]
+#[serde(tag = "kind", from = "BackwardCompatibleChunkTransactionView")]
+pub enum ChunkTransactionView {
+    #[serde(rename = "signed")]
+    Signed(SignedTransactionView),
+    #[serde(rename = "external_call")]
+    Unsigned(ChunkEccTransactionView),
+}
+
+impl From<BackwardCompatibleChunkTransactionView> for ChunkTransactionView {
+    fn from(view: BackwardCompatibleChunkTransactionView) -> Self {
+        match view {
+            BackwardCompatibleChunkTransactionView::Tagged(TaggedChunkTransactionView::Signed(
+                tx,
+            ))
+            | BackwardCompatibleChunkTransactionView::Signed(tx) => Self::Signed(tx),
+            BackwardCompatibleChunkTransactionView::Tagged(
+                TaggedChunkTransactionView::ExternalCall(tx),
+            ) => Self::Unsigned(tx),
+        }
+    }
+}
+
+impl ChunkTransactionView {
+    /// The view of `tx`. `height_included`, the height of the block that includes its chunk,
+    /// gives an external call its unique id; without it the call has none.
+    pub fn new(tx: TransactionEnvelope, height_included: Option<BlockHeight>) -> Self {
+        match tx {
+            TransactionEnvelope::Signed(tx) => Self::Signed(tx.into()),
+            TransactionEnvelope::Unsigned(tx) => {
+                let transaction_id = height_included
+                    .map(|height| create_ecc_outcome_id(tx.hash_without_state_init(), height));
+                let (contract_id, payload, state_init) = tx.into_parts();
+                let state_init = state_init.map(|state_init| state_init.0);
+                Self::Unsigned(ChunkEccTransactionView {
+                    contract_id,
+                    payload,
+                    transaction_id,
+                    state_init,
+                })
+            }
+        }
+    }
+
+    /// The id of the transaction's outcome, `None` for an external call without a unique id.
+    pub fn id(&self) -> Option<CryptoHash> {
+        match self {
+            Self::Signed(tx) => Some(tx.hash),
+            Self::Unsigned(tx) => tx.transaction_id,
+        }
+    }
+
+    /// The transaction's view outside a chunk, where an external call takes `transaction_id`, its
+    /// outcome's id, as its unique id.
+    pub fn into_transaction_view(self, transaction_id: CryptoHash) -> TransactionEnvelopeView {
+        match self {
+            Self::Signed(tx) => TransactionEnvelopeView::Signed(tx),
+            Self::Unsigned(tx) => TransactionEnvelopeView::Unsigned(EccTransactionView {
+                contract_id: tx.contract_id,
+                payload: tx.payload,
+                transaction_id,
+                state_init: tx.state_init,
+            }),
+        }
+    }
+}
+
+/// A signed transaction keeps the bytes of its `SignedTransactionView`, which never start with
+/// the escape byte an external call's view starts with.
+impl BorshSerialize for TransactionEnvelopeView {
+    fn serialize<W: Write>(&self, writer: &mut W) -> Result<(), IoError> {
+        match self {
+            Self::Signed(tx) => tx.serialize(writer),
+            Self::Unsigned(tx) => {
+                ECC_ESCAPE_BYTE.serialize(writer)?;
+                tx.serialize(writer)
+            }
+        }
+    }
+}
+
+impl BorshDeserialize for TransactionEnvelopeView {
+    fn deserialize_reader<R: Read>(reader: &mut R) -> Result<Self, IoError> {
+        let prefix = [u8::deserialize_reader(reader)?];
+        if prefix[0] == ECC_ESCAPE_BYTE {
+            return Ok(Self::Unsigned(EccTransactionView::deserialize_reader(reader)?));
+        }
+        let mut reader = prefix.chain(reader);
+        Ok(Self::Signed(SignedTransactionView::deserialize_reader(&mut reader)?))
     }
 }
 
@@ -1607,24 +2091,6 @@ impl fmt::Debug for FinalExecutionStatus {
             }
         }
     }
-}
-
-#[derive(
-    BorshSerialize,
-    BorshDeserialize,
-    Debug,
-    PartialEq,
-    Eq,
-    Clone,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-#[borsh(use_discriminant = true)]
-#[repr(u8)]
-pub enum ServerError {
-    TxExecutionError(TxExecutionError) = 0,
-    Timeout = 1,
-    Closed = 2,
 }
 
 #[serde_as]
@@ -1713,6 +2179,14 @@ pub struct CostGasUsed {
 pub struct ExecutionMetadataView {
     pub version: u32,
     pub gas_profile: Option<Vec<CostGasUsed>>,
+    /// One entry per action in the receipt (V4+ only): the contract attached
+    /// to the receiver account immediately before that action ran. The inner
+    /// `Option` is `Some` (a tagged contract object) when the account had a
+    /// contract and `None` (rendered as JSON `null`) when it did not (e.g. an
+    /// account with no code, or one that did not yet exist). The outer
+    /// `Option` is `None` for older metadata versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contracts: Option<Vec<Option<AccountContractView>>>,
 }
 
 impl Default for ExecutionMetadataView {
@@ -1727,6 +2201,17 @@ impl From<ExecutionMetadata> for ExecutionMetadataView {
             ExecutionMetadata::V1 => 1,
             ExecutionMetadata::V2(_) => 2,
             ExecutionMetadata::V3(_) => 3,
+            ExecutionMetadata::V4(_) => 4,
+        };
+        let contracts = match &metadata {
+            ExecutionMetadata::V1 | ExecutionMetadata::V2(_) | ExecutionMetadata::V3(_) => None,
+            ExecutionMetadata::V4(v4) => Some(
+                v4.contracts
+                    .iter()
+                    .cloned()
+                    .map(AccountContractView::from_account_contract)
+                    .collect(),
+            ),
         };
         let mut gas_profile = match metadata {
             ExecutionMetadata::V1 => None,
@@ -1759,43 +2244,8 @@ impl From<ExecutionMetadata> for ExecutionMetadataView {
 
                 Some(costs)
             }
-            ExecutionMetadata::V3(profile) => {
-                // Add actions, wasm op, and ext costs in groups.
-                // actions costs are 1-to-1
-                let mut costs: Vec<CostGasUsed> = ActionCosts::iter()
-                    .filter_map(|cost| {
-                        let gas_used = profile.get_action_cost(cost);
-                        (gas_used > Gas::ZERO).then(|| {
-                            CostGasUsed::action(
-                                format!("{:?}", cost).to_ascii_uppercase(),
-                                gas_used,
-                            )
-                        })
-                    })
-                    .collect();
-
-                // wasm op is a single cost, for historical reasons it is inaccurately displayed as "wasm host"
-                let wasm_gas_used = profile.get_wasm_cost();
-                if wasm_gas_used > Gas::ZERO {
-                    costs.push(CostGasUsed::wasm_host(
-                        "WASM_INSTRUCTION".to_string(),
-                        wasm_gas_used,
-                    ));
-                }
-
-                // ext costs are 1-to-1
-                for ext_cost in ExtCosts::iter() {
-                    let gas_used = profile.get_ext_cost(ext_cost);
-                    if gas_used > Gas::ZERO {
-                        costs.push(CostGasUsed::wasm_host(
-                            format!("{:?}", ext_cost).to_ascii_uppercase(),
-                            gas_used,
-                        ));
-                    }
-                }
-
-                Some(costs)
-            }
+            ExecutionMetadata::V3(profile) => Some(profile_v3_to_costs(&profile)),
+            ExecutionMetadata::V4(v4) => Some(profile_v3_to_costs(&v4.profile)),
         };
         if let Some(ref mut costs) = gas_profile {
             // The order doesn't really matter, but the default one is just
@@ -1808,8 +2258,38 @@ impl From<ExecutionMetadata> for ExecutionMetadataView {
                 lhs.cost_category.cmp(&rhs.cost_category).then_with(|| lhs.cost.cmp(&rhs.cost))
             });
         }
-        ExecutionMetadataView { version, gas_profile }
+        ExecutionMetadataView { version, gas_profile, contracts }
     }
+}
+
+fn profile_v3_to_costs(profile: &ProfileDataV3) -> Vec<CostGasUsed> {
+    // Add actions, wasm op, and ext costs in groups.
+    // actions costs are 1-to-1
+    let mut costs: Vec<CostGasUsed> = ActionCosts::iter()
+        .filter_map(|cost| {
+            let gas_used = profile.get_action_cost(cost);
+            (gas_used > Gas::ZERO)
+                .then(|| CostGasUsed::action(format!("{:?}", cost).to_ascii_uppercase(), gas_used))
+        })
+        .collect();
+
+    // wasm op is a single cost, for historical reasons it is inaccurately displayed as "wasm host"
+    let wasm_gas_used = profile.get_wasm_cost();
+    if wasm_gas_used > Gas::ZERO {
+        costs.push(CostGasUsed::wasm_host("WASM_INSTRUCTION".to_string(), wasm_gas_used));
+    }
+
+    // ext costs are 1-to-1
+    for ext_cost in ExtCosts::iter() {
+        let gas_used = profile.get_ext_cost(ext_cost);
+        if gas_used > Gas::ZERO {
+            costs.push(CostGasUsed::wasm_host(
+                format!("{:?}", ext_cost).to_ascii_uppercase(),
+                gas_used,
+            ));
+        }
+    }
+    costs
 }
 
 impl CostGasUsed {
@@ -1905,7 +2385,6 @@ impl ExecutionOutcomeView {
     }
 }
 
-#[cfg_attr(feature = "deepsize_feature", derive(deepsize::DeepSizeOf))]
 #[derive(
     BorshSerialize,
     BorshDeserialize,
@@ -1960,6 +2439,7 @@ pub struct TxStatusView {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum TxExecutionStatus {
     /// Transaction is waiting to be included into the block
     None = 0,
@@ -2024,9 +2504,9 @@ pub struct FinalExecutionOutcomeView {
     /// FinalExecutionStatus::Failure - the result of the first leaf receipt_id
     /// FinalExecutionStatus::SuccessValue - the result of the first leaf receipt_id
     pub status: FinalExecutionStatus,
-    /// Signed Transaction
-    pub transaction: SignedTransactionView,
-    /// The execution outcome of the signed transaction.
+    /// The transaction, signed or an external call.
+    pub transaction: TransactionEnvelopeView,
+    /// The execution outcome of the transaction.
     pub transaction_outcome: ExecutionOutcomeWithIdView,
     /// The execution outcome of receipts.
     pub receipts_outcome: Vec<ExecutionOutcomeWithIdView>,
@@ -2155,11 +2635,9 @@ pub struct ReceiptView {
     pub receipt_id: CryptoHash,
 
     pub receipt: ReceiptEnumView,
-    // Default value used when deserializing ReceiptView which are missing the `priority` field.
-    // Data which is missing this field was serialized before the introduction of priority.
-    // For ReceiptV0 ReceiptPriority::NoPriority => 0
-    #[serde(default)]
-    pub priority: u64,
+    /// Deprecated, retained for backward compatibility.
+    #[serde(default, rename = "priority")]
+    pub _priority: u64,
 }
 
 #[derive(
@@ -2195,7 +2673,9 @@ pub struct DataReceiverView {
 pub enum ReceiptEnumView {
     Action {
         signer_id: AccountId,
-        signer_public_key: PublicKey,
+        /// The key of the transaction that started the chain, absent in an external call's chain
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signer_public_key: Option<PublicKey>,
         gas_price: Balance,
         output_data_receivers: Vec<DataReceiverView>,
         input_data_ids: Vec<CryptoHash>,
@@ -2204,6 +2684,12 @@ pub enum ReceiptEnumView {
         is_promise_yield: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refund_to: Option<AccountId>,
+        /// What authorized the chain, absent if the receipt doesn't record it
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authorization_context: Option<AuthorizationContext>,
+        /// The protocol version the receipt was created at, absent if the receipt doesn't record it
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        creation_protocol_version: Option<ProtocolVersion>,
     } = 0,
     Data {
         data_id: CryptoHash,
@@ -2220,6 +2706,8 @@ pub enum ReceiptEnumView {
         #[serde_as(as = "Base64")]
         #[cfg_attr(feature = "schemars", schemars(with = "String"))]
         code: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<u64>,
     } = 2,
 }
 
@@ -2235,8 +2723,6 @@ impl From<Receipt> for ReceiptView {
         let is_promise_yield =
             matches!(receipt.versioned_receipt(), VersionedReceiptEnum::PromiseYield(_));
         let is_promise_resume = matches!(receipt.receipt(), ReceiptEnum::PromiseResume(_));
-        let priority = receipt.priority().value();
-
         ReceiptView {
             predecessor_id: receipt.predecessor_id().clone(),
             receiver_id: receipt.receiver_id().clone(),
@@ -2262,10 +2748,11 @@ impl From<Receipt> for ReceiptView {
                         target_shard: receipt.target_shard(),
                         already_delivered_shards: receipt.already_delivered_shards().to_vec(),
                         code: hash(receipt.code()).as_bytes().to_vec(),
+                        nonce: receipt.maybe_nonce(),
                     }
                 }
             },
-            priority,
+            _priority: 0,
         }
     }
 }
@@ -2275,9 +2762,19 @@ impl ReceiptEnumView {
         action_receipt: VersionedActionReceipt,
         is_promise_yield: bool,
     ) -> ReceiptEnumView {
+        // The fields that only an ActionReceiptV3 has.
+        let (authorization_context, creation_protocol_version) = match &action_receipt {
+            VersionedActionReceipt::V1(_) | VersionedActionReceipt::V2(_) => (None, None),
+            VersionedActionReceipt::V3(action_receipt) => {
+                let authorization_context = action_receipt.authorization_context.clone();
+                let CreationProtocolVersion(creation_protocol_version) =
+                    action_receipt.creation_protocol_version;
+                (Some(authorization_context), Some(creation_protocol_version))
+            }
+        };
         ReceiptEnumView::Action {
             signer_id: action_receipt.signer_id().clone(),
-            signer_public_key: action_receipt.signer_public_key().clone(),
+            signer_public_key: action_receipt.signer_public_key().cloned(),
             gas_price: action_receipt.gas_price(),
             output_data_receivers: action_receipt
                 .output_data_receivers()
@@ -2297,15 +2794,34 @@ impl ReceiptEnumView {
             actions: action_receipt.actions().iter().cloned().map(Into::into).collect(),
             is_promise_yield,
             refund_to: action_receipt.refund_to().clone(),
+            authorization_context,
+            creation_protocol_version,
         }
     }
+}
+
+/// The version of the receipt that an action receipt view was made from, with the fields that
+/// depend on the version.
+enum ActionReceiptViewVersion {
+    V1 {
+        signer_public_key: PublicKey,
+    },
+    V2 {
+        signer_public_key: PublicKey,
+        refund_to: Option<AccountId>,
+    },
+    V3 {
+        authorization_context: AuthorizationContext,
+        refund_to: Option<AccountId>,
+        creation_protocol_version: CreationProtocolVersion,
+    },
 }
 
 impl TryFrom<ReceiptView> for Receipt {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn try_from(receipt_view: ReceiptView) -> Result<Self, Self::Error> {
-        Ok(Receipt::V1(ReceiptV1 {
+        Ok(Receipt::V0(ReceiptV0 {
             predecessor_id: receipt_view.predecessor_id,
             receiver_id: receipt_view.receiver_id,
             receipt_id: receipt_view.receipt_id,
@@ -2319,7 +2835,60 @@ impl TryFrom<ReceiptView> for Receipt {
                     actions,
                     is_promise_yield,
                     refund_to,
+                    authorization_context,
+                    creation_protocol_version,
                 } => {
+                    // Determine the version of the action receipt view based on
+                    // the presence of `creation_protocol_version`,
+                    // `authorization_context`, `signer_public_key` and
+                    // `refund_to`.
+                    let version = match (
+                        creation_protocol_version,
+                        &authorization_context,
+                        &signer_public_key,
+                    ) {
+                        (Some(creation_protocol_version), Some(authorization_context), _) => {
+                            let authorization_context = authorization_context.clone();
+                            let creation_protocol_version =
+                                CreationProtocolVersion(creation_protocol_version);
+                            ActionReceiptViewVersion::V3 {
+                                authorization_context,
+                                refund_to,
+                                creation_protocol_version,
+                            }
+                        }
+                        (None, None, Some(signer_public_key)) => {
+                            let signer_public_key = signer_public_key.clone();
+                            if refund_to.is_some() {
+                                ActionReceiptViewVersion::V2 { signer_public_key, refund_to }
+                            } else {
+                                ActionReceiptViewVersion::V1 { signer_public_key }
+                            }
+                        }
+                        (None, None, None) => {
+                            return Err("an action receipt view names no signer key and no \
+                                        authorization_context"
+                                .into());
+                        }
+                        // The two fields are the fields of an ActionReceiptV3, so a view has
+                        // both or neither.
+                        (Some(_), None, _) | (None, Some(_), _) => {
+                            return Err("an action receipt view has only one of \
+                                        creation_protocol_version and authorization_context"
+                                .into());
+                        }
+                    };
+                    // The view of an ActionReceiptV3 names the key that signed the
+                    // transaction both as `signer_public_key` and in `authorization_context`.
+                    if let Some(authorization_context) = authorization_context
+                        && let Some(signer_public_key) = signer_public_key
+                        && authorization_context
+                            != AuthorizationContext::AccessKey(signer_public_key)
+                    {
+                        return Err("an action receipt view's signer_public_key disagrees with \
+                                    its authorization_context"
+                            .into());
+                    }
                     let output_data_receivers: Vec<_> = output_data_receivers
                         .into_iter()
                         .map(|data_receiver_view| DataReceiver {
@@ -2333,38 +2902,58 @@ impl TryFrom<ReceiptView> for Receipt {
                         .into_iter()
                         .map(TryInto::try_into)
                         .collect::<Result<Vec<_>, _>>()?;
-                    // Note that this is not consistent with how `new_receipts` are
-                    // created by the runtime - there we always create ActionReceiptV2.
-                    // ActionReceiptV2 without refund_to becomes V1 after a roundtrip
-                    // through views. This will be fixed with #14709.
-                    if refund_to.is_some() {
-                        let action_receipt = ActionReceiptV2 {
-                            signer_id,
-                            signer_public_key,
-                            gas_price,
-                            output_data_receivers,
-                            input_data_ids,
-                            actions,
-                            refund_to,
-                        };
-                        if is_promise_yield {
-                            ReceiptEnum::PromiseYieldV2(action_receipt)
-                        } else {
-                            ReceiptEnum::ActionV2(action_receipt)
+                    match version {
+                        ActionReceiptViewVersion::V1 { signer_public_key } => {
+                            let action_receipt = ActionReceipt {
+                                signer_id,
+                                signer_public_key,
+                                gas_price,
+                                output_data_receivers,
+                                input_data_ids,
+                                actions,
+                            };
+                            if is_promise_yield {
+                                ReceiptEnum::PromiseYield(action_receipt)
+                            } else {
+                                ReceiptEnum::Action(action_receipt)
+                            }
                         }
-                    } else {
-                        let action_receipt = ActionReceipt {
-                            signer_id,
-                            signer_public_key,
-                            gas_price,
-                            output_data_receivers,
-                            input_data_ids,
-                            actions,
-                        };
-                        if is_promise_yield {
-                            ReceiptEnum::PromiseYield(action_receipt)
-                        } else {
-                            ReceiptEnum::Action(action_receipt)
+                        ActionReceiptViewVersion::V2 { signer_public_key, refund_to } => {
+                            let action_receipt = ActionReceiptV2 {
+                                signer_id,
+                                signer_public_key,
+                                gas_price,
+                                output_data_receivers,
+                                input_data_ids,
+                                actions,
+                                refund_to,
+                            };
+                            if is_promise_yield {
+                                ReceiptEnum::PromiseYieldV2(action_receipt)
+                            } else {
+                                ReceiptEnum::ActionV2(action_receipt)
+                            }
+                        }
+                        ActionReceiptViewVersion::V3 {
+                            authorization_context,
+                            refund_to,
+                            creation_protocol_version,
+                        } => {
+                            let action_receipt = ActionReceiptV3 {
+                                signer_id,
+                                refund_to,
+                                authorization_context,
+                                gas_price,
+                                creation_protocol_version,
+                                output_data_receivers,
+                                input_data_ids,
+                                actions,
+                            };
+                            if is_promise_yield {
+                                ReceiptEnum::PromiseYieldV3(action_receipt)
+                            } else {
+                                ReceiptEnum::ActionV3(action_receipt)
+                            }
                         }
                     }
                 }
@@ -2382,22 +2971,32 @@ impl TryFrom<ReceiptView> for Receipt {
                     target_shard,
                     already_delivered_shards,
                     code,
+                    nonce,
                 } => {
-                    ReceiptEnum::GlobalContractDistribution(GlobalContractDistributionReceipt::new(
-                        id,
-                        target_shard,
-                        already_delivered_shards,
-                        code.into(),
-                    ))
+                    let receipt = match nonce {
+                        Some(nonce) => GlobalContractDistributionReceipt::new_v2(
+                            id,
+                            target_shard,
+                            already_delivered_shards,
+                            code.into(),
+                            nonce,
+                        ),
+                        None => GlobalContractDistributionReceipt::new_v1(
+                            id,
+                            target_shard,
+                            already_delivered_shards,
+                            code.into(),
+                        ),
+                    };
+                    ReceiptEnum::GlobalContractDistribution(receipt)
                 }
             },
-            priority: receipt_view.priority,
         }))
     }
 }
 
 /// Information about this epoch validators and next epoch validators
-#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone, ProtocolSchema)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct EpochValidatorInfo {
     /// Validators for the current epoch
@@ -2416,19 +3015,31 @@ pub struct EpochValidatorInfo {
     pub epoch_start_height: BlockHeight,
     /// Epoch height
     pub epoch_height: EpochHeight,
+    /// Per-validator rewards paid out at the start of the previous epoch.
+    /// For epoch E, this contains the rewards earned in epoch E-2 that were
+    /// added to validator and treasury balances at the first block of epoch
+    /// E-1 (via `ValidatorAccountsUpdate`).
+    #[serde(default)]
+    pub validator_reward_paid_prev_epoch: HashMap<AccountId, Balance>,
+    /// Chunk endorsements of each shard so far in the current epoch, summed over the shard's
+    /// chunk validators, in shard id order. Empty for a finished epoch.
+    #[serde(default)]
+    pub chunk_endorsements_per_shard: Vec<ShardChunkEndorsementsView>,
 }
 
-#[derive(
-    BorshSerialize,
-    BorshDeserialize,
-    Debug,
-    PartialEq,
-    Eq,
-    Clone,
-    serde::Serialize,
-    serde::Deserialize,
-    ProtocolSchema,
-)]
+/// Chunk endorsements of one shard, summed over its chunk validators.
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ShardChunkEndorsementsView {
+    pub shard_id: ShardId,
+    /// Number of chunk endorsements the blocks recorded for this shard.
+    pub num_produced_endorsements: NumBlocks,
+    /// Number of chunk endorsements expected for this shard: one per chunk validator per block,
+    /// including blocks that miss the shard's chunk.
+    pub num_expected_endorsements: NumBlocks,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ValidatorKickoutView {
     pub account_id: AccountId,
@@ -2436,7 +3047,7 @@ pub struct ValidatorKickoutView {
 }
 
 /// Describes information about the current epoch validator
-#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone, ProtocolSchema)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CurrentEpochValidatorInfo {
     pub account_id: AccountId,
@@ -2463,28 +3074,9 @@ pub struct CurrentEpochValidatorInfo {
     pub num_produced_endorsements: NumBlocks,
     #[serde(default)]
     pub num_expected_endorsements: NumBlocks,
-    #[serde(default)]
-    pub num_produced_endorsements_per_shard: Vec<NumBlocks>,
-    /// Number of chunks this validator was expected to validate and endorse in each shard.
-    /// Each entry in the array corresponds to the shard in the `shards_endorsed` array.
-    #[serde(default)]
-    pub num_expected_endorsements_per_shard: Vec<NumBlocks>,
-    /// Shards this validator is assigned to as chunk validator in the current epoch.
-    #[serde(default)]
-    pub shards_endorsed: Vec<ShardId>,
 }
 
-#[derive(
-    BorshSerialize,
-    BorshDeserialize,
-    Debug,
-    PartialEq,
-    Eq,
-    Clone,
-    serde::Serialize,
-    serde::Deserialize,
-    ProtocolSchema,
-)]
+#[derive(Debug, PartialEq, Eq, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct NextEpochValidatorInfo {
     pub account_id: AccountId,
@@ -2494,16 +3086,7 @@ pub struct NextEpochValidatorInfo {
 }
 
 /// A state for the current head of a light client. More info [here](https://nomicon.io/ChainSpec/LightClient).
-#[derive(
-    PartialEq,
-    Eq,
-    Debug,
-    Clone,
-    BorshDeserialize,
-    BorshSerialize,
-    serde::Serialize,
-    serde::Deserialize,
-)]
+#[derive(PartialEq, Eq, Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct LightClientBlockView {
     pub prev_block_hash: CryptoHash,
@@ -2516,7 +3099,7 @@ pub struct LightClientBlockView {
     pub approvals_after_next: Vec<Option<Box<Signature>>>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, BorshDeserialize, BorshSerialize)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct LightClientBlockLiteView {
     pub prev_block_hash: CryptoHash,
@@ -2535,14 +3118,85 @@ impl From<BlockHeader> for LightClientBlockLiteView {
 }
 impl LightClientBlockLiteView {
     pub fn hash(&self) -> CryptoHash {
-        let block_header_inner_lite: BlockHeaderInnerLite = self.inner_lite.clone().into();
+        let inner_lite_bytes = if self.inner_lite.chunk_execution_root.is_some() {
+            let inner_lite: BlockHeaderInnerLiteV2 = (&self.inner_lite).into();
+            borsh::to_vec(&inner_lite).unwrap()
+        } else {
+            let inner_lite: BlockHeaderInnerLite = self.inner_lite.clone().into();
+            borsh::to_vec(&inner_lite).unwrap()
+        };
         combine_hash(
-            &combine_hash(
-                &hash(&borsh::to_vec(&block_header_inner_lite).unwrap()),
-                &self.inner_rest_hash,
-            ),
+            &combine_hash(&hash(&inner_lite_bytes), &self.inner_rest_hash),
             &self.prev_block_hash,
         )
+    }
+}
+
+/// Proof that a chunk's certified execution roots are committed by a spice block
+/// that a light client can trust via its `light_client_head`.
+///
+/// `roots_proof` recomputes the certifying block's `chunk_execution_root` from the leaf;
+/// `certifying_block_proof` places the certifying block into the head's block merkle tree.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ChunkExecutionProofView {
+    pub roots: ChunkExecutionRoots,
+    pub roots_proof: MerklePath,
+    pub certifying_block_header_lite: LightClientBlockLiteView,
+    pub certifying_block_proof: MerklePath,
+}
+
+/// A value read from a shard's state, with the trie nodes that prove it against the
+/// chunk's `state_root`. An absent `value` is proved the same way.
+#[serde_as]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct StateProofView {
+    pub value: Option<StoreValue>,
+    #[serde_as(as = "Vec<Base64>")]
+    #[cfg_attr(feature = "schemars", schemars(with = "Vec<String>"))]
+    pub nodes: Vec<Arc<[u8]>>,
+}
+
+/// Which piece of a shard's state a light-client state proof targets.
+///
+/// An account that runs a global contract has no local code, so `LocalContractCode` is
+/// absent for it. `Account::contract()` says which case applies.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(tag = "target_type", rename_all = "snake_case")]
+pub enum StateProofTarget {
+    Account { account_id: AccountId },
+    LocalContractCode { account_id: AccountId },
+    ContractData { account_id: AccountId, key: StoreKey },
+    AccessKey { account_id: AccountId, public_key: PublicKey },
+}
+
+impl StateProofTarget {
+    pub fn account_id(&self) -> &AccountId {
+        match self {
+            StateProofTarget::Account { account_id }
+            | StateProofTarget::LocalContractCode { account_id }
+            | StateProofTarget::ContractData { account_id, .. }
+            | StateProofTarget::AccessKey { account_id, .. } => account_id,
+        }
+    }
+
+    pub fn to_trie_key(&self) -> TrieKey {
+        match self {
+            StateProofTarget::Account { account_id } => {
+                TrieKey::Account { account_id: account_id.clone() }
+            }
+            StateProofTarget::LocalContractCode { account_id } => {
+                TrieKey::ContractCode { account_id: account_id.clone() }
+            }
+            StateProofTarget::ContractData { account_id, key } => {
+                TrieKey::ContractData { account_id: account_id.clone(), key: key.clone().into() }
+            }
+            StateProofTarget::AccessKey { account_id, public_key } => {
+                TrieKey::access_key(account_id.clone(), public_key.clone())
+            }
+        }
     }
 }
 
@@ -2615,6 +3269,17 @@ pub enum StateChangeKindView {
     ContractCodeTouched { account_id: AccountId },
 }
 
+impl StateChangeKindView {
+    pub fn account_id(&self) -> &AccountId {
+        match self {
+            Self::AccountTouched { account_id }
+            | Self::AccessKeyTouched { account_id }
+            | Self::DataTouched { account_id }
+            | Self::ContractCodeTouched { account_id } => account_id,
+        }
+    }
+}
+
 impl From<StateChangeKind> for StateChangeKindView {
     fn from(state_change_kind: StateChangeKind) -> Self {
         match state_change_kind {
@@ -2648,6 +3313,8 @@ pub enum StateChangeCauseView {
     ValidatorAccountsUpdate,
     Migration,
     BandwidthSchedulerStateUpdate,
+    ContractCompilationStatusUpdate,
+    ExternalCallProcessing { transaction_id: CryptoHash },
 }
 
 impl From<StateChangeCause> for StateChangeCauseView {
@@ -2681,6 +3348,12 @@ impl From<StateChangeCause> for StateChangeCauseView {
             // changed to => unreachable!()
             StateChangeCause::_UnusedReshardingV2 => Self::BandwidthSchedulerStateUpdate,
             StateChangeCause::BandwidthSchedulerStateUpdate => Self::BandwidthSchedulerStateUpdate,
+            StateChangeCause::ContractCompilationStatusUpdate => {
+                Self::ContractCompilationStatusUpdate
+            }
+            StateChangeCause::ExternalCallProcessing { transaction_id } => {
+                Self::ExternalCallProcessing { transaction_id }
+            }
         }
     }
 }
@@ -2700,12 +3373,18 @@ pub enum StateChangeValueView {
     },
     AccessKeyUpdate {
         account_id: AccountId,
-        public_key: PublicKey,
+        public_key: PublicKeyHandle,
         access_key: AccessKeyView,
     },
     AccessKeyDeletion {
         account_id: AccountId,
-        public_key: PublicKey,
+        public_key: PublicKeyHandle,
+    },
+    GasKeyNonceUpdate {
+        account_id: AccountId,
+        public_key: PublicKeyHandle,
+        index: NonceIndex,
+        nonce: Nonce,
     },
     DataUpdate {
         account_id: AccountId,
@@ -2731,6 +3410,22 @@ pub enum StateChangeValueView {
     },
 }
 
+impl StateChangeValueView {
+    pub fn account_id(&self) -> &AccountId {
+        match self {
+            Self::AccountUpdate { account_id, .. }
+            | Self::AccountDeletion { account_id }
+            | Self::AccessKeyUpdate { account_id, .. }
+            | Self::AccessKeyDeletion { account_id, .. }
+            | Self::GasKeyNonceUpdate { account_id, .. }
+            | Self::DataUpdate { account_id, .. }
+            | Self::DataDeletion { account_id, .. }
+            | Self::ContractCodeUpdate { account_id, .. }
+            | Self::ContractCodeDeletion { account_id } => account_id,
+        }
+    }
+}
+
 impl From<StateChangeValue> for StateChangeValueView {
     fn from(state_change: StateChangeValue) -> Self {
         match state_change {
@@ -2745,6 +3440,9 @@ impl From<StateChangeValue> for StateChangeValueView {
             }
             StateChangeValue::AccessKeyDeletion { account_id, public_key } => {
                 Self::AccessKeyDeletion { account_id, public_key }
+            }
+            StateChangeValue::GasKeyNonceUpdate { account_id, public_key, index, nonce } => {
+                Self::GasKeyNonceUpdate { account_id, public_key, index, nonce }
             }
             StateChangeValue::DataUpdate { account_id, key, value } => {
                 Self::DataUpdate { account_id, key, value }
@@ -2858,23 +3556,198 @@ impl CongestionInfoView {
 #[cfg(test)]
 #[cfg(not(feature = "nightly"))]
 mod tests {
-    use super::{ExecutionMetadataView, FinalExecutionOutcomeViewEnum};
+    use super::{
+        ChunkHeaderView, ChunkTransactionView, EccTransactionView, ExecutionMetadataView,
+        FinalExecutionOutcomeViewEnum, QueryRequest, ReceiptView, StateInitView,
+        TransactionEnvelopeView,
+    };
+    use crate::action::{Action, TransferAction};
     use crate::profile_data_v2::ProfileDataV2;
     use crate::profile_data_v3::ProfileDataV3;
-    use crate::transaction::ExecutionMetadata;
+    use crate::receipt::{
+        ActionReceipt, ActionReceiptV2, ActionReceiptV3, AuthorizationContext,
+        CreationProtocolVersion, Receipt, ReceiptEnum, ReceiptV0,
+    };
+    use crate::sharding::{ShardChunkHeader, ShardChunkHeaderV3};
+    use crate::transaction::{
+        ECC_ESCAPE_BYTE, EccTransaction, ExecutionMetadata, SignedTransaction, TransactionEnvelope,
+    };
+    use crate::trie_split::TrieSplit;
+    use crate::universal_state_init::RawStateInit;
+    use crate::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, ProtocolFeature};
     use crate::views::GlobalContractIdentifierView;
     use assert_matches::assert_matches;
+    use borsh::BorshDeserialize;
+    use near_crypto::{InMemorySigner, KeyType, PublicKey};
     use near_primitives_core::hash::CryptoHash;
+    use near_primitives_core::serialize::to_base64;
+    use near_primitives_core::types::Balance;
     use serde_json::json;
+    use std::collections::BTreeMap;
+
+    /// Each `state_init` form's JSON round-trips, and an unset one is left out.
+    #[test]
+    fn test_call_function_state_init_json() {
+        let call = |state_init| QueryRequest::CallFunction {
+            account_id: "alice.near".parse().unwrap(),
+            method_name: "get".to_owned(),
+            args: vec![].into(),
+            state_init,
+        };
+        // cspell:ignore AQID
+        let cases = [
+            (call(None), None),
+            (
+                call(Some(StateInitView::Universal(RawStateInit(vec![1, 2, 3])))),
+                Some(json!({"universal": "AQID"})),
+            ),
+            (
+                call(Some(StateInitView::Deterministic {
+                    code: GlobalContractIdentifierView::AccountId("code.near".parse().unwrap()),
+                    data: BTreeMap::from([(b"k".to_vec(), b"v".to_vec())]),
+                })),
+                Some(
+                    json!({"deterministic": {"code": {"account_id": "code.near"}, "data": {"aw==": "dg=="}}}),
+                ),
+            ),
+        ];
+        for (request, state_init) in cases {
+            let value = serde_json::to_value(&request).unwrap();
+            assert_eq!(value.get("state_init"), state_init.as_ref());
+            assert_eq!(serde_json::from_value::<QueryRequest>(value).unwrap(), request);
+        }
+    }
+
+    fn signed_transaction_view() -> TransactionEnvelopeView {
+        let signer = InMemorySigner::test_signer(&"alice.near".parse().unwrap());
+        let signed_tx = SignedTransaction::send_money(
+            1,
+            "alice.near".parse().unwrap(),
+            "bob.near".parse().unwrap(),
+            &signer,
+            Balance::from_yoctonear(1),
+            CryptoHash::default(),
+        );
+        TransactionEnvelopeView::Signed(signed_tx.into())
+    }
+
+    fn external_call_view() -> TransactionEnvelopeView {
+        let ecc = EccTransaction::new("wallet.near".parse().unwrap(), vec![1, 2, 3]);
+        TransactionEnvelopeView::Unsigned(EccTransactionView::new(
+            ecc,
+            CryptoHash::hash_bytes(b"id"),
+        ))
+    }
+
+    /// Both kinds round-trip in JSON, and a signed transaction keeps its fields beside `kind`.
+    #[test]
+    fn test_transaction_envelope_view_json_roundtrip() {
+        let signed_view = signed_transaction_view();
+        let ecc_view = external_call_view();
+        assert_matches!(signed_view, TransactionEnvelopeView::Signed(_));
+        assert_matches!(ecc_view, TransactionEnvelopeView::Unsigned(_));
+
+        for view in [signed_view.clone(), ecc_view.clone()] {
+            let json = serde_json::to_value(&view).unwrap();
+            assert_eq!(serde_json::from_value::<TransactionEnvelopeView>(json).unwrap(), view);
+        }
+        let signed_json = serde_json::to_value(&signed_view).unwrap();
+        assert_eq!(signed_json["kind"], "signed");
+        assert_eq!(signed_json["signer_id"], "alice.near");
+        let ecc_json = serde_json::to_value(&ecc_view).unwrap();
+        assert_eq!(ecc_json["kind"], "external_call");
+        assert_eq!(ecc_json["transaction_id"], json!(ecc_view.id()));
+        assert_eq!(ecc_json["state_init"], serde_json::Value::Null);
+    }
+
+    /// The view of a copy that carries a state init shows it, under the unique id of the copy
+    /// without it.
+    #[test]
+    fn test_external_call_view_with_state_init() {
+        let without = EccTransaction::new("wallet.near".parse().unwrap(), vec![1, 2, 3]);
+        let with = EccTransaction::new_with_state_init(
+            without.contract_id().clone(),
+            without.payload().to_vec(),
+            Some(RawStateInit(vec![4, 5, 6])),
+        );
+        let view = ChunkTransactionView::new(TransactionEnvelope::from(with), Some(1));
+        let without_view = ChunkTransactionView::new(TransactionEnvelope::from(without), Some(1));
+        assert_eq!(view.id(), without_view.id());
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["state_init"], json!(to_base64(&[4, 5, 6])));
+        assert_eq!(serde_json::from_value::<ChunkTransactionView>(json).unwrap(), view);
+    }
+
+    /// An external call in a chunk no canonical block includes has no unique id, `null` in JSON.
+    #[test]
+    fn test_chunk_transaction_view_without_unique_id() {
+        let ecc = EccTransaction::new("wallet.near".parse().unwrap(), vec![1, 2, 3]);
+        let view = ChunkTransactionView::new(TransactionEnvelope::from(ecc), None);
+        assert_eq!(view.id(), None);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["kind"], "external_call");
+        assert_eq!(json["transaction_id"], serde_json::Value::Null);
+        assert_eq!(serde_json::from_value::<ChunkTransactionView>(json).unwrap(), view);
+    }
+
+    /// JSON written before transaction views carried `kind` decodes as a signed transaction.
+    #[test]
+    fn test_transaction_envelope_view_json_without_kind() {
+        let signed_view = signed_transaction_view();
+        let mut json = serde_json::to_value(&signed_view).unwrap();
+        json.as_object_mut().unwrap().remove("kind");
+        assert_eq!(serde_json::from_value::<TransactionEnvelopeView>(json).unwrap(), signed_view);
+    }
+
+    /// A signed transaction's view keeps the borsh bytes of its `SignedTransactionView`, and an
+    /// external call's view, which starts with the escape byte, round-trips.
+    #[test]
+    fn test_transaction_envelope_view_borsh() {
+        let signed_view = signed_transaction_view();
+        let TransactionEnvelopeView::Signed(signed_tx_view) = &signed_view else { unreachable!() };
+        let signed_bytes = borsh::to_vec(&signed_view).unwrap();
+        assert_eq!(signed_bytes, borsh::to_vec(signed_tx_view).unwrap());
+
+        let ecc_view = external_call_view();
+        let ecc_bytes = borsh::to_vec(&ecc_view).unwrap();
+        assert_eq!(ecc_bytes[0], ECC_ESCAPE_BYTE);
+
+        for (view, bytes) in [(signed_view, signed_bytes), (ecc_view, ecc_bytes)] {
+            assert_eq!(TransactionEnvelopeView::try_from_slice(&bytes).unwrap(), view);
+        }
+    }
+
+    #[test]
+    fn test_chunk_header_proposed_split_json_roundtrip() {
+        let mut view: ChunkHeaderView = ShardChunkHeader::V3(ShardChunkHeaderV3::new_dummy(
+            1,
+            0.into(),
+            CryptoHash::default(),
+            MIN_SUPPORTED_PROTOCOL_VERSION,
+        ))
+        .into();
+        // Missing, present-null and present-value distinguish header versions.
+        for proposed_split in [None, Some(None), Some(Some(TrieSplit::dummy()))] {
+            view.proposed_split = proposed_split.clone();
+            let json = serde_json::to_value(&view).unwrap();
+            assert_eq!(json.get("proposed_split").is_some(), proposed_split.is_some());
+            let decoded: ChunkHeaderView = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(decoded.proposed_split, proposed_split);
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), json);
+            // Version selection affects the recomputed chunk hash.
+            let expected_header: ShardChunkHeader = view.clone().into();
+            let decoded_header: ShardChunkHeader = decoded.into();
+            assert_eq!(decoded_header.chunk_hash(), expected_header.chunk_hash());
+        }
+    }
 
     /// The JSON representation used in RPC responses must not remove or rename
     /// fields, only adding fields is allowed or we risk breaking clients.
     #[test]
     fn test_runtime_config_view() {
         use near_parameters::{RuntimeConfig, RuntimeConfigStore, RuntimeConfigView};
-        use near_primitives_core::version::PROTOCOL_VERSION;
 
-        let config_store = RuntimeConfigStore::new(None);
+        let config_store = RuntimeConfigStore::new();
         let config = config_store.get_config(PROTOCOL_VERSION);
         let view = RuntimeConfigView::from(RuntimeConfig::clone(config));
         insta::assert_json_snapshot!(&view, { ".wasm_config.vm_kind" => "<REDACTED>"});
@@ -2902,6 +3775,184 @@ mod tests {
         let metadata = ExecutionMetadata::V3(ProfileDataV3::test().into());
         let view = ExecutionMetadataView::from(metadata);
         insta::assert_json_snapshot!(view);
+    }
+
+    /// `ExecutionMetadataView` with V4 metadata exposes both the gas profile
+    /// (same layout as V3) and the per-action contract list.
+    #[test]
+    fn test_exec_metadata_v4_view() {
+        use crate::transaction::ExecutionMetadataV4;
+        use near_primitives_core::account::AccountContract;
+        let metadata = ExecutionMetadata::V4(Box::new(ExecutionMetadataV4 {
+            profile: ProfileDataV3::test(),
+            // Receipt with two actions: a Transfer (no contract) followed by
+            // a FunctionCall against a local contract.
+            contracts: vec![AccountContract::None, AccountContract::Local(CryptoHash([7u8; 32]))],
+        }));
+        let view = ExecutionMetadataView::from(metadata);
+        insta::assert_json_snapshot!(view);
+    }
+
+    /// A receipt goes through its JSON view and back with the same bytes.
+    fn assert_receipt_view_round_trip(receipt: Receipt) -> serde_json::Value {
+        let json = serde_json::to_value(ReceiptView::from(receipt.clone())).unwrap();
+        let view: ReceiptView = serde_json::from_value(json.clone()).unwrap();
+        let round_trip = Receipt::try_from(view).unwrap();
+        assert_eq!(borsh::to_vec(&round_trip).unwrap(), borsh::to_vec(&receipt).unwrap());
+        json
+    }
+
+    fn action_receipt_with(receipt: ReceiptEnum) -> Receipt {
+        Receipt::V0(ReceiptV0 {
+            predecessor_id: "contract.near".parse().unwrap(),
+            receiver_id: "callee.near".parse().unwrap(),
+            receipt_id: CryptoHash::hash_bytes(b"receipt"),
+            receipt,
+        })
+    }
+
+    /// The receipts of an external call's chain use tags 7 and 8, and their view names the
+    /// external call as what authorized them and the version they were created at.
+    #[test]
+    fn test_external_call_receipt_view_round_trip() {
+        let creation_protocol_version = CreationProtocolVersion(PROTOCOL_VERSION - 1);
+        let action_receipt = ActionReceiptV3 {
+            signer_id: "contract.near".parse().unwrap(),
+            refund_to: None,
+            authorization_context: AuthorizationContext::ExternalContractCall,
+            gas_price: Balance::from_yoctonear(100),
+            creation_protocol_version,
+            output_data_receivers: vec![],
+            input_data_ids: vec![],
+            actions: vec![Action::Transfer(TransferAction { deposit: Balance::from_near(1) })],
+        };
+        let action = ReceiptEnum::ActionV3(action_receipt.clone());
+        let promise_yield = ReceiptEnum::PromiseYieldV3(action_receipt);
+        assert_eq!(borsh::to_vec(&action).unwrap()[0], 7);
+        assert_eq!(borsh::to_vec(&promise_yield).unwrap()[0], 8);
+
+        for receipt in [action, promise_yield] {
+            let mut json = assert_receipt_view_round_trip(action_receipt_with(receipt));
+            let view = &mut json["receipt"]["Action"];
+            assert_eq!(view["authorization_context"], json!("ExternalContractCall"));
+            assert_eq!(view["creation_protocol_version"], json!(PROTOCOL_VERSION - 1));
+            assert!(view.get("signer_public_key").is_none());
+
+            // A view of an external call's receipt without the creation version does not convert.
+            view.as_object_mut().unwrap().remove("creation_protocol_version");
+            let view: ReceiptView = serde_json::from_value(json).unwrap();
+            assert!(Receipt::try_from(view).is_err());
+        }
+    }
+
+    /// The V3 receipts of a signed transaction stay V3 through the view, which shows the version
+    /// they were created at.
+    #[test]
+    fn test_signed_v3_receipt_view_round_trip() {
+        let signer_public_key = PublicKey::empty(KeyType::ED25519);
+        let refund_tos = [None, Some("refund.near".parse().unwrap())];
+        for refund_to in refund_tos {
+            let action_receipt = ActionReceiptV3 {
+                signer_id: "signer.near".parse().unwrap(),
+                refund_to,
+                authorization_context: AuthorizationContext::AccessKey(signer_public_key.clone()),
+                gas_price: Balance::from_yoctonear(100),
+                creation_protocol_version: CreationProtocolVersion(PROTOCOL_VERSION - 1),
+                output_data_receivers: vec![],
+                input_data_ids: vec![],
+                actions: vec![],
+            };
+            let action = ReceiptEnum::ActionV3(action_receipt.clone());
+            let promise_yield = ReceiptEnum::PromiseYieldV3(action_receipt);
+            for receipt in [action, promise_yield] {
+                let json = assert_receipt_view_round_trip(action_receipt_with(receipt));
+                let view = &json["receipt"]["Action"];
+                assert_eq!(view["signer_public_key"], json!(signer_public_key));
+                assert_eq!(view["creation_protocol_version"], json!(PROTOCOL_VERSION - 1));
+            }
+        }
+    }
+
+    /// The V1 and V2 receipts of a signed transaction keep their version through the view, which
+    /// shows the key that signed it as `signer_public_key`. The view has none of the fields that
+    /// only an `ActionReceiptV3` has.
+    #[test]
+    fn test_signed_receipt_view_round_trip() {
+        let signer_public_key = PublicKey::empty(KeyType::ED25519);
+        let v1 = ReceiptEnum::Action(ActionReceipt {
+            signer_id: "signer.near".parse().unwrap(),
+            signer_public_key: signer_public_key.clone(),
+            gas_price: Balance::from_yoctonear(100),
+            output_data_receivers: vec![],
+            input_data_ids: vec![],
+            actions: vec![],
+        });
+        let v2 = ReceiptEnum::ActionV2(ActionReceiptV2 {
+            signer_id: "signer.near".parse().unwrap(),
+            refund_to: Some("refund.near".parse().unwrap()),
+            signer_public_key: signer_public_key.clone(),
+            gas_price: Balance::from_yoctonear(100),
+            output_data_receivers: vec![],
+            input_data_ids: vec![],
+            actions: vec![],
+        });
+        for receipt in [v1, v2] {
+            let json = assert_receipt_view_round_trip(action_receipt_with(receipt));
+            let view = &json["receipt"]["Action"];
+            assert_eq!(view["signer_public_key"], json!(signer_public_key));
+            assert!(view.get("authorization_context").is_none());
+            assert!(view.get("creation_protocol_version").is_none());
+        }
+    }
+
+    /// A receipt view whose signer key disagrees with its authorization context does not convert.
+    #[test]
+    fn test_receipt_view_with_contradicting_key_is_refused() {
+        let signer_public_key = PublicKey::empty(KeyType::ED25519);
+        let other_public_key = PublicKey::from_seed(KeyType::ED25519, "other");
+        let receipt = action_receipt_with(ReceiptEnum::ActionV3(ActionReceiptV3 {
+            signer_id: "signer.near".parse().unwrap(),
+            refund_to: None,
+            authorization_context: AuthorizationContext::AccessKey(signer_public_key),
+            gas_price: Balance::from_yoctonear(100),
+            creation_protocol_version: CreationProtocolVersion(PROTOCOL_VERSION),
+            output_data_receivers: vec![],
+            input_data_ids: vec![],
+            actions: vec![],
+        }));
+        let json = assert_receipt_view_round_trip(receipt);
+        let contradicting_contexts =
+            [json!("ExternalContractCall"), json!({"AccessKey": other_public_key})];
+        for authorization_context in contradicting_contexts {
+            let mut json = json.clone();
+            json["receipt"]["Action"]["authorization_context"] = authorization_context;
+            let view: ReceiptView = serde_json::from_value(json).unwrap();
+            assert!(Receipt::try_from(view).is_err());
+        }
+    }
+
+    /// The view of an action receipt has both `authorization_context` and
+    /// `creation_protocol_version`, the fields of an `ActionReceiptV3`, or neither.
+    #[test]
+    fn test_receipt_view_with_one_v3_field_is_refused() {
+        let signer_public_key = PublicKey::empty(KeyType::ED25519);
+        let receipt = action_receipt_with(ReceiptEnum::ActionV3(ActionReceiptV3 {
+            signer_id: "signer.near".parse().unwrap(),
+            refund_to: None,
+            authorization_context: AuthorizationContext::AccessKey(signer_public_key),
+            gas_price: Balance::from_yoctonear(100),
+            creation_protocol_version: CreationProtocolVersion(PROTOCOL_VERSION),
+            output_data_receivers: vec![],
+            input_data_ids: vec![],
+            actions: vec![],
+        }));
+        let json = assert_receipt_view_round_trip(receipt);
+        for field in ["authorization_context", "creation_protocol_version"] {
+            let mut json = json.clone();
+            json["receipt"]["Action"].as_object_mut().unwrap().remove(field);
+            let view: ReceiptView = serde_json::from_value(json).unwrap();
+            assert!(Receipt::try_from(view).is_err());
+        }
     }
 
     #[test]
@@ -2983,5 +4034,94 @@ mod tests {
         json: serde_json::Value,
     ) -> GlobalContractIdentifierView {
         serde_json::from_value(json).unwrap()
+    }
+
+    /// A fixed block header in the JSON form the `block` RPC returns. The values are arbitrary;
+    /// `hash` is a placeholder, since the conversion to `BlockHeader` recomputes it.
+    fn golden_header_view(latest_protocol_version: u32) -> super::BlockHeaderView {
+        serde_json::from_value(serde_json::json!({
+            "height": 4,
+            "prev_height": 3,
+            "epoch_id": "11111111111111111111111111111111",
+            "next_epoch_id": "AuatKw3hiGmXed3uT2u4Die6ZRGZhEHn34kTyVpGnYLM",
+            "hash": "11111111111111111111111111111111",
+            "prev_hash": "BUcVEkMq3DcZzDGgeh1sb7FFuD86XYcXpEt25Cf34LuP",
+            "prev_state_root": "Bn786g4GdJJigSP4qRSaVCfeMotWVX88cV1LTZhD6o3z",
+            "block_body_hash": "4K3NiGuqYGqKPnYp6XeGd2kdN4P9veL6rYcWkLKWXZCu",
+            "chunk_receipts_root": "9ETNjrt6MkwTgSVMMbpukfxRshSD1avBUUa4R4NuqwHv",
+            "chunk_headers_root": "Fk7jeakmi8eruvv4L4ToKs7MV1YG64ETZtASQYjGBWK1",
+            "chunk_tx_root": "7tkzFg8RHBmMw1ncRJZCCZAizgq4rwCftTKYLce8RU8t",
+            "outcome_root": "7tkzFg8RHBmMw1ncRJZCCZAizgq4rwCftTKYLce8RU8t",
+            "chunks_included": 1,
+            "challenges_root": "11111111111111111111111111111111",
+            "timestamp": 1642022757141096960u64,
+            "timestamp_nanosec": "1642022757141096960",
+            "random_value": "GxYrjCxQtfG2K7hX6w4aPs3usTskzfCkbVc2icSQMF7h",
+            "validator_proposals": [],
+            "chunk_mask": [true],
+            "gas_price": "1000000000",
+            "block_ordinal": 4,
+            "total_supply": "3000000000000000000000000000000000",
+            "challenges_result": [],
+            "last_final_block": "GTudmqKJQjEVCrdi31vcHqXoEpvEScmZ9BhBf3gPJ4pp",
+            "last_ds_final_block": "BUcVEkMq3DcZzDGgeh1sb7FFuD86XYcXpEt25Cf34LuP",
+            "next_bp_hash": "236RGxQc2xSqukyiBkixtZSqKu679ZxeS6vP8zzAL9vW",
+            "block_merkle_root": "Gf3uWgULzc5WDuaAq4feehh7M1TFRFxTWVv2xH6AsnpA",
+            "epoch_sync_data_hash": "4JTQn5LGcxdx4xstsAXgXHcP3oHKatzdzHBw6atBDSWV",
+            "approvals": [
+                "ed25519:5Jdeg8rk5hAbcooyxXQSTcxBgUK39Z8Qtfkhqmpi26biU26md5wBiFvkAEGXrMyn3sgq3cTMG8Lr3HD7RxWPjkPh",
+                "ed25519:4vqTaN6bucu6ALsb1m15e8HWGGxLQeKJhWrcU8zPRrzfkZbakaSzW8rfas2ZG89rFKheZUyrnZRKooRny6YKFyKi"
+            ],
+            "signature": "ed25519:5mGi9dyuyt7TnSpPFjbEWSJThDdiEV9NNQB11knXvRbxSv8XfBT5tdVVFypeqpZjeB3fD7qgJpWhTj3KvdGbcXdu",
+            "latest_protocol_version": latest_protocol_version,
+            "chunk_endorsements": [[]],
+            "shard_split": null,
+            "prev_last_certified_block_epoch_id": "AuatKw3hiGmXed3uT2u4Die6ZRGZhEHn34kTyVpGnYLM",
+            "spice_chunk_endorsement_stats": [{"produced": 1, "expected": 1}],
+            "chunk_execution_root": "Fk7jeakmi8eruvv4L4ToKs7MV1YG64ETZtASQYjGBWK1"
+        }))
+        .unwrap()
+    }
+
+    fn block_hash(view: &super::BlockHeaderView) -> String {
+        crate::block_header::BlockHeader::from(view.clone()).hash().to_string()
+    }
+
+    #[test]
+    fn test_block_header_view_golden_hashes_v6() {
+        // A protocol version before SPICE, so the view becomes a V6 header. It is fixed because
+        // the protocol version is part of the hash.
+        const PRE_SPICE_PROTOCOL_VERSION: u32 = 85;
+        assert!(!ProtocolFeature::Spice.enabled(PRE_SPICE_PROTOCOL_VERSION));
+        let mut view = golden_header_view(PRE_SPICE_PROTOCOL_VERSION);
+        assert_eq!(block_hash(&view), "FBcx8PKXWQtSKfmJQvH6be2tNf8PRHbYUNYFX9XoxUGa");
+
+        view.block_body_hash =
+            Some("4rMxTeTF9LehPbzB2xhVa4xWVtbyjRfvL7qsxc8sL7WP".parse().unwrap());
+        assert_eq!(block_hash(&view), "FAn344x1fj21imw7vVvV4iD9MVpLc6Hiu1yBPsmbmAEn");
+
+        view.epoch_sync_data_hash = None;
+        assert_eq!(block_hash(&view), "DD2m1gUMpqwmvMAYx4Ksz46X36pwGJ1cRZKwKd7tFnD1");
+
+        view.approvals[1] = None;
+        assert_eq!(block_hash(&view), "385ho8UR9G3eEJvcCRRHr4JyNXRGyLPEX3qyWBx6NKc8");
+    }
+
+    #[test]
+    fn test_block_header_view_golden_hashes_v8() {
+        // The first SPICE protocol version, so the view becomes a V8 header. The protocol version
+        // is part of the hash: moving it changes these hashes.
+        let mut view = golden_header_view(ProtocolFeature::Spice.protocol_version());
+        assert_eq!(block_hash(&view), "997GVd13gtx1FURrxM8ao1AhSnBtB2encX4zkEdyk9az");
+
+        view.block_body_hash =
+            Some("4rMxTeTF9LehPbzB2xhVa4xWVtbyjRfvL7qsxc8sL7WP".parse().unwrap());
+        assert_eq!(block_hash(&view), "38JaXHLjT4XGTpuorr3TruXDMC7FWMEtkm2cfvkvNywB");
+
+        view.epoch_sync_data_hash = None;
+        assert_eq!(block_hash(&view), "88wkaYfAiZVuJ9gbFRkYwf5aCrmjZ5Xucar8bQYsfeLF");
+
+        view.approvals[1] = None;
+        assert_eq!(block_hash(&view), "GiW2PF8J5EnAEqeN4ccwRBhREXMScRyLVPEHCoGrydY1");
     }
 }

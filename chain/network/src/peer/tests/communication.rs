@@ -1,7 +1,8 @@
+use crate::config::PEERS_RESPONSE_MAX_PEERS;
 use crate::network_protocol::testonly as data;
 use crate::network_protocol::{
-    Handshake, HandshakeFailureReason, PartialEdgeInfo, PeerMessage, PeersRequest, PeersResponse,
-    T2MessageBody,
+    Encoding, Handshake, HandshakeFailureReason, PartialEdgeInfo, PeerMessage, PeersRequest,
+    PeersResponse, T2MessageBody,
 };
 use crate::peer::peer_actor::ClosingReason;
 use crate::peer::testonly::{PeerConfig, PeerHandle};
@@ -205,8 +206,66 @@ async fn test_request_update_nonce_rejects_invalid_nonce() -> anyhow::Result<()>
 }
 
 #[tokio::test]
+async fn test_oversized_peers_response_bans_without_adding_to_peer_store() -> anyhow::Result<()> {
+    init_test_logger();
+    let mut rng = make_rng(89028037453);
+    let mut clock = time::FakeClock::default();
+
+    let chain = Arc::new(data::Chain::make(&mut clock, &mut rng, 12));
+    let inbound_cfg = PeerConfig { chain: chain.clone(), network: chain.make_config(&mut rng) };
+    let outbound_cfg = PeerConfig { chain: chain.clone(), network: chain.make_config(&mut rng) };
+    let (outbound_stream, inbound_stream) =
+        tcp::Stream::loopback(inbound_cfg.id(), tcp::Tier::T2).await;
+    let actor_system = ActorSystem::new();
+    let mut inbound = PeerHandle::start_endpoint(
+        clock.clock(),
+        actor_system.clone(),
+        inbound_cfg,
+        inbound_stream,
+    );
+    let mut outbound =
+        PeerHandle::start_endpoint(clock.clock(), actor_system, outbound_cfg, outbound_stream);
+
+    outbound.complete_handshake().await;
+    inbound.complete_handshake().await;
+
+    let store_size_before = inbound.network_state.peer_store.len();
+
+    let fake_peers: Vec<_> =
+        (0..PEERS_RESPONSE_MAX_PEERS + 1).map(|_| data::make_peer_info(&mut rng)).collect();
+    let msg = PeerMessage::PeersResponse(PeersResponse { peers: fake_peers, direct_peers: vec![] });
+
+    let mut events = inbound.events.from_now();
+    outbound.send(msg).await;
+
+    events
+        .recv_until(|ev| match ev {
+            Event::ConnectionClosed(ev)
+                if ev.reason == ClosingReason::Ban(ReasonForBan::Abusive) =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+
+    assert_eq!(
+        inbound.network_state.peer_store.len(),
+        store_size_before,
+        "peer store should not be modified by an oversized PeersResponse"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 // Verifies that HandshakeFailures are served correctly.
 async fn test_handshake() {
+    for encoding in [Encoding::Proto, Encoding::Borsh] {
+        test_handshake_with_encoding(encoding).await;
+    }
+}
+
+async fn test_handshake_with_encoding(encoding: Encoding) {
     init_test_logger();
     let mut rng = make_rng(89028037453);
     let mut clock = time::FakeClock::default();
@@ -219,7 +278,7 @@ async fn test_handshake() {
     let inbound =
         PeerHandle::start_endpoint(clock.clock(), ActorSystem::new(), inbound_cfg, inbound_stream);
     let outbound_port = outbound_stream.local_addr.port();
-    let mut outbound = Stream::new(outbound_stream);
+    let mut outbound = Stream::new_with_encoding(outbound_stream, encoding);
 
     // Send too old PROTOCOL_VERSION, expect ProtocolVersionMismatch
     let mut handshake = Handshake {
@@ -266,6 +325,45 @@ async fn test_handshake() {
     // Send a correct Handshake, expect a matching Handshake response.
     handshake.sender_chain_info = chain.get_peer_chain_info();
     outbound.write(&PeerMessage::Tier2Handshake(handshake.clone())).await;
+    let resp = outbound.read().await.unwrap();
+    assert_matches!(resp, PeerMessage::Tier2Handshake(_));
+}
+
+#[tokio::test]
+async fn test_handshake_response() {
+    for encoding in [Encoding::Proto, Encoding::Borsh] {
+        test_handshake_response_with_encoding(encoding).await;
+    }
+}
+
+async fn test_handshake_response_with_encoding(encoding: Encoding) {
+    init_test_logger();
+    let mut rng = make_rng(89028037453);
+    let mut clock = time::FakeClock::default();
+
+    let chain = Arc::new(data::Chain::make(&mut clock, &mut rng, 12));
+    let inbound_cfg = PeerConfig { network: chain.make_config(&mut rng), chain: chain.clone() };
+    let outbound_cfg = PeerConfig { network: chain.make_config(&mut rng), chain: chain.clone() };
+    let (outbound_stream, inbound_stream) =
+        tcp::Stream::loopback(inbound_cfg.id(), tcp::Tier::T2).await;
+    let inbound =
+        PeerHandle::start_endpoint(clock.clock(), ActorSystem::new(), inbound_cfg, inbound_stream);
+    let outbound_port = outbound_stream.local_addr.port();
+    let mut outbound = Stream::new_with_encoding(outbound_stream, encoding);
+
+    let handshake = Handshake {
+        protocol_version: PROTOCOL_VERSION,
+        oldest_supported_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        sender_peer_id: outbound_cfg.id(),
+        target_peer_id: inbound.cfg.id(),
+        sender_listen_port: Some(outbound_port),
+        sender_chain_info: chain.get_peer_chain_info(),
+        partial_edge_info: outbound_cfg
+            .partial_edge_info(&inbound.cfg.id(), Edge::create_fresh_nonce(&clock.clock())),
+        owned_account: None,
+    };
+    outbound.write(&PeerMessage::Tier2Handshake(handshake)).await;
+    // The inbound side responds with a handshake in the negotiated encoding.
     let resp = outbound.read().await.unwrap();
     assert_matches!(resp, PeerMessage::Tier2Handshake(_));
 }

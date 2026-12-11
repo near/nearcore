@@ -1,14 +1,14 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
-use crate::setup::env::TestLoopEnv;
 use crate::utils::validators::get_epoch_all_validators;
+use assert_matches::assert_matches;
 use itertools::Itertools;
 use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
 use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::shard_layout::ShardLayout;
-use near_primitives::types::{AccountId, Balance};
+use near_primitives::types::{AccountId, Balance, ValidatorKickoutReason};
 
 const NUM_ACCOUNTS: usize = 8;
 const NUM_PRODUCER_ACCOUNTS: usize = 6;
@@ -82,6 +82,7 @@ fn run_test_chunk_validator_kickout(accounts: Vec<AccountId>, test_case: TestCas
         .genesis(genesis)
         .epoch_config_store(epoch_config_store)
         .clients(clients)
+        .delay_warmup()
         .build();
 
     let env = match &test_case {
@@ -96,11 +97,11 @@ fn run_test_chunk_validator_kickout(accounts: Vec<AccountId>, test_case: TestCas
             env.drop(DropCondition::EndorsementsFrom(account_id.clone()))
         }
     };
-    let TestLoopEnv { mut test_loop, node_datas, shared_state } = env.warmup();
+    let mut env = env.warmup();
 
     // Run chain until our targeted chunk validator is (not) kicked out.
-    let client_handle = node_datas[0].client_sender.actor_handle();
-    let initial_validators = get_epoch_all_validators(&test_loop.data.get(&client_handle).client);
+    let client_handle = env.node_datas[0].client_sender.actor_handle();
+    let initial_validators = get_epoch_all_validators(env.node(0).client());
     assert_eq!(initial_validators.len(), NUM_ACCOUNTS);
     assert!(initial_validators.contains(&test_case.selected_account().to_string()));
     let success_condition = |test_loop_data: &mut TestLoopData| -> bool {
@@ -138,19 +139,26 @@ fn run_test_chunk_validator_kickout(accounts: Vec<AccountId>, test_case: TestCas
         }
     };
 
-    test_loop.run_until(
+    env.test_loop.run_until(
         success_condition,
         // Timeout at producing 5 epochs, approximately.
         Duration::seconds((5 * epoch_length) as i64),
     );
 
-    TestLoopEnv { test_loop, node_datas, shared_state }
-        .shutdown_and_drain_remaining_events(Duration::seconds(20));
+    if let Some(account_id) = &account_to_kickout {
+        let client = env.node(0).client();
+        let epoch_id = client.chain.head().unwrap().epoch_id;
+        let epoch_info = client.epoch_manager.get_epoch_info(&epoch_id).unwrap();
+        assert_matches!(
+            epoch_info.validator_kickout().get(*account_id),
+            Some(ValidatorKickoutReason::NotEnoughChunkEndorsements { .. })
+        );
+    }
 }
 
 /// Checks that chunk validator with low endorsement stats is kicked out when the chunks it would validate are all dropped.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// Spice doesn't count dropped chunks as expected endorsements.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunk_validator_kicked_out_when_chunks_dropped() {
     let accounts = create_accounts();
@@ -168,8 +176,6 @@ fn slow_test_block_producer_not_kicked_out_when_chunks_dropped() {
 
 /// Checks that chunk validator with low endorsement stats is kicked out when the endorsements it generates are all dropped.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunk_validator_kicked_out_when_endorsements_dropped() {
     let accounts = create_accounts();
     let test_case = TestCase::DropEndorsementsFrom(accounts[NUM_PRODUCER_ACCOUNTS + 1].clone());

@@ -9,36 +9,41 @@ use near_client_primitives::types::{
     GetBlock, GetBlockError, GetChunkError, GetExecutionOutcomeError, GetReceiptError, Query,
     QueryError, Status,
 };
-use near_crypto::{PublicKey, SecretKey};
+use near_crypto::{PublicKey, PublicKeyHandle, SecretKey};
 use near_indexer::{Indexer, StreamerMessage};
+use near_primitives::action::{TransferToGasKeyAction, WithdrawFromGasKeyAction};
 use near_primitives::hash::CryptoHash;
-use near_primitives::receipt::{Receipt, ReceiptEnum};
+use near_primitives::receipt::{Receipt, VersionedReceiptEnum};
 use near_primitives::transaction::{
-    Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction,
-    SignedTransaction, StakeAction, Transaction,
+    Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction, NonceMode,
+    SignedTransaction, StakeAction, Transaction, TransactionNonce, TransactionV1,
 };
 use near_primitives::types::{
     AccountId, Balance, BlockHeight, BlockReference, Finality, TransactionOrReceiptId,
 };
 use near_primitives::views::{
     ExecutionOutcomeWithIdView, ExecutionStatusView, QueryRequest, QueryResponseKind,
+    SignedTransactionView,
 };
 use near_primitives_core::account::id::AccountType;
 use near_primitives_core::account::{AccessKey, AccessKeyPermission};
-use near_primitives_core::types::{Nonce, ShardId};
-use nearcore::NearNode;
+use near_primitives_core::types::{Nonce, NonceIndex, ShardId};
+use nearcore::{NearConfig, NearNode};
 use parking_lot::{Mutex, RwLock};
-use rocksdb::DB;
+use rocksdb::{DB, IteratorMode};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use strum::IntoEnumIterator;
 use tokio::sync::mpsc;
+use tokio::task::JoinError;
+use tokio_util::sync::CancellationToken;
 
 mod chain_tracker;
 pub mod cli;
+mod cloud_archive;
 pub mod genesis;
 pub mod key_mapping;
 mod key_util;
@@ -46,6 +51,7 @@ mod metrics;
 mod offline;
 mod online;
 pub mod secret;
+mod shutdown;
 
 pub use cli::MirrorCommand;
 use near_async::messaging::CanSendAsync;
@@ -77,6 +83,46 @@ impl DBCol {
 }
 
 // TODO: maybe move these type defs to `mod types` or something
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, BorshSerialize, BorshDeserialize)]
+enum NonceKind {
+    AccessKey,
+    GasKey(NonceIndex),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, BorshSerialize, BorshDeserialize)]
+struct NonceLookupKey {
+    account_id: AccountId,
+    public_key: PublicKey,
+    kind: NonceKind,
+}
+
+impl NonceLookupKey {
+    fn from_tx(tx: &Transaction) -> Self {
+        let kind = match tx.nonce().nonce_index() {
+            Some(i) => NonceKind::GasKey(i),
+            None => NonceKind::AccessKey,
+        };
+        NonceLookupKey {
+            account_id: tx.signer_id().clone(),
+            public_key: tx.public_key().clone(),
+            kind,
+        }
+    }
+
+    fn from_tx_view(tx: &SignedTransactionView) -> Self {
+        let kind = match tx.nonce_index {
+            Some(i) => NonceKind::GasKey(i),
+            None => NonceKind::AccessKey,
+        };
+        NonceLookupKey { account_id: tx.signer_id.clone(), public_key: tx.public_key.clone(), kind }
+    }
+
+    /// Returns bytes that serve as the key for this NonceLookupKey in the Nonces column.
+    fn db_key(&self) -> Vec<u8> {
+        borsh::to_vec(self).unwrap()
+    }
+}
 
 // we want a reference to transactions in .queued_blocks that need to have nonces
 // set later. To avoid having the struct be self referential we keep this struct
@@ -115,11 +161,6 @@ enum NonceUpdater {
     ChainObjectId(CryptoHash),
 }
 
-// returns bytes that serve as the key corresponding to this pair in the Nonces column
-fn nonce_col_key(account_id: &AccountId, public_key: &PublicKey) -> Vec<u8> {
-    borsh::to_vec(&(account_id.clone(), public_key.clone())).unwrap()
-}
-
 // this serves a similar purpose to `LatestTargetNonce`. The difference is
 // that this one keeps track of what's in memory. So for example if the last
 // height we sent transactions for was 10, and we have a set of transactions
@@ -147,30 +188,35 @@ struct LatestTargetNonce {
     pending_outcomes: HashSet<CryptoHash>,
 }
 
+impl LatestTargetNonce {
+    // keeps any stored pending outcomes for the resumed indexer to resolve
+    fn from_stored_and_queried(stored: Option<Self>, nonce: Option<Nonce>) -> Self {
+        match stored {
+            Some(t) => {
+                Self { nonce: std::cmp::max(t.nonce, nonce), pending_outcomes: t.pending_outcomes }
+            }
+            None => Self { nonce, pending_outcomes: HashSet::new() },
+        }
+    }
+}
+
 // TODO: move DB related stuff to its own file and add a way to
 // keep track of updates in memory and write them all in one transaction
-fn read_target_nonce(
-    db: &DB,
-    account_id: &AccountId,
-    public_key: &PublicKey,
-) -> anyhow::Result<Option<LatestTargetNonce>> {
-    let db_key = nonce_col_key(account_id, public_key);
+fn read_target_nonce(db: &DB, key: &NonceLookupKey) -> anyhow::Result<Option<LatestTargetNonce>> {
     Ok(db
-        .get_cf(db.cf_handle(DBCol::Nonces.name()).unwrap(), &db_key)?
+        .get_cf(db.cf_handle(DBCol::Nonces.name()).unwrap(), &key.db_key())?
         .map(|v| LatestTargetNonce::try_from_slice(&v).unwrap()))
 }
 
 fn put_target_nonce(
     db: &DB,
-    account_id: &AccountId,
-    public_key: &PublicKey,
+    key: &NonceLookupKey,
     nonce: &LatestTargetNonce,
 ) -> anyhow::Result<()> {
-    tracing::trace!(target: "mirror", ?nonce, %account_id, ?public_key, "storing nonce in DB for account and public key");
-    let db_key = nonce_col_key(account_id, public_key);
+    tracing::trace!(target: "mirror", ?nonce, ?key, "storing nonce in DB");
     db.put_cf(
         db.cf_handle(DBCol::Nonces.name()).unwrap(),
-        &db_key,
+        &key.db_key(),
         &borsh::to_vec(&nonce).unwrap(),
     )?;
     Ok(())
@@ -186,7 +232,7 @@ fn put_target_nonce(
 fn read_pending_outcome(
     db: &DB,
     id: &CryptoHash,
-) -> anyhow::Result<Option<HashSet<(AccountId, PublicKey)>>> {
+) -> anyhow::Result<Option<HashSet<NonceLookupKey>>> {
     Ok(db
         .get_cf(
             db.cf_handle(DBCol::AccessKeyOutcomes.name()).unwrap(),
@@ -198,13 +244,13 @@ fn read_pending_outcome(
 fn put_pending_outcome(
     db: &DB,
     id: CryptoHash,
-    access_keys: HashSet<(AccountId, PublicKey)>,
+    nonce_keys: HashSet<NonceLookupKey>,
 ) -> anyhow::Result<()> {
-    tracing::trace!(target: "mirror", ?access_keys, ?id, "storing access key outcomes in DB");
+    tracing::trace!(target: "mirror", ?nonce_keys, ?id, "storing access key outcomes in DB");
     Ok(db.put_cf(
         db.cf_handle(DBCol::AccessKeyOutcomes.name()).unwrap(),
         &borsh::to_vec(&id).unwrap(),
-        &borsh::to_vec(&access_keys).unwrap(),
+        &borsh::to_vec(&nonce_keys).unwrap(),
     )?)
 }
 
@@ -214,6 +260,35 @@ fn delete_pending_outcome(db: &DB, id: &CryptoHash) -> anyhow::Result<()> {
         db.cf_handle(DBCol::AccessKeyOutcomes.name()).unwrap(),
         &borsh::to_vec(&id).unwrap(),
     )?)
+}
+
+// Drops stored pending outcomes that already finished on the target chain but whose nonce update a
+// previous run never applied. on_target_block() deletes an outcome's AccessKeyOutcomes entry before
+// its caller fetches the new nonce and calls try_set_nonces(), so a run that exits in between (e.g.
+// the shutdown drain sees the last tx observed while that nonce is still being fetched) leaves the
+// key waiting on an outcome that nothing will report again, and every tx signed with it is skipped.
+// Clearing the nonce makes store_target_nonce() query it from the target chain instead.
+fn clear_finished_pending_outcomes(db: &DB) -> anyhow::Result<()> {
+    let cf = db.cf_handle(DBCol::Nonces.name()).unwrap();
+    let mut updates = Vec::new();
+    for item in db.iterator_cf(cf, IteratorMode::Start) {
+        let (key, value) = item?;
+        let stored = LatestTargetNonce::try_from_slice(&value)?;
+        let mut pending_outcomes = HashSet::new();
+        for id in &stored.pending_outcomes {
+            if read_pending_outcome(db, id)?.is_some() {
+                pending_outcomes.insert(*id);
+            }
+        }
+        if pending_outcomes.len() != stored.pending_outcomes.len() {
+            updates.push((key, LatestTargetNonce { nonce: None, pending_outcomes }));
+        }
+    }
+    for (key, nonce) in updates {
+        tracing::debug!(target: "mirror", ?nonce, "cleared finished pending outcomes");
+        db.put_cf(cf, &key, &borsh::to_vec(&nonce).unwrap())?;
+    }
+    Ok(())
 }
 
 fn set_last_source_height(db: &DB, height: BlockHeight) -> anyhow::Result<()> {
@@ -253,6 +328,10 @@ struct SourceBlock {
 enum ChainError {
     #[error("unknown")]
     Unknown,
+    /// The source store holds no state by design (the `--source-cloud-archive` store,
+    /// which is filled without state), so a state query cannot be answered.
+    #[error("the source store has no state")]
+    NoState,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -315,8 +394,10 @@ impl From<QueryError> for ChainError {
         match err {
             QueryError::UnavailableShard { .. }
             | QueryError::UnknownAccount { .. }
+            | QueryError::UninitializedAccount { .. }
             | QueryError::NoContractCode { .. }
             | QueryError::UnknownAccessKey { .. }
+            | QueryError::UnknownGasKey { .. }
             | QueryError::GarbageCollectedBlock { .. }
             | QueryError::UnknownBlock { .. } => Self::Unknown,
             _ => Self::other(err),
@@ -328,8 +409,10 @@ impl From<RuntimeQueryError> for ChainError {
     fn from(err: RuntimeQueryError) -> Self {
         match err {
             RuntimeQueryError::UnknownAccount { .. }
+            | RuntimeQueryError::UninitializedAccount { .. }
             | RuntimeQueryError::NoContractCode { .. }
-            | RuntimeQueryError::UnknownAccessKey { .. } => Self::Unknown,
+            | RuntimeQueryError::UnknownAccessKey { .. }
+            | RuntimeQueryError::UnknownGasKey { .. } => Self::Unknown,
             _ => Self::other(err),
         }
     }
@@ -339,8 +422,9 @@ impl From<RuntimeQueryError> for ChainError {
 trait ChainAccess {
     // this should return the first `num_initial_blocks` valid block heights in the
     // chain after last_height. It should only return fewer than that if there are no
-    // more, which only happens if we're not starting a source node (--online-source is
-    // not given), and the last height we sent txs for is close to the HEAD of the chain
+    // more, which only happens when the source store is static (neither --online-source
+    // nor --source-cloud-archive is given), and the last height we sent txs for is close
+    // to the HEAD of the chain
     async fn init(
         &self,
         last_height: BlockHeight,
@@ -354,6 +438,13 @@ trait ChainAccess {
     async fn get_txs(&self, height: BlockHeight) -> Result<SourceBlock, ChainError>;
 
     async fn get_next_block_height(&self, height: BlockHeight) -> Result<BlockHeight, ChainError>;
+
+    /// True when another task keeps appending to the source store while the mirror runs
+    /// (`--source-cloud-archive`). The source then goes on past a stop height, so the
+    /// blocks before it still get the create-account lookahead.
+    fn source_grows(&self) -> bool {
+        false
+    }
 
     async fn get_outcome(
         &self,
@@ -387,12 +478,12 @@ trait ChainAccess {
 
     async fn get_receipt(&self, id: &CryptoHash) -> Result<Arc<Receipt>, ChainError>;
 
-    // returns all public keys with full permissions for the given account
+    // returns handles for all keys with full permissions for the given account
     async fn get_full_access_keys(
         &self,
         account_id: &AccountId,
         block_hash: &CryptoHash,
-    ) -> Result<Vec<PublicKey>, ChainError>;
+    ) -> Result<Vec<PublicKeyHandle>, ChainError>;
 }
 
 fn execution_status_good(status: &ExecutionStatusView) -> bool {
@@ -427,6 +518,37 @@ struct TxMirror<T: ChainAccess> {
     secret: Option<[u8; crate::secret::SECRET_LEN]>,
     default_extra_key: SecretKey,
     config: MirrorConfig,
+}
+
+/// `--mirror-db-path` if given, else the `mirror` directory next to the target store.
+fn resolve_mirror_db_path(
+    target_home: &Path,
+    target_config: &NearConfig,
+    mirror_db_path: Option<&Path>,
+) -> PathBuf {
+    match mirror_db_path {
+        Some(mirror_db_path) => mirror_db_path.to_path_buf(),
+        // keep backward compatibility
+        None => near_store::NodeStorage::opener(
+            target_home,
+            &target_config.config.store,
+            target_config.config.cold_store.as_ref(),
+            // TODO(cloud_archival) Consider supporting cloud archive here
+            None,
+        )
+        .path()
+        .join("mirror"),
+    }
+}
+
+/// The last source height a mirror DB recorded, without creating the DB if it does not
+/// exist yet. The DB is closed again before this returns.
+fn read_last_source_height(mirror_db_path: &Path) -> anyhow::Result<Option<BlockHeight>> {
+    if !mirror_db_path.exists() {
+        return Ok(None);
+    }
+    let db = open_db(mirror_db_path).context("failed to open mirror DB")?;
+    get_last_source_height(&db)
 }
 
 fn open_db<P: AsRef<Path>>(home: P) -> anyhow::Result<DB> {
@@ -501,10 +623,26 @@ impl std::fmt::Display for MappedTxProvenance {
     }
 }
 
+// Bundle of parameters for constructing a mirrored transaction.
+// Groups source/target identity, signing key, actions, and metadata
+// that flow together through prepare_tx → TargetChainTx → MappedTx/TxAwaitingNonce.
+struct TxMapping {
+    source_signer_id: AccountId,
+    source_receiver_id: AccountId,
+    target_signer_id: AccountId,
+    target_receiver_id: AccountId,
+    target_secret_key: SecretKey,
+    actions: Vec<Action>,
+    provenance: MappedTxProvenance,
+    nonce_updates: HashSet<NonceLookupKey>,
+    nonce_kind: NonceKind,
+    nonce_mode: NonceMode,
+}
+
 // a transaction that's almost prepared, except that we don't yet know
 // what nonce to use because the public key was added in an AddKey
 // action that we haven't seen on chain yet. The target_tx field is complete
-// except for the nonce field.
+// except for the nonce and block hash fields.
 #[derive(Clone, Debug)]
 struct TxAwaitingNonce {
     source_signer_id: AccountId,
@@ -512,45 +650,65 @@ struct TxAwaitingNonce {
     provenance: MappedTxProvenance,
     target_secret_key: SecretKey,
     target_tx: Transaction,
-    nonce_updates: HashSet<(AccountId, PublicKey)>,
+    nonce_updates: HashSet<NonceLookupKey>,
     target_nonce: TargetNonce,
 }
 
-impl TxAwaitingNonce {
-    fn new(
-        source_signer_id: AccountId,
-        source_receiver_id: AccountId,
-        target_signer_id: AccountId,
-        target_receiver_id: AccountId,
-        target_secret_key: SecretKey,
-        target_public_key: PublicKey,
-        actions: Vec<Action>,
-        target_nonce: TargetNonce,
-        ref_hash: &CryptoHash,
-        provenance: MappedTxProvenance,
-        nonce_updates: HashSet<(AccountId, PublicKey)>,
-    ) -> Self {
-        let mut target_tx = Transaction::new_v0(
-            target_signer_id,
+// The block hash is left unset here. It is filled in by MappedTx::sign() when the tx is sent.
+fn build_target_tx(mapping: &TxMapping, nonce: Nonce) -> Transaction {
+    let target_public_key = mapping.target_secret_key.public_key();
+    let nonce_mode = mapping.nonce_mode;
+    let mut target_tx = match (&mapping.nonce_kind, nonce_mode) {
+        (NonceKind::AccessKey, NonceMode::Monotonic) => Transaction::new_v0(
+            mapping.target_signer_id.clone(),
             target_public_key,
-            target_receiver_id,
-            0,
-            *ref_hash,
-        );
-        *target_tx.actions_mut() = actions;
+            mapping.target_receiver_id.clone(),
+            nonce,
+            CryptoHash::default(),
+        ),
+        (NonceKind::AccessKey, NonceMode::Strict) => Transaction::V1(TransactionV1 {
+            signer_id: mapping.target_signer_id.clone(),
+            public_key: target_public_key,
+            nonce: TransactionNonce::from_nonce(nonce),
+            receiver_id: mapping.target_receiver_id.clone(),
+            block_hash: CryptoHash::default(),
+            actions: vec![],
+            nonce_mode,
+        }),
+        (NonceKind::GasKey(nonce_index), _) => Transaction::V1(TransactionV1 {
+            signer_id: mapping.target_signer_id.clone(),
+            public_key: target_public_key,
+            nonce: TransactionNonce::GasKeyNonce { nonce, nonce_index: *nonce_index },
+            receiver_id: mapping.target_receiver_id.clone(),
+            block_hash: CryptoHash::default(),
+            actions: vec![],
+            nonce_mode,
+        }),
+    };
+    target_tx.actions_mut().clone_from(&mapping.actions);
+    target_tx
+}
+
+impl TxAwaitingNonce {
+    fn new(mapping: TxMapping, target_nonce: TargetNonce) -> Self {
+        let target_tx = build_target_tx(&mapping, 0);
         Self {
-            source_signer_id,
-            source_receiver_id,
-            provenance,
-            target_secret_key,
+            source_signer_id: mapping.source_signer_id,
+            source_receiver_id: mapping.source_receiver_id,
+            provenance: mapping.provenance,
+            target_secret_key: mapping.target_secret_key,
             target_tx,
-            nonce_updates,
+            nonce_updates: mapping.nonce_updates,
             target_nonce,
         }
     }
 }
 
-// A transaction meant for the target chain that is complete/ready to send.
+// A transaction meant for the target chain that is complete/ready to send, except for the
+// block hash it references and its signature. A tx can sit in the queue for a long time (up to
+// 100 source blocks are queued ahead), so a block hash chosen when the tx is queued could be
+// too old by the time the tx is sent, and the target chain would reject the tx as expired.
+// So we only choose the block hash and sign the tx right before sending it, in sign().
 // We keep some extra info about the transaction for the purposes of logging
 // later on when we find it on chain.
 #[derive(Clone, Debug)]
@@ -558,52 +716,43 @@ struct MappedTx {
     source_signer_id: AccountId,
     source_receiver_id: AccountId,
     provenance: MappedTxProvenance,
-    target_tx: SignedTransaction,
-    nonce_updates: HashSet<(AccountId, PublicKey)>,
-    sent_successfully: bool,
+    target_secret_key: SecretKey,
+    target_tx: Transaction,
+    nonce_updates: HashSet<NonceLookupKey>,
+    // the signed transaction, set once it has been successfully sent to the target chain
+    // boxed to keep the size of TargetChainTx variants similar
+    sent_target_tx: Option<Box<SignedTransaction>>,
 }
 
 impl MappedTx {
-    fn new(
-        source_signer_id: AccountId,
-        source_receiver_id: AccountId,
-        target_signer_id: AccountId,
-        target_receiver_id: AccountId,
-        target_secret_key: &SecretKey,
-        target_public_key: PublicKey,
-        actions: Vec<Action>,
-        nonce: Nonce,
-        ref_hash: &CryptoHash,
-        provenance: MappedTxProvenance,
-        nonce_updates: HashSet<(AccountId, PublicKey)>,
-    ) -> Self {
-        let mut target_tx = Transaction::new_v0(
-            target_signer_id,
-            target_public_key,
-            target_receiver_id,
-            nonce,
-            *ref_hash,
-        );
-        *target_tx.actions_mut() = actions;
-        let target_tx = SignedTransaction::new(
-            target_secret_key.sign(&target_tx.get_hash_and_size().0.as_ref()),
-            target_tx,
-        );
+    fn new(mapping: TxMapping, nonce: Nonce) -> Self {
+        let target_tx = build_target_tx(&mapping, nonce);
         Self {
-            source_signer_id,
-            source_receiver_id,
-            provenance,
+            source_signer_id: mapping.source_signer_id,
+            source_receiver_id: mapping.source_receiver_id,
+            provenance: mapping.provenance,
+            target_secret_key: mapping.target_secret_key,
             target_tx,
-            nonce_updates,
-            sent_successfully: false,
+            nonce_updates: mapping.nonce_updates,
+            sent_target_tx: None,
         }
     }
 
-    fn inc_nonce(&mut self, target_secret_key: &SecretKey) {
-        let mut tx = self.target_tx.transaction.clone();
-        *tx.nonce_mut() += 1;
-        self.target_tx =
-            SignedTransaction::new(target_secret_key.sign(&tx.get_hash_and_size().0.as_ref()), tx);
+    fn inc_nonce(&mut self) {
+        *self.target_tx.nonce_mut() += 1;
+    }
+
+    // Returns the signed transaction referencing the target chain block `ref_hash`.
+    fn sign(&self, ref_hash: CryptoHash) -> SignedTransaction {
+        let mut target_tx = self.target_tx.clone();
+        match &mut target_tx {
+            Transaction::V0(tx) => tx.block_hash = ref_hash,
+            Transaction::V1(tx) => tx.block_hash = ref_hash,
+        }
+        SignedTransaction::new(
+            self.target_secret_key.sign(&target_tx.get_hash_and_size().0.as_ref()),
+            target_tx,
+        )
     }
 }
 
@@ -618,24 +767,22 @@ impl TargetChainTx {
         match self {
             Self::AwaitingNonce(t) => {
                 *t.target_tx.nonce_mut() = nonce;
-                let target_tx = SignedTransaction::new(
-                    t.target_secret_key.sign(&t.target_tx.get_hash_and_size().0.as_ref()),
-                    t.target_tx.clone(),
-                );
+                let target_tx = t.target_tx.clone();
                 *self = Self::Ready(MappedTx {
                     source_signer_id: t.source_signer_id.clone(),
                     source_receiver_id: t.source_receiver_id.clone(),
                     provenance: t.provenance,
+                    target_secret_key: t.target_secret_key.clone(),
                     target_tx,
                     nonce_updates: t.nonce_updates.clone(),
-                    sent_successfully: false,
+                    sent_target_tx: None,
                 });
             }
             Self::Ready(_) => unreachable!(),
         };
     }
 
-    // For an AwaitingNonce(_), set the nonce and sign the transaction, changing self into Ready(_).
+    // For an AwaitingNonce(_), set the nonce, changing self into Ready(_).
     // must not be called if self is Ready(_)
     fn try_set_nonce(&mut self, nonce: Option<Nonce>) {
         let nonce = match self {
@@ -648,75 +795,27 @@ impl TargetChainTx {
         self.set_nonce(nonce);
     }
 
-    fn new_ready(
-        source_signer_id: AccountId,
-        source_receiver_id: AccountId,
-        target_signer_id: AccountId,
-        target_receiver_id: AccountId,
-        target_secret_key: &SecretKey,
-        target_public_key: PublicKey,
-        actions: Vec<Action>,
-        nonce: Nonce,
-        ref_hash: &CryptoHash,
-        provenance: MappedTxProvenance,
-        nonce_updates: HashSet<(AccountId, PublicKey)>,
-    ) -> Self {
-        Self::Ready(MappedTx::new(
-            source_signer_id,
-            source_receiver_id,
-            target_signer_id,
-            target_receiver_id,
-            target_secret_key,
-            target_public_key,
-            actions,
-            nonce,
-            ref_hash,
-            provenance,
-            nonce_updates,
-        ))
+    fn new_ready(mapping: TxMapping, nonce: Nonce) -> Self {
+        Self::Ready(MappedTx::new(mapping, nonce))
     }
 
-    fn new_awaiting_nonce(
-        source_signer_id: AccountId,
-        source_receiver_id: AccountId,
-        target_signer_id: AccountId,
-        target_receiver_id: AccountId,
-        target_secret_key: &SecretKey,
-        target_public_key: PublicKey,
-        actions: Vec<Action>,
-        target_nonce: TargetNonce,
-        ref_hash: &CryptoHash,
-        provenance: MappedTxProvenance,
-        nonce_updates: HashSet<(AccountId, PublicKey)>,
-    ) -> Self {
-        Self::AwaitingNonce(TxAwaitingNonce::new(
-            source_signer_id,
-            source_receiver_id,
-            target_signer_id,
-            target_receiver_id,
-            target_secret_key.clone(),
-            target_public_key,
-            actions,
-            target_nonce,
-            &ref_hash,
-            provenance,
-            nonce_updates,
-        ))
+    fn new_awaiting_nonce(mapping: TxMapping, target_nonce: TargetNonce) -> Self {
+        Self::AwaitingNonce(TxAwaitingNonce::new(mapping, target_nonce))
     }
 
     fn target_nonce(&self) -> TargetNonce {
         match self {
             Self::Ready(t) => TargetNonce {
-                nonce: Some(t.target_tx.transaction.nonce()),
+                nonce: Some(t.target_tx.nonce().nonce()),
                 pending_outcomes: HashSet::new(),
             },
             Self::AwaitingNonce(t) => t.target_nonce.clone(),
         }
     }
 
-    fn inc_target_nonce(&mut self, target_secret_key: &SecretKey) {
+    fn inc_target_nonce(&mut self) {
         match self {
-            Self::Ready(t) => t.inc_nonce(target_secret_key),
+            Self::Ready(t) => t.inc_nonce(),
             Self::AwaitingNonce(t) => {
                 if let Some(n) = &mut t.target_nonce.nonce {
                     *n += 1;
@@ -819,9 +918,66 @@ async fn fetch_access_key_nonce(
             }
         },
         Err(e) => match &e {
-            QueryError::UnknownAccessKey { .. } => Ok(None),
+            QueryError::UnknownAccount { .. }
+            | QueryError::UninitializedAccount { .. }
+            | QueryError::UnknownAccessKey { .. } => Ok(None),
             _ => Err(e.into()),
         },
+    }
+}
+
+/// Fetches all gas key nonces for a given account/public_key pair, returning
+/// `None` if the gas key doesn't exist on the target chain.
+async fn fetch_gas_key_nonces(
+    view_client: &MultithreadRuntimeHandle<ViewClientActor>,
+    account_id: &AccountId,
+    public_key: &PublicKey,
+) -> anyhow::Result<Option<Vec<Nonce>>> {
+    match view_client
+        .send_async(Query::new(
+            BlockReference::Finality(Finality::None),
+            QueryRequest::ViewGasKeyNonces {
+                account_id: account_id.clone(),
+                public_key: public_key.clone(),
+            },
+        ))
+        .await
+        .unwrap()
+    {
+        Ok(res) => match res.kind {
+            QueryResponseKind::GasKeyNonces(view) => Ok(Some(view.nonces)),
+            other => {
+                panic!(
+                    "received unexpected QueryResponse after querying gas key nonces: {:?}",
+                    other
+                );
+            }
+        },
+        Err(e) => match &e {
+            QueryError::UnknownAccount { .. }
+            | QueryError::UninitializedAccount { .. }
+            | QueryError::UnknownGasKey { .. } => Ok(None),
+            _ => Err(e.into()),
+        },
+    }
+}
+
+/// Fetches the current nonce for a `NonceLookupKey`, dispatching to the appropriate
+/// query based on the nonce kind (access key vs gas key).
+async fn fetch_nonce(
+    view_client: &MultithreadRuntimeHandle<ViewClientActor>,
+    nonce_key: &NonceLookupKey,
+) -> anyhow::Result<Option<Nonce>> {
+    match &nonce_key.kind {
+        NonceKind::AccessKey => {
+            fetch_access_key_nonce(view_client, &nonce_key.account_id, &nonce_key.public_key).await
+        }
+        NonceKind::GasKey(index) => {
+            let nonces =
+                fetch_gas_key_nonces(view_client, &nonce_key.account_id, &nonce_key.public_key)
+                    .await?;
+            Ok(nonces.and_then(|n| n.get(*index as usize).copied()))
+        }
     }
 }
 
@@ -829,30 +985,13 @@ impl<T: ChainAccess> TxMirror<T> {
     fn new(
         source_chain_access: T,
         target_home: &Path,
+        target_config: &NearConfig,
         mirror_db_path: Option<&Path>,
         secret: Option<[u8; crate::secret::SECRET_LEN]>,
         config: MirrorConfig,
     ) -> anyhow::Result<Self> {
-        let target_config =
-            nearcore::config::load_config(target_home, GenesisValidationMode::UnsafeFast)
-                .with_context(|| format!("Error loading target config from {:?}", target_home))?;
-        let db = match mirror_db_path {
-            Some(mirror_db_path) => open_db(mirror_db_path),
-            None => {
-                // keep backward compatibility
-                let mirror_db_path = near_store::NodeStorage::opener(
-                    target_home,
-                    &target_config.config.store,
-                    target_config.config.cold_store.as_ref(),
-                    // TODO(cloud_archival) Consider supporting cloud archive here
-                    None,
-                )
-                .path()
-                .join("mirror");
-                open_db(&mirror_db_path)
-            }
-        };
-        let db = db.context("failed to open mirror DB")?;
+        let db = open_db(resolve_mirror_db_path(target_home, target_config, mirror_db_path))
+            .context("failed to open mirror DB")?;
         let db = Arc::new(db);
         let default_extra_key = crate::key_mapping::default_extra_key(secret.as_ref());
 
@@ -863,6 +1002,7 @@ impl<T: ChainAccess> TxMirror<T> {
             target_min_block_production_delay: target_config
                 .client_config
                 .min_block_production_delay
+                .get()
                 .unsigned_abs(),
             secret,
             default_extra_key,
@@ -870,16 +1010,66 @@ impl<T: ChainAccess> TxMirror<T> {
         })
     }
 
+    // Re-submitting byte-identical cannot double-execute: the hash is unchanged,
+    // so this is a no-op unless the first copy was dropped.
+    async fn reforward_transactions(
+        target_client: &MultithreadRuntimeHandle<RpcHandlerActor>,
+        txs: Vec<SignedTransaction>,
+    ) -> anyhow::Result<()> {
+        for tx in txs {
+            tracing::debug!(
+                target: "mirror",
+                tx_hash = %tx.get_hash(),
+                signer_id = %tx.transaction.signer_id(),
+                "re-forwarding tx not yet observed on the target chain",
+            );
+            let tx_hash = tx.get_hash();
+            let response = target_client
+                .send_async(ProcessTxRequest {
+                    transaction: tx.into(),
+                    is_forwarded: false,
+                    check_only: false,
+                })
+                .await?;
+            match response {
+                ProcessTxResponse::RequestRouted => {
+                    crate::metrics::TRANSACTIONS_REFORWARDED.inc();
+                }
+                ProcessTxResponse::InvalidTx(err) => {
+                    tracing::warn!(
+                        target: "mirror",
+                        %tx_hash,
+                        ?err,
+                        "re-forwarded tx is no longer valid",
+                    );
+                }
+                response => {
+                    tracing::error!(
+                        target: "mirror",
+                        %tx_hash,
+                        ?response,
+                        "unexpected process tx response on re-forward",
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Signs the transactions that are ready, referencing the target chain block `ref_hash`,
+    // and sends them. `ref_hash` should be a recent block, see the comment on MappedTx.
     async fn send_transactions<'a, I: Iterator<Item = &'a mut TargetChainTx>>(
         target_client: &MultithreadRuntimeHandle<RpcHandlerActor>,
         txs: I,
+        ref_hash: CryptoHash,
     ) -> anyhow::Result<()> {
         for tx in txs {
             match tx {
                 TargetChainTx::Ready(tx) => {
+                    let signed_tx = tx.sign(ref_hash);
                     match target_client
                         .send_async(ProcessTxRequest {
-                            transaction: tx.target_tx.clone(),
+                            transaction: signed_tx.clone().into(),
                             is_forwarded: false,
                             check_only: false,
                         })
@@ -887,7 +1077,7 @@ impl<T: ChainAccess> TxMirror<T> {
                     {
                         ProcessTxResponse::RequestRouted => {
                             crate::metrics::TRANSACTIONS_SENT.with_label_values(&["ok"]).inc();
-                            tx.sent_successfully = true;
+                            tx.sent_target_tx = Some(Box::new(signed_tx));
                         }
                         ProcessTxResponse::InvalidTx(err) => {
                             // TODO: here if we're getting an error because the tx was already included, it is possible
@@ -895,8 +1085,8 @@ impl<T: ChainAccess> TxMirror<T> {
                             // only once instance of this code will run, but this is the place to detect if that's not the case.
                             tracing::debug!(
                                 target: "mirror",
-                                target_tx_signer_id = %tx.target_tx.transaction.signer_id(),
-                                target_tx_public_key = ?tx.target_tx.transaction.public_key(),
+                                target_tx_signer_id = %tx.target_tx.signer_id(),
+                                target_tx_public_key = ?tx.target_tx.public_key(),
                                 tx_provenance = %tx.provenance,
                                 ?err,
                                 "tried to send an invalid tx",
@@ -934,7 +1124,7 @@ impl<T: ChainAccess> TxMirror<T> {
         &self,
         target_view_client: &MultithreadRuntimeHandle<ViewClientActor>,
         tx: &SignedTransaction,
-    ) -> anyhow::Result<(Vec<Action>, HashSet<(AccountId, PublicKey)>)> {
+    ) -> anyhow::Result<(Vec<Action>, HashSet<NonceLookupKey>)> {
         let mut actions = Vec::new();
         let mut nonce_updates = HashSet::new();
 
@@ -954,7 +1144,21 @@ impl<T: ChainAccess> TxMirror<T> {
                         self.secret.as_ref(),
                     );
 
-                    nonce_updates.insert((receiver_id, public_key.clone()));
+                    if let Some(gas_key_info) = add_key.access_key.gas_key_info() {
+                        for i in 0..gas_key_info.num_nonces {
+                            nonce_updates.insert(NonceLookupKey {
+                                account_id: receiver_id.clone(),
+                                public_key: public_key.clone(),
+                                kind: NonceKind::GasKey(i),
+                            });
+                        }
+                    } else {
+                        nonce_updates.insert(NonceLookupKey {
+                            account_id: receiver_id,
+                            public_key: public_key.clone(),
+                            kind: NonceKind::AccessKey,
+                        });
+                    }
                     actions.push(Action::AddKey(Box::new(AddKeyAction {
                         public_key,
                         access_key: add_key.access_key.clone(),
@@ -978,14 +1182,18 @@ impl<T: ChainAccess> TxMirror<T> {
                             self.secret.as_ref(),
                         );
                         if !account_exists(target_view_client, &target_account).await.with_context(
-                            || format!("failed checking existence for account {}", &target_account),
+                            || format!("failed checking existence for account {}", target_account),
                         )? {
                             if target_account.get_account_type() == AccountType::NearImplicitAccount
                             {
                                 let public_key =
                                     PublicKey::from_near_implicit_account(&target_account)
                                         .expect("must be near-implicit");
-                                nonce_updates.insert((target_account, public_key));
+                                nonce_updates.insert(NonceLookupKey {
+                                    account_id: target_account,
+                                    public_key,
+                                    kind: NonceKind::AccessKey,
+                                });
                             }
                         }
                     }
@@ -1005,6 +1213,24 @@ impl<T: ChainAccess> TxMirror<T> {
                         ),
                     }));
                 }
+                Action::TransferToGasKey(a) => {
+                    let public_key =
+                        crate::key_mapping::map_key(&a.public_key, self.secret.as_ref())
+                            .public_key();
+                    actions.push(Action::TransferToGasKey(Box::new(TransferToGasKeyAction {
+                        public_key,
+                        deposit: a.deposit,
+                    })));
+                }
+                Action::WithdrawFromGasKey(a) => {
+                    let public_key =
+                        crate::key_mapping::map_key(&a.public_key, self.secret.as_ref())
+                            .public_key();
+                    actions.push(Action::WithdrawFromGasKey(Box::new(WithdrawFromGasKeyAction {
+                        public_key,
+                        amount: a.amount,
+                    })));
+                }
                 // TODO: handle delegate actions
                 _ => actions.push(action.clone()),
             };
@@ -1023,77 +1249,39 @@ impl<T: ChainAccess> TxMirror<T> {
         tracker: &Mutex<crate::chain_tracker::TxTracker>,
         tx_block_queue: &Mutex<VecDeque<MappedBlock>>,
         target_view_client: &MultithreadRuntimeHandle<ViewClientActor>,
-        source_signer_id: AccountId,
-        source_receiver_id: AccountId,
-        target_signer_id: AccountId,
-        target_receiver_id: AccountId,
-        target_secret_key: &SecretKey,
-        actions: Vec<Action>,
-        ref_hash: &CryptoHash,
+        mapping: TxMapping,
         source_height: Option<BlockHeight>,
-        provenance: MappedTxProvenance,
-        nonce_updates: HashSet<(AccountId, PublicKey)>,
     ) -> anyhow::Result<TargetChainTx> {
-        let target_public_key = target_secret_key.public_key();
-        // TODO: clean up this function. The logic is hard to follow
-        let target_nonce = match source_height.as_ref() {
-            Some(_) => None,
-            None => Some(
-                crate::chain_tracker::TxTracker::insert_nonce(
-                    tracker,
-                    tx_block_queue,
-                    target_view_client,
-                    &self.db,
-                    &target_signer_id,
-                    &target_public_key,
-                    target_secret_key,
-                )
-                .await?,
-            ),
+        let target_public_key = mapping.target_secret_key.public_key();
+        let nonce_key = NonceLookupKey {
+            account_id: mapping.target_signer_id.clone(),
+            public_key: target_public_key,
+            kind: mapping.nonce_kind.clone(),
         };
-        let target_nonce = match source_height {
-            Some(source_height) => {
-                crate::chain_tracker::TxTracker::next_nonce(
-                    tracker,
-                    target_view_client,
-                    &self.db,
-                    &target_signer_id,
-                    &target_public_key,
-                    source_height,
-                )
-                .await?
-            }
-            None => target_nonce.unwrap(),
+        let target_nonce = if let Some(source_height) = source_height {
+            crate::chain_tracker::TxTracker::next_nonce(
+                tracker,
+                target_view_client,
+                &self.db,
+                &nonce_key,
+                source_height,
+            )
+            .await?
+        } else {
+            crate::chain_tracker::TxTracker::insert_nonce(
+                tracker,
+                tx_block_queue,
+                target_view_client,
+                &self.db,
+                &nonce_key,
+            )
+            .await?
         };
 
         if target_nonce.pending_outcomes.is_empty() && target_nonce.nonce.is_some() {
-            Ok(TargetChainTx::new_ready(
-                source_signer_id,
-                source_receiver_id,
-                target_signer_id,
-                target_receiver_id,
-                &target_secret_key,
-                target_public_key,
-                actions,
-                target_nonce.nonce.unwrap(),
-                &ref_hash,
-                provenance,
-                nonce_updates,
-            ))
+            Ok(TargetChainTx::new_ready(mapping, target_nonce.nonce.unwrap()))
         } else {
-            Ok(TargetChainTx::new_awaiting_nonce(
-                source_signer_id,
-                source_receiver_id,
-                target_signer_id,
-                target_receiver_id,
-                target_secret_key,
-                target_public_key,
-                actions,
-                target_nonce,
-                &ref_hash,
-                provenance,
-                nonce_updates,
-            ))
+            Ok(TargetChainTx::new_awaiting_nonce(mapping, target_nonce))
         }
     }
 
@@ -1109,7 +1297,6 @@ impl<T: ChainAccess> TxMirror<T> {
         predecessor_id: AccountId,
         receiver_id: AccountId,
         actions: &[Action],
-        ref_hash: &CryptoHash,
         provenance: MappedTxProvenance,
         source_height: Option<BlockHeight>,
     ) -> anyhow::Result<()> {
@@ -1125,7 +1312,8 @@ impl<T: ChainAccess> TxMirror<T> {
                 let mut key = None;
                 let mut first_key = None;
                 for k in &keys {
-                    let target_secret_key = crate::key_mapping::map_key(k, self.secret.as_ref());
+                    let target_secret_key =
+                        crate::key_mapping::map_key_handle(k, self.secret.as_ref());
                     if fetch_access_key_nonce(
                         target_view_client,
                         &target_signer_id,
@@ -1169,10 +1357,27 @@ impl<T: ChainAccess> TxMirror<T> {
                     }
                 }
             }
+            Err(ChainError::NoState) => {
+                // The source store has no state by design (the `--source-cloud-archive`
+                // store, which is filled without state), so the account's full access keys
+                // cannot be looked up. Fall back to the default extra key, as we already
+                // do when the account has no full access keys. Most of these transactions
+                // go through, so this is not a warning. Any other error is returned: the
+                // create-account and add-key callers log it and skip the transaction, and
+                // `unstake` stops the run.
+                tracing::debug!(
+                    target: "mirror",
+                    provenance = %provenance,
+                    source_signer_id = %predecessor_id,
+                    target_signer_id = %target_signer_id,
+                    ?block_hash,
+                    "source store has no state to look up full access keys at block; preparing the transaction with the default extra key"
+                );
+                self.default_extra_key.clone()
+            }
             Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("failed fetching access key for {}", &predecessor_id)
-                });
+                return Err(e)
+                    .with_context(|| format!("failed fetching access key for {}", predecessor_id));
             }
         };
 
@@ -1194,7 +1399,21 @@ impl<T: ChainAccess> TxMirror<T> {
                         crate::key_mapping::map_key(&a.public_key, self.secret.as_ref())
                             .public_key();
 
-                    nonce_updates.insert((target_receiver_id.clone(), target_public_key.clone()));
+                    if let Some(gas_key_info) = a.access_key.gas_key_info() {
+                        for i in 0..gas_key_info.num_nonces {
+                            nonce_updates.insert(NonceLookupKey {
+                                account_id: target_receiver_id.clone(),
+                                public_key: target_public_key.clone(),
+                                kind: NonceKind::GasKey(i),
+                            });
+                        }
+                    } else {
+                        nonce_updates.insert(NonceLookupKey {
+                            account_id: target_receiver_id.clone(),
+                            public_key: target_public_key.clone(),
+                            kind: NonceKind::AccessKey,
+                        });
+                    }
                     target_actions.push(Action::AddKey(Box::new(AddKeyAction {
                         public_key: target_public_key,
                         access_key: a.access_key.clone(),
@@ -1232,22 +1451,20 @@ impl<T: ChainAccess> TxMirror<T> {
             ?target_actions,
             "prepare tx",
         );
+        let mapping = TxMapping {
+            source_signer_id: predecessor_id,
+            source_receiver_id: receiver_id,
+            target_signer_id,
+            target_receiver_id,
+            target_secret_key,
+            actions: target_actions,
+            provenance,
+            nonce_updates,
+            nonce_kind: NonceKind::AccessKey,
+            nonce_mode: NonceMode::Monotonic,
+        };
         let target_tx = self
-            .prepare_tx(
-                tracker,
-                tx_block_queue,
-                target_view_client,
-                predecessor_id,
-                receiver_id,
-                target_signer_id,
-                target_receiver_id,
-                &target_secret_key,
-                target_actions,
-                ref_hash,
-                source_height,
-                provenance,
-                nonce_updates,
-            )
+            .prepare_tx(tracker, tx_block_queue, target_view_client, mapping, source_height)
             .await?;
         txs.push(target_tx);
         Ok(())
@@ -1261,7 +1478,6 @@ impl<T: ChainAccess> TxMirror<T> {
         txs: &mut Vec<TargetChainTx>,
         receipt_id: &CryptoHash,
         receiver_id: &AccountId,
-        ref_hash: &CryptoHash,
         provenance: MappedTxProvenance,
         source_height: BlockHeight,
     ) -> anyhow::Result<()> {
@@ -1289,10 +1505,12 @@ impl<T: ChainAccess> TxMirror<T> {
                     );
                     continue;
                 }
-                Err(ChainError::Other(e)) => return Err(e),
+                Err(e) => return Err(e.into()),
             };
 
-            if let ReceiptEnum::Action(r) | ReceiptEnum::PromiseYield(r) = receipt.receipt() {
+            if let VersionedReceiptEnum::Action(r) | VersionedReceiptEnum::PromiseYield(r) =
+                receipt.versioned_receipt()
+            {
                 if (provenance.is_create_account()
                     && receipt.predecessor_id() == receipt.receiver_id())
                     || (!provenance.is_create_account()
@@ -1304,7 +1522,7 @@ impl<T: ChainAccess> TxMirror<T> {
                 // implicit accounts, etc...
                 let mut key_added = false;
                 let mut account_created = false;
-                for a in &r.actions {
+                for a in r.actions() {
                     match a {
                         Action::AddKey(_) => key_added = true,
                         Action::CreateAccount(_) => account_created = true,
@@ -1323,7 +1541,7 @@ impl<T: ChainAccess> TxMirror<T> {
                         tracing::warn!(
                             target: "mirror",
                             receipt_id = %receipt.receipt_id(),
-                            actions = ?r.actions,
+                            actions = ?r.actions(),
                             "predecessor and receiver are the same but there's a create account in the actions",
                         );
                     }
@@ -1354,8 +1572,7 @@ impl<T: ChainAccess> TxMirror<T> {
                     txs,
                     receipt.predecessor_id().clone(),
                     receipt.receiver_id().clone(),
-                    &r.actions,
-                    ref_hash,
+                    r.actions(),
                     provenance,
                     Some(source_height),
                 )
@@ -1371,7 +1588,6 @@ impl<T: ChainAccess> TxMirror<T> {
         tx: &SignedTransaction,
         provenance: MappedTxProvenance,
         source_height: BlockHeight,
-        ref_hash: &CryptoHash,
         tracker: &Mutex<crate::chain_tracker::TxTracker>,
         tx_block_queue: &Mutex<VecDeque<MappedBlock>>,
         target_view_client: &MultithreadRuntimeHandle<ViewClientActor>,
@@ -1388,7 +1604,7 @@ impl<T: ChainAccess> TxMirror<T> {
                 .source_chain_access
                 .get_tx_receipt_id(&tx_hash, &tx.transaction.signer_id())
                 .await
-                .with_context(|| format!("failed fetching local receipt ID for tx {}", &tx_hash))?
+                .with_context(|| format!("failed fetching local receipt ID for tx {}", tx_hash))?
             {
                 self.add_function_call_keys(
                     tracker,
@@ -1397,7 +1613,6 @@ impl<T: ChainAccess> TxMirror<T> {
                     txs,
                     &receipt_id,
                     &tx.transaction.receiver_id(),
-                    ref_hash,
                     provenance,
                     source_height,
                 )
@@ -1415,14 +1630,15 @@ impl<T: ChainAccess> TxMirror<T> {
         receipt: &Receipt,
         provenance: MappedTxProvenance,
         source_height: BlockHeight,
-        ref_hash: &CryptoHash,
         tracker: &Mutex<crate::chain_tracker::TxTracker>,
         tx_block_queue: &Mutex<VecDeque<MappedBlock>>,
         target_view_client: &MultithreadRuntimeHandle<ViewClientActor>,
         txs: &mut Vec<TargetChainTx>,
     ) -> anyhow::Result<()> {
-        if let ReceiptEnum::Action(r) | ReceiptEnum::PromiseYield(r) = receipt.receipt() {
-            if r.actions.iter().any(|a| matches!(a, Action::FunctionCall(_))) {
+        if let VersionedReceiptEnum::Action(r) | VersionedReceiptEnum::PromiseYield(r) =
+            receipt.versioned_receipt()
+        {
+            if r.actions().iter().any(|a| matches!(a, Action::FunctionCall(_))) {
                 self.add_function_call_keys(
                     tracker,
                     tx_block_queue,
@@ -1430,7 +1646,6 @@ impl<T: ChainAccess> TxMirror<T> {
                     txs,
                     receipt.receipt_id(),
                     receipt.receiver_id(),
-                    ref_hash,
                     provenance,
                     source_height,
                 )
@@ -1446,7 +1661,6 @@ impl<T: ChainAccess> TxMirror<T> {
     async fn add_create_account_txs(
         &self,
         create_account_height: BlockHeight,
-        ref_hash: CryptoHash,
         tracker: &Mutex<crate::chain_tracker::TxTracker>,
         tx_block_queue: &Mutex<VecDeque<MappedBlock>>,
         target_view_client: &MultithreadRuntimeHandle<ViewClientActor>,
@@ -1458,36 +1672,60 @@ impl<T: ChainAccess> TxMirror<T> {
             })?;
         for ch in source_block.chunks {
             for (idx, source_tx) in ch.transactions.into_iter().enumerate() {
-                self.add_tx_function_call_keys(
-                    &source_tx,
-                    MappedTxProvenance::TxCreateAccount(create_account_height, ch.shard_id, idx),
-                    create_account_height,
-                    &ref_hash,
-                    tracker,
-                    tx_block_queue,
-                    target_view_client,
-                    txs,
-                )
-                .await?
+                if let Err(err) = self
+                    .add_tx_function_call_keys(
+                        &source_tx,
+                        MappedTxProvenance::TxCreateAccount(
+                            create_account_height,
+                            ch.shard_id,
+                            idx,
+                        ),
+                        create_account_height,
+                        tracker,
+                        tx_block_queue,
+                        target_view_client,
+                        txs,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        target: "mirror",
+                        ?err,
+                        source_height = create_account_height,
+                        shard_id = %ch.shard_id,
+                        tx_hash = %source_tx.hash(),
+                        "failed to add tx function call keys for create account",
+                    );
+                }
             }
             for (idx, receipt) in ch.receipts.iter().enumerate() {
                 // TODO: we're scanning the list of receipts for each block twice. Once here and then again
                 // when we queue that height's txs. Prob not a big deal but could fix that.
-                self.add_receipt_function_call_keys(
-                    receipt,
-                    MappedTxProvenance::ReceiptCreateAccount(
+                if let Err(err) = self
+                    .add_receipt_function_call_keys(
+                        receipt,
+                        MappedTxProvenance::ReceiptCreateAccount(
+                            create_account_height,
+                            ch.shard_id,
+                            idx,
+                        ),
                         create_account_height,
-                        ch.shard_id,
-                        idx,
-                    ),
-                    create_account_height,
-                    &ref_hash,
-                    tracker,
-                    tx_block_queue,
-                    target_view_client,
-                    txs,
-                )
-                .await?;
+                        tracker,
+                        tx_block_queue,
+                        target_view_client,
+                        txs,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        target: "mirror",
+                        ?err,
+                        source_height = create_account_height,
+                        shard_id = %ch.shard_id,
+                        receipt_idx = idx,
+                        "failed to add receipt function call keys for create account",
+                    );
+                }
             }
         }
         Ok(())
@@ -1500,7 +1738,6 @@ impl<T: ChainAccess> TxMirror<T> {
         &self,
         source_height: BlockHeight,
         create_account_height: Option<BlockHeight>,
-        ref_hash: CryptoHash,
         tracker: &Mutex<crate::chain_tracker::TxTracker>,
         tx_block_queue: &Mutex<VecDeque<MappedBlock>>,
         target_view_client: &MultithreadRuntimeHandle<ViewClientActor>,
@@ -1516,7 +1753,20 @@ impl<T: ChainAccess> TxMirror<T> {
 
             for (idx, source_tx) in ch.transactions.into_iter().enumerate() {
                 let (actions, nonce_updates) =
-                    self.map_actions(target_view_client, &source_tx).await?;
+                    match self.map_actions(target_view_client, &source_tx).await {
+                        Ok(x) => x,
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "mirror",
+                                ?err,
+                                %source_height,
+                                shard_id = %ch.shard_id,
+                                tx_hash = %source_tx.hash(),
+                                "failed to map actions for source tx, skipping",
+                            );
+                            continue;
+                        }
+                    };
                 if actions.is_empty() {
                     // If this is a tx containing only stake actions, skip it.
                     continue;
@@ -1526,62 +1776,102 @@ impl<T: ChainAccess> TxMirror<T> {
                     self.secret.as_ref(),
                 );
 
-                let target_signer_id = crate::key_mapping::map_account(
-                    &source_tx.transaction.signer_id(),
-                    self.secret.as_ref(),
-                );
-                let target_receiver_id = crate::key_mapping::map_account(
-                    &source_tx.transaction.receiver_id(),
-                    self.secret.as_ref(),
-                );
+                let nonce_kind = match source_tx.transaction.nonce().nonce_index() {
+                    Some(i) => NonceKind::GasKey(i),
+                    None => NonceKind::AccessKey,
+                };
 
-                let target_tx = self
+                let mapping = TxMapping {
+                    source_signer_id: source_tx.transaction.signer_id().clone(),
+                    source_receiver_id: source_tx.transaction.receiver_id().clone(),
+                    target_signer_id: crate::key_mapping::map_account(
+                        &source_tx.transaction.signer_id(),
+                        self.secret.as_ref(),
+                    ),
+                    target_receiver_id: crate::key_mapping::map_account(
+                        &source_tx.transaction.receiver_id(),
+                        self.secret.as_ref(),
+                    ),
+                    target_secret_key: target_private_key,
+                    actions,
+                    provenance: MappedTxProvenance::MappedSourceTx(source_height, ch.shard_id, idx),
+                    nonce_updates,
+                    nonce_kind,
+                    nonce_mode: source_tx.transaction.nonce_mode(),
+                };
+                let target_tx = match self
                     .prepare_tx(
                         tracker,
                         tx_block_queue,
                         target_view_client,
-                        source_tx.transaction.signer_id().clone(),
-                        source_tx.transaction.receiver_id().clone(),
-                        target_signer_id,
-                        target_receiver_id,
-                        &target_private_key,
-                        actions,
-                        &ref_hash,
+                        mapping,
                         Some(source_height),
-                        MappedTxProvenance::MappedSourceTx(source_height, ch.shard_id, idx),
-                        nonce_updates,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(tx) => tx,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "mirror",
+                            ?err,
+                            %source_height,
+                            shard_id = %ch.shard_id,
+                            tx_hash = %source_tx.hash(),
+                            "failed to prepare target tx, skipping",
+                        );
+                        continue;
+                    }
+                };
                 txs.push(target_tx);
-                self.add_tx_function_call_keys(
-                    &source_tx,
-                    MappedTxProvenance::TxAddKey(source_height, ch.shard_id, idx),
-                    source_height,
-                    &ref_hash,
-                    tracker,
-                    tx_block_queue,
-                    target_view_client,
-                    &mut txs,
-                )
-                .await?;
+                if let Err(err) = self
+                    .add_tx_function_call_keys(
+                        &source_tx,
+                        MappedTxProvenance::TxAddKey(source_height, ch.shard_id, idx),
+                        source_height,
+                        tracker,
+                        tx_block_queue,
+                        target_view_client,
+                        &mut txs,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        target: "mirror",
+                        ?err,
+                        %source_height,
+                        shard_id = %ch.shard_id,
+                        tx_hash = %source_tx.hash(),
+                        "failed to add tx function call keys",
+                    );
+                }
             }
             for (idx, r) in ch.receipts.iter().enumerate() {
-                self.add_receipt_function_call_keys(
-                    r,
-                    MappedTxProvenance::ReceiptAddKey(source_height, ch.shard_id, idx),
-                    source_height,
-                    &ref_hash,
-                    tracker,
-                    tx_block_queue,
-                    target_view_client,
-                    &mut txs,
-                )
-                .await?;
+                if let Err(err) = self
+                    .add_receipt_function_call_keys(
+                        r,
+                        MappedTxProvenance::ReceiptAddKey(source_height, ch.shard_id, idx),
+                        source_height,
+                        tracker,
+                        tx_block_queue,
+                        target_view_client,
+                        &mut txs,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        target: "mirror",
+                        ?err,
+                        %source_height,
+                        shard_id = %ch.shard_id,
+                        receipt_idx = idx,
+                        "failed to add receipt function call keys",
+                    );
+                }
             }
             tracing::trace!(
                 target: "mirror",
                 tx_count = txs.len(),
-                source_height = source_height,
+                %source_height,
                 shard_id = %ch.shard_id,
                 "prepared txs",
             );
@@ -1591,15 +1881,24 @@ impl<T: ChainAccess> TxMirror<T> {
             if !chunks.is_empty() {
                 // just add them to shard 0's transactions instead of caring about which one to put it in. Doesn't really
                 // matter since in the end we're just sending all of them
-                self.add_create_account_txs(
-                    create_account_height,
-                    ref_hash,
-                    tracker,
-                    tx_block_queue,
-                    target_view_client,
-                    &mut chunks[0].txs,
-                )
-                .await?;
+                if let Err(err) = self
+                    .add_create_account_txs(
+                        create_account_height,
+                        tracker,
+                        tx_block_queue,
+                        target_view_client,
+                        &mut chunks[0].txs,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        target: "mirror",
+                        ?err,
+                        %source_height,
+                        create_account_height = create_account_height,
+                        "failed to add create account txs",
+                    );
+                }
             } else {
                 // shouldn't happen
                 tracing::warn!(
@@ -1620,7 +1919,6 @@ impl<T: ChainAccess> TxMirror<T> {
         tracker: &Mutex<crate::chain_tracker::TxTracker>,
         tx_block_queue: &Mutex<VecDeque<MappedBlock>>,
         target_view_client: &MultithreadRuntimeHandle<ViewClientActor>,
-        ref_hash: CryptoHash,
         have_stop_height: bool,
     ) -> anyhow::Result<()> {
         let mut num_blocks_queued = {
@@ -1649,7 +1947,6 @@ impl<T: ChainAccess> TxMirror<T> {
                 .fetch_txs(
                     next_height,
                     create_account_height,
-                    ref_hash,
                     tracker,
                     tx_block_queue,
                     target_view_client,
@@ -1699,14 +1996,13 @@ impl<T: ChainAccess> TxMirror<T> {
                 predecessor_id,
                 receiver_id.clone(),
                 &[Action::Stake(Box::new(StakeAction { public_key, stake: Balance::ZERO }))],
-                target_hash,
                 MappedTxProvenance::Unstake(*target_hash),
                 None,
             )
             .await?;
         }
         if !txs.is_empty() {
-            Self::send_transactions(target_client, txs.iter_mut()).await?;
+            Self::send_transactions(target_client, txs.iter_mut(), *target_hash).await?;
             let mut tracker = tracker.lock();
             tracker.on_txs_sent(
                 tx_block_queue,
@@ -1725,11 +2021,19 @@ impl<T: ChainAccess> TxMirror<T> {
         mut send_time: Pin<Box<tokio::time::Sleep>>,
         send_delay: Arc<Mutex<Duration>>,
         target_client: MultithreadRuntimeHandle<RpcHandlerActor>,
+        target_head: Arc<RwLock<CryptoHash>>,
+        shutdown: CancellationToken,
     ) -> anyhow::Result<()> {
         let mut sent_source_height = None;
 
         loop {
-            (&mut send_time).await;
+            tokio::select! {
+                biased;
+                // stop sending and drop our end of blocks_sent, which tells
+                // queue_txs_loop that every batch we sent is now in the channel
+                _ = shutdown.cancelled() => return Ok(()),
+                _ = &mut send_time => {}
+            }
 
             let tx_batch = {
                 let tx_block_queue = tx_block_queue.lock();
@@ -1763,9 +2067,11 @@ impl<T: ChainAccess> TxMirror<T> {
             let start_time = tokio::time::Instant::now();
 
             tracing::trace!(target: "mirror", source_height = tx_batch.source_height, "send tx batch");
+            let ref_hash = *target_head.read();
             Self::send_transactions(
                 &target_client,
                 tx_batch.txs.iter_mut().map(|(_tx_ref, tx)| tx),
+                ref_hash,
             )
             .await?;
             set_last_source_height(&db, tx_batch.source_height)?;
@@ -1793,6 +2099,7 @@ impl<T: ChainAccess> TxMirror<T> {
         accounts_to_unstake: mpsc::Sender<HashMap<(AccountId, PublicKey), AccountId>>,
         target_height: Arc<RwLock<BlockHeight>>,
         target_head: Arc<RwLock<CryptoHash>>,
+        actor_system: near_async::ActorSystem,
     ) -> anyhow::Result<()> {
         let indexer_config = near_indexer::IndexerConfig {
             home_dir,
@@ -1800,13 +2107,18 @@ impl<T: ChainAccess> TxMirror<T> {
             await_for_node_synced: near_indexer::AwaitForNodeSyncedEnum::StreamWhileSyncing,
             finality: Finality::Final,
             validate_genesis: false,
+            // The mirror only replays traffic onto the target chain, so dropping
+            // the occasional block whose data is not available (e.g. a receipt
+            // missing right after a forknet is started) is preferable to crashing.
+            skip_broken_blocks: true,
         };
         let near_config =
             indexer_config.load_near_config().context("failed to load near config").unwrap();
-        let near_node = Indexer::start_near_node(&indexer_config, near_config.clone())
-            .await
-            .context("failed to start near node")
-            .unwrap();
+        let near_node =
+            Indexer::start_near_node(&indexer_config, near_config.clone(), actor_system)
+                .await
+                .context("failed to start near node")
+                .unwrap();
         let target_indexer = Indexer::from_near_node(indexer_config, near_config, &near_node);
         let mut target_stream = target_indexer.streamer();
         let NearNode { client, view_client, rpc_handler, .. } = near_node;
@@ -1838,16 +2150,40 @@ impl<T: ChainAccess> TxMirror<T> {
                 accounts_to_unstake.send(target_block_info.staked_accounts).await?;
             }
             for access_key_update in target_block_info.access_key_updates {
-                let nonce = crate::fetch_access_key_nonce(
-                    &view_client,
-                    &access_key_update.account_id,
-                    &access_key_update.public_key,
-                )
-                .await?;
+                let nonce = crate::fetch_nonce(&view_client, &access_key_update.nonce_key).await?;
                 let mut tracker = tracker.lock();
                 tracker.try_set_nonces(&tx_block_queue, db.as_ref(), access_key_update, nonce)?;
             }
         }
+    }
+
+    fn record_sent_batch(
+        &self,
+        tx_batch: TxBatch,
+        tracker: &Mutex<crate::chain_tracker::TxTracker>,
+        tx_block_queue: &Mutex<VecDeque<MappedBlock>>,
+        target_height: &RwLock<BlockHeight>,
+        send_delay: &Mutex<Duration>,
+    ) -> anyhow::Result<()> {
+        // lock the tracker before removing the block from the queue so that
+        // we don't call on_target_block() in the other thread between removing the block
+        // and calling on_txs_sent(), because that could lead to a bug looking up transactions
+        // in TxTracker::get_tx()
+        let mut tracker = tracker.lock();
+        {
+            let mut tx_block_queue = tx_block_queue.lock();
+            let b = tx_block_queue.pop_front().unwrap();
+            assert!(b.source_height == tx_batch.source_height);
+        };
+        let target_height = *target_height.read();
+        let new_delay = tracker.on_txs_sent(
+            tx_block_queue,
+            &self.db,
+            crate::chain_tracker::SentBatch::MappedBlock(tx_batch),
+            target_height,
+        )?;
+        *send_delay.lock() = new_delay;
+        Ok(())
     }
 
     async fn queue_txs_loop(
@@ -1863,37 +2199,36 @@ impl<T: ChainAccess> TxMirror<T> {
         target_head: Arc<RwLock<CryptoHash>>,
         mut source_hash: CryptoHash,
         have_stop_height: bool,
+        shutdown: CancellationToken,
     ) -> anyhow::Result<()> {
         let mut queue_txs_time = tokio::time::interval(Duration::from_millis(100));
 
         loop {
             tokio::select! {
+                _ = shutdown.cancelled() => {
+                    // record every batch the cancelled send loop already handed to the
+                    // network: last_source_height has advanced past them, so a restart
+                    // won't resend them and they must be drained here instead.
+                    while let Some(tx_batch) = blocks_sent.recv().await {
+                        self.record_sent_batch(tx_batch, &tracker, &tx_block_queue, &target_height, &send_delay)?;
+                    }
+                    break;
+                }
                 // time to send a batch of transactions
                 _ = queue_txs_time.tick() => {
-                    let target_head = *target_head.read();
-                    self.queue_txs(&tracker, &tx_block_queue, &target_view_client, target_head, have_stop_height).await?;
+                    self.queue_txs(&tracker, &tx_block_queue, &target_view_client, have_stop_height).await?;
+                    let unobserved = tracker.lock().reforward_candidates(*target_height.read());
+                    Self::reforward_transactions(&target_client, unobserved).await?;
                 }
                 tx_batch = blocks_sent.recv() => {
-                    let tx_batch = tx_batch.unwrap();
-                    source_hash = tx_batch.source_hash;
-                    // lock the tracker before removing the block from the queue so that
-                    // we don't call on_target_block() in the other thread between removing the block
-                    // and calling on_txs_sent(), because that could lead to a bug looking up transactions
-                    // in TxTracker::get_tx()
-                    let mut tracker = tracker.lock();
-                    {
-                        let mut tx_block_queue = tx_block_queue.lock();
-                        let b = tx_block_queue.pop_front().unwrap();
-                        assert!(b.source_height == tx_batch.source_height);
+                    let Some(tx_batch) = tx_batch else {
+                        if !shutdown.is_cancelled() {
+                            anyhow::bail!("send tx loop exited unexpectedly");
+                        }
+                        break;
                     };
-                    let target_height = *target_height.read();
-                    let new_delay = tracker.on_txs_sent(
-                        &tx_block_queue,
-                        &self.db,
-                        crate::chain_tracker::SentBatch::MappedBlock(tx_batch),
-                        target_height,
-                    )?;
-                    *send_delay.lock() = new_delay;
+                    source_hash = tx_batch.source_hash;
+                    self.record_sent_batch(tx_batch, &tracker, &tx_block_queue, &target_height, &send_delay)?;
                 }
                 msg = accounts_to_unstake.recv() => {
                     let staked_accounts = msg.unwrap();
@@ -1915,6 +2250,33 @@ impl<T: ChainAccess> TxMirror<T> {
                     return Ok(());
                 }
             }
+        }
+        Self::drain_sent_txs(&tracker, &mut accounts_to_unstake).await
+    }
+
+    // waits until the still-running target indexer observes every sent tx in a
+    // target block, since a restart would resume past any tx not yet included
+    async fn drain_sent_txs(
+        tracker: &Mutex<crate::chain_tracker::TxTracker>,
+        accounts_to_unstake: &mut mpsc::Receiver<HashMap<(AccountId, PublicKey), AccountId>>,
+    ) -> anyhow::Result<()> {
+        const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+        tracing::info!(target: "mirror", "stopped sending, waiting for already sent transactions to appear on the target chain");
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        loop {
+            // discard unstake events so the indexer never blocks on a full
+            // channel, which would stop it from observing the sent txs
+            while accounts_to_unstake.try_recv().is_ok() {}
+            let sent_txs_remaining = tracker.lock().sent_txs_remaining();
+            if sent_txs_remaining == 0 {
+                tracing::info!(target: "mirror", "all sent transactions observed on the target chain, exiting after drain");
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                tracing::warn!(target: "mirror", sent_txs_remaining, "drain timed out with sent transactions never observed on the target chain");
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -1954,11 +2316,20 @@ impl<T: ChainAccess> TxMirror<T> {
             let msg = target_stream.recv().await.unwrap();
             let height = msg.block.header.height;
 
-            {
+            let target_block_info = {
                 let mut tracker = tracker.lock();
-                // TODO: handle the return value. it is possible we want to unstake or update nonces
-                // after a restart.
-                tracker.on_target_block(&tx_block_queue, db, msg)?;
+                tracker.on_target_block(&tx_block_queue, db, msg)?
+            };
+            // After a restart, the receipts of key-adding txs sent by the previous run can execute
+            // in the blocks we're catching up on here. on_target_block() has already removed their
+            // pending outcomes from the DB, so if we dropped these updates, those keys' nonces
+            // would stay pending forever and every tx signed with them would be skipped.
+            // TODO: also unstake target_block_info.staked_accounts after a restart.
+            for access_key_update in target_block_info.access_key_updates {
+                let nonce =
+                    crate::fetch_nonce(target_view_client, &access_key_update.nonce_key).await?;
+                let mut tracker = tracker.lock();
+                tracker.try_set_nonces(tx_block_queue, db, access_key_update, nonce)?;
             }
 
             match head {
@@ -1980,7 +2351,13 @@ impl<T: ChainAccess> TxMirror<T> {
         self,
         stop_height: Option<BlockHeight>,
         target_home: PathBuf,
+        actor_system: near_async::ActorSystem,
+        shutdown: CancellationToken,
     ) -> anyhow::Result<()> {
+        clear_finished_pending_outcomes(&self.db)?;
+        // With a stop height on a static source, the last blocks before it are sent without
+        // the create-account lookahead, since no blocks come after them.
+        let have_stop_height = stop_height.is_some() && !self.source_chain_access.source_grows();
         let last_stored_height = get_last_source_height(&self.db)?;
         let last_height = last_stored_height.unwrap_or(self.target_genesis_height - 1);
 
@@ -2031,7 +2408,8 @@ impl<T: ChainAccess> TxMirror<T> {
         let tx_block_queue = Arc::new(Mutex::new(VecDeque::new()));
 
         let tx_block_queue2 = tx_block_queue.clone();
-        let _index_target_task = tokio::task::spawn(async move {
+        let actor_system2 = actor_system.clone();
+        let index_target_task = tokio::task::spawn(async move {
             let res = Self::index_target_loop(
                 tracker2,
                 tx_block_queue2,
@@ -2041,6 +2419,7 @@ impl<T: ChainAccess> TxMirror<T> {
                 unstake_tx,
                 target_height2,
                 target_head2,
+                actor_system2,
             )
             .await;
             if let Err(res) = target_indexer_done_tx.send(res) {
@@ -2060,7 +2439,6 @@ impl<T: ChainAccess> TxMirror<T> {
             .tx_batch_interval
             .unwrap_or(self.target_min_block_production_delay + Duration::from_millis(100));
 
-        let initial_target_head = *target_head.read();
         if last_stored_height.is_none() {
             // send any extra function call-initiated create accounts for the first few blocks right now
             // we set source_hash to 0 because we don't actually care about it here, and it doesn't even exist since these are
@@ -2074,7 +2452,6 @@ impl<T: ChainAccess> TxMirror<T> {
             for h in next_heights {
                 self.add_create_account_txs(
                     h,
-                    initial_target_head,
                     &tracker,
                     &tx_block_queue,
                     &target_view_client,
@@ -2097,8 +2474,13 @@ impl<T: ChainAccess> TxMirror<T> {
                     let mut tx_block_queue = tx_block_queue.lock();
                     TxBatch::from(&tx_block_queue.pop_front().unwrap())
                 };
-                Self::send_transactions(&rpc_handler, b.txs.iter_mut().map(|(_tx_ref, tx)| tx))
-                    .await?;
+                let ref_hash = *target_head.read();
+                Self::send_transactions(
+                    &rpc_handler,
+                    b.txs.iter_mut().map(|(_tx_ref, tx)| tx),
+                    ref_hash,
+                )
+                .await?;
                 let mut tracker = tracker.lock();
                 send_delay = tracker.on_txs_sent(
                     &tx_block_queue,
@@ -2108,44 +2490,37 @@ impl<T: ChainAccess> TxMirror<T> {
                 )?;
             }
         }
-        self.queue_txs(
-            &tracker,
-            &tx_block_queue,
-            &target_view_client,
-            initial_target_head,
-            stop_height.is_some(),
-        )
-        .await?;
+        self.queue_txs(&tracker, &tx_block_queue, &target_view_client, have_stop_height).await?;
 
         let send_delay = Arc::new(Mutex::new(send_delay));
         let send_delay2 = send_delay.clone();
         let (blocks_sent_tx, blocks_sent_rx) = mpsc::channel(10);
         let tx_block_queue2 = tx_block_queue.clone();
         let rpc_handler2 = rpc_handler.clone();
+        let send_target_head = target_head.clone();
         let db = self.db.clone();
-        let (send_txs_done_tx, send_txs_done_rx) =
-            tokio::sync::oneshot::channel::<anyhow::Result<()>>();
-        let _send_txs_task = tokio::task::spawn(async move {
-            let res = Self::send_txs_loop(
-                db,
-                blocks_sent_tx,
-                tx_block_queue2,
-                send_time,
-                send_delay2,
-                rpc_handler2,
-            )
-            .await;
-            if let Err(err) = send_txs_done_tx.send(res) {
-                tracing::error!(target: "mirror", ?err, "failed send txs loop res");
+        let send_txs_task = tokio::task::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                Self::send_txs_loop(
+                    db,
+                    blocks_sent_tx,
+                    tx_block_queue2,
+                    send_time,
+                    send_delay2,
+                    rpc_handler2,
+                    send_target_head,
+                    shutdown,
+                )
+                .await
             }
         });
-        tokio::select! {
+        let result = tokio::select! {
             res = self.queue_txs_loop(
                 tracker, tx_block_queue, rpc_handler, target_view_client,
                 blocks_sent_rx, unstake_rx, send_delay, target_height, target_head,
-                source_hash, stop_height.is_some(),
+                source_hash, have_stop_height, shutdown,
             ) => {
-                // TODO: cancel other threads
                 res
             }
             res = target_indexer_done_rx => {
@@ -2153,11 +2528,30 @@ impl<T: ChainAccess> TxMirror<T> {
                 tracing::error!(target: "mirror", ?res, "target indexer thread exited");
                 res.context("target indexer thread failure")
             }
-            res = send_txs_done_rx => {
-                let res = res.unwrap();
-                tracing::error!(target: "mirror", ?res, "transaction sending thread exited");
-                res.context("target indexer thread failure")
-            }
+        };
+        index_target_task.abort();
+        send_txs_task.abort();
+        let _ = index_target_task.await;
+        let send_txs_result = send_txs_task.await;
+        actor_system.stop();
+        if let Some(err) = Self::send_txs_loop_error(send_txs_result) {
+            tracing::error!(target: "mirror", ?err, "transaction sending thread exited");
+            return Err(err.context("transaction sending thread failure"));
+        }
+        result
+    }
+
+    // queue_txs_loop only sees the send loop exit as a closed channel; the
+    // underlying error or panic is in the join result
+    fn send_txs_loop_error(
+        join_result: Result<anyhow::Result<()>, JoinError>,
+    ) -> Option<anyhow::Error> {
+        match join_result {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err),
+            // cancelled means our own abort() above, not a failure
+            Err(join_error) if join_error.is_cancelled() => None,
+            Err(join_error) => Some(anyhow::anyhow!(join_error)),
         }
     }
 }
@@ -2169,7 +2563,9 @@ async fn run<P: AsRef<Path>>(
     secret: Option<[u8; crate::secret::SECRET_LEN]>,
     stop_height: Option<BlockHeight>,
     online_source: bool,
+    source_cloud_archive: bool,
     config_path: Option<P>,
+    shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     let config: MirrorConfig = match config_path {
         Some(p) => {
@@ -2180,7 +2576,28 @@ async fn run<P: AsRef<Path>>(
         }
         None => Default::default(),
     };
-    if !online_source {
+    let target_config =
+        nearcore::config::load_config(target_home.as_ref(), GenesisValidationMode::UnsafeFast)
+            .with_context(|| {
+                format!("Error loading target config from {:?}", target_home.as_ref())
+            })?;
+    let actor_system = near_async::ActorSystem::new();
+    if source_cloud_archive {
+        // Boxed: the source's open and the mirror's run are large futures, and
+        // `run`'s frame holds the other source modes' already.
+        Box::pin(run_from_cloud_archive(
+            source_home.as_ref(),
+            target_home.as_ref(),
+            &target_config,
+            mirror_db_path.as_deref(),
+            secret,
+            stop_height,
+            config,
+            actor_system,
+            shutdown,
+        ))
+        .await
+    } else if !online_source {
         let source_chain_access = crate::offline::ChainAccess::new(source_home)?;
         let stop_height = stop_height.unwrap_or(
             source_chain_access.head_height().await.context("could not fetch source chain head")?,
@@ -2188,21 +2605,171 @@ async fn run<P: AsRef<Path>>(
         TxMirror::new(
             source_chain_access,
             target_home.as_ref(),
+            &target_config,
             mirror_db_path.as_deref(),
             secret,
             config,
         )?
-        .run(Some(stop_height), target_home.as_ref().to_path_buf())
+        .run(Some(stop_height), target_home.as_ref().to_path_buf(), actor_system, shutdown)
         .await
     } else {
         TxMirror::new(
-            crate::online::ChainAccess::new(source_home).await?,
+            crate::online::ChainAccess::new(source_home, actor_system.clone()).await?,
             target_home.as_ref(),
+            &target_config,
             mirror_db_path.as_deref(),
             secret,
             config,
         )?
-        .run(stop_height, target_home.as_ref().to_path_buf())
+        .run(stop_height, target_home.as_ref().to_path_buf(), actor_system, shutdown)
         .await
+    }
+}
+
+/// `run` with `--source-cloud-archive`: the source store is filled out of the bucket and
+/// extended by a background task for as long as the mirror runs.
+async fn run_from_cloud_archive(
+    source_home: &Path,
+    target_home: &Path,
+    target_config: &NearConfig,
+    mirror_db_path: Option<&Path>,
+    secret: Option<[u8; crate::secret::SECRET_LEN]>,
+    stop_height: Option<BlockHeight>,
+    config: MirrorConfig,
+    actor_system: near_async::ActorSystem,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    // The source store opens where the mirror goes on from: the height after the last
+    // one it sent, or the target chain's genesis on a first run. The bucket has to
+    // hold that height and a block below it.
+    let genesis_height = target_config.genesis.config.genesis_height;
+    let last_source_height = read_last_source_height(&resolve_mirror_db_path(
+        target_home,
+        target_config,
+        mirror_db_path,
+    ))?;
+    let start_height = last_source_height.map_or(genesis_height, |height| height + 1);
+    let source = Box::pin(crate::cloud_archive::CloudArchiveSource::open(
+        source_home,
+        start_height.max(genesis_height),
+        shutdown.clone(),
+    ))
+    .await?;
+    let result = async {
+        TxMirror::new(
+            source.chain_access,
+            target_home,
+            target_config,
+            mirror_db_path,
+            secret,
+            config,
+        )?
+        .run(stop_height, target_home.to_path_buf(), actor_system, shutdown)
+        .await
+    }
+    .await;
+    // The extender retries a failed extend on its next tick, so it fails only by
+    // panicking. It is stopped either way, before the mirror's error is returned.
+    let extender_result = source.extender.stop().await;
+    result.and(extender_result)
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use near_crypto::{KeyType, SecretKey};
+    use near_primitives::hash::CryptoHash;
+    use near_primitives::transaction::Transaction;
+    use std::collections::HashSet;
+
+    fn make_mapping(nonce_kind: NonceKind, nonce_mode: NonceMode) -> TxMapping {
+        let secret_key = SecretKey::from_seed(KeyType::ED25519, "mirror-test");
+        TxMapping {
+            source_signer_id: "source.near".parse().unwrap(),
+            source_receiver_id: "receiver.near".parse().unwrap(),
+            target_signer_id: "target.near".parse().unwrap(),
+            target_receiver_id: "target-receiver.near".parse().unwrap(),
+            target_secret_key: secret_key,
+            actions: vec![],
+            provenance: MappedTxProvenance::MappedSourceTx(1, ShardId::new(0), 0),
+            nonce_updates: HashSet::new(),
+            nonce_kind,
+            nonce_mode,
+        }
+    }
+
+    #[test]
+    fn test_mapped_tx_access_key_monotonic_produces_v0() {
+        let mapping = make_mapping(NonceKind::AccessKey, NonceMode::Monotonic);
+        let mapped = MappedTx::new(mapping, 42);
+        assert!(matches!(mapped.target_tx, Transaction::V0(_)));
+        assert_eq!(mapped.target_tx.nonce().nonce(), 42);
+        assert_eq!(mapped.target_tx.nonce().nonce_index(), None);
+        assert_eq!(mapped.target_tx.nonce_mode(), NonceMode::Monotonic);
+    }
+
+    #[test]
+    fn test_mapped_tx_access_key_strict_produces_v1() {
+        let mapping = make_mapping(NonceKind::AccessKey, NonceMode::Strict);
+        let mapped = MappedTx::new(mapping, 42);
+        assert!(matches!(mapped.target_tx, Transaction::V1(_)));
+        assert_eq!(mapped.target_tx.nonce().nonce(), 42);
+        assert_eq!(mapped.target_tx.nonce().nonce_index(), None);
+        assert_eq!(mapped.target_tx.nonce_mode(), NonceMode::Strict);
+    }
+
+    #[test]
+    fn test_mapped_tx_gas_key_produces_v1() {
+        let mapping = make_mapping(NonceKind::GasKey(7), NonceMode::Monotonic);
+        let mapped = MappedTx::new(mapping, 42);
+        assert!(matches!(mapped.target_tx, Transaction::V1(_)));
+        assert_eq!(mapped.target_tx.nonce().nonce(), 42);
+        assert_eq!(mapped.target_tx.nonce().nonce_index(), Some(7));
+    }
+
+    #[test]
+    fn test_mapped_tx_sign_references_given_block() {
+        let ref_hash = CryptoHash::hash_bytes(b"target head");
+        for (nonce_kind, nonce_mode) in [
+            (NonceKind::AccessKey, NonceMode::Monotonic),
+            (NonceKind::AccessKey, NonceMode::Strict),
+            (NonceKind::GasKey(7), NonceMode::Monotonic),
+        ] {
+            let mapping = make_mapping(nonce_kind, nonce_mode);
+            let public_key = mapping.target_secret_key.public_key();
+            let mapped = MappedTx::new(mapping, 42);
+
+            let signed_tx = mapped.sign(ref_hash);
+
+            assert_eq!(signed_tx.transaction.block_hash(), &ref_hash);
+            assert_eq!(signed_tx.transaction.nonce(), mapped.target_tx.nonce());
+            assert!(signed_tx.signature.verify(signed_tx.get_hash().as_ref(), &public_key));
+        }
+    }
+
+    #[test]
+    fn test_db_key_distinct_for_different_indices() {
+        let public_key = SecretKey::from_seed(KeyType::ED25519, "test").public_key();
+        let account_id: AccountId = "test.near".parse().unwrap();
+
+        let key_access = NonceLookupKey {
+            account_id: account_id.clone(),
+            public_key: public_key.clone(),
+            kind: NonceKind::AccessKey,
+        };
+        let key_gas0 = NonceLookupKey {
+            account_id: account_id.clone(),
+            public_key: public_key.clone(),
+            kind: NonceKind::GasKey(0),
+        };
+        let key_gas1 = NonceLookupKey { account_id, public_key, kind: NonceKind::GasKey(1) };
+
+        let bytes_access = key_access.db_key();
+        let bytes_gas0 = key_gas0.db_key();
+        let bytes_gas1 = key_gas1.db_key();
+
+        assert_ne!(bytes_access, bytes_gas0);
+        assert_ne!(bytes_access, bytes_gas1);
+        assert_ne!(bytes_gas0, bytes_gas1);
     }
 }

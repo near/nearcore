@@ -1,16 +1,14 @@
 use super::AccessOptions;
 use crate::adapter::trie_store::TrieStoreAdapter;
-use crate::config::PrefetchConfig;
 use crate::sync_utils::Monitor;
 use crate::{StorageError, Trie, TrieCache, TrieConfig, TrieStorage, metrics};
 use crossbeam::select;
 use near_o11y::metrics::prometheus;
 use near_o11y::metrics::prometheus::core::GenericGauge;
-use near_o11y::tracing::error;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::trie_key::TrieKey;
-use near_primitives::types::{AccountId, ShardId, StateRoot};
+use near_primitives::types::{ShardId, StateRoot};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread;
@@ -80,12 +78,6 @@ pub struct PrefetchApi {
     shard_cache: TrieCache,
 
     pub enable_receipt_prefetching: bool,
-    /// Configured accounts will be prefetched as SWEAT token account, if predecessor is listed as receiver.
-    pub sweat_prefetch_receivers: Vec<AccountId>,
-    /// List of allowed predecessor accounts for SWEAT prefetching.
-    pub sweat_prefetch_senders: Vec<AccountId>,
-    pub claim_sweat_prefetch_config: Vec<PrefetchConfig>,
-    pub kaiching_prefetch_config: Vec<PrefetchConfig>,
 
     pub shard_uid: ShardUId,
 }
@@ -258,7 +250,7 @@ impl TrieStorage for TriePrefetchingStorage {
             }
             PrefetcherResult::Prefetched(value) => Ok(value),
             PrefetcherResult::Pending => {
-                // yield once before calling `block_get` that will check for data to be present again.
+                // yield once before calling `blocking_get` that will check for data to be present again.
                 thread::yield_now();
                 self.prefetching
                     .blocking_get(*hash)
@@ -395,20 +387,12 @@ impl PrefetchApi {
         trie_config: &TrieConfig,
     ) -> (Self, PrefetchingThreadsHandle) {
         let (work_queue_tx, work_queue_rx) = crossbeam::channel::bounded(MAX_QUEUED_WORK_ITEMS);
-        let sweat_prefetch_receivers = trie_config.sweat_prefetch_receivers.clone();
-        let sweat_prefetch_senders = trie_config.sweat_prefetch_senders.clone();
         let enable_receipt_prefetching = trie_config.enable_receipt_prefetching;
-        let claim_sweat_prefetch_config = trie_config.claim_sweat_prefetch_config.clone();
-        let kaiching_prefetch_config = trie_config.kaiching_prefetch_config.clone();
         let this = Self {
             work_queue_tx,
             work_queue_rx,
             prefetching: PrefetchStagingArea::new(shard_uid.shard_id()),
             enable_receipt_prefetching,
-            sweat_prefetch_receivers,
-            sweat_prefetch_senders,
-            claim_sweat_prefetch_config,
-            kaiching_prefetch_config,
             shard_uid,
             store,
             shard_cache,
@@ -430,15 +414,6 @@ impl PrefetchApi {
             crossbeam::channel::TrySendError::Full(_) => PrefetchError::QueueFull,
             crossbeam::channel::TrySendError::Disconnected(_) => PrefetchError::QueueDisconnected,
         })
-    }
-
-    pub fn make_storage(&self) -> Arc<dyn TrieStorage> {
-        Arc::new(TriePrefetchingStorage::new(
-            self.store.clone(),
-            self.shard_uid,
-            self.shard_cache.clone(),
-            self.prefetching.clone(),
-        ))
     }
 
     pub fn start_io_thread(

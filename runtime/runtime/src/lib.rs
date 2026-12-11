@@ -1,23 +1,34 @@
 // cspell:ignore contractregistry
 
+pub use crate::access_keys::initial_nonce_value;
+use crate::access_keys::{
+    action_add_key, action_delete_key, action_transfer_to_gas_key, action_withdraw_from_gas_key,
+};
 use crate::actions::*;
 use crate::config::{
-    exec_fee, safe_add_balance, safe_add_compute, safe_gas_to_balance, total_deposit,
+    safe_add_balance, safe_add_compute, safe_gas_to_balance, total_deposit,
     total_prepaid_exec_fees, total_prepaid_gas,
 };
-use crate::congestion_control::DelayedReceiptQueueWrapper;
-use crate::metrics::{
-    TRANSACTION_BATCH_SIGNATURE_VERIFY_FAILURE_TOTAL,
-    TRANSACTION_BATCH_SIGNATURE_VERIFY_SUCCESS_TOTAL,
+use crate::congestion_control::{DelayedReceiptQueueWrapper, IteratedReceipt};
+use crate::contract_compilation_status::contract_compilation_is_admitted;
+pub use crate::external_call::{
+    EccDryRun, EccDryRunContext, EccDryRunOutput, ExternalCallsInChunk, ProcessedExternalCall,
+    dry_run_external_call, dry_run_external_call_with_output,
 };
+use crate::external_call::{ExternalCallResult, process_external_call};
+use crate::function_call::action_function_call;
 use crate::prefetch::TriePrefetcher;
+use crate::receipt_compilation::preflight_receipt_contracts;
 pub use crate::types::SignedValidPeriodTransactions;
 use crate::verifier::{
-    StorageStakingError, check_storage_stake, validate_receipt, validate_transaction_well_formed,
+    StorageStakingError, check_storage_stake, validate_receipt, validate_transaction_envelope,
 };
 pub use crate::verifier::{
-    ZERO_BALANCE_ACCOUNT_STORAGE_LIMIT, get_signer_and_access_key, set_tx_state_changes,
-    validate_transaction, verify_and_charge_tx_ephemeral,
+    TxAuthorization, TxAuthorizationRef, ZERO_BALANCE_ACCOUNT_STORAGE_LIMIT,
+    call_can_run_at_account, ecc_cost_for_account, get_signer_and_authorization, is_bootstrap,
+    set_tx_state_changes, validate_envelope, validate_transaction,
+    verify_and_charge_access_key_tx_ephemeral, verify_and_charge_tx_ephemeral,
+    verify_ecc_ephemeral,
 };
 use ahash::RandomState as AHashRandomState;
 use bandwidth_scheduler::{BandwidthSchedulerOutput, run_bandwidth_scheduler};
@@ -25,40 +36,45 @@ use config::{total_prepaid_send_fees, tx_cost};
 use congestion_control::ReceiptSink;
 pub use congestion_control::bootstrap_congestion_info;
 use global_contracts::{
-    AccountContractAccessExt, action_deploy_global_contract, action_use_global_contract,
+    action_deploy_global_contract, action_use_global_contract,
     apply_global_contract_distribution_receipt,
 };
 use itertools::Itertools;
 use metrics::ApplyMetrics;
 pub use near_crypto;
-use near_crypto::{PublicKey, Signature};
-use near_parameters::{ActionCosts, RuntimeConfig};
+use near_crypto::PublicKey;
+use near_parameters::vm::Config as VmConfig;
+use near_parameters::{ActionCosts, RuntimeConfig, RuntimeConfigStore};
 pub use near_primitives;
-use near_primitives::account::Account;
+use near_primitives::account::{AccessKey, Account, AccountContract};
 use near_primitives::bandwidth_scheduler::{BandwidthRequests, BlockBandwidthRequests};
-use near_primitives::chunk_apply_stats::ChunkApplyStatsV0;
+use near_primitives::chunk_apply_stats::ChunkApplyStatsV1;
 use near_primitives::congestion_info::{BlockCongestionInfo, CongestionInfo};
 use near_primitives::errors::{
     ActionError, ActionErrorKind, EpochError, IntegerOverflowError, InvalidAccessKeyError,
     InvalidTxError, RuntimeError, TxExecutionError,
 };
-use near_primitives::hash::CryptoHash;
+use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::receipt::{
-    DataReceipt, PromiseYieldIndices, PromiseYieldTimeout, Receipt, ReceiptEnum,
-    ReceiptOrStateStoredReceipt, ReceiptV0, ReceivedData, VersionedActionReceipt,
+    DataReceipt, ProcessedReceipt, PromiseYieldIndices, PromiseYieldTimeout, Receipt, ReceiptEnum,
+    ReceiptOrigin, ReceiptOriginReceipt, ReceiptOriginTransaction, ReceiptSource, ReceiptToTxInfo,
+    ReceiptToTxInfoV1, ReceiptV0, ReceivedData, StateStoredReceipt, VersionedActionReceipt,
     VersionedReceiptEnum,
 };
 use near_primitives::sandbox::state_patch::SandboxStatePatch;
+use near_primitives::shard_layout::ShardLayout;
 use near_primitives::state_record::StateRecord;
 use near_primitives::stateless_validation::contract_distribution::ContractUpdates;
 use near_primitives::transaction::{
-    Action, ExecutionMetadata, ExecutionOutcome, ExecutionOutcomeWithId, ExecutionStatus, LogEntry,
-    SignedTransaction, TransferAction,
+    Action, ECC_METHOD_NAME, EccTransaction, ExecutionMetadata, ExecutionMetadataV4,
+    ExecutionOutcome, ExecutionOutcomeWithId, ExecutionStatus, LogEntry, TransactionEnvelope,
+    TransferAction,
 };
 use near_primitives::trie_key::TrieKey;
+use near_primitives::types::PromiseYieldStatus;
 use near_primitives::types::{
-    AccountId, Balance, BlockHeight, Compute, EpochHeight, EpochId, EpochInfoProvider, Gas,
-    RawStateChangesWithTrieKey, ShardId, StateChangeCause, StateRoot,
+    AccountId, Balance, BlockHeight, Compute, EpochHeight, EpochId, EpochInfoProvider, Gas, Nonce,
+    NonceIndex, RawStateChangesWithTrieKey, ShardId, StateChangeCause, StateRoot, VmGeneration,
     validator_stake::ValidatorStake,
 };
 use near_primitives::utils::{
@@ -67,58 +83,85 @@ use near_primitives::utils::{
 };
 use near_primitives::version::{ProtocolFeature, ProtocolVersion};
 use near_primitives_core::apply::ApplyChunkReason;
-use near_store::trie::AccessOptions;
 use near_store::trie::receipts_column_helper::DelayedReceiptQueue;
 use near_store::trie::update::TrieUpdateResult;
+use near_store::trie::{AccessOptions, NewTrieNodes};
 use near_store::{
-    PartialStorage, StorageError, Trie, TrieAccess, TrieChanges, TrieUpdate, get, get_access_key,
-    get_account, get_postponed_receipt, get_promise_yield_receipt, get_pure, get_received_data,
-    has_received_data, remove_postponed_receipt, remove_promise_yield_receipt, set, set_access_key,
-    set_account, set_postponed_receipt, set_promise_yield_receipt, set_received_data,
+    ContractCompilationAdmission, PartialStorage, StorageError, Trie, TrieAccess, TrieChanges,
+    TrieUpdate, get, get_access_key, get_account, get_gas_key_nonce, get_postponed_receipt,
+    get_promise_yield_receipt, get_promise_yield_status, get_pure, get_received_data,
+    get_received_data_size, get_yield_id_for_data_id, has_received_data, remove_postponed_receipt,
+    remove_promise_yield_receipt, remove_promise_yield_status, remove_yield_id_mappings, set,
+    set_access_key, set_access_key_by_handle, set_account, set_gas_key_nonce,
+    set_postponed_receipt, set_promise_yield_receipt, set_received_data,
 };
+use near_vm_runner::CompilePriority;
 use near_vm_runner::ContractCode;
 use near_vm_runner::ContractRuntimeCache;
 use near_vm_runner::ProfileDataV3;
 use near_vm_runner::logic::ReturnData;
 use near_vm_runner::logic::types::PromiseResult;
 pub use near_vm_runner::with_ext_cost_counter;
-use num_integer::Integer;
-use pipelining::ReceiptPreparationPipeline;
+use pipelining::{PreparationSubmission, ReceiptPreparationPipeline};
 use rayon::prelude::*;
-use smallvec::SmallVec;
+use receipt_runtime_configs::ReceiptRuntimeConfigs;
 use std::cmp::max;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use tracing::instrument;
 use verifier::ValidateReceiptMode;
 
+mod access_keys;
+mod action_validation;
 mod actions;
 #[cfg(test)]
 mod actions_test_utils;
 pub mod adapter;
 mod bandwidth_scheduler;
+pub mod cache_warming;
 pub mod config;
 mod congestion_control;
+mod contract_code;
+mod contract_compilation_status;
+mod contract_preparation;
 mod conversions;
 mod deterministic_account_id;
 pub mod ext;
+mod external_call;
+mod function_call;
 mod global_contracts;
 pub mod metrics;
 mod pipelining;
 mod prefetch;
+mod receipt_compilation;
 pub mod receipt_manager;
+mod receipt_runtime_configs;
 pub mod state_viewer;
 #[cfg(test)]
 mod tests;
 mod types;
+mod universal_account_id;
 mod verifier;
+mod wallet_contract;
 
 const EXPECT_ACCOUNT_EXISTS: &str = "account exists, checked above";
 
 pub struct PostState {
     pub trie_update: TrieUpdate,
+    /// The nodes that the apply of the chunk added to the trie, which it sends once it has
+    /// finalized the changes in `trie_update`, later than it calls the callback with the post
+    /// state. The sender is dropped without sending if the apply fails.
+    pub new_nodes: Receiver<PostStateNodes>,
+}
+
+/// What the apply of a chunk added to the trie, with the state root it led to.
+#[derive(Debug)]
+pub struct PostStateNodes {
+    pub state_root: StateRoot,
+    pub nodes: NewTrieNodes,
 }
 
 impl Debug for PostState {
@@ -152,14 +195,26 @@ impl PostStateReadyCallback {
     }
 }
 
+/// The chunk's parent block, on top of which the chunk producer built the chunk. The producer
+/// checks the chunk's transactions against this block before the block the chunk goes into
+/// exists, so the checks see it here too: a signed transaction's signature check, and the run
+/// of an external call, which takes the place of that check.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrevBlockContext {
+    pub hash: CryptoHash,
+    pub height: BlockHeight,
+    pub epoch_id: EpochId,
+    pub epoch_height: EpochHeight,
+    /// The number of non-leap-nanoseconds since January 1, 1970 0:00:00 UTC.
+    pub timestamp: u64,
+}
+
 #[derive(Debug)]
 pub struct ApplyState {
     /// Points to a phase of the chain lifecycle that we want to run apply for.
     pub apply_reason: ApplyChunkReason,
     /// Currently building block height.
     pub block_height: BlockHeight,
-    /// Prev block hash
-    pub prev_block_hash: CryptoHash,
     /// To which shard the applied chunk belongs.
     pub shard_id: ShardId,
     /// Current epoch id
@@ -171,20 +226,36 @@ pub struct ApplyState {
     /// The current block timestamp (number of non-leap-nanoseconds since January 1, 1970 0:00:00 UTC).
     pub block_timestamp: u64,
     /// Gas limit for a given chunk.
-    /// If None is given, assumes there is no gas limit.
+    /// If None is given, assumes there is no gas limit, and no limit of the ECCs in the chunk.
     pub gas_limit: Option<Gas>,
     /// Current random seed (from current block vrf output).
     pub random_seed: CryptoHash,
+    /// The chunk's parent block.
+    pub prev_block: PrevBlockContext,
     /// Current Protocol version when we apply the state transition
     pub current_protocol_version: ProtocolVersion,
     /// The Runtime config to use for the current transition.
     pub config: Arc<RuntimeConfig>,
+    /// The Runtime configs of all protocol versions. Receipts created at an older protocol version
+    /// pay their static fees with the config of that version, see `ReceiptRuntimeConfigs`.
+    /// `config` must be its config of `current_protocol_version`.
+    pub config_store: Arc<RuntimeConfigStore>,
+    /// If `Some`, the next epoch's `wasm_config` differs from the current one
+    /// in ways that would invalidate the compiled-contract cache (e.g., a VM-kind
+    /// upgrade is scheduled for the next epoch boundary). Hooks throughout the
+    /// runtime use this to pre-warm the cache for the upcoming VM, so the boundary
+    /// doesn't trigger a re-compile avalanche. `None` in steady state.
+    pub next_wasm_config: Option<Arc<VmConfig>>,
+    /// Consensus VM generation from `RuntimeConfigStore::vm_generation`.
+    pub vm_generation: VmGeneration,
     /// Cache for compiled contracts.
     pub cache: Option<Box<dyn ContractRuntimeCache>>,
     /// Cache for trie node accesses.
     pub trie_access_tracker_state: Arc<ext::AccountingState>,
     /// Whether the chunk being applied is new.
     pub is_new_chunk: bool,
+    /// Whether to record receipt-to-transaction origin mappings.
+    pub save_receipt_to_tx: bool,
     /// Congestion level on each shard based on the latest known chunk header of each shard.
     ///
     /// The map must be empty if congestion control is disabled in the previous
@@ -201,6 +272,46 @@ pub struct ApplyState {
 }
 
 impl ApplyState {
+    /// The state the chunk producer runs an ECC with before packing it. See `EccDryRunContext`.
+    pub(crate) fn for_ecc_dry_run(context: EccDryRunContext) -> Self {
+        let EccDryRunContext {
+            shard_id,
+            epoch_id,
+            protocol_version,
+            config,
+            config_store,
+            vm_generation,
+            gas_price,
+            prev_block,
+            cache,
+            apply_reason,
+        } = context;
+        Self {
+            apply_reason,
+            block_height: prev_block.height + 1,
+            shard_id,
+            epoch_id,
+            epoch_height: prev_block.epoch_height,
+            gas_price,
+            block_timestamp: prev_block.timestamp,
+            gas_limit: None,
+            random_seed: CryptoHash::default(),
+            prev_block,
+            current_protocol_version: protocol_version,
+            config,
+            config_store,
+            next_wasm_config: None,
+            vm_generation,
+            cache,
+            trie_access_tracker_state: Default::default(),
+            is_new_chunk: true,
+            save_receipt_to_tx: false,
+            congestion_info: BlockCongestionInfo::default(),
+            bandwidth_requests: BlockBandwidthRequests::empty(),
+            on_post_state_ready: None,
+        }
+    }
+
     pub fn create_receipt_id(
         &self,
         parent_receipt_id: &CryptoHash,
@@ -223,16 +334,146 @@ pub struct ValidatorAccountsUpdate {
     pub protocol_treasury_account_id: Option<AccountId>,
 }
 
+/// Constraints from pending (included-but-not-yet-certified) transactions
+/// for balance and nonce validation during chunk production.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingConstraints {
+    /// Total balance already committed by this account's pending access key
+    /// transactions (total_cost) plus pending gas key deposit costs.
+    pub paid_from_balance: Balance,
+    /// Total gas key cost already committed by pending gas key transactions
+    /// signed with this key, plus any pending WithdrawFromGasKey amounts
+    /// targeting this key.
+    pub paid_from_gas_key: Balance,
+    /// Maximum nonce seen among pending transactions for this (account, key,
+    /// nonce_index) combination.
+    pub max_nonce: Nonce,
+    /// Maximum nonce seen among pending self-signed universal state inits from
+    /// this account. Their nonce lives on the account rather than on a key, so
+    /// it is tracked apart from `max_nonce` and read only while the account is
+    /// still uninitialized, where it is the only nonce there is.
+    pub max_bootstrap_nonce: Nonce,
+}
+
+impl Default for PendingConstraints {
+    fn default() -> Self {
+        Self {
+            paid_from_balance: Balance::ZERO,
+            paid_from_gas_key: Balance::ZERO,
+            max_nonce: 0,
+            max_bootstrap_nonce: 0,
+        }
+    }
+}
+
+/// Outcome of transaction verification and charging.
+///
+/// Returned by both `verify_and_charge_access_key_tx_ephemeral` and
+/// `verify_and_charge_gas_key_tx_ephemeral`. Neither function mutates state;
+/// callers apply changes based on the variant:
+/// - `Success`: apply all state changes via `VerificationResult::apply`.
+/// - `DepositFailed`: apply gas-only state changes via `VerificationResult::apply`
+///   (only returned by gas key path).
+/// - `Failed`: no state changes.
+#[derive(Debug)]
+pub enum TxVerdict {
+    /// All checks passed.
+    Success(VerificationResult),
+    /// Gas key valid with sufficient gas balance, but account can't cover deposit.
+    /// Gas key balance is deducted, account balance unchanged.
+    DepositFailed { result: VerificationResult, error: InvalidTxError },
+    /// Hard failure (bad key, bad nonce, insufficient balance). No state changes.
+    Failed(InvalidTxError),
+}
+
 #[derive(Debug)]
 pub struct VerificationResult {
     /// The amount gas that was burnt to convert the transaction into a receipt and send it.
     pub gas_burnt: Gas,
+    /// Total amount of the compute budget of a chunk used by converting this
+    /// transaction into a receipt.
+    pub compute_burnt: Compute,
     /// The remaining amount of gas in the receipt.
     pub gas_remaining: Gas,
     /// The gas price at which the gas was purchased in the receipt.
     pub receipt_gas_price: Balance,
     /// The balance that was burnt to convert the transaction into a receipt and send it.
     pub burnt_amount: Balance,
+    /// New account balance after deducting costs.
+    pub new_account_amount: Balance,
+    /// Describes how to update the access key.
+    pub access_key_update: AccessKeyUpdate,
+}
+
+/// Describes how to update the access key after a verified transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AccessKeyUpdate {
+    /// Regular tx: set access_key.nonce, update allowance if specified.
+    Regular { nonce: Nonce, new_allowance: Option<Balance> },
+    /// Gas key tx: set gas_key_info.balance and persist external nonce.
+    GasKey { new_balance: Balance, nonce_index: NonceIndex, nonce: Nonce },
+    /// Self-signed universal-account state init: there is no access key yet, so
+    /// the nonce lives on the account until the state init installs the keys.
+    Bootstrap { nonce: Nonce },
+}
+
+impl VerificationResult {
+    /// Apply the state changes described by this result.
+    ///
+    /// `access_key` must be present for every update except `Bootstrap`, which
+    /// requires an uninitialized account instead. Each verifier returns only the
+    /// variant matching what its caller loaded, so a mismatch means the two have
+    /// drifted apart; it is reported rather than panicked on, because this runs
+    /// while a chunk is being applied and a panic there stops the node instead of
+    /// the transaction.
+    pub fn apply(
+        &self,
+        account: &mut Account,
+        access_key: Option<&mut AccessKey>,
+    ) -> Result<(), StorageError> {
+        let inconsistent = |what: &str| {
+            StorageError::StorageInconsistentState(format!(
+                "{what} for {:?}",
+                self.access_key_update
+            ))
+        };
+        account.set_amount(self.new_account_amount);
+        match &self.access_key_update {
+            AccessKeyUpdate::Regular { nonce, new_allowance } => {
+                let access_key = access_key.ok_or_else(|| inconsistent("no access key"))?;
+                access_key.nonce = *nonce;
+                if let Some(a) = new_allowance {
+                    let permission = access_key
+                        .permission
+                        .function_call_permission_mut()
+                        .ok_or_else(|| inconsistent("no function call permission"))?;
+                    permission.allowance = Some(*a);
+                }
+            }
+            AccessKeyUpdate::GasKey { new_balance, .. } => {
+                let access_key = access_key.ok_or_else(|| inconsistent("no access key"))?;
+                let gas_key_info =
+                    access_key.gas_key_info_mut().ok_or_else(|| inconsistent("no gas key"))?;
+                gas_key_info.balance = *new_balance;
+            }
+            AccessKeyUpdate::Bootstrap { nonce } => {
+                // Consumed on the account, so the same signed bytes cannot be
+                // replayed even if the state init that follows them fails.
+                account
+                    .set_bootstrap_nonce(*nonce)
+                    .map_err(|_| inconsistent("account is already initialized"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Extract the gas key nonce update, if this is a gas key transaction.
+    pub fn gas_key_nonce_update(&self) -> Option<(NonceIndex, Nonce)> {
+        match &self.access_key_update {
+            AccessKeyUpdate::GasKey { nonce_index, nonce, .. } => Some((*nonce_index, *nonce)),
+            AccessKeyUpdate::Regular { .. } | AccessKeyUpdate::Bootstrap { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -243,11 +484,13 @@ pub struct ApplyResult {
     pub outgoing_receipts: Vec<Receipt>,
     pub outcomes: Vec<ExecutionOutcomeWithId>,
     pub state_changes: Vec<RawStateChangesWithTrieKey>,
-    pub stats: ChunkApplyStatsV0,
-    pub processed_delayed_receipts: Vec<Receipt>,
+    pub stats: ChunkApplyStatsV1,
+    pub processed_receipts: Vec<ProcessedReceipt>,
     pub processed_yield_timeouts: Vec<PromiseYieldTimeout>,
     pub proof: Option<PartialStorage>,
     pub delayed_receipts_count: u64,
+    /// Protocol-level-cold code bytes that were compiled for deployments and fn calls.
+    pub cold_contract_bytes: u64,
     pub metrics: Option<metrics::ApplyMetrics>,
     pub congestion_info: Option<CongestionInfo>,
     pub bandwidth_requests: BandwidthRequests,
@@ -255,6 +498,23 @@ pub struct ApplyResult {
     pub bandwidth_scheduler_state_hash: CryptoHash,
     /// Contracts accessed and deployed while applying the chunk.
     pub contract_updates: ContractUpdates,
+    /// Mapping from receipt_id to its origin (parent receipt or originating transaction).
+    pub receipt_to_tx: Vec<(CryptoHash, ReceiptToTxInfo)>,
+    /// Each external call that the chunk included.
+    pub external_calls: Vec<ExternalCallInclusion>,
+}
+
+/// One inclusion of an external call in a chunk. A call can be included more than once.
+#[derive(Debug, Clone)]
+pub struct ExternalCallInclusion {
+    /// The id of this inclusion, which is its outcome id.
+    pub unique_id: CryptoHash,
+    /// The hash of the call as included, its key in the transactions column.
+    pub hash: CryptoHash,
+    /// The call's hash without its state init, the same with and without a state init.
+    pub hash_without_state_init: CryptoHash,
+    /// Whether the contract accepted and paid for the call.
+    pub accepted: bool,
 }
 
 #[derive(Debug)]
@@ -268,9 +528,75 @@ pub struct ActionResult {
     pub new_receipts: Vec<Receipt>,
     pub validator_proposals: Vec<ValidatorStake>,
     pub profile: Box<ProfileDataV3>,
+    /// Contract on the receiver account as observed at the start of this
+    /// action, before any state changes from the action are applied. Captured
+    /// for every action kind (`AccountContract::None` when the account does
+    /// not yet exist). Aggregated into [`ActionReceiptResult::current_contracts`]
+    /// on merge and surfaced via `ExecutionMetadata::V4`.
+    pub current_contract: AccountContract,
+    pub tokens_burnt: Balance,
+    pub subsidized_amount: Balance,
+    pub gas_key_nonces_removed: u64,
 }
 
-impl ActionResult {
+impl Default for ActionResult {
+    fn default() -> Self {
+        Self {
+            gas_burnt: Gas::ZERO,
+            gas_burnt_for_function_call: Gas::ZERO,
+            gas_used: Gas::ZERO,
+            compute_usage: 0,
+            result: Ok(ReturnData::None),
+            logs: vec![],
+            new_receipts: vec![],
+            validator_proposals: vec![],
+            profile: Default::default(),
+            current_contract: AccountContract::None,
+            tokens_burnt: Balance::ZERO,
+            subsidized_amount: Balance::ZERO,
+            gas_key_nonces_removed: 0,
+        }
+    }
+}
+
+/// Receipt-level aggregate built up by folding per-action [`ActionResult`]s
+/// through [`ActionReceiptResult::merge`].
+#[derive(Debug)]
+pub struct ActionReceiptResult {
+    pub gas_burnt: Gas,
+    pub gas_burnt_for_function_call: Gas,
+    pub gas_used: Gas,
+    pub compute_usage: Compute,
+    pub result: Result<ReturnData, ActionError>,
+    pub logs: Vec<LogEntry>,
+    pub new_receipts: Vec<Receipt>,
+    pub validator_proposals: Vec<ValidatorStake>,
+    pub profile: Box<ProfileDataV3>,
+    pub current_contracts: Vec<AccountContract>,
+    pub tokens_burnt: Balance,
+    pub subsidized_amount: Balance,
+    pub gas_key_nonces_removed: u64,
+}
+
+impl ActionReceiptResult {
+    pub fn new() -> Self {
+        Self {
+            gas_burnt: Gas::ZERO,
+            gas_burnt_for_function_call: Gas::ZERO,
+            gas_used: Gas::ZERO,
+            compute_usage: 0,
+            result: Ok(ReturnData::None),
+            logs: vec![],
+            new_receipts: vec![],
+            validator_proposals: vec![],
+            profile: Default::default(),
+            current_contracts: vec![],
+            tokens_burnt: Balance::ZERO,
+            subsidized_amount: Balance::ZERO,
+            gas_key_nonces_removed: 0,
+        }
+    }
+
     pub fn merge(&mut self, mut next_result: ActionResult) -> Result<(), RuntimeError> {
         assert!(next_result.gas_burnt_for_function_call <= next_result.gas_burnt);
         assert!(
@@ -286,37 +612,47 @@ impl ActionResult {
             .ok_or(IntegerOverflowError)?;
         self.gas_used = self.gas_used.checked_add_result(next_result.gas_used)?;
         self.compute_usage = safe_add_compute(self.compute_usage, next_result.compute_usage)?;
+        self.gas_key_nonces_removed =
+            self.gas_key_nonces_removed.saturating_add(next_result.gas_key_nonces_removed);
+        // Profile aggregates by summing; each per-action `ActionResult`
+        // contributes exactly one entry to the receipt-level contract list.
         self.profile.merge(&next_result.profile);
-        self.result = next_result.result;
+        self.current_contracts.push(next_result.current_contract);
         self.logs.append(&mut next_result.logs);
-        if let Ok(ReturnData::ReceiptIndex(ref mut receipt_index)) = self.result {
-            // Shifting local receipt index to be global receipt index.
-            *receipt_index += self.new_receipts.len() as u64;
-        }
-        if self.result.is_ok() {
-            self.new_receipts.append(&mut next_result.new_receipts);
-            self.validator_proposals.append(&mut next_result.validator_proposals);
-        } else {
-            self.new_receipts.clear();
-            self.validator_proposals.clear();
+        match next_result.result {
+            Ok(mut ret_data) => {
+                if let ReturnData::ReceiptIndex(ref mut receipt_index) = ret_data {
+                    // Shifting local receipt index to be global receipt index.
+                    *receipt_index += self.new_receipts.len() as u64;
+                }
+                self.result = Ok(ret_data);
+                self.new_receipts.append(&mut next_result.new_receipts);
+                self.validator_proposals.append(&mut next_result.validator_proposals);
+                self.tokens_burnt = self
+                    .tokens_burnt
+                    .checked_add(next_result.tokens_burnt)
+                    .ok_or(IntegerOverflowError)?;
+                self.subsidized_amount = self
+                    .subsidized_amount
+                    .checked_add(next_result.subsidized_amount)
+                    .ok_or(IntegerOverflowError)?;
+            }
+            Err(err) => self.set_error(err),
         }
         Ok(())
     }
-}
 
-impl Default for ActionResult {
-    fn default() -> Self {
-        Self {
-            gas_burnt: Gas::ZERO,
-            gas_burnt_for_function_call: Gas::ZERO,
-            gas_used: Gas::ZERO,
-            compute_usage: 0,
-            result: Ok(ReturnData::None),
-            logs: vec![],
-            new_receipts: vec![],
-            validator_proposals: vec![],
-            profile: Default::default(),
-        }
+    /// Marks the receipt as failed: records the error and discards any
+    /// receipt-scoped state that would otherwise leak across the failure
+    /// boundary (queued receipts, proposed validators, burnt/subsidized
+    /// balances). Profile, gas counters, logs and `current_contracts` are
+    /// kept — they reflect work already done.
+    pub fn set_error(&mut self, err: ActionError) {
+        self.result = Err(err);
+        self.new_receipts.clear();
+        self.validator_proposals.clear();
+        self.tokens_burnt = Balance::ZERO;
+        self.subsidized_amount = Balance::ZERO;
     }
 }
 
@@ -329,6 +665,25 @@ pub struct GasRefundResult {
     pub price_surplus: Balance,
     /// The penalty paid for left over gas
     pub refund_penalty: Balance,
+    /// Additional charge for creating a new account, subtracted from the refund
+    create_account_charge: Balance,
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) enum ProcessingResult<T> {
+    Processed(T),
+    /// The receipt was deferred before execution and its state changes were rolled back.
+    Deferred,
+}
+
+impl<T> ProcessingResult<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> ProcessingResult<U> {
+        match self {
+            Self::Processed(value) => ProcessingResult::Processed(f(value)),
+            Self::Deferred => ProcessingResult::Deferred,
+        }
+    }
 }
 
 pub struct Runtime {}
@@ -355,32 +710,35 @@ impl Runtime {
         actor_id: &mut AccountId,
         receipt: &Receipt,
         action_receipt: &VersionedActionReceipt,
+        receipt_runtime_configs: &ReceiptRuntimeConfigs,
         promise_results: Arc<[PromiseResult]>,
         action_hash: &CryptoHash,
         action_index: usize,
         actions: &[Action],
         epoch_info_provider: &dyn EpochInfoProvider,
-        stats: &mut ChunkApplyStatsV0,
+        storage_proof_size_before_receipt: Option<usize>,
     ) -> Result<ActionResult, RuntimeError> {
-        let exec_fees = exec_fee(&apply_state.config, action, receipt.receiver_id());
         let mut result = ActionResult::default();
-        result.gas_used = exec_fees;
-        result.gas_burnt = exec_fees;
-        // TODO(#8806): Support compute costs for actions. For now they match burnt gas.
-        result.compute_usage = exec_fees.as_gas();
+        // Deployment execution fees are charged during receipt preflight because
+        // compilation happens there even when an earlier action later fails.
+        if !ProtocolFeature::ContractCompilationStatus.enabled(apply_state.current_protocol_version)
+            || !matches!(action, Action::DeployContract(_))
+        {
+            let exec_fees = receipt_runtime_configs.exec_fee(action, receipt.receiver_id())?;
+            result.gas_used = exec_fees.gas;
+            result.gas_burnt = exec_fees.gas;
+            result.compute_usage = exec_fees.compute;
+        }
+        result.current_contract =
+            account.as_ref().map(|a| a.contract().into_owned()).unwrap_or(AccountContract::None);
         let account_id = receipt.receiver_id();
         let is_refund = receipt.predecessor_id().is_system();
-        let is_the_only_action = actions.len() == 1;
-        let implicit_account_creation_eligible = is_the_only_action && !is_refund;
+        let receipt_shape = ReceiptShape { is_refund, is_the_only_action: actions.len() == 1 };
 
         // Account validation
-        if let Err(e) = check_account_existence(
-            action,
-            account,
-            account_id,
-            &apply_state.config,
-            implicit_account_creation_eligible,
-        ) {
+        if let Err(e) =
+            check_account_existence(action, account, account_id, &apply_state.config, receipt_shape)
+        {
             result.result = Err(e);
             return Ok(result);
         }
@@ -404,26 +762,41 @@ impl Runtime {
             }
             Action::DeployContract(deploy_contract) => {
                 metrics::ACTION_CALLED_COUNT.deploy_contract.inc();
+                if ProtocolFeature::ContractCompilationStatus
+                    .enabled(apply_state.current_protocol_version)
+                {
+                    // Action-receipt preflight made the admission decision.
+                    // Execution only verifies that it was admitted or cached.
+                    assert!(
+                        contract_compilation_is_admitted(
+                            state_update,
+                            apply_state,
+                            hash(&deploy_contract.code),
+                        )?,
+                        "receipt preflight missed a deployment"
+                    );
+                }
                 action_deploy_contract(
                     state_update,
                     account.as_mut().expect(EXPECT_ACCOUNT_EXISTS),
                     account_id,
                     deploy_contract,
                     Arc::clone(&apply_state.config.wasm_config),
+                    apply_state.next_wasm_config.clone(),
                     apply_state.cache.as_deref(),
-                    apply_state.current_protocol_version,
                 )?;
+                near_vm_runner::report_metrics(apply_state.shard_id, "deploy");
             }
             Action::DeployGlobalContract(deploy_global_contract) => {
                 metrics::ACTION_CALLED_COUNT.deploy_global_contract.inc();
                 let account = account.as_mut().expect(EXPECT_ACCOUNT_EXISTS);
                 action_deploy_global_contract(
+                    state_update,
                     account,
                     account_id,
                     apply_state,
                     deploy_global_contract,
                     &mut result,
-                    stats,
                 )?;
             }
             Action::UseGlobalContract(use_global_contract) => {
@@ -434,7 +807,6 @@ impl Runtime {
                     account_id,
                     account,
                     use_global_contract,
-                    apply_state.current_protocol_version,
                     &mut result,
                 )?;
             }
@@ -450,13 +822,41 @@ impl Runtime {
                     &mut result,
                 )?;
             }
+            Action::UniversalStateInit(universal_state_init_action) => {
+                metrics::ACTION_CALLED_COUNT.universal_state_init.inc();
+                universal_account_id::action_universal_state_init(
+                    state_update,
+                    apply_state,
+                    account,
+                    account_id,
+                    receipt,
+                    universal_state_init_action,
+                    &mut result,
+                )?;
+            }
             Action::FunctionCall(function_call) => {
                 metrics::ACTION_CALLED_COUNT.function_call.inc();
+                // The ECC method only runs in an external call (which must not be executed
+                // through `apply_action`) or in a view call.
+                if ProtocolFeature::ExternalContractCalls
+                    .enabled(apply_state.current_protocol_version)
+                    && function_call.method_name == ECC_METHOD_NAME
+                {
+                    result.result = Err(ActionErrorKind::ReservedMethodName {
+                        method_name: function_call.method_name.clone(),
+                    }
+                    .into());
+                    return Ok(result);
+                }
                 let account = account.as_mut().expect(EXPECT_ACCOUNT_EXISTS);
-                let account_contract = account.contract();
-                let code_hash = account_contract.into_owned().hash(&state_update)?;
-                let contract =
-                    preparation_pipeline.get_contract(receipt, code_hash, action_index, None);
+                let preparation = preparation_pipeline.prepare_contract_metadata(
+                    account_id,
+                    account,
+                    &state_update,
+                    function_call,
+                    AccessOptions::DEFAULT,
+                    apply_state.current_protocol_version,
+                )?;
                 let is_last_action = action_index + 1 == actions.len();
                 action_function_call(
                     state_update,
@@ -469,11 +869,13 @@ impl Runtime {
                     account_id,
                     function_call,
                     action_hash,
-                    code_hash,
                     &apply_state.config,
                     is_last_action,
                     epoch_info_provider,
-                    contract,
+                    preparation,
+                    preparation_pipeline,
+                    action_index,
+                    storage_proof_size_before_receipt,
                 )?;
             }
             Action::Transfer(TransferAction { deposit }) => {
@@ -486,7 +888,6 @@ impl Runtime {
                     receipt,
                     state_update,
                     apply_state,
-                    actor_id,
                     epoch_info_provider,
                 )?;
             }
@@ -497,7 +898,7 @@ impl Runtime {
                     &mut result,
                     account_id,
                     stake,
-                    &apply_state.prev_block_hash,
+                    &apply_state.prev_block.hash,
                     epoch_info_provider,
                 )?;
             }
@@ -515,12 +916,13 @@ impl Runtime {
             Action::DeleteKey(delete_key) => {
                 metrics::ACTION_CALLED_COUNT.delete_key.inc();
                 action_delete_key(
-                    &apply_state.config.fees,
+                    &apply_state.config,
                     state_update,
                     account.as_mut().expect(EXPECT_ACCOUNT_EXISTS),
                     &mut result,
                     account_id,
                     delete_key,
+                    apply_state.current_protocol_version,
                 )?;
             }
             Action::DeleteAccount(delete_account) => {
@@ -533,6 +935,7 @@ impl Runtime {
                     &mut result,
                     account_id,
                     delete_account,
+                    &apply_state.config,
                     apply_state.current_protocol_version,
                 )?;
             }
@@ -542,10 +945,41 @@ impl Runtime {
                     state_update,
                     apply_state,
                     action_receipt,
+                    receipt_runtime_configs,
                     account_id,
-                    signed_delegate_action,
+                    signed_delegate_action.as_ref().into(),
                     &mut result,
-                    receipt.priority(),
+                )?;
+            }
+            Action::DelegateV2(signed_delegate_action) => {
+                metrics::ACTION_CALLED_COUNT.delegate.inc();
+                apply_delegate_action(
+                    state_update,
+                    apply_state,
+                    action_receipt,
+                    receipt_runtime_configs,
+                    account_id,
+                    signed_delegate_action.as_ref().into(),
+                    &mut result,
+                )?;
+            }
+            Action::TransferToGasKey(transfer_to_gas_key) => {
+                metrics::ACTION_CALLED_COUNT.transfer_to_gas_key.inc();
+                action_transfer_to_gas_key(
+                    state_update,
+                    &mut result,
+                    account_id,
+                    transfer_to_gas_key,
+                )?;
+            }
+            Action::WithdrawFromGasKey(withdraw_from_gas_key) => {
+                metrics::ACTION_CALLED_COUNT.withdraw_from_gas_key.inc();
+                action_withdraw_from_gas_key(
+                    state_update,
+                    account.as_mut().expect(EXPECT_ACCOUNT_EXISTS),
+                    &mut result,
+                    account_id,
+                    withdraw_from_gas_key,
                 )?;
             }
         };
@@ -560,43 +994,112 @@ impl Runtime {
         preparation_pipeline: &ReceiptPreparationPipeline,
         receipt: &Receipt,
         receipt_sink: &mut ReceiptSink,
+        instant_receipts: &mut VecDeque<Receipt>,
         validator_proposals: &mut Vec<ValidatorStake>,
-        stats: &mut ChunkApplyStatsV0,
+        stats: &mut ChunkApplyStatsV1,
         epoch_info_provider: &dyn EpochInfoProvider,
-    ) -> Result<ExecutionOutcomeWithId, RuntimeError> {
+        receipt_to_tx: &mut Vec<(CryptoHash, ReceiptToTxInfo)>,
+        executed_receipt_ids: &mut HashSet<CryptoHash>,
+    ) -> Result<ProcessingResult<ExecutionOutcomeWithId>, RuntimeError> {
         let action_receipt: VersionedActionReceipt = match receipt.versioned_receipt() {
             VersionedReceiptEnum::Action(action_receipt)
             | VersionedReceiptEnum::PromiseYield(action_receipt) => action_receipt,
             _ => unreachable!("given receipt should be an action receipt"),
         };
         let account_id = receipt.receiver_id();
-        // Collecting input data and removing it from the state
-        let promise_results = action_receipt
-            .input_data_ids()
-            .iter()
-            .map(|data_id| {
-                let ReceivedData { data } = get_received_data(state_update, account_id, *data_id)?
-                    .ok_or_else(|| {
-                        StorageError::StorageInconsistentState(
-                            "received data should be in the state".to_string(),
-                        )
-                    })?;
+
+        // Honest receipt ids are unique, but a malicious chunk producer chooses the ids of the
+        // receipts it signs. Executing two receipts with the same id would also make them share
+        // the prepared contract, see `pipelining::PrepareTaskKey`.
+        if !executed_receipt_ids.insert(*receipt.receipt_id()) {
+            // An optimistic apply turns this into a rejected chunk. A normal apply panics, which
+            // is safe, because an endorsed chunk can't contain repeated receipt ids.
+            // (see `NightshadeRuntime::process_state_update`)
+            return Err(RuntimeError::ExecutionInvariantBroken(format!(
+                "receipt {} is executed more than once",
+                receipt.receipt_id()
+            )));
+        }
+
+        let input_size_limit =
+            apply_state.config.wasm_config.limit_config.max_receipt_total_input_size;
+        let enforce_input_size_limit = ProtocolFeature::ReceiptPromiseInputSizeLimit
+            .enabled(apply_state.current_protocol_version);
+        let mut total_input_size: u64 = 0;
+        if enforce_input_size_limit {
+            for data_id in action_receipt.input_data_ids() {
+                if let Some(size) = get_received_data_size(state_update, account_id, *data_id)? {
+                    total_input_size = total_input_size.saturating_add(u64::from(size));
+                }
+            }
+        }
+        let input_size_exceeded = enforce_input_size_limit && total_input_size > input_size_limit;
+
+        let storage_proof_size_before_receipt = if ProtocolFeature::ContractCompilationStatus
+            .enabled(apply_state.current_protocol_version)
+        {
+            Some(state_update.trie.recorded_storage_size_upper_bound())
+        } else {
+            None
+        };
+
+        // Gate the whole receipt before consuming inputs or executing any action.
+        // Roll back upstream Data/PromiseResume bookkeeping too on deferral so
+        // the triggering receipt remains retryable; compilation progress survives.
+        if !input_size_exceeded
+            && ProtocolFeature::ContractCompilationStatus
+                .enabled(apply_state.current_protocol_version)
+            && preflight_receipt_contracts(
+                state_update,
+                apply_state,
+                account_id,
+                action_receipt.actions(),
+                &epoch_info_provider.chain_id(),
+            )? == ContractCompilationAdmission::Deferred
+        {
+            state_update.rollback();
+            return Ok(ProcessingResult::Deferred);
+        }
+
+        // Collecting input data and removing it from the state.
+        let promise_results = if input_size_exceeded {
+            for data_id in action_receipt.input_data_ids() {
                 state_update.remove(TrieKey::ReceivedData {
                     receiver_id: account_id.clone(),
                     data_id: *data_id,
                 });
-                match data {
-                    // TODO: Going from Vec<u8> to Rc<[u8]> shrinks the
-                    // allocated buffer to fit, which may re-allocate if the
-                    // capacity > len.
-                    // Most likely, capacity == len holds here anyway but it
-                    // would be better to use `Rc<u8>` already in `ReceivedData`
-                    // and `DataReceipt`.
-                    Some(value) => Ok(PromiseResult::Successful(Rc::from(value))),
-                    None => Ok(PromiseResult::Failed),
-                }
-            })
-            .collect::<Result<Arc<[PromiseResult]>, RuntimeError>>()?;
+            }
+            Arc::from([])
+        } else {
+            action_receipt
+                .input_data_ids()
+                .iter()
+                .map(|data_id| {
+                    let ReceivedData { data } =
+                        get_received_data(state_update, account_id, *data_id)?.ok_or_else(
+                            || {
+                                StorageError::StorageInconsistentState(
+                                    "received data should be in the state".to_string(),
+                                )
+                            },
+                        )?;
+                    state_update.remove(TrieKey::ReceivedData {
+                        receiver_id: account_id.clone(),
+                        data_id: *data_id,
+                    });
+                    match data {
+                        // TODO: Going from Vec<u8> to Rc<[u8]> shrinks the
+                        // allocated buffer to fit, which may re-allocate if the
+                        // capacity > len.
+                        // Most likely, capacity == len holds here anyway but it
+                        // would be better to use `Rc<u8>` already in `ReceivedData`
+                        // and `DataReceipt`.
+                        Some(value) => Ok(PromiseResult::Successful(Rc::from(value))),
+                        None => Ok(PromiseResult::Failed),
+                    }
+                })
+                .collect::<Result<Arc<[PromiseResult]>, RuntimeError>>()?
+        };
 
         // state_update might already have some updates so we need to make sure we commit it before
         // executing the actual receipt
@@ -605,54 +1108,141 @@ impl Runtime {
         });
 
         let mut account = get_account(state_update, account_id)?;
+        let account_did_not_exist = account.is_none();
         let mut actor_id = receipt.predecessor_id().clone();
-        let mut result = ActionResult::default();
-        let exec_fees = apply_state.config.fees.fee(ActionCosts::new_action_receipt).exec_fee();
-        result.gas_used = exec_fees;
-        result.gas_burnt = exec_fees;
-        // TODO(#8806): Support compute costs for actions. For now they match burnt gas.
-        result.compute_usage = exec_fees.as_gas();
+        let mut result = ActionReceiptResult::new();
+        let receipt_runtime_configs = ReceiptRuntimeConfigs::new(apply_state, &action_receipt);
+        let exec_fees = receipt_runtime_configs.new_action_receipt_exec_fee();
+        result.gas_used = exec_fees.gas;
+        result.gas_burnt = exec_fees.gas;
+        result.compute_usage = exec_fees.compute;
 
-        // Executing actions one by one
-        for (action_index, action) in action_receipt.actions().iter().enumerate() {
-            let action_hash = create_action_hash_from_receipt_id(
-                receipt.receipt_id(),
-                apply_state.block_height,
-                action_index,
-            );
-            let mut new_result = self.apply_action(
-                action,
-                state_update,
-                apply_state,
-                preparation_pipeline,
-                &mut account,
-                &mut actor_id,
-                receipt,
-                &action_receipt,
-                Arc::clone(&promise_results),
-                &action_hash,
-                action_index,
-                &action_receipt.actions(),
-                epoch_info_provider,
-                stats,
-            )?;
-            if new_result.result.is_ok() {
-                if let Err(e) = new_result.new_receipts.iter().try_for_each(|receipt| {
-                    validate_receipt(
-                        &apply_state.config.wasm_config.limit_config,
-                        receipt,
-                        apply_state.current_protocol_version,
-                        ValidateReceiptMode::NewReceipt,
-                    )
-                }) {
-                    new_result.result = Err(ActionErrorKind::NewReceiptValidationError(e).into());
+        if !input_size_exceeded
+            && ProtocolFeature::ContractCompilationStatus
+                .enabled(apply_state.current_protocol_version)
+        {
+            // Preflight has admitted every deployment in the receipt and may
+            // already have compiled its code. Charge that work even if an
+            // earlier action fails and the deployment itself is never executed.
+            for action in action_receipt.actions() {
+                if matches!(action, Action::DeployContract(_)) {
+                    let deploy_fees =
+                        receipt_runtime_configs.exec_fee(action, receipt.receiver_id())?;
+                    result.gas_used = result.gas_used.checked_add_result(deploy_fees.gas)?;
+                    result.gas_burnt = result.gas_burnt.checked_add_result(deploy_fees.gas)?;
+                    result.compute_usage =
+                        safe_add_compute(result.compute_usage, deploy_fees.compute)?;
                 }
             }
-            result.merge(new_result)?;
-            // TODO storage error
-            if let Err(ref mut res) = result.result {
-                res.index = Some(action_index as u64);
-                break;
+        }
+
+        if input_size_exceeded {
+            result.set_error(
+                ActionErrorKind::TotalPromiseInputSizeExceeded {
+                    size: total_input_size,
+                    limit: input_size_limit,
+                }
+                .into(),
+            );
+        } else {
+            let storage_proof_size_before_receipt =
+                if ProtocolFeature::EnforcePerReceiptStorageProofLimit
+                    .enabled(apply_state.current_protocol_version)
+                {
+                    Some(
+                        storage_proof_size_before_receipt.unwrap_or_else(|| {
+                            state_update.trie.recorded_storage_size_upper_bound()
+                        }),
+                    )
+                } else {
+                    None
+                };
+            // The in-VM `RecordedStorageCounter` only bounds `FunctionCall` actions.
+            let storage_proof_limit_for_all_actions =
+                ProtocolFeature::EnforceStorageProofLimitForAllActions
+                    .enabled(apply_state.current_protocol_version)
+                    .then(|| {
+                        apply_state
+                            .config
+                            .wasm_config
+                            .limit_config
+                            .per_receipt_storage_proof_size_limit
+                    });
+            let max_gas_key_nonces_removed_per_receipt =
+                apply_state.config.wasm_config.limit_config.max_gas_key_nonces_removed_per_receipt;
+
+            // Executing actions one by one
+            for (action_index, action) in action_receipt.actions().iter().enumerate() {
+                let action_hash = create_action_hash_from_receipt_id(
+                    receipt.receipt_id(),
+                    apply_state.block_height,
+                    action_index,
+                );
+                let mut new_result = self.apply_action(
+                    action,
+                    state_update,
+                    apply_state,
+                    preparation_pipeline,
+                    &mut account,
+                    &mut actor_id,
+                    receipt,
+                    &action_receipt,
+                    &receipt_runtime_configs,
+                    Arc::clone(&promise_results),
+                    &action_hash,
+                    action_index,
+                    &action_receipt.actions(),
+                    epoch_info_provider,
+                    storage_proof_size_before_receipt,
+                )?;
+                if new_result.result.is_ok() {
+                    if let Err(e) = new_result.new_receipts.iter().try_for_each(|receipt| {
+                        validate_receipt(
+                            &apply_state.config.wasm_config.limit_config,
+                            receipt,
+                            apply_state.current_protocol_version,
+                            ValidateReceiptMode::NewReceipt,
+                        )
+                    }) {
+                        new_result.result =
+                            Err(ActionErrorKind::NewReceiptValidationError(e).into());
+                    }
+                }
+                result.merge(new_result)?;
+                if let (true, Some(size_before), Some(limit)) = (
+                    result.result.is_ok(),
+                    storage_proof_size_before_receipt,
+                    storage_proof_limit_for_all_actions,
+                ) {
+                    let recorded_by_receipt = state_update
+                        .trie
+                        .recorded_storage_size_upper_bound()
+                        .saturating_sub(size_before);
+                    if recorded_by_receipt > limit {
+                        result.set_error(
+                            ActionErrorKind::ReceiptStorageProofSizeExceeded {
+                                limit: limit as u64,
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                if result.result.is_ok()
+                    && result.gas_key_nonces_removed > max_gas_key_nonces_removed_per_receipt
+                {
+                    result.set_error(
+                        ActionErrorKind::TotalNumberOfGasKeyNoncesRemovedExceeded {
+                            number_of_nonces: result.gas_key_nonces_removed,
+                            limit: max_gas_key_nonces_removed_per_receipt,
+                        }
+                        .into(),
+                    );
+                }
+                // TODO storage error
+                if let Err(ref mut res) = result.result {
+                    res.index = Some(action_index as u64);
+                    break;
+                }
             }
         }
 
@@ -664,16 +1254,13 @@ impl Runtime {
                         set_account(state_update, account_id.clone(), account);
                     }
                     Err(StorageStakingError::LackBalanceForStorageStaking(amount)) => {
-                        result.merge(ActionResult {
-                            result: Err(ActionError {
-                                index: None,
-                                kind: ActionErrorKind::LackBalanceForState {
-                                    account_id: account_id.clone(),
-                                    amount,
-                                },
-                            }),
-                            ..Default::default()
-                        })?;
+                        result.set_error(ActionError {
+                            index: None,
+                            kind: ActionErrorKind::LackBalanceForState {
+                                account_id: account_id.clone(),
+                                amount,
+                            },
+                        });
                     }
                     Err(StorageStakingError::StorageError(err)) => {
                         return Err(RuntimeError::StorageError(
@@ -683,6 +1270,15 @@ impl Runtime {
                 }
             }
         }
+
+        // The price at which the gas attached to this receipt was purchased.
+        let gas_purchase_price = action_receipt.gas_price();
+
+        // The price at which gas was burnt while applying this receipt. Can be different from the price at
+        // which the gas was purchased.
+        // Should always be <= gas_purchase_price, otherwise receiver_reward might underflow
+        // or mint new tokens.
+        let gas_burn_price = std::cmp::min(gas_purchase_price, apply_state.gas_price);
 
         let gas_refund_result = if receipt.predecessor_id().is_system() {
             // If the refund fails tokens are burned.
@@ -694,13 +1290,19 @@ impl Runtime {
             }
             GasRefundResult::default()
         } else {
+            let created_new_account =
+                account_did_not_exist && account.is_some() && result.result.is_ok();
+
             // Calculating and generating refunds
             self.refund_unspent_gas_and_deposits(
-                apply_state.gas_price,
+                gas_burn_price,
+                gas_purchase_price,
                 receipt,
                 &action_receipt,
                 &mut result,
-                &apply_state.config,
+                &receipt_runtime_configs,
+                created_new_account,
+                apply_state.current_protocol_version,
             )?
         };
         stats.balance.gas_deficit_amount =
@@ -723,12 +1325,14 @@ impl Runtime {
         // If the receipt is a refund, then we consider it free without burnt gas.
         let gas_burnt: Gas =
             if receipt.predecessor_id().is_system() { Gas::ZERO } else { result.gas_burnt };
-        // `price_deficit` is strictly less than `gas_price * gas_burnt`.
-        let mut tx_burnt_amount = safe_gas_to_balance(apply_state.gas_price, gas_burnt)?
+        // `price_deficit` is strictly less than `gas_burn_price * gas_burnt`.
+        let mut tx_burnt_amount = safe_gas_to_balance(gas_burn_price, gas_burnt)?
             .checked_sub(gas_refund_result.price_deficit)
             .unwrap();
-        tx_burnt_amount = safe_add_balance(tx_burnt_amount, gas_refund_result.price_surplus)?;
         tx_burnt_amount = safe_add_balance(tx_burnt_amount, gas_refund_result.refund_penalty)?;
+        tx_burnt_amount =
+            safe_add_balance(tx_burnt_amount, gas_refund_result.create_account_charge)?;
+        tx_burnt_amount = safe_add_balance(tx_burnt_amount, result.tokens_burnt)?;
         // The amount of tokens burnt for the execution of this receipt. It's used in the execution
         // outcome.
         let tokens_burnt = tx_burnt_amount;
@@ -742,16 +1346,15 @@ impl Runtime {
             .unwrap();
         // The balance that the current account should receive as a reward for function call
         // execution.
-        // Post NEP-536: We are not refunding gas price differences, we just use the receipt
-        // gas price and call it the correct price.
-        // No deficits to try and recover. Use receipt gas price for reward calculation
-        let receiver_reward = safe_gas_to_balance(action_receipt.gas_price(), receiver_gas_reward)?;
+        let receiver_reward = safe_gas_to_balance(gas_burn_price, receiver_gas_reward)?;
+
         if receiver_reward > Balance::ZERO {
             let mut account = get_account(state_update, account_id)?;
             if let Some(ref mut account) = account {
                 // Validators receive the remaining execution reward that was not given to the
                 // account holder. If the account doesn't exist by the end of the execution, the
                 // validators receive the full reward.
+                // Forged `system` FunctionCall receipts underflow here until RemoveGasRewards (87).
                 tx_burnt_amount = tx_burnt_amount.checked_sub(receiver_reward).unwrap();
                 account.set_amount(safe_add_balance(account.amount(), receiver_reward)?);
                 set_account(state_update, account_id.clone(), account);
@@ -763,6 +1366,8 @@ impl Runtime {
 
         stats.balance.tx_burnt_amount =
             safe_add_balance(stats.balance.tx_burnt_amount, tx_burnt_amount)?;
+        stats.balance.subsidized_amount =
+            safe_add_balance(stats.balance.subsidized_amount, result.subsidized_amount)?;
 
         // Generating outgoing data
         // A {
@@ -785,6 +1390,10 @@ impl Runtime {
                         .extend_from_slice(&action_receipt.output_data_receivers()),
                     ReceiptEnum::ActionV2(new_action_receipt)
                     | ReceiptEnum::PromiseYieldV2(new_action_receipt) => new_action_receipt
+                        .output_data_receivers
+                        .extend_from_slice(&action_receipt.output_data_receivers()),
+                    ReceiptEnum::ActionV3(new_action_receipt)
+                    | ReceiptEnum::PromiseYieldV3(new_action_receipt) => new_action_receipt
                         .output_data_receivers
                         .extend_from_slice(&action_receipt.output_data_receivers()),
                     _ => unreachable!("the receipt should be an action receipt"),
@@ -819,23 +1428,44 @@ impl Runtime {
             .filter_map(|(receipt_index, mut new_receipt)| {
                 let receipt_id = apply_state.create_receipt_id(receipt.receipt_id(), receipt_index);
                 new_receipt.set_receipt_id(receipt_id);
+                if apply_state.save_receipt_to_tx {
+                    receipt_to_tx.push((
+                        receipt_id,
+                        ReceiptToTxInfo::V1(ReceiptToTxInfoV1 {
+                            origin: ReceiptOrigin::FromReceipt(ReceiptOriginReceipt {
+                                parent_receipt_id: *receipt.receipt_id(),
+                                parent_predecessor_id: receipt.predecessor_id().clone(),
+                            }),
+                            receiver_account_id: new_receipt.receiver_id().clone(),
+                            shard_id: apply_state.shard_id,
+                        }),
+                    ));
+                }
                 let is_action = matches!(
                     new_receipt.receipt(),
                     ReceiptEnum::Action(_)
                         | ReceiptEnum::PromiseYield(_)
                         | ReceiptEnum::ActionV2(_)
                         | ReceiptEnum::PromiseYieldV2(_)
+                        | ReceiptEnum::ActionV3(_)
+                        | ReceiptEnum::PromiseYieldV3(_)
                 );
 
-                let res =
-                    receipt_sink.forward_or_buffer_receipt(new_receipt, apply_state, state_update);
-                if let Err(e) = res {
-                    Some(Err(e))
-                } else if is_action {
-                    Some(Ok(receipt_id))
+                if new_receipt.is_instant_receipt(apply_state.current_protocol_version) {
+                    // Instant receipts are not sent as outgoing receipts, they will be processed immediately.
+                    instant_receipts.push_back(new_receipt);
                 } else {
-                    None
+                    // Send out the receipt as an outgoing receipt.
+                    if let Err(e) = receipt_sink.forward_or_buffer_receipt(
+                        new_receipt,
+                        apply_state,
+                        state_update,
+                    ) {
+                        return Some(Err(e));
+                    }
                 }
+
+                if is_action { Some(Ok(receipt_id)) } else { None }
             })
             .collect::<Result<_, _>>()?;
 
@@ -850,7 +1480,12 @@ impl Runtime {
 
         Self::print_log(&result.logs);
 
-        Ok(ExecutionOutcomeWithId {
+        let profile = conversions::Convert::convert(*result.profile);
+        let mut contracts = result.current_contracts;
+        contracts.resize(action_receipt.actions().len(), AccountContract::None);
+        let metadata = ExecutionMetadata::V4(Box::new(ExecutionMetadataV4 { profile, contracts }));
+
+        Ok(ProcessingResult::Processed(ExecutionOutcomeWithId {
             id: *receipt.receipt_id(),
             outcome: ExecutionOutcome {
                 status,
@@ -860,11 +1495,9 @@ impl Runtime {
                 compute_usage: Some(result.compute_usage),
                 tokens_burnt,
                 executor_id: account_id.clone(),
-                metadata: ExecutionMetadata::V3(Box::new(conversions::Convert::convert(
-                    *result.profile,
-                ))),
+                metadata,
             },
-        })
+        }))
     }
 
     /// How we handle refunds since NEP-536.
@@ -875,17 +1508,27 @@ impl Runtime {
     ///
     /// In this configuration, gas price changes do not affect refunds, either.
     /// Thus, we only create refunds for unspent gas and for deposits.
+    ///
+    /// The refund is computed with the creation config of
+    /// `receipt_runtime_configs`, which priced the static fees of the receipt
+    /// when it was created. Then the prepaid gas is the gas purchased for the
+    /// receipt, and the refund never exceeds it. The refund receipts are
+    /// created at `current_protocol_version`.
     fn refund_unspent_gas_and_deposits(
         &self,
-        current_gas_price: Balance,
+        gas_burn_price: Balance,
+        gas_purchase_price: Balance,
         receipt: &Receipt,
         action_receipt: &VersionedActionReceipt,
-        result: &mut ActionResult,
-        config: &RuntimeConfig,
+        result: &mut ActionReceiptResult,
+        receipt_runtime_configs: &ReceiptRuntimeConfigs,
+        created_account: bool,
+        current_protocol_version: ProtocolVersion,
     ) -> Result<GasRefundResult, RuntimeError> {
+        let config = receipt_runtime_configs.creation_config();
         let total_deposit = total_deposit(&action_receipt.actions())?;
         let prepaid_gas = total_prepaid_gas(&action_receipt.actions())?
-            .checked_add(total_prepaid_send_fees(config, &action_receipt.actions())?)
+            .checked_add(total_prepaid_send_fees(config, &action_receipt.actions())?.gas)
             .ok_or(IntegerOverflowError)?;
         let prepaid_exec_gas =
             total_prepaid_exec_fees(config, &action_receipt.actions(), receipt.receiver_id())?
@@ -894,13 +1537,13 @@ impl Runtime {
         let deposit_refund = if result.result.is_err() { total_deposit } else { Balance::ZERO };
         let gross_gas_refund = if result.result.is_err() {
             prepaid_gas
-                .checked_add(prepaid_exec_gas)
+                .checked_add(prepaid_exec_gas.gas)
                 .ok_or(IntegerOverflowError)?
                 .checked_sub(result.gas_burnt)
                 .unwrap()
         } else {
             prepaid_gas
-                .checked_add(prepaid_exec_gas)
+                .checked_add(prepaid_exec_gas.gas)
                 .ok_or(IntegerOverflowError)?
                 .checked_sub(result.gas_used)
                 .unwrap()
@@ -908,40 +1551,89 @@ impl Runtime {
 
         // NEP-536 also adds a penalty to gas refund.
         let refund_penalty: Gas = config.fees.gas_penalty_for_gas_refund(gross_gas_refund);
-        let Some(net_gas_refund) = gross_gas_refund.checked_sub(refund_penalty) else {
-            // violation of gas_penalty_for_gas_refund post condition
-            panic!("returned larger penalty than input, {refund_penalty} > {gross_gas_refund}",);
-        };
+        let refund_penalty_amount = safe_gas_to_balance(gas_burn_price, refund_penalty)?;
 
-        // Refund for the unused portion of the gas at the price at which this gas was purchased.
-        let gas_balance_refund = safe_gas_to_balance(action_receipt.gas_price(), net_gas_refund)?;
+        // Refund for the leftover gas that was not used by this receipt.
+        let unused_gas_balance_refund = safe_gas_to_balance(gas_purchase_price, gross_gas_refund)?
+            .saturating_sub(refund_penalty_amount);
 
         let mut gas_refund_result = GasRefundResult {
             price_deficit: Balance::ZERO,
             price_surplus: Balance::ZERO,
-            refund_penalty: safe_gas_to_balance(action_receipt.gas_price(), refund_penalty)?,
+            refund_penalty: refund_penalty_amount,
+            create_account_charge: Balance::ZERO,
         };
 
-        if current_gas_price > action_receipt.gas_price() {
+        if gas_burn_price > gas_purchase_price {
             // price increased, burning resulted in a deficit
             gas_refund_result.price_deficit = safe_gas_to_balance(
-                current_gas_price.checked_sub(action_receipt.gas_price()).unwrap(),
+                gas_burn_price.checked_sub(gas_purchase_price).unwrap(),
                 result.gas_burnt,
             )?;
         } else {
             // price decreased, burning resulted in a surplus
             gas_refund_result.price_surplus = safe_gas_to_balance(
-                action_receipt.gas_price().checked_sub(current_gas_price).unwrap(),
+                gas_purchase_price.checked_sub(gas_burn_price).unwrap(),
                 result.gas_burnt,
             )?;
         };
 
+        // Refund for the price difference between gas_purchase_price and gas_burn_price of the gas burned in this receipt.
+        let mut burned_gas_refund = gas_refund_result.price_surplus;
+
+        // If an account was created, charge more to cover its cost.
+        if created_account {
+            // This is how much creating an account should cost
+            let desired_cost = config.account_creation_charge;
+
+            let create_account_gas_cost =
+                config.fees.fee(ActionCosts::create_account).exec_fee().gas;
+            // The cost of the gas that was burned already
+            let burned_cost = safe_gas_to_balance(gas_burn_price, create_account_gas_cost)?;
+
+            // We would like to charge as much as needed to reach desired_cost
+            let amount_to_charge = desired_cost.saturating_sub(burned_cost);
+
+            // We can't charge more than `burned_gas_refund`.
+            let amount_actually_charged = std::cmp::min(amount_to_charge, burned_gas_refund);
+
+            // sanity check: purchasing gas at `min_gas_purchase_price` should be enough to cover
+            // the cost of creating an account.
+            debug_assert!(
+                safe_gas_to_balance(config.min_gas_purchase_price, create_account_gas_cost)
+                    .unwrap()
+                    >= desired_cost
+            );
+
+            // sanity check: as long as the purchase price is high enough, there should always be
+            // enough refund balance to cover the cost of creating an account. Only when the
+            // creation config is the current one: under another creation config, a transfer
+            // priced as a plain transfer can create an account, e.g. when `universal_accounts`
+            // was turned on in between.
+            let creation_config = receipt_runtime_configs.creation_config();
+            let current_config = receipt_runtime_configs.current_config();
+            if gas_purchase_price >= config.min_gas_purchase_price
+                && creation_config == current_config
+            {
+                debug_assert!(burned_gas_refund >= amount_to_charge);
+            }
+
+            // Subtract `amount_actually_charged` from the refund.
+            gas_refund_result.create_account_charge = amount_actually_charged;
+            burned_gas_refund = burned_gas_refund
+                .checked_sub(amount_actually_charged)
+                .expect("burned_gas_refund >= amount_actually_charged checked above");
+        }
+
+        let gas_balance_refund = safe_add_balance(unused_gas_balance_refund, burned_gas_refund)?;
+
         if deposit_refund > Balance::ZERO {
-            result.new_receipts.push(Receipt::new_balance_refund(
+            let receipt = Receipt::new_balance_refund(
                 receipt.balance_refund_receiver(),
                 deposit_refund,
-                receipt.priority(),
-            ));
+                current_protocol_version,
+            );
+            result.new_receipts.push(receipt);
         }
         if gas_balance_refund > Balance::ZERO {
             // Gas refunds refund the allowance of the access key, so if the key exists on the
@@ -949,8 +1641,8 @@ impl Runtime {
             result.new_receipts.push(Receipt::new_gas_refund(
                 &action_receipt.signer_id(),
                 gas_balance_refund,
-                action_receipt.signer_public_key().clone(),
-                receipt.priority(),
+                action_receipt.authorization_context().into_owned(),
+                current_protocol_version,
             ));
         }
 
@@ -963,20 +1655,44 @@ impl Runtime {
         receipt: &Receipt,
         receipt_sink: &mut ReceiptSink,
         validator_proposals: &mut Vec<ValidatorStake>,
-    ) -> Result<Option<ExecutionOutcomeWithId>, RuntimeError> {
+    ) -> Result<ProcessingResult<Option<ExecutionOutcomeWithId>>, RuntimeError> {
+        // Preserve queue changes and earlier receipts if this receipt is deferred.
+        // Changes made while processing this receipt remain prospective until
+        // compilation admission is complete. Pending changes at this point are
+        // delayed queue bookkeeping (pops and pushes of deferred receipts).
+        if ProtocolFeature::ContractCompilationStatus
+            .enabled(processing_state.apply_state.current_protocol_version)
+        {
+            processing_state.state_update.commit(StateChangeCause::UpdatedDelayedReceipts);
+        }
+
         let ApplyProcessingReceiptState {
             ref mut state_update,
             apply_state,
             epoch_info_provider,
             ref pipeline_manager,
             ref mut stats,
+            ref mut instant_receipts,
+            ref mut receipt_to_tx,
+            ref mut executed_receipt_ids,
             ..
         } = *processing_state;
         let account_id = receipt.receiver_id();
+        let read_keys_before_write = ProtocolFeature::ReadDataDependencyKeysBeforeWrite
+            .enabled(apply_state.current_protocol_version);
         match receipt.versioned_receipt() {
             VersionedReceiptEnum::Data(data_receipt) => {
                 // Received a new data receipt.
                 // Saving the data into the state keyed by the data_id.
+                if read_keys_before_write {
+                    read_key_before_write(
+                        state_update,
+                        &TrieKey::ReceivedData {
+                            receiver_id: account_id.clone(),
+                            data_id: data_receipt.data_id,
+                        },
+                    )?;
+                }
                 set_received_data(
                     state_update,
                     account_id.clone(),
@@ -1037,11 +1753,14 @@ impl Runtime {
                                 pipeline_manager,
                                 &ready_receipt,
                                 receipt_sink,
+                                instant_receipts,
                                 validator_proposals,
                                 stats,
                                 epoch_info_provider,
+                                receipt_to_tx,
+                                executed_receipt_ids,
                             )
-                            .map(Some);
+                            .map(|result| result.map(Some));
                     } else {
                         // There is still some pending data for the receipt, so we update the
                         // pending data count in the state.
@@ -1065,6 +1784,7 @@ impl Runtime {
                 let executed = self.process_action_receipt(
                     receipt,
                     receipt_sink,
+                    instant_receipts,
                     validator_proposals,
                     state_update,
                     apply_state,
@@ -1073,18 +1793,49 @@ impl Runtime {
                     stats,
                     account_id,
                     action_receipt,
+                    receipt_to_tx,
+                    executed_receipt_ids,
                 )?;
 
-                if executed.is_some() {
-                    return Ok(executed);
+                // handle receipts that need to wait for contract compilation
+                match executed {
+                    ProcessingResult::Processed(Some(outcome)) => {
+                        return Ok(ProcessingResult::Processed(Some(outcome)));
+                    }
+                    ProcessingResult::Processed(None) => {}
+                    ProcessingResult::Deferred => {
+                        return Ok(ProcessingResult::Deferred);
+                    }
                 }
             }
-            VersionedReceiptEnum::PromiseYield(_) => {
+            VersionedReceiptEnum::PromiseYield(action_receipt) => {
                 // Received a new PromiseYield receipt. We simply store it and await
                 // the corresponding PromiseResume receipt.
-                set_promise_yield_receipt(state_update, receipt);
+                let &[data_id] = action_receipt.input_data_ids() else {
+                    return Err(RuntimeError::ExecutionInvariantBroken(format!(
+                        "a PromiseYield receipt must have exactly one input data id, got {}",
+                        action_receipt.input_data_ids().len()
+                    )));
+                };
+                if read_keys_before_write {
+                    read_key_before_write(
+                        state_update,
+                        &TrieKey::PromiseYieldReceipt { receiver_id: account_id.clone(), data_id },
+                    )?;
+                }
+                set_promise_yield_receipt(state_update, receipt, data_id);
             }
             VersionedReceiptEnum::PromiseResume(data_receipt) => {
+                if data_receipt.data.is_none() {
+                    // This is a timeout resume. Check the status to see if the receipt has been resumed.
+                    let status =
+                        get_promise_yield_status(state_update, account_id, data_receipt.data_id)?;
+                    if status == Some(PromiseYieldStatus::ResumeInitiated) {
+                        // A non-timeout resume receipt has been sent, cancel the timeout.
+                        return Ok(ProcessingResult::Processed(None));
+                    }
+                }
+
                 // Received a new PromiseResume receipt delivering input data for a PromiseYield.
                 // It is guaranteed that the PromiseYield has exactly one input data dependency
                 // and that it arrives first, so we can simply find and execute it.
@@ -1094,7 +1845,31 @@ impl Runtime {
                     // Remove the receipt from the state
                     remove_promise_yield_receipt(state_update, account_id, data_receipt.data_id);
 
+                    // Clear the PromiseYield status
+                    remove_promise_yield_status(state_update, account_id, data_receipt.data_id);
+
+                    // Clean up yield_id <-> data_id mappings if this was created by yield_create_with_id
+                    if let Some(yield_id) =
+                        get_yield_id_for_data_id(state_update, account_id, data_receipt.data_id)?
+                    {
+                        remove_yield_id_mappings(
+                            state_update,
+                            account_id,
+                            yield_id,
+                            data_receipt.data_id,
+                        );
+                    }
+
                     // Save the data into the state keyed by the data_id
+                    if read_keys_before_write {
+                        read_key_before_write(
+                            state_update,
+                            &TrieKey::ReceivedData {
+                                receiver_id: account_id.clone(),
+                                data_id: data_receipt.data_id,
+                            },
+                        )?;
+                    }
                     set_received_data(
                         state_update,
                         account_id.clone(),
@@ -1111,33 +1886,44 @@ impl Runtime {
                             pipeline_manager,
                             &yield_receipt,
                             receipt_sink,
+                            instant_receipts,
                             validator_proposals,
                             stats,
                             epoch_info_provider,
+                            receipt_to_tx,
+                            executed_receipt_ids,
                         )
-                        .map(Some);
+                        .map(|result| result.map(Some));
                 } else {
                     // If the user happens to call `promise_yield_resume` multiple times, it may so
                     // happen that multiple PromiseResume receipts are delivered. We can safely
                     // ignore all but the first.
-                    return Ok(None);
+                    return Ok(ProcessingResult::Processed(None));
                 }
             }
             VersionedReceiptEnum::GlobalContractDistribution(_) => {
-                apply_global_contract_distribution_receipt(
+                let compute = apply_global_contract_distribution_receipt(
                     receipt,
                     apply_state,
                     epoch_info_provider,
                     state_update,
                     receipt_sink,
+                    receipt_to_tx,
                 )?;
-                return Ok(None);
+                let compute = match compute {
+                    ProcessingResult::Processed(compute) => compute,
+                    ProcessingResult::Deferred => {
+                        return Ok(ProcessingResult::Deferred);
+                    }
+                };
+                processing_state.total.add(0, compute)?;
+                return Ok(ProcessingResult::Processed(None));
             }
         };
         // We didn't trigger execution, so we need to commit the state.
         state_update
             .commit(StateChangeCause::PostponedReceipt { receipt_hash: receipt.get_hash() });
-        Ok(None)
+        Ok(ProcessingResult::Processed(None))
     }
 
     /// Received a new action receipt. We'll first check how many input data items
@@ -1148,29 +1934,34 @@ impl Runtime {
         &self,
         receipt: &Receipt,
         receipt_sink: &mut ReceiptSink,
+        instant_receipts: &mut VecDeque<Receipt>,
         validator_proposals: &mut Vec<ValidatorStake>,
         state_update: &mut TrieUpdate,
         apply_state: &ApplyState,
         epoch_info_provider: &dyn EpochInfoProvider,
         pipeline_manager: &ReceiptPreparationPipeline,
-        stats: &mut ChunkApplyStatsV0,
+        stats: &mut ChunkApplyStatsV1,
         account_id: &AccountId,
         action_receipt: VersionedActionReceipt<'_>,
-    ) -> Result<Option<ExecutionOutcomeWithId>, RuntimeError> {
+        receipt_to_tx: &mut Vec<(CryptoHash, ReceiptToTxInfo)>,
+        executed_receipt_ids: &mut HashSet<CryptoHash>,
+    ) -> Result<ProcessingResult<Option<ExecutionOutcomeWithId>>, RuntimeError> {
+        let read_keys_before_write = ProtocolFeature::ReadDataDependencyKeysBeforeWrite
+            .enabled(apply_state.current_protocol_version);
         let mut pending_data_count: u32 = 0;
         for data_id in action_receipt.input_data_ids() {
             if !has_received_data(state_update, account_id, *data_id)? {
                 pending_data_count += 1;
                 // The data for a given data_id is not available, so we save a link to this
                 // receipt_id for the pending data_id into the state.
-                set(
-                    state_update,
-                    TrieKey::PostponedReceiptId {
-                        receiver_id: account_id.clone(),
-                        data_id: *data_id,
-                    },
-                    receipt.receipt_id(),
-                )
+                let key = TrieKey::PostponedReceiptId {
+                    receiver_id: account_id.clone(),
+                    data_id: *data_id,
+                };
+                if read_keys_before_write {
+                    read_key_before_write(state_update, &key)?;
+                }
+                set(state_update, key, receipt.receipt_id());
             }
         }
 
@@ -1184,27 +1975,35 @@ impl Runtime {
                     pipeline_manager,
                     receipt,
                     receipt_sink,
+                    instant_receipts,
                     validator_proposals,
                     stats,
                     epoch_info_provider,
+                    receipt_to_tx,
+                    executed_receipt_ids,
                 )
-                .map(Some);
+                .map(|result| result.map(Some));
         } else {
             // Not all input data is available now.
             // Save the counter for the number of pending input data items into the state.
-            set(
-                state_update,
-                TrieKey::PendingDataCount {
-                    receiver_id: account_id.clone(),
-                    receipt_id: *receipt.receipt_id(),
-                },
-                &pending_data_count,
-            );
+            let count_key = TrieKey::PendingDataCount {
+                receiver_id: account_id.clone(),
+                receipt_id: *receipt.receipt_id(),
+            };
+            let receipt_key = TrieKey::PostponedReceipt {
+                receiver_id: account_id.clone(),
+                receipt_id: *receipt.receipt_id(),
+            };
+            if read_keys_before_write {
+                read_key_before_write(state_update, &count_key)?;
+                read_key_before_write(state_update, &receipt_key)?;
+            }
+            set(state_update, count_key, &pending_data_count);
             // Save the receipt itself into the state.
             set_postponed_receipt(state_update, receipt);
         }
 
-        Ok(None)
+        Ok(ProcessingResult::Processed(None))
     }
 
     /// Iterates over the validators in the current shard and updates their accounts to return stake
@@ -1216,12 +2015,38 @@ impl Runtime {
         validator_accounts_update: &ValidatorAccountsUpdate,
     ) -> Result<(), RuntimeError> {
         for (account_id, max_of_stakes) in &validator_accounts_update.stake_info {
-            if let Some(mut account) = get_account(state_update, account_id)? {
+            let account = get_account(state_update, account_id)?;
+            // An uninitialized account has no `locked` field, so none of this applies
+            // and it is skipped. The only way it could appear in stake_info is when a
+            // validator deletes their account and re-creates in an uninitialized state.
+            // None of the checked values could be positive in such case. The check is
+            // defense in depth, so that minted tokens do not leak from the supply if
+            // this path ever becomes reachable.
+            if account.as_ref().is_some_and(|account| !account.is_initialized()) {
+                let rewards = &validator_accounts_update.validator_rewards;
+                let reward = *rewards.get(account_id).unwrap_or(&Balance::ZERO);
+                let proposals = &validator_accounts_update.last_proposals;
+                let last_proposal = *proposals.get(account_id).unwrap_or(&Balance::ZERO);
+                if *max_of_stakes > Balance::ZERO
+                    || reward > Balance::ZERO
+                    || last_proposal > Balance::ZERO
+                {
+                    return Err(StorageError::StorageInconsistentState(format!(
+                        "FATAL: staking invariant does not hold. Uninitialized account \
+                         {account_id} can hold no locked balance: max of stakes \
+                         {max_of_stakes}, reward {reward}, last proposal {last_proposal}"
+                    ))
+                    .into());
+                }
+                continue;
+            }
+            if let Some(mut account) = account {
                 if let Some(reward) = validator_accounts_update.validator_rewards.get(account_id) {
                     tracing::debug!(target: "runtime", %account_id, %reward, locked = %account.locked(), "account adding reward to stake");
-                    account.set_locked(account.locked().checked_add(*reward).ok_or_else(|| {
+                    let locked = account.locked().checked_add(*reward).ok_or_else(|| {
                         RuntimeError::UnexpectedIntegerOverflow("update_validator_accounts".into())
-                    })?);
+                    })?;
+                    account.set_locked(locked).or_inconsistent_state(account_id)?;
                 }
 
                 tracing::debug!(target: "runtime",
@@ -1248,13 +2073,12 @@ impl Runtime {
                         )
                     })?;
                 tracing::debug!(target: "runtime", %account_id, %return_stake, "account return stake");
-                account.set_locked(account.locked().checked_sub(return_stake).ok_or_else(
-                    || {
-                        RuntimeError::UnexpectedIntegerOverflow(
-                            "update_validator_accounts - set_locked".into(),
-                        )
-                    },
-                )?);
+                let locked = account.locked().checked_sub(return_stake).ok_or_else(|| {
+                    RuntimeError::UnexpectedIntegerOverflow(
+                        "update_validator_accounts - set_locked".into(),
+                    )
+                })?;
+                account.set_locked(locked).or_inconsistent_state(account_id)?;
                 account.set_amount(account.amount().checked_add(return_stake).ok_or_else(
                     || {
                         RuntimeError::UnexpectedIntegerOverflow(
@@ -1355,7 +2179,7 @@ impl Runtime {
             ApplyProcessingState::new(&apply_state, trie, epoch_info_provider);
         processing_state.stats.transactions_num = signed_txs.len().try_into().unwrap();
         processing_state.stats.incoming_receipts_num = incoming_receipts.len().try_into().unwrap();
-        processing_state.stats.is_new_chunk = !apply_state.is_new_chunk;
+        processing_state.stats.is_new_chunk = apply_state.is_new_chunk;
 
         if let Some(prefetcher) = &mut processing_state.prefetcher {
             // Prefetcher is allowed to fail
@@ -1455,7 +2279,7 @@ impl Runtime {
                     assert_eq!(*code.hash(), acc.contract().local_code().unwrap_or_default());
                 }
                 StateRecord::AccessKey { account_id, public_key, access_key } => {
-                    set_access_key(state_update, account_id, public_key, &access_key);
+                    set_access_key_by_handle(state_update, account_id, public_key, &access_key);
                 }
                 _ => unimplemented!(
                     "patch_state can only patch Account, AccessKey, Contract and Data kind of StateRecord"
@@ -1463,20 +2287,6 @@ impl Runtime {
             }
         }
         state_update.commit(StateChangeCause::Migration);
-    }
-
-    /// insert the outcome into the processing state depending on whether the protocol feature
-    /// `InvalidTxOutcome` is enabled or not
-    fn register_outcome(
-        protocol_version: ProtocolVersion,
-        outcomes: &mut Vec<ExecutionOutcomeWithId>,
-        outcome: ExecutionOutcomeWithId,
-    ) {
-        if ProtocolFeature::InvalidTxGenerateOutcomes.enabled(protocol_version) {
-            outcomes.push(outcome);
-        } else if let ExecutionStatus::SuccessReceiptId(_) = outcome.outcome.status {
-            outcomes.push(outcome);
-        }
     }
 
     /// Processes a collection of transactions.
@@ -1499,111 +2309,48 @@ impl Runtime {
         signed_txs: SignedValidPeriodTransactions,
         receipt_sink: &mut ReceiptSink,
     ) -> Result<(), RuntimeError> {
-        /// We track the transaction validity in a bit vector of this size. This type informs the
-        /// maximum size of the transactions' chunk processed with each rayon job.
-        type ValidBitmask = u128;
-        const MAX_BATCH_SIZE: usize = ValidBitmask::BITS as usize;
-        /// Avoid the overhead of inter-thread scheduling by processing at least this many
-        /// transactions for each instance of this overhead. This can reduce the number of
-        /// transaction chunks for smaller lists of transactions, however.
-        /// We are populating the validations chunks in parallel. To avoid cache line conflicts
-        /// between the threads, we want to ensure that each chunk size is at least (and proportional to)
-        /// the gcd of Option<InvalidTxError> and a cache line sizes (8 at the time of writing).
-        const CACHE_LINE_SIZE: usize = size_of::<crossbeam_utils::CachePadded<u8>>();
-        let min_chunk_size: usize = size_of::<Option<InvalidTxError>>().gcd(&CACHE_LINE_SIZE);
-        /// Avoid splitting transactions into just $NUM_THREADS chunks, as that can result in an
-        /// increased tail latency when one of the threads is slower at processing its chunk
-        /// compared to others (whatever reason may be for that.) Splitting into smaller chunks
-        /// allows the load to be distributed across threads more evenly and any tail latency
-        /// reduced due to the last chunk(s) being smaller.
-        const TARGET_CHUNKS_PER_THREAD: usize = 4;
         let num_transactions = signed_txs.len();
-        let chunk_count_target = rayon::current_num_threads() * TARGET_CHUNKS_PER_THREAD;
-        let chunk_size =
-            (num_transactions / chunk_count_target).clamp(min_chunk_size, ValidBitmask::BITS as _);
-        let chunk_size = (chunk_size / min_chunk_size) * min_chunk_size;
         let protocol_version = processing_state.protocol_version;
 
         let mut validations: Vec<Option<InvalidTxError>> = vec![None; num_transactions];
 
-        let ((), (accounts, access_keys)) = rayon::join(
+        // The ECCs of a chunk may use only their shares of its compute and storage proof. Apply
+        // keeps to them under Spice too, where the producers pack no ECCs yet.
+        let apply_state = processing_state.apply_state;
+        let mut external_calls =
+            ExternalCallsInChunk::new(&apply_state.config, apply_state.gas_limit);
+        let (maybe_expired_txs, tx_expiration_flags) =
+            signed_txs.get_potentially_expired_transactions_and_expiration_flags();
+        let shard_layout =
+            if ProtocolFeature::SkipForeignShardTransactions.enabled(protocol_version) {
+                Some(processing_state.epoch_info_provider.shard_layout(&apply_state.epoch_id)?)
+            } else {
+                None
+            };
+        let shard_layout_and_id =
+            shard_layout.as_ref().map(|layout| (layout, apply_state.shard_id));
+        // Decided before anything is read from the state, so that nothing is read for them.
+        let skipped = find_skipped_transactions(maybe_expired_txs, shard_layout_and_id);
+        let mut num_skipped_txs = skipped.iter().filter(|skipped| **skipped).count();
+
+        let ((), (accounts, access_keys, gas_key_nonces)) = rayon::join(
             || {
-                let validation_chunks = validations.par_chunks_mut(chunk_size);
-                let (maybe_expired_txs, tx_expiration_flags) =
-                    signed_txs.get_potentially_expired_transactions_and_expiration_flags();
                 maybe_expired_txs
-                    .par_chunks(chunk_size)
-                    .zip(tx_expiration_flags.par_chunks(chunk_size))
-                    .zip(validation_chunks)
-                    .for_each(|((txs, expiration_flags), validations)| {
-                        // Prepare signatures, public keys and messages (tx hash) for batch verification.
-                        let mut batched_tx_mask: ValidBitmask = 0;
-                        let mut signatures =
-                            SmallVec::<[_; MAX_BATCH_SIZE]>::with_capacity(txs.len());
-                        let mut verifying_keys =
-                            SmallVec::<[_; MAX_BATCH_SIZE]>::with_capacity(txs.len());
-                        let mut messages =
-                            SmallVec::<[_; MAX_BATCH_SIZE]>::with_capacity(txs.len());
-
-                        for (idx, (tx, non_expired)) in txs.iter().zip(expiration_flags).enumerate()
-                        {
-                            if !non_expired {
-                                continue;
-                            }
-                            if let Some((signature, public_key)) =
-                                get_batchable_signature_and_public_key(tx)
-                            {
-                                signatures.push(*signature);
-                                verifying_keys.push(public_key);
-                                messages.push(tx.hash().as_ref());
-                                batched_tx_mask |= 1 << idx;
-                            }
+                    .par_iter()
+                    .zip(tx_expiration_flags.par_iter())
+                    .zip(validations.par_iter_mut())
+                    .for_each(|((tx, non_expired), validation)| {
+                        if !non_expired {
+                            *validation = Some(InvalidTxError::Expired);
+                            return;
                         }
-
-                        let valid_signatures = if near_crypto_ed25519_batch::safe_verify_batch(
-                            &messages,
-                            &signatures,
-                            &verifying_keys,
-                        )
-                        .is_ok()
+                        let tx_hash = tx.hash();
+                        let config = &processing_state.apply_state.config;
+                        if let Err(err) =
+                            validate_transaction_envelope(config, tx, protocol_version)
                         {
-                            TRANSACTION_BATCH_SIGNATURE_VERIFY_SUCCESS_TOTAL.inc();
-                            batched_tx_mask
-                        } else {
-                            TRANSACTION_BATCH_SIGNATURE_VERIFY_FAILURE_TOTAL.inc();
-                            0
-                        };
-
-                        for (idx, (tx, non_expired)) in txs.iter().zip(expiration_flags).enumerate()
-                        {
-                            if !non_expired {
-                                validations[idx] = Some(InvalidTxError::Expired);
-                                continue;
-                            }
-                            let tx_hash = tx.hash();
-                            let signature_already_verified = (valid_signatures >> idx) & 1 == 1;
-
-                            let v = if signature_already_verified {
-                                validate_transaction_well_formed(
-                                    &processing_state.apply_state.config,
-                                    tx,
-                                    protocol_version,
-                                )
-                            } else {
-                                // TODO(perf): Can we use the VerifyingKey constructed for batch verification
-                                // to avoid re-parsing the public key here if batch verification fails?
-                                validate_transaction(
-                                    &processing_state.apply_state.config,
-                                    tx.clone(),
-                                    protocol_version,
-                                )
-                                .map_err(|(err, _)| err)
-                                .map(|_| ())
-                            };
-                            if let Err(err) = v {
-                                tracing::debug!(?tx_hash, error=?&err, "transaction invalid");
-                                validations[idx] = Some(err);
-                            }
+                            tracing::debug!(?tx_hash, error=?&err, "transaction invalid");
+                            *validation = Some(err);
                         }
                     });
             },
@@ -1620,45 +2367,93 @@ impl Runtime {
                     AHashRandomState::new(),
                     128,
                 );
-
-                let (maybe_expired_txs, tx_expiration_flags) =
-                    signed_txs.get_potentially_expired_transactions_and_expiration_flags();
+                // Gas key nonces are stored separately from access keys
+                let gas_key_nonces: dashmap::DashMap<
+                    (&AccountId, &PublicKey, NonceIndex),
+                    Result<Option<Nonce>, StorageError>,
+                    AHashRandomState,
+                > = dashmap::DashMap::with_capacity_and_hasher_and_shard_amount(
+                    num_transactions,
+                    AHashRandomState::new(),
+                    128,
+                );
 
                 maybe_expired_txs
-                    .par_chunks(chunk_size)
-                    .zip(tx_expiration_flags.par_chunks(chunk_size))
-                    .for_each(|(txs, expiration_flags)| {
-                        for (tx, non_expired) in txs.iter().zip(expiration_flags) {
-                            if !non_expired {
-                                continue;
-                            }
-
-                            let signer_id = tx.transaction.signer_id();
-                            let pubkey = tx.transaction.public_key();
-                            accounts.entry(signer_id).or_insert_with(|| {
-                                get_account(&processing_state.state_update, signer_id)
-                            });
-                            access_keys.entry((signer_id, pubkey)).or_insert_with(|| {
-                                get_access_key(&processing_state.state_update, signer_id, pubkey)
-                            });
+                    .par_iter()
+                    .zip(tx_expiration_flags.par_iter())
+                    .zip(skipped.par_iter())
+                    .for_each(|((tx, non_expired), skipped)| {
+                        if !non_expired || *skipped {
+                            return;
+                        }
+                        let tx = match tx {
+                            TransactionEnvelope::Signed(tx) => tx,
+                            // The contract of an ECC is read when the call is processed, after
+                            // the check of the chunk's shares for ECCs: the read counts toward
+                            // them, and a call past them reads nothing.
+                            TransactionEnvelope::Unsigned(_) => return,
+                        };
+                        let signer_id = tx.transaction.signer_id();
+                        let pubkey = tx.transaction.public_key();
+                        accounts.entry(signer_id).or_insert_with(|| {
+                            get_account(&processing_state.state_update, signer_id)
+                        });
+                        access_keys.entry((signer_id, pubkey)).or_insert_with(|| {
+                            get_access_key(&processing_state.state_update, signer_id, pubkey)
+                        });
+                        // For gas key transactions, also prefetch the nonce
+                        if let Some(nonce_index) = tx.transaction.nonce().nonce_index() {
+                            gas_key_nonces.entry((signer_id, pubkey, nonce_index)).or_insert_with(
+                                || {
+                                    get_gas_key_nonce(
+                                        &processing_state.state_update,
+                                        signer_id,
+                                        pubkey,
+                                        nonce_index,
+                                    )
+                                },
+                            );
                         }
                     });
-                (accounts, access_keys)
+                (accounts, access_keys, gas_key_nonces)
             },
         );
 
-        let (maybe_expired_txs, _) =
-            signed_txs.get_potentially_expired_transactions_and_expiration_flags();
-        for (tx, maybe_validation_error) in maybe_expired_txs.iter().zip(validations) {
+        for ((envelope, maybe_validation_error), skipped) in
+            maybe_expired_txs.iter().zip(validations).zip(skipped)
+        {
+            if skipped {
+                continue;
+            }
             metrics::TRANSACTION_PROCESSED_TOTAL.inc();
+            let tx = match envelope {
+                TransactionEnvelope::Signed(tx) => tx,
+                TransactionEnvelope::Unsigned(ecc) => {
+                    let processed = process_external_call(
+                        &mut processing_state.state_update,
+                        processing_state.apply_state,
+                        processing_state.epoch_info_provider,
+                        &mut external_calls,
+                        &accounts,
+                        ecc,
+                        maybe_validation_error,
+                    )?;
+                    match processed {
+                        ExternalCallResult::Processed(processed) => {
+                            record_external_call(processing_state, receipt_sink, ecc, processed)?;
+                        }
+                        ExternalCallResult::Deferred { compute } => {
+                            processing_state.total.add(0, compute)?;
+                            num_skipped_txs += 1;
+                        }
+                    }
+                    continue;
+                }
+            };
             if let Some(err) = maybe_validation_error {
                 metrics::TRANSACTION_PROCESSED_FAILED_TOTAL.inc();
                 let outcome = ExecutionOutcomeWithId::failed(tx, err);
-                Self::register_outcome(
-                    processing_state.protocol_version,
-                    &mut processing_state.outcomes,
-                    outcome,
-                );
+                processing_state.outcomes.push(outcome);
                 continue;
             }
             let signer_id = tx.transaction.signer_id();
@@ -1678,39 +2473,39 @@ impl Runtime {
                         let outcome = ExecutionOutcomeWithId::failed(tx, tx_error);
                         let error = &error as &dyn std::error::Error;
                         tracing::debug!(%tx_hash, error, "transaction cost calculation failed");
-                        Self::register_outcome(
-                            processing_state.protocol_version,
-                            &mut processing_state.outcomes,
-                            outcome,
-                        );
+                        processing_state.outcomes.push(outcome);
                         continue;
                     }
                 };
 
-            let mut account = accounts.get_mut(signer_id);
-            let account = match account.as_deref_mut() {
-                Some(Ok(Some(a))) => a,
-                Some(Ok(None)) => {
+            let mut account =
+                accounts.get_mut(signer_id).expect("accounts should've been prefetched");
+            let account = match &mut *account {
+                Ok(Some(a)) => a,
+                Ok(None) => {
                     metrics::TRANSACTION_PROCESSED_FAILED_TOTAL.inc();
                     tracing::debug!(%tx_hash, "transaction signed by unknown account");
                     let outcome = ExecutionOutcomeWithId::failed(
                         tx,
                         InvalidTxError::InvalidSignerId { signer_id: signer_id.to_string() },
                     );
-                    Self::register_outcome(
-                        processing_state.protocol_version,
-                        &mut processing_state.outcomes,
-                        outcome,
-                    );
+                    processing_state.outcomes.push(outcome);
                     continue;
                 }
-                Some(Err(e)) => return Err(e.clone().into()),
-                None => unreachable!("accounts should've been prefetched"),
+                Err(e) => return Err(e.clone().into()),
             };
-            let mut access_key = access_keys.get_mut(&(signer_id, pubkey));
-            let access_key = match access_key.as_deref_mut() {
-                Some(Ok(Some(ak))) => ak,
-                Some(Ok(None)) => {
+
+            let mut access_key = access_keys
+                .get_mut(&(signer_id, pubkey))
+                .expect("access keys should've been prefetched");
+            let mut access_key = match &mut *access_key {
+                Ok(Some(ak)) => Some(ak),
+                // A self-signed state init is the only transaction that may have
+                // no access key: the key it is signed with arrives with the
+                // state init the transaction itself carries. Its nonce lives on
+                // the account instead, so nothing is written to the key store.
+                Ok(None) if is_bootstrap(account, &tx.transaction) => None,
+                Ok(None) => {
                     metrics::TRANSACTION_PROCESSED_FAILED_TOTAL.inc();
                     tracing::debug!(%tx_hash, "transaction signed by unknown signing key");
                     let outcome = ExecutionOutcomeWithId::failed(
@@ -1723,78 +2518,106 @@ impl Runtime {
                         ),
                     );
 
-                    Self::register_outcome(
-                        processing_state.protocol_version,
-                        &mut processing_state.outcomes,
-                        outcome,
-                    );
+                    processing_state.outcomes.push(outcome);
                     continue;
                 }
-                Some(Err(e)) => return Err(e.clone().into()),
-                None => unreachable!("access keys should've been prefetched"),
+                Err(e) => return Err(e.clone().into()),
             };
-            let verification_result = {
-                match verify_and_charge_tx_ephemeral(
-                    &processing_state.apply_state.config,
-                    account,
-                    access_key,
-                    &tx.transaction,
-                    &cost,
-                    Some(block_height),
-                ) {
-                    Ok(v) => v,
-                    Err(error) => {
-                        metrics::TRANSACTION_PROCESSED_FAILED_TOTAL.inc();
-                        tracing::debug!(%tx_hash, error=&error as &dyn std::error::Error, "transaction failed verify/charge");
-                        let outcome = ExecutionOutcomeWithId::failed(tx, error);
 
-                        Self::register_outcome(
-                            processing_state.protocol_version,
-                            &mut processing_state.outcomes,
-                            outcome,
-                        );
-                        continue;
-                    }
+            let gas_key_nonce = |nonce_index| {
+                gas_key_nonces
+                    .get(&(signer_id, pubkey, nonce_index))
+                    .expect("gas key nonces should've been prefetched")
+                    .clone()
+            };
+
+            let nonce_index = tx.transaction.nonce().nonce_index();
+            let authorization = TxAuthorizationRef::new(access_key.as_deref(), nonce_index);
+            let verdict = verify_and_charge_tx_ephemeral(
+                &processing_state.apply_state.config,
+                account,
+                authorization,
+                &tx.transaction,
+                &cost,
+                Some(block_height),
+                &PendingConstraints::default(),
+                gas_key_nonce,
+            )?;
+
+            // Build the outcome and extract the verification result (if any).
+            let (outcome, result) = match verdict {
+                TxVerdict::DepositFailed { result, error } => {
+                    debug_assert!(
+                        error.uses_nonce(),
+                        "deposit failure must use the nonce: {error:?}"
+                    );
+                    metrics::TRANSACTION_PROCESSED_FAILED_TOTAL.inc();
+                    tracing::debug!(
+                        %tx_hash,
+                        error = &error as &dyn std::error::Error,
+                        "gas key transaction failed deposit check, charging gas"
+                    );
+                    // All gas used for converting the transaction to a receipt is burnt.
+                    let outcome = ExecutionOutcomeWithId::failed_with_gas_burnt(
+                        tx,
+                        error,
+                        cost.gas_burnt,
+                        cost.burnt_amount,
+                    );
+                    (outcome, result)
+                }
+                TxVerdict::Success(result) => {
+                    let receipt_id = create_receipt_id_from_transaction(
+                        tx_hash,
+                        processing_state.apply_state.block_height,
+                    );
+                    let receipt = Receipt::from_tx(
+                        receipt_id,
+                        signer_id.clone(),
+                        tx.transaction.receiver_id().clone(),
+                        pubkey.clone(),
+                        result.receipt_gas_price,
+                        tx.transaction.actions().to_vec(),
+                        processing_state.apply_state.current_protocol_version,
+                    );
+                    let outcome = ExecutionOutcomeWithId {
+                        id: tx.get_hash(),
+                        outcome: ExecutionOutcome {
+                            status: ExecutionStatus::SuccessReceiptId(*receipt.receipt_id()),
+                            logs: vec![],
+                            receipt_ids: vec![*receipt.receipt_id()],
+                            gas_burnt: result.gas_burnt,
+                            compute_usage: Some(result.compute_burnt),
+                            tokens_burnt: result.burnt_amount,
+                            executor_id: signer_id.clone(),
+                            // TODO: profile data is only counted in apply_action, which only happened at process_receipt
+                            // VerificationResult needs updates to incorporate profile data to support profile data of txns
+                            metadata: ExecutionMetadata::V1,
+                        },
+                    };
+                    send_transaction_receipt(
+                        processing_state,
+                        receipt_sink,
+                        receipt,
+                        *tx_hash,
+                        signer_id,
+                    )?;
+                    metrics::TRANSACTION_PROCESSED_SUCCESSFULLY_TOTAL.inc();
+                    (outcome, result)
+                }
+                TxVerdict::Failed(error) => {
+                    debug_assert!(!error.uses_nonce(), "failure must not use the nonce: {error:?}");
+                    metrics::TRANSACTION_PROCESSED_FAILED_TOTAL.inc();
+                    tracing::debug!(%tx_hash, error = &error as &dyn std::error::Error, "transaction failed verify/charge");
+                    let outcome = ExecutionOutcomeWithId::failed(tx, error);
+                    processing_state.outcomes.push(outcome);
+                    continue;
                 }
             };
-
-            let (receipt, outcome) = {
-                let receipt_id = create_receipt_id_from_transaction(
-                    tx_hash,
-                    processing_state.apply_state.block_height,
-                );
-                let receipt = Receipt::from_tx(
-                    receipt_id,
-                    signer_id.clone(),
-                    tx.transaction.receiver_id().clone(),
-                    pubkey.clone(),
-                    verification_result.receipt_gas_price,
-                    tx.transaction.actions().to_vec(),
-                );
-                let gas_burnt = verification_result.gas_burnt;
-                let compute_usage = gas_burnt.as_gas();
-                let outcome = ExecutionOutcomeWithId {
-                    id: tx.get_hash(),
-                    outcome: ExecutionOutcome {
-                        status: ExecutionStatus::SuccessReceiptId(*receipt.receipt_id()),
-                        logs: vec![],
-                        receipt_ids: vec![*receipt.receipt_id()],
-                        gas_burnt,
-                        // TODO(#8806): Support compute costs for actions. For now they match burnt gas.
-                        compute_usage: Some(compute_usage),
-                        tokens_burnt: verification_result.burnt_amount,
-                        executor_id: signer_id.clone(),
-                        // TODO: profile data is only counted in apply_action, which only happened at process_receipt
-                        // VerificationResult needs updates to incorporate profile data to support profile data of txns
-                        metadata: ExecutionMetadata::V1,
-                    },
-                };
-                (receipt, outcome)
-            };
-
+            // Accumulate burnt gas stats.
             match safe_add_balance(
                 processing_state.stats.balance.tx_burnt_amount,
-                verification_result.burnt_amount,
+                outcome.outcome.tokens_burnt,
             ) {
                 Ok(new_balance) => {
                     processing_state.stats.balance.tx_burnt_amount = new_balance;
@@ -1806,7 +2629,7 @@ impl Runtime {
                     tracing::error!(
                         target: "runtime",
                         tx_hash=?tx.hash(),
-                        tx_burnt_amount=?verification_result.burnt_amount,
+                        tx_burnt_amount=?outcome.outcome.tokens_burnt,
                         ?err,
                         "chunk total burnt gas overflow",
                     );
@@ -1814,35 +2637,46 @@ impl Runtime {
                 }
             }
 
-            if receipt.receiver_id() == signer_id {
-                processing_state.local_receipts.push_back(receipt);
-            } else {
-                receipt_sink.forward_or_buffer_receipt(
-                    receipt,
-                    &processing_state.apply_state,
-                    &mut processing_state.state_update,
-                )?;
-            }
-            let compute = outcome.outcome.compute_usage;
-            let compute = compute.expect("`process_transaction` must populate compute usage");
+            let compute = outcome
+                .outcome
+                .compute_usage
+                .expect("`process_transaction` must populate compute usage");
             processing_state.total.add(outcome.outcome.gas_burnt.as_gas(), compute)?;
             processing_state.outcomes.push(outcome);
-            metrics::TRANSACTION_PROCESSED_SUCCESSFULLY_TOTAL.inc();
+
+            result.apply(account, access_key.as_deref_mut())?;
             set_account(&mut processing_state.state_update, signer_id.clone(), account);
-            set_access_key(
-                &mut processing_state.state_update,
-                signer_id.clone(),
-                pubkey.clone(),
-                access_key,
-            );
+            // Update gas key nonce if applicable
+            if let Some((nonce_index, new_nonce)) = result.gas_key_nonce_update() {
+                set_gas_key_nonce(
+                    &mut processing_state.state_update,
+                    signer_id.clone(),
+                    pubkey.clone(),
+                    nonce_index,
+                    new_nonce,
+                );
+                // Also update the cached value for subsequent transactions in the same chunk
+                if let Some(mut entry) = gas_key_nonces.get_mut(&(signer_id, pubkey, nonce_index)) {
+                    *entry = Ok(Some(new_nonce));
+                }
+            }
+            // Nothing to write on the bootstrap path: the key does not exist yet
+            // and the state init is what creates it. Writing one here would leave
+            // an uninitialized account holding a key if the state init then failed.
+            if let Some(access_key) = access_key.as_deref_mut() {
+                set_access_key(
+                    &mut processing_state.state_update,
+                    signer_id.clone(),
+                    pubkey.clone(),
+                    access_key,
+                );
+            }
             processing_state
                 .state_update
                 .commit(StateChangeCause::TransactionProcessing { tx_hash: tx.get_hash() });
         }
 
-        if ProtocolFeature::InvalidTxGenerateOutcomes.enabled(protocol_version) {
-            debug_assert!(processing_state.outcomes.len() == num_transactions);
-        }
+        debug_assert!(processing_state.outcomes.len() == num_transactions - num_skipped_txs);
 
         processing_state
             .metrics
@@ -1859,7 +2693,7 @@ impl Runtime {
         processing_state: &mut ApplyProcessingReceiptState,
         mut receipt_sink: &mut ReceiptSink,
         mut validator_proposals: &mut Vec<ValidatorStake>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<ProcessingResult<()>, RuntimeError> {
         let span = tracing::debug_span!(
             target: "runtime",
             "process_receipt",
@@ -1906,20 +2740,26 @@ impl Runtime {
                 .observe(recorded_storage_proof_ratio);
         }
 
-        if let Some(outcome_with_id) = result? {
-            let gas_burnt = outcome_with_id.outcome.gas_burnt;
-            let compute_usage = outcome_with_id
-                .outcome
-                .compute_usage
-                .expect("`process_receipt` must populate compute usage");
-            let total = &mut processing_state.total;
-            total.add(gas_burnt.as_gas(), compute_usage)?;
-            span.record("gas_burnt", gas_burnt.as_gas());
-            span.record("compute_usage", compute_usage);
+        match result? {
+            ProcessingResult::Processed(Some(outcome_with_id)) => {
+                let gas_burnt = outcome_with_id.outcome.gas_burnt;
+                let compute_usage = outcome_with_id
+                    .outcome
+                    .compute_usage
+                    .expect("`process_receipt` must populate compute usage");
+                let total = &mut processing_state.total;
+                total.add(gas_burnt.as_gas(), compute_usage)?;
+                span.record("gas_burnt", gas_burnt.as_gas());
+                span.record("compute_usage", compute_usage);
 
-            processing_state.outcomes.push(outcome_with_id);
+                processing_state.outcomes.push(outcome_with_id);
+            }
+            ProcessingResult::Processed(None) => {}
+            ProcessingResult::Deferred => {
+                return Ok(ProcessingResult::Deferred);
+            }
         }
-        Ok(())
+        Ok(ProcessingResult::Processed(()))
     }
 
     #[instrument(target = "runtime", level = "debug", "process_local_receipts", skip_all, fields(
@@ -1945,7 +2785,7 @@ impl Runtime {
             _ = prefetcher.prefetch_receipts_data(back);
         }
 
-        let mut prep_lookahead_iter = local_receipts.iter();
+        let mut prep_lookahead_iter = local_receipts.iter().map(IteratedReceipt::ForThisShard);
         // Advance the preparation by one step (stagger it) so that we're preparing one interesting
         // receipt in advance.
         let mut next_schedule_after = schedule_contract_preparation(
@@ -1957,6 +2797,7 @@ impl Runtime {
         for receipt in &local_receipts {
             if processing_state.total.compute >= compute_limit
                 || processing_state.state_update.trie.check_proof_size_limit_exceed()
+                || processing_state.state_update.contract_compilation_limit_reached()
             {
                 processing_state.delayed_receipts.push(
                     &mut processing_state.state_update,
@@ -1978,13 +2819,27 @@ impl Runtime {
                     }
                 }
                 // NOTE: We don't need to validate the local receipt, because it's just validated in
-                // the `verify_and_charge_transaction`.
-                self.process_receipt_with_metrics(
-                    &receipt,
-                    &mut processing_state,
-                    receipt_sink,
-                    validator_proposals,
-                )?
+                // the `verify_and_charge_tx_ephemeral`.
+                if matches!(
+                    self.process_receipt_and_instant_receipts(
+                        receipt,
+                        &mut processing_state,
+                        receipt_sink,
+                        validator_proposals,
+                    )?,
+                    ProcessingResult::Processed(())
+                ) {
+                    processing_state.processed_receipts.push(ProcessedReceipt {
+                        receipt: receipt.clone(),
+                        source: ReceiptSource::Local,
+                    });
+                } else {
+                    processing_state.delayed_receipts.push(
+                        &mut processing_state.state_update,
+                        receipt,
+                        &processing_state.apply_state,
+                    )?;
+                }
             }
         }
 
@@ -2012,12 +2867,12 @@ impl Runtime {
         mut processing_state: &mut ApplyProcessingReceiptState,
         receipt_sink: &mut ReceiptSink,
         compute_limit: u64,
+        had_backlog: bool,
         validator_proposals: &mut Vec<ValidatorStake>,
-    ) -> Result<Vec<Receipt>, RuntimeError> {
+    ) -> Result<(), RuntimeError> {
         let delayed_processing_start = std::time::Instant::now();
         let protocol_version = processing_state.protocol_version;
         let mut delayed_receipt_count = 0;
-        let mut processed_delayed_receipts = vec![];
 
         let mut next_schedule_after = {
             let mut prep_lookahead_iter =
@@ -2030,21 +2885,23 @@ impl Runtime {
         };
 
         loop {
+            let is_backlog_head = had_backlog && delayed_receipt_count == 0;
             if processing_state.total.compute >= compute_limit
                 || processing_state.state_update.trie.check_proof_size_limit_exceed()
+                || (!is_backlog_head
+                    && processing_state.state_update.contract_compilation_limit_reached())
             {
                 break;
             }
 
-            let receipt = if let Some(receipt) = processing_state
-                .delayed_receipts
-                .pop(&mut processing_state.state_update, &processing_state.apply_state.config)?
-            {
-                receipt.into_receipt()
-            } else {
-                // Break loop if there are no more receipts to be processed.
+            let receipt =
+                processing_state.delayed_receipts.pop(&mut processing_state.state_update)?;
+            // Break loop if there are no more receipts to be processed.
+            let Some(receipt) = receipt else {
                 break;
             };
+            let stored_receipt = receipt;
+            let receipt = stored_receipt.get_receipt();
 
             // TODO(resharding): Add metric for tracking number of
             delayed_receipt_count += 1;
@@ -2080,13 +2937,27 @@ impl Runtime {
                 ))
             })?;
 
-            self.process_receipt_with_metrics(
+            // Earlier ECCs and local receipts can starve the delayed receipt queue.
+            // Reserve one over-budget hash for the head to guarantee progress
+            // as long as compute limits allow it.
+            processing_state.state_update.set_contract_compilation_overrun_allowed(is_backlog_head);
+            let result = self.process_receipt_and_instant_receipts(
                 &receipt,
                 &mut processing_state,
                 receipt_sink,
                 validator_proposals,
             )?;
-            processed_delayed_receipts.push(receipt);
+            processing_state.state_update.set_contract_compilation_overrun_allowed(false);
+            if matches!(result, ProcessingResult::Deferred) {
+                processing_state
+                    .delayed_receipts
+                    .restore_front(&mut processing_state.state_update, &stored_receipt)?;
+                break;
+            }
+            processing_state.processed_receipts.push(ProcessedReceipt {
+                receipt: stored_receipt.into_receipt(),
+                source: ReceiptSource::Delayed,
+            });
         }
         let span = tracing::Span::current();
         span.record("gas_burnt", processing_state.total.gas);
@@ -2098,7 +2969,7 @@ impl Runtime {
             processing_state.total.compute,
         );
 
-        Ok(processed_delayed_receipts)
+        Ok(())
     }
 
     #[instrument(target = "runtime", level = "debug", "process_incoming_receipts", skip_all, fields(
@@ -2120,7 +2991,8 @@ impl Runtime {
             _ = prefetcher.prefetch_receipts_data(&processing_state.incoming_receipts);
         }
 
-        let mut prep_lookahead_iter = processing_state.incoming_receipts.iter();
+        let mut prep_lookahead_iter =
+            processing_state.incoming_receipts.iter().map(IteratedReceipt::ForThisShard);
         // Advance the preparation by one step (stagger it) so that we're preparing one interesting
         // receipt in advance.
         let mut next_schedule_after = schedule_contract_preparation(
@@ -2142,6 +3014,7 @@ impl Runtime {
             .map_err(RuntimeError::ReceiptValidationError)?;
             if processing_state.total.compute >= compute_limit
                 || processing_state.state_update.trie.check_proof_size_limit_exceed()
+                || processing_state.state_update.contract_compilation_limit_reached()
             {
                 processing_state.delayed_receipts.push(
                     &mut processing_state.state_update,
@@ -2163,12 +3036,21 @@ impl Runtime {
                     }
                 }
 
-                self.process_receipt_with_metrics(
-                    &receipt,
-                    &mut processing_state,
-                    receipt_sink,
-                    validator_proposals,
-                )?;
+                if matches!(
+                    self.process_receipt_and_instant_receipts(
+                        receipt,
+                        &mut processing_state,
+                        receipt_sink,
+                        validator_proposals,
+                    )?,
+                    ProcessingResult::Deferred
+                ) {
+                    processing_state.delayed_receipts.push(
+                        &mut processing_state.state_update,
+                        receipt,
+                        &processing_state.apply_state,
+                    )?;
+                }
             }
         }
         let span = tracing::Span::current();
@@ -2181,6 +3063,47 @@ impl Runtime {
             processing_state.total.compute,
         );
         Ok(())
+    }
+
+    /// Process a receipt and then immediately process all newly generated instant receipts.
+    fn process_receipt_and_instant_receipts(
+        &self,
+        receipt: &Receipt,
+        processing_state: &mut ApplyProcessingReceiptState,
+        receipt_sink: &mut ReceiptSink,
+        validator_proposals: &mut Vec<ValidatorStake>,
+    ) -> Result<ProcessingResult<()>, RuntimeError> {
+        let result = self.process_receipt_with_metrics(
+            receipt,
+            processing_state,
+            receipt_sink,
+            validator_proposals,
+        )?;
+
+        if let ProcessingResult::Deferred = result {
+            return Ok(ProcessingResult::Deferred);
+        }
+
+        // Instant receipts only store yields or delete accounts.
+        // They cannot require compilation and therefore cannot be deferred.
+        while let Some(instant_receipt) = processing_state.instant_receipts.pop_front() {
+            let processing_result = self.process_receipt_with_metrics(
+                &instant_receipt,
+                processing_state,
+                receipt_sink,
+                validator_proposals,
+            )?;
+            assert!(
+                matches!(processing_result, ProcessingResult::Processed(_)),
+                "instant receipts must not require compilation and thus should never be deferred"
+            );
+            processing_state.processed_receipts.push(ProcessedReceipt {
+                receipt: instant_receipt,
+                source: ReceiptSource::Instant,
+            });
+        }
+
+        Ok(ProcessingResult::Processed(()))
     }
 
     /// Processes all receipts (local, delayed and incoming).
@@ -2204,6 +3127,7 @@ impl Runtime {
         // For now compute limit always matches the gas limit.
         let compute_limit = apply_state.gas_limit.map(|g| g.as_gas()).unwrap_or(u64::MAX);
 
+        let had_backlog = processing_state.delayed_receipts.upper_bound_len() != 0;
         // We first process local receipts. They contain staking, local contract calls, etc.
         self.process_local_receipts(
             processing_state,
@@ -2213,10 +3137,11 @@ impl Runtime {
         )?;
 
         // Then we process the delayed receipts. It's a backlog of receipts from the past blocks.
-        let processed_delayed_receipts = self.process_delayed_receipts(
+        self.process_delayed_receipts(
             processing_state,
             receipt_sink,
             compute_limit,
+            had_backlog,
             &mut validator_proposals,
         )?;
 
@@ -2237,6 +3162,10 @@ impl Runtime {
             metrics::CHUNK_RECEIPTS_LIMITED_BY
                 .with_label_values(&[shard_id_str.as_str(), "compute_limit"])
                 .inc();
+        } else if processing_state.state_update.contract_compilation_limit_reached() {
+            metrics::CHUNK_RECEIPTS_LIMITED_BY
+                .with_label_values(&[shard_id_str.as_str(), "contract_compilation_limit"])
+                .inc();
         } else if processing_state.state_update.trie.check_proof_size_limit_exceed() {
             metrics::CHUNK_RECEIPTS_LIMITED_BY
                 .with_label_values(&[shard_id_str.as_str(), "storage_proof_size_limit"])
@@ -2247,11 +3176,7 @@ impl Runtime {
                 .inc();
         }
 
-        Ok(ProcessReceiptsResult {
-            promise_yield_result,
-            validator_proposals,
-            processed_delayed_receipts,
-        })
+        Ok(ProcessReceiptsResult { promise_yield_result, validator_proposals })
     }
 
     #[instrument(
@@ -2268,13 +3193,19 @@ impl Runtime {
         receipt_sink: ReceiptSink,
         state_patch: SandboxStatePatch,
     ) -> Result<ApplyResult, RuntimeError> {
-        let apply_state = processing_state.apply_state;
-        let epoch_info_provider = processing_state.epoch_info_provider;
-        let mut stats = processing_state.stats;
-        let mut state_update = processing_state.state_update;
-        let pending_delayed_receipts = processing_state.delayed_receipts;
-        let processed_delayed_receipts = process_receipts_result.processed_delayed_receipts;
-        let promise_yield_result = process_receipts_result.promise_yield_result;
+        let ApplyProcessingReceiptState {
+            apply_state,
+            epoch_info_provider,
+            mut stats,
+            mut state_update,
+            delayed_receipts: pending_delayed_receipts,
+            prefetcher,
+            processed_receipts,
+            receipt_to_tx,
+            external_calls,
+            ..
+        } = processing_state;
+        let ProcessReceiptsResult { promise_yield_result, .. } = process_receipts_result;
         let shard_layout = epoch_info_provider.shard_layout(&apply_state.epoch_id)?;
 
         if promise_yield_result.promise_yield_indices
@@ -2311,28 +3242,58 @@ impl Runtime {
             &state_update,
             &shard_layout,
             true,
+            apply_state.current_protocol_version,
             &mut stats,
         )?;
 
         state_update.commit(StateChangeCause::UpdatedDelayedReceipts);
         self.apply_state_patch(&mut state_update, state_patch);
+
+        let shard_id_str = apply_state.shard_id.to_string();
+        let cold_contract_bytes = if ProtocolFeature::ContractCompilationStatus
+            .enabled(apply_state.current_protocol_version)
+        {
+            let cold_contract_bytes =
+                contract_compilation_status::update_contract_compilation_status(
+                    &mut state_update,
+                    &apply_state,
+                )?;
+            metrics::CHUNK_COLD_CONTRACT_BYTES
+                .with_label_values(&[shard_id_str.as_str()])
+                .observe(cold_contract_bytes as f64);
+            cold_contract_bytes
+        } else {
+            0
+        };
+
         let chunk_recorded_size_upper_bound =
             state_update.trie.recorded_storage_size_upper_bound() as f64;
-        let shard_id_str = apply_state.shard_id.to_string();
         metrics::CHUNK_RECORDED_SIZE_UPPER_BOUND
             .with_label_values(&[shard_id_str.as_str()])
             .observe(chunk_recorded_size_upper_bound);
 
         // Call `on_post_state_ready` with a clone of the `state_update` if requested.
-        if let Some(on_post_state_ready) = &apply_state.on_post_state_ready {
-            let post_state = PostState { trie_update: state_update.clone_for_tx_preparation() };
-            let callback = &on_post_state_ready.callback;
-            callback(post_state);
-        }
+        let new_nodes_sender =
+            apply_state.on_post_state_ready.as_ref().map(|on_post_state_ready| {
+                let (sender, new_nodes) = mpsc::channel();
+                let trie_update = state_update.clone_for_tx_preparation();
+                let callback = &on_post_state_ready.callback;
+                callback(PostState { trie_update, new_nodes });
+                sender
+            });
         let TrieUpdateResult { trie, trie_changes, state_changes, contract_updates } =
             state_update.finalize()?;
+        // Only ECCs read the nodes, so there is no copy of them before there are ECCs. Without it
+        // the sender is dropped, as if apply failed, and nobody waits for them.
+        let ecc_enabled =
+            ProtocolFeature::ExternalContractCalls.enabled(apply_state.current_protocol_version);
+        if let Some(sender) = new_nodes_sender.filter(|_| ecc_enabled) {
+            let nodes = NewTrieNodes::from_changes(&trie_changes);
+            // Nobody receives them if the job that wanted them is gone.
+            let _ = sender.send(PostStateNodes { state_root: trie_changes.new_root, nodes });
+        }
 
-        if let Some(prefetcher) = &processing_state.prefetcher {
+        if let Some(prefetcher) = &prefetcher {
             // Only clear the prefetcher queue after finalize is done because as part of receipt
             // processing we also prefetch account data and access keys that are accessed in
             // finalize. This data can take a very long time otherwise if not prefetched.
@@ -2390,35 +3351,20 @@ impl Runtime {
             outcomes: processing_state.outcomes,
             state_changes,
             stats,
-            processed_delayed_receipts,
+            processed_receipts,
             processed_yield_timeouts,
             proof,
             delayed_receipts_count,
+            cold_contract_bytes,
             metrics: Some(processing_state.metrics),
             congestion_info: Some(own_congestion_info),
             bandwidth_requests,
             bandwidth_scheduler_state_hash,
             contract_updates,
+            receipt_to_tx,
+            external_calls,
         })
     }
-}
-
-/// Returns the signature and public key if they are of ED25519 type.
-///
-/// Used for batch signature verification, which only supports ED25519 signatures.
-/// Returns `None` if the signature or public key are not ED25519.
-fn get_batchable_signature_and_public_key(
-    signed_tx: &SignedTransaction,
-) -> Option<(&ed25519_dalek::Signature, ed25519_dalek::VerifyingKey)> {
-    let (Signature::ED25519(sig), PublicKey::ED25519(key)) =
-        (&signed_tx.signature, signed_tx.transaction.public_key())
-    else {
-        return None;
-    };
-    let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&key.0) else {
-        return None;
-    };
-    Some((sig, key))
 }
 
 impl ApplyState {
@@ -2429,12 +3375,172 @@ impl ApplyState {
 
         tracing::warn!(target: "runtime", "starting to bootstrap congestion info, this might take a while");
         let start = std::time::Instant::now();
-        let result = bootstrap_congestion_info(trie, &self.config, self.shard_id);
+        let result = bootstrap_congestion_info(trie, self.shard_id);
         let time = start.elapsed();
         tracing::warn!(target: "runtime", ?time, "bootstrapping congestion info done");
         let computed = result?;
         Ok(computed)
     }
+}
+
+/// Reads `key` before a write of it. A write records no trie nodes until the state update
+/// is finalized, after the storage proof limits are checked. The read records the nodes
+/// that the write needs now, so the limits count them.
+pub(crate) fn read_key_before_write(
+    state_update: &TrieUpdate,
+    key: &TrieKey,
+) -> Result<(), StorageError> {
+    state_update.contains_key(key, AccessOptions::DEFAULT)?;
+    Ok(())
+}
+
+/// Finds the transactions that apply skips with no outcome. A repeat of an earlier transaction in
+/// the chunk would commit a second outcome under the same id. An ECC's id leaves out its state
+/// init. A transaction whose routing account is not in `shard_layout_and_id`, the chunk's shard
+/// under the block's layout, may be included by its own shard in the same block. With `None`, no
+/// transaction is skipped for its shard.
+fn find_skipped_transactions(
+    txs: &[TransactionEnvelope],
+    shard_layout_and_id: Option<(&ShardLayout, ShardId)>,
+) -> Vec<bool> {
+    let mut seen_tx_hashes = HashSet::with_capacity(txs.len());
+    txs.iter()
+        .map(|tx| {
+            let repeated = !seen_tx_hashes.insert(*tx.id_hash());
+            if repeated {
+                tracing::debug!(tx_hash = ?tx.hash(), "skipping duplicate transaction in chunk");
+                return true;
+            }
+            let foreign = shard_layout_and_id.is_some_and(|(shard_layout, shard_id)| {
+                shard_layout.account_id_to_shard_id(tx.routing_account_id()) != shard_id
+            });
+            if foreign {
+                tracing::debug!(tx_hash = ?tx.hash(), "skipping transaction of another shard");
+            }
+            foreign
+        })
+        .collect()
+}
+
+/// The verdict on an applied external call, for metrics: `accepted`, or why it was refused, with a
+/// failed run named by its VM error.
+fn external_call_verdict(
+    status: &ExecutionStatus,
+    run_error: Option<&'static str>,
+) -> &'static str {
+    if let Some(run_error) = run_error {
+        return run_error;
+    }
+    match status {
+        ExecutionStatus::Failure(TxExecutionError::InvalidTxError(error)) => error.into(),
+        ExecutionStatus::Failure(TxExecutionError::ActionError(error)) => (&error.kind).into(),
+        ExecutionStatus::SuccessValue(_) | ExecutionStatus::SuccessReceiptId(_) => "accepted",
+        // Apply gives every external call a final status, so this is never counted.
+        ExecutionStatus::Unknown => "unknown",
+    }
+}
+
+/// Records the outcome of an external contract call that `process_external_call` processed, counts
+/// what it reports toward the chunk's gas, compute and burnt tokens, and sends out its receipts.
+fn record_external_call(
+    processing_state: &mut ApplyProcessingReceiptState,
+    receipt_sink: &mut ReceiptSink,
+    ecc: &EccTransaction,
+    processed: ProcessedExternalCall,
+) -> Result<(), RuntimeError> {
+    let ProcessedExternalCall { outcome, accepted, receipts, installed_state_init: _, run_error } =
+        processed;
+    // Every call that gets here gets an outcome.
+    processing_state.external_calls.push(ExternalCallInclusion {
+        unique_id: outcome.id,
+        hash: *ecc.hash(),
+        hash_without_state_init: *ecc.hash_without_state_init(),
+        accepted,
+    });
+    let compute = outcome.outcome.compute_usage.expect("an ECC outcome reports its compute");
+    processing_state.total.add(outcome.outcome.gas_burnt.as_gas(), compute)?;
+    let stats = &mut processing_state.stats.balance;
+    stats.tx_burnt_amount = safe_add_balance(stats.tx_burnt_amount, outcome.outcome.tokens_burnt)?;
+    if accepted {
+        metrics::TRANSACTION_PROCESSED_SUCCESSFULLY_TOTAL.inc();
+    } else {
+        metrics::TRANSACTION_PROCESSED_FAILED_TOTAL.inc();
+    }
+    let verdict = external_call_verdict(&outcome.outcome.status, run_error);
+    metrics::EXTERNAL_CALL_PROCESSED.with_label_values(&[verdict]).inc();
+    send_ecc_receipts(processing_state, receipt_sink, &outcome.id, ecc.contract_id(), receipts)?;
+    processing_state.outcomes.push(outcome);
+    Ok(())
+}
+
+/// Records that `receipt` comes from the transaction `tx_hash` of `sender_id`, and sends it: to the
+/// chunk's local receipts if the sender receives it, otherwise out through `receipt_sink`.
+fn send_transaction_receipt(
+    processing_state: &mut ApplyProcessingReceiptState,
+    receipt_sink: &mut ReceiptSink,
+    receipt: Receipt,
+    tx_hash: CryptoHash,
+    sender_id: &AccountId,
+) -> Result<(), RuntimeError> {
+    record_transaction_receipt(processing_state, &receipt, tx_hash, sender_id);
+    if receipt.receiver_id() == sender_id {
+        processing_state.local_receipts.push_back(receipt);
+    } else {
+        receipt_sink.forward_or_buffer_receipt(
+            receipt,
+            &processing_state.apply_state,
+            &mut processing_state.state_update,
+        )?;
+    }
+    Ok(())
+}
+
+/// Records that `receipt` comes from the transaction or external call whose outcome id is
+/// `tx_hash`, sent by `sender_id`.
+fn record_transaction_receipt(
+    processing_state: &mut ApplyProcessingReceiptState,
+    receipt: &Receipt,
+    tx_hash: CryptoHash,
+    sender_id: &AccountId,
+) {
+    if processing_state.apply_state.save_receipt_to_tx {
+        processing_state.receipt_to_tx.push((
+            *receipt.receipt_id(),
+            ReceiptToTxInfo::V1(ReceiptToTxInfoV1 {
+                origin: ReceiptOrigin::FromTransaction(ReceiptOriginTransaction {
+                    tx_hash,
+                    sender_account_id: sender_id.clone(),
+                }),
+                receiver_account_id: receipt.receiver_id().clone(),
+                shard_id: processing_state.apply_state.shard_id,
+            }),
+        ));
+    }
+}
+
+/// Sends out the receipts of an accepted external call, which carry their ids already, through
+/// `receipt_sink`, as a receipt's run does, none local, and commits what sending them wrote.
+fn send_ecc_receipts(
+    processing_state: &mut ApplyProcessingReceiptState,
+    receipt_sink: &mut ReceiptSink,
+    outcome_id: &CryptoHash,
+    contract_id: &AccountId,
+    receipts: Vec<Receipt>,
+) -> Result<(), RuntimeError> {
+    if receipts.is_empty() {
+        return Ok(());
+    }
+    for receipt in receipts {
+        record_transaction_receipt(processing_state, &receipt, *outcome_id, contract_id);
+        receipt_sink.forward_or_buffer_receipt(
+            receipt,
+            &processing_state.apply_state,
+            &mut processing_state.state_update,
+        )?;
+    }
+    let cause = StateChangeCause::ExternalCallProcessing { transaction_id: *outcome_id };
+    processing_state.state_update.commit(cause);
+    Ok(())
 }
 
 fn action_transfer_or_implicit_account_creation(
@@ -2445,19 +3551,26 @@ fn action_transfer_or_implicit_account_creation(
     receipt: &Receipt,
     state_update: &mut TrieUpdate,
     apply_state: &ApplyState,
-    actor_id: &mut AccountId,
     epoch_info_provider: &dyn EpochInfoProvider,
 ) -> Result<(), RuntimeError> {
     Ok(if let Some(account) = account.as_mut() {
-        action_transfer(account, deposit)?;
-        // Check if this is a gas refund, then try to refund the access key allowance.
-        if is_refund && action_receipt.signer_id() == receipt.receiver_id() {
-            try_refund_allowance(
+        let is_gas_refund = is_refund && action_receipt.signer_id() == receipt.receiver_id();
+        let gas_refund_key = action_receipt.signer_public_key().filter(|_| is_gas_refund);
+        // For gas refunds, try to refund to the gas key first. If the signer key is a gas key,
+        // the refund goes to the gas key balance and we skip crediting the account balance.
+        if let Some(signer_public_key) = gas_refund_key
+            && try_refund_gas_key_balance(
                 state_update,
                 receipt.receiver_id(),
-                &action_receipt.signer_public_key(),
+                signer_public_key,
                 deposit,
-            )?;
+            )?
+        {
+            return Ok(());
+        }
+        action_transfer(account, deposit)?;
+        if let Some(signer_public_key) = gas_refund_key {
+            try_refund_allowance(state_update, receipt.receiver_id(), signer_public_key, deposit)?;
         }
     } else {
         debug_assert!(!is_refund);
@@ -2466,11 +3579,11 @@ fn action_transfer_or_implicit_account_creation(
             &apply_state,
             &apply_state.config.fees,
             account,
-            actor_id,
             receipt.receiver_id(),
             deposit,
             apply_state.block_height,
             epoch_info_provider,
+            apply_state.current_protocol_version,
         );
     })
 }
@@ -2511,7 +3624,8 @@ fn missing_chunk_apply_result(
         outcomes: vec![],
         state_changes,
         stats: processing_state.stats,
-        processed_delayed_receipts: vec![],
+        cold_contract_bytes: 0,
+        processed_receipts: vec![],
         processed_yield_timeouts: vec![],
         proof,
         delayed_receipts_count: delayed_receipts.upper_bound_len(),
@@ -2520,6 +3634,8 @@ fn missing_chunk_apply_result(
         bandwidth_requests: previous_bandwidth_requests,
         bandwidth_scheduler_state_hash: bandwidth_scheduler_output.scheduler_state_hash,
         contract_updates,
+        receipt_to_tx: vec![],
+        external_calls: vec![],
     });
 }
 
@@ -2540,7 +3656,10 @@ fn resolve_promise_yield_timeouts(
     let mut processed_yield_timeouts = vec![];
     let yield_processing_start = std::time::Instant::now();
     while promise_yield_indices.first_index < promise_yield_indices.next_available_index {
-        if total.compute >= compute_limit || state_update.trie.check_proof_size_limit_exceed() {
+        if total.compute >= compute_limit
+            || state_update.trie.check_proof_size_limit_exceed()
+            || state_update.contract_compilation_limit_reached()
+        {
             break;
         }
 
@@ -2584,11 +3703,29 @@ fn resolve_promise_yield_timeouts(
                 }),
             });
 
+            // Record a ReceiptToTx entry for the new resume receipt. The parent is the
+            // yield receipt that is being timed out.
+            if processing_state.apply_state.save_receipt_to_tx {
+                let yield_receipt: Receipt = get_pure(state_update, &promise_yield_key)?
+                    .expect("promise yield receipt should exist since contains_key was true");
+                processing_state.receipt_to_tx.push((
+                    new_receipt_id,
+                    ReceiptToTxInfo::V1(ReceiptToTxInfoV1 {
+                        origin: ReceiptOrigin::FromReceipt(ReceiptOriginReceipt {
+                            parent_receipt_id: *yield_receipt.receipt_id(),
+                            parent_predecessor_id: yield_receipt.predecessor_id().clone(),
+                        }),
+                        receiver_account_id: queue_entry.account_id.clone(),
+                        shard_id: processing_state.apply_state.shard_id,
+                    }),
+                ));
+            }
+
             // The receipt is destined for the local shard and will be placed in the outgoing
             // receipts buffer. It is possible that there is already an outgoing receipt resolving
             // this yield if `yield_resume` was invoked by some receipt which was processed in
-            // the current chunk. The ordering will be maintained because the receipts are
-            // destined for the same shard; the timeout will be processed second and discarded.
+            // the current chunk. Their relative order doesn't matter: a timeout resume is
+            // discarded when the yield's status is `PromiseYieldStatus::ResumeInitiated`.
             receipt_sink.forward_or_buffer_receipt(
                 resume_receipt,
                 apply_state,
@@ -2638,7 +3775,6 @@ impl TotalResourceGuard {
 struct ProcessReceiptsResult {
     promise_yield_result: ResolvePromiseYieldTimeoutsResult,
     validator_proposals: Vec<ValidatorStake>,
-    processed_delayed_receipts: Vec<Receipt>,
 }
 
 struct ResolvePromiseYieldTimeoutsResult {
@@ -2655,7 +3791,7 @@ struct ApplyProcessingState<'a> {
     state_update: TrieUpdate,
     epoch_info_provider: &'a dyn EpochInfoProvider,
     total: TotalResourceGuard,
-    stats: ChunkApplyStatsV0,
+    stats: ChunkApplyStatsV1,
 }
 
 impl<'a> ApplyProcessingState<'a> {
@@ -2665,7 +3801,7 @@ impl<'a> ApplyProcessingState<'a> {
         epoch_info_provider: &'a dyn EpochInfoProvider,
     ) -> Self {
         let protocol_version = apply_state.current_protocol_version;
-        let prefetcher = TriePrefetcher::new_if_enabled(&trie);
+        let prefetcher = TriePrefetcher::new_if_enabled(&trie, &apply_state.config.wasm_config);
         let state_update = TrieUpdate::new(trie);
         let total = TotalResourceGuard {
             span: tracing::Span::current(),
@@ -2675,7 +3811,7 @@ impl<'a> ApplyProcessingState<'a> {
             gas: 0,
             compute: 0,
         };
-        let stats = ChunkApplyStatsV0::new(apply_state.block_height, apply_state.shard_id);
+        let stats = ChunkApplyStatsV1::new(apply_state.block_height, apply_state.shard_id);
         Self {
             protocol_version,
             apply_state,
@@ -2694,8 +3830,13 @@ impl<'a> ApplyProcessingState<'a> {
     ) -> ApplyProcessingReceiptState<'a> {
         let pipeline_manager = pipelining::ReceiptPreparationPipeline::new(
             Arc::clone(&self.apply_state.config),
+            self.apply_state.next_wasm_config.clone(),
             self.apply_state.cache.as_ref().map(|v| v.handle()),
-            self.state_update.contract_storage(),
+            self.state_update.contract_storage().clone(),
+            self.epoch_info_provider.chain_id(),
+            self.apply_state.shard_id,
+            CompilePriority::Critical,
+            self.apply_state.current_protocol_version,
         );
         ApplyProcessingReceiptState {
             pipeline_manager,
@@ -2709,8 +3850,13 @@ impl<'a> ApplyProcessingState<'a> {
             outcomes: Vec::new(),
             metrics: metrics::ApplyMetrics::default(),
             local_receipts: VecDeque::new(),
+            instant_receipts: VecDeque::new(),
             incoming_receipts,
             delayed_receipts,
+            processed_receipts: Vec::new(),
+            receipt_to_tx: Vec::new(),
+            external_calls: Vec::new(),
+            executed_receipt_ids: HashSet::new(),
         }
     }
 }
@@ -2724,13 +3870,22 @@ struct ApplyProcessingReceiptState<'a> {
     state_update: TrieUpdate,
     epoch_info_provider: &'a dyn EpochInfoProvider,
     total: TotalResourceGuard,
-    stats: ChunkApplyStatsV0,
+    stats: ChunkApplyStatsV1,
     outcomes: Vec<ExecutionOutcomeWithId>,
     metrics: ApplyMetrics,
     local_receipts: VecDeque<Receipt>,
+    /// Stores instant receipts generated while applying the current receipt. An instant receipt is
+    /// a receipt which should be processed immediately after the receipt that produced it.
+    instant_receipts: VecDeque<Receipt>,
     incoming_receipts: &'a [Receipt],
     delayed_receipts: DelayedReceiptQueueWrapper<'a>,
     pipeline_manager: pipelining::ReceiptPreparationPipeline,
+    processed_receipts: Vec<ProcessedReceipt>,
+    receipt_to_tx: Vec<(CryptoHash, ReceiptToTxInfo)>,
+    /// Each external call that the chunk included.
+    external_calls: Vec<ExternalCallInclusion>,
+    /// Ids of the receipts executed in this apply, see `Runtime::apply_action_receipt`.
+    executed_receipt_ids: HashSet<CryptoHash>,
 }
 
 trait MaybeRefReceipt {
@@ -2749,105 +3904,122 @@ impl<'a> MaybeRefReceipt for &'a Receipt {
     }
 }
 
-impl MaybeRefReceipt for ReceiptOrStateStoredReceipt<'_> {
+impl MaybeRefReceipt for StateStoredReceipt<'_> {
     fn as_ref(&self) -> &Receipt {
         self.get_receipt()
     }
 }
 
-impl<'a> MaybeRefReceipt for &'a ReceiptOrStateStoredReceipt<'a> {
+impl<'a> MaybeRefReceipt for &'a StateStoredReceipt<'a> {
     fn as_ref(&self) -> &Receipt {
         self.get_receipt()
     }
 }
+
+/// Receipts one call to `schedule_contract_preparation` inspects before it stops.
+///
+/// The reads are invisible to gas, to compute and to the proof size counter, so one
+/// call must not cost more as the delayed receipt queue grows. A chunk makes many
+/// calls, and on the delayed path each one starts at the queue front.
+const MAX_RECEIPTS_SCANNED_FOR_PREPARATION: usize = 1024;
 
 /// Schedule a one receipt for contract preparation.
 ///
 /// The caller should call this method again after the returned number of receipts from `iterator`
-/// are processed.
+/// are processed. Budget rejection disables lookahead for the rest of this apply.
 fn schedule_contract_preparation<R: MaybeRefReceipt>(
     pipeline_manager: &mut pipelining::ReceiptPreparationPipeline,
     state_update: &TrieUpdate,
-    mut iterator: impl Iterator<Item = R>,
+    iterator: &mut impl Iterator<Item = IteratedReceipt<R>>,
 ) -> Option<usize> {
-    let scheduled_receipt_offset = iterator.position(|peek| {
-        let peek = peek.as_ref();
-        let account_id = peek.receiver_id();
-        // We need to inspect each receipt recursively in case these are data receipts, thus a
-        // function.
-        fn handle_receipt(
-            mgr: &mut ReceiptPreparationPipeline,
-            state_update: &TrieUpdate,
-            account_id: &AccountId,
-            receipt: &Receipt,
-        ) -> bool {
-            match receipt.receipt() {
-                ReceiptEnum::Action(_)
-                | ReceiptEnum::PromiseYield(_)
-                | ReceiptEnum::ActionV2(_)
-                | ReceiptEnum::PromiseYieldV2(_) => {
-                    // This returns `true` if work may have been scheduled (thus we currently
-                    // prepare actions in at most 2 "interesting" receipts in parallel due to
-                    // staggering.)
-                    mgr.submit(receipt, state_update, None)
-                }
-                ReceiptEnum::Data(dr) => {
-                    let key = TrieKey::PostponedReceiptId {
-                        receiver_id: account_id.clone(),
-                        data_id: dr.data_id,
-                    };
-                    let Ok(Some(rid)) = get_pure::<CryptoHash>(state_update, &key) else {
-                        return false;
-                    };
-                    let key = TrieKey::PendingDataCount {
-                        receiver_id: account_id.clone(),
-                        receipt_id: rid,
-                    };
-                    let Ok(Some(data_count)) = get_pure::<u32>(state_update, &key) else {
-                        return false;
-                    };
-                    if data_count > 1 {
-                        return false;
-                    }
-                    let key = TrieKey::PostponedReceipt {
-                        receiver_id: account_id.clone(),
-                        receipt_id: rid,
-                    };
-                    let Ok(Some(pr)) = get_pure::<Receipt>(state_update, &key) else {
-                        return false;
-                    };
-                    return handle_receipt(mgr, state_update, account_id, &pr);
-                }
-                ReceiptEnum::PromiseResume(dr) => {
-                    let key = TrieKey::PromiseYieldReceipt {
-                        receiver_id: account_id.clone(),
-                        data_id: dr.data_id,
-                    };
-                    let Ok(Some(yr)) = get_pure::<Receipt>(state_update, &key) else {
-                        return false;
-                    };
-                    return handle_receipt(mgr, state_update, account_id, &yr);
-                }
-                ReceiptEnum::GlobalContractDistribution(_) => false,
+    if pipeline_manager.lookahead_stopped() {
+        return None;
+    }
+    // We need to inspect each receipt recursively in case these are data receipts, thus a
+    // function.
+    fn handle_receipt(
+        mgr: &mut ReceiptPreparationPipeline,
+        state_update: &TrieUpdate,
+        account_id: &AccountId,
+        receipt: &Receipt,
+    ) -> bool {
+        match receipt.receipt() {
+            ReceiptEnum::Action(_)
+            | ReceiptEnum::PromiseYield(_)
+            | ReceiptEnum::ActionV2(_)
+            | ReceiptEnum::PromiseYieldV2(_)
+            | ReceiptEnum::ActionV3(_)
+            | ReceiptEnum::PromiseYieldV3(_) => {
+                // Stop at either scheduled work or budget rejection. The latter disables
+                // further lookahead below, including when another receipt queue is scanned.
+                mgr.submit(receipt, state_update) != PreparationSubmission::Skipped
             }
+            ReceiptEnum::Data(dr) => {
+                let key = TrieKey::PostponedReceiptId {
+                    receiver_id: account_id.clone(),
+                    data_id: dr.data_id,
+                };
+                let Ok(Some(rid)) = get_pure::<CryptoHash>(state_update, &key) else {
+                    return false;
+                };
+                let key =
+                    TrieKey::PendingDataCount { receiver_id: account_id.clone(), receipt_id: rid };
+                let Ok(Some(data_count)) = get_pure::<u32>(state_update, &key) else {
+                    return false;
+                };
+                if data_count > 1 {
+                    return false;
+                }
+                let key =
+                    TrieKey::PostponedReceipt { receiver_id: account_id.clone(), receipt_id: rid };
+                let Ok(Some(pr)) = get_pure::<Receipt>(state_update, &key) else {
+                    return false;
+                };
+                return handle_receipt(mgr, state_update, account_id, &pr);
+            }
+            ReceiptEnum::PromiseResume(dr) => {
+                let key = TrieKey::PromiseYieldReceipt {
+                    receiver_id: account_id.clone(),
+                    data_id: dr.data_id,
+                };
+                let Ok(Some(yr)) = get_pure::<Receipt>(state_update, &key) else {
+                    return false;
+                };
+                return handle_receipt(mgr, state_update, account_id, &yr);
+            }
+            ReceiptEnum::GlobalContractDistribution(_) => false,
         }
-        handle_receipt(pipeline_manager, state_update, account_id, peek)
-    })?;
-    Some(scheduled_receipt_offset.saturating_add(1))
+    }
+
+    let mut receipts_iterated = 0usize;
+    for _ in 0..MAX_RECEIPTS_SCANNED_FOR_PREPARATION {
+        let Some(entry) = iterator.next() else { return None };
+        let IteratedReceipt::ForThisShard(peek) = entry else { continue };
+        receipts_iterated += 1;
+        let peek = peek.as_ref();
+        if handle_receipt(pipeline_manager, state_update, peek.receiver_id(), peek) {
+            if pipeline_manager.lookahead_stopped() {
+                return None;
+            }
+            return Some(receipts_iterated);
+        }
+    }
+    // The bound stopped the loop, not the end of the receipts, so ask the caller to
+    // come back. At least one, so that the caller keeps asking.
+    Some(receipts_iterated.max(1))
 }
 
 #[cfg(feature = "estimator")]
 /// Interface provided for gas cost estimations.
 pub mod estimator {
     use super::{ReceiptSink, Runtime};
-    use crate::ApplyState;
-    use crate::BandwidthSchedulerOutput;
     use crate::congestion_control::ReceiptSinkV2;
     use crate::congestion_control::ReceiptSinkV2Info;
     use crate::congestion_control::ReceiptSinkV2WithInfo;
     use crate::pipelining::ReceiptPreparationPipeline;
+    use crate::{ApplyState, BandwidthSchedulerOutput, ProcessingResult};
     use near_primitives::bandwidth_scheduler::BandwidthSchedulerParams;
-    use near_primitives::chunk_apply_stats::{ChunkApplyStatsV0, ReceiptSinkStats};
+    use near_primitives::chunk_apply_stats::{ChunkApplyStatsV1, ReceiptSinkStats};
     use near_primitives::congestion_info::CongestionInfo;
     use near_primitives::errors::RuntimeError;
     use near_primitives::receipt::Receipt;
@@ -2857,16 +4029,21 @@ pub mod estimator {
     use near_store::trie::outgoing_metadata::{OutgoingMetadatas, ReceiptGroupsConfig};
     use near_store::trie::receipts_column_helper::ShardsOutgoingReceiptBuffer;
     use near_store::{ShardUId, TrieUpdate};
+    use near_vm_runner::CompilePriority;
     use std::collections::HashMap;
+    use std::collections::HashSet;
+    use std::collections::VecDeque;
     use std::num::NonZeroU64;
+    use std::sync::Arc;
 
     pub fn apply_action_receipt(
         state_update: &mut TrieUpdate,
         apply_state: &ApplyState,
         receipt: &Receipt,
         outgoing_receipts: &mut Vec<Receipt>,
+        instant_receipts: &mut VecDeque<Receipt>,
         validator_proposals: &mut Vec<ValidatorStake>,
-        stats: &mut ChunkApplyStatsV0,
+        stats: &mut ChunkApplyStatsV1,
         epoch_info_provider: &dyn EpochInfoProvider,
     ) -> Result<ExecutionOutcomeWithId, RuntimeError> {
         // TODO(congestion_control - edit runtime config parameters for limitless estimator runs
@@ -2900,23 +4077,36 @@ pub mod estimator {
         let info = ReceiptSinkV2Info::new(apply_state.epoch_id, epoch_info_provider)?;
         let mut receipt_sink = ReceiptSink::V2(ReceiptSinkV2WithInfo { info, sink });
         let empty_pipeline = ReceiptPreparationPipeline::new(
-            std::sync::Arc::clone(&apply_state.config),
+            Arc::clone(&apply_state.config),
+            apply_state.next_wasm_config.clone(),
             apply_state.cache.as_ref().map(|c| c.handle()),
-            state_update.contract_storage(),
+            state_update.contract_storage().clone(),
+            epoch_info_provider.chain_id(),
+            apply_state.shard_id,
+            CompilePriority::Critical,
+            apply_state.current_protocol_version,
         );
+        let mut receipt_to_tx = Vec::new();
         let apply_result = Runtime {}.apply_action_receipt(
             state_update,
             apply_state,
             &empty_pipeline,
             receipt,
             &mut receipt_sink,
+            instant_receipts,
             validator_proposals,
             stats,
             epoch_info_provider,
+            &mut receipt_to_tx,
+            &mut HashSet::new(),
         );
         let new_outgoing_receipts =
             receipt_sink.finalize_stats_get_outgoing_receipts(&mut stats.receipt_sink);
         outgoing_receipts.extend(new_outgoing_receipts.into_iter());
-        apply_result
+        apply_result.map(|result| match result {
+            ProcessingResult::Processed(outcome) => outcome,
+            // The estimator doesn't need to handle deferred receipts for now.
+            ProcessingResult::Deferred => panic!("receipt exceeded compilation budget"),
+        })
     }
 }

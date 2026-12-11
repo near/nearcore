@@ -1,9 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::Arc;
-
 use crate::env::nightshade_setup::TestEnvNightshadeSetupExt;
-use crate::env::test_env::TestEnv;
+use crate::env::test_env::{TestEnv, state_root_at};
 use near_chain::{ChainStoreAccess, Provenance};
 use near_chain_configs::genesis_validate::validate_genesis;
 use near_chain_configs::test_utils::TESTING_INIT_STAKE;
@@ -13,19 +9,25 @@ use near_crypto::{InMemorySigner, KeyFile, KeyType, PublicKey, SecretKey};
 use near_epoch_manager::EpochManager;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::account::id::AccountId;
-use near_primitives::hash::CryptoHash;
+use near_primitives::block::Block;
 use near_primitives::state_record::StateRecord;
 use near_primitives::transaction::{Action, DeployContractAction, SignedTransaction};
-use near_primitives::types::{Balance, BlockHeight, BlockHeightDelta, NumBlocks, ProtocolVersion};
+use near_primitives::types::{
+    Balance, BlockHeight, BlockHeightDelta, NumBlocks, ProtocolVersion, StateRoot,
+};
 use near_primitives::validator_signer::InMemoryValidatorSigner;
 use near_primitives::version::PROTOCOL_VERSION;
-use near_primitives_core::account::id::AccountIdRef;
+use near_primitives_core::account::AccountState;
+use near_primitives_core::account::id::{AccountIdRef, AccountType};
 use near_state_viewer::state_dump;
+use near_store::Store;
 use near_store::genesis::initialize_genesis_state;
 use near_store::test_utils::create_test_store;
-use near_store::{ShardUId, Store};
 use nearcore::NightshadeRuntime;
 use nearcore::config::{Config, NearConfig};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 
 fn setup(
     epoch_length: NumBlocks,
@@ -34,7 +36,6 @@ fn setup(
 ) -> (Store, Genesis, TestEnv, NearConfig) {
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     genesis.config.num_block_producer_seats = 2;
-    genesis.config.num_block_producer_seats_per_shard = vec![2];
     genesis.config.epoch_length = epoch_length;
     genesis.config.transaction_validity_period = epoch_length * 2;
     genesis.config.protocol_version = protocol_version;
@@ -94,10 +95,15 @@ fn safe_produce_blocks(
     }
 }
 
+/// Every shard's state root at `block`, in shard order.
+fn state_roots_at(env: &TestEnv, block: &Block) -> Vec<StateRoot> {
+    let client = &env.clients[0];
+    let shard_layout = client.epoch_manager.get_shard_layout(block.header().epoch_id()).unwrap();
+    shard_layout.shard_uids().map(|shard_uid| state_root_at(client, block, shard_uid)).collect()
+}
+
 /// Test that we preserve the validators from the epoch of the state dump.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_dump_state_preserve_validators() {
     let epoch_length = 4;
     let (store, genesis, mut env, near_config) = setup(epoch_length, PROTOCOL_VERSION, false);
@@ -124,8 +130,7 @@ fn test_dump_state_preserve_validators() {
         HashSet::from_iter(vec!["test0".parse().unwrap(), "test1".parse().unwrap()])
     );
     let last_block = env.clients[0].chain.get_block(&head.last_block_hash).unwrap();
-    let state_roots: Vec<CryptoHash> =
-        last_block.chunks().iter().map(|chunk| chunk.prev_state_root()).collect();
+    let state_roots = state_roots_at(&env, &last_block);
     initialize_genesis_state(store.clone(), &genesis, None);
     let epoch_manager = EpochManager::new_arc_handle(store.clone(), &genesis.config, None);
     let runtime =
@@ -147,8 +152,6 @@ fn test_dump_state_preserve_validators() {
 
 /// Test that we respect the specified account ID list in dump_state.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_dump_state_respect_select_account_ids() {
     let epoch_length = 4;
     let (store, genesis, mut env, near_config) = setup(epoch_length, PROTOCOL_VERSION, false);
@@ -164,7 +167,6 @@ fn test_dump_state_respect_select_account_ids() {
             code: near_test_contracts::backwards_compatible_rs_contract().to_vec(),
         })],
         genesis_hash,
-        0,
     );
     let tx01 = SignedTransaction::stake(
         1,
@@ -199,8 +201,7 @@ fn test_dump_state_respect_select_account_ids() {
         HashSet::from_iter(vec!["test0".parse().unwrap(), "test1".parse().unwrap()]),
     );
     let last_block = env.clients[0].chain.get_block(&head.last_block_hash).unwrap();
-    let state_roots: Vec<CryptoHash> =
-        last_block.chunks().iter().map(|chunk| chunk.prev_state_root()).collect();
+    let state_roots = state_roots_at(&env, &last_block);
     initialize_genesis_state(store.clone(), &genesis, None);
     let epoch_manager = EpochManager::new_arc_handle(store.clone(), &genesis.config, None);
     let runtime =
@@ -232,8 +233,6 @@ fn test_dump_state_respect_select_account_ids() {
 
 /// Test that we preserve the validators from the epoch of the state dump.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_dump_state_preserve_validators_in_memory() {
     let epoch_length = 4;
     let (store, genesis, mut env, near_config) = setup(epoch_length, PROTOCOL_VERSION, false);
@@ -260,8 +259,7 @@ fn test_dump_state_preserve_validators_in_memory() {
         HashSet::from_iter(vec!["test0".parse().unwrap(), "test1".parse().unwrap()])
     );
     let last_block = env.clients[0].chain.get_block(&head.last_block_hash).unwrap();
-    let state_roots: Vec<CryptoHash> =
-        last_block.chunks().iter().map(|chunk| chunk.prev_state_root()).collect();
+    let state_roots = state_roots_at(&env, &last_block);
     initialize_genesis_state(store.clone(), &genesis, None);
     let epoch_manager = EpochManager::new_arc_handle(store.clone(), &genesis.config, None);
     let runtime =
@@ -303,11 +301,7 @@ fn test_dump_state_return_locked() {
     let head = env.clients[0].chain.head().unwrap();
     let last_block = env.clients[0].chain.get_block(&head.last_block_hash).unwrap();
     assert_eq!(last_block.chunks().len(), 1);
-    let chunk_extra = env.clients[0]
-        .chain
-        .get_chunk_extra(last_block.header().prev_hash(), &ShardUId::single_shard())
-        .unwrap();
-    let state_roots = vec![*chunk_extra.state_root()];
+    let state_roots = state_roots_at(&env, &last_block);
     initialize_genesis_state(store.clone(), &genesis, None);
     let epoch_manager = EpochManager::new_arc_handle(store.clone(), &genesis.config, None);
     let runtime =
@@ -338,7 +332,6 @@ fn test_dump_state_not_track_shard() {
     let epoch_length = 4;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     genesis.config.num_block_producer_seats = 2;
-    genesis.config.num_block_producer_seats_per_shard = vec![2];
     genesis.config.epoch_length = epoch_length;
     genesis.config.transaction_validity_period = epoch_length * 2;
     let store1 = create_test_store();
@@ -407,11 +400,7 @@ fn test_dump_state_not_track_shard() {
 
     let last_block = blocks.pop().unwrap();
     assert_eq!(last_block.chunks().len(), 1);
-    let chunk_extra = env.clients[0]
-        .chain
-        .get_chunk_extra(last_block.header().prev_hash(), &ShardUId::single_shard())
-        .unwrap();
-    let state_roots = vec![*chunk_extra.state_root()];
+    let state_roots = state_roots_at(&env, &last_block);
 
     let records_file = tempfile::NamedTempFile::new().unwrap();
     let _ = state_dump(
@@ -426,15 +415,12 @@ fn test_dump_state_not_track_shard() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_dump_state_with_delayed_receipt() {
     init_test_logger();
 
     let epoch_length = 4;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     genesis.config.num_block_producer_seats = 2;
-    genesis.config.num_block_producer_seats_per_shard = vec![2];
     genesis.config.epoch_length = epoch_length;
     genesis.config.transaction_validity_period = epoch_length * 2;
     let store = create_test_store();
@@ -492,8 +478,7 @@ fn test_dump_state_with_delayed_receipt() {
         HashSet::from_iter(vec!["test0".parse().unwrap(), "test1".parse().unwrap()])
     );
     let last_block = env.clients[0].chain.get_block(&head.last_block_hash).unwrap();
-    let state_roots: Vec<CryptoHash> =
-        last_block.chunks().iter().map(|chunk| chunk.prev_state_root()).collect();
+    let state_roots = state_roots_at(&env, &last_block);
     initialize_genesis_state(store.clone(), &genesis, None);
     let epoch_manager = EpochManager::new_arc_handle(store.clone(), &genesis.config, None);
     let runtime =
@@ -515,8 +500,6 @@ fn test_dump_state_with_delayed_receipt() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_dump_state_respect_select_whitelist_validators() {
     let epoch_length = 4;
     let (store, genesis, mut env, near_config) = setup(epoch_length, PROTOCOL_VERSION, false);
@@ -548,8 +531,7 @@ fn test_dump_state_respect_select_whitelist_validators() {
         vec!["test1".parse().unwrap(), "non_validator_account".parse().unwrap()];
 
     let last_block = env.clients[0].chain.get_block(&head.last_block_hash).unwrap();
-    let state_roots: Vec<CryptoHash> =
-        last_block.chunks().iter().map(|chunk| chunk.prev_state_root()).collect();
+    let state_roots = state_roots_at(&env, &last_block);
     initialize_genesis_state(store.clone(), &genesis, None);
     let epoch_manager = EpochManager::new_arc_handle(store.clone(), &genesis.config, None);
     let runtime =
@@ -588,4 +570,75 @@ fn test_dump_state_respect_select_whitelist_validators() {
     );
 
     validate_genesis(&new_genesis).unwrap();
+}
+
+/// An uninitialized `0u` account must survive a state dump: Genesis validation
+/// should accept such accounts.
+#[test]
+fn test_dump_state_with_uninitialized_universal_account() {
+    init_test_logger();
+
+    let epoch_length = 4;
+    let (store, genesis, mut env, near_config) = setup(epoch_length, PROTOCOL_VERSION, false);
+
+    // A `0u` id derived from the all-zero hash: valid, and with no known state
+    // init, so the account can never leave the uninitialized state.
+    let uaid: AccountId = "0u0000000000000000000000000000000000000000000000000000".parse().unwrap();
+    assert_eq!(uaid.get_account_type(), AccountType::UniversalAccount);
+
+    let deposit = Balance::from_near(1);
+    let genesis_hash = *env.clients[0].chain.genesis().hash();
+    let signer = InMemorySigner::test_signer(&"test0".parse().unwrap());
+    let tx = SignedTransaction::send_money(
+        1,
+        "test0".parse().unwrap(),
+        uaid.clone(),
+        &signer,
+        deposit,
+        genesis_hash,
+    );
+    assert_eq!(env.rpc_handlers[0].process_tx(tx, false, false), ProcessTxResponse::ValidTx);
+
+    safe_produce_blocks(&mut env, 1, epoch_length * 2 + 1);
+
+    // The transfer left an uninitialized account behind.
+    let view = env.query_account(uaid.clone());
+    assert_eq!(view.state, AccountState::Uninitialized);
+    assert_eq!(view.amount, deposit);
+
+    let head = env.clients[0].chain.head().unwrap();
+    let last_block = env.clients[0].chain.get_block(&head.last_block_hash).unwrap();
+    let state_roots = state_roots_at(&env, &last_block);
+    initialize_genesis_state(store.clone(), &genesis, None);
+    let epoch_manager = EpochManager::new_arc_handle(store.clone(), &genesis.config, None);
+    let runtime =
+        NightshadeRuntime::test(Path::new("."), store, &genesis.config, epoch_manager.clone());
+
+    // Both dump modes have to complete and emit the account as it stands.
+    let records_file = tempfile::NamedTempFile::new().unwrap();
+    for records_path in [Some(records_file.path()), None] {
+        let new_near_config = state_dump(
+            epoch_manager.as_ref(),
+            runtime.clone(),
+            &state_roots,
+            last_block.header().clone(),
+            &near_config,
+            records_path,
+            &GenesisChangeConfig::default(),
+        );
+        let new_genesis = new_near_config.genesis;
+        validate_genesis(&new_genesis).unwrap();
+
+        // The account has to come back exactly as it was, the bootstrap nonce
+        // included: it guards the account's own transactions, so losing it on the
+        // way out would reopen a replay of the state init it gates.
+        let mut new_env = TestEnv::builder(&new_genesis.config)
+            .validator_seats(2)
+            .nightshade_runtimes(&new_genesis)
+            .build();
+        assert_eq!(new_env.query_account(uaid.clone()), view);
+
+        // And the chain runs on top of it.
+        safe_produce_blocks(&mut new_env, new_genesis.config.genesis_height + 1, 5);
+    }
 }

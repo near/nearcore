@@ -1,11 +1,10 @@
 use crate::entity_debug_serializer::serialize_entity;
 use anyhow::{Context, anyhow};
-
 use borsh::BorshDeserialize;
 use near_chain::types::{LatestKnown, RuntimeAdapter};
 use near_chain::{Block, BlockHeader};
 use near_epoch_manager::EpochManagerAdapter;
-use near_epoch_manager::epoch_info_aggregator::EpochInfoAggregator;
+use near_epoch_manager::aggregated_epoch_stats::AggregatedEpochStats;
 use near_epoch_manager::shard_assignment::{account_id_to_shard_id, shard_id_to_uid};
 use near_jsonrpc_primitives::errors::RpcError;
 use near_jsonrpc_primitives::types::entity_debug::{
@@ -14,7 +13,6 @@ use near_jsonrpc_primitives::types::entity_debug::{
 use near_primitives::block::Tip;
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::epoch_block_info::BlockInfo;
-use near_primitives::epoch_manager::AGGREGATOR_KEY;
 use near_primitives::errors::EpochError;
 use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::merkle::PartialMerkleTree;
@@ -28,7 +26,7 @@ use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::stored_chunk_state_transition_data::{
     StoredChunkStateTransitionData, StoredChunkStateTransitionDataV1,
 };
-use near_primitives::transaction::{ExecutionOutcomeWithProof, SignedTransaction};
+use near_primitives::transaction::{ExecutionOutcomeWithProof, TransactionEnvelope};
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{AccountId, Balance, BlockHeight, StateRoot};
 use near_primitives::utils::{get_block_shard_id, get_outcome_id_block_hash, index_to_bytes};
@@ -37,7 +35,7 @@ use near_primitives::views::{
 };
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::flat_store::encode_flat_state_db_key;
-use near_store::db::GENESIS_CONGESTION_INFO_KEY;
+use near_store::db::{ColumnCheckedColdDB, GENESIS_CONGESTION_INFO_KEY};
 use near_store::flat::delta::KeyForFlatStateDelta;
 use near_store::flat::{FlatStateChanges, FlatStateDeltaMetadata, FlatStorageStatus};
 use near_store::trie::AccessOptions;
@@ -45,7 +43,7 @@ use near_store::{
     CHUNK_TAIL_KEY, COLD_HEAD_KEY, DBCol, FINAL_HEAD_KEY, FORK_TAIL_KEY, GENESIS_STATE_ROOTS_KEY,
     HEAD_KEY, HEADER_HEAD_KEY, LARGEST_TARGET_HEIGHT_KEY, LATEST_KNOWN_KEY, NibbleSlice,
     RawTrieNode, RawTrieNodeWithSize, STATE_SNAPSHOT_KEY, STATE_SYNC_DUMP_KEY, ShardUId, Store,
-    TAIL_KEY,
+    TAIL_KEY, Trie, TrieDBStorage,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -68,7 +66,7 @@ impl EntityDebugHandlerImpl {
             }
             EntityQuery::BlockByHash { block_hash } => {
                 let block = store
-                    .caching_get_ser::<Block>(DBCol::Block, &borsh::to_vec(&block_hash).unwrap())?
+                    .caching_get_ser::<Block>(DBCol::Block, &borsh::to_vec(&block_hash).unwrap())
                     .ok_or_else(|| anyhow!("Block not found"))?;
                 let author = self
                     .epoch_manager
@@ -84,13 +82,13 @@ impl EntityDebugHandlerImpl {
                     .get_ser::<CryptoHash>(
                         DBCol::BlockHeight,
                         &borsh::to_vec(&block_height).unwrap(),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Block height not found"))?;
                 Ok(serialize_entity(&block_hash))
             }
             EntityQuery::BlockHashByOrdinal { block_ordinal } => {
                 let block_hash = store
-                    .get_ser::<CryptoHash>(DBCol::BlockOrdinal, &index_to_bytes(block_ordinal))?
+                    .get_ser::<CryptoHash>(DBCol::BlockOrdinal, &index_to_bytes(block_ordinal))
                     .ok_or_else(|| anyhow!("Block hash not found"))?;
                 Ok(serialize_entity(&block_hash))
             }
@@ -99,13 +97,13 @@ impl EntityDebugHandlerImpl {
                     .get_ser::<BlockHeader>(
                         DBCol::BlockHeader,
                         &borsh::to_vec(&block_hash).unwrap(),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Block header not found"))?;
                 Ok(serialize_entity(&BlockHeaderView::from(&block_header)))
             }
             EntityQuery::BlockInfoByHash { block_hash } => {
                 let block_info = store
-                    .get_ser::<BlockInfo>(DBCol::BlockInfo, &borsh::to_vec(&block_hash).unwrap())?
+                    .get_ser::<BlockInfo>(DBCol::BlockInfo, &borsh::to_vec(&block_hash).unwrap())
                     .ok_or_else(|| anyhow!("BlockInfo not found"))?;
                 Ok(serialize_entity(&block_info))
             }
@@ -114,48 +112,44 @@ impl EntityDebugHandlerImpl {
                     .get_ser::<PartialMerkleTree>(
                         DBCol::BlockMerkleTree,
                         &borsh::to_vec(&block_hash).unwrap(),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Block merkle tree not found"))?;
                 Ok(serialize_entity(&block_merkle_tree))
             }
             EntityQuery::BlockMisc(()) => {
-                let block_misc = BlockMiscData::from_store(&store)?;
+                let block_misc = BlockMiscData::from_store(&store);
                 Ok(serialize_entity(&block_misc))
             }
             EntityQuery::ChunkByHash { chunk_hash } => {
                 let chunk = store
-                    .get_ser::<ShardChunk>(DBCol::Chunks, &borsh::to_vec(&chunk_hash).unwrap())?
+                    .get_ser::<ShardChunk>(DBCol::Chunks, &borsh::to_vec(&chunk_hash).unwrap())
                     .ok_or_else(|| anyhow!("Chunk not found"))?;
-                let epoch_id =
-                    self.epoch_manager.get_epoch_id_from_prev_block(chunk.prev_block())?;
                 let author = self
                     .epoch_manager
-                    .get_chunk_producer_info(&ChunkProductionKey {
-                        epoch_id,
-                        height_created: chunk.height_created(),
-                        shard_id: chunk.shard_id(),
-                    })?
+                    .get_chunk_producer_info_from_prev_block(chunk.prev_block(), chunk.shard_id())?
                     .take_account_id();
-                Ok(serialize_entity(&ChunkView::from_author_chunk(author, chunk)))
+                let height_included =
+                    store.chain_store().get_external_call_height_included(&chunk)?;
+                Ok(serialize_entity(&ChunkView::from_author_chunk(author, chunk, height_included)))
             }
             EntityQuery::ChunkExtraByBlockHashShardUId { block_hash, shard_uid } => {
                 let chunk_extra = store
                     .get_ser::<ChunkExtra>(
                         DBCol::ChunkExtra,
                         &get_block_shard_uid(&block_hash, &shard_uid),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Chunk extra not found"))?;
                 Ok(serialize_entity(&chunk_extra))
             }
             EntityQuery::ChunkExtraByChunkHash { chunk_hash } => {
                 let chunk = store
-                    .get_ser::<ShardChunk>(DBCol::Chunks, &borsh::to_vec(&chunk_hash).unwrap())?
+                    .get_ser::<ShardChunk>(DBCol::Chunks, &borsh::to_vec(&chunk_hash).unwrap())
                     .ok_or_else(|| anyhow!("Chunk not found"))?;
                 let block_hash = store
                     .get_ser::<CryptoHash>(
                         DBCol::BlockHeight,
                         &borsh::to_vec(&chunk.height_included()).unwrap(),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Cannot find block at chunk's height"))?;
                 let epoch_id =
                     self.epoch_manager.get_epoch_id_from_prev_block(chunk.prev_block())?;
@@ -165,14 +159,16 @@ impl EntityDebugHandlerImpl {
                     .get_ser::<ChunkExtra>(
                         DBCol::ChunkExtra,
                         &get_block_shard_uid(&block_hash, &shard_uid),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Chunk extra not found"))?;
                 Ok(serialize_entity(&chunk_extra))
             }
-            EntityQuery::EpochInfoAggregator(()) => {
-                let aggregator = store
-                    .get_ser::<EpochInfoAggregator>(DBCol::EpochInfo, AGGREGATOR_KEY)?
-                    .ok_or_else(|| anyhow!("Aggregator not found"))?;
+            EntityQuery::AggregatedEpochStats(()) => {
+                let final_head = store.chain_store().final_head()?;
+                let aggregator =
+                    store.epoch_store().get_aggregated_epoch_stats::<AggregatedEpochStats>(
+                        &final_head.last_block_hash,
+                    )?;
                 Ok(serialize_entity(&aggregator))
             }
             EntityQuery::EpochInfoByEpochId { epoch_id } => {
@@ -188,7 +184,7 @@ impl EntityDebugHandlerImpl {
                     .get_ser::<FlatStateValue>(
                         DBCol::FlatState,
                         &encode_flat_state_db_key(shard_uid, &hex::decode(&trie_key)?),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Flat state not found"))?;
                 let data = self.deref_flat_state_value(&store, state, shard_uid)?;
                 Ok(serialize_entity(&hex::encode(&data)))
@@ -198,7 +194,7 @@ impl EntityDebugHandlerImpl {
                     .get_ser::<FlatStateChanges>(
                         DBCol::FlatStateChanges,
                         &borsh::to_vec(&KeyForFlatStateDelta { block_hash, shard_uid }).unwrap(),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Flat state changes not found"))?;
                 let mut changes_view = Vec::new();
                 for (key, value) in changes.0 {
@@ -218,7 +214,7 @@ impl EntityDebugHandlerImpl {
                     .get_ser::<FlatStateDeltaMetadata>(
                         DBCol::FlatStateDeltaMetadata,
                         &borsh::to_vec(&KeyForFlatStateDelta { block_hash, shard_uid }).unwrap(),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Flat state delta metadata not found"))?;
                 Ok(serialize_entity(&metadata))
             }
@@ -227,7 +223,7 @@ impl EntityDebugHandlerImpl {
                     .get_ser::<FlatStorageStatus>(
                         DBCol::FlatStorageStatus,
                         &borsh::to_vec(&shard_uid).unwrap(),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Flat storage status not found"))?;
                 Ok(serialize_entity(&status))
             }
@@ -236,7 +232,7 @@ impl EntityDebugHandlerImpl {
                     .get_ser::<CryptoHash>(
                         DBCol::NextBlockHashes,
                         &borsh::to_vec(&block_hash).unwrap(),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Next block hash not found"))?;
                 Ok(serialize_entity(&next_block_hash))
             }
@@ -248,7 +244,7 @@ impl EntityDebugHandlerImpl {
                         &borsh::to_vec(&outcome_id).unwrap(),
                     )
                     .next()
-                    .ok_or_else(|| anyhow!("Outcome not found"))??;
+                    .ok_or_else(|| anyhow!("Outcome not found"))?;
                 Ok(serialize_entity(&ExecutionOutcomeView::from(outcome.outcome)))
             }
             EntityQuery::OutcomeByTransactionHashAndBlockHash {
@@ -260,14 +256,14 @@ impl EntityDebugHandlerImpl {
                     .get_ser::<ExecutionOutcomeWithProof>(
                         DBCol::TransactionResultForBlock,
                         &get_outcome_id_block_hash(&outcome_id, &block_hash),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Outcome not found"))?;
                 Ok(serialize_entity(&ExecutionOutcomeView::from(outcome.outcome)))
             }
             EntityQuery::OutcomeIdsByBlockHash { block_hash } => {
                 // Get all shard IDs for the epoch of this block
                 let block = store
-                    .caching_get_ser::<Block>(DBCol::Block, &borsh::to_vec(&block_hash).unwrap())?
+                    .caching_get_ser::<Block>(DBCol::Block, &borsh::to_vec(&block_hash).unwrap())
                     .ok_or_else(|| anyhow!("Block not found"))?;
                 let epoch_id = block.header().epoch_id();
                 let shard_layout = self.epoch_manager.get_shard_layout(&epoch_id)?;
@@ -278,7 +274,7 @@ impl EntityDebugHandlerImpl {
                         .get_ser::<Vec<CryptoHash>>(
                             DBCol::OutcomeIds,
                             &get_block_shard_id(&block_hash, shard_id),
-                        )?
+                        )
                         .unwrap_or_default();
                     all_outcome_ids.extend(outcome_ids);
                 }
@@ -289,7 +285,7 @@ impl EntityDebugHandlerImpl {
                     .get_ser::<Vec<CryptoHash>>(
                         DBCol::OutcomeIds,
                         &get_block_shard_id(&block_hash, shard_id),
-                    )?
+                    )
                     .unwrap_or_default();
                 Ok(serialize_entity(&outcome_ids))
             }
@@ -302,7 +298,7 @@ impl EntityDebugHandlerImpl {
             }
             EntityQuery::RawTrieRootByChunkHash { chunk_hash } => {
                 let chunk = store
-                    .get_ser::<ShardChunk>(DBCol::Chunks, &borsh::to_vec(&chunk_hash).unwrap())?
+                    .get_ser::<ShardChunk>(DBCol::Chunks, &borsh::to_vec(&chunk_hash).unwrap())
                     .ok_or_else(|| anyhow!("Chunk not found"))?;
                 let shard_layout = self
                     .epoch_manager
@@ -329,7 +325,7 @@ impl EntityDebugHandlerImpl {
             }
             EntityQuery::ReceiptById { receipt_id } => {
                 let receipt = store
-                    .get_ser::<Receipt>(DBCol::Receipts, &borsh::to_vec(&receipt_id).unwrap())?
+                    .get_ser::<Receipt>(DBCol::Receipts, &borsh::to_vec(&receipt_id).unwrap())
                     .ok_or_else(|| anyhow!("Receipt not found"))?;
                 Ok(serialize_entity(&ReceiptView::from(receipt)))
             }
@@ -358,7 +354,7 @@ impl EntityDebugHandlerImpl {
             }
             EntityQuery::StateTransitionData { block_hash } => {
                 let block = store
-                    .caching_get_ser::<Block>(DBCol::Block, &borsh::to_vec(&block_hash).unwrap())?
+                    .caching_get_ser::<Block>(DBCol::Block, &borsh::to_vec(&block_hash).unwrap())
                     .ok_or_else(|| anyhow!("Block not found"))?;
                 let epoch_id = block.header().epoch_id();
                 let shard_layout = self.epoch_manager.get_shard_layout(&epoch_id)?;
@@ -369,7 +365,7 @@ impl EntityDebugHandlerImpl {
                         .get_ser::<StoredChunkStateTransitionData>(
                             DBCol::StateTransitionData,
                             &get_block_shard_id(&block_hash, shard_id),
-                        )?
+                        )
                         .ok_or_else(|| anyhow!("State transition not found"))?;
                     let StoredChunkStateTransitionData::V1(StoredChunkStateTransitionDataV1 {
                         base_state,
@@ -395,38 +391,62 @@ impl EntityDebugHandlerImpl {
             }
             EntityQuery::TipAtFinalHead(_) => {
                 let tip = store
-                    .get_ser::<Tip>(DBCol::BlockMisc, FINAL_HEAD_KEY)?
+                    .get_ser::<Tip>(DBCol::BlockMisc, FINAL_HEAD_KEY)
                     .ok_or_else(|| anyhow!("Tip not found"))?;
                 Ok(serialize_entity(&tip))
             }
             EntityQuery::TipAtHead(_) => {
                 let tip = store
-                    .get_ser::<Tip>(DBCol::BlockMisc, HEAD_KEY)?
+                    .get_ser::<Tip>(DBCol::BlockMisc, HEAD_KEY)
                     .ok_or_else(|| anyhow!("Tip not found"))?;
                 Ok(serialize_entity(&tip))
             }
             EntityQuery::TipAtHeaderHead(_) => {
                 let tip = store
-                    .get_ser::<Tip>(DBCol::BlockMisc, HEADER_HEAD_KEY)?
+                    .get_ser::<Tip>(DBCol::BlockMisc, HEADER_HEAD_KEY)
                     .ok_or_else(|| anyhow!("Tip not found"))?;
                 Ok(serialize_entity(&tip))
             }
             EntityQuery::TransactionByHash { transaction_hash } => {
                 let transaction = store
-                    .get_ser::<SignedTransaction>(
+                    .get_ser::<TransactionEnvelope>(
                         DBCol::Transactions,
                         &borsh::to_vec(&transaction_hash).unwrap(),
-                    )?
+                    )
                     .ok_or_else(|| anyhow!("Transaction not found"))?;
-                Ok(serialize_entity(&SignedTransactionView::from(transaction)))
+                match transaction {
+                    TransactionEnvelope::Signed(tx) => {
+                        Ok(serialize_entity(&SignedTransactionView::from(tx)))
+                    }
+                    // A view of an external call holds the unique id, which depends on the
+                    // including block, so show the stored call.
+                    TransactionEnvelope::Unsigned(call) => {
+                        let mut ret = EntityDataStruct::new();
+                        ret.add(
+                            "contract_id",
+                            EntityDataValue::String(call.contract_id().to_string()),
+                        );
+                        ret.add("hash", EntityDataValue::String(call.hash().to_string()));
+                        ret.add("payload", EntityDataValue::String(hex::encode(call.payload())));
+                        if let Some(state_init) = call.state_init() {
+                            let state_init = hex::encode(&state_init.0);
+                            ret.add("state_init", EntityDataValue::String(state_init));
+                        }
+                        Ok(EntityDataValue::Struct(ret.into()))
+                    }
+                }
             }
             EntityQuery::TrieNode { trie_path } => {
                 let trie_path =
                     TriePath::parse(trie_path).ok_or_else(|| anyhow!("Invalid path"))?;
-                let trie = self
-                    .runtime
-                    .get_tries()
-                    .get_trie_for_shard(trie_path.shard_uid, trie_path.state_root);
+                // The shard uid and state root come from the request, so read straight from the
+                // state column rather than through `get_tries().get_trie_for_shard`, which would
+                // register a trie cache and prefetch threads per shard uid it is handed.
+                let storage = Arc::new(TrieDBStorage::new(
+                    self.runtime.get_tries().store(),
+                    trie_path.shard_uid,
+                ));
+                let trie = Trie::new(storage, trie_path.state_root, None);
                 let node = trie
                     .debug_get_node(&trie_path.path)?
                     .ok_or_else(|| anyhow!("Node not found"))?;
@@ -434,7 +454,7 @@ impl EntityDebugHandlerImpl {
             }
             EntityQuery::TrieRootByChunkHash { chunk_hash } => {
                 let chunk = store
-                    .get_ser::<ShardChunk>(DBCol::Chunks, &borsh::to_vec(&chunk_hash).unwrap())?
+                    .get_ser::<ShardChunk>(DBCol::Chunks, &borsh::to_vec(&chunk_hash).unwrap())
                     .ok_or_else(|| anyhow!("Chunk not found"))?;
                 let shard_layout = self
                     .epoch_manager
@@ -624,15 +644,69 @@ fn serialize_raw_trie_node(node: RawTrieNodeWithSize) -> EntityDataValue {
 
 impl EntityDebugHandler for EntityDebugHandlerImpl {
     fn query(&self, query: EntityQueryWithParams) -> Result<EntityDataValue, RpcError> {
-        let store = if query.use_cold_storage {
-            self.cold_store.clone().ok_or_else(|| {
-                RpcError::new_internal_error(None, "Cold storage is not available".to_string())
-            })?
-        } else {
-            self.hot_store.clone()
+        if !query.use_cold_storage {
+            return self
+                .query_impl(self.hot_store.clone(), query.query)
+                .map_err(|err| RpcError::new_internal_error(None, format!("{:?}", err)));
+        }
+        let cold_store = self.cold_store.clone().ok_or_else(|| {
+            RpcError::new_internal_error(None, "Cold storage is not available".to_string())
+        })?;
+        let checked_cold_db = ColumnCheckedColdDB::new(cold_store);
+        let result = self.query_impl(Store::new(checked_cold_db.clone()), query.query);
+        if let Some(column) = checked_cold_db.rejected_column() {
+            return Err(RpcError::new_internal_error(
+                None,
+                format!("{column} is not stored in cold storage"),
+            ));
+        }
+        result.map_err(|err| RpcError::new_internal_error(None, format!("{:?}", err)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EntityDebugHandlerImpl;
+    use near_chain::runtime::NightshadeRuntime;
+    use near_chain_configs::test_genesis::{TestGenesisBuilder, ValidatorsSpec};
+    use near_epoch_manager::EpochManager;
+    use near_jsonrpc_primitives::types::entity_debug::{
+        EntityDebugHandler, EntityQuery, EntityQueryWithParams,
+    };
+    use near_store::db::metadata::{DB_VERSION, DbKind};
+    use near_store::test_utils::create_test_node_storage_with_cold;
+
+    #[test]
+    fn test_cold_storage_query_names_the_column_absent_from_cold_storage() {
+        let genesis = TestGenesisBuilder::new()
+            .validators_spec(ValidatorsSpec::desired_roles(&["test0"], &[]))
+            .build();
+        let (storage, ..) = create_test_node_storage_with_cold(DB_VERSION, DbKind::Hot);
+        let hot_store = storage.get_hot_store();
+        let epoch_manager = EpochManager::new_arc_handle(hot_store.clone(), &genesis.config, None);
+        let home_dir = tempfile::tempdir().unwrap();
+        let handler = EntityDebugHandlerImpl {
+            runtime: NightshadeRuntime::test(
+                home_dir.path(),
+                hot_store.clone(),
+                &genesis.config,
+                epoch_manager.clone(),
+            ),
+            epoch_manager,
+            hot_store,
+            cold_store: storage.get_cold_store(),
         };
-        self.query_impl(store, query.query)
-            .map_err(|err| RpcError::new_internal_error(None, format!("{:?}", err)))
+
+        let error = handler
+            .query(EntityQueryWithParams {
+                query: EntityQuery::BlockHashByHeight { block_height: 0 },
+                use_cold_storage: true,
+            })
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("BlockHeight is not stored in cold storage"),
+            "{error:?}"
+        );
     }
 }
 
@@ -858,23 +932,22 @@ struct BlockMiscData {
 }
 
 impl BlockMiscData {
-    pub fn from_store(store: &Store) -> anyhow::Result<BlockMiscData> {
-        Ok(BlockMiscData {
-            head: store.get_ser(DBCol::BlockMisc, HEAD_KEY)?,
-            tail: store.get_ser(DBCol::BlockMisc, TAIL_KEY)?,
-            chunk_tail: store.get_ser(DBCol::BlockMisc, CHUNK_TAIL_KEY)?,
-            fork_tail: store.get_ser(DBCol::BlockMisc, FORK_TAIL_KEY)?,
-            header_head: store.get_ser(DBCol::BlockMisc, HEADER_HEAD_KEY)?,
-            final_head: store.get_ser(DBCol::BlockMisc, FINAL_HEAD_KEY)?,
-            latest_known: store.get_ser(DBCol::BlockMisc, LATEST_KNOWN_KEY)?,
-            largest_target_height: store.get_ser(DBCol::BlockMisc, LARGEST_TARGET_HEIGHT_KEY)?,
-            genesis_state_roots: store.get_ser(DBCol::BlockMisc, GENESIS_STATE_ROOTS_KEY)?,
-            genesis_congestion_info: store
-                .get_ser(DBCol::BlockMisc, GENESIS_CONGESTION_INFO_KEY)?,
-            cold_head: store.get_ser(DBCol::BlockMisc, COLD_HEAD_KEY)?,
-            state_sync_dump: store.get_ser(DBCol::BlockMisc, STATE_SYNC_DUMP_KEY)?,
-            state_snapshot: store.get_ser(DBCol::BlockMisc, STATE_SNAPSHOT_KEY)?,
-            // TODO(cloud_archival) Add `CLOUD_HEAD_KEY`
-        })
+    pub fn from_store(store: &Store) -> BlockMiscData {
+        BlockMiscData {
+            head: store.get_ser(DBCol::BlockMisc, HEAD_KEY),
+            tail: store.get_ser(DBCol::BlockMisc, TAIL_KEY),
+            chunk_tail: store.get_ser(DBCol::BlockMisc, CHUNK_TAIL_KEY),
+            fork_tail: store.get_ser(DBCol::BlockMisc, FORK_TAIL_KEY),
+            header_head: store.get_ser(DBCol::BlockMisc, HEADER_HEAD_KEY),
+            final_head: store.get_ser(DBCol::BlockMisc, FINAL_HEAD_KEY),
+            latest_known: store.get_ser(DBCol::BlockMisc, LATEST_KNOWN_KEY),
+            largest_target_height: store.get_ser(DBCol::BlockMisc, LARGEST_TARGET_HEIGHT_KEY),
+            genesis_state_roots: store.get_ser(DBCol::BlockMisc, GENESIS_STATE_ROOTS_KEY),
+            genesis_congestion_info: store.get_ser(DBCol::BlockMisc, GENESIS_CONGESTION_INFO_KEY),
+            cold_head: store.get_ser(DBCol::BlockMisc, COLD_HEAD_KEY),
+            state_sync_dump: store.get_ser(DBCol::BlockMisc, STATE_SYNC_DUMP_KEY),
+            state_snapshot: store.get_ser(DBCol::BlockMisc, STATE_SNAPSHOT_KEY),
+            // TODO(cloud_archival) Add cloud head keys (CLOUD_WRITER_BLOCK_HEAD_KEY, ...)
+        }
     }
 }

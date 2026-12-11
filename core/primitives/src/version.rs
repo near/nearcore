@@ -12,17 +12,15 @@ pub struct Version {
     pub rustc_version: String,
 }
 
-use crate::upgrade_schedule::ProtocolUpgradeVotingSchedule;
-
+use crate::upgrade_schedule::{ProtocolUpgradeVotingSchedule, ProtocolUpgradeVotingScheduleRaw};
 /// near_primitives_core re-exports
 pub use near_primitives_core::types::ProtocolVersion;
 pub use near_primitives_core::version::MIN_SUPPORTED_PROTOCOL_VERSION;
 pub use near_primitives_core::version::PROD_GENESIS_PROTOCOL_VERSION;
 pub use near_primitives_core::version::PROTOCOL_VERSION;
 pub use near_primitives_core::version::ProtocolFeature;
-
-/// Minimum gas price proposed in NEP 92 and the associated protocol version
-pub const MIN_GAS_PRICE_NEP_92: Balance = Balance::from_yoctonear(1_000_000_000);
+pub use near_primitives_core::version::assert_supported_protocol_version;
+pub use near_primitives_core::version::clamp_to_supported_protocol_version;
 
 /// Minimum gas price proposed in NEP 92 (fixed) and the associated protocol version
 pub const MIN_GAS_PRICE_NEP_92_FIX: Balance = Balance::from_yoctonear(100_000_000);
@@ -32,8 +30,28 @@ pub const MIN_GAS_PRICE_NEP_92_FIX: Balance = Balance::from_yoctonear(100_000_00
 pub const BLOCK_HEADER_V3_PROTOCOL_VERSION: ProtocolVersion = 49;
 
 /// Returns the protocol upgrade schedule for chain_id or an empty schedule if
-/// chain_id is not recognized.
+/// chain_id is not recognized. The NEAR_TESTS_PROTOCOL_UPGRADE_OVERRIDE env var
+/// replaces it, for tests that run neard as a separate process.
 pub fn get_protocol_upgrade_schedule(chain_id: &str) -> ProtocolUpgradeVotingSchedule {
+    ProtocolUpgradeVotingSchedule::new_from_env_or_schedule(
+        MIN_SUPPORTED_PROTOCOL_VERSION,
+        PROTOCOL_VERSION,
+        release_upgrade_schedule(chain_id),
+    )
+    .unwrap()
+}
+
+/// Returns the protocol upgrade schedule for chain_id, like
+/// `get_protocol_upgrade_schedule`, but ignores the env var override.
+#[cfg(feature = "test_utils")]
+pub fn get_protocol_upgrade_schedule_without_env_override(
+    chain_id: &str,
+) -> ProtocolUpgradeVotingSchedule {
+    ProtocolUpgradeVotingSchedule::new(PROTOCOL_VERSION, release_upgrade_schedule(chain_id))
+        .unwrap()
+}
+
+fn release_upgrade_schedule(chain_id: &str) -> ProtocolUpgradeVotingScheduleRaw {
     // Update according to the schedule when making a release. Keep in mind that
     // the protocol upgrade will happen 1-2 epochs (15h-30h) after the set date.
     // Ideally that should be during working hours.
@@ -54,7 +72,7 @@ pub fn get_protocol_upgrade_schedule(chain_id: &str) -> ProtocolUpgradeVotingSch
     // let v2_datetime = ProtocolUpgradeVotingSchedule::parse_datetime("2000-01-10 15:00:00").unwrap();
     //
     // let schedule = vec![(v1_datetime, v1_protocol_version), (v2_datetime, v2_protocol_version)];
-    let schedule = match chain_id {
+    match chain_id {
         MAINNET => {
             let schedule = vec![];
             schedule
@@ -67,11 +85,5 @@ pub fn get_protocol_upgrade_schedule(chain_id: &str) -> ProtocolUpgradeVotingSch
             let schedule = vec![];
             schedule
         }
-    };
-    ProtocolUpgradeVotingSchedule::new_from_env_or_schedule(
-        MIN_SUPPORTED_PROTOCOL_VERSION,
-        PROTOCOL_VERSION,
-        schedule,
-    )
-    .unwrap()
+    }
 }

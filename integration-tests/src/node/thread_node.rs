@@ -1,14 +1,12 @@
-use std::sync::Arc;
-
-use near_chain_configs::Genesis;
-use near_crypto::{InMemorySigner, Signer};
-use near_primitives::types::AccountId;
-use nearcore::{NearConfig, start_with_config};
-
 use crate::node::Node;
 use crate::user::User;
 use crate::user::rpc_user::RpcUser;
 use near_async::ActorSystem;
+use near_chain_configs::Genesis;
+use near_crypto::{InMemorySigner, Signer};
+use near_primitives::types::AccountId;
+use nearcore::{NearConfig, start_with_config};
+use std::sync::Arc;
 
 pub enum ThreadNodeState {
     Stopped,
@@ -19,7 +17,7 @@ pub struct ThreadNode {
     pub config: NearConfig,
     pub state: ThreadNodeState,
     pub signer: Arc<Signer>,
-    pub dir: tempfile::TempDir,
+    pub dir: Arc<tempfile::TempDir>,
     account_id: AccountId,
 }
 
@@ -96,7 +94,7 @@ impl ThreadNode {
             config,
             state: ThreadNodeState::Stopped,
             signer,
-            dir: tempfile::Builder::new().prefix("thread_node").tempdir().unwrap(),
+            dir: Arc::new(tempfile::Builder::new().prefix("thread_node").tempdir().unwrap()),
             account_id,
         }
     }

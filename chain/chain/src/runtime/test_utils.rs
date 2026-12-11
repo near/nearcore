@@ -1,15 +1,17 @@
-use std::path::Path;
-use std::sync::Arc;
-
+use super::{NightshadeRuntime, RuntimeOptions};
 use near_chain_configs::{
     DEFAULT_GC_NUM_EPOCHS_TO_KEEP, DEFAULT_STATE_PARTS_COMPRESSION_LEVEL, GenesisConfig,
+    default_view_access_keys_limit,
 };
 use near_epoch_manager::EpochManagerHandle;
 use near_parameters::RuntimeConfigStore;
+use near_primitives::gas::Gas;
 use near_store::{StateSnapshotConfig, Store, TrieConfig};
-use near_vm_runner::{ContractRuntimeCache, FilesystemContractRuntimeCache};
-
-use super::NightshadeRuntime;
+use near_vm_runner::{
+    ContractRuntimeCache, FilesystemContractRuntimeCache, noop_background_spawner,
+};
+use std::path::Path;
+use std::sync::Arc;
 
 impl NightshadeRuntime {
     pub fn test_with_runtime_config_store(
@@ -26,26 +28,29 @@ impl NightshadeRuntime {
             genesis_config,
             epoch_manager,
             None,
+            default_view_access_keys_limit(),
             None,
             Some(runtime_config_store),
             DEFAULT_GC_NUM_EPOCHS_TO_KEEP,
             Default::default(),
             StateSnapshotConfig::enabled(home_dir.join("data")),
             DEFAULT_STATE_PARTS_COMPRESSION_LEVEL,
-            false,
+            RuntimeOptions::default(),
         )
     }
 
     pub fn test_with_trie_config(
-        home_dir: &Path,
         store: Store,
         compiled_contract_cache: Box<dyn ContractRuntimeCache>,
         genesis_config: &GenesisConfig,
         epoch_manager: Arc<EpochManagerHandle>,
         runtime_config_store: Option<RuntimeConfigStore>,
         trie_config: TrieConfig,
+        state_snapshot_config: StateSnapshotConfig,
         gc_num_epochs_to_keep: u64,
         is_cloud_archival_writer: bool,
+        save_receipt_to_tx: bool,
+        max_gas_burnt_view: Option<Gas>,
     ) -> Arc<Self> {
         Self::new(
             store,
@@ -53,13 +58,18 @@ impl NightshadeRuntime {
             genesis_config,
             epoch_manager,
             None,
-            None,
+            default_view_access_keys_limit(),
+            max_gas_burnt_view,
             runtime_config_store,
             gc_num_epochs_to_keep,
             trie_config,
-            StateSnapshotConfig::enabled(home_dir.join("data")),
+            state_snapshot_config,
             DEFAULT_STATE_PARTS_COMPRESSION_LEVEL,
-            is_cloud_archival_writer,
+            RuntimeOptions {
+                is_cloud_archival_writer,
+                save_receipt_to_tx,
+                ..RuntimeOptions::default()
+            },
         )
     }
 
@@ -69,20 +79,47 @@ impl NightshadeRuntime {
         genesis_config: &GenesisConfig,
         epoch_manager: Arc<EpochManagerHandle>,
     ) -> Arc<Self> {
-        Self::test_with_runtime_config_store(
+        Self::test_with_gc_num_epochs_to_keep(
             home_dir,
+            store,
+            genesis_config,
+            epoch_manager,
+            DEFAULT_GC_NUM_EPOCHS_TO_KEEP,
+        )
+    }
+
+    pub fn test_with_gc_num_epochs_to_keep(
+        home_dir: &Path,
+        store: Store,
+        genesis_config: &GenesisConfig,
+        epoch_manager: Arc<EpochManagerHandle>,
+        gc_num_epochs_to_keep: u64,
+    ) -> Arc<Self> {
+        Self::new(
             store,
             FilesystemContractRuntimeCache::with_memory_cache(
                 home_dir,
                 None::<&str>,
                 "contract.cache",
                 1,
+                None,
+                // Test runtime never evicts.
+                FilesystemContractRuntimeCache::MAX_DISK_CACHE_BYTES,
+                noop_background_spawner(),
             )
             .expect("filesystem contract cache")
             .handle(),
             genesis_config,
             epoch_manager,
-            RuntimeConfigStore::test(),
+            None,
+            default_view_access_keys_limit(),
+            None,
+            Some(RuntimeConfigStore::test()),
+            gc_num_epochs_to_keep,
+            Default::default(),
+            StateSnapshotConfig::enabled(home_dir.join("data")),
+            DEFAULT_STATE_PARTS_COMPRESSION_LEVEL,
+            RuntimeOptions::default(),
         )
     }
 }

@@ -115,6 +115,7 @@
 - [Tracking Issues](./practices/tracking_issues.md)
 - [Security Vulnerabilities](./practices/security_vulnerabilities.md)
 - [Fast Builds](./practices/fast_builds.md)
+- [Dependencies](./practices/dependencies.md)
 - [Testing](./practices/testing/README.md)
   - [Python Tests](./practices/testing/python_tests.md)
   - [Testing Utils](./practices/testing/test_utils.md)
@@ -127,10 +128,13 @@
 
 # Custom test networks
 
-- [Starting a network from mainnet state](./test_networks/mainnet_spoon.md)
+- [Forknet scenarios](../pytest/tests/mocknet/docs/forknet_scenario.md)
+- [Mirror tool](../pytest/tests/mocknet/docs/mirror.md)
 
 # Misc
 
 - [Overview](./misc/README.md)
 - [State Sync Dump](./misc/state_sync_dump.md)
 - [Archival node - recovery of missing data](./misc/archival_data_recovery.md)
+- [Grafana MCP Setup for Claude Code](./grafana-mcp-setup.md)
+- [Zulip MCP Setup for Claude Code](./zulip-mcp-setup.md)

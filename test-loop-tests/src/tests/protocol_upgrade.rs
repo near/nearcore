@@ -1,3 +1,8 @@
+use crate::setup::builder::TestLoopBuilder;
+use crate::setup::drop_condition::DropCondition;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
+use crate::utils::setups::two_upgrades_voting_schedule;
 use itertools::Itertools;
 use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
@@ -11,15 +16,10 @@ use near_primitives::types::{AccountId, Balance, BlockHeight, ShardId, ShardInde
 use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
 use near_primitives::version::PROTOCOL_VERSION;
 use near_vm_runner::logic::ProtocolVersion;
-
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 use std::sync::Arc;
-
-use crate::setup::builder::TestLoopBuilder;
-use crate::setup::drop_condition::DropCondition;
-use crate::setup::env::TestLoopEnv;
 
 /// Test upgrading the blockchain to another protocol version.
 /// Optionally make some chunks around epoch boundary missing.
@@ -32,7 +32,6 @@ pub(crate) fn test_protocol_upgrade(
     init_test_logger();
 
     // 2 producers, 2 validators, 1 rpc node, 4 shards, 20 accounts (account{i}) with 10k NEAR each.
-    // Taken from standard_setup_1()
     let num_clients = 5;
     let num_producers = 2;
     let num_validators = 2;
@@ -107,16 +106,17 @@ pub(crate) fn test_protocol_upgrade(
     // Immediately start voting for the new protocol version
     let protocol_upgrade_schedule = ProtocolUpgradeVotingSchedule::new_immediate(new_protocol);
 
-    let TestLoopEnv { mut test_loop, node_datas, shared_state } = builder
+    let mut env = builder
         .genesis(genesis)
         .epoch_config_store(epoch_config_store)
         .protocol_upgrade_schedule(protocol_upgrade_schedule)
         .clients(clients)
+        .delay_warmup()
         .build()
         .drop(DropCondition::ProtocolUpgradeChunkRange(new_protocol, chunk_ranges_to_drop.clone()))
         .warmup();
 
-    let client_handle = node_datas[0].client_sender.actor_handle();
+    let client_handle = env.node_datas[0].client_sender.actor_handle();
     let epoch_ids_with_old_protocol = RefCell::new(BTreeSet::new());
     let epoch_ids_with_new_protocol = RefCell::new(BTreeSet::new());
     let first_new_protocol_height = Cell::new(None);
@@ -175,7 +175,7 @@ pub(crate) fn test_protocol_upgrade(
             && epoch_ids_with_new_protocol.borrow().len() >= 2
     };
 
-    test_loop.run_until(success_condition, Duration::seconds((7 * epoch_length) as i64));
+    env.test_loop.run_until(success_condition, Duration::seconds((7 * epoch_length) as i64));
 
     // Validate that the correct chunks were missing
     let upgraded_epoch_start = first_new_protocol_height.get().unwrap();
@@ -192,19 +192,21 @@ pub(crate) fn test_protocol_upgrade(
     }
     assert_eq!(&*observed_missing_chunks.borrow(), &expected_missing_chunks);
 
-    TestLoopEnv { test_loop, node_datas, shared_state }
-        .shutdown_and_drain_remaining_events(Duration::seconds(20));
+    if cfg!(feature = "protocol_feature_spice") {
+        assert_execution_kept_up(&env);
+        assert_certification_kept_up(&env);
+    }
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_no_missing_chunks() {
     test_protocol_upgrade(PROTOCOL_VERSION - 1, PROTOCOL_VERSION, HashMap::new());
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test): `ProtocolUpgradeChunkRange` drops the chunks' endorsements, which spice blocks
+// don't need, so no chunk goes missing. Enable once a drop condition keeps chunks out of spice
+// blocks.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_with_missing_chunk_one() {
     test_protocol_upgrade(
@@ -215,7 +217,9 @@ fn slow_test_protocol_upgrade_with_missing_chunk_one() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test): `ProtocolUpgradeChunkRange` drops the chunks' endorsements, which spice blocks
+// don't need, so no chunk goes missing. Enable once a drop condition keeps chunks out of spice
+// blocks.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_with_missing_chunks_two() {
     test_protocol_upgrade(
@@ -229,8 +233,49 @@ fn slow_test_protocol_upgrade_with_missing_chunks_two() {
 /// There was a bug which caused `test_protocol_upgrade` to always upgrade to `PROTOCOL_VERSION`,
 /// this test ensures that the bug is fixed and it upgrades to the desired version, not the latest one.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_protocol_upgrade_not_latest() {
     test_protocol_upgrade(PROTOCOL_VERSION - 2, PROTOCOL_VERSION - 1, HashMap::new());
+}
+
+/// Test protocol upgrade that skips a version, jumping straight from
+/// `PROTOCOL_VERSION - 2` to `PROTOCOL_VERSION` in a single epoch transition.
+#[test]
+fn slow_test_protocol_upgrade_skip_version() {
+    test_protocol_upgrade(PROTOCOL_VERSION - 2, PROTOCOL_VERSION, HashMap::new());
+}
+
+#[test]
+fn test_two_scheduled_upgrades_are_adopted_one_per_epoch() {
+    init_test_logger();
+    let start_protocol = PROTOCOL_VERSION - 2;
+    let mut env = TestLoopBuilder::new()
+        .epoch_length(5)
+        .protocol_version(start_protocol)
+        // Both upgrades are due at once, so nodes must still vote for them one at a time.
+        .protocol_upgrade_schedule(two_upgrades_voting_schedule(PROTOCOL_VERSION))
+        .build();
+
+    let mut epoch_protocol_versions = vec![env.node(0).protocol_version_at_head()];
+    for _ in 0..3 {
+        env.node_runner(0).run_until_new_epoch();
+        epoch_protocol_versions.push(env.node(0).protocol_version_at_head());
+    }
+    // A vote takes effect two epochs later.
+    assert_eq!(
+        epoch_protocol_versions,
+        vec![start_protocol, start_protocol, PROTOCOL_VERSION - 1, PROTOCOL_VERSION]
+    );
+
+    // Each block votes for one version above the next epoch's version.
+    let client = env.node(0).client();
+    let mut header = client.chain.get_block_header(&env.node(0).head().last_block_hash).unwrap();
+    while !header.is_genesis() {
+        let next_epoch_protocol_version =
+            client.epoch_manager.get_epoch_protocol_version(header.next_epoch_id()).unwrap();
+        assert_eq!(
+            header.latest_protocol_version(),
+            (next_epoch_protocol_version + 1).min(PROTOCOL_VERSION),
+        );
+        header = client.chain.get_block_header(header.prev_hash()).unwrap();
+    }
 }

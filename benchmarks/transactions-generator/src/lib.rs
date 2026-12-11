@@ -9,15 +9,14 @@ use near_network::client::{ProcessTxRequest, ProcessTxResponse, TxStatusRequest}
 use near_primitives::gas::Gas;
 use near_primitives::hash::CryptoHash;
 use near_primitives::transaction::{
-    Action, CreateAccountAction, DeployContractAction, FunctionCallAction, SignedTransaction,
-    TransferAction,
+    Action, CreateAccountAction, DeployContractAction, SignedTransaction, TransferAction,
 };
 use near_primitives::types::{AccountId, Balance, BlockReference};
 use near_primitives::views::{
     BlockHeaderView, BlockView, FinalExecutionOutcomeView, FinalExecutionStatus, QueryRequest,
     QueryResponse, QueryResponseKind,
 };
-use node_runtime::metrics::TRANSACTION_PROCESSED_FAILED_TOTAL;
+use near_runtime::metrics::TRANSACTION_PROCESSED_FAILED_TOTAL;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -341,7 +340,11 @@ impl NativeTokenTxSender {
         match self
             .client_sender
             .tx_request_sender
-            .send_async(ProcessTxRequest { transaction, is_forwarded: false, check_only: false })
+            .send_async(ProcessTxRequest {
+                transaction: transaction.into(),
+                is_forwarded: false,
+                check_only: false,
+            })
             .await
         {
             Ok(res) => match res {
@@ -446,7 +449,6 @@ async fn ft_contract_account_create(
         &creator_signer,
         create_deploy_actions,
         block_hash,
-        0, // priority fee
     );
 
     // send and wait for the create+deploy to be accepted
@@ -454,7 +456,7 @@ async fn ft_contract_account_create(
     match client_sender
         .tx_request_sender
         .send_async(ProcessTxRequest {
-            transaction: create_deploy_tx,
+            transaction: create_deploy_tx.into(),
             is_forwarded: false,
             check_only: false,
         })
@@ -512,12 +514,7 @@ async fn ft_contract_account_init(
 
     let init_nonce = creator.nonce.fetch_add(1, atomic::Ordering::Relaxed) + 1;
 
-    let init_action = Action::FunctionCall(Box::new(FunctionCallAction {
-        method_name: "new".to_string(),
-        args: init_args,
-        gas: Gas::from_teragas(200),
-        deposit: Balance::from_yoctonear(0),
-    }));
+    let init_action = Action::function_call("new", init_args, Gas::from_teragas(200));
 
     let block_hash = TxGenerator::get_latest_block(&view_client_sender).await?.hash;
     let init_tx = SignedTransaction::from_actions(
@@ -527,14 +524,13 @@ async fn ft_contract_account_init(
         &creator_signer,
         vec![init_action],
         block_hash,
-        0,
     );
 
     let init_tx_hash = init_tx.get_hash();
     match client_sender
         .tx_request_sender
         .send_async(ProcessTxRequest {
-            transaction: init_tx,
+            transaction: init_tx.into(),
             is_forwarded: false,
             check_only: false,
         })
@@ -597,7 +593,7 @@ async fn ft_contract_register_accounts(
         for receiver_id in to_register {
             let client_sender = client_sender.clone();
             let view_client = view_client_sender.clone();
-            let creator_signer = creator.as_signer().clone();
+            let creator_signer = creator.as_signer();
             let ft_account = ft_contract_account_id.clone();
             const DEPOSIT: Balance = Balance::from_millinear(125);
             let receiver_id = receiver_id.clone();
@@ -615,12 +611,12 @@ async fn ft_contract_register_accounts(
                 }))
                 .unwrap();
 
-                let action = Action::FunctionCall(Box::new(FunctionCallAction {
-                    method_name: "storage_deposit".to_string(),
+                let action = Action::function_call_with_deposit(
+                    "storage_deposit",
                     args,
-                    gas: Gas::from_teragas(30),
-                    deposit: DEPOSIT,
-                }));
+                    Gas::from_teragas(30),
+                    DEPOSIT,
+                );
 
                 let tx = SignedTransaction::from_actions(
                     nonce,
@@ -629,14 +625,13 @@ async fn ft_contract_register_accounts(
                     &creator_signer,
                     vec![action],
                     block_hash,
-                    0,
                 );
 
                 let tx_hash = tx.get_hash();
                 match client_sender
                     .tx_request_sender
                     .send_async(ProcessTxRequest {
-                        transaction: tx,
+                        transaction: tx.into(),
                         is_forwarded: false,
                         check_only: false,
                     })
@@ -741,12 +736,12 @@ async fn ft_contract_fund_accounts(
             }))
             .unwrap();
 
-            let action = Action::FunctionCall(Box::new(FunctionCallAction {
-                method_name: "ft_transfer".to_string(),
+            let action = Action::function_call_with_deposit(
+                "ft_transfer",
                 args,
-                gas: Gas::from_teragas(100),
-                deposit: Balance::from_yoctonear(1), // 1 yoctoNEAR required for ft_transfer
-            }));
+                Gas::from_teragas(100),
+                Balance::from_yoctonear(1), // 1 yoctoNEAR required for ft_transfer
+            );
 
             let tx = SignedTransaction::from_actions(
                 nonce,
@@ -755,14 +750,13 @@ async fn ft_contract_fund_accounts(
                 &creator_signer,
                 vec![action],
                 block_hash,
-                0,
             );
 
             let tx_hash = tx.get_hash();
             match client_sender
                 .tx_request_sender
                 .send_async(ProcessTxRequest {
-                    transaction: tx,
+                    transaction: tx.into(),
                     is_forwarded: false,
                     check_only: false,
                 })
@@ -858,14 +852,13 @@ async fn wait_chain_warm_up(
             &sender.as_signer(),
             vec![fund_action],
             block_hash,
-            0, // priority fee
         );
         // wait for the fund tx to finalize
         let debug_tx_hash = debug_tx.get_hash();
         match client_sender
             .tx_request_sender
             .send_async(ProcessTxRequest {
-                transaction: debug_tx,
+                transaction: debug_tx.into(),
                 is_forwarded: false,
                 check_only: false,
             })
@@ -1006,12 +999,12 @@ impl FungibleTokenTxSender {
         .to_string()
         .into_bytes();
 
-        let action = Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "ft_transfer".to_string(),
-            args: ft_transfer_args,
-            gas: Gas::from_teragas(100),
-            deposit: Balance::from_yoctonear(1), // 1 yoctoNEAR required for ft_transfer
-        }));
+        let action = Action::function_call_with_deposit(
+            "ft_transfer",
+            ft_transfer_args,
+            Gas::from_teragas(100),
+            Balance::from_yoctonear(1), // 1 yoctoNEAR required for ft_transfer
+        );
 
         let transaction = SignedTransaction::from_actions(
             nonce,
@@ -1020,13 +1013,16 @@ impl FungibleTokenTxSender {
             &signer,
             vec![action],
             *block_hash,
-            0,
         );
 
         match self
             .client_sender
             .tx_request_sender
-            .send_async(ProcessTxRequest { transaction, is_forwarded: false, check_only: false })
+            .send_async(ProcessTxRequest {
+                transaction: transaction.into(),
+                is_forwarded: false,
+                check_only: false,
+            })
             .await
         {
             Ok(ProcessTxResponse::ValidTx) => true,
@@ -1047,8 +1043,8 @@ impl TxGenerator {
         params: Config,
         client_sender: ClientSender,
         view_client_sender: ViewClientSender,
-    ) -> anyhow::Result<Self> {
-        Ok(Self { params, client_sender, view_client_sender })
+    ) -> Self {
+        Self { params, client_sender, view_client_sender }
     }
 
     pub fn start(self: &mut Self) -> anyhow::Result<()> {
@@ -1518,7 +1514,7 @@ impl TxGenerator {
                     ?diff,
                     rate,
                 );
-                stats_prev = stats.clone();
+                stats_prev = stats;
             }
         })
     }

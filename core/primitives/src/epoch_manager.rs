@@ -2,7 +2,7 @@ use crate::num_rational::Rational32;
 use crate::shard_layout::ShardLayout;
 use crate::types::validator_stake::ValidatorStake;
 use crate::types::{
-    AccountId, Balance, BlockChunkValidatorStats, BlockHeightDelta, EpochHeight, NumSeats,
+    AccountId, Balance, BlockChunkValidatorStats, BlockHeightDelta, NonZeroEpochHeight, NumSeats,
     NumShards, ProtocolVersion, ShardId, ValidatorKickoutReason,
 };
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -14,8 +14,6 @@ use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-pub const AGGREGATOR_KEY: &[u8] = b"AGGREGATOR";
 
 /// Configuration for dynamic resharding feature
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -31,8 +29,11 @@ pub struct DynamicReshardingConfig {
     /// resharding will be scheduled.
     pub max_number_of_shards: NumShards,
     /// Minimum number of epochs until next resharding can be scheduled.
-    /// The value of `0` means that resharding can happen every epoch.
-    pub min_epochs_between_resharding: EpochHeight,
+    /// Must be greater than `0`: allowing back-to-back reshardings is unsafe because
+    /// a child shard would inherit `proposed_split` from its parent's final chunk
+    /// while the child's first chunk freshly computes `proposed_split = None`,
+    /// producing an `InvalidChunkHeaderShardSplit` mismatch.
+    pub min_epochs_between_resharding: NonZeroEpochHeight,
     /// Shards that should be split even when they don't meet the regular split criteria
     /// (i.e. `memory_usage_threshold` and `min_child_memory_usage`).
     /// Keep in mind that `max_number_of_shards` still applies here.
@@ -49,7 +50,7 @@ impl Default for DynamicReshardingConfig {
             memory_usage_threshold: 999_999_999_999_999,
             min_child_memory_usage: 999_999_999_999_999,
             max_number_of_shards: 999_999_999_999_999,
-            min_epochs_between_resharding: 999_999_999_999_999,
+            min_epochs_between_resharding: NonZeroEpochHeight::new(999_999_999_999_999).unwrap(),
             force_split_shards: vec![],
             block_split_shards: vec![],
         }
@@ -63,6 +64,8 @@ pub enum ShardLayoutConfig {
     /// Static, fixed layout. Can only change by protocol upgrade.
     Static { shard_layout: ShardLayout },
     /// Dynamic resharding – layout is changed dynamically according to the inner config.
+    /// The parameters stored in this config for epoch `N` are used to determine the layout
+    /// in epoch `N+2`, **not** in epoch `N`.
     Dynamic { dynamic_resharding_config: DynamicReshardingConfig },
 }
 
@@ -73,7 +76,7 @@ impl Default for ShardLayoutConfig {
 }
 
 impl ShardLayoutConfig {
-    pub fn shard_layout(&self) -> Option<&ShardLayout> {
+    pub fn static_shard_layout(&self) -> Option<&ShardLayout> {
         match self {
             ShardLayoutConfig::Static { shard_layout } => Some(shard_layout),
             ShardLayoutConfig::Dynamic { .. } => None,
@@ -92,18 +95,12 @@ impl ShardLayoutConfig {
 
 /// Epoch config, determines validator assignment for given epoch.
 /// Can change from epoch to epoch depending on the sharding and other parameters, etc.
-#[derive(
-    Clone, Eq, Debug, PartialEq, serde::Serialize, serde::Deserialize, derive_builder::Builder,
-)]
+#[derive(Clone, Eq, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EpochConfig {
     /// Epoch length in block heights.
     pub epoch_length: BlockHeightDelta,
     /// Number of seats for block producers.
     pub num_block_producer_seats: NumSeats,
-    /// Number of seats of block producers per each shard.
-    pub num_block_producer_seats_per_shard: Vec<NumSeats>,
-    /// Expected number of hidden validator seats per each shard.
-    pub avg_hidden_validator_seats_per_shard: Vec<NumSeats>,
     /// Threshold for kicking out block producers.
     pub block_producer_kickout_threshold: u8,
     /// Threshold for kicking out chunk producers.
@@ -125,9 +122,8 @@ pub struct EpochConfig {
     /// Threshold of stake that needs to indicate that they ready for upgrade.
     pub protocol_upgrade_stake_threshold: Rational32,
     /// Shard layout configuration - either static layout or dynamic resharding config.
-    /// Flattened (de)serialization and custom setter for backwards compatibility.
+    /// Flattened (de)serialization for backwards compatibility.
     #[serde(flatten)]
-    #[builder(setter(custom))]
     pub shard_layout_config: ShardLayoutConfig,
     /// Additional configuration parameters for the new validator selection
     /// algorithm. See <https://github.com/near/NEPs/pull/167> for details.
@@ -135,10 +131,6 @@ pub struct EpochConfig {
     pub num_chunk_producer_seats: NumSeats,
     // #[default(300)]
     pub num_chunk_validator_seats: NumSeats,
-    // TODO (#11267): deprecate after StatelessValidationV0 is in place.
-    // Use 300 for older protocol versions.
-    // #[default(300)]
-    pub num_chunk_only_producer_seats: NumSeats,
     // #[default(1)]
     pub minimum_validators_per_shard: NumSeats,
     // #[default(Rational32::new(160, 1_000_000))]
@@ -161,15 +153,11 @@ impl EpochConfig {
             .max(self.num_chunk_validator_seats)
     }
 
-    /// **Warning:** This method exists for backwards compatibility.
-    /// When `DynamicResharding` protocol feature is enabled, the source of truth
-    /// regarding shard layout is `EpochInfo`, not `EpochConfig`.
-    pub fn static_shard_layout(&self) -> ShardLayout {
-        // TODO(dynamic_resharding): remove all uses of this method except EpochManager
-        self.shard_layout_config
-            .shard_layout()
-            .expect("legacy_shard_layout() called on dynamic resharding config")
-            .clone()
+    /// Get *static* shard layout. When dynamic resharding is enabled, there is no specific layout
+    /// assigned to `EpochConfig` and this method returns `None`. In such case the source of truth
+    /// regarding shard layout is `EpochInfo`.
+    pub fn static_shard_layout(&self) -> Option<ShardLayout> {
+        self.shard_layout_config.static_shard_layout().cloned()
     }
 
     pub fn dynamic_resharding_config(&self) -> Option<&DynamicReshardingConfig> {
@@ -180,28 +168,14 @@ impl EpochConfig {
         self.shard_layout_config = ShardLayoutConfig::Static { shard_layout };
         self
     }
-}
 
-impl EpochConfigBuilder {
-    /// Use the given static shard layout.
-    pub fn shard_layout(&mut self, shard_layout: ShardLayout) -> &mut Self {
-        self.shard_layout_config = Some(ShardLayoutConfig::Static { shard_layout });
-        self
-    }
-
-    /// Use dynamic resharding with the given configuration.
-    pub fn dynamic_resharding_config(
-        &mut self,
-        dynamic_resharding_config: DynamicReshardingConfig,
-    ) -> &mut Self {
-        self.shard_layout_config = Some(ShardLayoutConfig::Dynamic { dynamic_resharding_config });
-        self
-    }
-
-    /// Explicitly set `ShardLayoutConfig`.
-    pub fn shard_layout_config(&mut self, config: ShardLayoutConfig) -> &mut Self {
-        self.shard_layout_config = Some(config);
-        self
+    pub fn max_num_shards(&self) -> NumShards {
+        match &self.shard_layout_config {
+            ShardLayoutConfig::Static { shard_layout } => shard_layout.num_shards(),
+            ShardLayoutConfig::Dynamic { dynamic_resharding_config } => {
+                dynamic_resharding_config.max_number_of_shards
+            }
+        }
     }
 }
 
@@ -221,11 +195,6 @@ impl EpochConfig {
         Self {
             epoch_length,
             num_block_producer_seats,
-            num_block_producer_seats_per_shard: vec![
-                num_block_producer_seats;
-                shard_layout.shard_ids().count()
-            ],
-            avg_hidden_validator_seats_per_shard: vec![],
             target_validator_mandates_per_shard: 68,
             validator_max_kickout_stake_perc: 100,
             online_min_threshold: Rational32::new(90, 100),
@@ -239,7 +208,6 @@ impl EpochConfig {
             shard_layout_config: ShardLayoutConfig::Static { shard_layout },
             num_chunk_producer_seats: 100,
             num_chunk_validator_seats: 300,
-            num_chunk_only_producer_seats: 300,
             minimum_validators_per_shard: 1,
             minimum_stake_ratio: Rational32::new(160i32, 1_000_000i32),
             chunk_producer_assignment_changes_limit: 5,
@@ -249,82 +217,31 @@ impl EpochConfig {
     }
 
     /// Minimal config for testing.
-    pub fn minimal() -> EpochConfigBuilder {
-        let mut builder = EpochConfigBuilder::default();
-        builder
-            .epoch_length(0)
-            .num_block_producer_seats(0)
-            .num_block_producer_seats_per_shard(vec![])
-            .avg_hidden_validator_seats_per_shard(vec![])
-            .block_producer_kickout_threshold(0)
-            .chunk_producer_kickout_threshold(0)
-            .chunk_validator_only_kickout_threshold(0)
-            .target_validator_mandates_per_shard(0)
-            .validator_max_kickout_stake_perc(0)
-            .online_min_threshold(0.into())
-            .online_max_threshold(0.into())
-            .fishermen_threshold(Balance::ZERO)
-            .minimum_stake_divisor(0)
-            .protocol_upgrade_stake_threshold(0.into())
-            .shard_layout(ShardLayout::single_shard())
-            .num_chunk_producer_seats(100)
-            .num_chunk_validator_seats(300)
-            .num_chunk_only_producer_seats(300)
-            .minimum_validators_per_shard(1)
-            .minimum_stake_ratio(Rational32::new(160i32, 1_000_000i32))
-            .chunk_producer_assignment_changes_limit(5)
-            .shuffle_shard_assignment_for_chunk_producers(false)
-            .max_inflation_rate(Rational32::new(1, 40));
-        builder
-    }
-
-    pub fn mock(epoch_length: BlockHeightDelta, shard_layout: ShardLayout) -> EpochConfigBuilder {
-        let mut builder = EpochConfigBuilder::default();
-        builder
-            .epoch_length(epoch_length)
-            .num_block_producer_seats(2)
-            .num_block_producer_seats_per_shard(vec![1, 1])
-            .avg_hidden_validator_seats_per_shard(vec![1, 1])
-            .block_producer_kickout_threshold(0)
-            .chunk_producer_kickout_threshold(0)
-            .chunk_validator_only_kickout_threshold(0)
-            .target_validator_mandates_per_shard(1)
-            .validator_max_kickout_stake_perc(0)
-            .online_min_threshold(Rational32::new(1i32, 4i32))
-            .online_max_threshold(Rational32::new(3i32, 4i32))
-            .fishermen_threshold(Balance::from_yoctonear(1))
-            .minimum_stake_divisor(1)
-            .protocol_upgrade_stake_threshold(Rational32::new(3i32, 4i32))
-            .shard_layout(shard_layout)
-            .num_chunk_producer_seats(100)
-            .num_chunk_validator_seats(300)
-            .num_chunk_only_producer_seats(300)
-            .minimum_validators_per_shard(1)
-            .minimum_stake_ratio(Rational32::new(160i32, 1_000_000i32))
-            .chunk_producer_assignment_changes_limit(5)
-            .shuffle_shard_assignment_for_chunk_producers(false)
-            .max_inflation_rate(Rational32::new(1, 40));
-        builder
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ShardConfig {
-    pub num_block_producer_seats_per_shard: Vec<NumSeats>,
-    pub avg_hidden_validator_seats_per_shard: Vec<NumSeats>,
-    pub shard_layout: ShardLayout,
-}
-
-impl ShardConfig {
-    pub fn new(epoch_config: EpochConfig) -> Self {
+    #[cfg(feature = "test_utils")]
+    pub fn minimal() -> Self {
         Self {
-            num_block_producer_seats_per_shard: epoch_config
-                .num_block_producer_seats_per_shard
-                .clone(),
-            avg_hidden_validator_seats_per_shard: epoch_config
-                .avg_hidden_validator_seats_per_shard
-                .clone(),
-            shard_layout: epoch_config.static_shard_layout(),
+            epoch_length: 0,
+            num_block_producer_seats: 0,
+            block_producer_kickout_threshold: 0,
+            chunk_producer_kickout_threshold: 0,
+            chunk_validator_only_kickout_threshold: 0,
+            target_validator_mandates_per_shard: 0,
+            validator_max_kickout_stake_perc: 0,
+            online_min_threshold: 0.into(),
+            online_max_threshold: 0.into(),
+            fishermen_threshold: Balance::ZERO,
+            minimum_stake_divisor: 0,
+            protocol_upgrade_stake_threshold: 0.into(),
+            shard_layout_config: ShardLayoutConfig::Static {
+                shard_layout: ShardLayout::single_shard(),
+            },
+            num_chunk_producer_seats: 100,
+            num_chunk_validator_seats: 300,
+            minimum_validators_per_shard: 1,
+            minimum_stake_ratio: Rational32::new(160i32, 1_000_000i32),
+            chunk_producer_assignment_changes_limit: 5,
+            shuffle_shard_assignment_for_chunk_producers: false,
+            max_inflation_rate: Rational32::new(1, 40),
         }
     }
 }
@@ -343,12 +260,13 @@ pub struct AllEpochConfigTestOverrides {
 #[derive(Debug, Clone)]
 pub struct AllEpochConfig {
     /// Store for EpochConfigs, provides configs per protocol version.
-    /// Initialized only for production, ie. when `use_protocol_version` is true.
     config_store: EpochConfigStore,
     /// Chain Id. Some parameters are specific to certain chains.
     chain_id: String,
     epoch_length: BlockHeightDelta,
     genesis_protocol_version: ProtocolVersion,
+    /// Shard layout of the genesis epoch, as declared in the genesis config.
+    genesis_shard_layout: ShardLayout,
 }
 
 impl AllEpochConfig {
@@ -357,12 +275,14 @@ impl AllEpochConfig {
         epoch_length: BlockHeightDelta,
         config_store: EpochConfigStore,
         genesis_protocol_version: ProtocolVersion,
+        genesis_shard_layout: ShardLayout,
     ) -> Self {
         Self {
             config_store,
             chain_id: chain_id.to_string(),
             epoch_length,
             genesis_protocol_version,
+            genesis_shard_layout,
         }
     }
 
@@ -382,9 +302,21 @@ impl AllEpochConfig {
     pub fn genesis_protocol_version(&self) -> ProtocolVersion {
         self.genesis_protocol_version
     }
+
+    /// Shard layout of the genesis epoch.
+    ///
+    /// For a genesis protocol version with a static shard layout the layout from the epoch config
+    /// is authoritative. Once dynamic resharding is enabled the epoch config no longer defines a
+    /// layout, so the layout declared in the genesis config is used instead.
+    pub fn genesis_shard_layout(&self) -> ShardLayout {
+        self.config_store
+            .get_config(self.genesis_protocol_version)
+            .static_shard_layout()
+            .unwrap_or_else(|| self.genesis_shard_layout.clone())
+    }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, ProtocolSchema)]
 pub struct EpochSummary {
     pub prev_epoch_last_block_hash: CryptoHash,
     /// Proposals from the epoch, only the latest one per account
@@ -431,6 +363,7 @@ static CONFIGS: &[(&str, ProtocolVersion, &str)] = &[
     include_config!("mainnet", 78, "78.json"),
     include_config!("mainnet", 80, "80.json"),
     include_config!("mainnet", 81, "81.json"),
+    include_config!("mainnet", 85, "85.json"),
     include_config!("mainnet", 143, "143.json"),
     // Epoch configs for testnet (genesis protocol version is 29).
     include_config!("testnet", 29, "29.json"),
@@ -447,6 +380,7 @@ static CONFIGS: &[(&str, ProtocolVersion, &str)] = &[
     include_config!("testnet", 78, "78.json"),
     include_config!("testnet", 80, "80.json"),
     include_config!("testnet", 81, "81.json"),
+    include_config!("testnet", 85, "85.json"),
     include_config!("testnet", 143, "143.json"),
 ];
 
@@ -672,6 +606,32 @@ mod tests {
             let epoch_configs = EpochConfigStore::for_chain_id(chain_id, None).unwrap();
             let epoch_config = epoch_configs.get_config(81);
             assert_eq!(epoch_config.max_inflation_rate, Rational32::new(1, 40));
+        }
+    }
+
+    /// There must be enough chunk producer seats to assign
+    /// `minimum_validators_per_shard` producers to every shard without repeats,
+    /// even after the shard count grows to its maximum (via dynamic resharding).
+    /// Otherwise validator selection falls back to an assignment strategy that is
+    /// unsuitable for production: it is not sticky as validators join and leave,
+    /// and it may assign the same chunk producer to more than one shard.
+    #[test]
+    fn test_enough_chunk_producer_seats() {
+        for chain_id in ["mainnet", "testnet"] {
+            let epoch_configs = EpochConfigStore::for_chain_id(chain_id, None).unwrap();
+            for (protocol_version, epoch_config) in epoch_configs.iter() {
+                let max_num_shards = epoch_config.max_num_shards();
+                let required = epoch_config.minimum_validators_per_shard * max_num_shards;
+                assert!(
+                    required <= epoch_config.num_chunk_producer_seats,
+                    "{chain_id} v{protocol_version}: minimum_validators_per_shard ({}) * \
+                     max_num_shards ({}) = {} exceeds num_chunk_producer_seats ({})",
+                    epoch_config.minimum_validators_per_shard,
+                    max_num_shards,
+                    required,
+                    epoch_config.num_chunk_producer_seats,
+                );
+            }
         }
     }
 

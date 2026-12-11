@@ -1,6 +1,7 @@
 use crate::doomslug::trackable::TrackableBlockHeightValue;
 use crate::metrics;
 use near_async::time::{Clock, Duration, Instant, Utc};
+use near_chain_configs::MutableConfigValue;
 use near_client_primitives::debug::{ApprovalAtHeightStatus, ApprovalHistoryEntry};
 use near_crypto::Signature;
 use near_primitives::block::{Approval, ApprovalInner};
@@ -58,16 +59,22 @@ struct DoomslugTimer {
     started: Instant,
     last_endorsement_sent: Instant,
     height: BlockHeight,
-    endorsement_delay: Duration,
-    min_delay: Duration,
-    delay_step: Duration,
-    max_delay: Duration,
-    chunk_wait_mult: Rational32,
+    endorsement_delay: MutableConfigValue<Duration>,
+    min_delay: MutableConfigValue<Duration>,
+    max_delay: MutableConfigValue<Duration>,
+    chunk_wait_mult: MutableConfigValue<Rational32>,
 }
 
 struct DoomslugTip {
     block_hash: CryptoHash,
     height: BlockHeight,
+}
+
+impl DoomslugTip {
+    /// The tip before Doomslug has seen any block. `set_tip` accepts any height after it.
+    fn unset() -> Self {
+        Self { block_hash: CryptoHash::default(), height: 0 }
+    }
 }
 
 struct DoomslugApprovalsTracker {
@@ -133,9 +140,7 @@ struct DoomslugApprovalsTrackersAtHeight {
     last_approval_per_account: HashMap<AccountId, ApprovalInner>,
 }
 
-/// Contains all the logic for Doomslug, but no integration with chain or storage. The integration
-/// happens via `PersistentDoomslug` struct. The split is to simplify testing of the logic separate
-/// from the chain.
+/// Contains all the logic for Doomslug, but no integration with chain or storage.
 pub struct Doomslug {
     clock: Clock,
     /// How many approvals to have before producing a block. In production should be always
@@ -175,7 +180,9 @@ impl DoomslugTimer {
     /// Duration to sleep
     pub fn get_delay(&self, n: BlockHeightDelta) -> Duration {
         let n32 = u32::try_from(n).unwrap_or(u32::MAX);
-        std::cmp::min(self.max_delay, self.min_delay + self.delay_step * n32.saturating_sub(2))
+        let min_delay = self.min_delay.get();
+        let delay_step = min_delay / 10;
+        std::cmp::min(self.max_delay.get(), min_delay + delay_step * n32.saturating_sub(2))
     }
 }
 
@@ -382,11 +389,10 @@ impl Doomslug {
     pub fn new(
         clock: Clock,
         largest_target_height: BlockHeight,
-        endorsement_delay: Duration,
-        min_delay: Duration,
-        delay_step: Duration,
-        max_delay: Duration,
-        chunk_wait_mult: Rational32,
+        endorsement_delay: MutableConfigValue<Duration>,
+        min_delay: MutableConfigValue<Duration>,
+        max_delay: MutableConfigValue<Duration>,
+        chunk_wait_mult: MutableConfigValue<Rational32>,
         threshold_mode: DoomslugThresholdMode,
     ) -> Self {
         Doomslug {
@@ -406,7 +412,7 @@ impl Doomslug {
                 0,
                 &metrics::LARGEST_THRESHOLD_HEIGHT,
             ),
-            tip: DoomslugTip { block_hash: CryptoHash::default(), height: 0 },
+            tip: DoomslugTip::unset(),
             endorsement_pending: false,
             timer: DoomslugTimer {
                 started: clock.now(),
@@ -414,7 +420,6 @@ impl Doomslug {
                 height: 0,
                 endorsement_delay,
                 min_delay,
-                delay_step,
                 max_delay,
                 chunk_wait_mult,
             },
@@ -422,9 +427,12 @@ impl Doomslug {
         }
     }
 
-    #[cfg(feature = "test_features")]
-    pub fn adv_disable(&mut self) {
-        self.threshold_mode = DoomslugThresholdMode::NoApprovals
+    /// Prepares for the chain head to switch back to the block at `height`. Forgets the tip, so
+    /// that the next `set_tip` can move it to a lower height, and lowers the largest target
+    /// height, so that the node approves blocks above `height` again.
+    pub fn adv_switch_to_height(&mut self, height: BlockHeight) {
+        self.tip = DoomslugTip::unset();
+        self.largest_target_height.set(height);
     }
 
     /// Returns the `(hash, height)` of the current tip. Currently is only used by tests.
@@ -485,6 +493,9 @@ impl Doomslug {
     /// # Returns
     /// A vector of approvals that need to be sent to other block producers as a result of processing
     /// the timers
+    ///
+    /// Note: when adding or changing the conditions under which this method does something,
+    /// make the same change in `next_timer_deadline`.
     #[must_use]
     pub fn process_timer(&mut self, signer: &Option<Arc<ValidatorSigner>>) -> Vec<Approval> {
         let now = self.clock.now();
@@ -497,12 +508,13 @@ impl Doomslug {
             // The `endorsement_delay` is time to send approval to the block producer at `timer.height`,
             // while the `skip_delay` is the time before sending the approval to BP of `timer_height + 1`,
             // so it makes sense for them to be at least 2x apart
-            debug_assert!(skip_delay >= 2 * self.timer.endorsement_delay);
+            let endorsement_delay = self.timer.endorsement_delay.get();
+            debug_assert!(skip_delay >= 2 * endorsement_delay);
 
             let tip_height = self.tip.height;
 
             if self.endorsement_pending
-                && now >= self.timer.last_endorsement_sent + self.timer.endorsement_delay
+                && now >= self.timer.last_endorsement_sent + endorsement_delay
             {
                 if tip_height >= self.largest_target_height.get() {
                     self.largest_target_height.set(tip_height + 1);
@@ -519,8 +531,7 @@ impl Doomslug {
                             .signed_duration_since(self.timer.last_endorsement_sent))
                         .whole_milliseconds()
                         .max(0) as u64,
-                        expected_delay_millis: self.timer.endorsement_delay.whole_milliseconds()
-                            as u64,
+                        expected_delay_millis: endorsement_delay.whole_milliseconds() as u64,
                         approval_creation_time: self.clock.now_utc(),
                     });
                 }
@@ -560,6 +571,23 @@ impl Doomslug {
         }
 
         ret
+    }
+
+    /// Returns the earliest time at which `process_timer` sends an endorsement
+    /// or a skip message. Calling `process_timer` before that time has no
+    /// effect. Must be kept in sync with the conditions in `process_timer`.
+    #[cfg(test)]
+    pub(crate) fn next_timer_deadline(&self) -> Instant {
+        let largest_final_height = self.largest_final_height.get();
+        let heights_since_final = self.timer.height.saturating_sub(largest_final_height);
+        let skip_delay = self.timer.get_delay(heights_since_final);
+        let skip_deadline = self.timer.started + skip_delay;
+        if !self.endorsement_pending {
+            return skip_deadline;
+        }
+        let endorsement_delay = self.timer.endorsement_delay.get();
+        let endorsement_deadline = self.timer.last_endorsement_sent + endorsement_delay;
+        endorsement_deadline.min(skip_deadline)
     }
 
     fn create_approval(
@@ -658,7 +686,7 @@ impl Doomslug {
     }
 
     /// Records an approval message, and return whether the block has passed the threshold / ready
-    /// to be produced without waiting any further. See the comment for `DoomslugApprovalTracker::process_approval`
+    /// to be produced without waiting any further. See the comment for `DoomslugApprovalsTracker::process_approval`
     /// for details
     #[must_use]
     fn on_approval_message_internal(
@@ -773,12 +801,14 @@ impl Doomslug {
             return true;
         }
 
-        let delay =
-            self.timer.get_delay(self.timer.height.saturating_sub(self.largest_final_height.get()))
-                * *self.timer.chunk_wait_mult.numer()
-                / *self.timer.chunk_wait_mult.denom();
+        let chunk_wait_mult = self.timer.chunk_wait_mult.get();
 
-        let ready = now > when + delay;
+        let chunk_wait_delay =
+            self.timer.get_delay(self.timer.height.saturating_sub(self.largest_final_height.get()))
+                * *chunk_wait_mult.numer()
+                / *chunk_wait_mult.denom();
+
+        let ready = now > when + chunk_wait_delay;
         span.record("need_to_wait", !ready);
         if verbose {
             if ready {
@@ -788,7 +818,7 @@ impl Doomslug {
                 );
             } else {
                 tracing::info!(
-                    target: "doomslug", target_height, need_to_wait_for = ?(when + delay - now),
+                    target: "doomslug", target_height, need_to_wait_for = ?(when + chunk_wait_delay - now),
                     ?enough_approvals_for, "not ready to produce block, need to wait"
                 );
             }
@@ -804,6 +834,7 @@ mod tests {
         DoomslugApprovalsTrackersAtHeight, DoomslugBlockProductionReadiness, DoomslugThresholdMode,
     };
     use near_async::time::{Duration, FakeClock, Utc};
+    use near_chain_configs::MutableConfigValue;
     use near_crypto::{KeyType, SecretKey};
     use near_primitives::block::{Approval, ApprovalInner};
     use near_primitives::hash::hash;
@@ -820,11 +851,10 @@ mod tests {
         let mut ds = Doomslug::new(
             clock.clock(),
             0,
-            Duration::milliseconds(400),
-            Duration::milliseconds(1000),
-            Duration::milliseconds(100),
-            Duration::milliseconds(3000),
-            Rational32::new(1, 3),
+            MutableConfigValue::new(Duration::milliseconds(400), "endorsement_delay"),
+            MutableConfigValue::new(Duration::milliseconds(1000), "min_delay"),
+            MutableConfigValue::new(Duration::milliseconds(3000), "max_delay"),
+            MutableConfigValue::new(Rational32::new(1, 3), "chunk_wait_mult"),
             DoomslugThresholdMode::TwoThirds,
         );
 
@@ -840,7 +870,7 @@ mod tests {
         // Same tip => no approval
         assert_eq!(ds.process_timer(&signer), vec![]);
 
-        // The block was `ds_final` and therefore started the timer. Try checking before one second expires
+        // The block was doomslug-final and therefore started the timer. Try checking before one second expires
         clock.advance(Duration::milliseconds(599));
         assert_eq!(ds.process_timer(&signer), vec![]);
 
@@ -954,6 +984,38 @@ mod tests {
     }
 
     #[test]
+    fn test_get_delay_reacts_to_config_updates() {
+        let clock = FakeClock::new(Utc::UNIX_EPOCH);
+        let min_delay = MutableConfigValue::new(Duration::milliseconds(1000), "min_delay");
+        let max_delay = MutableConfigValue::new(Duration::milliseconds(3000), "max_delay");
+        let ds = Doomslug::new(
+            clock.clock(),
+            0,
+            MutableConfigValue::new(Duration::milliseconds(400), "endorsement_delay"),
+            min_delay.clone(),
+            max_delay.clone(),
+            MutableConfigValue::new(Rational32::new(1, 3), "chunk_wait_mult"),
+            DoomslugThresholdMode::TwoThirds,
+        );
+
+        // delay_step = min_delay / 10 = 100ms.
+        // n = 5: 1000 + 100 * (5 - 2) = 1300ms.
+        assert_eq!(ds.timer.get_delay(5), Duration::milliseconds(1300));
+        // Large n saturates at max_delay.
+        assert_eq!(ds.timer.get_delay(50), Duration::milliseconds(3000));
+
+        // Update both values while the `Doomslug` is alive.
+        assert!(min_delay.update(Duration::milliseconds(2000)));
+        assert!(max_delay.update(Duration::milliseconds(5000)));
+
+        // delay_step is now 2000 / 10 = 200ms.
+        // n = 5: 2000 + 200 * (5 - 2) = 2600ms.
+        assert_eq!(ds.timer.get_delay(5), Duration::milliseconds(2600));
+        // The cap now follows the updated max_delay.
+        assert_eq!(ds.timer.get_delay(50), Duration::milliseconds(5000));
+    }
+
+    #[test]
     fn test_doomslug_approvals() {
         let accounts: Vec<(&str, Balance, Balance)> = vec![
             ("test1", Balance::from_yoctonear(2), Balance::ZERO),
@@ -979,11 +1041,10 @@ mod tests {
         let mut ds = Doomslug::new(
             clock.clock(),
             0,
-            Duration::milliseconds(400),
-            Duration::milliseconds(1000),
-            Duration::milliseconds(100),
-            Duration::milliseconds(3000),
-            Rational32::new(1, 3),
+            MutableConfigValue::new(Duration::milliseconds(400), "min_block_production_delay"),
+            MutableConfigValue::new(Duration::milliseconds(1000), "max_block_production_delay"),
+            MutableConfigValue::new(Duration::milliseconds(3000), "max_block_wait_delay"),
+            MutableConfigValue::new(Rational32::new(1, 3), "chunk_wait_mult"),
             DoomslugThresholdMode::TwoThirds,
         );
 
