@@ -135,11 +135,11 @@ impl SyncHandler {
                 if header_head.height >= min_header_height {
                     if let Some(sync_hash) = chain.find_sync_hash()? {
                         if chain.is_sync_block_certified_by_final_block(&sync_hash)? {
-                            tracing::debug!(target: "sync", ?sync_hash, "sync: transition to state sync");
+                            tracing::info!(target: "sync", ?sync_hash, "sync: transition to state sync");
                             self.sync_status
                                 .update(SyncStatus::StateSync(StateSyncStatus::new(sync_hash)));
                         } else {
-                            tracing::debug!(target: "sync", ?sync_hash, "sync: waiting for the sync block to be certified");
+                            tracing::trace!(target: "sync", ?sync_hash, "sync: waiting for the sync block to be certified");
                         }
                     }
                 }
@@ -156,7 +156,7 @@ impl SyncHandler {
                     StateSyncResult::NeedBlocks(blocks) => {
                         // NeedBlocks requests are forwarded to the caller so the client can fetch
                         // the blocks required by state sync.
-                        tracing::debug!(target: "sync", num_blocks = blocks.len(), "waiting for sync blocks");
+                        tracing::trace!(target: "sync", num_blocks = blocks.len(), "waiting for sync blocks");
                         return Ok(Some(SyncHandlerRequest::NeedRequestBlocks(blocks)));
                     }
                     StateSyncResult::InProgress => {}

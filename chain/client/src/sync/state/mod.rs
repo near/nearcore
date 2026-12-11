@@ -204,7 +204,7 @@ impl StateSync {
 
         let timeout = self.block_request_timeout;
         if (now - *last_time) >= timeout {
-            tracing::error!(target: "sync", ?block_hash, ?timeout, "state sync: block request timed out");
+            tracing::debug!(target: "sync", ?block_hash, ?timeout, "state sync: block request timed out");
             (true, false)
         } else {
             (false, false)
@@ -345,8 +345,8 @@ impl StateSync {
     ) -> Result<StateSyncShardResult, near_chain::Error> {
         let sync_hash = sync_status.sync_hash;
         let _span =
-            tracing::debug_span!(target: "sync", "run_sync", sync_type = "StateSync").entered();
-        tracing::debug!(target: "sync", %sync_hash, ?tracking_shards, "syncing state");
+            tracing::trace_span!(target: "sync", "run_sync", sync_type = "StateSync").entered();
+        tracing::trace!(target: "sync", %sync_hash, ?tracking_shards, "syncing state");
 
         let mut all_done = true;
         for shard_id in tracking_shards {

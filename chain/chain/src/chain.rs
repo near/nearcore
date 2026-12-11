@@ -1674,7 +1674,7 @@ impl Chain {
 
         let new_tail = tail_block.header().height();
         let new_chunk_tail = tail_block.chunks().min_height_included().unwrap();
-        tracing::debug!(target: "sync", ?new_tail, ?new_chunk_tail, "adjusting tail for sync blocks");
+        tracing::trace!(target: "sync", ?new_tail, ?new_chunk_tail, "adjusting tail for sync blocks");
 
         // The sync block is processed next. It starts from its parent's uncertified chunks and
         // credits its parent's endorsements against its grandparent's, and this node processed

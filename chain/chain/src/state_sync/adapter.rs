@@ -359,7 +359,7 @@ impl ChainStateSyncAdapter {
         part_idx: StatePartIndex,
         sync_hash: CryptoHash,
     ) -> Result<StatePart, Error> {
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "sync",
             "get_state_response_part",
             %shard_id,
