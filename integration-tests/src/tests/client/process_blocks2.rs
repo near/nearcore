@@ -218,12 +218,6 @@ impl BadCongestionInfoMode {
 }
 
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(mode: BadCongestionInfoMode) {
-    // Congestion info isn't part of chunks with spice so it doesn't make sense to test when
-    // congestion info is bad in chunks.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        return;
-    }
-
     let accounts = TestEnvBuilder::make_accounts(1);
     let genesis = Genesis::test_sharded_new_version(accounts, 1, 4);
     let mut env = TestEnv::builder_from_genesis(&genesis).build();
@@ -285,6 +279,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(mode: BadConges
 }
 
 #[test]
+// spice-ignore-ok: spice chunk headers carry no congestion info; it is part of the certified
+// execution result instead.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_receipt_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
         BadCongestionInfoMode::CorruptReceiptBytes,
@@ -292,6 +289,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_receipt_bytes() {
 }
 
 #[test]
+// spice-ignore-ok: spice chunk headers carry no congestion info; it is part of the certified
+// execution result instead.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_delayed_receipts_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
         BadCongestionInfoMode::CorruptDelayedReceiptsBytes,
@@ -299,6 +299,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_delayed_rece
 }
 
 #[test]
+// spice-ignore-ok: spice chunk headers carry no congestion info; it is part of the certified
+// execution result instead.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_buffered_receipts_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
         BadCongestionInfoMode::CorruptBufferedReceiptsBytes,
@@ -306,6 +309,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_buffered_rec
 }
 
 #[test]
+// spice-ignore-ok: spice chunk headers carry no congestion info; it is part of the certified
+// execution result instead.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_allowed_shard() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
         BadCongestionInfoMode::CorruptAllowedShard,
@@ -313,6 +319,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_allowed_shar
 }
 
 #[test]
+// spice-ignore-ok: spice chunk headers carry no congestion info; it is part of the certified
+// execution result instead.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_none() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(BadCongestionInfoMode::None);
 }

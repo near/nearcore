@@ -1645,6 +1645,9 @@ fn test_block_height_processed_orphan() {
 
 #[test]
 #[cfg(feature = "test_features")]
+// spice-ignore-ok: spice chunk headers carry no chunk extra fields; spice certifies execution
+// results instead.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_validate_chunk_extra() {
     use near_chain::ChainStore;
     use near_chain::validate::validate_chunk_with_chunk_extra;
@@ -1654,11 +1657,6 @@ fn test_validate_chunk_extra() {
     use near_primitives::transaction::DeployContractAction;
     use near_primitives::version::ProtocolFeature;
 
-    // With spice there is no need to test validate_chunk_with_chunk_extra since chunks no longer
-    // contain data from chunk extra.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        return;
-    }
     let epoch_length = 5;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     genesis.config.epoch_length = epoch_length;
