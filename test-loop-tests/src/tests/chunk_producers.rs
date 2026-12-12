@@ -155,7 +155,7 @@ mod cold_storage_tests {
     #[test]
     #[cfg_attr(
         feature = "protocol_feature_spice",
-        ignore = "TODO(spice-test, spice-resharding): Resharding under spice is not supported yet: the child shards never get a ChunkExtra, so execution stalls at the boundary and the cold copy stops there (\"TrieChanges for <parent shard> not present in hot store\")."
+        ignore = "TODO(spice-test, spice-resharding): Resharding under spice is not supported yet: the child shards never get a ChunkExtra, so execution stalls at the boundary and the cold copy stops there (`TrieChanges for <parent shard> not present in hot store`)."
     )]
     fn test_chunk_producers_copied_to_cold_store() {
         init_test_logger();

@@ -397,7 +397,7 @@ impl GlobalContractsReshardingTestEnv {
 #[test]
 #[cfg_attr(
     feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test, spice-resharding): Spice + resharding triggers a refcount bug in GC (testdb \"Inserting value with non-positive refcount\"). Re-enable once that is resolved."
+    ignore = "TODO(spice-test, spice-resharding): Spice + resharding triggers a refcount bug in GC (testdb `Inserting value with non-positive refcount`). Re-enable once that is resolved."
 )]
 fn test_global_distribution_receipt_has_receipt_to_tx() {
     init_test_logger();
