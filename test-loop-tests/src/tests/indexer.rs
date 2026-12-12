@@ -26,7 +26,6 @@ use near_primitives::types::{AccountId, Balance, BlockHeight, Finality, NumBlock
 use near_primitives::utils::{
     create_ecc_outcome_id, get_block_shard_id, get_outcome_id_block_hash,
 };
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
     AccountContractView, ActionView, ExecutionStatusView, ReceiptEnumView, ReceiptView,
     StateChangeCauseView, StateChangeValueView, TransactionEnvelopeView,
@@ -713,10 +712,6 @@ fn receive_indexer_message(
         |client| client.experimental_indexer_block(message.block.header.hash),
         Duration::seconds(5),
     );
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        assert_eq!(response.unwrap_err().data.as_ref().unwrap()["name"], "UNSUPPORTED");
-        return message;
-    }
     let response = response.unwrap();
     let direct: StreamerMessage = from_value(to_value(&response).unwrap()).unwrap();
     assert_eq!(to_value(&direct).unwrap(), to_value(&message).unwrap());
@@ -792,11 +787,10 @@ fn test_indexer_rpc_state_changes_and_retained_history() {
 }
 
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_rejects_missing_execution_indexes() {
     for column in [DBCol::OutcomeIds, DBCol::ProcessedReceiptIds] {
         let mut env = setup();
-        let block_hash = env.validator().head().last_block_hash;
+        let block_hash = env.validator().last_executed().last_block_hash;
         let key = get_block_shard_id(&block_hash, 0.into());
         let store = env.validator().store();
         assert!(store.exists(column, &key));
@@ -815,7 +809,6 @@ fn test_indexer_rpc_rejects_missing_execution_indexes() {
 }
 
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_rejects_missing_outcome_or_receipt() {
     for drop_outcome in [true, false] {
         let mut env = setup();
@@ -893,10 +886,9 @@ fn test_indexer_rpc_requires_execution_data() {
 }
 
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_rejects_concurrent_assembly() {
     let mut env = setup();
-    let block_hash = env.validator().head().last_block_hash;
+    let block_hash = env.validator().last_executed().last_block_hash;
     let (first, second) = env
         .node_runner(0)
         .run_with_jsonrpc_client(
