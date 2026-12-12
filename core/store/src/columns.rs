@@ -411,6 +411,12 @@ pub enum DBCol {
     /// - *Content type*: [near_primitives::sharding::EncodedShardChunk]
     #[cfg(feature = "protocol_feature_spice")]
     SpiceInvalidChunks,
+    /// For spice, the ids of the incoming receipts of a chunk. The executor saved their bodies
+    /// in [`DBCol::Receipts`]; garbage collection reads this row to remove them.
+    /// - *Rows*: (BlockHash || ShardId)
+    /// - *Content type*: `Vec<CryptoHash>`
+    #[cfg(feature = "protocol_feature_spice")]
+    SpiceIncomingReceiptIds,
     /// Pre-computed chunk producer for the chunk anchored at the given block (its
     /// grandparent), sampled at height `anchor.height+2` in the anchor's own epoch.
     /// The column family exists on every build, but rows are only populated (during
@@ -629,6 +635,8 @@ impl DBCol {
             | DBCol::ChunkCertifyingBlock => false,
             #[cfg(feature = "protocol_feature_spice")]
             | DBCol::SpiceInvalidChunks => true,
+            #[cfg(feature = "protocol_feature_spice")]
+            DBCol::SpiceIncomingReceiptIds => false,
             // TODO
             DBCol::ChallengedBlocks => false,
             DBCol::Misc => false,
@@ -748,6 +756,7 @@ impl DBCol {
             | DBCol::SpiceEndorsementStats
             | DBCol::UncertifiedChunks
             | DBCol::SpiceInvalidChunks
+            | DBCol::SpiceIncomingReceiptIds
             | DBCol::UncertifiedExecutionResults
             | DBCol::Witnesses => GcPolicy::Delete,
 
@@ -903,9 +912,18 @@ impl DBCol {
             DBCol::ChunkCertifyingBlock => &[DBKeyType::BlockHash, DBKeyType::ShardId],
             #[cfg(feature = "protocol_feature_spice")]
             DBCol::SpiceInvalidChunks => &[DBKeyType::BlockHeight, DBKeyType::ChunkHash],
+            #[cfg(feature = "protocol_feature_spice")]
+            DBCol::SpiceIncomingReceiptIds => &[DBKeyType::BlockHash, DBKeyType::ShardId],
             DBCol::ChunkProducers => &[DBKeyType::BlockHash, DBKeyType::ShardId],
             DBCol::AggregatedEpochStats => &[DBKeyType::BlockHash],
         }
+    }
+
+    pub fn spice_incoming_receipt_ids() -> DBCol {
+        #[cfg(feature = "protocol_feature_spice")]
+        return DBCol::SpiceIncomingReceiptIds;
+        #[cfg(not(feature = "protocol_feature_spice"))]
+        panic!("Expected protocol_feature_spice to be enabled")
     }
 
     pub fn spice_invalid_chunks() -> DBCol {

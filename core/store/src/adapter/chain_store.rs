@@ -282,6 +282,17 @@ impl ChainStoreAdapter {
         )
     }
 
+    /// For spice, the ids of the incoming receipts of the chunk of `shard_id` in `block_hash`,
+    /// or `None` if the row does not exist.
+    pub fn get_spice_incoming_receipt_ids(
+        &self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+    ) -> Option<Vec<CryptoHash>> {
+        self.store
+            .get_ser(DBCol::spice_incoming_receipt_ids(), &get_block_shard_id(block_hash, shard_id))
+    }
+
     pub fn get_processed_receipt_ids(
         &self,
         block_hash: &CryptoHash,
@@ -654,6 +665,31 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
             DBCol::ProcessedReceiptIds,
             &get_block_shard_id(block_hash, shard_id),
             &metadata,
+        );
+        for receipt in receipts {
+            let bytes = borsh::to_vec(receipt).expect("borsh cannot fail");
+            self.store_update.increment_refcount(
+                DBCol::Receipts,
+                receipt.get_hash().as_ref(),
+                &bytes,
+            );
+        }
+    }
+
+    /// For spice, writes the ids of the incoming receipts of the chunk and increments the
+    /// refcount of each one's body in `DBCol::Receipts`.
+    pub fn set_spice_incoming_receipts(
+        &mut self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+        receipts: &[Receipt],
+    ) {
+        let receipt_ids: Vec<CryptoHash> =
+            receipts.iter().map(|receipt| *receipt.receipt_id()).collect();
+        self.store_update.set_ser(
+            DBCol::spice_incoming_receipt_ids(),
+            &get_block_shard_id(block_hash, shard_id),
+            &receipt_ids,
         );
         for receipt in receipts {
             let bytes = borsh::to_vec(receipt).expect("borsh cannot fail");

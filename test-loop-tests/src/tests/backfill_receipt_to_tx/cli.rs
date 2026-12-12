@@ -23,7 +23,6 @@ use near_store::test_utils::create_test_store;
 /// 3. Run the backfill function.
 /// 4. Verify that the backfilled entries match the originals.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_backfill_matches_normal_processing() {
     init_test_logger();
 
@@ -74,13 +73,13 @@ fn test_backfill_matches_normal_processing() {
     // Run the backfill.
     let chain_store = env.validator().client().chain.chain_store();
     let genesis_height = chain_store.get_genesis_height();
-    let head_height = env.validator().head().height;
+    let last_executed_height = env.validator().last_executed().height;
 
     let stats = backfill_receipt_to_tx(
         chain_store,
         &shared_storage(&store),
         genesis_height,
-        head_height,
+        last_executed_height,
         &default_options(),
         None,
     )

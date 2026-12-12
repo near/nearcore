@@ -331,6 +331,23 @@ pub(crate) fn processed_receipt_ids_exist_in_receipts(
     Ok(())
 }
 
+#[cfg(feature = "protocol_feature_spice")]
+pub(crate) fn spice_incoming_receipt_ids_exist_in_receipts(
+    sv: &mut StoreValidator,
+    _key: &(CryptoHash, ShardId),
+    receipt_ids: &[CryptoHash],
+) -> Result<(), StoreValidatorError> {
+    for receipt_id in receipt_ids {
+        unwrap_or_err_db!(
+            sv.store.get_ser::<Receipt>(DBCol::Receipts, receipt_id.as_bytes()),
+            "SpiceIncomingReceiptIds references {:?} but it doesn't exist in Receipts column",
+            receipt_id
+        );
+        *sv.inner.receipt_refcount.entry(*receipt_id).or_insert(0) += 1;
+    }
+    Ok(())
+}
+
 pub(crate) fn header_hash_indexed_by_height(
     sv: &mut StoreValidator,
     _hash: &CryptoHash,

@@ -55,6 +55,7 @@ pub struct NewChunkData {
     /// Read from `DBCol::IncomingReceipts`. `None` when no new chunk in
     /// the block produces a receipt targeting this shard.
     incoming_receipts: Option<Vec<ReceiptProof>>,
+    // TODO(spice): also upload the bodies that `DBCol::SpiceIncomingReceiptIds` names.
     /// Read from `DBCol::OutgoingReceipts`.
     outgoing_receipts: Vec<Receipt>,
     /// Read from `DBCol::ChunkExtra`.

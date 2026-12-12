@@ -900,6 +900,7 @@ impl<'a> ChainStoreUpdate<'a> {
             let block_shard_id = get_block_shard_id(&block_hash, shard_id);
             self.gc_outgoing_receipts(&block_hash, shard_id);
             self.gc_processed_receipt_ids(&block_hash, shard_id);
+            self.gc_spice_incoming_receipts(&block_hash, shard_id);
             self.gc_col(DBCol::IncomingReceipts, &block_shard_id);
             self.gc_col(DBCol::ChunkApplyStats, &block_shard_id);
 
@@ -1156,6 +1157,7 @@ impl<'a> ChainStoreUpdate<'a> {
             // delete Receipts
             self.gc_outgoing_receipts(&block_hash, shard_id);
             self.gc_processed_receipt_ids(&block_hash, shard_id);
+            self.gc_spice_incoming_receipts(&block_hash, shard_id);
             self.gc_col(DBCol::IncomingReceipts, &block_shard_id);
 
             self.gc_col(DBCol::StateTransitionData, &block_shard_id);
@@ -1310,6 +1312,22 @@ impl<'a> ChainStoreUpdate<'a> {
         let key = get_block_shard_id(block_hash, shard_id);
         store_update.delete(DBCol::OutgoingReceipts, &key);
         self.merge(store_update);
+    }
+
+    /// Removes the bodies of the incoming receipts a spice chunk saved, then their ids.
+    fn gc_spice_incoming_receipts(&mut self, block_hash: &CryptoHash, shard_id: ShardId) {
+        if !cfg!(feature = "protocol_feature_spice") {
+            return;
+        }
+        let Some(receipt_ids) =
+            self.store().chain_store().get_spice_incoming_receipt_ids(block_hash, shard_id)
+        else {
+            return;
+        };
+        for receipt_id in &receipt_ids {
+            self.gc_col(DBCol::Receipts, receipt_id.as_bytes());
+        }
+        self.gc_col(DBCol::spice_incoming_receipt_ids(), &get_block_shard_id(block_hash, shard_id));
     }
 
     fn gc_processed_receipt_ids(&mut self, block_hash: &CryptoHash, shard_id: ShardId) {
