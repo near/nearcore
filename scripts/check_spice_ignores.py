@@ -99,6 +99,9 @@ def enables_under_spice(predicate: str, negated: bool = False) -> bool:
 def spice_ignores(text: str) -> typing.Iterator[int]:
     """Yields the offset of each `cfg_attr` that ignores a test under spice."""
     for match in re.finditer(r"#\[cfg_attr\(", text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        if text[line_start:match.start()].lstrip().startswith("//"):
+            continue
         depth, end = 1, match.end()
         while depth and end < len(text):
             depth += {"(": 1, ")": -1}.get(text[end], 0)
@@ -137,6 +140,19 @@ def test_module_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def attribute_lines(text: str) -> set[int]:
+    """The 0-based line numbers that belong to an `#[...]` attribute, also over many lines."""
+    lines = set()
+    for match in re.finditer(r"#\[", text):
+        depth, end = 1, match.end()
+        while depth and end < len(text):
+            depth += {"[": 1, "]": -1}.get(text[end], 0)
+            end += 1
+        first = text.count("\n", 0, match.start())
+        lines.update(range(first, text.count("\n", 0, end) + 1))
+    return lines
+
+
 def rust_violations() -> list[str]:
     files = subprocess.run(["git", "ls-files", "*.rs"],
                            check=True,
@@ -146,6 +162,7 @@ def rust_violations() -> list[str]:
     for path in files:
         text = pathlib.Path(path).read_text()
         lines = text.splitlines()
+        in_attribute = attribute_lines(text)
         for offset in spice_ignores(text):
             idx = text.count("\n", 0, offset)
             # The attributes and `//` comments directly above the ignore.
@@ -155,7 +172,7 @@ def rust_violations() -> list[str]:
                 line = lines[k].strip()
                 is_comment = line.startswith("//") and not line.startswith(
                     ("///", "//!"))
-                if not (line.startswith("#[") or is_comment):
+                if not (k in in_attribute or is_comment):
                     break
                 above.append(line)
                 k -= 1
@@ -224,12 +241,24 @@ def nayduck_violations() -> list[str]:
 
 RUN_LINE = re.compile(r"^#?\s*(?:pytest|expensive|mocknet)\s")
 
+# Features a run line and its spice version may differ in.
+SPICE_RUN_FEATURES = {"nightly", "protocol_feature_spice"}
 
-def pytest_command(line: str) -> str:
-    """The run line without its comment mark and `--features`, to pair it with its spice version."""
+
+def pytest_command(line: str) -> tuple[str, frozenset[str]]:
+    """The key that pairs a run line with its spice version.
+
+    The command without its comment mark and `--features`, and its features other
+    than `nightly` and `protocol_feature_spice`. A `--features sandbox` line pairs
+    only with a spice version that also enables `sandbox`.
+    """
     text = line.strip().lstrip("#").strip()
-    text = re.sub(r"\s+--features\s+\S+", "", text)
-    return re.sub(r"\s+", " ", text)
+    features = set()
+    for match in re.finditer(r"\s--features(?:\s+|=)(\S+)", text):
+        features.update(
+            feature for feature in match.group(1).split(",") if feature)
+    text = re.sub(r"\s--features(?:\s+|=)\S+", "", text)
+    return re.sub(r"\s+", " ", text), frozenset(features - SPICE_RUN_FEATURES)
 
 
 def missing_spice_version_violations() -> list[str]:
