@@ -633,13 +633,8 @@ pub async fn start_with_config_and_synchronization_impl(
         Arc::new(WitnessCreationThreadPool::new()),
     ));
 
+    let resharding_adapter = LateBoundSender::new();
     let resharding_handle = ReshardingHandle::new();
-    let resharding_sender = actor_system.spawn_tokio_actor(ReshardingActor::new(
-        epoch_manager.clone(),
-        runtime.clone(),
-        resharding_handle.clone(),
-        config.client_config.resharding_config.clone(),
-    ));
 
     let state_sync_spawner: Arc<dyn FutureSpawner> =
         actor_system.new_multi_threaded_future_spawner("state sync").into();
@@ -686,10 +681,21 @@ pub async fn start_with_config_and_synchronization_impl(
         partial_witness_actor.clone().into_multi_sender(),
         true,
         None,
-        resharding_sender.into_multi_sender(),
+        resharding_adapter.as_multi_sender(),
         block_notification_watch_sender,
         spice_client_config,
     );
+
+    // Spawn after start_client so that Chain::new and chain.init_flat_storage()
+    // have initialized flat storage (including parent shards pending resharding)
+    // before ReshardingActor::start_actor resumes any interrupted resharding.
+    let resharding_sender = actor_system.spawn_tokio_actor(ReshardingActor::new(
+        epoch_manager.clone(),
+        runtime.clone(),
+        resharding_handle.clone(),
+        config.client_config.resharding_config.clone(),
+    ));
+    resharding_adapter.bind(resharding_sender);
 
     let head = storage.get_hot_store().chain_store().head()?;
     let epoch_info = epoch_manager.get_epoch_info(&head.epoch_id)?;
