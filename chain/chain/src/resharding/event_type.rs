@@ -193,8 +193,8 @@ impl ReshardingEventType {
         })
     }
 
-    /// Returns true if `final_head` has reached or passed `params.resharding_block.height`
-    /// and the canonical block at that height is not `params.resharding_block.hash`.
+    /// Returns true if `params.resharding_block` is behind chain `tail` (e.g. after state sync)
+    /// or `final_head` has reached/passed its height on a different canonical block.
     pub fn is_finalized_out(
         chain_store: &ChainStoreAdapter,
         params: &ReshardingSplitShardParams,
@@ -202,6 +202,9 @@ impl ReshardingEventType {
         let Ok(final_head) = chain_store.final_head() else {
             return false;
         };
+        if params.resharding_block.height < chain_store.tail() {
+            return true;
+        }
         params.resharding_block.height <= final_head.height
             && chain_store.get_block_hash_by_height(params.resharding_block.height).ok()
                 != Some(params.resharding_block.hash)
@@ -310,6 +313,7 @@ impl ReshardingEventType {
             .into_iter()
             .filter(|params| {
                 Self::is_split_active(store, params)
+                    && !Self::is_finalized_out(chain_store, params)
                     && expected_height.is_none_or(|height| params.resharding_block.height == height)
             })
             .collect();

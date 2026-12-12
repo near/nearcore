@@ -70,11 +70,13 @@ pub(crate) fn load_memtries_on_chain_startup(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let children_to_recreate: Vec<ShardUId> = tracked_shards
-            .iter()
-            .copied()
+        let children_to_recreate: Vec<ShardUId> = tip_shard_layout
+            .shard_uids()
             .filter(|shard_uid| {
-                tries.should_load_memtrie(shard_uid)
+                shard_tracker.cares_about_shard_this_or_next_epoch(
+                    &tip.prev_block_hash,
+                    shard_uid.shard_id(),
+                ) && tries.should_load_memtrie(shard_uid)
                     && child_shards.contains(shard_uid)
                     && matches!(
                         flat_store.get_flat_storage_status(*shard_uid),
