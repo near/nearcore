@@ -789,6 +789,7 @@ fn test_universal_state_init_from_contract_rejects_invalid() {
 /// it held as many entries and keys as its length allows, not for what it decodes to. A payload
 /// of repeated entries decodes to one entry, so counting what decodes would let it through for
 /// the byte fee alone.
+// spice-ignore-ok: the test runs at a protocol version before spice.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 #[test]
 fn test_universal_state_init_non_canonical_from_contract_is_charged_for_its_length() {
