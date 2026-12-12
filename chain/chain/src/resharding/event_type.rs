@@ -199,12 +199,12 @@ impl ReshardingEventType {
         chain_store: &ChainStoreAdapter,
         params: &ReshardingSplitShardParams,
     ) -> bool {
-        let Ok(final_head) = chain_store.final_head() else {
-            return false;
-        };
         if params.resharding_block.height < chain_store.tail() {
             return true;
         }
+        let Ok(final_head) = chain_store.final_head() else {
+            return false;
+        };
         params.resharding_block.height <= final_head.height
             && chain_store.get_block_hash_by_height(params.resharding_block.height).ok()
                 != Some(params.resharding_block.hash)
@@ -447,5 +447,204 @@ mod tests {
             Some(shards_split_map),
         );
         assert!(ReshardingEventType::from_shard_layout(&layout, block).is_err());
+    }
+
+    #[test]
+    fn scheduled_events_prune_finalized_out_and_tail_behind() {
+        use near_primitives::utils::index_to_bytes;
+        use near_store::db::{FINAL_HEAD_KEY, TAIL_KEY};
+        use near_store::flat::FlatStorageReadyStatus;
+        use near_store::test_utils::create_test_store;
+
+        let store = create_test_store();
+        let chain_store = store.chain_store();
+
+        let base_layout = ShardLayout::single_shard();
+        let parent_shard = ShardUId::single_shard();
+        let boundary = account!("mm");
+        let child_layout = ShardLayout::derive_shard_layout(&base_layout, boundary.clone());
+        let children = child_layout.get_children_shards_uids(parent_shard.shard_id()).unwrap();
+
+        let canonical_hash_10 = CryptoHash::hash_bytes(&[10]);
+        let stale_fork_block = BlockInfo {
+            hash: CryptoHash::hash_bytes(&[99]),
+            height: 10,
+            prev_hash: CryptoHash::hash_bytes(&[9]),
+        };
+        let future_block = BlockInfo {
+            hash: CryptoHash::hash_bytes(&[15]),
+            height: 15,
+            prev_hash: CryptoHash::hash_bytes(&[14]),
+        };
+        let make_event = |resharding_block| ReshardingSplitShardParams {
+            parent_shard,
+            left_child_shard: children[0],
+            right_child_shard: children[1],
+            boundary_account: boundary.clone(),
+            resharding_block,
+        };
+        let stale_fork = make_event(stale_fork_block);
+        let canonical_pending = make_event(future_block);
+
+        let mut store_update = store.store_update();
+        store_update.flat_store_update().set_flat_storage_status(
+            parent_shard,
+            FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head: stale_fork_block }),
+        );
+        store_update.trie_store_update().set_shard_uid_mapping(children[0], parent_shard);
+        store_update.set_ser(DBCol::BlockMisc, TAIL_KEY, &1u64);
+        store_update.set_ser(
+            DBCol::BlockMisc,
+            FINAL_HEAD_KEY,
+            &Tip {
+                height: 9,
+                last_block_hash: CryptoHash::hash_bytes(&[9]),
+                prev_block_hash: CryptoHash::hash_bytes(&[8]),
+                epoch_id: EpochId::default(),
+                next_epoch_id: EpochId::default(),
+            },
+        );
+        ReshardingEventType::save_scheduled_split_event(&store, &mut store_update, &stale_fork);
+        store_update.commit();
+
+        let mut store_update = store.store_update();
+        ReshardingEventType::save_scheduled_split_event(
+            &store,
+            &mut store_update,
+            &canonical_pending,
+        );
+        store_update.commit();
+        assert_eq!(
+            ReshardingEventType::load_scheduled_split_events_for_parent(&store, parent_shard),
+            vec![stale_fork.clone(), canonical_pending.clone()]
+        );
+
+        let mut store_update = store.store_update();
+        store_update.set_ser(
+            DBCol::BlockMisc,
+            FINAL_HEAD_KEY,
+            &Tip {
+                height: 10,
+                last_block_hash: canonical_hash_10,
+                prev_block_hash: CryptoHash::hash_bytes(&[9]),
+                epoch_id: EpochId::default(),
+                next_epoch_id: EpochId::default(),
+            },
+        );
+        store_update.set_ser(DBCol::BlockHeight, &index_to_bytes(10), &canonical_hash_10);
+        store_update.commit();
+
+        let mut store_update = store.store_update();
+        ReshardingEventType::prune_scheduled_split_events_for_parent(
+            &store,
+            &chain_store,
+            &mut store_update,
+            parent_shard,
+        );
+        store_update.commit();
+
+        assert!(ReshardingEventType::is_finalized_out(&chain_store, &stale_fork));
+        assert!(!ReshardingEventType::is_finalized_out(&chain_store, &canonical_pending));
+        assert_eq!(
+            ReshardingEventType::load_scheduled_split_events_for_parent(&store, parent_shard),
+            vec![canonical_pending.clone()]
+        );
+
+        // Simulate state sync resetting FINAL_HEAD to genesis while advancing TAIL past height 15.
+        let mut store_update = store.store_update();
+        store_update.set_ser(DBCol::BlockMisc, TAIL_KEY, &20u64);
+        store_update.set_ser(
+            DBCol::BlockMisc,
+            FINAL_HEAD_KEY,
+            &Tip {
+                height: 0,
+                last_block_hash: CryptoHash::default(),
+                prev_block_hash: CryptoHash::default(),
+                epoch_id: EpochId::default(),
+                next_epoch_id: EpochId::default(),
+            },
+        );
+        store_update.commit();
+
+        assert!(ReshardingEventType::is_finalized_out(&chain_store, &canonical_pending));
+        let mut store_update = store.store_update();
+        ReshardingEventType::prune_scheduled_split_events_for_parent(
+            &store,
+            &chain_store,
+            &mut store_update,
+            parent_shard,
+        );
+        store_update.commit();
+        assert!(
+            ReshardingEventType::load_scheduled_split_events_for_parent(&store, parent_shard)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn find_legacy_splitting_parents_via_uid_mapping() {
+        use near_async::time::Clock;
+        use near_chain_configs::Genesis;
+        use near_epoch_manager::EpochManager;
+        use near_store::flat::ParentSplitParameters;
+        use near_store::test_utils::create_test_store;
+
+        let store = create_test_store();
+        let base_layout = ShardLayout::single_shard();
+        let genesis =
+            Genesis::from_accounts(Clock::real(), vec![account!("aa")], 1, base_layout.clone());
+        let epoch_manager = EpochManager::new_arc_handle(store.clone(), &genesis.config, None);
+
+        let parent_shard = ShardUId::single_shard();
+        let boundary = account!("mm");
+        let new_layout = ShardLayout::derive_shard_layout(&base_layout, boundary.clone());
+        let children = new_layout.get_children_shards_uids(parent_shard.shard_id()).unwrap();
+        let resharding_block = BlockInfo {
+            hash: CryptoHash::hash_bytes(&[42]),
+            height: 42,
+            prev_hash: CryptoHash::hash_bytes(&[41]),
+        };
+
+        let mut store_update = store.store_update();
+        store_update.flat_store_update().set_flat_storage_status(
+            parent_shard,
+            FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(
+                ParentSplitParameters {
+                    left_child_shard: children[0],
+                    right_child_shard: children[1],
+                    shard_layout: new_layout,
+                    resharding_blocks: vec![resharding_block],
+                    flat_head: resharding_block,
+                },
+            )),
+        );
+        store_update.trie_store_update().set_shard_uid_mapping(children[0], parent_shard);
+        store_update.commit();
+
+        let tip = Tip {
+            height: 50,
+            last_block_hash: CryptoHash::hash_bytes(&[50]),
+            prev_block_hash: CryptoHash::hash_bytes(&[49]),
+            epoch_id: EpochId::default(),
+            next_epoch_id: EpochId::default(),
+        };
+        let found = ReshardingEventType::find_legacy_splitting_parents(
+            epoch_manager.as_ref(),
+            &store,
+            &tip,
+        );
+        assert_eq!(
+            found,
+            vec![(
+                parent_shard,
+                Some(ReshardingSplitShardParams {
+                    parent_shard,
+                    left_child_shard: children[0],
+                    right_child_shard: children[1],
+                    boundary_account: boundary,
+                    resharding_block,
+                })
+            )]
+        );
     }
 }
