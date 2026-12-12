@@ -28,10 +28,7 @@ use std::sync::Arc;
 const EPOCH_LENGTH: BlockHeightDelta = 5;
 
 #[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test, spice-resharding): resharding under spice is not supported yet."
-)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-resharding)")]
 fn test_stale_global_contract_distribution_after_double_resharding() {
     init_test_logger();
 

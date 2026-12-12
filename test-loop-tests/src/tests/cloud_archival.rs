@@ -2210,10 +2210,7 @@ fn test_cloud_archival_writer_resharding_batch_boundary() {
 /// in the old epoch, so the writer archives every shard for the whole batch under
 /// the old layout and the new child shards begin in the next batch.
 #[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test, spice-resharding): resharding under spice is not supported yet."
-)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-resharding)")]
 fn test_cloud_archival_writer_resharding_on_batch_boundary() {
     // batch_size 1 puts every block in its own batch, so the resharding block is
     // always the end of its batch.
@@ -2248,10 +2245,7 @@ fn test_cloud_archival_writer_resharding_on_batch_boundary() {
 /// resharding gap window. At the default batch size the gap sits in the batch
 /// that straddles the resharding boundary.
 #[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test, spice-resharding): resharding under spice is not supported yet."
-)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-resharding)")]
 fn test_cloud_archival_writer_resharding_inverse_deltas() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().build();
 
@@ -2274,10 +2268,7 @@ fn test_cloud_archival_writer_resharding_inverse_deltas() {
 /// resharding boundary and the first gap block fall in separate batches, and a gap block
 /// archives the same bytes whether or not the epoch has recorded its sync hash.
 #[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test, spice-resharding): resharding under spice is not supported yet."
-)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-resharding)")]
 fn test_cloud_archival_writer_resharding_inverse_deltas_batch_size_1() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().batch_size(1).build();
 
@@ -2325,10 +2316,7 @@ fn test_cloud_archival_writer_resharding_inverse_deltas_batch_size_1() {
 /// A resharding epoch's state snapshot is uploaded even when the snapshot cadence
 /// would otherwise skip that epoch.
 #[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test, spice-resharding): resharding under spice is not supported yet."
-)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-resharding)")]
 fn test_cloud_archival_resharding_snapshot_forced_off_cadence() {
     // A cadence past every epoch this test reaches skips all snapshots except the
     // forced resharding one.
