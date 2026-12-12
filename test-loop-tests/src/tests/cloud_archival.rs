@@ -844,6 +844,8 @@ fn test_cloud_archival_batching_blob_per_batch() {
 
 /// Verifies parity with genesis at height 0, where no height sits below genesis.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync
+// header, which spice headers do not carry.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_genesis_at_height_zero() {
     let mut h = CloudArchiveHarness::builder().genesis_height(0).disable_gc().build();
@@ -1133,6 +1135,8 @@ fn test_cloud_archival_multi_writer_disjoint_shards() {
 /// Verifies that a writer with `snapshot_every_n_epochs = 2` only snapshots even epochs
 /// and that the discovery helper locates the nearest snapshot at or before a given height.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync
+// header, which spice headers do not carry.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_custom_snapshot_cadence() {
     let mut h = CloudArchiveHarness::builder().snapshot_every_n_epochs(2).build();
@@ -1157,6 +1161,8 @@ fn test_cloud_archival_custom_snapshot_cadence() {
 /// when stepping to the previous epoch. The test drops the block at that
 /// height; the function still locates the earlier snapshot.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync
+// header, which spice headers do not carry.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_find_snapshot_with_missing_epoch_boundary() {
     // With `epoch_length = 10`, height 29 sits at `epoch_start_3 - 1`, the
@@ -1193,6 +1199,8 @@ fn test_cloud_archival_find_snapshot_with_missing_epoch_boundary() {
 /// past a mid-epoch bootstrap target, so the reader reconstructs from the
 /// previous epoch's snapshot and applies deltas across the gap.
 #[test]
+// TODO(spice-test, cloud_archival): spice uses the epoch's first block as the sync block, which
+// this test does not expect.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_single_skipped_slot() {
     let dropped_height: BlockHeight = 13;
@@ -1242,6 +1250,7 @@ fn test_cloud_archival_single_skipped_slot() {
 
 /// A writer restarted while its bucket head is a height with no block resumes archiving.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival does not support spice yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_restart_with_head_at_skipped_height() {
     let batch_size = BlockHeight::from(CloudArchiveHarness::TEST_BATCH_SIZE);
@@ -1268,6 +1277,8 @@ fn test_cloud_archival_restart_with_head_at_skipped_height() {
 /// range. Reconstruction loads that snapshot from cloud state parts, so it works
 /// without the sync block being local.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync
+// header, which spice headers do not carry.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_bootstrap_snapshot_in_earlier_epoch() {
     let mut h = CloudArchiveHarness::builder().snapshot_every_n_epochs(2).build();
@@ -1291,6 +1302,8 @@ fn test_cloud_archival_bootstrap_snapshot_in_earlier_epoch() {
 /// An epoch snapshots its sync block, a few heights in, so that snapshot stands at a root
 /// the range's first height does not apply onto.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync
+// header, which spice headers do not carry.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_bootstrap_below_its_epoch_snapshot() {
     let mut h = CloudArchiveHarness::builder().disable_gc().build();
@@ -1339,6 +1352,8 @@ fn test_cloud_archival_bootstrap_below_its_epoch_snapshot() {
 /// A range whose start sits above its own epoch's snapshot anchors on that snapshot, even
 /// when the batch holding the start opens below it.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync
+// header, which spice headers do not carry.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_bootstrap_anchors_on_the_nearest_snapshot() {
     let mut h = CloudArchiveHarness::builder().disable_gc().build();
@@ -1386,6 +1401,7 @@ fn test_cloud_archival_bootstrap_anchors_on_the_nearest_snapshot() {
 /// Every block in a batch window is lost; the batch is uploaded with `None`
 /// at every height and archivization advances past the gap.
 #[test]
+// TODO(spice-test, cloud_archival): the reader does not rebuild the spice ProcessedReceiptIds rows.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_fully_skipped_batch() {
     // Drops every height of one batch. `[12, 13, 14, 15]` assumes batch_size 4.
@@ -1535,6 +1551,8 @@ fn test_cloud_archival_bootstrap_with_missing_blocks_and_chunks() {
 /// the state snapshot is taken against, so state reconstruction must start that
 /// shard at an earlier height than the others.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync
+// header, which spice headers do not carry.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_anchor_below_sync_prev() {
     const EPOCH_LENGTH: BlockHeightDelta = CloudArchiveHarness::DEFAULT_EPOCH_LENGTH;
@@ -1622,6 +1640,8 @@ fn test_cloud_archival_anchor_below_sync_prev() {
 /// shard's batch entry must be `None` at those heights while other shards
 /// remain `Some`.
 #[test]
+// TODO(spice-test, cloud_archival): spice applies every shard at every block, so no chunk is
+// carried.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_missing_chunks_one_shard() {
     // Drop chunks at offset 0 (epoch start), 5 (mid-epoch), and 9 (epoch end)
@@ -1820,6 +1840,8 @@ fn test_cloud_archival_outcomes_and_receipts() {
 /// Verifies that the reader's store has a row at every height in the per-block cold
 /// columns the reader reconstructs from cloud data.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync
+// header, which spice headers do not carry.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_reader_reconstructs_per_block_columns() {
     let mut h = CloudArchiveHarness::builder().build();
@@ -1868,6 +1890,8 @@ fn test_cloud_archival_reader_reconstructs_per_block_columns() {
 
 /// Verifies that the reader's store holds the epoch-keyed columns that close an epoch.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync
+// header, which spice headers do not carry.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_reader_reconstructs_epoch_columns() {
     let mut h = CloudArchiveHarness::builder().disable_gc().build();
@@ -1912,6 +1936,8 @@ fn test_cloud_archival_reader_reconstructs_epoch_columns() {
 /// Verifies that the reader's store has a row per shard in the per-shard cold columns, at
 /// every height in the range.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync
+// header, which spice headers do not carry.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_reader_reconstructs_per_shard_columns() {
     let mut h = CloudArchiveHarness::builder().build();
@@ -1972,6 +1998,8 @@ fn test_cloud_archival_reader_reconstructs_per_shard_columns() {
 /// activity, and that every outcome resolves to the transaction or receipt it came from.
 /// The test submits a cross-shard transfer before the range to populate them.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync
+// header, which spice headers do not carry.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_reader_reconstructs_per_shard_data_columns() {
     let user_account = CloudArchiveHarness::test_user_account();
@@ -2183,6 +2211,7 @@ fn test_cloud_archival_writer_resharding_batch_boundary() {
 /// in the old epoch, so the writer archives every shard for the whole batch under
 /// the old layout and the new child shards begin in the next batch.
 #[test]
+// TODO(spice-test, cloud_archival): resharding under spice is not supported yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_writer_resharding_on_batch_boundary() {
     // batch_size 1 puts every block in its own batch, so the resharding block is
@@ -2218,6 +2247,7 @@ fn test_cloud_archival_writer_resharding_on_batch_boundary() {
 /// resharding gap window. At the default batch size the gap sits in the batch
 /// that straddles the resharding boundary.
 #[test]
+// TODO(spice-test, cloud_archival): resharding under spice is not supported yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_writer_resharding_inverse_deltas() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().build();
@@ -2241,6 +2271,7 @@ fn test_cloud_archival_writer_resharding_inverse_deltas() {
 /// resharding boundary and the first gap block fall in separate batches, and a gap block
 /// archives the same bytes whether or not the epoch has recorded its sync hash.
 #[test]
+// TODO(spice-test, cloud_archival): resharding under spice is not supported yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_writer_resharding_inverse_deltas_batch_size_1() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().batch_size(1).build();
@@ -2289,6 +2320,7 @@ fn test_cloud_archival_writer_resharding_inverse_deltas_batch_size_1() {
 /// A resharding epoch's state snapshot is uploaded even when the snapshot cadence
 /// would otherwise skip that epoch.
 #[test]
+// TODO(spice-test, cloud_archival): resharding under spice is not supported yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_resharding_snapshot_forced_off_cadence() {
     // A cadence past every epoch this test reaches skips all snapshots except the
@@ -2393,6 +2425,7 @@ fn test_cloud_archival_writer_resharding_known_shard_layout_versions() {
 /// layout-agnostic and round-trips the rows the row writer wrote (the anchor's own
 /// pre-split layout) without consulting any layout.
 #[test]
+// TODO(spice-test, cloud_archival): cloud archival does not support spice yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_reader_reconstructs_chunk_producers() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().disable_gc().build();
