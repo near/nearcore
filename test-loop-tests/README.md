@@ -24,6 +24,10 @@ A test that does not run under SPICE is ignored with
 `// TODO(spice-test): <what is missing>` if it should run once SPICE supports it, or
 `// spice-ignore-ok: <reason>` if SPICE does not apply to it. `git grep spice-ignore-ok`
 lists the intended ones.
+Do not return early from a test under SPICE instead: it would pass without running.
+A test helper that should do nothing under SPICE needs `// spice-return-ok: <reason>`
+right above its `if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION)`.
+`scripts/check_spice_ignores.py` checks these rules in CI.
 
 Here's a step-by-step guide on how to create a test.
 
