@@ -3,6 +3,8 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
 use crate::utils::account::create_account_id;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use near_async::messaging::CanSend;
 use near_async::time::Duration;
 use near_client::ProcessTxRequest;
@@ -27,13 +29,11 @@ enum RemovalKind {
 }
 
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn pooled_tx_skipped_per_tx_when_signer_access_key_deleted() {
     run_stale_signer_scenario(RemovalKind::AccessKey);
 }
 
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn pooled_tx_skipped_per_tx_when_signer_account_deleted() {
     run_stale_signer_scenario(RemovalKind::Account);
 }
@@ -86,6 +86,7 @@ fn run_stale_signer_scenario(removal: RemovalKind) {
         Balance::from_yoctonear(1),
         attack_head.last_block_hash,
     );
+    let stale_tx_hash = stale_tx.get_hash();
     env.node_for_account(&target_producer).node_data.rpc_handler_sender.send(ProcessTxRequest {
         transaction: stale_tx.into(),
         is_forwarded: true,
@@ -132,6 +133,21 @@ fn run_stale_signer_scenario(removal: RemovalKind) {
              got chunk_mask={chunk_mask:?}",
         );
     }
+
+    // Check: the producer skipped the stale tx because it saw the removal, rather than including
+    // it from an older state.
+    for height in attack_head.height + 1..=second_stale_height {
+        let block = chain.get_block_by_height(height).unwrap();
+        for chunk_header in block.chunks().iter_new() {
+            let chunk = chain.get_chunk(&chunk_header.chunk_hash()).unwrap();
+            assert!(
+                chunk.to_transactions().iter().all(|tx| tx.get_hash() != stale_tx_hash),
+                "height {height}: the stale tx must not be included",
+            );
+        }
+    }
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 /// Picks an upcoming chunk producer whose first slot lies past the tx

@@ -20,7 +20,6 @@ use near_primitives::views::{FinalExecutionStatus, QueryRequest};
 /// `execute_function_call` on the chunk producer (debug assertions) or made chunk validators reject
 /// the state witness with `MissingTrieValue`, stalling the shard.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_eth_implicit_account_with_missing_global_contract_does_not_halt_chain() {
     init_test_logger();
 

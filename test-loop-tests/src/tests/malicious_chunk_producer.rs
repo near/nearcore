@@ -4,6 +4,8 @@ use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
 use crate::setup::peer_manager_actor::HandlerResult;
 use crate::utils::account::{create_account_id, create_validator_id};
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::node::TestLoopNode;
 use crate::utils::sharding::get_memtrie_for_shard;
 use itertools::Itertools as _;
@@ -50,8 +52,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_producer_with_expired_transactions() {
     init_test_logger();
 
@@ -163,6 +163,8 @@ fn test_producer_with_expired_transactions() {
         block = node.block(*block.header().prev_hash());
     }
     assert_eq!(included_txs, 26, "producer should have included the submitted transactions");
+    assert_execution_kept_up(&test_loop_env);
+    assert_certification_kept_up(&test_loop_env);
 }
 
 /// A malicious chunk producer tries to ship a chunk containing a

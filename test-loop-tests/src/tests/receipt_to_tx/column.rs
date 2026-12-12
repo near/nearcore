@@ -150,7 +150,6 @@ fn test_save_receipt_to_tx_independent_of_outcomes() {
 /// `save_receipt_to_tx=false` + `save_tx_outcomes=false` → neither
 /// OutcomeIds nor ReceiptToTx entries written.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_no_index_when_both_disabled() {
     init_test_logger();
 
