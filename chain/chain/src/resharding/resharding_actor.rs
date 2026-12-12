@@ -601,8 +601,6 @@ impl ReshardingActor {
                 continue;
             }
 
-            any_non_obsolete = true;
-
             // Check if resharding should be artificially delayed.
             // This behavior is configured through `adv_task_delay_by_blocks`
             #[cfg(feature = "test_features")]

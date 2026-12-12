@@ -377,6 +377,7 @@ mod tests {
     use near_primitives::shard_layout::ShardLayout;
     use near_primitives::types::{AccountId, ShardId};
     use near_store::ShardUId;
+    use near_store::adapter::StoreUpdateAdapter;
     use std::collections::BTreeMap;
 
     /// Shorthand to create account ID.
