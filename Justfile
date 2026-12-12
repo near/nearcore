@@ -134,6 +134,7 @@ python-style-checks:
     python3 scripts/check_nightly.py
     python3 scripts/check_pytests.py
     python3 scripts/check_borsh_bounded.py
+    python3 scripts/check_spice_ignores.py
     ./scripts/formatting --check
 
 install-rustc-nightly:
