@@ -1,5 +1,6 @@
 //! Collection of all resharding V3 event types.
 
+use crate::resharding::trie_state_resharder::TrieStateResharder;
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_chain_primitives::Error;
 use near_epoch_manager::EpochManagerAdapter;
@@ -12,7 +13,7 @@ use near_store::adapter::trie_store::get_shard_uid_mapping;
 use near_store::db::{SCHEDULED_RESHARDING_EVENT_PREFIX, scheduled_resharding_event_key};
 use near_store::flat::{BlockInfo, FlatStorageReshardingStatus, FlatStorageStatus};
 use near_store::{DBCol, ShardUId, Store, StoreUpdate};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Struct used to destructure a new shard layout definition into the resulting resharding event.
 #[derive(Debug, Clone)]
@@ -206,12 +207,22 @@ impl ReshardingEventType {
         store: &Store,
         tip: &Tip,
     ) -> Vec<(ShardUId, Option<ReshardingSplitShardParams>)> {
-        let Ok(shard_layout) = epoch_manager.get_shard_layout(&tip.epoch_id) else {
-            return Vec::new();
-        };
+        let mut candidate_parents: BTreeSet<ShardUId> = BTreeSet::new();
+        if let Ok(shard_layout) = epoch_manager.get_shard_layout(&tip.epoch_id) {
+            candidate_parents.extend(shard_layout.get_split_parent_shard_uids());
+        }
+        if let Some(pending_parent) = TrieStateResharder::load_pending_parent_shard_uid(store) {
+            candidate_parents.insert(pending_parent);
+        }
+        candidate_parents.extend(
+            store
+                .iter_ser::<ShardUId>(DBCol::StateShardUIdMapping)
+                .map(|(_, parent_uid)| parent_uid),
+        );
+
         let flat_store = store.flat_store();
         let mut results = Vec::new();
-        for parent_uid in shard_layout.get_split_parent_shard_uids() {
+        for parent_uid in candidate_parents {
             let FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(
                 split_params,
             )) = flat_store.get_flat_storage_status(parent_uid)
