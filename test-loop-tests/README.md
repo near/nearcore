@@ -29,9 +29,10 @@ A test that does not run under SPICE is ignored with a reason that starts with a
 For example, `#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]`.
 `cargo test` prints the reason, and `git grep spice-ignore-ok` lists the intended ones.
 
-Do not return early from a test under SPICE instead: it would pass without running. A
-test helper that should do nothing under SPICE needs `// spice-return-ok: <reason>` right
-above its `if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION)`.
+Do not return early from a test on the SPICE feature instead: it would pass without running.
+A SPICE-only test uses `#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]`. A test
+helper that should do nothing with or without SPICE needs `// spice-return-ok: <reason>`
+right above its `if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION)`.
 `scripts/check_spice_ignores.py` checks these rules in CI.
 
 Here's a step-by-step guide on how to create a test.

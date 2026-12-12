@@ -871,7 +871,7 @@ mod pre_activation_tests {
 
     #[cfg_attr(
         feature = "protocol_feature_spice",
-        ignore = "spice-ignore-ok: no protocol version of a spice build is >= Spice and < EarlyKickout, so the feature-off path cannot be exercised there."
+        ignore = "spice-ignore-ok: pins pre-spice version"
     )]
     #[test]
     fn test_resolution_matches_legacy_computation_when_feature_off() {

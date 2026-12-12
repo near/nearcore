@@ -103,6 +103,8 @@ class SpiceIgnoreTest(unittest.TestCase):
             (f"/* {check} return; }} */", False),
             (f'let url = "http://x"; {check} return; }}', True),
             (f"{check} do_work(); }}", False),
+            ("if !ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { return; }",
+             True),
         ]
         for source, expected in cases:
             with self.subTest(source=source):

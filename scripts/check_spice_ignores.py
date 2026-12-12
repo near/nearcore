@@ -21,11 +21,11 @@ same command with `protocol_feature_spice`, active or commented out, or a
 comment right above it: `TODO(spice-test)` if the SPICE version is still to be
 written, `spice-ignore-ok` if SPICE does not apply.
 
-Test code that returns early under SPICE, with
-`if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { ... return; }`, passes
-without running, so it fails the check: ignore the test under SPICE instead.
-A helper that should do nothing under SPICE needs a `spice-return-ok: <reason>`
-comment right above the `if`. Test code is any file under a test directory and
+Test code that returns early on the SPICE feature, with
+`if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { ... return; }` or its
+`!` form, passes without running, so it fails the check: ignore the test with
+`cfg_attr` instead. A helper that should do nothing with or without SPICE
+needs a `spice-return-ok: <reason>` comment right above the `if`. Test code is any file under a test directory and
 any `#[cfg(test)]` module.
 """
 
@@ -71,7 +71,7 @@ def label(lines: list[str]) -> typing.Optional[str]:
 SPICE_FEATURE = 'feature = "protocol_feature_spice"'
 # A test body that returns at once under SPICE passes without running.
 SPICE_EARLY_RETURN = re.compile(
-    r"if\s+ProtocolFeature::Spice\.enabled\(PROTOCOL_VERSION\)\s*\{"
+    r"if\s+!?\s*ProtocolFeature::Spice\.enabled\(PROTOCOL_VERSION\)\s*\{"
     r"(?:\s*[\w:]+!\s*\([^;]*?\)\s*;)*"  # logging before the return
     r"\s*return\b[^;]*;\s*\}")
 
@@ -324,8 +324,8 @@ def rust_violations() -> list[str]:
             REPORT[("early-return", "ok" if is_ok else None)] += 1
             if not is_ok:
                 violations.append(
-                    f"{path}:{idx + 1} (returns early under spice: ignore the test "
-                    "under spice instead, or mark a helper that should do nothing "
+                    f"{path}:{idx + 1} (returns early on the spice feature: ignore the test "
+                    "with cfg_attr instead, or mark a helper that should do nothing "
                     "there with `spice-return-ok: <reason>`)")
     return violations
 
@@ -454,7 +454,7 @@ def print_report() -> None:
         f"{location}: {count}" for location, count in entries("rust-location"))
     print(f"    by location: {locations}")
     returns = REPORT[("early-return", "ok")] + REPORT[("early-return", None)]
-    print(f"  Rust early returns under spice in test code: {returns} "
+    print(f"  Rust early returns on the spice feature in test code: {returns} "
           f"(spice-return-ok: {REPORT[('early-return', 'ok')]}, "
           f"unlabeled: {REPORT[('early-return', None)]})")
     print("  NayDuck spice lines:")

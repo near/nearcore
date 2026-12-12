@@ -56,7 +56,7 @@ use near_primitives::types::{
 use near_primitives::universal_state_init::{UniversalStateInit, UniversalStateInitV1};
 use near_primitives::utils::{derive_universal_account_id, index_to_bytes};
 use near_primitives::validator_signer::ValidatorSigner;
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
+use near_primitives::version::PROTOCOL_VERSION;
 use near_primitives::views::{
     AccountView, CurrentEpochValidatorInfo, EpochValidatorInfo, NextEpochValidatorInfo,
     ShardChunkEndorsementsView, ValidatorKickoutView,
@@ -3369,11 +3369,8 @@ fn test_time_limits_of_eccs() {
 
 /// TODO(spice-ecc): the producer does not pack ECCs under Spice yet, so they all stay in the pool.
 #[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_prepare_transactions_does_not_pack_eccs_under_spice() {
-    if !ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: Spice is not enabled in this build");
-        return;
-    }
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let mut pool = pool_with_eccs([ecc("test1", 1), ecc("test2", 1)]);
 

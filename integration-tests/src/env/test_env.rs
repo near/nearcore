@@ -887,6 +887,7 @@ impl TestEnv {
     }
 
     pub fn spice_execute_block(&mut self, id: usize, block_hash: CryptoHash) {
+        // spice-return-ok: without spice, block processing already executed the block.
         if !ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
             return;
         }
