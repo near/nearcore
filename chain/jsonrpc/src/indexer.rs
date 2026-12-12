@@ -11,7 +11,6 @@ use near_primitives::receipt::ReceiptSource;
 use near_primitives::shard_layout::{ShardUId, get_block_shard_uid};
 use near_primitives::types::BlockId;
 use near_primitives::utils::{chunk_transaction_outcome_ids, get_block_shard_id};
-use near_primitives::version::ProtocolFeature;
 use near_store::DBCol;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
@@ -48,11 +47,6 @@ impl JsonRpcHandler {
         let protocol = self
             .view_client_send(GetProtocolConfig(BlockId::Hash(request.block_hash).into()))
             .await?;
-        if ProtocolFeature::Spice.enabled(protocol.protocol_version) {
-            return Err(RpcIndexerBlockError::Unsupported {
-                error_message: "spice indexer execution is not supported yet".into(),
-            });
-        }
         let (tracker, store) = {
             let pool = self.pool.read();
             (pool.shard_tracker.clone(), pool.chain_store.clone())
