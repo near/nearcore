@@ -91,6 +91,8 @@ impl ChainStore {
     // Overall:
     // 1. GC procedure is handled by `clear_old_blocks_data()` function.
     // 2. `clear_old_blocks_data()` runs GC process for all blocks from the Tail to GC Stop Height provided by Epoch Manager.
+    //    For spice, GC Stop Height counts back from the final execution head while it is behind the Head,
+    //    so that GC does not pass the blocks this node has not applied yet.
     // 3. `clear_old_blocks_data()` executes separately:
     //    a. Forks Clearing runs for each height from Tail up to GC Stop Height.
     //    b. Canonical Chain Clearing (CCC) from (Tail + 1) up to GC Stop Height.
@@ -177,7 +179,8 @@ impl ChainStore {
             return Ok(());
         }
         let tail = self.tail();
-        let gc_stop_height = runtime_adapter.get_gc_stop_height(&head.last_block_hash);
+        let gc_head = self.chain_store().gc_head()?;
+        let gc_stop_height = runtime_adapter.get_gc_stop_height(&gc_head.last_block_hash);
         if gc_stop_height > head.height {
             return Err(Error::GCError("gc_stop_height cannot be larger than head.height".into()));
         }
@@ -1327,12 +1330,13 @@ impl<'a> ChainStoreUpdate<'a> {
     fn gc_outcomes(&mut self, block: &Block) {
         let block_hash = block.hash();
         let store_update = self.store().store_update();
-        for chunk_header in block.chunks().iter_new() {
-            // It is ok to use the shard id from the header because it is a new
-            // chunk. An old chunk may have the shard id from the parent shard.
-            let shard_id = chunk_header.shard_id();
-            let outcome_ids =
-                self.chain_store().get_outcomes_by_block_hash_and_shard_id(block_hash, shard_id);
+        // Scan by block hash, not by the block's new chunks: SPICE also writes outcomes for a
+        // shard whose chunk is missing from the block.
+        let outcome_rows: Vec<(Box<[u8]>, Vec<CryptoHash>)> = self
+            .store()
+            .iter_prefix_ser::<Vec<CryptoHash>>(DBCol::OutcomeIds, block_hash.as_ref())
+            .collect();
+        for (outcome_ids_key, outcome_ids) in outcome_rows {
             for outcome_id in outcome_ids {
                 let key = get_outcome_id_block_hash(&outcome_id, block_hash);
                 self.gc_col(DBCol::TransactionResultForBlock, &key);
@@ -1342,7 +1346,7 @@ impl<'a> ChainStoreUpdate<'a> {
                     self.gc_col(DBCol::ExternalCallTransactions, &key);
                 }
             }
-            self.gc_col(DBCol::OutcomeIds, &get_block_shard_id(block_hash, shard_id));
+            self.gc_col(DBCol::OutcomeIds, &outcome_ids_key);
         }
         self.merge(store_update);
     }

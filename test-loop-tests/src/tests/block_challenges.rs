@@ -35,12 +35,8 @@ fn setup_challenged_block_broadcast(
     let mut env =
         TestLoopBuilder::new().validators(4, 0).protocol_version(protocol_version).build();
     let head = env.node(0).head();
-    let epoch_manager = env.node(0).client().epoch_manager.clone();
-    let block_producer = |height| epoch_manager.get_block_producer(&head.epoch_id, height).unwrap();
-    let challenged_height = (head.height + 3..)
-        .find(|&height| block_producer(height) != block_producer(height + 1))
-        .unwrap();
-    let challenged_producer = block_producer(challenged_height);
+    let (challenged_height, challenged_producer, _) =
+        env.node(0).find_producer_change_in_epoch(head.height + 3);
     let challenged_block = Rc::new(OnceCell::new());
 
     let signer = create_test_signer(challenged_producer.as_str());

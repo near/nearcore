@@ -53,7 +53,6 @@ pub(crate) struct TrackedShardSchedule {
 }
 
 // Returns a callable function that, when invoked inside a test loop iteration, can force the creation of a chain fork.
-#[cfg(feature = "test_features")]
 pub(crate) fn fork_before_resharding_block(
     double_signing: bool,
     blocks_produced: near_primitives::types::BlockHeight,

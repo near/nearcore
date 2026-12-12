@@ -1,4 +1,4 @@
-use super::{DataId, SpiceData, max_encoded_length};
+use super::{CodedId, SpiceData, max_coded_length};
 use near_primitives::hash::hash;
 use near_primitives::merkle::merklize;
 use near_primitives::reed_solomon::ReedSolomonEncoder;
@@ -23,11 +23,11 @@ pub(crate) struct EncodedLengthTooLarge {
 /// Encodes `data`, the data of `id`, unless it is longer than any commitment for `id` may claim.
 pub(crate) fn encode(
     encoder: &ReedSolomonEncoder,
-    id: &DataId,
+    id: &CodedId,
     data: &SpiceData,
 ) -> Result<EncodedData, EncodedLengthTooLarge> {
     let encoded_length = borsh::object_length(data).unwrap() as u64;
-    let max_encoded_length = max_encoded_length(id);
+    let max_encoded_length = max_coded_length(id);
     if encoded_length > max_encoded_length {
         return Err(EncodedLengthTooLarge { encoded_length, max_encoded_length });
     }

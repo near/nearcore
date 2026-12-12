@@ -701,7 +701,9 @@ For hot code paths, re-use results of `with_label_values()` as much as possible.
 incrementing metrics before. Avoid runtime costs of incrementing metrics too
 often.
 
-### Testing
+## Testing
+
+### Do not read metrics in tests
 
 Do not read metric values in tests. The need to assert on a metric often shows
 a design that is hard to test. Consider returning a more expressive value, such
@@ -713,3 +715,45 @@ else shows the event, add a per-instance counter gated by
 increments from other tests in the same process, so its result depends on which
 tests ran before and alongside it. CI runs each test in its own process with
 nextest, but `cargo test` runs tests as threads of one process.
+
+### Do not change production defaults globally for tests
+
+Do not give a constant, default or setting a different value in test builds
+with `#[cfg(test)]`, `#[cfg(feature = "test_features")]` or `cfg!(...)`. Make
+the value a function parameter or a config field with the production default,
+and let the test that needs another value set it.
+
+```rust
+// GOOD
+pub struct RetryConfig {
+    pub max_retries: u32,
+}
+
+// BAD
+#[cfg(not(feature = "test_features"))]
+const MAX_RETRIES: u32 = 10;
+#[cfg(feature = "test_features")]
+const MAX_RETRIES: u32 = 2;
+```
+
+The same applies to checks. Do not turn off an assert in test builds. To test
+the rejection path, build the invalid value in the test, for example by changing
+a field after signing.
+
+```rust
+// GOOD: the test builds the invalid value.
+let mut message = SignedMessage::new(data, &key);
+message.data = other_data;
+assert_eq!(message.verify(), Err(Error::InvalidSignature));
+
+// BAD: the check is off in every test.
+#[cfg(not(test))]
+assert_eq!(key.public_key(), sender.public_key());
+```
+
+**Rationale:** A per-build value changes behavior for every test in the build,
+not only for the test that needs it. Tests then run code that production does
+not run, and a test can depend on the value without saying so. A parameter or
+config field puts the value in the test that uses it. An assert that is off in
+test builds is off for every test, not only for the tests that need to bypass
+it.

@@ -152,7 +152,11 @@ peer requests a proof, the node returns the pre-computed proof directly without
 any on-the-fly derivation. The proof targets epoch T-2 (not T-1) because
 `transaction_validity_period` requires approximately two epochs worth of block
 headers for transaction validation. Proofs older than 3 epochs are rejected
-by the receiving node (this bound matches `MIN_GC_NUM_EPOCHS_TO_KEEP`).
+by the receiving node (this bound matches `MIN_GC_NUM_EPOCHS_TO_KEEP`). The
+receiving node also rejects a proof as too recent when the peer's advertised
+height is below the proof's epoch start plus
+`max(epoch_length, transaction_validity_period)`. A peer at exactly that height,
+such as a peer at the first block of an epoch, passes.
 
 Archival nodes skip epoch sync entirely, since they need the full history.
 
@@ -265,6 +269,9 @@ cannot have gaps.
 State sync also downloads the sync hash block, its previous block, and extra
 blocks for incoming receipts. The node validates each block before it saves it.
 If the block hash or signature is invalid, the node bans the peer that sent it.
+The previous and extra blocks go to storage. The sync hash block stays in memory
+(`Chain::save_state_sync_block`) until state sync completes, and then the node
+processes it.
 
 State parts are limited in size and entry count. The chunk headers in the state
 header must be at the requested shard's index in their block. Receipt proofs in
@@ -273,8 +280,11 @@ merkle path index.
 
 If the network moves past the sync hash's epoch, peers no longer serve its state
 parts. When the verified highest height is above
-`sync_hash_height + epoch_length + STALE_SYNC_HASH_THRESHOLD` (100), state sync
-stops and the node returns to epoch sync.
+`sync_hash_height + epoch_length + stale_sync_hash_threshold`, state sync stops
+and the node returns to epoch sync. `stale_sync_hash_threshold` is the config
+field `state_sync.stale_sync_hash_threshold` (default 100). During state sync
+the node can verify blocks only up to the end of the epoch after the sync hash's
+epoch, so networks with short epochs must lower it.
 
 ##### State sync under spice
 

@@ -112,6 +112,71 @@ fn chain_sync_headers_does_not_stall_on_fully_known_response() {
     assert_eq!(chain.header_head().unwrap().height, MAX_HEADERS);
 }
 
+/// A copy of `block`'s header re-signed by its producer. It has a new hash, and the approvals
+/// still verify because they sign only the parent and the height.
+fn resigned_copy(block: &Block, signer: &ValidatorSigner) -> Arc<BlockHeader> {
+    let mut header = block.header().clone();
+    header.set_timestamp(header.raw_timestamp() + 1);
+    header.resign(signer);
+    assert_ne!(header.hash(), block.hash());
+    Arc::new(header)
+}
+
+/// Checks that header sync accepts a re-signed copy above the header head's last final block,
+/// which can still become final, and skips copies at or below it, which never can. `blocks[3]`
+/// is that final block.
+fn assert_skips_copies_at_or_below_final(
+    chain: &mut Chain,
+    epoch_manager: &dyn EpochManagerAdapter,
+    signer: &ValidatorSigner,
+    blocks: &[Arc<Block>],
+) {
+    let above_final = resigned_copy(&blocks[4], signer);
+    chain.sync_block_headers(vec![above_final.clone()]).unwrap();
+    assert!(chain.get_block_header(above_final.hash()).is_ok());
+    assert!(epoch_manager.get_block_info(above_final.hash()).is_ok());
+
+    let at_or_below_final: Vec<_> =
+        blocks[1..=3].iter().map(|block| resigned_copy(block, signer)).collect();
+    chain.sync_block_headers(at_or_below_final.clone()).unwrap();
+    for header in &at_or_below_final {
+        assert!(chain.get_block_header(header.hash()).is_err());
+        assert!(epoch_manager.get_block_info(header.hash()).is_err());
+    }
+}
+
+/// A node that processed the blocks, so its final head is the same block.
+#[test]
+fn chain_sync_headers_skips_old_headers_after_block_processing() {
+    init_test_logger();
+    let (mut chain, epoch_manager, _, bls_signer) = setup(Clock::real());
+    let blocks = build_blocks(&chain, epoch_manager.as_ref(), bls_signer.clone(), 5);
+    for block in &blocks[1..] {
+        chain.process_block_test(block.clone()).unwrap();
+    }
+    assert_eq!(chain.final_head().unwrap().height, 3);
+
+    assert_skips_copies_at_or_below_final(&mut chain, epoch_manager.as_ref(), &bls_signer, &blocks);
+}
+
+/// A syncing node has processed no blocks, so its final head is still genesis, as it is after
+/// epoch sync or state sync.
+#[test]
+fn chain_sync_headers_skips_old_headers_while_syncing() {
+    init_test_logger();
+    let (mut chain, epoch_manager, _, bls_signer) = setup(Clock::real());
+    let blocks = build_blocks(&chain, epoch_manager.as_ref(), bls_signer.clone(), 5);
+    chain
+        .sync_block_headers(blocks[1..].iter().map(|block| block.header().clone().into()).collect())
+        .unwrap();
+    assert_eq!(chain.final_head().unwrap().height, 0);
+    let header_head =
+        chain.get_block_header(&chain.header_head().unwrap().last_block_hash).unwrap();
+    assert_eq!(header_head.last_final_block(), blocks[3].hash());
+
+    assert_skips_copies_at_or_below_final(&mut chain, epoch_manager.as_ref(), &bls_signer, &blocks);
+}
+
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn chain_sync_headers_records_spice_block_info() {

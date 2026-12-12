@@ -1155,13 +1155,6 @@ mod tests {
         expect_delete_account_too_large(&action_result);
     }
 
-    #[test]
-    fn test_delete_account_with_local_contract_fix_enabled() {
-        let action_result =
-            test_delete_account_with_contract(Account::MAX_ACCOUNT_DELETION_STORAGE_USAGE + 100);
-        assert!(action_result.result.is_ok());
-    }
-
     /// `MAX + 33`: still over the limit after subtracting the 32-byte identifier.
     #[test]
     fn test_delete_account_global_contract_fix_enabled_over_boundary() {

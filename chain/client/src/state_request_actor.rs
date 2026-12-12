@@ -56,7 +56,7 @@ impl StateRequestThrottle {
         }
         if admitted.len() >= self.limit {
             drop(admitted);
-            tracing::debug!(target: "sync", "throttling state sync request");
+            tracing::trace!(target: "sync", "throttling state sync request");
             metrics::STATE_SYNC_REQUESTS_THROTTLED_TOTAL.inc();
             return false;
         }
@@ -182,7 +182,7 @@ impl StateRequestActor {
         match self.is_sync_hash_from_known_recent_epoch(sync_hash) {
             Ok(true) => {}
             Ok(false) => {
-                tracing::info!(
+                tracing::debug!(
                     target: "sync",
                     ?sync_hash,
                     "sync_hash didn't pass validation; belongs to an unknown epoch"
@@ -190,7 +190,7 @@ impl StateRequestActor {
                 return SyncHashValidationResult::Rejected;
             }
             Err(err) => {
-                tracing::warn!(target: "sync", ?err, "failed to check sync_hash epoch");
+                tracing::error!(target: "sync", ?err, "failed to check sync_hash epoch");
                 return SyncHashValidationResult::Rejected;
             }
         }
@@ -206,9 +206,9 @@ impl StateRequestActor {
         if good_sync_hash.as_ref() == Some(sync_hash) {
             SyncHashValidationResult::Valid
         } else {
-            tracing::warn!(
+            tracing::debug!(
                 target: "sync",
-                "sync_hash didn't pass validation; possible divergence in sync hash computation"
+                "sync_hash is not the sync block of its epoch"
             );
             SyncHashValidationResult::Rejected
         }
@@ -245,7 +245,7 @@ impl Handler<StateRequestHeader, StateRequestResponse> for StateRequestActor {
             .with_label_values(&["StateRequestHeader"])
             .start_timer();
         let _span =
-            tracing::debug_span!(target: "sync", "StateRequestHeader", ?shard_id, ?sync_hash)
+            tracing::trace_span!(target: "sync", "StateRequestHeader", ?shard_id, ?sync_hash)
                 .entered();
 
         if !self.throttle.try_admit() {
@@ -261,7 +261,7 @@ impl Handler<StateRequestHeader, StateRequestResponse> for StateRequestActor {
 
         let header = self.state_sync_adapter.get_state_response_header(shard_id, sync_hash);
         let Ok(header) = header else {
-            tracing::warn!(target: "sync", "cannot build state sync header");
+            tracing::debug!(target: "sync", ?shard_id, ?sync_hash, "cannot build state sync header");
             metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL
                 .with_label_values(&["header", "failed"])
                 .inc();
@@ -279,10 +279,10 @@ impl Handler<StateRequestPart, StateRequestResponse> for StateRequestActor {
         let _timer =
             metrics::STATE_SYNC_REQUEST_TIME.with_label_values(&["StateRequestPart"]).start_timer();
         let _span =
-            tracing::debug_span!(target: "sync", "StateRequestPart", ?shard_id, ?sync_hash, part_idx)
+            tracing::trace_span!(target: "sync", "StateRequestPart", ?shard_id, ?sync_hash, part_idx)
                 .entered();
 
-        tracing::debug!(target: "sync", "handle state request part");
+        tracing::trace!(target: "sync", "handle state request part");
 
         if !self.throttle.try_admit() {
             return StateRequestResponse::Busy;
@@ -293,10 +293,10 @@ impl Handler<StateRequestPart, StateRequestResponse> for StateRequestActor {
             return StateRequestResponse::Error;
         }
 
-        tracing::debug!(target: "sync", "computing state request part");
+        tracing::trace!(target: "sync", "computing state request part");
         let part = self.state_sync_adapter.get_state_response_part(shard_id, part_idx, sync_hash);
         let Ok(part) = part else {
-            tracing::warn!(target: "sync", ?part, "cannot build state part");
+            tracing::debug!(target: "sync", ?shard_id, ?sync_hash, part_idx, ?part, "cannot build state part");
             metrics::STATE_SYNC_REQUESTS_SERVED_TOTAL.with_label_values(&["part", "failed"]).inc();
             return StateRequestResponse::Error;
         };

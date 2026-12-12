@@ -431,7 +431,7 @@ impl Chain {
         };
 
         let genesis_hash = self.genesis().hash();
-        tracing::debug!(
+        tracing::trace!(
             target: "sync",
             ?header_head,
             ?sync_hash,
@@ -463,7 +463,7 @@ impl Chain {
         }
 
         let Some(min_height_included) = sync_prev_block.chunks().min_height_included() else {
-            tracing::warn!(target: "sync", ?sync_prev_hash, "cannot find the min block height to sync from");
+            tracing::debug!(target: "sync", ?sync_prev_hash, "cannot find the min block height to sync from");
             return vec![];
         };
 
@@ -500,7 +500,7 @@ impl Chain {
                 known
             }
             Err(err) => {
-                tracing::warn!(target: "sync", ?err, "cannot walk the spice certification window");
+                tracing::debug!(target: "sync", ?err, "cannot walk the spice certification window");
                 vec![]
             }
         }

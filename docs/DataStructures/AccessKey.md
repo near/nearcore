@@ -6,9 +6,6 @@ is identified by a unique (within the account) public key. Access keys are store
 ```rust
 pub struct AccessKey {
     /// The nonce for this access key.
-    /// NOTE: In some cases the access key needs to be recreated. If the new access key reuses the
-    /// same public key, the nonce of the new access key should be equal to the nonce of the old
-    /// access key. It's required to avoid replaying old transactions again.
     pub nonce: Nonce,
     /// Defines permissions for this access key.
     pub permission: AccessKeyPermission,

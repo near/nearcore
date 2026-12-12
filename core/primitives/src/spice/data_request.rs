@@ -118,6 +118,7 @@ impl SpiceDataRequest {
 mod tests {
     use super::*;
     use crate::hash::CryptoHash;
+    use crate::spice::partial_data::SpiceCodedDataIdentifier;
     use crate::test_utils::create_test_signer;
     use near_primitives_core::types::ShardId;
 
@@ -125,10 +126,10 @@ mod tests {
     fn a_request_whose_wants_changed_after_signing_does_not_verify() {
         let producer: AccountId = "producer.near".parse().unwrap();
         let signer = create_test_signer("requester.near");
-        let id = SpiceDataIdentifier::Witness {
+        let id = SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::Witness {
             block_hash: CryptoHash::default(),
             shard_id: ShardId::new(0),
-        };
+        });
         let asked =
             SpiceDataRequest::new([(id.clone(), BTreeSet::from([0]))].into(), &producer, &signer);
         let SpiceDataRequest::V1(SpiceDataRequestV1 { mut inner, signature }) = asked.clone();

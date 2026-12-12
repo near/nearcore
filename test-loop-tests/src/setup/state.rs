@@ -24,6 +24,7 @@ use near_client::{
     ChunkEndorsementHandlerActor, PartialWitnessActor, RpcHandlerActor, StateRequestActor,
     ViewClientActor,
 };
+use near_epoch_manager::EarlyKickoutThresholds;
 use near_jsonrpc::client::{JsonRpcClient, RpcTransport};
 use near_jsonrpc::sharded_rpc::ShardedRpcPool;
 use near_jsonrpc::{RpcConfig, ViewClientSenderForRpc};
@@ -66,6 +67,7 @@ pub struct SharedState {
     /// PeerId, and the route back CryptoHash, so that individual network actors can do routing.
     pub network_shared_state: TestLoopNetworkSharedState,
     pub upgrade_schedule: ProtocolUpgradeVotingSchedule,
+    pub early_kickout_thresholds: EarlyKickoutThresholds,
     /// Stores all chunks ever observed on chain. Used by drop conditions to simulate network drops.
     pub chunks_storage: Arc<Mutex<TestLoopChunksStorage>>,
     /// List of drop conditions that apply to all nodes in the network.

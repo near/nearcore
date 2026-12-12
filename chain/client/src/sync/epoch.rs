@@ -68,7 +68,7 @@ impl EpochSync {
         match status {
             EpochSyncStatus::InProgress { attempt_time, source_peer_id, .. } => {
                 if *attempt_time + self.config.timeout_for_epoch_sync < self.clock.now_utc() {
-                    tracing::warn!(target: "sync", %source_peer_id, "epoch sync from peer timed out, retrying");
+                    tracing::debug!(target: "sync", %source_peer_id, "epoch sync from peer timed out, retrying");
                     peer_selector.record_failed_to_serve(source_peer_id, self.clock.now_utc());
                 } else {
                     return Ok(());
@@ -115,15 +115,15 @@ impl EpochSync {
             ..
         }) = status
         else {
-            tracing::warn!(target: "sync", %source_peer, "ignoring unexpected epoch sync proof");
+            tracing::debug!(target: "sync", %source_peer, "ignoring unexpected epoch sync proof");
             return Ok(false);
         };
         if *source_peer_id != *source_peer {
-            tracing::warn!(target: "sync", %source_peer, expected_peer = %source_peer_id, "ignoring epoch sync proof from unexpected peer");
+            tracing::debug!(target: "sync", %source_peer, expected_peer = %source_peer_id, "ignoring epoch sync proof from unexpected peer");
             return Ok(false);
         }
-        if Self::min_peer_height_for_proof(chain, proof) >= *source_peer_height {
-            tracing::error!(
+        if Self::min_peer_height_for_proof(chain, proof) > *source_peer_height {
+            tracing::debug!(
                 target: "sync",
                 %source_peer,
                 "ignoring epoch sync proof from peer that is too recent"
@@ -137,7 +137,7 @@ impl EpochSync {
             .saturating_add(EPOCH_SYNC_PROOF_MAX_AGE_NUM_EPOCHS * chain.epoch_length)
             < *source_peer_height
         {
-            tracing::error!(
+            tracing::debug!(
                 target: "sync",
                 %source_peer,
                 "ignoring epoch sync proof from peer that is too old"
@@ -549,7 +549,7 @@ impl Handler<EpochSyncRequestMessage> for ClientActor {
             let chain_store = epoch_store.chain_store();
             let head = chain_store.head();
             let genesis_height = chain_store.get_genesis_height();
-            tracing::warn!(target: "sync", ?head, ?genesis_height, "no epoch sync proof is stored");
+            tracing::debug!(target: "sync", ?head, ?genesis_height, "no epoch sync proof is stored");
             return;
         };
         self.client.network_adapter.send(NetworkRequestWithPermit {
@@ -584,7 +584,7 @@ impl ClientActor {
             return;
         }
         let min_peer_height = EpochSync::min_peer_height_for_proof(&self.client.chain, proof);
-        tracing::warn!(target: "sync", head_height = head.height, min_peer_height, "epoch sync proof leaves the node inside the horizon, keeping the store");
+        tracing::info!(target: "sync", head_height = head.height, min_peer_height, "epoch sync proof leaves the node inside the horizon, keeping the store");
         if let Err(err) =
             self.client.sync_handler.decide_initial_phase(&self.client.chain, min_peer_height)
         {
@@ -601,14 +601,14 @@ impl Handler<EpochSyncResponseMessage> for ClientActor {
             SyncStatus::EpochSync(EpochSyncStatus::InProgress { source_peer_id, .. })
                 if *source_peer_id == msg.from_peer => {}
             _ => {
-                tracing::warn!(target: "sync", from_peer = %msg.from_peer, "ignoring unsolicited epoch sync response");
+                tracing::debug!(target: "sync", from_peer = %msg.from_peer, "ignoring unsolicited epoch sync response");
                 return;
             }
         }
         let (proof, _) = match msg.proof.decode() {
             Ok(proof) => proof,
             Err(err) => {
-                tracing::error!(target: "sync", ?err, "failed to uncompress epoch sync proof");
+                tracing::debug!(target: "sync", ?err, "failed to uncompress epoch sync proof");
                 self.note_epoch_sync_proof_unusable(&msg.from_peer);
                 return;
             }

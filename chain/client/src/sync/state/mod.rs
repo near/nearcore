@@ -15,9 +15,7 @@ use near_async::messaging::{AsyncSender, IntoAsyncSender};
 use near_async::time::{Clock, Duration, Utc};
 use near_chain::chain::{ApplyChunksDoneSender, VerifyBlockHashAndSignatureResult};
 use near_chain::types::RuntimeAdapter;
-use near_chain::{
-    Block, BlockHeader, BlockProcessingArtifact, Chain, Provenance, byzantine_assert,
-};
+use near_chain::{Block, BlockHeader, BlockProcessingArtifact, Chain, byzantine_assert};
 use near_chain_configs::{StateSyncConfig, SyncConcurrency};
 use near_chunks::logic::get_shards_cares_about_this_or_next_epoch;
 use near_client_primitives::types::{ShardSyncStatus, StateSyncStatus};
@@ -31,7 +29,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
 use near_primitives::state_part::{StatePart, StatePartIndex};
 use near_primitives::state_sync::ShardStateSyncResponseHeader;
-use near_primitives::types::{BlockHeight, ShardId};
+use near_primitives::types::{BlockHeight, BlockHeightDelta, ShardId};
 use near_primitives::utils::MaybeValidated;
 use near_store::Store;
 use network::{StateSyncDownloadSourcePeer, StateSyncDownloadSourcePeerSharedState};
@@ -45,34 +43,14 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio_util::sync::CancellationToken;
 
-/// Number of blocks past epoch_length that triggers stale sync hash detection.
-///
-/// During state sync, if a peer's verified height exceeds the sync hash block's
-/// height + epoch_length + this threshold, the sync hash is stale and the node
-/// restarts from epoch sync.
-///
-/// Must be large enough to account for epoch stretching due to missing blocks
-/// and finality delays. Epoch boundaries require `last_finalized_height + 3
-/// >= estimated_next_epoch_start`, so with sparse block production, epochs
-/// can extend beyond epoch_length. A 100-block threshold is safe because a
-/// false positive would require 100+ blocks without finality — a catastrophic
-/// consensus failure, not normal missing blocks.
-///
-/// Under `test_features`, the threshold is lowered to 5 so tests with
-/// epoch_length=10 can trigger stale sync hash detection without needing
-/// hundreds of blocks.
-#[cfg(not(feature = "test_features"))]
-const STALE_SYNC_HASH_THRESHOLD: u64 = 100;
-#[cfg(feature = "test_features")]
-const STALE_SYNC_HASH_THRESHOLD: u64 = 5;
-
 /// Above the returned height the sync hash is stale: the network has moved past
 /// its epoch and no peer still serves its state parts.
 pub fn sync_hash_stale_above_height(
     sync_hash_height: BlockHeight,
-    epoch_length: u64,
+    epoch_length: BlockHeightDelta,
+    stale_sync_hash_threshold: BlockHeightDelta,
 ) -> BlockHeight {
-    sync_hash_height + epoch_length + STALE_SYNC_HASH_THRESHOLD
+    sync_hash_height.saturating_add(epoch_length).saturating_add(stale_sync_hash_threshold)
 }
 
 /// Module that manages state sync. Internally, it spawns multiple tasks to download state sync
@@ -112,6 +90,8 @@ pub struct StateSync {
 
     /// Concurrency limits.
     concurrency_config: SyncConcurrency,
+    /// See `StateSyncConfig::stale_sync_hash_threshold`.
+    stale_sync_hash_threshold: BlockHeightDelta,
 }
 
 impl StateSync {
@@ -178,6 +158,7 @@ impl StateSync {
             chain_requests_sender,
             shard_syncs: HashMap::new(),
             concurrency_config: sync_config.concurrency,
+            stale_sync_hash_threshold: sync_config.stale_sync_hash_threshold,
         }
     }
 
@@ -219,9 +200,9 @@ impl StateSync {
             return;
         }
 
-        tracing::debug!(target: "sync", ?block_hash, is_sync_block, "state sync - save block");
+        tracing::trace!(target: "sync", ?block_hash, is_sync_block, "state sync - save block");
         if is_sync_block {
-            chain.save_orphan(block, Provenance::NONE, false);
+            chain.save_state_sync_block(block);
         } else {
             chain.save_block(block, !is_prev_block);
         }
@@ -294,10 +275,10 @@ impl StateSync {
         block_hash: &CryptoHash,
         now: Utc,
     ) -> (bool, bool) {
-        // The sync hash block is saved as an orphan. The other blocks are saved
-        // as regular blocks. Check if block exists depending on that.
+        // The sync hash block is kept in memory by the chain. The other blocks are
+        // saved as regular blocks. Check if block exists depending on that.
         let block_exists = if sync_hash == block_hash {
-            chain.is_orphan(block_hash)
+            chain.state_sync_block(block_hash).is_some()
         } else {
             chain.block_exists(block_hash)
         };
@@ -311,7 +292,7 @@ impl StateSync {
 
         let timeout = self.block_request_timeout;
         if (now - *last_time) >= timeout {
-            tracing::error!(target: "sync", ?block_hash, ?timeout, "state sync: block request timed out");
+            tracing::debug!(target: "sync", ?block_hash, ?timeout, "state sync: block request timed out");
             (true, false)
         } else {
             (false, false)
@@ -326,7 +307,11 @@ impl StateSync {
         block_header: &BlockHeader,
         verified_highest_height: Option<BlockHeight>,
     ) -> bool {
-        let stale_above = sync_hash_stale_above_height(block_header.height(), chain.epoch_length);
+        let stale_above = sync_hash_stale_above_height(
+            block_header.height(),
+            chain.epoch_length,
+            self.stale_sync_hash_threshold,
+        );
         if verified_highest_height.is_some_and(|height| height > stale_above) {
             tracing::warn!(
                 target: "sync",
@@ -448,8 +433,8 @@ impl StateSync {
     ) -> Result<StateSyncShardResult, near_chain::Error> {
         let sync_hash = sync_status.sync_hash;
         let _span =
-            tracing::debug_span!(target: "sync", "run_sync", sync_type = "StateSync").entered();
-        tracing::debug!(target: "sync", %sync_hash, ?tracking_shards, "syncing state");
+            tracing::trace_span!(target: "sync", "run_sync", sync_type = "StateSync").entered();
+        tracing::trace!(target: "sync", %sync_hash, ?tracking_shards, "syncing state");
 
         let mut all_done = true;
         for shard_id in tracking_shards {
@@ -684,9 +669,10 @@ mod tests {
         state_sync.receive_block(&mut chain, &sync_hash, Arc::clone(extra_block), &peer_id);
         assert_eq!(chain.chain_store().get_block_refcount(extra_block.hash()).unwrap(), 1);
 
-        // The sync block itself waits in the orphan pool.
+        // The sync block itself is kept in memory by the chain.
         state_sync.receive_block(&mut chain, &sync_hash, Arc::clone(sync_block), &peer_id);
-        assert!(chain.is_orphan(&sync_hash));
+        assert!(chain.state_sync_block(&sync_hash).is_some());
+        assert!(!chain.is_orphan(&sync_hash));
         assert!(!chain.block_exists(&sync_hash));
 
         // Unrelated block (below min_height_included or unknown): adjust prev_block's parent out
@@ -703,6 +689,7 @@ mod tests {
         state_sync.receive_block(&mut chain, &sync_hash, Arc::clone(&unrequested), &peer_id);
         assert!(!chain.block_exists(unrequested.hash()));
         assert!(!chain.is_orphan(unrequested.hash()));
+        assert!(chain.state_sync_block(unrequested.hash()).is_none());
         assert!(network_adapter.requests.read().is_empty());
     }
 
@@ -720,7 +707,7 @@ mod tests {
         assert_eq!(forged.hash(), &sync_hash);
 
         state_sync.receive_block(&mut chain, &sync_hash, Arc::new(forged), &peer_id);
-        assert!(!chain.is_orphan(&sync_hash));
+        assert!(chain.state_sync_block(&sync_hash).is_none());
 
         let requests = network_adapter.requests.write().drain(..).collect::<Vec<_>>();
         assert!(matches!(

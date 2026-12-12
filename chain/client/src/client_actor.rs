@@ -78,7 +78,6 @@ use near_primitives::unwrap_or_return;
 use near_primitives::utils::MaybeValidated;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature, get_protocol_upgrade_schedule};
 use near_primitives::views::{DetailedDebugStatus, ValidatorInfo};
-use near_store::DBCol;
 use near_store::adapter::StoreAdapter as _;
 use near_telemetry::TelemetryEvent;
 use parking_lot::Mutex;
@@ -513,8 +512,6 @@ pub enum NetworkAdversarialMessage {
     AdvProduceMaxGasChunkHeader(bool),
     AdvSwitchToHeight(u64),
     AdvDisableHeaderSync,
-    AdvDisableDoomslug,
-    AdvGetSavedBlocks,
     AdvCheckStorageConsistency,
 }
 
@@ -527,12 +524,6 @@ impl Handler<NetworkAdversarialMessage> for ClientActor {
 impl Handler<NetworkAdversarialMessage, Option<u64>> for ClientActor {
     fn handle(&mut self, msg: NetworkAdversarialMessage) -> Option<u64> {
         match msg {
-            NetworkAdversarialMessage::AdvDisableDoomslug => {
-                tracing::info!(target: "adversary", "turning doomslug off");
-                self.client.doomslug.adv_disable();
-                self.client.chain.adv_disable_doomslug();
-                None
-            }
             NetworkAdversarialMessage::AdvDisableHeaderSync => {
                 tracing::info!(target: "adversary", "blocking header sync");
                 self.adv.set_disable_header_sync(true);
@@ -558,15 +549,6 @@ impl Handler<NetworkAdversarialMessage, Option<u64>> for ClientActor {
                 // The node produces blocks at the same heights again.
                 self.client.block_production_info = crate::debug::BlockProductionTracker::new();
                 None
-            }
-            NetworkAdversarialMessage::AdvGetSavedBlocks => {
-                tracing::info!(target: "adversary", "requested number of saved blocks");
-                let store = self.client.chain.chain_store().store();
-                let mut num_blocks = 0;
-                for _ in store.iter(DBCol::Block) {
-                    num_blocks += 1;
-                }
-                Some(num_blocks)
             }
             NetworkAdversarialMessage::AdvCheckStorageConsistency => {
                 // timeout is set to 1.5 seconds to give some room as we wait in Nightly for 2 seconds
@@ -721,7 +703,7 @@ impl Handler<SpanWrapped<StateRequestUpdateMessage>> for ClientActor {
                 if let Err(err) =
                     self.client.sync_handler.state_sync.apply_peer_message(peer_id, update)
                 {
-                    tracing::error!(target: "sync", ?err, "error applying state sync response");
+                    tracing::debug!(target: "sync", ?err, "error applying state sync response");
                 }
                 return;
             }
@@ -732,7 +714,7 @@ impl Handler<SpanWrapped<StateRequestUpdateMessage>> for ClientActor {
             self.client.catchup_state_syncs.get_mut(&hash)
         {
             if let Err(err) = state_sync.apply_peer_message(peer_id, update) {
-                tracing::error!(target: "sync", ?err, "error applying catchup state sync response");
+                tracing::debug!(target: "sync", ?err, "error applying catchup state sync response");
             }
             return;
         }

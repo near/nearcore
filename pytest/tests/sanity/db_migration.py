@@ -122,8 +122,7 @@ def main():
 
     # Run new node and verify it runs for a few more blocks.
     logging.info("Starting the current node...")
-    node.near_root = executables.current.root
-    node.binary_name = executables.current.neard
+    node.use_binary(executables.current)
     node.start(boot_node=node)
 
     logging.info("Running the current node...")

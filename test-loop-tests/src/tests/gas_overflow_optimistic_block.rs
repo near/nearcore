@@ -4,8 +4,6 @@
 //! cross-check against `prev_chunk_extra` applies. The sum is therefore fallible:
 //! on overflow, early transaction preparation is skipped rather than panicking.
 
-#![cfg(feature = "test_features")]
-
 use crate::setup::builder::TestLoopBuilder;
 use near_async::time::Duration;
 use near_client::NetworkAdversarialMessage;
