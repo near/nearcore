@@ -2,21 +2,24 @@
 """Checks that every test skipped under SPICE carries a label.
 
 A Rust test ignored under SPICE, by a `cfg_attr(<predicate>, ignore)` that
-turning the spice feature on can turn on, for example
+turning the spice feature on can turn on, needs a reason that starts with a
+label:
 
-    #[cfg_attr(feature = "protocol_feature_spice", ignore)]
-    #[cfg_attr(any(feature = "protocol_feature_spice", feature = "nightly"), ignore)]
+    #[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
+    #[cfg_attr(feature = "protocol_feature_spice", ignore = "spice-ignore-ok: <reason>")]
 
-and a NayDuck run line with `protocol_feature_spice` that is commented out in
-`nightly/*.txt` both need a comment right above them with one of:
+`TODO(spice-test)` marks a test that should run under SPICE once a fix or SPICE
+support lands. Another area's tag may follow it, and a reason may follow a
+colon, for example `TODO(spice-test, spice-resharding): <what is missing>`.
+`spice-ignore-ok` marks a test that SPICE does not apply to. Clippy's
+`ignore_without_reason` also rejects an ignore with no reason in CI.
 
-    TODO(spice-test): <what is missing>
-    spice-ignore-ok: <reason>
-
-Every active pytest, expensive or mocknet line in `nightly/*.txt` also needs a
-SPICE version: the same command with `protocol_feature_spice`, active or
-commented out, or a comment right above it: `TODO(spice-test)` if the SPICE
-version is still to be written, `spice-ignore-ok` if SPICE does not apply.
+A NayDuck run line with `protocol_feature_spice` that is commented out in
+`nightly/*.txt` needs one of those labels in a comment right above it. Every
+active pytest, expensive or mocknet line there also needs a SPICE version: the
+same command with `protocol_feature_spice`, active or commented out, or a
+comment right above it: `TODO(spice-test)` if the SPICE version is still to be
+written, `spice-ignore-ok` if SPICE does not apply.
 
 Test code that returns early under SPICE, with
 `if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { ... return; }`, passes
@@ -24,11 +27,6 @@ without running, so it fails the check: ignore the test under SPICE instead.
 A helper that should do nothing under SPICE needs a `spice-return-ok: <reason>`
 comment right above the `if`. Test code is any file under a test directory and
 any `#[cfg(test)]` module.
-
-`TODO(spice-test)` marks a test that should run under SPICE once a fix or
-SPICE support lands. Another area's tag may follow it, for example
-`TODO(spice-test, spice-resharding)`. `spice-ignore-ok` marks a test that SPICE
-does not apply to. Returns with failure if any skipped test has neither.
 """
 
 import collections
@@ -50,13 +48,22 @@ REPORT: collections.Counter = collections.Counter()
 
 
 def label(lines: list[str]) -> typing.Optional[str]:
-    """`ok` for `spice-ignore-ok`, `todo:<area tags>` for `TODO(spice-test...)`, else None."""
+    """`ok` for `spice-ignore-ok: <reason>`, `todo:<area tags>` for `TODO(spice-test...)`.
+
+    Each line may start with a comment mark. The label must start the line and match
+    exactly: `TODO(spice-test)` or `TODO(spice-test, <area>, ...)`, optionally followed by
+    `: <text>`, or `spice-ignore-ok: <reason>`. Returns None if no line has one.
+    """
     for line in lines:
-        if "spice-ignore-ok:" in line:
+        text = re.sub(r"^(?://+|#+)\s*", "", line.strip())
+        if re.fullmatch(r"spice-ignore-ok: \S.*", text, re.S):
             return "ok"
-        todo = re.search(r"TODO\((spice-test[^)]*)\)", line)
+        todo = re.fullmatch(r"TODO\(spice-test((?:, [\w-]+)*)\)(?:: \S.*)?",
+                            text, re.S)
         if todo:
-            tags = [tag.strip() for tag in todo.group(1).split(",")[1:]]
+            tags = [
+                tag.strip() for tag in todo.group(1).split(",") if tag.strip()
+            ]
             return "todo:" + ", ".join(tags)
     return None
 
@@ -69,23 +76,72 @@ SPICE_EARLY_RETURN = re.compile(
     r"\s*return\b[^;]*;\s*\}")
 
 
+def string_end(text: str, idx: int) -> typing.Optional[int]:
+    """If a string literal starts at `idx`, the offset just past it, else None.
+
+    Handles `"..."` with escapes, raw strings `r"..."` and `r#"..."#`, and char
+    literals such as `'"'`, which would otherwise look like the start of a string.
+    """
+    first = text[idx]
+    if first not in "\"r'":
+        return None
+    raw = re.match(r'r(#*)"', text[idx:idx + 260]) if first == "r" else None
+    if raw and (idx == 0 or
+                not (text[idx - 1].isalnum() or text[idx - 1] == "_")):
+        closing = '"' + raw.group(1)
+        end = text.find(closing, idx + raw.end())
+        return len(text) if end == -1 else end + len(closing)
+    char = re.match(r"'(?:\\.[^']*|[^\\'])'",
+                    text[idx:idx + 12]) if first == "'" else None
+    if char:
+        return idx + char.end()
+    if text.startswith('"', idx):
+        end = idx + 1
+        while end < len(text) and text[end] != '"':
+            end += 2 if text[end] == "\\" else 1
+        return end + 1
+    return None
+
+
+def matching_close(text: str, start: int, opening: str, closing: str) -> int:
+    """The offset just past the bracket that closes the one before `start`, skipping strings."""
+    depth, idx = 1, start
+    while depth and idx < len(text):
+        end = string_end(text, idx)
+        if end is not None:
+            idx = end
+            continue
+        if text[idx] == opening:
+            depth += 1
+        elif text[idx] == closing:
+            depth -= 1
+        idx += 1
+    return idx
+
+
 def split_top_level(text: str) -> list[str]:
     """Splits `text` at the commas that are not inside brackets or strings."""
-    parts, depth, start, in_string = [], 0, 0, False
-    for idx, char in enumerate(text):
-        if char == '"':
-            in_string = not in_string
-        elif in_string:
+    parts, depth, start, idx = [], 0, 0, 0
+    while idx < len(text):
+        end = string_end(text, idx)
+        if end is not None:
+            idx = end
             continue
-        elif char in "([":
+        if text[idx] in "([":
             depth += 1
-        elif char in ")]":
+        elif text[idx] in ")]":
             depth -= 1
-        elif char == "," and depth == 0:
+        elif text[idx] == "," and depth == 0:
             parts.append(text[start:idx])
             start = idx + 1
+        idx += 1
     parts.append(text[start:])
     return [part.strip() for part in parts if part.strip()]
+
+
+def normalize_atom(atom: str) -> str:
+    """`atom` with one space on each side of its `=`, so `feature="x"` matches `feature = "x"`."""
+    return re.sub(r"\s*=\s*", " = ", re.sub(r"\s+", " ", atom.strip()))
 
 
 def cfg_atoms(predicate: str) -> set[str]:
@@ -95,7 +151,7 @@ def cfg_atoms(predicate: str) -> set[str]:
         if predicate.startswith(combinator + "(") and predicate.endswith(")"):
             parts = split_top_level(predicate[len(combinator) + 1:-1])
             return set().union(*(cfg_atoms(part) for part in parts))
-    return {re.sub(r"\s+", " ", predicate)}
+    return {normalize_atom(predicate)}
 
 
 def evaluate_cfg(predicate: str, values: dict[str, bool]) -> bool:
@@ -111,7 +167,7 @@ def evaluate_cfg(predicate: str, values: dict[str, bool]) -> bool:
                 return not parts[0]
             # Rust's `all()` is true and `any()` is false, as Python's are.
             return any(parts) if combinator == "any" else all(parts)
-    return values[re.sub(r"\s+", " ", predicate)]
+    return values[normalize_atom(predicate)]
 
 
 def enables_under_spice(predicate: str) -> bool:
@@ -136,22 +192,35 @@ def enables_under_spice(predicate: str) -> bool:
     return False
 
 
-def spice_ignores(text: str) -> typing.Iterator[int]:
-    """Yields the offset of each `cfg_attr` that ignores a test under spice."""
-    for match in re.finditer(r"#\[cfg_attr\(", text):
-        line_start = text.rfind("\n", 0, match.start()) + 1
-        if text[line_start:match.start()].lstrip().startswith("//"):
-            continue
-        depth, end = 1, match.end()
-        while depth and end < len(text):
-            depth += {"(": 1, ")": -1}.get(text[end], 0)
-            end += 1
-        predicate, *attributes = split_top_level(text[match.end():end - 1])
-        is_ignore = any(
-            re.fullmatch(r"ignore(\s*=.*)?", attribute, re.S)
-            for attribute in attributes)
-        if is_ignore and enables_under_spice(predicate):
-            yield match.start()
+def ignore_reason(attribute: str) -> tuple[bool, typing.Optional[str]]:
+    """Whether `attribute` is `ignore`, and its reason if it has one."""
+    match = re.fullmatch(r"ignore(?:\s*=\s*(.*))?", attribute, re.S)
+    if not match:
+        return False, None
+    value = match.group(1)
+    if value is None:
+        return True, None
+    raw = re.fullmatch(r'r(#*)"(.*)"\1', value, re.S)
+    if raw:
+        return True, raw.group(2)
+    if value.startswith('"') and value.endswith('"'):
+        return True, re.sub(r"\\(.)", r"\1", value[1:-1])
+    return True, value
+
+
+def spice_ignores(
+        text: str) -> typing.Iterator[tuple[int, typing.Optional[str]]]:
+    """Yields the offset and the reason of each `cfg_attr` that ignores a test under spice."""
+    code = blank_comments(text)
+    for match in re.finditer(r"#\[cfg_attr\(", code):
+        end = matching_close(code, match.end(), "(", ")")
+        predicate, *attributes = split_top_level(code[match.end():end - 1])
+        for attribute in attributes:
+            is_ignore, reason = ignore_reason(attribute)
+            if is_ignore:
+                if enables_under_spice(predicate):
+                    yield match.start(), reason
+                break
 
 
 def is_test_path(path: str) -> bool:
@@ -172,25 +241,11 @@ def test_module_spans(text: str) -> list[tuple[int, int]]:
     """The offsets of the bodies of the `#[cfg(test)]` modules in `text`."""
     spans = []
     for match in TEST_MODULE.finditer(text):
-        depth, end = 1, match.end()
-        while depth and end < len(text):
-            depth += {"{": 1, "}": -1}.get(text[end], 0)
-            end += 1
-        spans.append((match.end(), end))
+        spans.append((match.end(), matching_close(text, match.end(), "{", "}")))
     return spans
 
 
-def attribute_lines(text: str) -> set[int]:
-    """The 0-based line numbers that belong to an `#[...]` attribute, also over many lines."""
-    lines = set()
-    for match in re.finditer(r"#\[", text):
-        depth, end = 1, match.end()
-        while depth and end < len(text):
-            depth += {"[": 1, "]": -1}.get(text[end], 0)
-            end += 1
-        first = text.count("\n", 0, match.start())
-        lines.update(range(first, text.count("\n", 0, end) + 1))
-    return lines
+SPECIAL = re.compile(r"[\"r'/]")
 
 
 def blank_comments(text: str) -> str:
@@ -198,7 +253,15 @@ def blank_comments(text: str) -> str:
     out = list(text)
     idx, size = 0, len(text)
     while idx < size:
-        if text.startswith("//", idx):
+        # Jump to the next character that can start a string, a char or a comment.
+        next_idx = SPECIAL.search(text, idx)
+        if next_idx is None:
+            break
+        idx = next_idx.start()
+        end = string_end(text, idx)
+        if end is not None:
+            idx = end
+        elif text.startswith("//", idx):
             end = text.find("\n", idx)
             end = size if end == -1 else end
             out[idx:end] = " " * (end - idx)
@@ -208,11 +271,6 @@ def blank_comments(text: str) -> str:
             end = size if end == -1 else end + 2
             out[idx:end] = [c if c == "\n" else " " for c in text[idx:end]]
             idx = end
-        elif text[idx] == '"':
-            idx += 1
-            while idx < size and text[idx] != '"':
-                idx += 2 if text[idx] == "\\" else 1
-            idx += 1
         else:
             idx += 1
     return "".join(out)
@@ -227,30 +285,16 @@ def rust_violations() -> list[str]:
     for path in files:
         text = pathlib.Path(path).read_text()
         lines = text.splitlines()
-        in_attribute = attribute_lines(text)
-        for offset in spice_ignores(text):
+        for offset, reason in spice_ignores(text):
             idx = text.count("\n", 0, offset)
-            # The attributes and `//` comments directly above the ignore.
-            above = []
-            k = idx - 1
-            while k >= 0:
-                line = lines[k].strip()
-                is_comment = line.startswith("//") and not line.startswith(
-                    ("///", "//!"))
-                if not (k in in_attribute or is_comment):
-                    break
-                above.append(line)
-                k -= 1
-            kind = label(above)
+            kind = label([reason or ""])
             REPORT[("rust", kind and kind.split(":")[0])] += 1
             if kind and kind.startswith("todo:"):
                 REPORT[("rust-todo-tag", kind[5:] or "no area tag")] += 1
                 if not kind[5:]:
-                    is_placeholder = any(
-                        "Assess if this test is relevant" in line
-                        for line in above)
+                    is_bare = re.fullmatch(r"TODO\(spice-test\)", reason)
                     REPORT[("rust-untagged-reason",
-                            "placeholder" if is_placeholder else "reason")] += 1
+                            "bare" if is_bare else "reason")] += 1
                     module = pathlib.PurePath(path).with_suffix("").parts
                     module = module[module.index("tests") +
                                     1] if ("tests"
@@ -397,10 +441,9 @@ def print_report() -> None:
     untagged = REPORT[("rust-todo-tag", "no area tag")]
     if untagged:
         print(f"    no area tag: {untagged}")
-        print(
-            f"      still \"Assess if this test is relevant\": "
-            f"{REPORT[('rust-untagged-reason', 'placeholder')]}, with a reason: "
-            f"{REPORT[('rust-untagged-reason', 'reason')]}")
+        print(f"      bare TODO(spice-test): "
+              f"{REPORT[('rust-untagged-reason', 'bare')]}, with a reason: "
+              f"{REPORT[('rust-untagged-reason', 'reason')]}")
         modules = entries("rust-untagged-module")
         shown = ", ".join(
             f"{module}: {count}" for module, count in modules[:10])
@@ -439,8 +482,9 @@ def main() -> int:
     for violation in violations:
         print(f"  {violation}", file=sys.stderr)
     print(
-        "\nAdd a comment right above each one: `TODO(spice-test): <what is missing>` or\n"
-        "`spice-ignore-ok: <reason>`. For a NayDuck line with no spice version, add the\n"
+        "\nGive a Rust ignore a reason that starts with `TODO(spice-test)` or\n"
+        "`spice-ignore-ok: <reason>`, and a NayDuck line one of those in a comment above\n"
+        "it. For a NayDuck line with no spice version, add the\n"
         "spice version (commented out under a `TODO(spice-test)` if it does not pass yet)\n"
         "or a `spice-ignore-ok` comment. See the Testing section of AGENTS.md.",
         file=sys.stderr,

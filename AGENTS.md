@@ -19,10 +19,10 @@ formatting preferences before creating PRs.
 
 - To run specific tests, use `cargo test --package {package} --features test_features -- {path::to::test} --exact --show-output`. Include `--features test_features` only if the package defines it. Use `--features nightly` if needed.
 - For SPICE tests use `--features protocol_feature_spice,nightly,test_features`. Without it, they are skipped as ignored.
-- A test ignored under SPICE needs one of two comments above its `#[cfg_attr(feature = "protocol_feature_spice", ignore)]`:
-  - `// TODO(spice-test): <what is missing>` while a fix or SPICE support is pending. Add the area's tag after it when another area owns the fix, for example `TODO(spice-test, spice-resharding)`.
-  - `// spice-ignore-ok: <reason>` when SPICE does not apply to the test, for example because it runs at a protocol version before SPICE. Keep these ignores.
-- The same comments apply to a commented-out `protocol_feature_spice` line in `nightly/*.txt`. Every pytest, expensive or mocknet line there also needs a SPICE version, or a `TODO(spice-test)` or `spice-ignore-ok` comment above it. `scripts/check_spice_ignores.py` checks both in CI.
+- Ignore a test under SPICE with a reason that starts with one of two labels:
+  - `#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]` while a fix or SPICE support is pending. Add the area's tag when another area owns the fix, and what is missing after a colon, for example `ignore = "TODO(spice-test, spice-resharding): <what is missing>"`.
+  - `ignore = "spice-ignore-ok: <reason>"` when SPICE does not apply to the test. Keep these ignores. For a test that pins a protocol version before SPICE, use exactly `ignore = "spice-ignore-ok: pins pre-spice version"`.
+- The same labels go in a comment above a commented-out `protocol_feature_spice` line in `nightly/*.txt`. Every pytest, expensive or mocknet line there also needs a SPICE version, or a `TODO(spice-test)` or `spice-ignore-ok` comment above it. `scripts/check_spice_ignores.py` checks both in CI.
 - Do not skip a test at runtime with `if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { return; }`: it passes without running. Ignore it under SPICE instead. A test helper that should do nothing under SPICE needs `// spice-return-ok: <reason>` right above the `if`.
 - Before removing a `TODO(spice-test)` ignore, check that the test runs SPICE blocks and fails when the SPICE path it covers is skipped. A test can pass under SPICE without exercising it.
 
