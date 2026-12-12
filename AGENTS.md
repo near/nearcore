@@ -19,6 +19,10 @@ formatting preferences before creating PRs.
 
 - To run specific tests, use `cargo test --package {package} --features test_features -- {path::to::test} --exact --show-output`. Include `--features test_features` only if the package defines it. Use `--features nightly` if needed.
 - For SPICE tests use `--features protocol_feature_spice,nightly,test_features`. Without it, they are skipped as ignored.
+- A test ignored under SPICE needs one of two comments above its `#[cfg_attr(feature = "protocol_feature_spice", ignore)]`:
+  - `// TODO(spice-test): <what is missing>` while a fix or SPICE support is pending.
+  - `// spice-ignore-ok: <reason>` when SPICE does not apply to the test, for example because it runs at a protocol version before SPICE. Keep these ignores.
+- Before removing a `TODO(spice-test)` ignore, check that the test runs SPICE blocks and fails when the SPICE path it covers is skipped. A test can pass under SPICE without exercising it.
 
 ## Formatting
 

@@ -19,6 +19,12 @@ The crate builds only with `--features test_features` (see `src/lib.rs`). Use
 test hooks such as adversarial messages and `test_only_*` methods directly. Do
 not gate code in this crate with `#[cfg(feature = "test_features")]`.
 
+A test that does not run under SPICE is ignored with
+`#[cfg_attr(feature = "protocol_feature_spice", ignore)]` and a comment above it:
+`// TODO(spice-test): <what is missing>` if it should run once SPICE supports it, or
+`// spice-ignore-ok: <reason>` if SPICE does not apply to it. `git grep spice-ignore-ok`
+lists the intended ones.
+
 Here's a step-by-step guide on how to create a test.
 
 ## 1. Build the environment
