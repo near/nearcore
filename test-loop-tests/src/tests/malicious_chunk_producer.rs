@@ -401,7 +401,7 @@ fn test_partial_witness_inflated_encoded_length_rejected_at_validation() {
 /// Verifies that a chunk validator does not re-broadcast a producer-signed witness part it is not
 /// the designated owner of.
 #[test]
-// Spice distributes witnesses through `SpiceDataDistributorActor` instead, so
+// TODO(spice-test): spice distributes witnesses through `SpiceDataDistributorActor` instead, so
 // `NetworkRequests::PartialEncodedStateWitness` is never emitted and the gate under test is
 // unreachable.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]

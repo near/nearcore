@@ -87,6 +87,7 @@ fn test_indexer_local_receipt() {
 /// An external call is streamed with its outcome under its unique id, and the receipt it sends to
 /// its own contract is an incoming receipt of the next chunk, as for a receipt's run.
 #[test]
+// TODO(spice-test): chunk producers do not pack external calls under spice yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_external_call() {
     init_test_logger();
@@ -775,6 +776,7 @@ fn deploy_test_contract(env: &mut TestLoopEnv) {
 }
 
 #[test]
+// TODO(spice-test): the indexer streams no receipts, outcomes or state changes under spice yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_state_changes_and_retained_history() {
     let mut env = setup();
@@ -813,6 +815,7 @@ fn test_indexer_rpc_state_changes_and_retained_history() {
 }
 
 #[test]
+// TODO(spice-test): EXPERIMENTAL_indexer_block returns Unsupported under spice.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_rejects_missing_execution_indexes() {
     for column in [DBCol::OutcomeIds, DBCol::ProcessedReceiptIds] {
@@ -836,6 +839,7 @@ fn test_indexer_rpc_rejects_missing_execution_indexes() {
 }
 
 #[test]
+// TODO(spice-test): EXPERIMENTAL_indexer_block returns Unsupported under spice.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_rejects_missing_outcome_or_receipt() {
     for drop_outcome in [true, false] {
@@ -914,6 +918,7 @@ fn test_indexer_rpc_requires_execution_data() {
 }
 
 #[test]
+// TODO(spice-test): EXPERIMENTAL_indexer_block returns Unsupported under spice.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_rejects_concurrent_assembly() {
     let mut env = setup();
@@ -942,6 +947,7 @@ fn test_indexer_rpc_rejects_concurrent_assembly() {
 }
 
 #[test]
+// TODO(spice-test): the indexer streams no receipts, outcomes or state changes under spice yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_tracks_multiple_shards() {
     let mut env = TestLoopBuilder::new()
