@@ -39,7 +39,6 @@ use near_chain::ApplyChunksSpawner;
 use near_chain::ChainStoreAccess;
 use near_chain::chain::{
     ApplyChunksDoneMessage, BlockCatchUpRequest, BlockCatchUpResponse, PostStateReadyMessage,
-    VerifyBlockHashAndSignatureResult,
 };
 use near_chain::resharding::types::ReshardingSender;
 use near_chain::spice::chain::SpiceChainReader;
@@ -615,10 +614,17 @@ impl Handler<SpanWrapped<BlockResponse>> for ClientActor {
         let blocks_at_height =
             self.client.chain.chain_store().get_all_block_hashes_by_height(block.header().height());
         if was_requested || blocks_at_height.is_empty() {
-            // This is a very sneaky piece of logic.
-            if self.maybe_receive_state_sync_blocks(Arc::clone(&block), &peer_id) {
+            if let SyncStatus::StateSync(StateSyncStatus { sync_hash, .. }) =
+                self.client.sync_handler.sync_status
+            {
                 // A node is syncing its state. Don't consider receiving
                 // blocks other than the few special ones that State Sync expects.
+                self.client.sync_handler.state_sync.receive_block(
+                    &mut self.client.chain,
+                    &sync_hash,
+                    block,
+                    &peer_id,
+                );
                 return;
             }
             self.client.receive_block(block, peer_id, was_requested);
@@ -1034,26 +1040,6 @@ impl fmt::Display for SyncRequirement {
             }
         }
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum StateSyncBlockVerdict {
-    Save,
-    Drop,
-}
-
-/// Where a block the node is looking for during state sync is stored. Notice that the sync
-/// hash block is stored differently from the rest.
-#[derive(Debug)]
-enum StateSyncBlockDestination {
-    /// The sync hash block is kept in memory by the chain, to be processed once state sync has
-    /// completed.
-    Memory,
-    /// The block before the sync hash block. It does not need to be processed and goes straight to
-    /// storage.
-    Storage,
-    /// An extra block before the prev block, needed for incoming receipts.
-    StorageWithRefcount,
 }
 
 impl ClientActor {
@@ -2062,107 +2048,6 @@ impl ClientActor {
             &self.config_updater,
             &signer,
         )
-    }
-
-    /// Verifies a block received while the node is syncing its state, and bans the sender if
-    /// the block is invalid.
-    fn validate_state_sync_block(
-        &self,
-        block: &MaybeValidated<Arc<Block>>,
-        peer_id: &PeerId,
-    ) -> StateSyncBlockVerdict {
-        let block_hash = *block.hash();
-        match self.client.chain.verify_block_hash_and_signature(block) {
-            Ok(VerifyBlockHashAndSignatureResult::Correct) => {}
-            Ok(VerifyBlockHashAndSignatureResult::Incorrect) => {
-                byzantine_assert!(false);
-                tracing::debug!(target: "client", ?block_hash, "block body hash or signature does not match the header during state sync");
-                self.client.ban_peer(peer_id.clone(), ReasonForBan::BadBlockHeader);
-                return StateSyncBlockVerdict::Drop;
-            }
-            Ok(VerifyBlockHashAndSignatureResult::CannotVerifyBecauseBlockIsOrphan) => {
-                tracing::trace!(target: "client", ?block_hash, "cannot verify block during state sync, the parent block is missing");
-                return StateSyncBlockVerdict::Drop;
-            }
-            Err(err) => {
-                tracing::error!(target: "client", ?err, ?block_hash, "failed to verify block during state sync");
-                return StateSyncBlockVerdict::Drop;
-            }
-        }
-        if let Err(err) = self.client.chain.validate_block(block) {
-            if err.is_bad_data() {
-                byzantine_assert!(false);
-                tracing::debug!(target: "client", ?err, ?block_hash, "received an invalid block during state sync");
-            } else {
-                tracing::trace!(target: "client", ?err, ?block_hash, "could not validate block during state sync, will re-request");
-            }
-            return StateSyncBlockVerdict::Drop;
-        }
-        StateSyncBlockVerdict::Save
-    }
-
-    /// Checks if the node is syncing its State and applies special logic in
-    /// that case. A node usually ignores blocks that are too far ahead, but in
-    /// case of a node syncing its state it is looking for specific blocks:
-    ///
-    /// - The sync hash block
-    /// - The prev block
-    /// - Extra blocks before the prev block needed for incoming receipts
-    ///
-    /// Returns whether the node is syncing its state.
-    fn maybe_receive_state_sync_blocks(&mut self, block: Arc<Block>, peer_id: &PeerId) -> bool {
-        let SyncStatus::StateSync(StateSyncStatus { sync_hash, .. }) =
-            self.client.sync_handler.sync_status
-        else {
-            return false;
-        };
-
-        let Ok(header) = self.client.chain.get_block_header(&sync_hash) else {
-            return true;
-        };
-
-        let block: MaybeValidated<Arc<Block>> = Arc::clone(&block).into();
-        let block_hash = *block.hash();
-
-        // Work out whether this is a block the node is looking for, and where it belongs,
-        // before verifying anything: a block the node is not looking for is ignored here just
-        // as it would be outside of state sync, so there is nothing to verify it against.
-        let destination = if block_hash == sync_hash {
-            // The sync hash block.
-            StateSyncBlockDestination::Memory
-        } else if &block_hash == header.prev_hash() {
-            // The block before the sync hash block.
-            StateSyncBlockDestination::Storage
-        } else {
-            let extra_block_hashes =
-                self.client.chain.get_extra_sync_block_hashes(&header.prev_hash());
-            tracing::trace!(target: "sync", ?extra_block_hashes, "maybe_receive_state_sync_blocks: extra block hashes for state sync");
-            if !extra_block_hashes.contains(&block_hash) {
-                return true;
-            }
-            StateSyncBlockDestination::StorageWithRefcount
-        };
-
-        if self.validate_state_sync_block(&block, peer_id) == StateSyncBlockVerdict::Drop {
-            return true;
-        }
-
-        tracing::trace!(target: "sync", ?block_hash, ?destination, "maybe_receive_state_sync_blocks - save block");
-        match destination {
-            StateSyncBlockDestination::Memory => {
-                self.client.chain.save_state_sync_block(block);
-            }
-            StateSyncBlockDestination::Storage => {
-                self.client.chain.save_block(block);
-            }
-            StateSyncBlockDestination::StorageWithRefcount => {
-                self.client.chain.save_block(block);
-                let mut store_update = self.client.chain.mut_chain_store().store_update();
-                store_update.inc_block_refcount(&block_hash).unwrap();
-                store_update.commit();
-            }
-        }
-        true
     }
 
     /// Produces `num_blocks` number of blocks.

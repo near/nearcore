@@ -724,16 +724,19 @@ impl Chain {
         create_light_client_block_view(&final_block_header, chain_store, Some(next_block_producers))
     }
 
-    pub fn save_block(&mut self, block: MaybeValidated<Arc<Block>>) {
+    /// Saves a block downloaded for state sync directly to storage. When `inc_refcount` is `true`
+    /// (for extra blocks before the sync prev block), increments the block's own refcount in the
+    /// same store update; the prev block is referenced once the sync block itself is processed.
+    pub fn save_block(&mut self, block: MaybeValidated<Arc<Block>>, inc_refcount: bool) {
         if self.chain_store.get_block(block.hash()).is_ok() {
             return;
         }
         let mut chain_store_update = ChainStoreUpdate::new(&mut self.chain_store);
-
-        chain_store_update.save_block(block.into_inner());
-        // We don't need to increase refcount for `prev_hash` at this point
-        // because this is the block before State Sync.
-
+        let block = block.into_inner();
+        if inc_refcount {
+            chain_store_update.inc_block_refcount(block.hash()).unwrap();
+        }
+        chain_store_update.save_block(block);
         chain_store_update.commit();
     }
 
