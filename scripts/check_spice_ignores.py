@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks that every test skipped under SPICE says why.
+"""Checks that every test skipped under SPICE carries a label.
 
 A Rust test ignored under SPICE, by a `cfg_attr(<predicate>, ignore)` that
 turning the spice feature on can turn on, for example
@@ -18,9 +18,12 @@ SPICE version: the same command with `protocol_feature_spice`, active or
 commented out, or a comment right above it: `TODO(spice-test)` if the SPICE
 version is still to be written, `spice-ignore-ok` if SPICE does not apply.
 
-A test that returns at once under SPICE, with
-`if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { return; }`, passes
-without running, so it fails the check: ignore it under SPICE instead.
+Test code that returns early under SPICE, with
+`if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { ... return; }`, passes
+without running, so it fails the check: ignore the test under SPICE instead.
+A helper that should do nothing under SPICE needs a `spice-return-ok: <reason>`
+comment right above the `if`. Test code is any file under a test directory and
+any `#[cfg(test)]` module.
 
 `TODO(spice-test)` marks a test that should run under SPICE once a fix or
 SPICE support lands. Another area's tag may follow it, for example
@@ -30,13 +33,16 @@ does not apply to. Returns with failure if any skipped test has neither.
 
 import collections
 import itertools
+import os
 import pathlib
 import re
 import subprocess
 import sys
 import typing
 
-MARKERS = ("TODO(spice-test", "spice-ignore-ok:")
+# The checks read repository paths, so run them from the repository root.
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
 NAYDUCK_RUN_LINE = re.compile(r"^#\s*(?:pytest|expensive|mocknet)\s")
 
 # Counts for the report, keyed by what was counted.
@@ -55,15 +61,12 @@ def label(lines: list[str]) -> typing.Optional[str]:
     return None
 
 
-def has_marker(lines: list[str]) -> bool:
-    return label(lines) is not None
-
-
 SPICE_FEATURE = 'feature = "protocol_feature_spice"'
 # A test body that returns at once under SPICE passes without running.
 SPICE_EARLY_RETURN = re.compile(
-    r"if\s+ProtocolFeature::Spice\.enabled\(PROTOCOL_VERSION\)\s*\{\s*return;\s*\}"
-)
+    r"if\s+ProtocolFeature::Spice\.enabled\(PROTOCOL_VERSION\)\s*\{"
+    r"(?:\s*[\w:]+!\s*\([^;]*?\)\s*;)*"  # logging before the return
+    r"\s*return\b[^;]*;\s*\}")
 
 
 def split_top_level(text: str) -> list[str]:
@@ -190,6 +193,31 @@ def attribute_lines(text: str) -> set[int]:
     return lines
 
 
+def blank_comments(text: str) -> str:
+    """`text` with its Rust comments replaced by spaces, keeping line breaks and offsets."""
+    out = list(text)
+    idx, size = 0, len(text)
+    while idx < size:
+        if text.startswith("//", idx):
+            end = text.find("\n", idx)
+            end = size if end == -1 else end
+            out[idx:end] = " " * (end - idx)
+            idx = end
+        elif text.startswith("/*", idx):
+            end = text.find("*/", idx + 2)
+            end = size if end == -1 else end + 2
+            out[idx:end] = [c if c == "\n" else " " for c in text[idx:end]]
+            idx = end
+        elif text[idx] == '"':
+            idx += 1
+            while idx < size and text[idx] != '"':
+                idx += 2 if text[idx] == "\\" else 1
+            idx += 1
+        else:
+            idx += 1
+    return "".join(out)
+
+
 def rust_violations() -> list[str]:
     files = subprocess.run(["git", "ls-files", "*.rs"],
                            check=True,
@@ -237,14 +265,24 @@ def rust_violations() -> list[str]:
                 violations.append(f"{path}:{idx + 1}")
         in_test_path = is_test_path(path)
         spans = [] if in_test_path else test_module_spans(text)
-        for match in SPICE_EARLY_RETURN.finditer(text):
+        for match in SPICE_EARLY_RETURN.finditer(blank_comments(text)):
             if not in_test_path and not any(start <= match.start() < end
                                             for start, end in spans):
                 continue
-            line = text.count("\n", 0, match.start()) + 1
-            violations.append(
-                f"{path}:{line} (returns early under spice; ignore the test instead)"
-            )
+            idx = text.count("\n", 0, match.start())
+            # The `//` comments directly above the `if`.
+            above = []
+            k = idx - 1
+            while k >= 0 and lines[k].strip().startswith("//"):
+                above.append(lines[k].strip())
+                k -= 1
+            is_ok = any("spice-return-ok:" in line for line in above)
+            REPORT[("early-return", "ok" if is_ok else None)] += 1
+            if not is_ok:
+                violations.append(
+                    f"{path}:{idx + 1} (returns early under spice: ignore the test "
+                    "under spice instead, or mark a helper that should do nothing "
+                    "there with `spice-return-ok: <reason>`)")
     return violations
 
 
@@ -372,6 +410,10 @@ def print_report() -> None:
     locations = ", ".join(
         f"{location}: {count}" for location, count in entries("rust-location"))
     print(f"    by location: {locations}")
+    returns = REPORT[("early-return", "ok")] + REPORT[("early-return", None)]
+    print(f"  Rust early returns under spice in test code: {returns} "
+          f"(spice-return-ok: {REPORT[('early-return', 'ok')]}, "
+          f"unlabeled: {REPORT[('early-return', None)]})")
     print("  NayDuck spice lines:")
     enabled = entries("nayduck-enabled")
     kinds = ", ".join(f"{kind}: {count}" for kind, count in enabled)
@@ -386,13 +428,14 @@ def print_report() -> None:
 
 
 def main() -> int:
+    os.chdir(REPO_ROOT)
     violations = (rust_violations() + nayduck_violations() +
                   missing_spice_version_violations())
     print_report()
     sys.stdout.flush()
     if not violations:
         return 0
-    print("Tests skipped under SPICE without a reason:", file=sys.stderr)
+    print("Tests skipped under SPICE without a label:", file=sys.stderr)
     for violation in violations:
         print(f"  {violation}", file=sys.stderr)
     print(

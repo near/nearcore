@@ -463,6 +463,7 @@ impl TestEnv {
     }
 
     pub fn propagate_chunk_state_witnesses_and_endorsements(&mut self, allow_errors: bool) {
+        // spice-return-ok: spice distributes witnesses and endorsements through other actors.
         if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
             // State witnesses with spice follow completely different code paths compared to before
             // spice.

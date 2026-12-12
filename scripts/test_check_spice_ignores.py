@@ -52,6 +52,26 @@ class SpiceIgnoreTest(unittest.TestCase):
                 found = list(check_spice_ignores.spice_ignores(attribute))
                 self.assertEqual(bool(found), expected)
 
+    def test_early_returns(self):
+        check = "if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {"
+        cases = [
+            (f"{check} return; }}", True),
+            (f'{check}\n    tracing::info!("skipping");\n    return;\n}}',
+             True),
+            (f"{check}\n    // waiting for spice support\n    return;\n}}",
+             True),
+            (f"{check} return false; }}", True),
+            (f"// {check} return; }}", False),
+            (f"/* {check} return; }} */", False),
+            (f'let url = "http://x"; {check} return; }}', True),
+            (f"{check} do_work(); }}", False),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                found = check_spice_ignores.SPICE_EARLY_RETURN.search(
+                    check_spice_ignores.blank_comments(source))
+                self.assertEqual(bool(found), expected)
+
     def test_pairing_keeps_other_features(self):
         command = check_spice_ignores.pytest_command
         self.assertEqual(
