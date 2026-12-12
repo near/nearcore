@@ -27,6 +27,7 @@ SPICE support lands. Another area's tag may follow it, for example
 does not apply to. Returns with failure if any skipped test has neither.
 """
 
+import collections
 import pathlib
 import re
 import subprocess
@@ -36,9 +37,24 @@ import typing
 MARKERS = ("TODO(spice-test", "spice-ignore-ok:")
 NAYDUCK_RUN_LINE = re.compile(r"^#\s*(?:pytest|expensive|mocknet)\s")
 
+# Counts for the report, keyed by what was counted.
+REPORT: collections.Counter = collections.Counter()
+
+
+def label(lines: list[str]) -> typing.Optional[str]:
+    """`ok` for `spice-ignore-ok`, `todo:<area tags>` for `TODO(spice-test...)`, else None."""
+    for line in lines:
+        if "spice-ignore-ok:" in line:
+            return "ok"
+        todo = re.search(r"TODO\((spice-test[^)]*)\)", line)
+        if todo:
+            tags = [tag.strip() for tag in todo.group(1).split(",")[1:]]
+            return "todo:" + ", ".join(tags)
+    return None
+
 
 def has_marker(lines: list[str]) -> bool:
-    return any(marker in line for line in lines for marker in MARKERS)
+    return label(lines) is not None
 
 
 SPICE_FEATURE = 'feature = "protocol_feature_spice"'
@@ -142,7 +158,27 @@ def rust_violations() -> list[str]:
                     break
                 above.append(line)
                 k -= 1
-            if not has_marker(above):
+            kind = label(above)
+            REPORT[("rust", kind and kind.split(":")[0])] += 1
+            if kind and kind.startswith("todo:"):
+                REPORT[("rust-todo-tag", kind[5:] or "no area tag")] += 1
+                if not kind[5:]:
+                    is_placeholder = any(
+                        "Assess if this test is relevant" in line
+                        for line in above)
+                    REPORT[("rust-untagged-reason",
+                            "placeholder" if is_placeholder else "reason")] += 1
+                    module = pathlib.PurePath(path).with_suffix("").parts
+                    module = module[module.index("tests") +
+                                    1] if ("tests"
+                                           in module[:-1]) else module[-1]
+                    REPORT[("rust-untagged-module", module)] += 1
+            parts = pathlib.PurePath(path).parts
+            location = "/".join(
+                parts[:2]) if parts[0] in ("chain", "core", "runtime",
+                                           "tools") else parts[0]
+            REPORT[("rust-location", location)] += 1
+            if kind is None:
                 violations.append(f"{path}:{idx + 1}")
         in_test_path = is_test_path(path)
         spans = [] if in_test_path else test_module_spans(text)
@@ -163,6 +199,9 @@ def nayduck_violations() -> list[str]:
         lines = path.read_text().splitlines()
         for idx, line in enumerate(lines):
             text = line.strip()
+            if "protocol_feature_spice" in text and re.match(
+                    r"(?:pytest|expensive|mocknet)\s", text):
+                REPORT[("nayduck", "active")] += 1
             if not NAYDUCK_RUN_LINE.match(
                     text) or "protocol_feature_spice" not in text:
                 continue
@@ -175,7 +214,9 @@ def nayduck_violations() -> list[str]:
                     break
                 above.append(prev)
                 k -= 1
-            if not has_marker(above):
+            kind = label(above)
+            REPORT[("nayduck-commented", kind and kind.split(":")[0])] += 1
+            if kind is None:
                 violations.append(f"{path}:{idx + 1}")
     return violations
 
@@ -217,14 +258,70 @@ def missing_spice_version_violations() -> list[str]:
                     break
                 above.append(prev)
                 k -= 1
-            if not any("spice-ignore-ok:" in prev for prev in above):
+            is_ok = any("spice-ignore-ok:" in prev for prev in above)
+            REPORT[("pytest-no-spice-version", "ok" if is_ok else None)] += 1
+            if not is_ok:
                 violations.append(f"{path}:{idx + 1} (no spice version)")
     return violations
+
+
+def print_report() -> None:
+    names = {
+        "todo": "TODO(spice-test)",
+        "ok": "spice-ignore-ok",
+        None: "unlabeled"
+    }
+
+    def by_label(kind: str) -> str:
+        return ", ".join(
+            f"{names[label]}: {REPORT[(kind, label)]}" for label in ("todo",
+                                                                     "ok", None)
+            if REPORT[(kind, label)])
+
+    def entries(kind: str) -> list[tuple[str, int]]:
+        return sorted((
+            (key[1], count) for key, count in REPORT.items() if key[0] == kind),
+                      key=lambda entry: -entry[1])
+
+    rust_total = sum(REPORT[("rust", label)] for label in ("todo", "ok", None))
+    print("Spice test ignore report:")
+    print(f"  Rust tests ignored under spice: {rust_total}")
+    print(f"    {by_label('rust')}")
+    tags = ", ".join(
+        f"{tag}: {count}" for tag, count in entries("rust-todo-tag"))
+    print(f"    TODO(spice-test) by area: {tags}")
+    untagged = REPORT[("rust-todo-tag", "no area tag")]
+    if untagged:
+        print(f"    no area tag: {untagged}")
+        print(
+            f"      still \"Assess if this test is relevant\": "
+            f"{REPORT[('rust-untagged-reason', 'placeholder')]}, with a reason: "
+            f"{REPORT[('rust-untagged-reason', 'reason')]}")
+        modules = entries("rust-untagged-module")
+        shown = ", ".join(
+            f"{module}: {count}" for module, count in modules[:10])
+        rest = sum(count for _, count in modules[10:])
+        print(f"      by module: {shown}" +
+              (f", other: {rest}" if rest else ""))
+    locations = ", ".join(
+        f"{location}: {count}" for location, count in entries("rust-location"))
+    print(f"    by location: {locations}")
+    print("  NayDuck spice lines:")
+    print(f"    active: {REPORT[('nayduck', 'active')]}")
+    commented = sum(
+        REPORT[("nayduck-commented", label)] for label in ("todo", "ok", None))
+    print(f"    commented out: {commented} ({by_label('nayduck-commented')})")
+    missing = sum(
+        REPORT[("pytest-no-spice-version", label)] for label in ("ok", None))
+    print(f"    pytest lines without a spice version: {missing} "
+          f"({by_label('pytest-no-spice-version')})")
 
 
 def main() -> int:
     violations = (rust_violations() + nayduck_violations() +
                   missing_spice_version_violations())
+    print_report()
+    sys.stdout.flush()
     if not violations:
         return 0
     print("Tests skipped under SPICE without a reason:", file=sys.stderr)
