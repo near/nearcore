@@ -1223,8 +1223,6 @@ fn test_tx_forwarding_no_double_forwarding() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_tx_forward_around_epoch_boundary() {
     let epoch_length = 4;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
@@ -2639,7 +2637,6 @@ fn prepare_env_with_transaction() -> (TestEnv, CryptoHash) {
 /// carries in its chunk. The old-branch transaction must still be in the
 /// pool once the reorg completes.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_reorg_reintroduces_old_branch_tx_when_pool_is_full() {
     init_test_logger();
 
@@ -2787,7 +2784,6 @@ fn pool_tx_hashes(env: &TestEnv, shard_uid: ShardUId) -> HashSet<CryptoHash> {
 /// A tx that appears in chunks of both branches must not be reintroduced into
 /// the pool during reorg — it's already in the canonical chain.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_reorg_skips_overlap_txs_during_reintroduction() {
     init_test_logger();
 

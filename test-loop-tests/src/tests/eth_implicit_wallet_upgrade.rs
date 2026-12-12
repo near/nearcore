@@ -20,7 +20,6 @@ const FUNDED_BALANCE: Balance = Balance::from_near(5);
 /// Create an eth-implicit account before and after the `UpdatedEthWalletContract` protocol feature.
 /// After the feature, both accounts should have their contracts resolve to the new version.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_eth_implicit_account_wallet_contract_upgrade() {
     init_test_logger();
 

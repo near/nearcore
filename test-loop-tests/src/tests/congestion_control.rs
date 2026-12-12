@@ -48,8 +48,8 @@ fn slow_test_congestion_control_simple() {
 }
 
 #[test]
-// N/A under spice: missing chunks are applied as empty new chunks, so
-// missed_chunks_count is always 0 and shards never enter ShardStuck.
+// spice-ignore-ok: missing chunks are applied as empty new chunks, so missed_chunks_count is always
+// 0 and shards never enter ShardStuck.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_one_shard_congested() {
     init_test_logger();

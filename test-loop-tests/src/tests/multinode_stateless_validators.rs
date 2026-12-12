@@ -1,4 +1,6 @@
 use crate::setup::builder::TestLoopBuilder;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::transactions::execute_money_transfers;
 use itertools::Itertools;
 use near_async::messaging::Handler;
@@ -19,8 +21,6 @@ const NUM_CHUNK_VALIDATORS_ONLY: usize = 4;
 const NUM_VALIDATORS: usize = NUM_BLOCK_AND_CHUNK_PRODUCERS + NUM_CHUNK_VALIDATORS_ONLY;
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_stateless_validators_with_multi_test_loop() {
     init_test_logger();
 
@@ -69,6 +69,8 @@ fn slow_test_stateless_validators_with_multi_test_loop() {
         initial_epoch_id,
         accounts.clone(),
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 /// Returns the CurrentEpochValidatorInfo for each validator account for the given epoch id.

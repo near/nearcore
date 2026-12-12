@@ -155,8 +155,6 @@ fn slow_test_repro_1183() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_sync_from_archival_node() {
     init_test_logger();
 
@@ -270,6 +268,10 @@ fn slow_test_sync_from_archival_node() {
     }
 
     env.test_loop.run_until(|_| *largest_height.read() >= 50, Duration::seconds(20));
+    // Check: the nodes that stayed connected execute up to height 50.
+    for idx in 0..3 {
+        env.node_runner(idx).run_until_executed_height(50);
+    }
 }
 
 #[test]

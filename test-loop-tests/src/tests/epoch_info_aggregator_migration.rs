@@ -4,6 +4,8 @@ use crate::tests::sync::util::{
     TEST_EPOCH_SYNC_HORIZON, far_horizon_height, run_until_synced, throttle_header_sync,
 };
 use crate::utils::account::create_account_id;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use near_async::time::Duration;
 use near_chain::ChainStoreAccess;
 use near_o11y::testonly::init_test_logger;
@@ -76,7 +78,6 @@ fn test_migration_54_to_55_rebuilds_epoch_info_aggregator_rows() {
 /// The block at one height is withheld and delivered after its canonical sibling and before
 /// the sibling's child, so both siblings are recorded while the final head is below them.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_migration_54_to_55_writes_rows_for_forks_above_final_head() {
     init_test_logger();
     let epoch_length = 10;
@@ -175,7 +176,6 @@ fn test_migration_54_to_55_blacklist_with_last_final_block_in_previous_epoch() {
 /// Stops a node in header sync after epoch sync, while its final head is still genesis, and
 /// restarts it after the migration.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_migration_54_to_55_during_header_sync_after_epoch_sync() {
     init_test_logger();
     let epoch_length = 10;
@@ -238,13 +238,14 @@ fn test_migration_54_to_55_during_header_sync_after_epoch_sync() {
     let restarted_idx = env.restart_node("new_node-restart", node_state);
     run_until_synced(&mut env.test_loop, &env.node_datas, restarted_idx, 0);
     env.node_runner(restarted_idx).run_for_number_of_blocks(2 * epoch_length as usize);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 /// Sets the final head to the previous epoch's last block after epoch sync. Epoch sync stores
 /// the `BlockInfo` of the previous epoch's first, second-last and last blocks only, so walking
 /// back from that final head to its epoch start fails.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_migration_54_to_55_with_final_head_in_previous_epoch_after_epoch_sync() {
     init_test_logger();
     let epoch_length = 10;
