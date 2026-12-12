@@ -890,6 +890,8 @@ fn test_forged_global_contract_nonce_does_not_crash_target() {
 }
 
 #[test]
+// TODO(spice-test): spice chunks carry no receipts, so a spice version would forge the incoming
+// receipt proofs instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_transfer_to_gas_key_overflow_does_not_crash_target() {
     run_forged_receipts_test(|producer, receiver, _| {
@@ -915,6 +917,8 @@ fn test_forged_transfer_to_gas_key_overflow_does_not_crash_target() {
 }
 
 #[test]
+// TODO(spice-test): spice chunks carry no receipts, so a spice version would forge the incoming
+// receipt proofs instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_gas_key_refund_overflow_does_not_crash_target() {
     run_forged_receipts_test(|producer, receiver, _| {
@@ -944,6 +948,8 @@ fn test_forged_gas_key_refund_overflow_does_not_crash_target() {
 }
 
 #[test]
+// TODO(spice-test): spice chunks carry no receipts, so a spice version would forge the incoming
+// receipt proofs instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_transfer_over_locked_stake_does_not_crash_target() {
     run_forged_receipts_test(|producer, receiver, _| {
@@ -965,6 +971,8 @@ fn test_forged_transfer_over_locked_stake_does_not_crash_target() {
 }
 
 #[test]
+// TODO(spice-test): spice chunks carry no receipts, so a spice version would forge the incoming
+// receipt proofs instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_input_data_id_shared_by_two_receipts_does_not_crash_target() {
     run_forged_receipts_test(|producer, receiver, _| {
@@ -983,6 +991,8 @@ fn test_forged_input_data_id_shared_by_two_receipts_does_not_crash_target() {
 }
 
 #[test]
+// TODO(spice-test): spice chunks carry no receipts, so a spice version would forge the incoming
+// receipt proofs instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_duplicate_receipt_id_does_not_crash_target() {
     run_forged_receipts_test(|producer, receiver, _| {
@@ -1011,6 +1021,8 @@ fn test_forged_duplicate_receipt_id_does_not_crash_target() {
 }
 
 #[test]
+// TODO(spice-test): spice chunks carry no receipts, so a spice version would forge the incoming
+// receipt proofs instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_gas_key_balance_sum_overflow_on_delete_account_does_not_crash_target() {
     run_forged_receipts_test(|producer, receiver, _| {
@@ -1065,6 +1077,8 @@ fn function_call_receipt(producer: &AccountId, deposit: Balance) -> ActionReceip
 }
 
 #[test]
+// TODO(spice-test): spice chunks carry no receipts, so a spice version would forge the incoming
+// receipt proofs instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_function_call_deposit_overflow_does_not_crash_target() {
     run_forged_receipts_test(|producer, receiver, _| {
@@ -1077,6 +1091,8 @@ fn test_forged_function_call_deposit_overflow_does_not_crash_target() {
 }
 
 #[test]
+// TODO(spice-test): spice chunks carry no receipts, so a spice version would forge the incoming
+// receipt proofs instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_identical_function_call_receipts_do_not_crash_target() {
     let mut env = build_env(None);
@@ -1103,6 +1119,8 @@ fn test_forged_identical_function_call_receipts_do_not_crash_target() {
 }
 
 #[test]
+// TODO(spice-test): spice chunks carry no receipts, so a spice version would forge the incoming
+// receipt proofs instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_withdraw_from_gas_key_overflow_does_not_crash_target() {
     run_forged_receipts_test(|producer, receiver, _| {
@@ -1180,6 +1198,8 @@ fn receipt_with_id(
 /// taken. The duplicate check in `process_incoming_receipts` only compares incoming ids, so it does
 /// not see the collision.
 #[test]
+// TODO(spice-test): spice chunks carry no receipts, so a spice version would forge the incoming
+// receipt proofs instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_receipt_id_matching_delayed_receipt_does_not_crash_target() {
     let gas_limit = Gas::from_teragas(300);
@@ -1297,6 +1317,8 @@ fn postponed_receipt_identity(
 /// receipt's place. Satisfying the forged receipt then deletes the entries the honest receipt still
 /// needs, and the honest data receipt that arrives later finds the state incomplete.
 #[test]
+// TODO(spice-test): spice chunks carry no receipts, so a spice version would forge the incoming
+// receipt proofs instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_receipt_id_matching_postponed_receipt_does_not_crash_target() {
     let gas_limit = Gas::from_teragas(300);
@@ -1475,6 +1497,8 @@ fn pending_promise_yield(
 /// `PrepareTaskKey`. The id the forged receipt reuses belongs to a receipt in state, not to another
 /// incoming receipt, so the duplicate check in `process_incoming_receipts` does not see it.
 #[test]
+// TODO(spice-test): spice chunks carry no receipts, so a spice version would forge the incoming
+// receipt proofs instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_resume_of_promise_yield_sharing_receipt_id_does_not_crash_target() {
     let yield_payload = b"forged yield payload".to_vec();
