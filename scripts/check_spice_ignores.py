@@ -13,9 +13,10 @@ and a NayDuck run line with `protocol_feature_spice` that is commented out in
     TODO(spice-test): <what is missing>
     spice-ignore-ok: <reason>
 
-Every active pytest or mocknet line in `nightly/*.txt` also needs a SPICE
-version: the same command with `protocol_feature_spice`, active or commented
-out, or a `spice-ignore-ok: <reason>` comment right above it.
+Every active pytest, expensive or mocknet line in `nightly/*.txt` also needs a
+SPICE version: the same command with `protocol_feature_spice`, active or
+commented out, or a comment right above it: `TODO(spice-test)` if the SPICE
+version is still to be written, `spice-ignore-ok` if SPICE does not apply.
 
 A test that returns at once under SPICE, with
 `if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { return; }`, passes
@@ -199,9 +200,9 @@ def nayduck_violations() -> list[str]:
         lines = path.read_text().splitlines()
         for idx, line in enumerate(lines):
             text = line.strip()
-            if "protocol_feature_spice" in text and re.match(
-                    r"(?:pytest|expensive|mocknet)\s", text):
-                REPORT[("nayduck", "active")] += 1
+            enabled = re.match(r"(pytest|expensive|mocknet)\s", text)
+            if enabled and "protocol_feature_spice" in text:
+                REPORT[("nayduck-enabled", enabled.group(1))] += 1
             if not NAYDUCK_RUN_LINE.match(
                     text) or "protocol_feature_spice" not in text:
                 continue
@@ -221,7 +222,7 @@ def nayduck_violations() -> list[str]:
     return violations
 
 
-PYTEST_RUN_LINE = re.compile(r"^#?\s*(?:pytest|mocknet)\s")
+RUN_LINE = re.compile(r"^#?\s*(?:pytest|expensive|mocknet)\s")
 
 
 def pytest_command(line: str) -> str:
@@ -232,19 +233,18 @@ def pytest_command(line: str) -> str:
 
 
 def missing_spice_version_violations() -> list[str]:
-    """Active pytest lines without a spice version and without `spice-ignore-ok` above them."""
+    """Active run lines without a spice version and without a label above them."""
     violations = []
     for path in sorted(pathlib.Path("nightly").glob("*.txt")):
         lines = path.read_text().splitlines()
         spice_commands = {
             pytest_command(line)
             for line in lines
-            if PYTEST_RUN_LINE.match(line.strip()) and
-            "protocol_feature_spice" in line
+            if RUN_LINE.match(line.strip()) and "protocol_feature_spice" in line
         }
         for idx, line in enumerate(lines):
             text = line.strip()
-            if text.startswith("#") or not PYTEST_RUN_LINE.match(text):
+            if text.startswith("#") or not RUN_LINE.match(text):
                 continue
             if "protocol_feature_spice" in text or pytest_command(
                     text) in spice_commands:
@@ -254,13 +254,13 @@ def missing_spice_version_violations() -> list[str]:
             k = idx - 1
             while k >= 0:
                 prev = lines[k].strip()
-                if not prev.startswith("#") or PYTEST_RUN_LINE.match(prev):
+                if not prev.startswith("#") or RUN_LINE.match(prev):
                     break
                 above.append(prev)
                 k -= 1
-            is_ok = any("spice-ignore-ok:" in prev for prev in above)
-            REPORT[("pytest-no-spice-version", "ok" if is_ok else None)] += 1
-            if not is_ok:
+            kind = label(above)
+            REPORT[("no-spice-version", kind and kind.split(":")[0])] += 1
+            if kind is None:
                 violations.append(f"{path}:{idx + 1} (no spice version)")
     return violations
 
@@ -307,14 +307,16 @@ def print_report() -> None:
         f"{location}: {count}" for location, count in entries("rust-location"))
     print(f"    by location: {locations}")
     print("  NayDuck spice lines:")
-    print(f"    active: {REPORT[('nayduck', 'active')]}")
+    enabled = entries("nayduck-enabled")
+    kinds = ", ".join(f"{kind}: {count}" for kind, count in enabled)
+    print(f"    enabled: {sum(count for _, count in enabled)} ({kinds})")
     commented = sum(
         REPORT[("nayduck-commented", label)] for label in ("todo", "ok", None))
     print(f"    commented out: {commented} ({by_label('nayduck-commented')})")
     missing = sum(
-        REPORT[("pytest-no-spice-version", label)] for label in ("ok", None))
-    print(f"    pytest lines without a spice version: {missing} "
-          f"({by_label('pytest-no-spice-version')})")
+        REPORT[("no-spice-version", label)] for label in ("todo", "ok", None))
+    print(f"    run lines without a spice version: {missing} "
+          f"({by_label('no-spice-version')})")
 
 
 def main() -> int:
@@ -329,7 +331,7 @@ def main() -> int:
         print(f"  {violation}", file=sys.stderr)
     print(
         "\nAdd a comment right above each one: `TODO(spice-test): <what is missing>` or\n"
-        "`spice-ignore-ok: <reason>`. For a pytest line with no spice version, add the\n"
+        "`spice-ignore-ok: <reason>`. For a NayDuck line with no spice version, add the\n"
         "spice version (commented out under a `TODO(spice-test)` if it does not pass yet)\n"
         "or a `spice-ignore-ok` comment. See the Testing section of AGENTS.md.",
         file=sys.stderr,

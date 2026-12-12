@@ -22,7 +22,7 @@ formatting preferences before creating PRs.
 - A test ignored under SPICE needs one of two comments above its `#[cfg_attr(feature = "protocol_feature_spice", ignore)]`:
   - `// TODO(spice-test): <what is missing>` while a fix or SPICE support is pending. Add the area's tag after it when another area owns the fix, for example `TODO(spice-test, spice-resharding)`.
   - `// spice-ignore-ok: <reason>` when SPICE does not apply to the test, for example because it runs at a protocol version before SPICE. Keep these ignores.
-- The same comments apply to a commented-out `protocol_feature_spice` line in `nightly/*.txt`. Every pytest line there also needs a SPICE version or a `spice-ignore-ok` comment. `scripts/check_spice_ignores.py` checks both in CI.
+- The same comments apply to a commented-out `protocol_feature_spice` line in `nightly/*.txt`. Every pytest, expensive or mocknet line there also needs a SPICE version, or a `TODO(spice-test)` or `spice-ignore-ok` comment above it. `scripts/check_spice_ignores.py` checks both in CI.
 - Before removing a `TODO(spice-test)` ignore, check that the test runs SPICE blocks and fails when the SPICE path it covers is skipped. A test can pass under SPICE without exercising it.
 
 ## Formatting
