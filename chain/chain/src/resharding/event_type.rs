@@ -591,12 +591,13 @@ mod tests {
         use near_store::test_utils::create_test_store;
 
         let store = create_test_store();
-        let base_layout = ShardLayout::single_shard();
+        let s0 = ShardId::new(0);
+        let base_layout = ShardLayout::v2(vec![], vec![s0], Some(BTreeMap::from([(s0, vec![s0])])));
         let genesis =
             Genesis::from_accounts(Clock::real(), vec![account!("aa")], 1, base_layout.clone());
         let epoch_manager = EpochManager::new_arc_handle(store.clone(), &genesis.config, None);
 
-        let parent_shard = ShardUId::single_shard();
+        let parent_shard = ShardUId::from_shard_id_and_layout(s0, &base_layout);
         let boundary = account!("mm");
         let new_layout = ShardLayout::derive_shard_layout(&base_layout, boundary.clone());
         let children = new_layout.get_children_shards_uids(parent_shard.shard_id()).unwrap();
