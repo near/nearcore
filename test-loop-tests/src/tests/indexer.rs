@@ -26,7 +26,6 @@ use near_primitives::types::{AccountId, Balance, BlockHeight, Finality, NumBlock
 use near_primitives::utils::{
     create_ecc_outcome_id, get_block_shard_id, get_outcome_id_block_hash,
 };
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
     AccountContractView, ActionView, ExecutionStatusView, ReceiptEnumView, ReceiptView,
     StateChangeCauseView, StateChangeValueView, TransactionEnvelopeView,
@@ -52,8 +51,6 @@ fn test_indexer_basic() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_local_receipt() {
     init_test_logger();
 
@@ -87,6 +84,7 @@ fn test_indexer_local_receipt() {
 /// An external call is streamed with its outcome under its unique id, and the receipt it sends to
 /// its own contract is an incoming receipt of the next chunk, as for a receipt's run.
 #[test]
+// TODO(spice): chunk producers do not pack external calls under spice yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_external_call() {
     init_test_logger();
@@ -164,8 +162,6 @@ fn ecc_self_transfer_contract() -> Vec<u8> {
 /// the GC test only checks that the receipt is *stored*, while this test needs
 /// the callback to *execute* so the indexer has an outcome to index.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_instant_receipt() {
     init_test_logger();
 
@@ -258,8 +254,6 @@ fn test_indexer_instant_receipt() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_delayed_local_receipt() {
     init_test_logger();
 
@@ -307,8 +301,6 @@ fn test_indexer_delayed_local_receipt() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_failed_local_tx() {
     init_test_logger();
 
@@ -342,8 +334,6 @@ fn test_indexer_failed_local_tx() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_deploy_contract_local_tx() {
     init_test_logger();
     let mut env = setup();
@@ -379,8 +369,6 @@ fn test_indexer_deploy_contract_local_tx() {
 /// new metadata variant exists to surface, since the receiver account is
 /// `user_account` but the actually-executed code lives at the global hash.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_global_contract_function_call_metadata() {
     init_test_logger();
 
@@ -449,8 +437,6 @@ fn test_indexer_global_contract_function_call_metadata() {
 /// that the indexer returns receipt execution outcomes in the same order
 /// as the corresponding transactions, which is the execution order.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_receipt_execution_outcomes_order() {
     init_test_logger();
 
@@ -502,8 +488,6 @@ fn test_indexer_receipt_execution_outcomes_order() {
 /// `skip_broken_blocks` the streamer must give up on that height and carry on
 /// with the next one instead of terminating the node.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_skip_broken_block() {
     init_test_logger();
 
@@ -522,8 +506,6 @@ fn test_indexer_skip_broken_block() {
 
 /// Two consecutive broken blocks are correctly skipped when `skip_broken_blocks` is enabled.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_skip_adjacent_broken_blocks() {
     init_test_logger();
 
@@ -548,8 +530,6 @@ fn test_indexer_skip_adjacent_broken_blocks() {
 /// The very same block must instead terminate a regular indexer: silently
 /// dropping it would leave an unnoticed gap in the stream.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 #[should_panic(expected = "failed to build streamer message at height")]
 fn test_indexer_broken_block_terminates_streamer() {
     init_test_logger();
@@ -733,10 +713,6 @@ fn receive_indexer_message(
         |client| client.experimental_indexer_block(message.block.header.hash),
         Duration::seconds(5),
     );
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        assert_eq!(response.unwrap_err().data.as_ref().unwrap()["name"], "UNSUPPORTED");
-        return message;
-    }
     let response = response.unwrap();
     let direct: StreamerMessage = from_value(to_value(&response).unwrap()).unwrap();
     assert_eq!(to_value(&direct).unwrap(), to_value(&message).unwrap());
@@ -775,7 +751,6 @@ fn deploy_test_contract(env: &mut TestLoopEnv) {
 }
 
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_state_changes_and_retained_history() {
     let mut env = setup();
     deploy_test_contract(&mut env);
@@ -813,11 +788,10 @@ fn test_indexer_rpc_state_changes_and_retained_history() {
 }
 
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_rejects_missing_execution_indexes() {
     for column in [DBCol::OutcomeIds, DBCol::ProcessedReceiptIds] {
         let mut env = setup();
-        let block_hash = env.validator().head().last_block_hash;
+        let block_hash = env.validator().last_executed().last_block_hash;
         let key = get_block_shard_id(&block_hash, 0.into());
         let store = env.validator().store();
         assert!(store.exists(column, &key));
@@ -836,7 +810,6 @@ fn test_indexer_rpc_rejects_missing_execution_indexes() {
 }
 
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_rejects_missing_outcome_or_receipt() {
     for drop_outcome in [true, false] {
         let mut env = setup();
@@ -914,10 +887,9 @@ fn test_indexer_rpc_requires_execution_data() {
 }
 
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_rejects_concurrent_assembly() {
     let mut env = setup();
-    let block_hash = env.validator().head().last_block_hash;
+    let block_hash = env.validator().last_executed().last_block_hash;
     let (first, second) = env
         .node_runner(0)
         .run_with_jsonrpc_client(
@@ -942,7 +914,6 @@ fn test_indexer_rpc_rejects_concurrent_assembly() {
 }
 
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_rpc_tracks_multiple_shards() {
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
