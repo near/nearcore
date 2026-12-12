@@ -17,6 +17,7 @@ use near_replay::{ChunkReplayResult, MemtrieShardReplayController};
 /// store and advance backwards to the block containing the calls,
 /// verifying chunk extras and execution outcomes match.
 #[test]
+// TODO(spice-test): the replay controller fails under spice on a missing ChunkExtra.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_replay_chunks_controller() {
     init_test_logger();

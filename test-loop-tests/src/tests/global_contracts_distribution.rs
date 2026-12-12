@@ -28,6 +28,7 @@ use std::sync::Arc;
 const EPOCH_LENGTH: BlockHeightDelta = 5;
 
 #[test]
+// TODO(spice-test, spice-resharding): resharding under spice is not supported yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_stale_global_contract_distribution_after_double_resharding() {
     init_test_logger();
@@ -260,6 +261,7 @@ fn test_global_receipt_distribution_at_resharding_boundary() {
 /// Verifies all shards have the newer version by calling a function that only
 /// exists in the rs_contract.
 #[test]
+// TODO(spice-test): times out under spice; the cause is not known yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_global_contract_nonce_prevents_stale_overwrite() {
     init_test_logger();
@@ -481,6 +483,8 @@ fn test_global_distribution_receipt_has_receipt_to_tx() {
 /// install contract code on shards. Their ReceiptToTx entries are tracked via
 /// `ReceiptSource::ReceiptToTxGc` in ProcessedReceiptIds and cleaned up during GC.
 #[test]
+// TODO(spice-test): under spice the deploy transaction has no execution outcome when the test reads
+// it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_global_distribution_receipt_to_tx_gc() {
     init_test_logger();

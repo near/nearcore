@@ -456,6 +456,7 @@ fn test_data_receipt_receipt_to_tx_gc() {
 /// are tracked via `ReceiptSource::ReceiptToTxGc` in ProcessedReceiptIds and cleaned up
 /// during GC.
 #[test]
+// TODO(spice-test): no PromiseResume receipt is found at the yield timeout under spice.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_promise_resume_receipt_to_tx_gc() {
     init_test_logger();
