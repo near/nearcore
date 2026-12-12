@@ -1666,7 +1666,7 @@ impl Chain {
         // Check which blocks were downloaded during state sync
         // and set the tail and chunk tail accordingly
         let tail_block_hash = self
-            .get_extra_sync_block_hashes(&prev_hash)
+            .get_extra_sync_block_hashes(&prev_hash)?
             .into_iter()
             .min_by_key(|block_hash| self.get_block_header(block_hash).unwrap().height())
             .unwrap_or(prev_hash);

@@ -9,6 +9,8 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::PartialMerkleTree;
 use near_primitives::test_utils::TestBlockBuilder;
 use near_primitives::validator_signer::ValidatorSigner;
+use near_store::DBCol;
+use near_store::adapter::StoreAdapter;
 use std::sync::Arc;
 
 fn build_blocks(
@@ -196,4 +198,74 @@ fn chain_sync_headers_records_spice_block_info() {
         );
         assert_matches!(block_info.as_ref(), BlockInfo::V5(_));
     }
+}
+
+/// Builds a chain of `num_blocks` blocks on top of genesis and processes them.
+fn process_blocks(
+    chain: &mut Chain,
+    signer: Arc<ValidatorSigner>,
+    num_blocks: u64,
+) -> Vec<Arc<Block>> {
+    let mut blocks = vec![chain.get_block(&chain.genesis().hash().clone()).unwrap()];
+    for i in 0..num_blocks as usize {
+        let block =
+            TestBlockBuilder::from_prev_block(Clock::real(), &blocks[i], signer.clone()).build();
+        chain.process_block_test(block.clone()).unwrap();
+        blocks.push(block);
+    }
+    blocks
+}
+
+#[test]
+fn extra_sync_block_hashes_without_sync_prev_block() {
+    init_test_logger();
+    let (chain, _, _, _) = setup(Clock::real());
+
+    // The sync prev block is not downloaded yet, so there are no extra blocks
+    // to ask for until it arrives.
+    let unknown_hash = CryptoHash::hash_bytes(b"sync prev block");
+    assert_eq!(chain.get_extra_sync_block_hashes(&unknown_hash).unwrap(), vec![]);
+}
+
+#[test]
+fn extra_sync_block_hashes_walks_back_to_min_height_included() {
+    init_test_logger();
+    let (mut chain, _, _, signer) = setup(Clock::real());
+    let blocks = process_blocks(&mut chain, signer, 4);
+    let sync_prev_block = &blocks[4];
+
+    let expected: Vec<CryptoHash> = if sync_prev_block.header().is_spice() {
+        // With spice the extra blocks are the certification window, which
+        // stops before genesis. These blocks certify no chunks, so the window
+        // reaches back to the block after genesis.
+        blocks[1..4].iter().rev().map(|block| *block.hash()).collect()
+    } else {
+        let min_height_included = sync_prev_block.chunks().min_height_included().unwrap();
+        blocks[..4]
+            .iter()
+            .rev()
+            .filter(|block| block.header().height() >= min_height_included)
+            .map(|block| *block.hash())
+            .collect()
+    };
+    assert!(!expected.is_empty());
+    assert_eq!(chain.get_extra_sync_block_hashes(sync_prev_block.hash()).unwrap(), expected);
+}
+
+#[test]
+fn extra_sync_block_hashes_returns_error_for_missing_header() {
+    init_test_logger();
+    let (mut chain, _, _, signer) = setup(Clock::real());
+    let blocks = process_blocks(&mut chain, signer, 4);
+    let sync_prev_block = &blocks[4];
+    // The walk goes through block 3 only if that block is at or above the min
+    // height included, which holds for blocks that carry the genesis chunks.
+    assert!(sync_prev_block.chunks().min_height_included().unwrap() <= blocks[3].header().height());
+
+    let mut store_update = chain.chain_store().store().store_update();
+    store_update.delete(DBCol::BlockHeader, blocks[3].hash().as_bytes());
+    store_update.commit();
+
+    let err = chain.get_extra_sync_block_hashes(sync_prev_block.hash()).unwrap_err();
+    assert_matches!(err, Error::DBNotFoundErr(_));
 }

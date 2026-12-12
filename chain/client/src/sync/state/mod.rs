@@ -243,14 +243,14 @@ impl StateSync {
         block_header: &BlockHeader,
         peers_ahead: &[PeerAdvertisedHead],
         peer_selector: &mut PeerSelector,
-    ) -> Vec<(CryptoHash, PeerId)> {
+    ) -> Result<Vec<(CryptoHash, PeerId)>, near_chain::Error> {
         let now = self.clock.now_utc();
 
         let sync_hash = *block_header.hash();
         let prev_hash = *block_header.prev_hash();
 
         let mut needed_block_hashes = vec![prev_hash, sync_hash];
-        let mut extra_block_hashes = chain.get_extra_sync_block_hashes(&prev_hash);
+        let mut extra_block_hashes = chain.get_extra_sync_block_hashes(&prev_hash)?;
         tracing::trace!(target: "sync", ?needed_block_hashes, ?extra_block_hashes, "request_sync_blocks: block hashes for state sync");
         needed_block_hashes.append(&mut extra_block_hashes);
         let mut blocks_to_request = vec![];
@@ -286,7 +286,7 @@ impl StateSync {
 
         tracing::trace!(target: "sync", num_blocks_to_request = blocks_to_request.len(), "request_sync_blocks: done");
 
-        blocks_to_request
+        Ok(blocks_to_request)
     }
 
     /// Main loop for the normal sync handler path. Requests sync blocks,
@@ -311,7 +311,7 @@ impl StateSync {
         // Waiting for all the sync blocks to be available because they are
         // needed to finalize state sync.
         let blocks_to_request =
-            self.request_sync_blocks(chain, &block_header, &peers.peers_ahead, peer_selector);
+            self.request_sync_blocks(chain, &block_header, &peers.peers_ahead, peer_selector)?;
         if !blocks_to_request.is_empty() {
             return Ok(StateSyncResult::NeedBlocks(blocks_to_request));
         }
