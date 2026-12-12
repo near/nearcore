@@ -1,5 +1,4 @@
 use crate::resharding::event_type::ReshardingEventType;
-use crate::resharding::trie_state_resharder::TrieStateResharder;
 use crate::{Chain, ChainStoreAccess};
 use near_chain_primitives::Error;
 use near_epoch_manager::EpochManagerAdapter;
@@ -7,7 +6,6 @@ use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_primitives::block::Tip;
 use near_store::ShardUId;
 use near_store::flat::{FlatStorageManager, FlatStorageReshardingStatus, FlatStorageStatus};
-use std::collections::BTreeSet;
 
 impl Chain {
     pub fn init_flat_storage(&self) -> Result<(), Error> {
@@ -87,12 +85,12 @@ fn init_flat_storage_for_resharding_parents(
     store: &near_store::Store,
     flat_storage_manager: &FlatStorageManager,
 ) -> Result<(), Error> {
-    let shard_layout = epoch_manager.get_shard_layout(&chain_head.epoch_id)?;
-    let mut parent_shard_uids: BTreeSet<ShardUId> =
-        shard_layout.get_split_parent_shard_uids().into_iter().collect();
-    if let Some(pending_parent) = TrieStateResharder::load_pending_parent_shard_uid(store) {
-        parent_shard_uids.insert(pending_parent);
-    }
+    epoch_manager.get_shard_layout(&chain_head.epoch_id)?;
+    let mut parent_shard_uids = ReshardingEventType::collect_candidate_parent_shards(
+        epoch_manager,
+        store,
+        &chain_head.epoch_id,
+    );
     for event in ReshardingEventType::load_scheduled_split_events(store) {
         parent_shard_uids.insert(event.parent_shard);
     }

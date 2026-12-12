@@ -32,8 +32,13 @@ pub(crate) fn load_memtries_on_chain_startup(
     tries: &ShardTries,
 ) -> Result<(), Error> {
     let store = chain_store.store();
-    let events_by_parent =
-        ReshardingEventType::find_active_split_events_by_parent(epoch_manager, &store, tip);
+    let chain_store_adapter = store.chain_store();
+    let events_by_parent = ReshardingEventType::find_active_split_events_by_parent(
+        epoch_manager,
+        &chain_store_adapter,
+        &store,
+        tip,
+    );
     if events_by_parent.is_empty() {
         tries.load_memtries_for_enabled_shards(
             tracked_shards,
@@ -43,6 +48,7 @@ pub(crate) fn load_memtries_on_chain_startup(
         return Ok(());
     }
 
+    let tip_shard_layout = epoch_manager.get_shard_layout(&tip.epoch_id)?;
     let flat_store = store.flat_store();
     let chunk_store = chain_store.chunk_store();
     let mut all_children_to_recreate = BTreeSet::new();
@@ -50,15 +56,20 @@ pub(crate) fn load_memtries_on_chain_startup(
         ShardUId,
         Vec<ReshardingSplitShardParams>,
         Vec<ShardUId>,
-        bool,
+        Vec<ShardUId>,
         bool,
     )> = Vec::new();
 
     for (parent_shard, candidates) in events_by_parent {
-        let Some(rep) = candidates.first() else {
+        if candidates.is_empty() {
             continue;
-        };
-        let child_shards = rep.children_shards();
+        }
+        let child_shards: Vec<ShardUId> = candidates
+            .iter()
+            .flat_map(|c| c.children_shards())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let children_to_recreate: Vec<ShardUId> = tracked_shards
             .iter()
             .copied()
@@ -76,18 +87,35 @@ pub(crate) fn load_memtries_on_chain_startup(
             .collect();
         all_children_to_recreate.extend(children_to_recreate.iter().copied());
 
-        let at_resharding_block =
-            candidates.iter().any(|event| tip.last_block_hash == event.resharding_block.hash);
-        let need_parent_at_resharding_block = at_resharding_block
+        let in_parent_layout = tip_shard_layout.shard_uids().any(|u| u == parent_shard);
+        let need_parent_at_resharding_block = in_parent_layout
             && (tries.should_load_memtrie(&parent_shard)
                 || shard_uid_pending_resharding == Some(&parent_shard));
+        let children_to_register: Vec<ShardUId> = if in_parent_layout {
+            child_shards
+                .iter()
+                .copied()
+                .filter(|child| {
+                    children_to_recreate.contains(child)
+                        || (need_parent_at_resharding_block
+                            && candidates.iter().any(|ev| {
+                                shard_tracker.cares_about_shard_this_or_next_epoch(
+                                    &ev.resharding_block.hash,
+                                    child.shard_id(),
+                                )
+                            }))
+                })
+                .collect()
+        } else {
+            children_to_recreate.clone()
+        };
 
-        if !children_to_recreate.is_empty() || need_parent_at_resharding_block {
+        if !children_to_register.is_empty() {
             parent_plans.push((
                 parent_shard,
                 candidates,
                 children_to_recreate,
-                at_resharding_block,
+                children_to_register,
                 need_parent_at_resharding_block,
             ));
         }
@@ -104,7 +132,7 @@ pub(crate) fn load_memtries_on_chain_startup(
         parent_shard,
         candidates,
         children_to_recreate,
-        at_resharding_block,
+        children_to_register,
         need_parent_at_resharding_block,
     ) in parent_plans
     {
@@ -129,7 +157,13 @@ pub(crate) fn load_memtries_on_chain_startup(
             if !has_parent_root {
                 continue;
             }
-            for retain_mode in [RetainMode::Left, RetainMode::Right] {
+            for (retain_mode, child_uid) in [
+                (RetainMode::Left, event.left_child_shard),
+                (RetainMode::Right, event.right_child_shard),
+            ] {
+                if !children_to_register.contains(&child_uid) {
+                    continue;
+                }
                 let parent_trie = tries.get_trie_for_shard(parent_shard, parent_state_root);
                 let trie_changes =
                     parent_trie.retain_split_shard(&event.boundary_account, retain_mode)?;
@@ -158,21 +192,6 @@ pub(crate) fn load_memtries_on_chain_startup(
                 tries.unload_memtrie(&parent_shard);
             }
             continue;
-        };
-
-        let children_to_register: Vec<ShardUId> = if at_resharding_block {
-            candidates[0]
-                .children_shards()
-                .into_iter()
-                .filter(|child| {
-                    children_to_recreate.contains(child)
-                        || (tries.should_load_memtrie(child)
-                            && shard_tracker
-                                .cares_about_shard(&tip.last_block_hash, child.shard_id()))
-                })
-                .collect()
-        } else {
-            children_to_recreate.clone()
         };
 
         tries.freeze_parent_memtrie_for_startup(

@@ -36,9 +36,12 @@ pub struct ReshardingActor {
     /// handling forks in the chain.
     /// We start resharding when one of the resharding block becomes final.
     resharding_events: HashMap<ShardUId, Vec<ReshardingSplitShardParams>>,
-    /// Indicates whether resharding has started for a given parent shard.
-    /// This is used to prevent resharding from being started multiple times for the same parent shard.
+    /// Tracks parent shards currently running or finished in resharding so it isn't started twice.
     resharding_started: HashSet<ShardUId>,
+    /// Tracks parent shards that already have an active `schedule_resharding` polling loop.
+    scheduling_parents: HashSet<ShardUId>,
+    /// Defer handling `ScheduleResharding` polling/starts until `resume_on_startup` finishes.
+    startup_resume_done: bool,
     /// Takes care of performing resharding on the flat storage.
     flat_storage_resharder: FlatStorageResharder,
     /// Takes care of performing resharding on the trie state.
@@ -55,7 +58,7 @@ pub struct ReshardingActor {
     pub adv_task_delay_by_blocks: BlockHeightDelta,
     /// TEST ONLY. Tracks parent shards whose child shard flat storage statuses have been
     /// pre-set to `CreatingChild` during the artificial delay. This ensures the
-    /// `StateSnapshotActor` can detect pending resharding before it actually starts.
+    /// StateSnapshotActor can detect pending resharding before it actually starts.
     #[cfg(feature = "test_features")]
     child_shard_status_prepared: HashSet<ShardUId>,
 }
@@ -63,6 +66,8 @@ pub struct ReshardingActor {
 enum ReshardingSchedulingStatus {
     StartResharding(ReshardingSplitShardParams),
     WaitForFinalBlock,
+    /// All scheduled candidates were superseded (e.g. via state sync) or pruned past finality.
+    Obsolete,
     /// Resharding block is final but start is artificially delayed for testing.
     /// Contains the child shard UIDs needed to pre-set flat storage statuses.
     #[cfg(feature = "test_features")]
@@ -123,6 +128,8 @@ impl ReshardingActor {
             chain_store,
             resharding_events: HashMap::new(),
             resharding_started: HashSet::new(),
+            scheduling_parents: HashSet::new(),
+            startup_resume_done: false,
             flat_storage_resharder,
             trie_state_resharder,
             resharding_handle,
@@ -144,6 +151,24 @@ impl ReshardingActor {
         self.test_interrupt.set(phase, after_batches);
     }
 
+    fn should_abort_startup_resume(&self) -> bool {
+        if self.resharding_handle.0.is_cancelled() {
+            return true;
+        }
+        if let Some((pending_parent, pending_height)) =
+            self.trie_state_resharder.pending_parent_and_height()
+        {
+            tracing::error!(
+                target: "resharding",
+                ?pending_parent,
+                pending_height,
+                "trie state resharding status remains pending after startup resume failure; pausing future resharding schedules"
+            );
+            return true;
+        }
+        false
+    }
+
     /// Checks on startup if a resharding operation was interrupted or scheduled before restart
     /// and either resumes it or re-schedules it.
     fn resume_on_startup(&mut self, ctx: &mut dyn DelayedActionRunner<Self>) {
@@ -151,9 +176,7 @@ impl ReshardingActor {
             self.trie_state_resharder.pending_parent_and_height()
         {
             self.resume_interrupted_resharding_blocking(parent_shard_uid, Some(resharding_height));
-            if self.resharding_handle.0.is_cancelled()
-                || self.trie_state_resharder.pending_parent_and_height().is_some()
-            {
+            if self.should_abort_startup_resume() {
                 return;
             }
         }
@@ -161,6 +184,7 @@ impl ReshardingActor {
         let (legacy_actions, events_by_parent) = {
             let store = self.runtime_adapter.store();
             let Ok(tip) = self.chain_store.head() else {
+                self.startup_resume_done = true;
                 return;
             };
             let flat_store = store.flat_store();
@@ -196,22 +220,24 @@ impl ReshardingActor {
             let mut events_by_parent: BTreeMap<ShardUId, Vec<ReshardingSplitShardParams>> =
                 BTreeMap::new();
             for event in ReshardingEventType::load_scheduled_split_events(&store) {
-                if ReshardingEventType::is_split_active(&store, &event) {
+                if ReshardingEventType::is_split_active(&store, &event)
+                    && !ReshardingEventType::is_finalized_out(&self.chain_store, &event)
+                {
                     events_by_parent.entry(event.parent_shard).or_default().push(event);
                 }
             }
             (legacy_actions, events_by_parent)
         };
 
+        let mut legacy_parents = HashSet::new();
         for (parent_uid, maybe_event) in legacy_actions {
-            if self.resharding_handle.0.is_cancelled()
-                || self.trie_state_resharder.pending_parent_and_height().is_some()
-            {
+            if self.should_abort_startup_resume() {
                 return;
             }
             if self.resharding_started.contains(&parent_uid) {
                 continue;
             }
+            legacy_parents.insert(parent_uid);
             if let Some(event) = maybe_event {
                 self.resume_legacy_splitting_parent(&event);
             } else {
@@ -225,13 +251,14 @@ impl ReshardingActor {
             }
         }
 
+        if self.should_abort_startup_resume() {
+            return;
+        }
+
         for (parent_shard, candidates) in events_by_parent {
-            if self.resharding_handle.0.is_cancelled()
-                || self.trie_state_resharder.pending_parent_and_height().is_some()
+            if self.resharding_started.contains(&parent_shard)
+                || legacy_parents.contains(&parent_shard)
             {
-                return;
-            }
-            if self.resharding_started.contains(&parent_shard) {
                 continue;
             }
             tracing::info!(
@@ -243,8 +270,24 @@ impl ReshardingActor {
             for split_shard_event in candidates {
                 self.push_scheduled_event(split_shard_event);
             }
+        }
+
+        self.startup_resume_done = true;
+
+        let pending_parents: Vec<ShardUId> = self
+            .resharding_events
+            .keys()
+            .copied()
+            .filter(|parent| {
+                !self.resharding_started.contains(parent) && !legacy_parents.contains(parent)
+            })
+            .collect();
+        for parent_shard in pending_parents {
+            if self.should_abort_startup_resume() {
+                return;
+            }
             set_resharding_status(&parent_shard, ReshardingStatus::Scheduled);
-            self.schedule_resharding(parent_shard, ctx);
+            self.ensure_schedule_resharding(parent_shard, ctx);
         }
     }
 
@@ -260,6 +303,7 @@ impl ReshardingActor {
                 ?err,
                 "failed to initialize trie state resharding status on resume"
             );
+            self.resharding_started.insert(event.parent_shard);
             set_resharding_status(&event.parent_shard, ReshardingStatus::Failed);
             return;
         }
@@ -281,6 +325,7 @@ impl ReshardingActor {
             // transitioned parent status to SplittingParent.
             let Ok(tip) = self.chain_store.head() else {
                 tracing::error!(target: "resharding", "missing chain head when resuming resharding");
+                self.resharding_started.insert(parent_shard_uid);
                 set_resharding_status(&parent_shard_uid, ReshardingStatus::Failed);
                 return;
             };
@@ -298,6 +343,7 @@ impl ReshardingActor {
                     ?expected_height,
                     "missing split event when resuming flat storage resharding"
                 );
+                self.resharding_started.insert(parent_shard_uid);
                 set_resharding_status(&parent_shard_uid, ReshardingStatus::Failed);
                 return;
             };
@@ -368,7 +414,9 @@ impl ReshardingActor {
     }
 
     fn push_scheduled_event(&mut self, split_shard_event: ReshardingSplitShardParams) {
+        let chain_store = &self.chain_store;
         let events = self.resharding_events.entry(split_shard_event.parent_shard).or_default();
+        events.retain(|event| !ReshardingEventType::is_finalized_out(chain_store, event));
 
         if !events.is_empty() {
             // Validate the event parameters. We should never have two events with
@@ -378,7 +426,9 @@ impl ReshardingActor {
             assert_eq!(events[0].boundary_account, split_shard_event.boundary_account);
         }
 
-        events.push(split_shard_event);
+        if !events.contains(&split_shard_event) {
+            events.push(split_shard_event);
+        }
     }
 
     fn handle_schedule_resharding(
@@ -398,8 +448,25 @@ impl ReshardingActor {
         self.push_scheduled_event(split_shard_event);
         set_resharding_status(&parent_shard, ReshardingStatus::Scheduled);
 
+        if !self.startup_resume_done {
+            return;
+        }
+
         // Schedule the resharding task and wait for the resharding block to become final.
-        self.schedule_resharding(parent_shard, ctx);
+        self.ensure_schedule_resharding(parent_shard, ctx);
+    }
+
+    fn ensure_schedule_resharding(
+        &mut self,
+        parent_shard_uid: ShardUId,
+        ctx: &mut dyn DelayedActionRunner<Self>,
+    ) {
+        if self.resharding_started.contains(&parent_shard_uid)
+            || !self.scheduling_parents.insert(parent_shard_uid)
+        {
+            return;
+        }
+        self.schedule_resharding(parent_shard_uid, ctx);
     }
 
     // Wait for the resharding block to become final and then start resharding.
@@ -410,6 +477,7 @@ impl ReshardingActor {
     ) {
         match self.get_resharding_scheduling_status(parent_shard_uid) {
             ReshardingSchedulingStatus::StartResharding(event) => {
+                self.scheduling_parents.remove(&parent_shard_uid);
                 self.start_resharding_blocking(parent_shard_uid, event)
             }
             ReshardingSchedulingStatus::WaitForFinalBlock => {
@@ -421,6 +489,24 @@ impl ReshardingActor {
                         act.schedule_resharding(parent_shard_uid, ctx);
                     },
                 );
+            }
+            ReshardingSchedulingStatus::Obsolete => {
+                tracing::warn!(
+                    target: "resharding",
+                    ?parent_shard_uid,
+                    "removing obsolete scheduled resharding events"
+                );
+                self.scheduling_parents.remove(&parent_shard_uid);
+                self.resharding_events.remove(&parent_shard_uid);
+                let store = self.runtime_adapter.store();
+                let mut store_update = store.store_update();
+                ReshardingEventType::prune_scheduled_split_events_for_parent(
+                    &store,
+                    &self.chain_store,
+                    &mut store_update,
+                    parent_shard_uid,
+                );
+                store_update.commit();
             }
             #[cfg(feature = "test_features")]
             ReshardingSchedulingStatus::WaitForDelay { left_child_shard, right_child_shard } => {
@@ -447,7 +533,9 @@ impl ReshardingActor {
                 );
             }
             // The event is already started, no need to reschedule.
-            ReshardingSchedulingStatus::AlreadyStarted => {}
+            ReshardingSchedulingStatus::AlreadyStarted => {
+                self.scheduling_parents.remove(&parent_shard_uid);
+            }
         }
     }
 
@@ -465,9 +553,17 @@ impl ReshardingActor {
             return ReshardingSchedulingStatus::AlreadyStarted;
         }
 
-        let events = self.resharding_events.get(&parent_shard_uid).unwrap();
+        let Some(events) = self.resharding_events.get(&parent_shard_uid) else {
+            return ReshardingSchedulingStatus::Obsolete;
+        };
 
+        let store = self.runtime_adapter.store();
+        let flat_store = store.flat_store();
+        let parent_status = flat_store.get_flat_storage_status(parent_shard_uid);
+        let tail = self.chain_store.tail();
         let chain_final_height = self.chain_store.final_head().unwrap().height;
+        let mut any_non_obsolete = false;
+
         for event in events {
             tracing::info!(
                 %chain_final_height,
@@ -475,9 +571,21 @@ impl ReshardingActor {
                 "get_resharding_scheduling_status: head height and resharding_block"
             );
 
+            let children_already_ready = matches!(parent_status, FlatStorageStatus::Ready(_))
+                && event.children_shards().into_iter().any(|child| {
+                    matches!(flat_store.get_flat_storage_status(child), FlatStorageStatus::Ready(_))
+                });
+            if !ReshardingEventType::is_split_active(&store, event)
+                || children_already_ready
+                || event.resharding_block.height < tail
+            {
+                continue;
+            }
+
             // To check whether we can start resharding, we need to check if the resharding block is final.
             // We check if the resharding block is behind the final block and is part of the canonical chain.
             if event.resharding_block.height > chain_final_height {
+                any_non_obsolete = true;
                 continue;
             }
 
@@ -493,6 +601,8 @@ impl ReshardingActor {
                 continue;
             }
 
+            any_non_obsolete = true;
+
             // Check if resharding should be artificially delayed.
             // This behavior is configured through `adv_task_delay_by_blocks`
             #[cfg(feature = "test_features")]
@@ -507,7 +617,11 @@ impl ReshardingActor {
             return ReshardingSchedulingStatus::StartResharding(event.clone());
         }
 
-        ReshardingSchedulingStatus::WaitForFinalBlock
+        if any_non_obsolete {
+            ReshardingSchedulingStatus::WaitForFinalBlock
+        } else {
+            ReshardingSchedulingStatus::Obsolete
+        }
     }
 
     fn start_resharding_blocking(

@@ -808,6 +808,86 @@ mod tests {
         assert!(right_pin.is_some(), "right frozen child memtrie root must be pinnable");
     }
 
+    #[test]
+    fn test_trie_state_resharder_resume_terminal_status_cleanup() {
+        use near_store::flat::{BlockInfo, FlatStorageReshardingStatus, ParentSplitParameters};
+
+        let test = setup_test(false);
+        let store = test.runtime.store();
+        let new_layout = ShardLayout::derive_shard_layout(
+            &ShardLayout::single_shard(),
+            test.boundary_account.clone(),
+        );
+        let resharding_block = BlockInfo {
+            hash: test.parent_root,
+            height: test.resharding_block_height,
+            prev_hash: CryptoHash::default(),
+        };
+
+        // Simulate crash after final batch committed `left: None, right: None` and removed child
+        // UID mappings, before `cleanup_parent_flat_storage` deleted parent flat storage / keys.
+        let mut store_update = store.store_update();
+        store_update.flat_store_update().set_flat_storage_status(
+            test.parent_shard,
+            FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(
+                ParentSplitParameters {
+                    left_child_shard: test.left_shard,
+                    right_child_shard: test.right_shard,
+                    shard_layout: new_layout,
+                    resharding_blocks: vec![resharding_block],
+                    flat_head: resharding_block,
+                },
+            )),
+        );
+        store_update.trie_store_update().delete_shard_uid_mapping(test.left_shard);
+        store_update.trie_store_update().delete_shard_uid_mapping(test.right_shard);
+        let scheduled_event = ReshardingSplitShardParams {
+            parent_shard: test.parent_shard,
+            left_child_shard: test.left_shard,
+            right_child_shard: test.right_shard,
+            boundary_account: test.boundary_account.clone(),
+            resharding_block,
+        };
+        ReshardingEventType::save_scheduled_split_event(
+            &store,
+            &mut store_update,
+            &scheduled_event,
+        );
+        let terminal_status = TrieStateReshardingStatus::new(
+            test.parent_shard,
+            None,
+            None,
+            test.boundary_account,
+            test.resharding_block_height,
+            test.parent_root,
+        );
+        store_update.set(
+            DBCol::Misc,
+            TRIE_STATE_RESHARDING_STATUS_KEY,
+            &borsh::to_vec(&terminal_status).unwrap(),
+        );
+        store_update.commit();
+
+        let resharder = TrieStateResharder::new(
+            test.runtime.clone(),
+            ReshardingHandle::new(),
+            ChainConfig::test().resharding_config,
+            ResumeAllowed::Yes,
+        );
+        resharder.resume(test.parent_shard).expect("resume from terminal status must succeed");
+
+        assert!(resharder.load_status().is_none());
+        assert!(
+            ReshardingEventType::load_scheduled_split_events_for_parent(&store, test.parent_shard)
+                .is_empty()
+        );
+        assert_eq!(
+            store.flat_store().get_flat_storage_status(test.parent_shard),
+            FlatStorageStatus::Empty
+        );
+        assert!(test.runtime.get_tries().get_memtries(test.parent_shard).is_none());
+    }
+
     fn test_trie_state_resharder_interrupt_and_resume_impl(missing_memtries: bool) {
         let test = setup_test(!missing_memtries);
 

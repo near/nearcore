@@ -40,6 +40,7 @@ pub struct ReshardingTestInterrupt(
 #[cfg(feature = "test_features")]
 impl ReshardingTestInterrupt {
     pub fn set(&self, phase: ReshardingTestInterruptPhase, after_batches: usize) {
+        assert!(after_batches > 0, "after_batches must be positive");
         *self.0.lock() = Some((phase, after_batches));
     }
 
