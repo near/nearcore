@@ -243,8 +243,7 @@ fn setup_two_shards(contracts: &[&AccountId], rpc_tracks_shards: bool) -> TestLo
 /// On an RPC node that does not track the contract's shard, `send_tx` waiting for an external call
 /// times out on the first block instead of after the whole wait.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_send_tx_times_out_early_for_ecc_on_rpc_without_the_shard() {
     init_test_logger();
     let contract_id = create_account_id("contract");
@@ -369,8 +368,7 @@ fn ecc_outcome_id(node: &TestLoopNode, ecc_hash: CryptoHash, from_height: u64) -
 /// RPC finds an external call by its unique id: `send_tx` waits for the copy that lands and returns
 /// it, and `tx`, `light_client_proof` and `EXPERIMENTAL_receipt_to_tx` take that id.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_jsonrpc_finds_ecc_by_unique_id() {
     init_test_logger();
     const RPC_TIMEOUT: Duration = Duration::seconds(30);
@@ -517,8 +515,7 @@ fn test_jsonrpc_finds_ecc_by_unique_id() {
 /// An ECC sent to an RPC node that produces no chunks lands in a chunk of its contract's shard,
 /// once, and runs there: the contract accepts it, and the outcome holds what its method returned.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_ecc_lands_in_a_chunk() {
     init_test_logger();
     let contract_id = create_account_id("contract");
@@ -543,8 +540,7 @@ fn test_ecc_lands_in_a_chunk() {
 /// A contract gets one ECC per chunk, so the ECCs to it that wait go into the following chunks,
 /// in the order they came.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_eccs_to_one_contract_land_in_separate_chunks_in_order() {
     init_test_logger();
     let contract_id = create_account_id("contract");
@@ -569,8 +565,7 @@ fn test_eccs_to_one_contract_land_in_separate_chunks_in_order() {
 /// holds: six ECCs of the largest size to different contracts go into chunks of five at most,
 /// each within the share, and every one of them gets an outcome.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_chunks_hold_eccs_within_their_size_share() {
     init_test_logger();
     let contract_ids = ["c1", "c2", "c3", "c4", "c5", "c6"].map(create_account_id);
@@ -639,8 +634,7 @@ fn test_chunks_hold_eccs_within_their_size_share() {
 /// The producer runs each ECC before it packs it: one that the contract accepts lands with a
 /// successful outcome, and one that it refuses never lands, and is not tried again.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_producer_packs_the_ecc_the_contract_accepts_and_drops_the_one_it_refuses() {
     init_test_logger();
     let contract_id = create_account_id("contract");
@@ -672,8 +666,7 @@ fn test_producer_packs_the_ecc_the_contract_accepts_and_drops_the_one_it_refuses
 /// accept all of them. Had the producer packed them into one chunk, apply would have refused the
 /// last two for reaching the share.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_chunks_hold_eccs_within_their_compute_share() {
     init_test_logger();
     let contract_ids = ["c1", "c2", "c3"].map(create_account_id);
@@ -800,22 +793,19 @@ fn check_ecc_to_staked_contract_waits_for_epoch_start(fault: EpochStartFault) {
 }
 
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_ecc_to_staked_contract_waits_for_epoch_start() {
     check_ecc_to_staked_contract_waits_for_epoch_start(EpochStartFault::None);
 }
 
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_ecc_to_staked_contract_waits_for_epoch_start_with_missing_chunk() {
     check_ecc_to_staked_contract_waits_for_epoch_start(EpochStartFault::MissingChunk);
 }
 
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_ecc_to_staked_contract_waits_for_epoch_start_with_missing_block() {
     check_ecc_to_staked_contract_waits_for_epoch_start(EpochStartFault::MissingBlock);
 }
@@ -851,8 +841,7 @@ fn ecc_transfer_contract(receiver_id: &AccountId) -> Vec<u8> {
 /// An accepted ECC's promise becomes a receipt that runs on another shard: the receiver gets the
 /// transfer, paid from the contract's balance.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_ecc_promise_transfers_to_another_shard() {
     init_test_logger();
     // Enough blocks for the receipts of a transaction, refunds included, to finish.
@@ -963,8 +952,7 @@ fn fund_universal_wallet(env: &mut TestLoopEnv, sponsor: &AccountId) -> (Account
 /// The cold store and the cloud archive keep a copy of a call that carries a state init with its
 /// init, and under the unique id RPC returned for it.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_ecc_with_state_init_in_the_archives() {
     init_test_logger();
     // Enough blocks for the call's block to be final, copied to cold and written to the bucket.
@@ -1093,8 +1081,7 @@ fn reorg_to_fork(
 /// the state init by the honest producer, and the other with it. Each block keeps its own copy
 /// under the same unique id, and `tx` returns the canonical copy as it ran.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_ecc_copies_with_and_without_state_init_on_two_forks() {
     init_test_logger();
     // Enough blocks for every node to process both blocks at the height.
@@ -1163,8 +1150,7 @@ fn test_ecc_copies_with_and_without_state_init_on_two_forks() {
 /// A call that lands in a block that a reorg drops goes back to the pool when the fork that takes
 /// over does not have it, and lands again.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_ecc_from_the_losing_branch_of_a_reorg_lands_again() {
     init_test_logger();
     let contract_id = create_account_id("contract");
@@ -1198,8 +1184,7 @@ fn test_ecc_from_the_losing_branch_of_a_reorg_lands_again() {
 /// takes over has it, even as another copy: one with the state init and one without are one call,
 /// and run once.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_ecc_on_both_branches_of_a_reorg_does_not_land_again() {
     init_test_logger();
     let sponsor = create_account_id("sponsor");
@@ -1242,8 +1227,7 @@ fn test_ecc_on_both_branches_of_a_reorg_does_not_land_again() {
 /// A wallet funded by a transfer gets its code from its first external call's state init. Later
 /// calls run it, and a resent first call lands without its init under a new unique id.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_ecc_initializes_universal_account() {
     init_test_logger();
     let sponsor = create_account_id("sponsor");
@@ -1282,8 +1266,7 @@ fn test_ecc_initializes_universal_account() {
 /// A resend of a call whose own run deleted its contract returns the first inclusion. Nodes check
 /// for a repeat before they check the contract, which the first run removed.
 #[test]
-// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_resend_of_ecc_that_deleted_its_contract_returns_the_first_inclusion() {
     init_test_logger();
     let beneficiary = create_account_id("beneficiary");

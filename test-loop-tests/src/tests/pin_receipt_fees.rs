@@ -195,8 +195,7 @@ fn run_failed_receipt(fee_change: FeeChange) -> i128 {
 }
 
 /// Control: a receipt that crosses a version without a fee change conserves tokens.
-// spice-ignore-ok: the test runs at a protocol version before spice.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "spice-ignore-ok: pins pre-spice version")]
 #[test]
 fn test_failed_receipt_unchanged_fees() {
     let Some(fee_change) = FeeChange::new(PINNED_VERSION, 1, 1) else { return };
@@ -205,8 +204,7 @@ fn test_failed_receipt_unchanged_fees() {
 
 /// Control: without `PinReceiptFees`, the refund of the unexecuted transfers is priced with the
 /// increased fee and mints tokens. Guards that the other tests exercise the minting scenario.
-// spice-ignore-ok: the test runs at a protocol version before spice.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "spice-ignore-ok: pins pre-spice version")]
 #[test]
 fn test_failed_receipt_after_fee_increase_without_pinning() {
     let Some(fee_change) = FeeChange::new(PINNED_VERSION - 2, 3, 1) else { return };
@@ -214,8 +212,7 @@ fn test_failed_receipt_after_fee_increase_without_pinning() {
 }
 
 /// The unexecuted transfers are refunded at the fees they were purchased at.
-// spice-ignore-ok: the test runs at a protocol version before spice.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "spice-ignore-ok: pins pre-spice version")]
 #[test]
 fn test_failed_receipt_after_fee_increase() {
     let Some(fee_change) = FeeChange::new(PINNED_VERSION, 3, 1) else { return };
@@ -223,8 +220,7 @@ fn test_failed_receipt_after_fee_increase() {
 }
 
 /// After a fee decrease the refund still covers all the gas purchased.
-// spice-ignore-ok: the test runs at a protocol version before spice.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "spice-ignore-ok: pins pre-spice version")]
 #[test]
 fn test_failed_receipt_after_fee_decrease() {
     let Some(fee_change) = FeeChange::new(PINNED_VERSION, 1, 3) else { return };
@@ -233,8 +229,7 @@ fn test_failed_receipt_after_fee_decrease() {
 
 /// All transfers execute and burn their execution fees. Only the purchased gas is refunded the
 /// difference between the purchase and the burn price.
-// spice-ignore-ok: the test runs at a protocol version before spice.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "spice-ignore-ok: pins pre-spice version")]
 #[test]
 fn test_successful_receipt_after_fee_increase() {
     init_test_logger();
@@ -252,8 +247,7 @@ fn test_successful_receipt_after_fee_increase() {
 
 /// The relayer purchases the gas of the inner actions of a meta transaction. The receipt of the
 /// relayer forwards it to the receipt of the inner actions at the fees it was purchased at.
-// spice-ignore-ok: the test runs at a protocol version before spice.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "spice-ignore-ok: pins pre-spice version")]
 #[test]
 fn test_meta_transaction_after_fee_increase() {
     init_test_logger();
@@ -324,8 +318,7 @@ fn call_creating_failing_receipt(receiver: &AccountId) -> Action {
 /// the transaction, since the contract paid its static fees from attached gas at the fees of that
 /// version. The transaction is converted before the fee increase and the contract runs after it,
 /// so the transfers of the receipt it creates are refunded at the increased fee.
-// spice-ignore-ok: the test runs at a protocol version before spice.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "spice-ignore-ok: pins pre-spice version")]
 #[test]
 fn test_contract_receipt_after_fee_increase() {
     init_test_logger();

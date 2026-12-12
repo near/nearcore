@@ -38,8 +38,7 @@ fn test_ecc_is_exempt_from_validity_period() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn build_chain() {
     init_test_logger();
     let clock = FakeClock::new(Utc::from_unix_timestamp(1601510400).unwrap()); // 2020-10-01 00:00:00
@@ -308,8 +307,7 @@ fn block_chunk_headers_iter() {
 /// it is marked as pending and can be processed later.
 #[cfg(feature = "test_features")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_pending_block() {
     init_test_logger();
     let clock = Clock::real();
@@ -384,8 +382,7 @@ fn test_pending_block() {
 /// skip pending pool and process block right away.
 #[cfg(feature = "test_features")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_pending_block_same_height() {
     use near_crypto::{KeyType, Signature};
 

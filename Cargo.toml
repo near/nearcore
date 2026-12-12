@@ -100,6 +100,10 @@ perf = { level = "deny", priority = -50 }
 single_char_pattern = "allow"
 
 assigning_clones = "deny"
+# "warn", not "deny": CI runs clippy with `-D warnings`, so this is still an error there. A
+# local run without `protocol_feature_spice` only warns, on the `not(feature =
+# "protocol_feature_spice")` ignores, which have no reason.
+ignore_without_reason = "warn"
 clone_on_copy = "deny"
 derivable_impls = "deny"
 disallowed_types = "deny"

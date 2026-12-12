@@ -35,8 +35,7 @@ const GC_NUM_EPOCHS_TO_KEEP: u64 = 3;
 /// 2. Waits for the cold store loop to process past the resharding boundary.
 /// 3. Verifies the cold store's State column contains all resharding trie nodes.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_resharding_trie_nodes_copied_to_cold_store() {
     init_test_logger();
 

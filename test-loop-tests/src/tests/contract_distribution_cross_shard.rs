@@ -29,8 +29,7 @@ const NUM_ACCOUNTS: usize = NUM_VALIDATORS + NUM_RPC;
 /// Deploys contract to one account from each shard.
 /// Make 2 accounts from each shard make calls to these contracts.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_contract_distribution_cross_shard() {
     init_test_logger();
     let accounts = make_accounts(NUM_ACCOUNTS);

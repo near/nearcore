@@ -20,8 +20,7 @@ use near_primitives::views::FinalExecutionStatus;
 /// * per-receipt hard storage proof size limit
 /// * per-chunk soft storage proof size limit
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_storage_proof_size_limit() {
     near_o11y::testonly::init_test_logger();
 

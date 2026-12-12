@@ -74,8 +74,7 @@ fn remove_incoming_receipts_proofs_at_or_below_height(
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_set_state_header_rejects_chunk_from_other_shard() {
     init_test_logger();
     let mut env = TestLoopBuilder::new()
@@ -109,8 +108,7 @@ fn test_set_state_header_rejects_chunk_from_other_shard() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_set_state_header_rejects_prev_chunk_from_other_shard() {
     init_test_logger();
     let synced_shard_id = ShardId::new(0);

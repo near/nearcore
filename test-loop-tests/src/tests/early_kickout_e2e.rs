@@ -1002,10 +1002,10 @@ fn slow_test_early_kickout_state_sync_under_active_kickout() {
 /// `resharding_missing_chunks.rs`. A dynamic-path variant needs a healthy split shard
 /// and is a separate test.
 #[test]
-// TODO(spice-test, spice-resharding): Resharding under spice is not supported yet: the child shards
-// never get a ChunkExtra, so none of their producers can produce a chunk and the child shards stall
-// after the split.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(
+    feature = "protocol_feature_spice",
+    ignore = "TODO(spice-test, spice-resharding): Resharding under spice is not supported yet: the child shards never get a ChunkExtra, so none of their producers can produce a chunk and the child shards stall after the split."
+)]
 fn slow_test_early_kickout_across_resharding() {
     init_test_logger();
 

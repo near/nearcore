@@ -144,7 +144,7 @@ impl ReshardingRpcHarness {
 /// the pool, causing UNAVAILABLE_SHARD errors. Remove ignore once the pool
 /// supports dynamic shard updates.
 #[test]
-#[ignore]
+#[ignore = "TODO(sharded-rpc): the RPC pool's tracked shards are static and go stale after resharding"]
 fn test_rpc_query_after_resharding() {
     init_test_logger();
     let mut h = ReshardingRpcHarness::new();
