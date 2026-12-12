@@ -243,13 +243,10 @@ fn setup_two_shards(contracts: &[&AccountId], rpc_tracks_shards: bool) -> TestLo
 /// On an RPC node that does not track the contract's shard, `send_tx` waiting for an external call
 /// times out on the first block instead of after the whole wait.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_send_tx_times_out_early_for_ecc_on_rpc_without_the_shard() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let contract_id = create_account_id("contract");
     let mut env = setup_two_shards(&[&contract_id], false);
     // The test network does not route status queries, and the node never reads the answer.
@@ -372,13 +369,10 @@ fn ecc_outcome_id(node: &TestLoopNode, ecc_hash: CryptoHash, from_height: u64) -
 /// RPC finds an external call by its unique id: `send_tx` waits for the copy that lands and returns
 /// it, and `tx`, `light_client_proof` and `EXPERIMENTAL_receipt_to_tx` take that id.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_jsonrpc_finds_ecc_by_unique_id() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     const RPC_TIMEOUT: Duration = Duration::seconds(30);
     // Enough blocks for the outcome's block to be final under the light client head.
     const BLOCKS_TO_FINALITY: usize = 4;
@@ -523,13 +517,10 @@ fn test_jsonrpc_finds_ecc_by_unique_id() {
 /// An ECC sent to an RPC node that produces no chunks lands in a chunk of its contract's shard,
 /// once, and runs there: the contract accepts it, and the outcome holds what its method returned.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_ecc_lands_in_a_chunk() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let contract_id = create_account_id("contract");
     let mut env = setup(PROTOCOL_VERSION, &[&contract_id], &contract_id);
 
@@ -552,13 +543,10 @@ fn test_ecc_lands_in_a_chunk() {
 /// A contract gets one ECC per chunk, so the ECCs to it that wait go into the following chunks,
 /// in the order they came.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_eccs_to_one_contract_land_in_separate_chunks_in_order() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let contract_id = create_account_id("contract");
     let mut env = setup(PROTOCOL_VERSION, &[&contract_id], &contract_id);
 
@@ -581,13 +569,10 @@ fn test_eccs_to_one_contract_land_in_separate_chunks_in_order() {
 /// holds: six ECCs of the largest size to different contracts go into chunks of five at most,
 /// each within the share, and every one of them gets an outcome.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_chunks_hold_eccs_within_their_size_share() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let contract_ids = ["c1", "c2", "c3", "c4", "c5", "c6"].map(create_account_id);
     let mut builder = TestLoopBuilder::new()
         .enable_rpc()
@@ -654,13 +639,10 @@ fn test_chunks_hold_eccs_within_their_size_share() {
 /// The producer runs each ECC before it packs it: one that the contract accepts lands with a
 /// successful outcome, and one that it refuses never lands, and is not tried again.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_producer_packs_the_ecc_the_contract_accepts_and_drops_the_one_it_refuses() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let contract_id = create_account_id("contract");
     let mut env = setup(PROTOCOL_VERSION, &[&contract_id], &contract_id);
     let first_height = env.rpc_node().head().height;
@@ -690,13 +672,10 @@ fn test_producer_packs_the_ecc_the_contract_accepts_and_drops_the_one_it_refuses
 /// accept all of them. Had the producer packed them into one chunk, apply would have refused the
 /// last two for reaching the share.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_chunks_hold_eccs_within_their_compute_share() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let contract_ids = ["c1", "c2", "c3"].map(create_account_id);
     let mut runtime_config = RuntimeConfig::test();
     runtime_config.external_calls_config.chunk_compute_share = Rational32::new(1, i32::MAX);
@@ -752,11 +731,6 @@ enum EpochStartFault {
 /// chunk or block of the epoch, and the call still lands.
 fn check_ecc_to_staked_contract_waits_for_epoch_start(fault: EpochStartFault) {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     // Four producers, as the chain does not move on without a block of a producer that is down.
     // The first one stakes and holds the contract.
     let validator_ids = create_validator_ids(4);
@@ -826,16 +800,22 @@ fn check_ecc_to_staked_contract_waits_for_epoch_start(fault: EpochStartFault) {
 }
 
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_ecc_to_staked_contract_waits_for_epoch_start() {
     check_ecc_to_staked_contract_waits_for_epoch_start(EpochStartFault::None);
 }
 
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_ecc_to_staked_contract_waits_for_epoch_start_with_missing_chunk() {
     check_ecc_to_staked_contract_waits_for_epoch_start(EpochStartFault::MissingChunk);
 }
 
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_ecc_to_staked_contract_waits_for_epoch_start_with_missing_block() {
     check_ecc_to_staked_contract_waits_for_epoch_start(EpochStartFault::MissingBlock);
 }
@@ -871,13 +851,10 @@ fn ecc_transfer_contract(receiver_id: &AccountId) -> Vec<u8> {
 /// An accepted ECC's promise becomes a receipt that runs on another shard: the receiver gets the
 /// transfer, paid from the contract's balance.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_ecc_promise_transfers_to_another_shard() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     // Enough blocks for the receipts of a transaction, refunds included, to finish.
     const BLOCKS_TO_SETTLE: usize = 3;
     const OUTCOME_TIMEOUT: Duration = Duration::seconds(10);
@@ -986,13 +963,10 @@ fn fund_universal_wallet(env: &mut TestLoopEnv, sponsor: &AccountId) -> (Account
 /// The cold store and the cloud archive keep a copy of a call that carries a state init with its
 /// init, and under the unique id RPC returned for it.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_ecc_with_state_init_in_the_archives() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     // Enough blocks for the call's block to be final, copied to cold and written to the bucket.
     const BLOCKS_TO_ARCHIVE: usize = 10;
     let sponsor = create_account_id("sponsor");
@@ -1119,13 +1093,10 @@ fn reorg_to_fork(
 /// the state init by the honest producer, and the other with it. Each block keeps its own copy
 /// under the same unique id, and `tx` returns the canonical copy as it ran.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_ecc_copies_with_and_without_state_init_on_two_forks() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     // Enough blocks for every node to process both blocks at the height.
     const BLOCKS_AFTER_FORK: usize = 3;
     let sponsor = create_account_id("sponsor");
@@ -1192,13 +1163,10 @@ fn test_ecc_copies_with_and_without_state_init_on_two_forks() {
 /// A call that lands in a block that a reorg drops goes back to the pool when the fork that takes
 /// over does not have it, and lands again.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_ecc_from_the_losing_branch_of_a_reorg_lands_again() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let contract_id = create_account_id("contract");
     let mut env = setup(PROTOCOL_VERSION, &[&contract_id], &contract_id);
 
@@ -1230,13 +1198,10 @@ fn test_ecc_from_the_losing_branch_of_a_reorg_lands_again() {
 /// takes over has it, even as another copy: one with the state init and one without are one call,
 /// and run once.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_ecc_on_both_branches_of_a_reorg_does_not_land_again() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let sponsor = create_account_id("sponsor");
     let mut env = setup(PROTOCOL_VERSION, &[&sponsor], &sponsor);
     let (wallet, state_init) = fund_universal_wallet(&mut env, &sponsor);
@@ -1277,13 +1242,10 @@ fn test_ecc_on_both_branches_of_a_reorg_does_not_land_again() {
 /// A wallet funded by a transfer gets its code from its first external call's state init. Later
 /// calls run it, and a resent first call lands without its init under a new unique id.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_ecc_initializes_universal_account() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let sponsor = create_account_id("sponsor");
     let mut env = setup(PROTOCOL_VERSION, &[&sponsor], &sponsor);
     let (wallet, state_init) = fund_universal_wallet(&mut env, &sponsor);
@@ -1320,13 +1282,10 @@ fn test_ecc_initializes_universal_account() {
 /// A resend of a call whose own run deleted its contract returns the first inclusion. Nodes check
 /// for a repeat before they check the contract, which the first run removed.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_resend_of_ecc_that_deleted_its_contract_returns_the_first_inclusion() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let beneficiary = create_account_id("beneficiary");
     let contract_id = create_account_id("contract");
     let mut env = setup(PROTOCOL_VERSION, &[&beneficiary, &contract_id], &beneficiary);

@@ -28,7 +28,7 @@ use near_primitives::universal_state_init::{
     RawStateInit, UniversalStateInit, UniversalStateInitV1,
 };
 use near_primitives::utils::derive_universal_account_id;
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
+use near_primitives::version::PROTOCOL_VERSION;
 use near_primitives::views::{
     ExecutionStatusView, FinalExecutionOutcomeView, FinalExecutionStatus, QueryRequest,
     QueryResponseKind, StateInitView, TxExecutionStatus,
@@ -368,13 +368,10 @@ fn assert_never_land(env: &mut TestLoopEnv, calls: &[EccTransaction]) {
 ///
 /// The wallet pays for each call it accepts.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_wallet_accepts_valid_calls() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let sponsor = create_account_id("sponsor");
     let receiver = create_account_id("receiver");
     let (mut env, wallet) = setup(&sponsor, &[&receiver]);
@@ -459,13 +456,10 @@ fn test_wallet_accepts_valid_calls() {
 ///
 /// Submitted, none of these calls lands, and nothing moves.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_wallet_refuses_replays() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let sponsor = create_account_id("sponsor");
     let receiver = create_account_id("receiver");
     let (mut env, wallet) = setup(&sponsor, &[&receiver]);
@@ -513,13 +507,10 @@ fn test_wallet_refuses_replays() {
 /// another wallet, each for its own reason. Submitted, none of these calls lands. The same
 /// request, signed properly, is then accepted.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_wallet_refuses_bad_signatures_and_bindings() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let sponsor = create_account_id("sponsor");
     let receiver = create_account_id("receiver");
     let (mut env, wallet) = setup(&sponsor, &[&receiver]);
@@ -644,13 +635,10 @@ fn test_wallet_refuses_bad_signatures_and_bindings() {
 /// - accepted as the new wallet's first call, which sets the floor and runs nothing;
 /// - then refused by the floor while it is still unexpired.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_wallet_floor_survives_recreation() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let sponsor = create_account_id("sponsor");
     let receiver = create_account_id("receiver");
     let (mut env, wallet) = setup(&sponsor, &[&receiver]);
@@ -717,13 +705,10 @@ fn test_wallet_floor_survives_recreation() {
 /// gas budget, and the runtime's cap on recorded storage, or it would be refused. One byte more is
 /// refused by RPC.
 #[test]
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_wallet_accepts_the_largest_call() {
     init_test_logger();
-    // TODO(spice): the producer does not pack ECCs under Spice yet.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        tracing::info!("skipping: ECCs are not packed in this build");
-        return;
-    }
     let sponsor = create_account_id("sponsor");
     let receiver = create_account_id("receiver");
     let (mut env, wallet) = setup(&sponsor, &[&receiver]);
