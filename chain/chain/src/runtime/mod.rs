@@ -1648,7 +1648,7 @@ impl RuntimeAdapter for NightshadeRuntime {
         // ECCs go after the signed transactions, and only once there is a feature for them.
         // The gas and the size of the chunk leave room for them, as they have limits of their own.
         // Running out of time, of room in the storage proof, or being cancelled leaves none.
-        // TODO(spice): pack ECCs under Spice as well.
+        // TODO(spice-ecc): pack ECCs under Spice as well.
         let eccs_allowed = ProtocolFeature::ExternalContractCalls.enabled(protocol_version)
             && !ProtocolFeature::Spice.enabled(protocol_version);
         let room_for_eccs = match prepared_transactions.limited_by {

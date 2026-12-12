@@ -342,7 +342,7 @@ pub fn pre_validate_chunk_state_witness(
             )));
         }
     }
-    // TODO(spice): check the same rules on a chunk's external calls under Spice, in
+    // TODO(spice-ecc): check the same rules on a chunk's external calls under Spice, in
     // `validate_chunk_proofs` and `verify_proof_of_invalid_chunk`, before external calls are
     // enabled under Spice. Apply relies on them: a call refused because the chunk's calls reached
     // a share counts no compute, so only `max_calls_per_chunk` bounds the work on such calls.

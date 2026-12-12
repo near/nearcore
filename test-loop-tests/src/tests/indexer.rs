@@ -87,7 +87,7 @@ fn test_indexer_local_receipt() {
 /// An external call is streamed with its outcome under its unique id, and the receipt it sends to
 /// its own contract is an incoming receipt of the next chunk, as for a receipt's run.
 #[test]
-// TODO(spice-test): chunk producers do not pack external calls under spice yet.
+// TODO(spice-test, spice-ecc): chunk producers do not pack external calls under spice yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_external_call() {
     init_test_logger();
@@ -734,6 +734,7 @@ fn receive_indexer_message(
         |client| client.experimental_indexer_block(message.block.header.hash),
         Duration::seconds(5),
     );
+    // spice-return-ok: the indexer RPC is unsupported under spice, which this checks.
     if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
         assert_eq!(response.unwrap_err().data.as_ref().unwrap()["name"], "UNSUPPORTED");
         return message;
