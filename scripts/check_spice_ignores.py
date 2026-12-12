@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Checks that every test skipped under SPICE says why.
 
-A Rust test ignored under SPICE, by a `cfg_attr(<predicate>, ignore)` whose
-predicate names the spice feature outside a `not`, for example
+A Rust test ignored under SPICE, by a `cfg_attr(<predicate>, ignore)` that
+turning the spice feature on can turn on, for example
 
     #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     #[cfg_attr(any(feature = "protocol_feature_spice", feature = "nightly"), ignore)]
@@ -29,6 +29,7 @@ does not apply to. Returns with failure if any skipped test has neither.
 """
 
 import collections
+import itertools
 import pathlib
 import re
 import subprocess
@@ -84,16 +85,53 @@ def split_top_level(text: str) -> list[str]:
     return [part.strip() for part in parts if part.strip()]
 
 
-def enables_under_spice(predicate: str, negated: bool = False) -> bool:
-    """Whether the cfg `predicate` names the spice feature outside an odd number of `not`s."""
+def cfg_atoms(predicate: str) -> set[str]:
+    """The leaf conditions of the cfg `predicate`, such as `feature = "nightly"`."""
     predicate = predicate.strip()
     for combinator in ("not", "any", "all"):
         if predicate.startswith(combinator + "(") and predicate.endswith(")"):
-            inner = split_top_level(predicate[len(combinator) + 1:-1])
-            if combinator == "not":
-                negated = not negated
-            return any(enables_under_spice(part, negated) for part in inner)
-    return re.sub(r"\s+", " ", predicate) == SPICE_FEATURE and not negated
+            parts = split_top_level(predicate[len(combinator) + 1:-1])
+            return set().union(*(cfg_atoms(part) for part in parts))
+    return {re.sub(r"\s+", " ", predicate)}
+
+
+def evaluate_cfg(predicate: str, values: dict[str, bool]) -> bool:
+    """The value of the cfg `predicate` when each atom has the value in `values`."""
+    predicate = predicate.strip()
+    for combinator in ("not", "any", "all"):
+        if predicate.startswith(combinator + "(") and predicate.endswith(")"):
+            parts = [
+                evaluate_cfg(part, values)
+                for part in split_top_level(predicate[len(combinator) + 1:-1])
+            ]
+            return {
+                "not": not parts[0],
+                "any": any(parts),
+                "all": all(parts)
+            }[combinator]
+    return values[re.sub(r"\s+", " ", predicate)]
+
+
+def enables_under_spice(predicate: str) -> bool:
+    """Whether turning the spice feature on can turn the cfg `predicate` on.
+
+    That is, whether for some value of its other atoms the predicate holds with spice
+    on and not with spice off. `not(spice)` and `not(all(spice, nightly))` restrict a
+    test to spice builds rather than skip it there, so they do not count.
+    """
+    atoms = cfg_atoms(predicate)
+    if SPICE_FEATURE not in atoms:
+        return False
+    others = sorted(atoms - {SPICE_FEATURE})
+    for bits in itertools.product((False, True), repeat=len(others)):
+        values = dict(zip(others, bits))
+        if evaluate_cfg(predicate, {
+                **values, SPICE_FEATURE: True
+        }) and not evaluate_cfg(predicate, {
+                **values, SPICE_FEATURE: False
+        }):
+            return True
+    return False
 
 
 def spice_ignores(text: str) -> typing.Iterator[int]:
