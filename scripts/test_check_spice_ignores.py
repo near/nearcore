@@ -48,6 +48,9 @@ class SpiceIgnoreTest(unittest.TestCase):
             (f"// #[cfg_attr({SPICE}, ignore)]", False),
             (f"/* #[cfg_attr({SPICE}, ignore)] */", False),
             (f"let c = '\"'; #[cfg_attr({SPICE}, ignore)]", True),
+            (f'const EXAMPLE: &str = r#"#[cfg_attr({SPICE}, ignore)]"#;',
+             False),
+            (f'const EXAMPLE: &str = "#[cfg_attr({SPICE}, ignore)]";', False),
         ]
         for attribute, expected in cases:
             with self.subTest(attribute=attribute):
@@ -105,12 +108,21 @@ class SpiceIgnoreTest(unittest.TestCase):
             (f"{check} do_work(); }}", False),
             ("if !ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { return; }",
              True),
+            ('let example = r#"' + check + ' return; }"#;', False),
         ]
         for source, expected in cases:
             with self.subTest(source=source):
                 found = check_spice_ignores.SPICE_EARLY_RETURN.search(
-                    check_spice_ignores.blank_comments(source))
+                    check_spice_ignores.blank_comments(source, strings=True))
                 self.assertEqual(bool(found), expected)
+
+    def test_test_module_span_ignores_comments(self):
+        source = ("#[cfg(test)]\nmod tests {\n    // example closing brace: }\n"
+                  "    fn helper() {}\n}\nfn after() {}\n")
+        code = check_spice_ignores.blank_comments(source, strings=True)
+        [(start, end)] = check_spice_ignores.test_module_spans(code)
+        self.assertIn("fn helper", source[start:end])
+        self.assertNotIn("fn after", source[start:end])
 
     def test_pairing_keeps_other_features(self):
         command = check_spice_ignores.pytest_command

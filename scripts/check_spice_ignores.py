@@ -211,10 +211,14 @@ def ignore_reason(attribute: str) -> tuple[bool, typing.Optional[str]]:
 def spice_ignores(
         text: str) -> typing.Iterator[tuple[int, typing.Optional[str]]]:
     """Yields the offset and the reason of each `cfg_attr` that ignores a test under spice."""
-    code = blank_comments(text)
+    # Find attributes in code only, then read their reasons, which are strings, from the
+    # text with only comments blanked. Both keep the offsets of `text`.
+    code = blank_comments(text, strings=True)
+    with_strings = blank_comments(text)
     for match in re.finditer(r"#\[cfg_attr\(", code):
         end = matching_close(code, match.end(), "(", ")")
-        predicate, *attributes = split_top_level(code[match.end():end - 1])
+        predicate, *attributes = split_top_level(with_strings[match.end():end -
+                                                              1])
         for attribute in attributes:
             is_ignore, reason = ignore_reason(attribute)
             if is_ignore:
@@ -248,8 +252,12 @@ def test_module_spans(text: str) -> list[tuple[int, int]]:
 SPECIAL = re.compile(r"[\"r'/]")
 
 
-def blank_comments(text: str) -> str:
-    """`text` with its Rust comments replaced by spaces, keeping line breaks and offsets."""
+def blank_comments(text: str, strings: bool = False) -> str:
+    """`text` with its Rust comments replaced by spaces, keeping line breaks and offsets.
+
+    With `strings`, string and char literals are blanked too, so only code is left: an
+    attribute or an `if` quoted in a literal is not mistaken for a real one.
+    """
     out = list(text)
     idx, size = 0, len(text)
     while idx < size:
@@ -260,6 +268,8 @@ def blank_comments(text: str) -> str:
         idx = next_idx.start()
         end = string_end(text, idx)
         if end is not None:
+            if strings:
+                out[idx:end] = [c if c == "\n" else " " for c in text[idx:end]]
             idx = end
         elif text.startswith("//", idx):
             end = text.find("\n", idx)
@@ -308,8 +318,9 @@ def rust_violations() -> list[str]:
             if kind is None:
                 violations.append(f"{path}:{idx + 1}")
         in_test_path = is_test_path(path)
-        spans = [] if in_test_path else test_module_spans(text)
-        for match in SPICE_EARLY_RETURN.finditer(blank_comments(text)):
+        code = blank_comments(text, strings=True)
+        spans = [] if in_test_path else test_module_spans(code)
+        for match in SPICE_EARLY_RETURN.finditer(code):
             if not in_test_path and not any(start <= match.start() < end
                                             for start, end in spans):
                 continue
