@@ -1645,8 +1645,8 @@ fn test_block_height_processed_orphan() {
 
 #[test]
 #[cfg(feature = "test_features")]
-// spice-ignore-ok: spice chunk headers carry no chunk extra fields; spice certifies execution
-// results instead.
+// TODO(spice-test): spice keeps these fields in the certified execution result. A spice version
+// should tamper them in one node's execution result and check that the result is not certified.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_validate_chunk_extra() {
     use near_chain::ChainStore;

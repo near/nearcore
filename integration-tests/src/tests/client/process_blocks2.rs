@@ -279,8 +279,8 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(mode: BadConges
 }
 
 #[test]
-// spice-ignore-ok: spice chunk headers carry no congestion info; it is part of the certified
-// execution result instead.
+// TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version
+// should tamper it in one node's execution result and check that the result is not certified.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_receipt_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -289,8 +289,8 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_receipt_bytes() {
 }
 
 #[test]
-// spice-ignore-ok: spice chunk headers carry no congestion info; it is part of the certified
-// execution result instead.
+// TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version
+// should tamper it in one node's execution result and check that the result is not certified.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_delayed_receipts_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -299,8 +299,8 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_delayed_rece
 }
 
 #[test]
-// spice-ignore-ok: spice chunk headers carry no congestion info; it is part of the certified
-// execution result instead.
+// TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version
+// should tamper it in one node's execution result and check that the result is not certified.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_buffered_receipts_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -309,8 +309,8 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_buffered_rec
 }
 
 #[test]
-// spice-ignore-ok: spice chunk headers carry no congestion info; it is part of the certified
-// execution result instead.
+// TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version
+// should tamper it in one node's execution result and check that the result is not certified.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_allowed_shard() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -319,8 +319,8 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_allowed_shar
 }
 
 #[test]
-// spice-ignore-ok: spice chunk headers carry no congestion info; it is part of the certified
-// execution result instead.
+// TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version
+// should tamper it in one node's execution result and check that the result is not certified.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_none() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(BadCongestionInfoMode::None);
