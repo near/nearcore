@@ -273,6 +273,9 @@ fn test_spice_incoming_receipts_of_invalid_chunk_copied_to_cold_storage() {
         shard_layout.account_id_to_shard_id(&receiver)
     );
     let mut env = TestLoopBuilder::new()
+        // Four validators, so the honest ones usually hold more than 2/3 of each chunk's designated
+        // stake. With three, many chunks need the all-stake fallback, which certifies one chunk per
+        // 20 blocks, and execution falls behind the waits below.
         .validators(4, 0)
         .shard_layout(shard_layout)
         .epoch_length(epoch_length)
