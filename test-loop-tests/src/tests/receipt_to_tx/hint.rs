@@ -617,6 +617,8 @@ fn test_hint_ancestor_includes_anchor() {
 /// misses when configured distance is too tight for actual emit-to-execute
 /// delay.
 #[test]
+// TODO(spice-test): the miss does not depend on the hop distance, in either build: it also misses
+// with a larger distance. Fix the test before enabling it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_ancestor_distance_misses_when_delay_exceeds_config() {
     init_test_logger();
@@ -1090,6 +1092,7 @@ fn assert_single_hop_resolves_across_reshard(
 /// Single-hop across a STATIC V2 reshard — the version the fix is most often
 /// exercised against.
 #[test]
+// TODO(spice-test, spice-resharding): resharding under spice is not supported yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_resolves_across_resharding() {
     init_test_logger();
@@ -1104,6 +1107,7 @@ fn test_hint_resolves_across_resharding() {
 /// dynamic mode (the rest drive static V2). Split point is trie-derived, so
 /// `setup_reshard_boundary` seeds splittable state + reads the child id at runtime.
 #[test]
+// TODO(spice-test, spice-resharding): resharding under spice is not supported yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_hint_resolves_across_dynamic_resharding() {
     init_test_logger();
@@ -1135,6 +1139,7 @@ fn slow_test_hint_resolves_across_dynamic_resharding() {
 /// `derive_new_epoch_config_from_boundary` derives a STATIC (V2) layout → proves
 /// the static half; V3 rides the same code, not asserted here.
 #[test]
+// TODO(spice-test, spice-resharding): resharding under spice is not supported yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_multi_hop_resolves_across_resharding() {
     init_test_logger();
@@ -1276,6 +1281,7 @@ fn test_hint_multi_hop_resolves_across_resharding() {
 /// Regression guard: revert the `parent == id` break → this test hangs (the
 /// test-loop has no wall-clock escape from a synchronous CPU loop).
 #[test]
+// TODO(spice-test, spice-resharding): resharding under spice is not supported yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_self_parenting_shard_does_not_loop() {
     init_test_logger();
@@ -1309,6 +1315,7 @@ fn test_hint_self_parenting_shard_does_not_loop() {
 /// covers it (unions every layout's `shard_ids`). Tx-origin injected on the CHILD at
 /// `h_anchor`, query anchored at `h_anchor - 1` so `CenterOut`'s `+window` reaches it.
 #[test]
+// TODO(spice-test, spice-resharding): resharding under spice is not supported yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_hint_forward_gap() {
     init_test_logger();
