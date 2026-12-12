@@ -1655,7 +1655,6 @@ fn test_validate_chunk_extra() {
     use near_primitives::stateless_validation::chunk_endorsement::ChunkEndorsement;
     use near_primitives::stateless_validation::chunk_endorsements_bitmap::ChunkEndorsementsBitmap;
     use near_primitives::transaction::DeployContractAction;
-    use near_primitives::version::ProtocolFeature;
 
     let epoch_length = 5;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
