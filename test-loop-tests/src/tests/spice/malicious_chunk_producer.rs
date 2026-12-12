@@ -2,20 +2,27 @@ use crate::setup::builder::{ArchivalKind, TestLoopBuilder};
 use crate::utils::account::create_account_id;
 use crate::utils::node::TestLoopNode;
 use assert_matches::assert_matches;
+use near_async::messaging::Handler;
 use near_async::time::Duration;
 use near_chain::ChainStoreAccess;
 use near_chain::near_chain_primitives::Error;
 use near_chain_configs::TrackedShardsConfig;
-use near_client::NetworkAdversarialMessage;
 use near_client::client_actor::AdvProduceChunksMode;
+use near_client::{GetReceipt, NetworkAdversarialMessage};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::block::Tip;
+use near_primitives::hash::CryptoHash;
+use near_primitives::shard_layout::ShardLayout;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::sharding::EncodedShardChunk;
-use near_primitives::types::{BlockHeight, Gas};
+use near_primitives::test_utils::create_user_test_signer;
+use near_primitives::transaction::SignedTransaction;
+use near_primitives::types::{Balance, BlockHeight, Gas};
 use near_primitives::utils::{get_endorsements_key_prefix, get_spice_invalid_chunk_key_rev};
 use near_store::DBCol;
+use near_store::adapter::StoreAdapter;
 use near_store::db::{COLD_HEAD_KEY, Database};
+use std::collections::HashMap;
 
 /// Test that a malicious chunk producer sending chunks with corrupted tx_root
 /// triggers the invalid chunk path, and under SPICE the chain still progresses
@@ -247,6 +254,119 @@ fn test_spice_invalid_chunk_copied_to_cold_storage() {
             "invalid chunk {chunk_hash:?} at height {height_created} missing from cold storage",
         );
     }
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_incoming_receipts_of_invalid_chunk_copied_to_cold_storage() {
+    init_test_logger();
+
+    // Setup: two shards with one user account on each, a node that produces only invalid chunks,
+    // and a cold archival node whose hot store keeps few epochs. Without receipt-to-tx rows, which
+    // also list the receipt ids, the incoming receipt ids are the only record of the bodies.
+    let epoch_length = 5;
+    let sender = create_account_id("account0");
+    let receiver = create_account_id("account9");
+    let shard_layout = ShardLayout::multi_shard_custom(vec![create_account_id("account5")], 1);
+    assert_ne!(
+        shard_layout.account_id_to_shard_id(&sender),
+        shard_layout.account_id_to_shard_id(&receiver)
+    );
+    let mut env = TestLoopBuilder::new()
+        .validators(4, 0)
+        .shard_layout(shard_layout)
+        .epoch_length(epoch_length)
+        .gc_num_epochs_to_keep(3)
+        .add_user_accounts([&sender, &receiver], Balance::from_near(1_000_000))
+        .enable_archival_node(ArchivalKind::Cold)
+        .config_modifier(|config, _| config.save_receipt_to_tx = false)
+        .build();
+    env.node_runner(0).send_adversarial_message(NetworkAdversarialMessage::AdvProduceChunks(
+        AdvProduceChunksMode::ProduceWithCorruptedTxRoot,
+    ));
+
+    // Apply: send a transfer each way every block, until a shard whose chunk is invalid has
+    // applied incoming receipts. Nonces are counted here, since the state lags behind the head.
+    let mut nonces = HashMap::new();
+    for account in [&sender, &receiver] {
+        nonces.insert(account.clone(), env.archival_node().get_next_nonce(account));
+    }
+    let mut target = None;
+    for _ in 0..20 {
+        let block_hash = env.validator().head().last_block_hash;
+        for (from, to) in [(&sender, &receiver), (&receiver, &sender)] {
+            let nonce = nonces.get_mut(from).unwrap();
+            let tx = SignedTransaction::send_money(
+                *nonce,
+                from.clone(),
+                to.clone(),
+                &create_user_test_signer(from),
+                Balance::from_yoctonear(1),
+                block_hash,
+            );
+            *nonce += 1;
+            env.validator().submit_tx(tx);
+        }
+        env.archival_runner().run_for_number_of_blocks(1);
+        target = invalid_chunk_with_incoming_receipts(&env.archival_node());
+        if target.is_some() {
+            break;
+        }
+    }
+    let (block_height, receipt_ids) =
+        target.expect("no shard with an invalid chunk applied incoming receipts");
+
+    // Check: once cold storage passes the block, it holds every incoming receipt body.
+    env.archival_runner()
+        .run_until(|node| cold_head_height(node) > block_height, Duration::seconds(60));
+    let archival_idx = env.archival_data_idx();
+    let cold_store_sender = env.node_datas[archival_idx].cold_store_sender.as_ref().unwrap();
+    let cold_store_actor = env.test_loop.data.get(&cold_store_sender.actor_handle());
+    let cold_db = cold_store_actor.get_cold_db();
+    for receipt_id in &receipt_ids {
+        assert!(
+            cold_db.get_raw_bytes(DBCol::Receipts, receipt_id.as_ref()).is_some(),
+            "receipt {receipt_id} at height {block_height} missing from cold storage",
+        );
+    }
+
+    // Check: after the hot store collects the block, the archival node still returns the bodies.
+    env.archival_runner().run_until(|node| node.tail() > block_height, Duration::seconds(120));
+    for receipt_id in &receipt_ids {
+        assert!(!env.archival_node().store().exists(DBCol::Receipts, receipt_id.as_ref()));
+        let receipt = env
+            .archival_node_mut()
+            .view_client_actor()
+            .handle(GetReceipt { receipt_id: *receipt_id })
+            .unwrap();
+        assert!(receipt.is_some(), "archival node lost receipt {receipt_id}");
+    }
+}
+
+/// The height and incoming receipt ids of a canonical block in which a shard with an invalid
+/// chunk applied incoming receipts, if there is one.
+fn invalid_chunk_with_incoming_receipts(
+    node: &TestLoopNode,
+) -> Option<(BlockHeight, Vec<CryptoHash>)> {
+    let chain_store = node.client().chain.chain_store();
+    for key in stored_invalid_chunk_keys(node) {
+        let (height, chunk_hash) = get_spice_invalid_chunk_key_rev(&key).unwrap();
+        let Ok(block_hash) = chain_store.get_block_hash_by_height(height) else { continue };
+        let block = chain_store.get_block(&block_hash).unwrap();
+        let chunks = block.chunks();
+        let Some(chunk) = chunks.iter().find(|c| c.chunk_hash() == &chunk_hash) else {
+            continue;
+        };
+        let receipt_ids = node
+            .store()
+            .chain_store()
+            .get_spice_incoming_receipt_ids(&block_hash, chunk.shard_id())
+            .unwrap_or_default();
+        if !receipt_ids.is_empty() {
+            return Some((height, receipt_ids));
+        }
+    }
+    None
 }
 
 fn stored_invalid_chunk_keys(node: &TestLoopNode) -> Vec<Box<[u8]>> {
