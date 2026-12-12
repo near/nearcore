@@ -698,7 +698,7 @@ impl CloudArchiveHarness {
 
 /// Verifies that archivization progresses without crashes.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_basic() {
     let mut h = CloudArchiveHarness::builder().build();
@@ -711,7 +711,7 @@ fn test_cloud_archival_basic() {
 /// Verifies that cloud archivization and the cold store loop both progress with cold DB
 /// enabled.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_with_cold() {
     let mut h = CloudArchiveHarness::builder().cold_storage(true).build();
@@ -725,7 +725,7 @@ fn test_cloud_archival_with_cold() {
 /// of the epoch containing the minimum among the heads (block or shards) being
 /// archivized, and the writer catches up after resuming.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_resume() {
     let mut h = CloudArchiveHarness::builder().build();
@@ -756,7 +756,7 @@ fn test_cloud_archival_resume() {
 /// `catch_up_throttle`, so three seconds of catch-up at a one second delay
 /// archive three batches.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_catch_up_throttle_limits_batch_rate() {
     let throttle = Duration::seconds(1);
@@ -790,7 +790,7 @@ fn test_cloud_archival_catch_up_throttle_limits_batch_rate() {
 
 /// Verifies that block data can be read from the cloud at multiple heights.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_read_data_at_height() {
     let all_shards = CloudArchiveHarness::all_shard_ids();
@@ -803,7 +803,7 @@ fn test_cloud_archival_read_data_at_height() {
 
 /// Archivization completes whole batches, so the height it reaches is always a batch end.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_batching_archived_height_at_batch_end() {
     assert_eq!(CloudArchiveHarness::DEFAULT_EPOCH_LENGTH, 10);
@@ -823,7 +823,7 @@ fn test_cloud_archival_batching_archived_height_at_batch_end() {
 /// Every batch up to the archived height has been uploaded as its own blob, and the
 /// batch past it has not.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_batching_blob_per_batch() {
     assert_eq!(CloudArchiveHarness::DEFAULT_EPOCH_LENGTH, 10);
@@ -867,7 +867,7 @@ fn test_cloud_archival_genesis_at_height_zero() {
 // TODO(cloud_archival): assert the balance against a bootstrapped block once the
 // reader carries a chain head above genesis. The query resolves against that head,
 // which is genesis here, so the balance comes out of genesis state.
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_use_snapshot() {
     // Reader still uses cloud: it's a fresh node with no local data.
@@ -893,7 +893,7 @@ fn test_cloud_archival_use_snapshot() {
 /// A writer with `archive_block_data: false` and no tracked shards is misconfigured
 /// and must panic during initialization.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 #[should_panic(expected = "cloud archival writer must track at least one component")]
 fn test_cloud_archival_misconfigured_writer_panics() {
@@ -905,7 +905,7 @@ fn test_cloud_archival_misconfigured_writer_panics() {
 
 /// Verifies that a writer recovers when one shard's external head lags behind.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_lagging_shard_catchup() {
     let all_shards = CloudArchiveHarness::all_shard_ids();
@@ -929,7 +929,7 @@ fn test_cloud_archival_lagging_shard_catchup() {
 /// Verifies that the writer stops when a shard's external head is set back
 /// far enough that the data has already been garbage collected.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_lagging_shard_beyond_gc() {
     let mut h = CloudArchiveHarness::builder().build();
@@ -955,7 +955,7 @@ fn test_cloud_archival_lagging_shard_beyond_gc() {
 /// Verifies that a second writer joining mid-test catches up and covers
 /// additional shards. Writer_b only archives from its join height onward.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_writer_joins_later() {
     let all_shard_uids = CloudArchiveHarness::all_shard_uids();
@@ -1005,7 +1005,7 @@ fn test_cloud_archival_writer_joins_later() {
 
 /// Verifies that two writers tracking all shards both produce valid data.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_multi_writer_same_shards() {
     let all_shard_uids = CloudArchiveHarness::all_shard_uids();
@@ -1028,7 +1028,7 @@ fn test_cloud_archival_multi_writer_same_shards() {
 /// node's upload can be validated against another's. Anything a node measures for itself
 /// has to be dropped where the blob is built.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_two_nodes_archive_the_same_bytes() {
     // The parity walk below reads every height in its range, which gc would take. The
@@ -1047,7 +1047,7 @@ fn test_cloud_archival_two_nodes_archive_the_same_bytes() {
 /// implies and the rows a node stored can come apart. `ChunkHashesByHeight` is derived from
 /// the block rather than copied, and a wrong derivation shows here and not on a full chain.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_two_nodes_agree_across_gaps() {
     assert_eq!(CloudArchiveHarness::DEFAULT_EPOCH_LENGTH, 10);
@@ -1073,7 +1073,7 @@ fn test_cloud_archival_two_nodes_agree_across_gaps() {
 /// The blob carries the shard's stats in the archive's form, whatever the archiving node
 /// holds in its own row.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_blob_drops_node_measurements() {
     let shard_id = CloudArchiveHarness::all_shard_ids()[0];
@@ -1097,7 +1097,7 @@ fn test_cloud_archival_blob_drops_node_measurements() {
 /// Verifies that two writers with disjoint shard assignments together cover
 /// all shards.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_multi_writer_disjoint_shards() {
     let all_shard_uids = CloudArchiveHarness::all_shard_uids();
@@ -1720,7 +1720,7 @@ fn test_cloud_archival_missing_chunks_one_shard() {
 /// occurred so no assertion here can pass vacuously.
 /// Assumes no chunk drops in the iterated window (every shard has a new chunk).
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_outcomes_and_receipts() {
     let gas_limit = Gas::from_teragas(300);
@@ -2089,7 +2089,7 @@ fn test_cloud_archival_reader_reconstructs_per_shard_data_columns() {
 /// missing-chunk height and its immediate neighbors via the block's chunk
 /// header `prev_state_root`.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_reader_intermediate_state_through_missing_chunk() {
     let dropped_shard = CloudArchiveHarness::all_shard_ids()[0];
@@ -2153,7 +2153,7 @@ fn test_cloud_archival_reader_intermediate_state_through_missing_chunk() {
 /// new child shard starts the next, while the shards and blocks that survive the
 /// resharding span it in one batch, so a `BatchId` never names two batches.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_writer_resharding_batch_boundary() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().build();
@@ -2338,7 +2338,7 @@ fn test_cloud_archival_resharding_snapshot_forced_off_cadence() {
 /// a dynamic split and keeps archiving the shard. The shard is the writer's only component, so
 /// failing to resolve it aborts initialization.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_writer_restart_after_resharding() {
     let base_shard_layout = CloudArchiveHarness::default_shard_layout();
@@ -2375,7 +2375,7 @@ fn test_cloud_archival_writer_restart_after_resharding() {
 /// A writer whose config names the shard that gets split keeps archiving across a restart after
 /// the split, now resolving the children of that shard.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_writer_restart_after_resharding_tracking_split_shard() {
     let boundary: AccountId = CloudArchiveHarness::RESHARDING_BOUNDARY_ACCOUNT.parse().unwrap();
@@ -2533,7 +2533,7 @@ fn test_cloud_archival_resharding_gap_inverse_walk() {
 /// An epoch whose blocks are the newest the chain has cannot say where its sync block is yet,
 /// because that block has not been produced. Asking has to come back empty rather than fail.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_resharding_ceiling_at_the_chain_tip() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().disable_gc().build();
@@ -2559,7 +2559,7 @@ fn test_cloud_archival_resharding_ceiling_at_the_chain_tip() {
 /// works it out from the chain. A store that received the epoch's headers out of order never
 /// records it, and it decides which blocks carry inverse state changes.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_resharding_gap_without_the_sync_hash_row() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().disable_gc().build();
@@ -2606,7 +2606,7 @@ fn test_cloud_archival_resharding_gap_without_the_sync_hash_row() {
 /// The recent reader points the heads a query resolves against at its own position, so a
 /// query on the store it took over answers there and not at the stopped node's head.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_recent_reader_writes_the_chain_heads() {
     let mut h = CloudArchiveHarness::builder().dont_take_over_rpc().disable_gc().build();
@@ -2646,7 +2646,7 @@ fn test_cloud_archival_recent_reader_writes_the_chain_heads() {
 /// nothing behind it, so the recent reader has to refuse it at the door rather than run and
 /// fail on the first height it applies.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_recent_reader_refuses_a_store_without_state() {
     let mut h = CloudArchiveHarness::builder().disable_gc().dont_take_over_rpc().build();
@@ -2682,7 +2682,7 @@ fn test_cloud_archival_recent_reader_refuses_a_store_without_state() {
 /// though blocks and the other shards reach past it, and moves on once that shard is
 /// published again.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_recent_reader_waits_for_a_lagging_shard() {
     let held_shard = CloudArchiveHarness::all_shard_ids()[0];
@@ -2742,7 +2742,7 @@ fn test_cloud_archival_recent_reader_waits_for_a_lagging_shard() {
 /// The recent reader moves each shard's state forward over the heights it takes, so every
 /// state root the writer recorded across the followed range resolves in the reader's trie.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_recent_reader_reconstructs_shard_state() {
     let mut h = CloudArchiveHarness::builder().build();
@@ -2777,7 +2777,7 @@ fn test_cloud_archival_recent_reader_reconstructs_shard_state() {
 /// bucket from there. What gc took before the switch stays gone, and what the
 /// reader holds afterwards is kept, because no gc runs once it has switched.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_recent_reader_gc_stops_at_takeover() {
     let mut h = CloudArchiveHarness::builder().dont_take_over_rpc().build();
@@ -2824,7 +2824,7 @@ fn test_cloud_archival_recent_reader_gc_stops_at_takeover() {
 /// A run of dropped heights straddles a batch edge, so one batch loses its tail and the
 /// next loses its head, and the recent reader walks both.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_skipped_run_across_batch_edge() {
     assert_eq!(CloudArchiveHarness::TEST_BATCH_SIZE, 4);
@@ -2879,7 +2879,7 @@ fn test_cloud_archival_skipped_run_across_batch_edge() {
 /// A height the archive reports empty is cleared from the reader's index, so a row a
 /// fork left in the handed-over store cannot answer a query for that height.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_reader_clears_forked_height() {
     let forked_height: BlockHeight = 20;
@@ -2935,7 +2935,7 @@ fn test_cloud_archival_reader_clears_forked_height() {
 /// The recent reader builds its aggregator rows on the row the RPC node hands over, across an
 /// epoch start, so `validators` matches the writer before, at and after that epoch start.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_recent_reader_validators_match_writer() {
     let mut h = CloudArchiveHarness::builder().dont_take_over_rpc().disable_gc().build();
@@ -2972,7 +2972,7 @@ fn test_cloud_archival_recent_reader_validators_match_writer() {
 /// A recent reader handed a store without aggregator rows keeps pulling, has no `validators`
 /// data for the rest of that epoch, and matches the writer again from the next epoch start.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_recent_reader_resumes_validators_after_missing_rows() {
     let mut h = CloudArchiveHarness::builder().dont_take_over_rpc().disable_gc().build();
@@ -3006,7 +3006,7 @@ fn test_cloud_archival_recent_reader_resumes_validators_after_missing_rows() {
 /// A bootstrap that starts mid-epoch has no `validators` data before the first epoch start in
 /// its range, and matches the writer after it.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_bootstrap_mid_epoch_validators_match_writer() {
     let mut h = CloudArchiveHarness::builder().disable_gc().build();
@@ -3034,7 +3034,7 @@ fn test_cloud_archival_bootstrap_mid_epoch_validators_match_writer() {
 /// A second bootstrap range on the same store builds its aggregator rows on the first range's
 /// rows, so `validators` matches the writer in the middle of the epoch.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test, cloud_archival): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_bootstrap_extended_mid_epoch_validators_match_writer() {
     let mut h = CloudArchiveHarness::builder().disable_gc().build();
