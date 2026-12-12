@@ -52,7 +52,8 @@ const GC_NUM_EPOCHS_TO_KEEP: u64 = 3;
 // block the node still serves state for (the child-layout block), not fail with
 // `MissingTrieValue`.
 #[test]
-// Spice uses a separate view/query path; resharding under spice is not covered here.
+// TODO(spice-test, spice-resharding): spice uses a separate view/query path; resharding under
+// spice is not covered here.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_earliest_available_after_resharding() {
     init_test_logger();
@@ -198,7 +199,7 @@ fn slow_test_earliest_available_after_resharding() {
 // far-horizon sync and walks the post-sync catch-up window (where `gc_stop_height <
 // tail`), asserting `earliest_available` stays servable throughout.
 #[test]
-// Spice uses a separate view/query path; sync under spice is not covered here.
+// TODO(spice-test): spice uses a separate view/query path; sync under spice is not covered here.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_earliest_available_after_state_sync() {
     init_test_logger();

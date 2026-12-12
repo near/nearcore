@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 /// Test if a forged proposed_split in a chunk header gets caught by chunk state witness validation.
 #[test]
-// Stateless validation (state witnesses) is disabled under SPICE.
+// TODO(spice-test): spice chunk headers carry no proposed_split, so this forgery cannot happen. A
+// spice version would forge it in the execution result instead.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn chunk_header_proposed_split_validation() {
     near_o11y::testonly::init_integration_logger();

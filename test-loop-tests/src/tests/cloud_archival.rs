@@ -1466,6 +1466,7 @@ fn test_cloud_archival_fully_skipped_batch() {
 // TODO(cloud_archival): assert the balance against a bootstrapped block once the
 // reader carries a chain head above genesis. The query resolves against that head,
 // which is genesis here, so the balance comes out of genesis state.
+// TODO(spice-test, cloud_archival): cloud archival does not support spice yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_bootstrap_with_missing_blocks_and_chunks() {
     assert_eq!(CloudArchiveHarness::DEFAULT_EPOCH_LENGTH, 10);
