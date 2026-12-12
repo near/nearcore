@@ -186,6 +186,21 @@ impl ShardTries {
         self.get_trie_for_shard_internal(shard_uid, state_root, false, None)
     }
 
+    pub fn get_trie_for_shard_with_memtries(
+        &self,
+        shard_uid: ShardUId,
+        state_root: StateRoot,
+        memtries: Arc<RwLock<MemTries>>,
+    ) -> Trie {
+        Trie::new_with_memtries(
+            Arc::new(TrieDBStorage::new(self.0.store.clone(), shard_uid)),
+            Some(memtries),
+            Default::default(),
+            state_root,
+            None,
+        )
+    }
+
     /// A trie at `new_root`, the state root that applying a chunk led to, before the chunk's
     /// changes are in the store: it finds the nodes the chunk added in `new_nodes`, and the rest in
     /// the store as of the chunk's start.
@@ -522,6 +537,13 @@ impl ShardTries {
         self.load_memtrie(shard_uid, Some(*state_root), false)
     }
 
+    /// Returns whether memtrie loading is configured for `shard_uid` based on config.
+    pub fn should_load_memtrie(&self, shard_uid: &ShardUId) -> bool {
+        let trie_config = &self.0.trie_config;
+        trie_config.load_memtries_for_tracked_shards
+            || trie_config.load_memtries_for_shards.contains(shard_uid)
+    }
+
     /// Loads in-memory tries upon startup. The given shard_uids are possible candidates to load,
     /// but which exact shards to load depends on configuration. This may only be called when flat
     /// storage is ready.
@@ -540,8 +562,7 @@ impl ShardTries {
         let shard_uids_to_load = tracked_shards
             .iter()
             .filter(|shard_uid| {
-                trie_config.load_memtries_for_tracked_shards
-                    || trie_config.load_memtries_for_shards.contains(shard_uid)
+                self.should_load_memtrie(shard_uid)
                     || shard_uid_pending_resharding == Some(shard_uid)
             })
             .collect_vec();
@@ -702,6 +723,22 @@ impl ShardTries {
         MaybePinnedMemtrieRoot::acquire(&memtries, shard_uid, state_root)
     }
 
+    /// If a memtrie is currently loaded for `shard_uid` and contains `state_root`,
+    /// atomically returns both the `Arc<RwLock<MemTries>>` and an RAII pin keeping
+    /// `state_root` alive until dropped.
+    pub fn pin_loaded_memtrie_root(
+        &self,
+        shard_uid: ShardUId,
+        state_root: StateRoot,
+    ) -> Option<(Arc<RwLock<MemTries>>, MaybePinnedMemtrieRoot)> {
+        if state_root == CryptoHash::default() {
+            return None;
+        }
+        let memtries = self.get_memtries(shard_uid)?;
+        let pin = MaybePinnedMemtrieRoot::acquire(&memtries, shard_uid, state_root).ok()?;
+        Some((memtries, pin))
+    }
+
     /// Finalize a completed background memtrie load: apply any remaining deltas
     /// accumulated since the background thread finished, then insert the memtrie
     /// into the active map. The caller is responsible for keeping the
@@ -747,6 +784,26 @@ impl ShardTries {
         parent_shard_uid: ShardUId,
         children_shard_uids: Vec<ShardUId>,
     ) -> Result<(), StorageError> {
+        self.freeze_parent_memtrie_impl(parent_shard_uid, children_shard_uids, true)
+    }
+
+    /// Freezes `parent_shard_uid` for startup recovery, registering only `children_shard_uids`
+    /// (and optionally keeping `parent_shard_uid` in active memtries when `keep_parent` is true).
+    pub fn freeze_parent_memtrie_for_startup(
+        &self,
+        parent_shard_uid: ShardUId,
+        children_shard_uids: Vec<ShardUId>,
+        keep_parent: bool,
+    ) -> Result<(), StorageError> {
+        self.freeze_parent_memtrie_impl(parent_shard_uid, children_shard_uids, keep_parent)
+    }
+
+    fn freeze_parent_memtrie_impl(
+        &self,
+        parent_shard_uid: ShardUId,
+        children_shard_uids: Vec<ShardUId>,
+        keep_parent: bool,
+    ) -> Result<(), StorageError> {
         let mut split_shard_map_guard = self.0.temp_split_shard_map.write();
         if split_shard_map_guard.contains_key(&parent_shard_uid) {
             // If the parent has already been split, then we don't do anything here.
@@ -757,6 +814,7 @@ impl ShardTries {
             target: "memtrie",
             ?parent_shard_uid,
             ?children_shard_uids,
+            keep_parent,
             "freezing parent memtrie, creating children memtries",
         );
         let mut outer_guard = self.0.memtries.write();
@@ -776,8 +834,12 @@ impl ShardTries {
         *guard = MemTries::from_frozen_memtries(parent_shard_uid, frozen_memtries.clone());
         drop(guard);
 
-        // Create hybrid memtrie for both parent and children shards.
-        for shard_uid in [vec![parent_shard_uid], children_shard_uids.clone()].concat() {
+        // Create hybrid memtries for the requested children (and parent only when still needed).
+        for shard_uid in keep_parent
+            .then_some(parent_shard_uid)
+            .into_iter()
+            .chain(children_shard_uids.iter().copied())
+        {
             outer_guard.insert(
                 shard_uid,
                 Arc::new(RwLock::new(MemTries::from_frozen_memtries(
@@ -787,8 +849,10 @@ impl ShardTries {
             );
         }
 
-        // Insert the mapping from parent to children shards.
-        split_shard_map_guard.insert(parent_shard_uid, children_shard_uids);
+        if keep_parent {
+            // Insert the mapping from parent to registered children shards.
+            split_shard_map_guard.insert(parent_shard_uid, children_shard_uids);
+        }
 
         tracing::info!(target: "memtrie", "memtries freezing complete");
         Ok(())

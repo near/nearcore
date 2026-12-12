@@ -20,9 +20,15 @@ use crate::utils::sharding::{
 use crate::utils::transactions::{check_txs, get_smallest_height_head};
 use crate::utils::trie_sanity::{TrieSanityCheck, check_state_shard_uid_mapping_after_resharding};
 use assert_matches::assert_matches;
+#[cfg(feature = "test_features")]
+use bytesize::ByteSize;
 use itertools::Itertools;
 use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
+#[cfg(feature = "test_features")]
+use near_chain::resharding::trie_state_resharder::TrieStateResharder;
+#[cfg(feature = "test_features")]
+use near_chain::resharding::types::ReshardingTestInterruptPhase;
 use near_chain_configs::TrackedShardsConfig;
 use near_chain_configs::test_genesis::{TestGenesisBuilder, ValidatorsSpec};
 use near_crypto::PublicKey;
@@ -2009,4 +2015,487 @@ fn create_account(
     let node = env.node_for_account(rpc_id);
     let tx = node.tx_create_account(originator, new_account_id, amount);
     node.submit_tx(tx)
+}
+
+#[cfg(feature = "test_features")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReshardingRestartPhase {
+    BeforeSplitBeforeFinality,
+    BeforeSplit,
+    FlatStorageSplit,
+    CatchUp,
+    TrieStateSplit,
+}
+
+#[cfg(feature = "test_features")]
+fn run_resharding_restart_test(phase: ReshardingRestartPhase) {
+    use near_primitives::state::FlatStateValue;
+    use near_store::DBCol;
+    use near_store::adapter::StoreAdapter;
+    use near_store::db::{SCHEDULED_RESHARDING_EVENT_PREFIX, TRIE_STATE_RESHARDING_STATUS_KEY};
+    use near_store::flat::{FlatStorageReshardingStatus, FlatStorageStatus};
+
+    init_test_logger();
+
+    let builder = TestLoopBuilder::new();
+    let epoch_length = INCREASED_EPOCH_LENGTH;
+    let num_epochs_to_wait = DEFAULT_TESTLOOP_NUM_EPOCHS_TO_WAIT;
+    let accounts = TestReshardingParametersBuilder::compute_initial_accounts(8);
+    let producers: Vec<AccountId> = accounts[..4].to_vec();
+    let rpc_id = accounts[4].clone();
+    let archival_id = accounts[5].clone();
+    let clients: Vec<AccountId> = accounts[..6].to_vec();
+
+    let base_protocol_version = PROTOCOL_VERSION - 1;
+    let mut base_epoch_config = EpochConfigStore::for_chain_id("mainnet", None)
+        .unwrap()
+        .get_config(base_protocol_version)
+        .as_ref()
+        .clone();
+    base_epoch_config.num_block_producer_seats = producers.len() as u64;
+    base_epoch_config.num_chunk_producer_seats = producers.len() as u64;
+    base_epoch_config.num_chunk_validator_seats = producers.len() as u64;
+    // Allow stopping one validator briefly without triggering epoch kickout.
+    base_epoch_config.block_producer_kickout_threshold = 0;
+    base_epoch_config.chunk_producer_kickout_threshold = 0;
+    base_epoch_config.chunk_validator_only_kickout_threshold = 0;
+
+    let base_shard_layout = get_base_shard_layout();
+    let base_epoch_config = base_epoch_config.with_shard_layout(base_shard_layout.clone());
+    let mut new_boundary_account: AccountId = NEW_BOUNDARY_ACCOUNT.parse().unwrap();
+    let genesis = TestGenesisBuilder::new()
+        .genesis_time_from_clock(&builder.clock())
+        .shard_layout(base_shard_layout.clone())
+        .protocol_version(base_protocol_version)
+        .epoch_length(epoch_length)
+        .validators_spec(ValidatorsSpec::desired_roles(
+            &producers.iter().map(|a| a.as_str()).collect_vec(),
+            &[],
+        ))
+        .add_user_accounts_simple(&accounts, Balance::from_near(1_000_000))
+        .build();
+
+    let (epoch_config_store, expected_num_shards, _) = build_epoch_config_store(
+        base_epoch_config,
+        &base_shard_layout,
+        base_protocol_version,
+        &mut new_boundary_account,
+        None,
+    );
+    let parent_shard_uid = base_shard_layout.account_id_to_shard_uid(&new_boundary_account);
+    let post_split_layout =
+        ShardLayout::derive_shard_layout(&base_shard_layout, new_boundary_account.clone());
+    let children_uids =
+        post_split_layout.get_children_shards_uids(parent_shard_uid.shard_id()).unwrap();
+    let (left_child_uid, right_child_uid) = (children_uids[0], children_uids[1]);
+
+    let mut env = builder
+        .config_modifier(move |config, client_index| {
+            let mut resharding_config = config.resharding_config.get();
+            resharding_config.batch_delay = Duration::milliseconds(1);
+            if client_index == 0 {
+                match phase {
+                    ReshardingRestartPhase::BeforeSplitBeforeFinality
+                    | ReshardingRestartPhase::BeforeSplit => {}
+                    ReshardingRestartPhase::FlatStorageSplit
+                    | ReshardingRestartPhase::TrieStateSplit => {
+                        resharding_config.batch_size = ByteSize::b(1);
+                    }
+                    ReshardingRestartPhase::CatchUp => {
+                        resharding_config.catch_up_blocks = 1;
+                    }
+                }
+            }
+            config.resharding_config.update(resharding_config);
+        })
+        .genesis(genesis)
+        .epoch_config_store(epoch_config_store)
+        .clients(clients)
+        .cold_storage_archival_clients(vec![archival_id.clone()])
+        .track_all_shards()
+        .gc_num_epochs_to_keep(GC_NUM_EPOCHS_TO_KEEP)
+        .delay_warmup()
+        .build()
+        .warmup();
+
+    let temporary_account_id: AccountId =
+        format!("{}.{}", new_boundary_account, new_boundary_account).parse().unwrap();
+    let create_account_tx = create_account(
+        &env,
+        &rpc_id,
+        &new_boundary_account,
+        &temporary_account_id,
+        Balance::from_near(10),
+    );
+    env.test_loop.run_for(Duration::milliseconds(2300));
+    check_txs(&env.test_loop.data, &env.node_datas, &rpc_id, &[create_account_tx]);
+
+    // Arm the phase-specific delay / batch-interrupt hook on node 0.
+    let restart_identifier = env.node_datas[0].identifier.clone();
+    {
+        let resharding_handle = env.node_datas[0].resharding_sender.actor_handle();
+        let resharding_actor = env.test_loop.data.get_mut(&resharding_handle);
+        match phase {
+            ReshardingRestartPhase::BeforeSplitBeforeFinality => {}
+            ReshardingRestartPhase::BeforeSplit => {
+                resharding_actor.adv_task_delay_by_blocks = 2;
+            }
+            ReshardingRestartPhase::FlatStorageSplit => {
+                resharding_actor
+                    .adv_stop_after_batches(ReshardingTestInterruptPhase::FlatStorageSplit, 1);
+            }
+            ReshardingRestartPhase::CatchUp => {
+                resharding_actor.adv_task_delay_by_blocks = 3;
+                resharding_actor
+                    .adv_stop_after_batches(ReshardingTestInterruptPhase::FlatStorageCatchUp, 1);
+            }
+            ReshardingRestartPhase::TrieStateSplit => {
+                resharding_actor
+                    .adv_stop_after_batches(ReshardingTestInterruptPhase::TrieStateSplit, 1);
+            }
+        }
+    }
+
+    // BeforeSplitBeforeFinality kills chunk producer node 0 right at R + 1, so we verify
+    // transactions directly after restart instead of racing `temporary_account_during_resharding`
+    // at R + 1.
+    let temp_account_action =
+        (phase != ReshardingRestartPhase::BeforeSplitBeforeFinality).then(|| {
+            temporary_account_during_resharding(
+                Some(archival_id),
+                rpc_id.clone(),
+                new_boundary_account.clone(),
+                temporary_account_id.clone(),
+            )
+        });
+
+    let mut client_handles =
+        env.node_datas.iter().map(|data| data.client_sender.actor_handle()).collect_vec();
+    let mut trie_sanity_check = {
+        let clients =
+            client_handles.iter().map(|h| &env.test_loop.data.get(h).client).collect_vec();
+        TrieSanityCheck::new(&clients, true)
+    };
+
+    let resharding_block_height = Cell::new(None);
+    let resharding_block_hash = Cell::new(None);
+    let stop_condition = |test_loop_data: &mut TestLoopData| -> bool {
+        if let Some(action) = &temp_account_action {
+            action.call(&env.node_datas, test_loop_data, rpc_id.clone());
+        }
+        let clients = client_handles.iter().map(|h| &test_loop_data.get(h).client).collect_vec();
+        trie_sanity_check.assert_state_sanity(&clients, expected_num_shards);
+
+        let client0 = &test_loop_data.get(&client_handles[0]).client;
+        let head = client0.chain.head().unwrap();
+        let shard_layout = client0.epoch_manager.get_shard_layout(&head.epoch_id).unwrap();
+        if resharding_block_hash.get().is_none() && shard_layout.num_shards() == expected_num_shards
+        {
+            let block_info = client0.epoch_manager.get_block_info(&head.last_block_hash).unwrap();
+            let first_info =
+                client0.epoch_manager.get_block_info(block_info.epoch_first_block()).unwrap();
+            let split_hash = *first_info.prev_hash();
+            let split_height = client0.chain.get_block_header(&split_hash).unwrap().height();
+            resharding_block_hash.set(Some(split_hash));
+            resharding_block_height.set(Some(split_height));
+        }
+
+        let store = client0.chain.chain_store().store();
+        let flat_store = store.flat_store();
+        let parent_status = flat_store.get_flat_storage_status(parent_shard_uid);
+        let left_status = flat_store.get_flat_storage_status(left_child_uid);
+        let right_status = flat_store.get_flat_storage_status(right_child_uid);
+        let trie_status = TrieStateResharder::test_get_resharding_progress(&store);
+
+        match phase {
+            ReshardingRestartPhase::BeforeSplitBeforeFinality => {
+                shard_layout.num_shards() == expected_num_shards
+                    && matches!(parent_status, FlatStorageStatus::Ready(_))
+                    && left_status == FlatStorageStatus::Empty
+                    && right_status == FlatStorageStatus::Empty
+                    && trie_status.is_none()
+            }
+            ReshardingRestartPhase::BeforeSplit => {
+                matches!(parent_status, FlatStorageStatus::Ready(_))
+                    && left_status
+                        == FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild)
+                    && right_status
+                        == FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild)
+                    && trie_status.is_none()
+            }
+            ReshardingRestartPhase::FlatStorageSplit => {
+                matches!(
+                    parent_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(_))
+                ) && left_status
+                    == FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild)
+                    && right_status
+                        == FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild)
+                    && trie_status.is_some()
+            }
+            ReshardingRestartPhase::CatchUp => {
+                let Some(split_h) = resharding_block_height.get() else {
+                    return false;
+                };
+                matches!(
+                    parent_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(_))
+                ) && matches!(
+                    left_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(info))
+                        if info.height > split_h
+                ) && matches!(
+                    right_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(_))
+                ) && trie_status.is_some()
+            }
+            ReshardingRestartPhase::TrieStateSplit => {
+                matches!(
+                    parent_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(_))
+                ) && matches!(left_status, FlatStorageStatus::Ready(_))
+                    && matches!(right_status, FlatStorageStatus::Ready(_))
+                    && matches!(trie_status, Some((Some(_), _)))
+            }
+        }
+    };
+
+    env.test_loop.run_until(
+        stop_condition,
+        Duration::seconds(((num_epochs_to_wait + 3) * epoch_length) as i64),
+    );
+
+    let dirty_sentinel_key: &[u8] = b"dirty_partial_split_key";
+    // Kill node 0 mid-resharding and explicitly verify the interrupted on-disk DB state.
+    let killed_node_state = env.kill_node(&restart_identifier);
+    {
+        let store = &killed_node_state.storage.hot_store;
+        let flat_store = store.flat_store();
+        let parent_status = flat_store.get_flat_storage_status(parent_shard_uid);
+        let left_status = flat_store.get_flat_storage_status(left_child_uid);
+        let right_status = flat_store.get_flat_storage_status(right_child_uid);
+        let trie_status = TrieStateResharder::test_get_resharding_progress(store);
+        match phase {
+            ReshardingRestartPhase::BeforeSplitBeforeFinality => {
+                assert_matches!(parent_status, FlatStorageStatus::Ready(_));
+                assert_eq!(left_status, FlatStorageStatus::Empty);
+                assert_eq!(right_status, FlatStorageStatus::Empty);
+                assert!(trie_status.is_none());
+                assert_eq!(store.iter(DBCol::StateShardUIdMapping).count(), 2);
+            }
+            ReshardingRestartPhase::BeforeSplit => {
+                assert_matches!(parent_status, FlatStorageStatus::Ready(_));
+                assert_eq!(
+                    left_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild)
+                );
+                assert_eq!(
+                    right_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild)
+                );
+                assert!(trie_status.is_none());
+            }
+            ReshardingRestartPhase::FlatStorageSplit => {
+                assert_matches!(
+                    parent_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(_))
+                );
+                assert_eq!(
+                    left_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild)
+                );
+                assert_eq!(
+                    right_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild)
+                );
+                assert!(trie_status.is_some());
+                // Simulate ungraceful crash leftovers in child flat state to verify cleanup on resume.
+                let mut store_update = flat_store.store_update();
+                for child in [left_child_uid, right_child_uid] {
+                    store_update.set(
+                        child,
+                        dirty_sentinel_key.to_vec(),
+                        Some(FlatStateValue::Inlined(b"stale".to_vec())),
+                    );
+                }
+                store_update.commit();
+            }
+            ReshardingRestartPhase::CatchUp => {
+                assert_matches!(
+                    parent_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(_))
+                );
+                let split_h = resharding_block_height.get().unwrap();
+                match left_status {
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(
+                        info,
+                    )) => {
+                        assert!(
+                            info.height > split_h,
+                            "left child flat head {} must advance past resharding block {}",
+                            info.height,
+                            split_h
+                        );
+                    }
+                    other => panic!("expected left child CatchingUp, got {other:?}"),
+                }
+                assert_matches!(
+                    right_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(_))
+                );
+                assert!(trie_status.is_some());
+            }
+            ReshardingRestartPhase::TrieStateSplit => {
+                assert_matches!(
+                    parent_status,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(_))
+                );
+                assert_matches!(left_status, FlatStorageStatus::Ready(_));
+                assert_matches!(right_status, FlatStorageStatus::Ready(_));
+                let (left_next_key, _) =
+                    trie_status.expect("TRIE_STATE_RESHARDING_STATUS_KEY must exist");
+                assert!(
+                    left_next_key.is_some(),
+                    "left child must have partial next_key progress before restart"
+                );
+                assert_eq!(store.iter(DBCol::StateShardUIdMapping).count(), 2);
+            }
+        }
+    }
+
+    // Advance the rest of the network by a couple of blocks before restarting node 0.
+    env.node_runner(1).run_for_number_of_blocks(2);
+
+    let restarted_idx =
+        env.restart_node(&format!("{restart_identifier}-restart"), killed_node_state);
+    client_handles[0] = env.node_datas[restarted_idx].client_sender.actor_handle();
+
+    let mappings_cleared = Cell::new(false);
+    let completion_condition = |test_loop_data: &mut TestLoopData| -> bool {
+        if let Some(action) = &temp_account_action {
+            action.call(&env.node_datas, test_loop_data, rpc_id.clone());
+        }
+        let clients = client_handles.iter().map(|h| &test_loop_data.get(h).client).collect_vec();
+        trie_sanity_check.assert_state_sanity(&clients, expected_num_shards);
+
+        let restarted_client = &test_loop_data.get(&client_handles[0]).client;
+        let stable_client = &test_loop_data.get(&client_handles[1]).client;
+        let restarted_head = restarted_client.chain.head().unwrap();
+        let stable_head = stable_client.chain.head().unwrap();
+        if restarted_head.height < stable_head.height {
+            return false;
+        }
+
+        let store = restarted_client.chain.chain_store().store();
+        let flat_store = store.flat_store();
+        if flat_store.get_flat_storage_status(parent_shard_uid) != FlatStorageStatus::Empty {
+            return false;
+        }
+        if !matches!(
+            flat_store.get_flat_storage_status(left_child_uid),
+            FlatStorageStatus::Ready(_)
+        ) || !matches!(
+            flat_store.get_flat_storage_status(right_child_uid),
+            FlatStorageStatus::Ready(_)
+        ) {
+            return false;
+        }
+        if store.get(DBCol::Misc, TRIE_STATE_RESHARDING_STATUS_KEY).is_some()
+            || store.iter_prefix(DBCol::Misc, SCHEDULED_RESHARDING_EVENT_PREFIX).next().is_some()
+            || store.iter(DBCol::StateShardUIdMapping).count() > 0
+        {
+            return false;
+        }
+        if phase == ReshardingRestartPhase::FlatStorageSplit {
+            assert!(flat_store.get(left_child_uid, dirty_sentinel_key).is_none());
+            assert!(flat_store.get(right_child_uid, dirty_sentinel_key).is_none());
+        }
+
+        let shard_layout =
+            restarted_client.epoch_manager.get_shard_layout(&restarted_head.epoch_id).unwrap();
+        if shard_layout.num_shards() != expected_num_shards {
+            return false;
+        }
+        if !mappings_cleared.get() {
+            assert_eq!(
+                check_state_shard_uid_mapping_after_resharding(
+                    restarted_client,
+                    &resharding_block_hash.get().unwrap(),
+                    parent_shard_uid,
+                ),
+                0
+            );
+            mappings_cleared.set(true);
+        }
+
+        if let Some(action) = &temp_account_action {
+            if !matches!(action.get_status(), LoopActionStatus::Succeeded) {
+                return false;
+            }
+        }
+
+        let epoch_height = restarted_client
+            .epoch_manager
+            .get_epoch_height_from_prev_block(&restarted_head.prev_block_hash)
+            .unwrap();
+        epoch_height > num_epochs_to_wait
+    };
+
+    env.test_loop.run_until(
+        completion_condition,
+        Duration::seconds(((num_epochs_to_wait + 4) * epoch_length) as i64),
+    );
+
+    if let Some(action) = &temp_account_action {
+        assert_matches!(action.get_status(), LoopActionStatus::Succeeded);
+    } else {
+        let post_restart_account_id: AccountId =
+            format!("post.{}", temporary_account_id).parse().unwrap();
+        let tx = create_account(
+            &env,
+            &rpc_id,
+            &temporary_account_id,
+            &post_restart_account_id,
+            Balance::from_near(1),
+        );
+        env.test_loop.run_for(Duration::milliseconds(2300));
+        check_txs(&env.test_loop.data, &env.node_datas, &rpc_id, &[tx]);
+    }
+    let restarted_client = &env.test_loop.data.get(&client_handles[0]).client;
+    trie_sanity_check.check_epochs(restarted_client);
+}
+
+#[test]
+#[cfg(feature = "test_features")]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn slow_test_resharding_v3_restart_before_split_before_finality() {
+    run_resharding_restart_test(ReshardingRestartPhase::BeforeSplitBeforeFinality);
+}
+
+#[test]
+#[cfg(feature = "test_features")]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn slow_test_resharding_v3_restart_before_split() {
+    run_resharding_restart_test(ReshardingRestartPhase::BeforeSplit);
+}
+
+#[test]
+#[cfg(feature = "test_features")]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn slow_test_resharding_v3_restart_during_flat_storage_split() {
+    run_resharding_restart_test(ReshardingRestartPhase::FlatStorageSplit);
+}
+
+#[test]
+#[cfg(feature = "test_features")]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn slow_test_resharding_v3_restart_during_catchup() {
+    run_resharding_restart_test(ReshardingRestartPhase::CatchUp);
+}
+
+#[test]
+#[cfg(feature = "test_features")]
+#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+fn slow_test_resharding_v3_restart_during_trie_state_split() {
+    run_resharding_restart_test(ReshardingRestartPhase::TrieStateSplit);
 }

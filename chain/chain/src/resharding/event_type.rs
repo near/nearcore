@@ -1,10 +1,19 @@
 //! Collection of all resharding V3 event types.
 
+use crate::resharding::trie_state_resharder::TrieStateResharder;
+use borsh::{BorshDeserialize, BorshSerialize};
 use near_chain_primitives::Error;
+use near_epoch_manager::EpochManagerAdapter;
+use near_primitives::block::Tip;
 use near_primitives::shard_layout::ShardLayout;
-use near_primitives::types::AccountId;
-use near_store::ShardUId;
-use near_store::flat::BlockInfo;
+use near_primitives::types::{AccountId, BlockHeight};
+use near_store::adapter::StoreAdapter;
+use near_store::adapter::chain_store::ChainStoreAdapter;
+use near_store::adapter::trie_store::get_shard_uid_mapping;
+use near_store::db::{SCHEDULED_RESHARDING_EVENT_PREFIX, scheduled_resharding_event_key};
+use near_store::flat::{BlockInfo, FlatStorageReshardingStatus, FlatStorageStatus};
+use near_store::{DBCol, ShardUId, Store, StoreUpdate};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Struct used to destructure a new shard layout definition into the resulting resharding event.
 #[derive(Debug, Clone)]
@@ -14,8 +23,7 @@ pub enum ReshardingEventType {
     SplitShard(ReshardingSplitShardParams),
 }
 
-#[derive(Debug, Clone)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct ReshardingSplitShardParams {
     // Shard being split.
     pub parent_shard: ShardUId,
@@ -117,6 +125,187 @@ impl ReshardingEventType {
 
         // We may have found at least one resharding event by now.
         Ok(event)
+    }
+
+    /// Loads all scheduled `ReshardingSplitShardParams` persisted under `SCHEDULED_RESHARDING_EVENT_PREFIX`.
+    pub fn load_scheduled_split_events(store: &Store) -> Vec<ReshardingSplitShardParams> {
+        store
+            .iter_prefix_ser::<Vec<ReshardingSplitShardParams>>(
+                DBCol::Misc,
+                SCHEDULED_RESHARDING_EVENT_PREFIX,
+            )
+            .flat_map(|(_, events)| events)
+            .collect()
+    }
+
+    /// Loads scheduled `ReshardingSplitShardParams` persisted for `parent_shard`.
+    pub fn load_scheduled_split_events_for_parent(
+        store: &Store,
+        parent_shard: ShardUId,
+    ) -> Vec<ReshardingSplitShardParams> {
+        store
+            .get_ser::<Vec<ReshardingSplitShardParams>>(
+                DBCol::Misc,
+                &scheduled_resharding_event_key(parent_shard),
+            )
+            .unwrap_or_default()
+    }
+
+    /// Appends `event` to the per-parent scheduled resharding events list in `store_update`
+    /// if not already present (preserving fork candidates at the resharding boundary while
+    /// avoiding cross-parent read-modify-write contention).
+    pub fn save_scheduled_split_event(
+        store: &Store,
+        store_update: &mut StoreUpdate,
+        event: &ReshardingSplitShardParams,
+    ) {
+        let mut events = Self::load_scheduled_split_events_for_parent(store, event.parent_shard);
+        if !events.contains(event) {
+            events.push(event.clone());
+        }
+        store_update.set(
+            DBCol::Misc,
+            &scheduled_resharding_event_key(event.parent_shard),
+            &borsh::to_vec(&events).unwrap(),
+        );
+    }
+
+    /// Returns whether a scheduled split event is still pending or in progress
+    /// (parent flat storage not yet cleaned up and at least one child tracked/resharding).
+    pub fn is_split_active(store: &Store, params: &ReshardingSplitShardParams) -> bool {
+        let flat_store = store.flat_store();
+        let parent_active = matches!(
+            flat_store.get_flat_storage_status(params.parent_shard),
+            FlatStorageStatus::Ready(_)
+                | FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(_))
+        );
+        if !parent_active {
+            return false;
+        }
+        params.children_shards().into_iter().any(|child| {
+            get_shard_uid_mapping(store, child) != child
+                || matches!(
+                    flat_store.get_flat_storage_status(child),
+                    FlatStorageStatus::Resharding(_)
+                )
+        })
+    }
+
+    /// Deletes the per-parent scheduled resharding events key for `parent_shard`.
+    pub fn remove_scheduled_split_events_for_parent(
+        store_update: &mut StoreUpdate,
+        parent_shard: ShardUId,
+    ) {
+        store_update.delete(DBCol::Misc, &scheduled_resharding_event_key(parent_shard));
+    }
+
+    /// Returns all split parent shards currently in `FlatStorageReshardingStatus::SplittingParent`
+    /// along with their reconstructed `ReshardingSplitShardParams` when available (used for stores
+    /// left behind by an older binary without `SCHEDULED_RESHARDING_EVENT_PREFIX`).
+    pub fn find_legacy_splitting_parents(
+        epoch_manager: &dyn EpochManagerAdapter,
+        store: &Store,
+        tip: &Tip,
+    ) -> Vec<(ShardUId, Option<ReshardingSplitShardParams>)> {
+        let mut candidate_parents: BTreeSet<ShardUId> = BTreeSet::new();
+        if let Ok(shard_layout) = epoch_manager.get_shard_layout(&tip.epoch_id) {
+            candidate_parents.extend(shard_layout.get_split_parent_shard_uids());
+        }
+        if let Some(pending_parent) = TrieStateResharder::load_pending_parent_shard_uid(store) {
+            candidate_parents.insert(pending_parent);
+        }
+        candidate_parents.extend(
+            store
+                .iter_ser::<ShardUId>(DBCol::StateShardUIdMapping)
+                .map(|(_, parent_uid)| parent_uid),
+        );
+
+        let flat_store = store.flat_store();
+        let mut results = Vec::new();
+        for parent_uid in candidate_parents {
+            let FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(
+                split_params,
+            )) = flat_store.get_flat_storage_status(parent_uid)
+            else {
+                continue;
+            };
+            let event = split_params.resharding_blocks.first().and_then(|&resharding_block| {
+                match Self::from_shard_layout(&split_params.shard_layout, resharding_block) {
+                    Ok(Some(ReshardingEventType::SplitShard(event))) => Some(event),
+                    _ => None,
+                }
+            });
+            results.push((parent_uid, event));
+        }
+        results
+    }
+
+    /// Picks the active pending split event for `parent_shard` (optionally constrained to
+    /// `expected_height`), preferring the canonical chain and falling back to `SplittingParent`
+    /// when upgrading from an older binary.
+    pub fn find_active_split_event_for_parent(
+        epoch_manager: &dyn EpochManagerAdapter,
+        chain_store: &ChainStoreAdapter,
+        store: &Store,
+        tip: &Tip,
+        parent_shard: ShardUId,
+        expected_height: Option<BlockHeight>,
+    ) -> Option<ReshardingSplitShardParams> {
+        let active: Vec<_> = Self::load_scheduled_split_events_for_parent(store, parent_shard)
+            .into_iter()
+            .filter(|params| {
+                Self::is_split_active(store, params)
+                    && expected_height.is_none_or(|height| params.resharding_block.height == height)
+            })
+            .collect();
+        if let Some(chosen) = active
+            .iter()
+            .find(|params| {
+                chain_store.get_block_hash_by_height(params.resharding_block.height).ok()
+                    == Some(params.resharding_block.hash)
+            })
+            .cloned()
+            .or_else(|| active.into_iter().next())
+        {
+            return Some(chosen);
+        }
+
+        Self::find_legacy_splitting_parents(epoch_manager, store, tip)
+            .into_iter()
+            .filter(|(uid, _)| *uid == parent_shard)
+            .filter_map(|(_, event)| event)
+            .find(|event| {
+                Self::is_split_active(store, event)
+                    && expected_height.is_none_or(|height| event.resharding_block.height == height)
+            })
+    }
+
+    /// Collects all active split events grouped by `parent_shard`, falling back to legacy
+    /// `SplittingParent` reconstruction when no persisted scheduled events are active.
+    pub fn find_active_split_events_by_parent(
+        epoch_manager: &dyn EpochManagerAdapter,
+        store: &Store,
+        tip: &Tip,
+    ) -> Vec<(ShardUId, Vec<ReshardingSplitShardParams>)> {
+        let mut by_parent: BTreeMap<ShardUId, Vec<ReshardingSplitShardParams>> = BTreeMap::new();
+        for event in Self::load_scheduled_split_events(store) {
+            if Self::is_split_active(store, &event) {
+                by_parent.entry(event.parent_shard).or_default().push(event);
+            }
+        }
+        for (parent_uid, maybe_event) in
+            Self::find_legacy_splitting_parents(epoch_manager, store, tip)
+        {
+            if by_parent.contains_key(&parent_uid) {
+                continue;
+            }
+            if let Some(event) = maybe_event {
+                if Self::is_split_active(store, &event) {
+                    by_parent.entry(parent_uid).or_default().push(event);
+                }
+            }
+        }
+        by_parent.into_iter().collect()
     }
 }
 

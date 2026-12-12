@@ -294,6 +294,16 @@ impl ReshardingManager {
             tries.freeze_parent_memtrie(*parent_shard_uid, split_shard_event.children_shards())?;
         }
 
+        // Persist the split parameters atomically alongside the shard UID mapping
+        // and child ChunkExtra so a restart before ReshardingActor starts splitting
+        // can re-schedule resharding without chain-history heuristics.
+        let mut misc_update = self.store.store_update();
+        ReshardingEventType::save_scheduled_split_event(
+            &self.store,
+            &mut misc_update,
+            split_shard_event,
+        );
+        chain_store_update.merge(misc_update);
         chain_store_update.merge(store_update.into());
         chain_store_update.commit();
 

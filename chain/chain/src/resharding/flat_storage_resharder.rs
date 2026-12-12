@@ -62,6 +62,9 @@ pub struct FlatStorageResharder {
     handle: ReshardingHandle,
     /// Configuration for resharding.
     resharding_config: MutableConfigValue<ReshardingConfig>,
+    /// TEST ONLY. Stops resharding after a configured batch count in a phase.
+    #[cfg(feature = "test_features")]
+    test_interrupt: super::types::ReshardingTestInterrupt,
 }
 
 impl FlatStorageResharder {
@@ -71,7 +74,19 @@ impl FlatStorageResharder {
         controller: ReshardingHandle,
         resharding_config: MutableConfigValue<ReshardingConfig>,
     ) -> Self {
-        Self { epoch_manager, runtime, handle: controller, resharding_config }
+        Self {
+            epoch_manager,
+            runtime,
+            handle: controller,
+            resharding_config,
+            #[cfg(feature = "test_features")]
+            test_interrupt: Default::default(),
+        }
+    }
+
+    #[cfg(feature = "test_features")]
+    pub(crate) fn set_test_interrupt(&mut self, interrupt: super::types::ReshardingTestInterrupt) {
+        self.test_interrupt = interrupt;
     }
 
     /// TEST ONLY. Sets child shard flat storage statuses to `CreatingChild` without
@@ -151,17 +166,18 @@ impl FlatStorageResharder {
         }
 
         // Process both children in an interleaved manner
+        self.run_catchup_task(parent_shard, &[left_child_shard, right_child_shard]);
+    }
+
+    fn run_catchup_task(&self, parent_shard: ShardUId, shards: &[ShardUId]) {
         set_resharding_status(&parent_shard, ReshardingStatus::CatchingUp);
-        match self.shard_catchup_task_interleaved(&[left_child_shard, right_child_shard]) {
+        match self.shard_catchup_task_interleaved(shards) {
             FlatStorageReshardingTaskResult::Failed => {
                 set_resharding_status(&parent_shard, ReshardingStatus::Failed);
                 panic!("impossible to recover from a flat storage shard catchup failure!")
             }
-            FlatStorageReshardingTaskResult::Successful { .. } => {
-                // Success: All good!
-            }
+            FlatStorageReshardingTaskResult::Successful { .. } => {}
             FlatStorageReshardingTaskResult::Cancelled => {
-                // The task has been cancelled. Nothing else to do.
                 set_resharding_status(&parent_shard, ReshardingStatus::Cancelled);
             }
         }
@@ -193,31 +209,50 @@ impl FlatStorageResharder {
             }
             FlatStorageReshardingStatus::SplittingParent(status) => {
                 let parent_shard_uid = shard_uid;
+                let flat_storage_manager = self.runtime.get_flat_storage_manager();
+                let child_statuses = [status.left_child_shard, status.right_child_shard]
+                    .map(|child| (child, flat_storage_manager.get_flat_storage_status(child)));
+                let is_ready = |s: &FlatStorageStatus| matches!(s, FlatStorageStatus::Ready(_));
+                let is_catching_up = |s: &FlatStorageStatus| {
+                    matches!(
+                        s,
+                        FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(_))
+                    )
+                };
 
-                // Check if children's flat storages are already in Ready status to skip flat storage resharding
-                // and go directly to Trie resharding.
-                let all_children_done = [status.left_child_shard, status.right_child_shard]
-                    .iter()
-                    .all(|&child_shard| {
-                        matches!(
-                            self.runtime
-                                .get_flat_storage_manager()
-                                .get_flat_storage_status(child_shard),
-                            FlatStorageStatus::Ready(_)
-                        )
-                    });
-
-                if all_children_done {
+                // Check if children's flat storages are already in Ready status to skip flat
+                // storage resharding and go directly to Trie resharding.
+                if child_statuses.iter().all(|(_, s)| is_ready(s)) {
                     tracing::info!(target: "resharding", ?parent_shard_uid, ?status, "all children shards are ready, skipping resharding");
                     return;
-                } else {
-                    tracing::info!(target: "resharding", ?parent_shard_uid, ?status, "resuming flat storage shard split");
-                    // On resume, flat storage status is already set correctly and read from DB.
-                    // Thus, we don't need to care about cancelling other existing resharding events.
-                    // Children are not both ready, so we need to clean them and restart resharding.
-                    self.clean_children_shards(&status);
-                    self.start_resharding_blocking_impl(parent_shard_uid, status);
                 }
+
+                // If the flat storage split already finished and committed `CatchingUp` for both
+                // children, resume catch-up for the unfinished children without wiping them or
+                // re-running the split (deltas up to each child's current flat head were already removed).
+                if child_statuses.iter().all(|(_, s)| is_ready(s) || is_catching_up(s)) {
+                    let catching_up_shards: Vec<_> = child_statuses
+                        .into_iter()
+                        .filter_map(|(child, s)| is_catching_up(&s).then_some(child))
+                        .collect();
+                    tracing::info!(
+                        target: "resharding",
+                        ?parent_shard_uid,
+                        ?catching_up_shards,
+                        "resuming flat storage shard catchup from SplittingParent"
+                    );
+                    self.run_catchup_task(parent_shard_uid, &catching_up_shards);
+                    return;
+                }
+
+                assert!(
+                    !child_statuses.iter().any(|(_, s)| is_ready(s) || is_catching_up(s)),
+                    "cannot wipe children and restart flat storage split when a child shard is already Ready or CatchingUp: {child_statuses:?}"
+                );
+                tracing::info!(target: "resharding", ?parent_shard_uid, ?status, "resuming flat storage shard split");
+                // Children are not both past split, so clean partial split values and restart.
+                self.clean_children_shards(&status);
+                self.start_resharding_blocking_impl(parent_shard_uid, status);
             }
             FlatStorageReshardingStatus::CatchingUp(_) => {
                 tracing::info!(target: "resharding", ?shard_uid, ?resharding_status, "resuming flat storage shard catchup");
@@ -409,6 +444,11 @@ impl FlatStorageResharder {
             if iter_exhausted {
                 return FlatStorageReshardingTaskResult::Successful { num_batches_done };
             }
+            #[cfg(feature = "test_features")]
+            self.test_interrupt.on_batch_completed(
+                super::types::ReshardingTestInterruptPhase::FlatStorageSplit,
+                &self.handle,
+            );
             if self.handle.0.is_cancelled() {
                 return FlatStorageReshardingTaskResult::Cancelled;
             }
@@ -594,6 +634,11 @@ impl FlatStorageResharder {
             {
                 Ok(ShardCatchupBatchResult::BatchCompleted) => {
                     total_batches += 1;
+                    #[cfg(feature = "test_features")]
+                    self.test_interrupt.on_batch_completed(
+                        super::types::ReshardingTestInterruptPhase::FlatStorageCatchUp,
+                        &self.handle,
+                    );
                     // Re-add to back of queue for next round.
                     shard_queue.push_back(current_idx);
                 }
@@ -1208,8 +1253,7 @@ mod tests {
         assert_matches!(task_result, FlatStorageReshardingTaskResult::Cancelled);
 
         // Check that the resharding task was effectively cancelled.
-        // Note that resharding as a whole is not cancelled: it should resume if the node restarts.
-        // The node operator must then manually resume resharding before restarting the node.
+        // Resharding as a whole is not cancelled: the node will resume automatically on restart.
         let flat_store = flat_storage_resharder.runtime.store().flat_store();
         assert_matches!(
             flat_store.get_flat_storage_status(parent_shard),
