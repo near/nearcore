@@ -440,12 +440,11 @@ pub fn get_cold_head(cold_db: &ColdDB) -> io::Result<Option<Tip>> {
 pub fn copy_state_to_cold(cold_db: &ColdDB, hot_store: &Store) {
     // Matches the historical `default_cold_store_initial_migration_batch_size`
     // from the pre-`e302517b8` BatchTransaction flow.
-    #[cfg(not(test))]
     const BATCH_SIZE_BYTES: usize = 500_000_000;
-    // Small batch in tests so the batching logic is actually exercised.
-    #[cfg(test)]
-    const BATCH_SIZE_BYTES: usize = 1024;
+    copy_state_to_cold_in_batches(cold_db, hot_store, BATCH_SIZE_BYTES);
+}
 
+fn copy_state_to_cold_in_batches(cold_db: &ColdDB, hot_store: &Store, batch_size_bytes: usize) {
     let _span = tracing::debug_span!(target: "cold_store", "copy_state_to_cold");
     let mut transaction = DBTransaction::new();
     let mut batch_bytes = 0;
@@ -453,7 +452,7 @@ pub fn copy_state_to_cold(cold_db: &ColdDB, hot_store: &Store) {
         metrics::COLD_MIGRATION_READS.with_label_values(&[<&str>::from(DBCol::State)]).inc();
         batch_bytes += key.len() + value.len();
         rc_aware_set(&mut transaction, DBCol::State, key.to_vec(), value.to_vec());
-        if batch_bytes >= BATCH_SIZE_BYTES {
+        if batch_bytes >= batch_size_bytes {
             let mut swap_tx = DBTransaction::new();
             std::mem::swap(&mut swap_tx, &mut transaction);
             cold_db.write(swap_tx);
@@ -719,7 +718,7 @@ impl ColdMigrationStore for Store {
 
 #[cfg(test)]
 mod test {
-    use super::{StoreKey, combine_keys, copy_state_to_cold};
+    use super::{StoreKey, combine_keys, copy_state_to_cold_in_batches};
     use crate::columns::DBKeyType;
     use crate::db::{ColdDB, Database};
     use crate::metadata::{DB_VERSION, DbKind};
@@ -730,8 +729,7 @@ mod test {
 
     #[test]
     fn test_copy_state_to_cold_batches() {
-        // BATCH_SIZE_BYTES is 1024 in tests (see copy_state_to_cold). We write 50
-        // entries of ~100 bytes each so the batching loop fires multiple times.
+        // 50 entries of ~100 bytes each fill several 1024-byte batches.
         let (_storage, hot, cold) = create_test_node_storage_with_cold(DB_VERSION, DbKind::Hot);
         let hot_store = Store::new(hot as Arc<dyn Database>);
         let cold_db = ColdDB::new(cold as Arc<dyn Database>);
@@ -746,7 +744,7 @@ mod test {
         }
         update.commit();
 
-        copy_state_to_cold(&cold_db, &hot_store);
+        copy_state_to_cold_in_batches(&cold_db, &hot_store, 1024);
 
         // Every key should be present in cold storage with matching value.
         let mut cold_keys: HashSet<Vec<u8>> = HashSet::new();

@@ -912,11 +912,9 @@ impl JsonRpcHandler {
         }
         Ok(match request.method.as_ref() {
             "adv_disable_header_sync" => self.adv_disable_header_sync(request.params),
-            "adv_disable_doomslug" => self.adv_disable_doomslug(request.params),
             "adv_produce_blocks" => self.adv_produce_blocks(request.params),
             "adv_produce_chunks" => self.adv_produce_chunks(request.params),
             "adv_switch_to_height" => self.adv_switch_to_height(request.params),
-            "adv_get_saved_blocks" => self.adv_get_saved_blocks(request.params).await,
             "adv_check_store" => self.adv_check_store(request.params).await,
             _ => return Err(request),
         })
@@ -2896,12 +2894,6 @@ impl JsonRpcHandler {
         Ok(Value::String(String::new()))
     }
 
-    fn adv_disable_doomslug(&self, _params: Value) -> Result<Value, RpcError> {
-        self.client_sender.send(near_client::NetworkAdversarialMessage::AdvDisableDoomslug);
-        self.view_client_sender.send(near_client::NetworkAdversarialMessage::AdvDisableDoomslug);
-        Ok(Value::String(String::new()))
-    }
-
     fn adv_produce_blocks(&self, params: Value) -> Result<Value, RpcError> {
         let (num_blocks, only_valid) = crate::api::Params::parse(params)?;
         self.client_sender
@@ -2930,20 +2922,6 @@ impl JsonRpcHandler {
         self.view_client_sender
             .send(near_client::NetworkAdversarialMessage::AdvSwitchToHeight(height));
         Ok(Value::String(String::new()))
-    }
-
-    async fn adv_get_saved_blocks(&self, _params: Value) -> Result<Value, RpcError> {
-        match self
-            .client_sender
-            .send_async(near_client::NetworkAdversarialMessage::AdvGetSavedBlocks)
-            .await
-        {
-            Ok(result) => match result {
-                Some(value) => serialize_response(value),
-                None => Err(RpcError::server_error::<String>(None)),
-            },
-            _ => Err(RpcError::server_error::<String>(None)),
-        }
     }
 
     /// First, stop GC by sending a message to GC Actor. Then run store validator inside Client.

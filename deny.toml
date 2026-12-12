@@ -144,5 +144,4 @@ skip = [
     { name = "hmac", version = "=0.12.1" },
     { name = "rand_core", version = "=0.9.3" },
     { name = "sha2", version = "=0.10.6" },
-    { name = "signature", version = "=2.2.0" },
 ]

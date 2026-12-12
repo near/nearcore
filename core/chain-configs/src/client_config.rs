@@ -380,7 +380,7 @@ impl SyncConcurrency {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct StateSyncConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -396,6 +396,36 @@ pub struct StateSyncConfig {
     /// Zstd compression level for state parts.
     #[serde(default = "default_state_parts_compression_level")]
     pub parts_compression_lvl: i32,
+    /// A syncing node restarts from epoch sync when a verified height is more than
+    /// `epoch_length + stale_sync_hash_threshold` blocks above its sync hash.
+    /// During state sync the node can verify blocks only up to the end of the
+    /// epoch after its sync hash's epoch, so networks with short epochs must set
+    /// a lower value. Mainnet and testnet do not need to change it.
+    #[serde(default = "default_stale_sync_hash_threshold")]
+    pub stale_sync_hash_threshold: BlockHeightDelta,
+}
+
+impl Default for StateSyncConfig {
+    fn default() -> Self {
+        Self {
+            dump: None,
+            sync: SyncConfig::default(),
+            concurrency: SyncConcurrency::default(),
+            // The value the derived `Default` gave; nodes without a `state_sync` section use it.
+            parts_compression_lvl: 0,
+            stale_sync_hash_threshold: default_stale_sync_hash_threshold(),
+        }
+    }
+}
+
+/// Must be large enough to account for epoch stretching due to missing blocks
+/// and finality delays. Epoch boundaries require `last_finalized_height + 3
+/// >= estimated_next_epoch_start`, so with sparse block production, epochs
+/// can extend beyond epoch_length. A 100-block threshold is safe because a
+/// false positive would require 100+ blocks without finality, a catastrophic
+/// consensus failure, not normal missing blocks.
+fn default_stale_sync_hash_threshold() -> BlockHeightDelta {
+    100
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -458,28 +488,6 @@ pub struct ReshardingConfig {
     #[cfg_attr(feature = "schemars", schemars(with = "DurationAsStdSchemaProvider"))]
     pub batch_delay: Duration,
 
-    /// The delay between attempts to start resharding while waiting for the
-    /// state snapshot to become available.
-    /// UNUSED in ReshardingV3.
-    #[serde(with = "near_time::serde_duration_as_std")]
-    #[cfg_attr(feature = "schemars", schemars(with = "DurationAsStdSchemaProvider"))]
-    pub retry_delay: Duration,
-
-    /// The delay between the resharding request is received and when the actor
-    /// actually starts working on it. This delay should only be used in tests.
-    /// UNUSED in ReshardingV3.
-    #[serde(with = "near_time::serde_duration_as_std")]
-    #[cfg_attr(feature = "schemars", schemars(with = "DurationAsStdSchemaProvider"))]
-    pub initial_delay: Duration,
-
-    /// The maximum time that the actor will wait for the snapshot to be ready,
-    /// before starting resharding. Do not wait indefinitely since we want to
-    /// report error early enough for the node maintainer to have time to recover.
-    /// UNUSED in ReshardingV3.
-    #[serde(with = "near_time::serde_duration_as_std")]
-    #[cfg_attr(feature = "schemars", schemars(with = "DurationAsStdSchemaProvider"))]
-    pub max_poll_time: Duration,
-
     /// The number of blocks applied in a single batch during shard catch up.
     /// This value can be decreased if resharding is consuming too many
     /// resources and interfering with regular node operation.
@@ -493,12 +501,6 @@ impl Default for ReshardingConfig {
         Self {
             batch_size: ByteSize::kb(500),
             batch_delay: Duration::milliseconds(5),
-            retry_delay: Duration::seconds(10),
-            initial_delay: Duration::seconds(0),
-            // The snapshot typically is available within a minute from the
-            // epoch start. Set the default higher in case we need to wait for
-            // state sync.
-            max_poll_time: Duration::seconds(2 * 60 * 60), // 2 hours
             catch_up_blocks: 20,
         }
     }

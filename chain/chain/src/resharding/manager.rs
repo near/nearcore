@@ -11,7 +11,9 @@ use near_primitives::block::Block;
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
+use near_primitives::types::StateRoot;
 use near_primitives::types::chunk_extra::ChunkExtra;
+use near_primitives::version::{ProtocolFeature, ProtocolVersion};
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::trie_store::get_shard_uid_mapping;
 use near_store::flat::BlockInfo;
@@ -226,6 +228,8 @@ impl ReshardingManager {
 
             let child_epoch_id = self.epoch_manager.get_next_epoch_id(&block_hash)?;
             let child_shard_layout = self.epoch_manager.get_shard_layout(&child_epoch_id)?;
+            let child_protocol_version =
+                self.epoch_manager.get_epoch_protocol_version(&child_epoch_id)?;
             let child_congestion_info = Self::get_child_congestion_info(
                 &parent_trie,
                 &parent_shard_layout,
@@ -252,12 +256,14 @@ impl ReshardingManager {
                 &trie_changes.insertions_only(),
             );
 
-            // TODO(resharding): set all fields of `ChunkExtra`. Consider stronger
-            // typing. Clarify where it should happen when `State` and
-            // `FlatState` update is implemented.
-            let mut child_chunk_extra = ChunkExtra::clone(&parent_chunk_extra);
-            *child_chunk_extra.state_root_mut() = trie_changes.new_root;
-            *child_chunk_extra.congestion_info_mut() = child_congestion_info;
+            let child_chunk_extra = Self::child_chunk_extra(
+                &parent_chunk_extra,
+                trie_changes.new_root,
+                child_congestion_info,
+                &child_shard_layout,
+                new_shard_uid,
+                child_protocol_version,
+            );
 
             chain_store_update.save_chunk_extra(
                 block_hash,
@@ -302,6 +308,31 @@ impl ReshardingManager {
         chain_store_update.commit();
 
         Ok(split_shard_trie_changes)
+    }
+
+    /// Builds a child's chunk extra at a split from the parent's. Chunk producers and
+    /// stateless validation both use it, so they agree on the child's first chunk header.
+    /// From `SplitValidatorProposalsByChild`, the child keeps only the parent's validator
+    /// proposals for its own accounts.
+    // TODO(resharding): set all fields of `ChunkExtra`. Consider stronger typing. Clarify
+    // where it should happen when `State` and `FlatState` update is implemented.
+    pub fn child_chunk_extra(
+        parent_chunk_extra: &ChunkExtra,
+        child_state_root: StateRoot,
+        child_congestion_info: CongestionInfo,
+        child_shard_layout: &ShardLayout,
+        child_shard_uid: &ShardUId,
+        child_protocol_version: ProtocolVersion,
+    ) -> ChunkExtra {
+        let mut child_chunk_extra = parent_chunk_extra.clone();
+        *child_chunk_extra.state_root_mut() = child_state_root;
+        *child_chunk_extra.congestion_info_mut() = child_congestion_info;
+        if ProtocolFeature::SplitValidatorProposalsByChild.enabled(child_protocol_version) {
+            child_chunk_extra.retain_validator_proposals(|account_id| {
+                child_shard_layout.account_id_to_shard_id(account_id) == child_shard_uid.shard_id()
+            });
+        }
+        child_chunk_extra
     }
 
     pub fn get_child_congestion_info(
@@ -396,5 +427,114 @@ impl ReshardingManager {
         let congestion_seed = own_shard_index;
         congestion_info.finalize_allowed_shard(own_shard, &all_shards, congestion_seed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReshardingManager;
+    use near_crypto::{KeyType, PublicKey};
+    use near_primitives::bandwidth_scheduler::BandwidthRequests;
+    use near_primitives::congestion_info::CongestionInfo;
+    use near_primitives::hash::CryptoHash;
+    use near_primitives::shard_layout::ShardLayout;
+    use near_primitives::types::chunk_extra::ChunkExtra;
+    use near_primitives::types::validator_stake::ValidatorStake;
+    use near_primitives::types::{AccountId, Balance, Gas, ProtocolVersion};
+    use near_primitives::version::ProtocolFeature;
+    use near_store::ShardUId;
+
+    /// The shard below "test1" splits at "boundary". Returns the child layout and the
+    /// parent's chunk extra, which holds a proposal for "alice" (left child) and "carol"
+    /// (right child).
+    fn split_with_proposal_in_each_child() -> (ShardLayout, ChunkExtra) {
+        let base_shard_layout = ShardLayout::multi_shard(3, 3);
+        let child_shard_layout =
+            ShardLayout::derive_shard_layout(&base_shard_layout, "boundary".parse().unwrap());
+        let proposals = ["alice", "carol"]
+            .map(|account_id| {
+                let public_key = PublicKey::empty(KeyType::ED25519);
+                ValidatorStake::new(account_id.parse().unwrap(), public_key, Balance::from_near(1))
+            })
+            .to_vec();
+        let parent_chunk_extra = ChunkExtra::new(
+            &CryptoHash::default(),
+            CryptoHash::default(),
+            proposals,
+            Gas::ZERO,
+            Gas::ZERO,
+            Balance::ZERO,
+            Some(CongestionInfo::default()),
+            BandwidthRequests::empty(),
+            None,
+        );
+        (child_shard_layout, parent_chunk_extra)
+    }
+
+    fn child_proposal_accounts(
+        parent_chunk_extra: &ChunkExtra,
+        child_shard_layout: &ShardLayout,
+        child_account: &str,
+        protocol_version: ProtocolVersion,
+    ) -> Vec<AccountId> {
+        let child_shard_uid: ShardUId =
+            child_shard_layout.account_id_to_shard_uid(&child_account.parse().unwrap());
+        let child_chunk_extra = ReshardingManager::child_chunk_extra(
+            parent_chunk_extra,
+            CryptoHash::default(),
+            CongestionInfo::default(),
+            child_shard_layout,
+            &child_shard_uid,
+            protocol_version,
+        );
+        child_chunk_extra.validator_proposals().map(|p| p.account_id().clone()).collect()
+    }
+
+    #[test]
+    fn test_child_keeps_only_own_validator_proposals() {
+        let (layout, parent) = split_with_proposal_in_each_child();
+        let version = ProtocolFeature::SplitValidatorProposalsByChild.protocol_version();
+
+        // Check: each child keeps only the proposal of its own account.
+        let alice: AccountId = "alice".parse().unwrap();
+        let carol: AccountId = "carol".parse().unwrap();
+        assert_eq!(child_proposal_accounts(&parent, &layout, "alice", version), vec![alice]);
+        assert_eq!(child_proposal_accounts(&parent, &layout, "carol", version), vec![carol]);
+    }
+
+    #[test]
+    fn test_child_chunk_extra_sets_state_root_and_congestion_info() {
+        let (layout, parent) = split_with_proposal_in_each_child();
+        let child_shard_uid = layout.account_id_to_shard_uid(&"alice".parse().unwrap());
+        let child_state_root = CryptoHash::hash_bytes(b"child");
+        let mut child_congestion_info = CongestionInfo::default();
+        child_congestion_info.add_receipt_bytes(100).unwrap();
+        let version = ProtocolFeature::SplitValidatorProposalsByChild.protocol_version();
+
+        let child = ReshardingManager::child_chunk_extra(
+            &parent,
+            child_state_root,
+            child_congestion_info,
+            &layout,
+            &child_shard_uid,
+            version,
+        );
+
+        // Check: the child gets its own state root and congestion info, not the parent's.
+        assert_eq!(child.state_root(), &child_state_root);
+        assert_eq!(child.congestion_info(), child_congestion_info);
+    }
+
+    // TODO: delete once `MIN_SUPPORTED_PROTOCOL_VERSION` reaches
+    // `SplitValidatorProposalsByChild`.
+    #[test]
+    fn test_child_keeps_all_validator_proposals_before_feature() {
+        let (layout, parent) = split_with_proposal_in_each_child();
+        let version = ProtocolFeature::SplitValidatorProposalsByChild.protocol_version() - 1;
+
+        // Check: both children keep all of the parent's proposals.
+        let all: Vec<AccountId> = vec!["alice".parse().unwrap(), "carol".parse().unwrap()];
+        assert_eq!(child_proposal_accounts(&parent, &layout, "alice", version), all);
+        assert_eq!(child_proposal_accounts(&parent, &layout, "carol", version), all);
     }
 }

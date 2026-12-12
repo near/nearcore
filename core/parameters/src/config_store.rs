@@ -107,16 +107,6 @@ impl RuntimeConfigStore {
                 config_store.store.insert(PROTOCOL_VERSION, Arc::new(config));
                 config_store
             }
-            near_primitives_core::chains::CONGESTION_CONTROL_TEST => {
-                let mut config_store = Self::new();
-
-                // The nayduck tests are tuned to the original congestion control config.
-                let mut config = RuntimeConfig::clone(config_store.get_config(PROTOCOL_VERSION));
-                config.congestion_control_config = CongestionControlConfig::test_original();
-
-                config_store.store.insert(PROTOCOL_VERSION, Arc::new(config));
-                config_store
-            }
             _ => Self::new(),
         }
     }
