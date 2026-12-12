@@ -104,11 +104,10 @@ def evaluate_cfg(predicate: str, values: dict[str, bool]) -> bool:
                 evaluate_cfg(part, values)
                 for part in split_top_level(predicate[len(combinator) + 1:-1])
             ]
-            return {
-                "not": not parts[0],
-                "any": any(parts),
-                "all": all(parts)
-            }[combinator]
+            if combinator == "not":
+                return not parts[0]
+            # Rust's `all()` is true and `any()` is false, as Python's are.
+            return any(parts) if combinator == "any" else all(parts)
     return values[re.sub(r"\s+", " ", predicate)]
 
 

@@ -26,6 +26,10 @@ class SpiceIgnoreTest(unittest.TestCase):
             (f"not(any({SPICE}, {NIGHTLY}))", False),
             (f"not(not({SPICE}))", True),
             (NIGHTLY, False),
+            (f"all({SPICE}, all())", True),
+            (f"all({SPICE}, any())", False),
+            (f"any({SPICE}, any())", True),
+            ("all()", False),
         ]
         for predicate, expected in cases:
             with self.subTest(predicate=predicate):
