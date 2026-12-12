@@ -1,5 +1,6 @@
 use crate::{DBCol, deserialized_column};
 use near_fmt::{AbbrBytes, StorageKey};
+use near_primitives::shard_layout::ShardUId;
 use near_primitives::types::ShardId;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -77,8 +78,15 @@ pub fn cloud_writer_shard_head_key_shard_id(key: &[u8]) -> Option<ShardId> {
 
 // `DBCol::Misc` keys
 pub const TRIE_STATE_RESHARDING_STATUS_KEY: &[u8] = b"TRIE_STATE_RESHARDING_STATUS";
+pub const SCHEDULED_RESHARDING_EVENT_PREFIX: &[u8] = b"SCHEDULED_RESHARDING_EVENT:";
 pub const LATEST_WITNESSES_INFO: &[u8] = b"LATEST_WITNESSES_INFO";
 pub const INVALID_WITNESSES_INFO: &[u8] = b"INVALID_WITNESSES_INFO";
+
+pub fn scheduled_resharding_event_key(parent_shard: ShardUId) -> Vec<u8> {
+    let mut key = SCHEDULED_RESHARDING_EVENT_PREFIX.to_vec();
+    key.extend_from_slice(&parent_shard.to_bytes());
+    key
+}
 
 // `DBCol::EpochSyncProof` keys
 pub const COMPRESSED_EPOCH_SYNC_PROOF_KEY: &[u8] = b"COMPRESSED_EPOCH_SYNC_PROOF";

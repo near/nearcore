@@ -100,9 +100,8 @@ use near_primitives::views::{BlockStatusView, DroppedReason, LightClientBlockVie
 use near_runtime::{PostState, PostStateReadyCallback, SignedValidPeriodTransactions};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
-use near_store::get_genesis_state_roots;
 use near_store::merkle_proof::MerkleProofAccess;
-use near_store::{DBCol, StateSnapshotConfig};
+use near_store::{DBCol, StateSnapshotConfig, get_genesis_state_roots};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
@@ -584,10 +583,14 @@ impl Chain {
 
         let shard_uid_pending_resharding =
             epoch_manager.get_resharding_parent_shard_uid(&tip.epoch_id, &tip.last_block_hash)?;
-        runtime_adapter.get_tries().load_memtries_for_enabled_shards(
+        crate::resharding::load_memtries_on_chain_startup(
+            epoch_manager.as_ref(),
+            &chain_store,
+            &shard_tracker,
             &tracked_shards,
             shard_uid_pending_resharding.as_ref(),
-            true,
+            &tip,
+            &runtime_adapter.get_tries(),
         )?;
 
         tracing::info!(

@@ -116,13 +116,21 @@ pub fn load_trie_from_flat_state_and_delta(
 ) -> Result<(MemTries, BlockHeight, usize), StorageError> {
     tracing::debug!(target: "memtrie", %shard_uid, "loading base trie from flat state");
     let flat_store = store.flat_store();
-    let flat_head = match flat_store.get_flat_storage_status(shard_uid) {
-        FlatStorageStatus::Ready(status) => status.flat_head,
+    let (flat_head, is_catching_up) = match flat_store.get_flat_storage_status(shard_uid) {
+        FlatStorageStatus::Ready(status) => (status.flat_head, false),
         FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(status)) => {
             tracing::warn!(
                 "loading memtrie from parent flat storage which is marked as pending resharding"
             );
-            status.flat_head
+            (status.flat_head, false)
+        }
+        FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(flat_head)) => {
+            tracing::warn!(
+                %shard_uid,
+                ?flat_head,
+                "loading memtrie from flat storage that is catching up after resharding"
+            );
+            (flat_head, true)
         }
         other => {
             return Err(StorageError::MemTrieLoadingError(format!(
@@ -140,8 +148,13 @@ pub fn load_trie_from_flat_state_and_delta(
     let mut memtries =
         load_trie_from_flat_state(&store, shard_uid, state_root, flat_head.height, parallelize)?;
 
-    let (max_height, num_deltas) =
-        apply_deltas_to_memtries(store, shard_uid, &mut memtries, flat_head.height)?;
+    let (max_height, num_deltas) = if is_catching_up {
+        // Non-canonical fork deltas branching from at or before `flat_head` are not removed until
+        // catch-up finishes; skip any whose base state root is unreachable from `flat_head`.
+        apply_reachable_deltas_to_memtries(store, shard_uid, &mut memtries, flat_head.height)?
+    } else {
+        apply_deltas_to_memtries(store, shard_uid, &mut memtries, flat_head.height)?
+    };
 
     tracing::debug!(target: "memtrie", %shard_uid, "done loading memtries for shard");
     Ok((memtries, max_height, num_deltas))
@@ -161,6 +174,28 @@ pub fn apply_deltas_to_memtries(
     memtries: &mut MemTries,
     base_height: BlockHeight,
 ) -> Result<(BlockHeight, usize), StorageError> {
+    apply_deltas_to_memtries_impl(store, shard_uid, memtries, base_height, false)
+}
+
+/// Variant of [`apply_deltas_to_memtries`] that skips deltas whose `prev_hash`
+/// state root is not present in `memtries` (e.g. non-canonical fork blocks whose
+/// ancestor branched before a resharding split block).
+pub fn apply_reachable_deltas_to_memtries(
+    store: &Store,
+    shard_uid: ShardUId,
+    memtries: &mut MemTries,
+    base_height: BlockHeight,
+) -> Result<(BlockHeight, usize), StorageError> {
+    apply_deltas_to_memtries_impl(store, shard_uid, memtries, base_height, true)
+}
+
+fn apply_deltas_to_memtries_impl(
+    store: &Store,
+    shard_uid: ShardUId,
+    memtries: &mut MemTries,
+    base_height: BlockHeight,
+    skip_missing_base_root: bool,
+) -> Result<(BlockHeight, usize), StorageError> {
     let flat_store = store.flat_store();
 
     tracing::debug!(target: "memtrie", %shard_uid, %base_height, "loading flat state deltas");
@@ -175,13 +210,28 @@ pub fn apply_deltas_to_memtries(
         .collect();
 
     tracing::debug!(target: "memtrie", %shard_uid, num_deltas = sorted_deltas.len(), "deltas to apply");
-    let num_deltas = sorted_deltas.len();
-    let max_height = sorted_deltas.last().map(|(height, _, _)| *height).unwrap_or(base_height);
+    let mut num_deltas = 0;
+    let mut max_height = base_height;
     for (height, hash, prev_hash) in sorted_deltas {
         let Some(changes) = flat_store.get_delta(shard_uid, hash) else { continue };
 
         let new_state_root = get_state_root(store, hash, shard_uid)?;
         let old_state_root = get_state_root(store, prev_hash, shard_uid)?;
+
+        if skip_missing_base_root
+            && old_state_root != StateRoot::default()
+            && memtries.get_root(&old_state_root).is_err()
+        {
+            tracing::debug!(
+                target: "memtrie",
+                %shard_uid,
+                %height,
+                ?hash,
+                ?old_state_root,
+                "skipping delta from fork whose base state root is not in memtries"
+            );
+            continue;
+        }
 
         let mut trie_update = memtries.update(old_state_root, TrackingMode::None)?;
         for (key, value) in changes.0 {
@@ -196,6 +246,8 @@ pub fn apply_deltas_to_memtries(
         let memtrie_changes = trie_update.to_memtrie_changes_only();
         let new_root_after_apply = memtries.apply_memtrie_changes(height, &memtrie_changes);
         assert_eq!(new_root_after_apply, new_state_root);
+        num_deltas += 1;
+        max_height = height;
         tracing::debug!(target: "memtrie", %shard_uid, %height, "applied memtrie changes for height");
     }
 
