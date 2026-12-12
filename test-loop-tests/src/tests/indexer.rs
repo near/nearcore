@@ -84,6 +84,7 @@ fn test_indexer_local_receipt() {
 /// An external call is streamed with its outcome under its unique id, and the receipt it sends to
 /// its own contract is an incoming receipt of the next chunk, as for a receipt's run.
 #[test]
+// TODO(spice): chunk producers do not pack external calls under spice yet.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_indexer_external_call() {
     init_test_logger();
