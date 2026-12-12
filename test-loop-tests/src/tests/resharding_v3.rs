@@ -2150,19 +2150,24 @@ fn run_resharding_restart_test(phase: ReshardingRestartPhase) {
                     .adv_stop_after_batches(ReshardingTestInterruptPhase::FlatStorageCatchUp, 1);
             }
             ReshardingRestartPhase::TrieStateSplit => {
-                resharding_actor.adv_task_delay_by_blocks = 3;
                 resharding_actor
                     .adv_stop_after_batches(ReshardingTestInterruptPhase::TrieStateSplit, 1);
             }
         }
     }
 
-    let temp_account_action = temporary_account_during_resharding(
-        Some(archival_id),
-        rpc_id.clone(),
-        new_boundary_account,
-        temporary_account_id,
-    );
+    // BeforeSplitBeforeFinality kills chunk producer node 0 right at R + 1, so we verify
+    // transactions directly after restart instead of racing `temporary_account_during_resharding`
+    // at R + 1.
+    let temp_account_action =
+        (phase != ReshardingRestartPhase::BeforeSplitBeforeFinality).then(|| {
+            temporary_account_during_resharding(
+                Some(archival_id),
+                rpc_id.clone(),
+                new_boundary_account.clone(),
+                temporary_account_id.clone(),
+            )
+        });
 
     let mut client_handles =
         env.node_datas.iter().map(|data| data.client_sender.actor_handle()).collect_vec();
@@ -2175,7 +2180,9 @@ fn run_resharding_restart_test(phase: ReshardingRestartPhase) {
     let resharding_block_height = Cell::new(None);
     let resharding_block_hash = Cell::new(None);
     let stop_condition = |test_loop_data: &mut TestLoopData| -> bool {
-        temp_account_action.call(&env.node_datas, test_loop_data, rpc_id.clone());
+        if let Some(action) = &temp_account_action {
+            action.call(&env.node_datas, test_loop_data, rpc_id.clone());
+        }
         let clients = client_handles.iter().map(|h| &test_loop_data.get(h).client).collect_vec();
         trie_sanity_check.assert_state_sanity(&clients, expected_num_shards);
 
@@ -2365,7 +2372,9 @@ fn run_resharding_restart_test(phase: ReshardingRestartPhase) {
 
     let mappings_cleared = Cell::new(false);
     let completion_condition = |test_loop_data: &mut TestLoopData| -> bool {
-        temp_account_action.call(&env.node_datas, test_loop_data, rpc_id.clone());
+        if let Some(action) = &temp_account_action {
+            action.call(&env.node_datas, test_loop_data, rpc_id.clone());
+        }
         let clients = client_handles.iter().map(|h| &test_loop_data.get(h).client).collect_vec();
         trie_sanity_check.assert_state_sanity(&clients, expected_num_shards);
 
@@ -2419,8 +2428,10 @@ fn run_resharding_restart_test(phase: ReshardingRestartPhase) {
             mappings_cleared.set(true);
         }
 
-        if !matches!(temp_account_action.get_status(), LoopActionStatus::Succeeded) {
-            return false;
+        if let Some(action) = &temp_account_action {
+            if !matches!(action.get_status(), LoopActionStatus::Succeeded) {
+                return false;
+            }
         }
 
         let epoch_height = restarted_client
@@ -2435,7 +2446,21 @@ fn run_resharding_restart_test(phase: ReshardingRestartPhase) {
         Duration::seconds(((num_epochs_to_wait + 4) * epoch_length) as i64),
     );
 
-    assert_matches!(temp_account_action.get_status(), LoopActionStatus::Succeeded);
+    if let Some(action) = &temp_account_action {
+        assert_matches!(action.get_status(), LoopActionStatus::Succeeded);
+    } else {
+        let post_restart_account_id: AccountId =
+            format!("post.{}", temporary_account_id).parse().unwrap();
+        let tx = create_account(
+            &env,
+            &rpc_id,
+            &temporary_account_id,
+            &post_restart_account_id,
+            Balance::from_near(1),
+        );
+        env.test_loop.run_for(Duration::milliseconds(2300));
+        check_txs(&env.test_loop.data, &env.node_datas, &rpc_id, &[tx]);
+    }
     let restarted_client = &env.test_loop.data.get(&client_handles[0]).client;
     trie_sanity_check.check_epochs(restarted_client);
 }
