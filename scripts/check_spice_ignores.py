@@ -25,7 +25,9 @@ Test code that returns early on the SPICE feature, with
 `if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { ... return; }` or its
 `!` form, passes without running, so it fails the check: ignore the test with
 `cfg_attr` instead. A helper that should do nothing with or without SPICE
-needs a `spice-return-ok: <reason>` comment right above the `if`. Test code is any file under a test directory and
+needs a `spice-return-ok: <reason>` comment right above the `if`. Only this
+spelling is caught: `cfg!(feature = "protocol_feature_spice")`, a local protocol
+version or a flag computed first are not. Test code is any file under a test directory and
 any `#[cfg(test)]` module.
 """
 
@@ -37,6 +39,9 @@ import re
 import subprocess
 import sys
 import typing
+
+import tree_sitter
+import tree_sitter_rust
 
 # The checks read repository paths, so run them from the repository root.
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -68,163 +73,140 @@ def label(lines: list[str]) -> typing.Optional[str]:
     return None
 
 
-SPICE_FEATURE = 'feature = "protocol_feature_spice"'
-# A test body that returns at once under SPICE passes without running.
-SPICE_EARLY_RETURN = re.compile(
-    r"if\s+!?\s*ProtocolFeature::Spice\.enabled\(PROTOCOL_VERSION\)\s*\{"
-    r"(?:\s*[\w:]+!\s*\([^;]*?\)\s*;)*"  # logging before the return
-    r"\s*return\b[^;]*;\s*\}")
+SPICE_FEATURE = 'feature="protocol_feature_spice"'
+SPICE_CHECK = "ProtocolFeature::Spice.enabled(PROTOCOL_VERSION)"
+
+RUST = tree_sitter.Language(tree_sitter_rust.language())
+PARSER = tree_sitter.Parser(RUST)
+ATTRIBUTES = tree_sitter.Query(
+    RUST,
+    "(attribute_item (attribute (identifier) @name arguments: (token_tree) @args)) @item"
+)
+IFS = tree_sitter.Query(RUST, "(if_expression) @if")
+
+# Files that tree-sitter-rust cannot fully parse, with the syntax it fails on. It
+# still parses the rest of each file, so the check still reads them, but it may
+# misread the code near the error. A new file that does not parse must be added
+# here, and a listed file that parses again must be removed.
+PARSE_ERROR_FILES = {
+    "chain/chain/src/tests/doomslug.rs":
+        "`x as T <= y`, read as generic arguments",
+    "chain/network/src/concurrency/demux.rs":
+        "`dyn 'static + Send + ...`, a lifetime first",
+    "core/o11y/src/subscriber.rs":
+        "`impl A + for<'a> B<'a>`, a higher-ranked bound",
+}
+
+# A cfg predicate: an atom such as `feature="nightly"`, or `(op, operands)` for
+# `not`, `any` and `all`.
+Predicate = typing.Union[str, tuple[str, list["Predicate"]]]
 
 
-def string_end(text: str, idx: int) -> typing.Optional[int]:
-    """If a string literal starts at `idx`, the offset just past it, else None.
-
-    Handles `"..."` with escapes, raw strings `r"..."` and `r#"..."#`, and char
-    literals such as `'"'`, which would otherwise look like the start of a string.
-    """
-    first = text[idx]
-    if first not in "\"r'":
-        return None
-    raw = re.match(r'r(#*)"', text[idx:idx + 260]) if first == "r" else None
-    if raw and (idx == 0 or
-                not (text[idx - 1].isalnum() or text[idx - 1] == "_")):
-        closing = '"' + raw.group(1)
-        end = text.find(closing, idx + raw.end())
-        return len(text) if end == -1 else end + len(closing)
-    char = re.match(r"'(?:\\.[^']*|[^\\'])'",
-                    text[idx:idx + 12]) if first == "'" else None
-    if char:
-        return idx + char.end()
-    if text.startswith('"', idx):
-        end = idx + 1
-        while end < len(text) and text[end] != '"':
-            end += 2 if text[end] == "\\" else 1
-        return end + 1
-    return None
+def text(node: tree_sitter.Node) -> str:
+    return node.text.decode()
 
 
-def matching_close(text: str, start: int, opening: str, closing: str) -> int:
-    """The offset just past the bracket that closes the one before `start`, skipping strings."""
-    depth, idx = 1, start
-    while depth and idx < len(text):
-        end = string_end(text, idx)
-        if end is not None:
-            idx = end
-            continue
-        if text[idx] == opening:
-            depth += 1
-        elif text[idx] == closing:
-            depth -= 1
-        idx += 1
-    return idx
+def arguments(token_tree: tree_sitter.Node) -> list[list[tree_sitter.Node]]:
+    """The comma-separated arguments of `(...)`, each as its list of tokens."""
+    args: list[list[tree_sitter.Node]] = [[]]
+    for token in token_tree.children[1:-1]:
+        if token.type == ",":
+            args.append([])
+        elif token.type not in ("line_comment", "block_comment"):
+            args[-1].append(token)
+    return [arg for arg in args if arg]
 
 
-def split_top_level(text: str) -> list[str]:
-    """Splits `text` at the commas that are not inside brackets or strings."""
-    parts, depth, start, idx = [], 0, 0, 0
-    while idx < len(text):
-        end = string_end(text, idx)
-        if end is not None:
-            idx = end
-            continue
-        if text[idx] in "([":
-            depth += 1
-        elif text[idx] in ")]":
-            depth -= 1
-        elif text[idx] == "," and depth == 0:
-            parts.append(text[start:idx])
-            start = idx + 1
-        idx += 1
-    parts.append(text[start:])
-    return [part.strip() for part in parts if part.strip()]
+def predicate(tokens: list[tree_sitter.Node]) -> Predicate:
+    """The cfg predicate that `tokens` spell."""
+    if (len(tokens) == 2 and text(tokens[0]) in ("not", "any", "all") and
+            tokens[1].type == "token_tree"):
+        return text(tokens[0]), [predicate(arg) for arg in arguments(tokens[1])]
+    return "".join(text(token) for token in tokens)
 
 
-def normalize_atom(atom: str) -> str:
-    """`atom` with one space on each side of its `=`, so `feature="x"` matches `feature = "x"`."""
-    return re.sub(r"\s*=\s*", " = ", re.sub(r"\s+", " ", atom.strip()))
+def atoms(cfg: Predicate) -> set[str]:
+    if isinstance(cfg, str):
+        return {cfg}
+    return set().union(*(atoms(operand) for operand in cfg[1]))
 
 
-def cfg_atoms(predicate: str) -> set[str]:
-    """The leaf conditions of the cfg `predicate`, such as `feature = "nightly"`."""
-    predicate = predicate.strip()
-    for combinator in ("not", "any", "all"):
-        if predicate.startswith(combinator + "(") and predicate.endswith(")"):
-            parts = split_top_level(predicate[len(combinator) + 1:-1])
-            return set().union(*(cfg_atoms(part) for part in parts))
-    return {normalize_atom(predicate)}
+def evaluate(cfg: Predicate, values: dict[str, bool]) -> bool:
+    if isinstance(cfg, str):
+        return values[cfg]
+    op, operands = cfg
+    results = [evaluate(operand, values) for operand in operands]
+    if op == "not":
+        return not results[0]
+    # Rust's `all()` is true and `any()` is false, as Python's are.
+    return any(results) if op == "any" else all(results)
 
 
-def evaluate_cfg(predicate: str, values: dict[str, bool]) -> bool:
-    """The value of the cfg `predicate` when each atom has the value in `values`."""
-    predicate = predicate.strip()
-    for combinator in ("not", "any", "all"):
-        if predicate.startswith(combinator + "(") and predicate.endswith(")"):
-            parts = [
-                evaluate_cfg(part, values)
-                for part in split_top_level(predicate[len(combinator) + 1:-1])
-            ]
-            if combinator == "not":
-                return not parts[0]
-            # Rust's `all()` is true and `any()` is false, as Python's are.
-            return any(parts) if combinator == "any" else all(parts)
-    return values[normalize_atom(predicate)]
-
-
-def enables_under_spice(predicate: str) -> bool:
-    """Whether turning the spice feature on can turn the cfg `predicate` on.
+def enables_under_spice(cfg: Predicate) -> bool:
+    """Whether turning the spice feature on can turn the cfg predicate on.
 
     That is, whether for some value of its other atoms the predicate holds with spice
     on and not with spice off. `not(spice)` and `not(all(spice, nightly))` restrict a
     test to spice builds rather than skip it there, so they do not count.
     """
-    atoms = cfg_atoms(predicate)
-    if SPICE_FEATURE not in atoms:
+    others = sorted(atoms(cfg) - {SPICE_FEATURE})
+    if SPICE_FEATURE not in atoms(cfg):
         return False
-    others = sorted(atoms - {SPICE_FEATURE})
     for bits in itertools.product((False, True), repeat=len(others)):
         values = dict(zip(others, bits))
-        if evaluate_cfg(predicate, {
+        if evaluate(cfg, {
                 **values, SPICE_FEATURE: True
-        }) and not evaluate_cfg(predicate, {
+        }) and not evaluate(cfg, {
                 **values, SPICE_FEATURE: False
         }):
             return True
     return False
 
 
-def ignore_reason(attribute: str) -> tuple[bool, typing.Optional[str]]:
-    """Whether `attribute` is `ignore`, and its reason if it has one."""
-    match = re.fullmatch(r"ignore(?:\s*=\s*(.*))?", attribute, re.S)
-    if not match:
-        return False, None
-    value = match.group(1)
-    if value is None:
-        return True, None
-    raw = re.fullmatch(r'r(#*)"(.*)"\1', value, re.S)
+def string_value(literal: tree_sitter.Node) -> str:
+    """The value of a string literal, with its escapes resolved."""
+    raw = re.fullmatch(r'[bc]?r(#*)"(.*)"\1', text(literal), re.S)
     if raw:
-        return True, raw.group(2)
-    if value.startswith('"') and value.endswith('"'):
-        return True, re.sub(r"\\(.)", r"\1", value[1:-1])
-    return True, value
+        return raw.group(2)
+    return re.sub(r"\\(.)", r"\1", re.sub(r'^[bc]?"|"$', "", text(literal)))
 
 
 def spice_ignores(
-        text: str) -> typing.Iterator[tuple[int, typing.Optional[str]]]:
-    """Yields the offset and the reason of each `cfg_attr` that ignores a test under spice."""
-    # Find attributes in code only, then read their reasons, which are strings, from the
-    # text with only comments blanked. Both keep the offsets of `text`.
-    code = blank_comments(text, strings=True)
-    with_strings = blank_comments(text)
-    for match in re.finditer(r"#\[cfg_attr\(", code):
-        end = matching_close(code, match.end(), "(", ")")
-        predicate, *attributes = split_top_level(with_strings[match.end():end -
-                                                              1])
-        for attribute in attributes:
-            is_ignore, reason = ignore_reason(attribute)
-            if is_ignore:
-                if enables_under_spice(predicate):
-                    yield match.start(), reason
-                break
+    tree: tree_sitter.Tree
+) -> typing.Iterator[tuple[int, typing.Optional[str]]]:
+    """Yields the line and the reason of each `cfg_attr` that ignores a test under spice."""
+    for _, captures in tree_sitter.QueryCursor(ATTRIBUTES).matches(
+            tree.root_node):
+        if text(captures["name"][0]) != "cfg_attr":
+            continue
+        ignore = cfg_attr_ignore(captures["args"][0])
+        if ignore and enables_under_spice(ignore[0]):
+            yield captures["item"][0].start_point[0] + 1, ignore[1]
+
+
+def cfg_attr_ignore(
+    args: tree_sitter.Node
+) -> typing.Optional[tuple[Predicate, typing.Optional[str]]]:
+    """If `cfg_attr(<args>)` holds an `ignore`, its predicate and its reason.
+
+    A nested `cfg_attr(a, cfg_attr(b, ignore))` ignores under `all(a, b)`.
+    """
+    cfg, *attributes = arguments(args) or [[]]
+    if not cfg:
+        return None
+    for attribute in attributes:
+        name = text(attribute[0])
+        if name == "ignore":
+            reason = None
+            if len(attribute) == 3 and "string_literal" in attribute[2].type:
+                reason = string_value(attribute[2])
+            return predicate(cfg), reason
+        if (name == "cfg_attr" and len(attribute) == 2 and
+                attribute[1].type == "token_tree"):
+            inner = cfg_attr_ignore(attribute[1])
+            if inner:
+                return ("all", [predicate(cfg), inner[0]]), inner[1]
+    return None
 
 
 def is_test_path(path: str) -> bool:
@@ -236,54 +218,66 @@ def is_test_path(path: str) -> bool:
             name.endswith("_tests.rs"))
 
 
-TEST_MODULE = re.compile(
-    r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{"
-)
+def is_test_module(node: tree_sitter.Node) -> bool:
+    """Whether `node` is a `mod` item with a `#[cfg(test)]` attribute."""
+    if node.type != "mod_item":
+        return False
+    sibling = node.prev_named_sibling
+    while sibling and sibling.type in ("attribute_item", "line_comment",
+                                       "block_comment"):
+        if re.sub(r"\s", "", text(sibling)) == "#[cfg(test)]":
+            return True
+        sibling = sibling.prev_named_sibling
+    return False
 
 
-def test_module_spans(text: str) -> list[tuple[int, int]]:
-    """The offsets of the bodies of the `#[cfg(test)]` modules in `text`."""
-    spans = []
-    for match in TEST_MODULE.finditer(text):
-        spans.append((match.end(), matching_close(text, match.end(), "{", "}")))
-    return spans
+def is_spice_early_return(node: tree_sitter.Node) -> bool:
+    """Whether `node` is `if [!]<SPICE_CHECK> { ... return; }`, with only macro calls,
+    such as logging, before the return."""
+    condition = re.sub(r"\s", "", text(node.child_by_field_name("condition")))
+    if condition.removeprefix("!") != SPICE_CHECK:
+        return False
+    statements = [
+        child
+        for child in node.child_by_field_name("consequence").named_children
+        if child.type not in ("line_comment", "block_comment")
+    ]
+    if not statements:
+        return False
+    *before, last = [
+        statement.named_children[0]
+        if statement.type == "expression_statement" else statement
+        for statement in statements
+    ]
+    return (last.type == "return_expression" and
+            all(statement.type == "macro_invocation" for statement in before))
 
 
-SPECIAL = re.compile(r"[\"r'/]")
+def spice_early_returns(tree: tree_sitter.Tree,
+                        in_test_path: bool) -> typing.Iterator[int]:
+    """Yields the line of each early return on the spice feature in test code."""
+    for _, captures in tree_sitter.QueryCursor(IFS).matches(tree.root_node):
+        node = captures["if"][0]
+        if not is_spice_early_return(node):
+            continue
+        parent = node.parent
+        in_test_module = False
+        while parent and not in_test_module:
+            in_test_module = is_test_module(parent)
+            parent = parent.parent
+        if in_test_path or in_test_module:
+            yield node.start_point[0] + 1
 
 
-def blank_comments(text: str, strings: bool = False) -> str:
-    """`text` with its Rust comments replaced by spaces, keeping line breaks and offsets.
-
-    With `strings`, string and char literals are blanked too, so only code is left: an
-    attribute or an `if` quoted in a literal is not mistaken for a real one.
-    """
-    out = list(text)
-    idx, size = 0, len(text)
-    while idx < size:
-        # Jump to the next character that can start a string, a char or a comment.
-        next_idx = SPECIAL.search(text, idx)
-        if next_idx is None:
-            break
-        idx = next_idx.start()
-        end = string_end(text, idx)
-        if end is not None:
-            if strings:
-                out[idx:end] = [c if c == "\n" else " " for c in text[idx:end]]
-            idx = end
-        elif text.startswith("//", idx):
-            end = text.find("\n", idx)
-            end = size if end == -1 else end
-            out[idx:end] = " " * (end - idx)
-            idx = end
-        elif text.startswith("/*", idx):
-            end = text.find("*/", idx + 2)
-            end = size if end == -1 else end + 2
-            out[idx:end] = [c if c == "\n" else " " for c in text[idx:end]]
-            idx = end
-        else:
-            idx += 1
-    return "".join(out)
+def is_marked_return(lines: list[str], line: int) -> bool:
+    """Whether a `spice-return-ok: <reason>` comment is in the `//` lines directly
+    above line `line`."""
+    for above in reversed(lines[:line - 1]):
+        if not above.strip().startswith("//"):
+            return False
+        if re.search(r"spice-return-ok: \S", above):
+            return True
+    return False
 
 
 def rust_violations() -> list[str]:
@@ -293,10 +287,18 @@ def rust_violations() -> list[str]:
                            text=True).stdout.split()
     violations = []
     for path in files:
-        text = pathlib.Path(path).read_text()
-        lines = text.splitlines()
-        for offset, reason in spice_ignores(text):
-            idx = text.count("\n", 0, offset)
+        source = pathlib.Path(path).read_bytes()
+        tree = PARSER.parse(source)
+        if tree.root_node.has_error and path not in PARSE_ERROR_FILES:
+            violations.append(
+                f"{path} (tree-sitter cannot parse it: add it to PARSE_ERROR_FILES "
+                "with the syntax it fails on)")
+        elif not tree.root_node.has_error and path in PARSE_ERROR_FILES:
+            violations.append(
+                f"{path} (tree-sitter parses it now: remove it from PARSE_ERROR_FILES)"
+            )
+        lines = source.decode().splitlines()
+        for line, reason in spice_ignores(tree):
             kind = label([reason or ""])
             REPORT[("rust", kind and kind.split(":")[0])] += 1
             if kind and kind.startswith("todo:"):
@@ -316,26 +318,13 @@ def rust_violations() -> list[str]:
                                            "tools") else parts[0]
             REPORT[("rust-location", location)] += 1
             if kind is None:
-                violations.append(f"{path}:{idx + 1}")
-        in_test_path = is_test_path(path)
-        code = blank_comments(text, strings=True)
-        spans = [] if in_test_path else test_module_spans(code)
-        for match in SPICE_EARLY_RETURN.finditer(code):
-            if not in_test_path and not any(start <= match.start() < end
-                                            for start, end in spans):
-                continue
-            idx = text.count("\n", 0, match.start())
-            # The `//` comments directly above the `if`.
-            above = []
-            k = idx - 1
-            while k >= 0 and lines[k].strip().startswith("//"):
-                above.append(lines[k].strip())
-                k -= 1
-            is_ok = any("spice-return-ok:" in line for line in above)
+                violations.append(f"{path}:{line}")
+        for line in spice_early_returns(tree, is_test_path(path)):
+            is_ok = is_marked_return(lines, line)
             REPORT[("early-return", "ok" if is_ok else None)] += 1
             if not is_ok:
                 violations.append(
-                    f"{path}:{idx + 1} (returns early on the spice feature: ignore the test "
+                    f"{path}:{line} (returns early on the spice feature: ignore the test "
                     "with cfg_attr instead, or mark a helper that should do nothing "
                     "there with `spice-return-ok: <reason>`)")
     return violations
