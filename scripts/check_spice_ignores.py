@@ -24,11 +24,12 @@ written, `spice-ignore-ok` if SPICE does not apply.
 Test code that returns early on the SPICE feature, with
 `if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { ... return; }` or its
 `!` form, passes without running, so it fails the check: ignore the test with
-`cfg_attr` instead. A helper that should do nothing with or without SPICE
+`cfg_attr` instead. A helper that should do nothing in one of the two builds
 needs a `spice-return-ok: <reason>` comment right above the `if`. Only this
 spelling is caught: `cfg!(feature = "protocol_feature_spice")`, a local protocol
-version or a flag computed first are not. Test code is any file under a test directory and
-any `#[cfg(test)]` module.
+version or a flag computed first are not. Nor is a test defined inside a
+macro body, which tree-sitter does not parse. Test code is any file under a test
+directory and any `#[cfg(test)]` module.
 """
 
 import collections
@@ -179,34 +180,32 @@ def spice_ignores(
             tree.root_node):
         if text(captures["name"][0]) != "cfg_attr":
             continue
-        ignore = cfg_attr_ignore(captures["args"][0])
-        if ignore and enables_under_spice(ignore[0]):
-            yield captures["item"][0].start_point[0] + 1, ignore[1]
+        for cfg, reason in cfg_attr_ignores(captures["args"][0]):
+            if enables_under_spice(cfg):
+                yield captures["item"][0].start_point[0] + 1, reason
 
 
-def cfg_attr_ignore(
+def cfg_attr_ignores(
     args: tree_sitter.Node
-) -> typing.Optional[tuple[Predicate, typing.Optional[str]]]:
-    """If `cfg_attr(<args>)` holds an `ignore`, its predicate and its reason.
+) -> typing.Iterator[tuple[Predicate, typing.Optional[str]]]:
+    """Yields the predicate and the reason of each `ignore` in `cfg_attr(<args>)`.
 
     A nested `cfg_attr(a, cfg_attr(b, ignore))` ignores under `all(a, b)`.
     """
     cfg, *attributes = arguments(args) or [[]]
     if not cfg:
-        return None
+        return
     for attribute in attributes:
         name = text(attribute[0])
         if name == "ignore":
             reason = None
             if len(attribute) == 3 and "string_literal" in attribute[2].type:
                 reason = string_value(attribute[2])
-            return predicate(cfg), reason
-        if (name == "cfg_attr" and len(attribute) == 2 and
-                attribute[1].type == "token_tree"):
-            inner = cfg_attr_ignore(attribute[1])
-            if inner:
-                return ("all", [predicate(cfg), inner[0]]), inner[1]
-    return None
+            yield predicate(cfg), reason
+        elif (name == "cfg_attr" and len(attribute) == 2 and
+              attribute[1].type == "token_tree"):
+            for inner, reason in cfg_attr_ignores(attribute[1]):
+                yield ("all", [predicate(cfg), inner]), reason
 
 
 def is_test_path(path: str) -> bool:
@@ -285,7 +284,11 @@ def rust_violations() -> list[str]:
                            check=True,
                            capture_output=True,
                            text=True).stdout.split()
-    violations = []
+    violations = [
+        f"{path} (no longer exists: remove it from PARSE_ERROR_FILES)"
+        for path in PARSE_ERROR_FILES
+        if path not in files
+    ]
     for path in files:
         source = pathlib.Path(path).read_bytes()
         tree = PARSER.parse(source)
@@ -330,10 +333,18 @@ def rust_violations() -> list[str]:
     return violations
 
 
-def nayduck_violations() -> list[str]:
+def nayduck_lists() -> dict[str, list[str]]:
+    """The lines of each NayDuck list, by path."""
+    return {
+        str(path): path.read_text().splitlines()
+        for path in sorted(pathlib.Path("nightly").glob("*.txt"))
+    }
+
+
+def nayduck_violations(lists: dict[str, list[str]]) -> list[str]:
+    """Commented-out spice run lines without a label above them."""
     violations = []
-    for path in sorted(pathlib.Path("nightly").glob("*.txt")):
-        lines = path.read_text().splitlines()
+    for path, lines in lists.items():
         for idx, line in enumerate(lines):
             text = line.strip()
             enabled = re.match(r"(pytest|expensive|mocknet)\s", text)
@@ -380,11 +391,10 @@ def pytest_command(line: str) -> tuple[str, frozenset[str]]:
     return re.sub(r"\s+", " ", text), frozenset(features - SPICE_RUN_FEATURES)
 
 
-def missing_spice_version_violations() -> list[str]:
+def missing_spice_version_violations(lists: dict[str, list[str]]) -> list[str]:
     """Active run lines without a spice version and without a label above them."""
     violations = []
-    for path in sorted(pathlib.Path("nightly").glob("*.txt")):
-        lines = path.read_text().splitlines()
+    for path, lines in lists.items():
         spice_commands = {
             pytest_command(line)
             for line in lines
@@ -472,8 +482,9 @@ def print_report() -> None:
 
 def main() -> int:
     os.chdir(REPO_ROOT)
-    violations = (rust_violations() + nayduck_violations() +
-                  missing_spice_version_violations())
+    lists = nayduck_lists()
+    violations = (rust_violations() + nayduck_violations(lists) +
+                  missing_spice_version_violations(lists))
     print_report()
     sys.stdout.flush()
     if not violations:

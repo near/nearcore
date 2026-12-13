@@ -31,7 +31,7 @@ For example, `#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spic
 
 Do not return early from a test on the SPICE feature instead: it would pass without running.
 A SPICE-only test uses `#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]`. A test
-helper that should do nothing with or without SPICE needs `// spice-return-ok: <reason>`
+helper that should do nothing in one of the two builds needs `// spice-return-ok: <reason>`
 right above its `if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION)`.
 `scripts/check_spice_ignores.py` checks these rules in CI.
 

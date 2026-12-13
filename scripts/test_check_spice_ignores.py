@@ -74,6 +74,12 @@ class SpiceIgnoreTest(unittest.TestCase):
                 [(line, reason)] = self.ignores(f"\n{attribute}\nfn t() {{}}\n")
                 self.assertEqual((line, reason), (2, expected))
 
+    def test_sibling_nested_ignores(self):
+        source = (
+            f"#[cfg_attr({NIGHTLY}, cfg_attr(not({SPICE}), ignore = \"a\"), "
+            f"cfg_attr({SPICE}, ignore = \"b\"))]\nfn t() {{}}\n")
+        self.assertEqual(self.ignores(source), [(1, "b")])
+
     def test_labels(self):
         label = check_spice_ignores.label
         self.assertEqual(label(["TODO(spice-test)"]), "todo:")
@@ -127,6 +133,26 @@ class SpiceIgnoreTest(unittest.TestCase):
             f"    fn a() {{ {check} }}\n}}\nfn b() {{ {check} }}\n"
             f"#[cfg(not(test))]\nmod other {{\n    fn c() {{ {check} }}\n}}\n")
         self.assertEqual(self.early_returns(source, in_test_path=False), [3])
+
+    def test_nayduck_lists(self):
+        spice = "--features nightly,protocol_feature_spice"
+        lists = {
+            "list.txt": [
+                "pytest a.py",
+                "# TODO(spice-test): Assess",
+                f"# pytest a.py {spice}",
+                "pytest b.py",
+                f"# pytest b.py {spice}",
+                "pytest c.py",
+                "# spice-ignore-ok: not relevant",
+                "pytest d.py",
+            ]
+        }
+        self.assertEqual(check_spice_ignores.nayduck_violations(lists),
+                         ["list.txt:5"])
+        self.assertEqual(
+            check_spice_ignores.missing_spice_version_violations(lists),
+            ["list.txt:6 (no spice version)"])
 
     def test_pairing_keeps_other_features(self):
         command = check_spice_ignores.pytest_command
