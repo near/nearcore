@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
 mod batching;
+mod code;
 mod delivery;
 mod encoded_length;
 mod lifecycle;
@@ -54,7 +55,19 @@ impl SpiceDataManager {
         parts: Vec<SpiceDataPart>,
     ) -> Result<PartsOutcome, SenderFault> {
         let signer = create_test_signer(sender.as_str());
-        self.on_parts_received(signed_by(&signer, id, commitment, parts))
+        self.receive(signed_by(&signer, id, commitment, parts))
+    }
+
+    /// `parts` for `id`, signed by `sender`'s test signer, as the wire module checks them.
+    fn verify_from(
+        &self,
+        sender: &AccountId,
+        id: &DataId,
+        commitment: &SpiceDataCommitment,
+        parts: Vec<SpiceDataPart>,
+    ) -> Result<Authenticated<ReceivedData>, WireError> {
+        let signer = create_test_signer(sender.as_str());
+        self.verify(signed_by(&signer, id, commitment, parts))
     }
 }
 
@@ -72,6 +85,7 @@ type WantsByProducer = BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>>;
 fn by_producer(requests: Vec<PullRequest>) -> WantsByProducer {
     let mut by_producer = WantsByProducer::new();
     for PullRequest { producer, wants } in requests {
+        let wants = wants.into_iter().map(|(id, ordinals)| (id.data_id(), ordinals)).collect();
         assert!(by_producer.insert(producer, wants).is_none(), "two requests to one producer");
     }
     by_producer
@@ -274,7 +288,7 @@ impl TestManager {
         self.manager
             .items
             .ids_in(..)
-            .filter(|(_, id)| matches!(id, DataId::ReceiptProof(_)))
+            .filter(|(_, id)| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))))
             .map(|(height, _)| height)
             .sorted()
             .dedup()
@@ -341,12 +355,13 @@ impl TestManager {
         assert_matches!(result, PartsOutcome::Decoded(decoded) if decoded == decoded_data(id, data.clone()));
     }
 
-    fn item(&self, id: &DataId) -> &FetchItem {
-        self.manager.items.get(id).unwrap_or_else(|| panic!("no item for {id:?}"))
+    fn coded_item(&self, id: &DataId) -> &CodedItem {
+        let DataId::Coded(coded_id) = id;
+        self.manager.items.coded(coded_id).unwrap_or_else(|| panic!("no item for {id:?}"))
     }
 
     fn bound_commitment(&self, id: &DataId, producer: &AccountId) -> Option<&SpiceDataCommitment> {
-        let item = self.item(id);
+        let item = self.coded_item(id);
         let index = item
             .producer_index(producer)
             .unwrap_or_else(|| panic!("{producer} is not a producer of {id:?}"));
@@ -354,7 +369,8 @@ impl TestManager {
     }
 
     fn tracker(&self, id: &DataId, commitment: &SpiceDataCommitment) -> &CodedTracker {
-        match self.item(id).commitments().and_then(|commitments| commitments.get(commitment)) {
+        let item = self.coded_item(id);
+        match item.commitments().and_then(|commitments| commitments.get(commitment)) {
             Some(CommitmentState::Tracking(tracker)) => tracker,
             other => panic!("commitment is not tracked: {other:?}"),
         }
@@ -390,5 +406,30 @@ fn needed_receipt_ids(
     )
     .unwrap()
     .into_iter()
+    .map(DataId::Coded)
     .collect()
+}
+
+/// Moves the stored header head into a new epoch in which `producer` also produces shard 0.
+fn move_header_head_to_epoch_where_producing_shard_0(chain: &Chain, producer: &AccountId) {
+    let epoch_id = EpochId(hash(b"reassigned"));
+    let shard_index = info_shard_index(chain, 0);
+    store_epoch(chain, &epoch_id, |info| {
+        let index = info.validator_to_index[producer];
+        info.chunk_producers_settlement[shard_index].push(index);
+    });
+    let mut header_head = Tip::from_header(
+        &chain.get_block_header(&chain.header_head().unwrap().last_block_hash).unwrap(),
+    );
+    header_head.epoch_id = epoch_id;
+    header_head.next_epoch_id = epoch_id;
+    let mut store_update = chain.chain_store.store().store_update();
+    store_update.chain_store_update().set_header_head(&header_head);
+    store_update.commit();
+}
+
+/// The index of `shard` in the test chains' layout.
+fn info_shard_index(chain: &Chain, shard: u64) -> usize {
+    let shard_layout = chain.epoch_manager.get_shard_layout(&EpochId::default()).unwrap();
+    shard_layout.get_shard_index(ShardId::new(shard)).unwrap()
 }

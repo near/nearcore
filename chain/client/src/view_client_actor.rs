@@ -383,7 +383,7 @@ impl ViewClientActor {
         if self.config.archive {
             return false;
         }
-        match self.chain.head() {
+        match self.chain.chain_store().gc_head() {
             Ok(tip) => block_height < self.runtime.get_gc_stop_height(&tip.last_block_hash),
             Err(_) => false,
         }
@@ -411,25 +411,33 @@ impl ViewClientActor {
             Err(err) => Err(QueryError::Unreachable { error_message: err.to_string() }),
         }?;
 
-        let shard_id = self
-            .query_shard_uid(&msg.request, *header.epoch_id())
+        let shard_ids = self
+            .query_shard_ids(&msg.request, *header.epoch_id())
             .map_err(|err| QueryError::InternalError { error_message: err.to_string() })?;
-        let shard_uid =
-            shard_id_to_uid(self.epoch_manager.as_ref(), shard_id, header.epoch_id())
-                .map_err(|err| QueryError::InternalError { error_message: err.to_string() })?;
-
-        let chunk_extra =
-            self.chain.get_chunk_extra(header.hash(), &shard_uid).map_err(|err| match err {
-                near_chain::near_chain_primitives::Error::DBNotFoundErr(_) => {
-                    // Block headers may be GC'd, so there is no way to tell whether a block
-                    // hash is GC'd or just unknown.
-                    QueryError::UnavailableShard { requested_shard_id: shard_id }
+        // Use the first candidate shard whose chunk extra this node has at this block.
+        let mut available = None;
+        for &shard_id in &shard_ids {
+            let shard_uid =
+                shard_id_to_uid(self.epoch_manager.as_ref(), shard_id, header.epoch_id())
+                    .map_err(|err| QueryError::InternalError { error_message: err.to_string() })?;
+            match self.chain.get_chunk_extra(header.hash(), &shard_uid) {
+                Ok(chunk_extra) => {
+                    available = Some((shard_uid, chunk_extra));
+                    break;
                 }
-                near_chain::near_chain_primitives::Error::IOErr(error) => {
-                    QueryError::InternalError { error_message: error.to_string() }
+                Err(near_chain::near_chain_primitives::Error::DBNotFoundErr(_)) => {}
+                Err(near_chain::near_chain_primitives::Error::IOErr(error)) => {
+                    return Err(QueryError::InternalError { error_message: error.to_string() });
                 }
-                _ => QueryError::Unreachable { error_message: err.to_string() },
-            })?;
+                Err(err) => return Err(QueryError::Unreachable { error_message: err.to_string() }),
+            }
+        }
+        let Some((shard_uid, chunk_extra)) = available else {
+            // Block headers may be GC'd, so there is no way to tell whether a block
+            // hash is GC'd or just unknown.
+            let requested_shard_id = *shard_ids.first().expect("at least one candidate shard");
+            return Err(QueryError::UnavailableShard { requested_shard_id });
+        };
 
         let state_root = chunk_extra.state_root();
         match self.runtime.query(
@@ -531,11 +539,12 @@ impl ViewClientActor {
         }
     }
 
-    fn query_shard_uid(
+    /// Returns the shards that can serve `request`, in order of preference.
+    fn query_shard_ids(
         &self,
         request: &QueryRequest,
         epoch_id: EpochId,
-    ) -> Result<ShardId, EpochError> {
+    ) -> Result<Vec<ShardId>, EpochError> {
         match &request {
             QueryRequest::ViewAccount { account_id, .. }
             | QueryRequest::ViewState { account_id, .. }
@@ -543,14 +552,17 @@ impl ViewClientActor {
             | QueryRequest::ViewAccessKeyList { account_id, .. }
             | QueryRequest::ViewGasKeyNonces { account_id, .. }
             | QueryRequest::CallFunction { account_id, .. }
-            | QueryRequest::ViewCode { account_id, .. } => {
-                account_id_to_shard_id(self.epoch_manager.as_ref(), account_id, &epoch_id)
-            }
+            | QueryRequest::ViewCode { account_id, .. } => Ok(vec![account_id_to_shard_id(
+                self.epoch_manager.as_ref(),
+                account_id,
+                &epoch_id,
+            )?]),
+            // Global contract code is replicated to all shards, so any shard with state works.
+            // If none is available, the query fails with `UnavailableShard` for the first shard
+            // and the RPC coordinator can retry on another node.
             QueryRequest::ViewGlobalContractCode { .. }
             | QueryRequest::ViewGlobalContractCodeByAccountId { .. } => {
-                // for global contract queries we can use any shard_id, so just take the first one
-                let shard_ids = self.epoch_manager.shard_ids(&epoch_id)?;
-                Ok(*shard_ids.iter().next().expect("at least one shard should always exist"))
+                self.epoch_manager.shard_ids(&epoch_id)
             }
         }
     }
@@ -1931,9 +1943,6 @@ impl Handler<NetworkAdversarialMessage, Option<u64>> for ViewClientActor {
             .with_label_values(&["NetworkAdversarialMessage"])
             .start_timer();
         match msg {
-            NetworkAdversarialMessage::AdvDisableDoomslug => {
-                tracing::info!(target: "adversary", "turning doomslug off");
-            }
             NetworkAdversarialMessage::AdvDisableHeaderSync => {
                 tracing::info!(target: "adversary", "blocking header sync");
                 self.adv.set_disable_header_sync(true);

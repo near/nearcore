@@ -2014,6 +2014,17 @@ const FAILING_TAG: u8 = 254;
 /// A contract whose ECC method reads a key of its storage, refuses the call with the payload
 /// `[REFUSED_TAG]`, asks for the total stake with `[FAILING_TAG]`, and accepts any other one.
 fn ecc_test_contract() -> Vec<u8> {
+    ecc_test_contract_with_padding("")
+}
+
+/// `ecc_test_contract` with `padding` in an unused data segment, so that it has a different code
+/// hash and size but behaves the same.
+fn ecc_test_contract_with_padding(padding: &str) -> Vec<u8> {
+    let padding = if padding.is_empty() {
+        String::new()
+    } else {
+        format!(r#"(data (i32.const 4096) "{padding}")"#)
+    };
     near_test_contracts::wat_contract(&format!(
         r#"(module
   (import "env" "input" (func $input (param i64)))
@@ -2022,6 +2033,7 @@ fn ecc_test_contract() -> Vec<u8> {
   (import "env" "validator_total_stake" (func $validator_total_stake (param i64)))
   (memory (export "memory") 1)
   (data (i32.const 1024) "k")
+  {padding}
   (func (export "{ECC_METHOD_NAME}")
     (drop (call $storage_read (i64.const 1) (i64.const 1024) (i64.const 1)))
     (call $input (i64.const 0))
@@ -2036,10 +2048,21 @@ fn ecc_test_contract() -> Vec<u8> {
 
 /// A change of the state that gives the accounts the contract from `ecc_test_contract`.
 fn give_contracts(account_ids: &[&str]) -> impl FnOnce(&mut TrieUpdate) + use<> {
-    let account_ids = account_ids.iter().map(|id| id.parse::<AccountId>().unwrap()).collect_vec();
+    let code = ecc_test_contract();
+    give_contracts_with_code(account_ids.iter().map(|id| (*id, code.clone())).collect())
+}
+
+/// A change of the state that gives each account its own contract code.
+fn give_contracts_with_code(
+    contracts: Vec<(&str, Vec<u8>)>,
+) -> impl FnOnce(&mut TrieUpdate) + use<> {
+    let contracts = contracts
+        .into_iter()
+        .map(|(account_id, code)| (account_id.parse::<AccountId>().unwrap(), code))
+        .collect_vec();
     move |state_update| {
-        let code = ContractCode::new(ecc_test_contract(), None);
-        for account_id in account_ids {
+        for (account_id, code) in contracts {
+            let code = ContractCode::new(code, None);
             let mut account = get_account(state_update, &account_id).unwrap().unwrap();
             account.set_contract(AccountContract::Local(*code.hash())).unwrap();
             set_account(state_update, account_id.clone(), &account);
@@ -2208,6 +2231,123 @@ fn test_prepare_transactions_leaves_eccs_past_the_max_calls() {
     assert_eq!(next_chunk.len(), 2);
     assert!(next_chunk.iter().all(|ecc| !first_chunk.contains(ecc)));
     assert!(drain_eccs_from_pool(&mut pool).is_empty());
+}
+
+/// An ECC whose cold code does not fit in what is left of the chunk's compilation budget would be
+/// skipped at apply, so the producer leaves it out and hands it back with the skipped
+/// transactions, to go back into the pool. The next chunk takes it.
+#[test]
+fn test_prepare_transactions_leaves_an_ecc_past_the_compilation_budget() {
+    if !eccs_are_packed() {
+        return;
+    }
+    if !ProtocolFeature::ContractCompilationStatus.enabled(PROTOCOL_VERSION) {
+        init_test_logger();
+        tracing::info!("skipping: no compilation budget in this build");
+        return;
+    }
+    // Two contracts with different code, neither compiled yet. The budget fits either one, but
+    // not both.
+    let contracts = [
+        ("test1", ecc_test_contract_with_padding("first")),
+        ("test2", ecc_test_contract_with_padding("second")),
+    ];
+    let budget = contracts.iter().map(|(_, code)| code.len()).max().unwrap();
+    let both = contracts.iter().map(|(_, code)| code.len()).sum::<usize>();
+    assert!(budget < both);
+    let mut runtime_config = RuntimeConfig::test();
+    runtime_config.max_cold_contract_bytes_per_chunk = budget as u64;
+    let store = RuntimeConfigStore::with_one_config(runtime_config);
+    let (env, chain, _) = get_test_env_with_chain_and_pool_for(Some(store));
+    let mut pool = pool_with_eccs([ecc("test1", 1), ecc("test2", 1)]);
+
+    let (prepared, skipped) = prepare_eccs_with_context(
+        &env,
+        &chain,
+        &mut pool,
+        HashSet::new(),
+        give_contracts_with_code(contracts.to_vec()),
+        |_| {},
+    );
+
+    // Whichever ECC runs first takes the budget. The other one is skipped, not dropped: it comes
+    // back to be put into the pool again.
+    let first_chunk = packed_eccs(&prepared.transactions);
+    assert_eq!(first_chunk.len(), 1);
+    assert_eq!(prepared.limited_by, PrepareTransactionsLimit::NoMoreTxsInPool);
+    let skipped_eccs = packed_eccs(&skipped.0);
+    assert_eq!(skipped_eccs.len(), 1);
+    assert_ne!(skipped_eccs, first_chunk);
+    assert_eq!(pool.len(), 0);
+
+    // In the next chunk, with a budget of its own, it is taken.
+    pool.reintroduce_transactions(skipped.0);
+    let (prepared, skipped) = prepare_eccs_with_context(
+        &env,
+        &chain,
+        &mut pool,
+        prepared.transactions.iter().map(|tx| tx.get_hash()).collect(),
+        give_contracts_with_code(contracts.to_vec()),
+        |_| {},
+    );
+    assert_eq!(packed_eccs(&prepared.transactions), skipped_eccs);
+    assert!(skipped.0.is_empty());
+    assert!(drain_eccs_from_pool(&mut pool).is_empty());
+}
+
+/// An ECC that its contract refuses is not in the chunk, so apply never compiles its code, and it
+/// uses none of the chunk's compilation budget: a later ECC to other cold code is still taken.
+#[test]
+fn test_prepare_transactions_refused_ecc_does_not_use_the_compilation_budget() {
+    if !eccs_are_packed() {
+        return;
+    }
+    if !ProtocolFeature::ContractCompilationStatus.enabled(PROTOCOL_VERSION) {
+        init_test_logger();
+        tracing::info!("skipping: no compilation budget in this build");
+        return;
+    }
+    // Two contracts with different code, neither compiled yet. The budget fits either one, but
+    // not both.
+    let contracts = [
+        ("test1", ecc_test_contract_with_padding("first")),
+        ("test2", ecc_test_contract_with_padding("second")),
+    ];
+    let budget = contracts.iter().map(|(_, code)| code.len()).max().unwrap();
+    let both = contracts.iter().map(|(_, code)| code.len()).sum::<usize>();
+    assert!(budget < both);
+    let mut runtime_config = RuntimeConfig::test();
+    runtime_config.max_cold_contract_bytes_per_chunk = budget as u64;
+    let store = RuntimeConfigStore::with_one_config(runtime_config);
+    let (env, chain, _) = get_test_env_with_chain_and_pool_for(Some(store));
+    // The pool hands out the contracts in an order of its own, so each contract takes each role
+    // in turn. In one of the two cases the refused ECC runs first.
+    for (refused, accepted) in [("test1", "test2"), ("test2", "test1")] {
+        let mut pool = pool_with_eccs([ecc(refused, REFUSED_TAG), ecc(accepted, 1)]);
+
+        let (prepared, skipped) = prepare_eccs_with_context(
+            &env,
+            &chain,
+            &mut pool,
+            HashSet::new(),
+            give_contracts_with_code(contracts.to_vec()),
+            |_| {},
+        );
+
+        assert_eq!(
+            packed_eccs(&prepared.transactions),
+            vec![(accepted.to_string(), 1)],
+            "refused: {refused}"
+        );
+        // If the accepted ECC runs first, the other one does not fit the budget left, so it is
+        // skipped before its contract can refuse it, and goes back to the pool.
+        let skipped = packed_eccs(&skipped.0);
+        assert!(
+            skipped.is_empty() || skipped == vec![(refused.to_string(), REFUSED_TAG)],
+            "refused: {refused}, skipped: {skipped:?}"
+        );
+        assert_eq!(pool.len(), 0, "refused: {refused}");
+    }
 }
 
 /// The ECCs of a chunk take no more than their share of its transaction bytes, or the chunk

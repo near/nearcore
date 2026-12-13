@@ -133,6 +133,19 @@ impl ChainStoreAdapter {
         )
     }
 
+    /// The block that garbage collection counts the epochs to keep back from: the head or, for
+    /// spice, the final execution head while it is behind the head. The blocks after it, which this
+    /// node may not have applied yet, need the same epochs behind them as the head does without
+    /// spice, e.g. for the base blocks of their transactions.
+    pub fn gc_head(&self) -> Result<Arc<Tip>, Error> {
+        let head = self.head()?;
+        match self.spice_final_execution_head() {
+            Ok(execution_head) if execution_head.height < head.height => Ok(execution_head),
+            Ok(_) | Err(Error::DBNotFoundErr(_)) => Ok(head),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Largest approval target height sent by us
     pub fn largest_target_height(&self) -> BlockHeight {
         self.store.get_ser(DBCol::BlockMisc, LARGEST_TARGET_HEIGHT_KEY).unwrap_or(0)

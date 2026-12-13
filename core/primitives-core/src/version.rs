@@ -115,6 +115,9 @@ pub enum ProtocolFeature {
     /// (not fully implemented, yet. only stabilize when it is fully implemented,
     /// including payment for new state)
     ContractCompilationStatus,
+    /// At a shard split, each child's `ChunkExtra` keeps only the parent's validator proposals
+    /// for accounts in that child. Before, both children kept all of the parent's proposals.
+    SplitValidatorProposalsByChild,
     /// Charge every trie node and value a contract storage operation visits as
     /// `touching_trie_node`, in one charge. Before, nodes the chunk had already visited were
     /// charged separately as `read_cached_trie_node`. That costs the same, but when a call that
@@ -193,6 +196,7 @@ impl ProtocolFeature {
             ProtocolFeature::FixMlDsaCostCharging => 157,
             ProtocolFeature::ReceiptPromiseInputSizeLimit => 157,
             ProtocolFeature::ContractCompilationStatus => 158,
+            ProtocolFeature::SplitValidatorProposalsByChild => 160,
             // Spice is setup to include nightly, but not be part of it for now so that features
             // that are released before spice can be tested properly.
             ProtocolFeature::Spice => 180,
@@ -240,7 +244,7 @@ pub fn assert_supported_protocol_version(current_protocol_version: ProtocolVersi
 const STABLE_PROTOCOL_VERSION: ProtocolVersion = 89;
 
 // On nightly, pick big enough version to support all features.
-const NIGHTLY_PROTOCOL_VERSION: ProtocolVersion = 159;
+const NIGHTLY_PROTOCOL_VERSION: ProtocolVersion = 160;
 
 // TODO(spice): Once spice is mature and close to release make it part of nightly - at the point in
 // time cargo feature for spice should be removed as well.

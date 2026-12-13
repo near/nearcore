@@ -360,6 +360,10 @@ impl NightshadeRuntime {
                 }
             }
             let state = run_state.take().expect("the state of the first run is made above");
+            // The compilations admitted before the run. A refused call is not in the chunk, so
+            // apply never admits its code: the admission of its run is forgotten, or the calls
+            // after it would see less of the chunk's compilation budget than apply gives them.
+            let compilations = state.contract_compilation_checkpoint();
             // The absolute maximum time a single run can get.
             let run_has_whole_time = full_eccs_share_available && num_runs == 0;
             num_runs += 1;
@@ -423,6 +427,7 @@ impl NightshadeRuntime {
                         .inc();
                     tracing::trace!(target: "runtime", tx=?ecc.get_hash(), ?error, "discarding ECC that its contract refuses");
                     result.num_refused += 1;
+                    state.restore_contract_compilations(compilations);
                 }
                 // Apply would skip the call, so it stays in the pool for a later chunk. Like a
                 // refused call, it is not in the chunk and counts toward nothing.

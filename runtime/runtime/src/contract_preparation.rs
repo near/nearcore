@@ -24,6 +24,9 @@ pub(crate) enum ContractPreparation {
         contract: RuntimeContractExt,
         // The counter is ~2.5kB, keep it boxed for the compilation-queue handoff.
         gas_counter: Box<PreparedContractGasCounter>,
+        /// The size of the code, as resolved to charge for loading it. `None` without
+        /// `fix_contract_loading_cost`, where loading is not charged by size.
+        code_len: Option<u64>,
     },
     /// Empty method, loading fee not covered, or no code. Nothing is loaded or recorded.
     Aborted(ContractLoadingAbort),
@@ -62,7 +65,7 @@ pub(crate) fn prepare_contract_metadata(
         )?;
         let contract = RuntimeContractExt { storage: storage.clone(), identifier };
         let gas_counter = Box::new(PreparedContractGasCounter::Legacy(gas_counter));
-        return Ok(ContractPreparation::Ready { contract, gas_counter });
+        return Ok(ContractPreparation::Ready { contract, gas_counter, code_len: None });
     }
     let base_charged = match gas_counter.charge_loading_base(method_name) {
         Ok(base_charged) => base_charged,
@@ -88,7 +91,7 @@ pub(crate) fn prepare_contract_metadata(
     };
     let contract = RuntimeContractExt { storage: storage.clone(), identifier };
     let gas_counter = Box::new(PreparedContractGasCounter::Paid(loading_fee_paid));
-    Ok(ContractPreparation::Ready { contract, gas_counter })
+    Ok(ContractPreparation::Ready { contract, gas_counter, code_len: Some(code_len) })
 }
 
 pub(crate) fn prepare_function_call(

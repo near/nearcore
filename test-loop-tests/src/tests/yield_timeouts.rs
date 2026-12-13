@@ -450,7 +450,6 @@ fn test_yield_resume_after_timeout_height() {
 
 /// In this test there is no block produced at height yield_timeout_height().
 #[test]
-#[cfg(feature = "test_features")]
 fn test_skip_timeout_height() {
     use assert_matches::assert_matches;
     use near_chain::Error;

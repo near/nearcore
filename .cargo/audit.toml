@@ -43,15 +43,6 @@ ignore = [
     # is keyed by `Vec<usize>` (reed-solomon-erasure `src/core.rs:349`).
     "RUSTSEC-2026-0253",
 
-    # RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend returns wrong scalar
-    # multiplication results, fixed in >= 5.1.0. In our 4.1.3 that backend is
-    # compiled only when rustc is on the nightly channel (`cfg(nightly)` from
-    # its `build.rs`), and nearcore builds with a stable toolchain
-    # (`rust-toolchain.toml`). There is no 4.x fix, and 5.x needs
-    # ed25519-dalek 3.
-    # TODO(#16985): remove this entry after the dalek crates are upgraded.
-    "RUSTSEC-2026-0620",
-
     # Wasmtime advisories.
     #
     # Nearcore is pinned to wasmtime 45.0.0 (see root Cargo.toml) with only the
@@ -120,6 +111,36 @@ ignore = [
     # preparation step guarantees that the `memory` export is a memory. Covered
     # by `test_panic_re_export` and `test_trampoline_only_*`.
     "RUSTSEC-2026-0569",
+    # RUSTSEC-2026-0646, RUSTSEC-2026-0633, RUSTSEC-2026-0648: component-model
+    # bugs. Nearcore builds Wasmtime without the component model.
+    "RUSTSEC-2026-0646",
+    "RUSTSEC-2026-0633",
+    "RUSTSEC-2026-0648",
+    # RUSTSEC-2026-0640: wrong roots from struct/array downcasts in the host GC
+    # API. Nearcore builds Wasmtime without the `gc` feature and does not use
+    # this API. Guest code cannot trigger it.
+    "RUSTSEC-2026-0640",
+    # RUSTSEC-2026-0638: Nearcore doesn't use fuel limits, this doesn't affect us.
+    "RUSTSEC-2026-0638",
+    # RUSTSEC-2026-0642: needs a host function that calls back into wasm on a
+    # different native stack. Nearcore host functions never call into wasm.
+    "RUSTSEC-2026-0642",
+    # RUSTSEC-2026-0639: Spectre leak through `memory.copy` / `memory.fill`. It
+    # needs a high-precision timer in the guest. Contracts have no clock and no
+    # threads.
+    "RUSTSEC-2026-0639",
+    # RUSTSEC-2026-0634: Cranelift register allocation wraps the spill slot
+    # index in a function with more than 2^24 spill slots. On x86_64, Winch
+    # compiles contract code with its own register allocation. Cranelift
+    # compiles only trampolines there, and a function signature has at most
+    # 1000 params and 1000 returns. Cranelift compiles contract code only on
+    # other targets, which we use for development, never on real nodes.
+    "RUSTSEC-2026-0634",
+    # RUSTSEC-2026-0637: jump offsets wrap when a function or module text is
+    # close to 2 GiB. Contracts are limited to 4 MiB of wasm
+    # (`max_contract_size`). A contract that expands to that much machine code
+    # is unknown to us at this time.
+    "RUSTSEC-2026-0637",
 
     # RUSTSEC-2024-0449: unsafe-libyaml is unmaintained. Reached only through
     # serde_yaml (itself marked deprecated upstream; latest is 0.9.34+deprecated),

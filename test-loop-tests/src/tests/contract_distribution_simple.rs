@@ -95,7 +95,6 @@ fn test_contract_distribution_wait_cache_populate_single_account() {
 
 /// Tests a simple scenario where we deploy a contract, and then we wait for cache to fill and
 /// then clear the compiled contract cache and finally call the deployed contract call.
-#[cfg_attr(not(feature = "test_features"), ignore)]
 #[test]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
@@ -181,7 +180,6 @@ fn test_contract_distribution_wait_cache_populate_different_accounts() {
 
 /// Tests a simple scenario where we deploy a contract on two different accounts, and then we wait for cache to fill and
 /// then clear the compiled contract cache and finally call the deployed contract on the two accounts.
-#[cfg_attr(not(feature = "test_features"), ignore)]
 #[test]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]

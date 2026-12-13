@@ -1,3 +1,4 @@
+use crate::spice::data_manager::{CodedId, DataId, ReceiptProofId};
 use near_async::time::Clock;
 use near_chain::Chain;
 use near_chain::spice::boundary::is_last_pre_spice_block;
@@ -12,6 +13,7 @@ use near_primitives::gas::Gas;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardChunkHeader, ShardChunkHeaderV3};
+use near_primitives::spice::partial_data::SpiceDataIdentifier;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::test_utils::{
     TestBlockBuilder, create_test_signer, pre_spice_protocol_version,
@@ -24,6 +26,27 @@ use std::sync::Arc;
 mod chunk_executor_actor;
 mod chunk_validator_actor;
 mod data_distributor_actor;
+mod data_distributor_wire;
+
+/// The wire id of a witness or receipt proof.
+pub(crate) fn coded_wire_id(id: &DataId) -> SpiceDataIdentifier {
+    let DataId::Coded(id) = id;
+    SpiceDataIdentifier::Coded(id.into())
+}
+
+impl DataId {
+    pub(crate) fn receipt_proof(
+        block_hash: CryptoHash,
+        from_shard_id: ShardId,
+        to_shard_id: ShardId,
+    ) -> Self {
+        Self::Coded(CodedId::ReceiptProof(ReceiptProofId::new(
+            block_hash,
+            from_shard_id,
+            to_shard_id,
+        )))
+    }
+}
 
 /// Saves `block` and records it in the epoch manager the way block postprocessing
 /// does, without processing the block: the epoch manager has to know the block

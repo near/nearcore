@@ -39,14 +39,12 @@ fn make_snapshot_host_info(
     let shards = (0..max_shard_id).choose_multiple(rng, shards_num);
     let shards = shards.into_iter().sorted().map(ShardId::new).collect();
     let sync_hash = CryptoHash::hash_borsh(epoch_height);
-    Arc::new(SnapshotHostInfo::new(
-        peer_id.clone(),
-        sync_hash,
-        epoch_height,
-        shards,
-        data::make_addr(rng),
-        secret_key,
-    ))
+    let signer = PeerId::new(secret_key.public_key());
+    let addr = data::make_addr(rng);
+    Arc::new(
+        SnapshotHostInfo::new(signer, sync_hash, epoch_height, shards, addr, secret_key)
+            .with_peer_id_unchecked(peer_id.clone()),
+    )
 }
 
 /// Makes the config of a peer manager that advertises snapshots. Hosts advertise snapshots

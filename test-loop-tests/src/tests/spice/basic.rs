@@ -638,7 +638,6 @@ fn test_restart_validator_node() {
     assert_eq!(view_account_result.amount, Balance::from_near(1));
 }
 
-#[cfg(feature = "test_features")]
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn test_spice_chain_with_missing_chunks() {
