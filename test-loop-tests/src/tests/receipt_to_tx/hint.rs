@@ -595,15 +595,12 @@ fn test_hint_ancestor_includes_anchor() {
     assert_eq!(response.sender_account_id, user_account);
 }
 
-/// Inject emit→execute delay > `receipt_to_tx_max_hop_distance` via
-/// cross-shard transfer. `max_hop_distance=0`, caller `window=0` →
-/// next-iter column-miss scan in Ancestor mode can't reach tx's producing
-/// block. Walk surfaces `UnknownReceipt`. Documents fail-fast: ancestor
-/// misses when configured distance is too tight for actual emit-to-execute
-/// delay.
-#[ignore_spice(
-    "TODO(spice-test): the miss does not depend on the hop distance, in either build: it also misses with a larger distance. Fix the test before enabling it."
-)]
+/// Negative pair of `test_hint_ancestor_gap_band`: same cross-shard refund chain
+/// and caller `window = 0`, but `max_hop_distance = 0`. Hop 0 still finds the
+/// action receipt at its anchor, so the walk reaches hop 1 in `Ancestor` mode.
+/// There the producing tx executed a block earlier on the sender shard, out of
+/// reach of an anchor-only scan → `UnknownReceipt` for the action receipt, not
+/// the refund. Documents fail-fast when the configured distance is too tight.
 #[test]
 fn test_hint_ancestor_distance_misses_when_delay_exceeds_config() {
     init_test_logger();
@@ -619,20 +616,27 @@ fn test_hint_ancestor_distance_misses_when_delay_exceeds_config() {
         .gas_prices(min_gas_price, min_gas_price)
         .config_modifier(|config, _| {
             config.save_receipt_to_tx = false;
-            // Distance 0 collapses ancestor scan to anchor-only.
+            // Distance 0 collapses the hop-1+ ancestor scan to anchor-only.
             config.receipt_to_tx_max_hop_distance = 0;
         })
         .build();
 
-    let tx = env.validator().tx_send_money(
+    let deploy_tx = env.validator().tx_deploy_test_contract(&receiver_account);
+    env.validator_runner().run_tx(deploy_tx, Duration::seconds(5));
+
+    let call_tx = env.validator().tx_call(
         &sender_account,
         &receiver_account,
-        Balance::from_yoctonear(100),
+        "log_something",
+        vec![],
+        Balance::ZERO,
+        Gas::from_teragas(300),
     );
-    let outcome = env.validator_runner().execute_tx(tx, Duration::seconds(10)).unwrap();
+    let outcome = env.validator_runner().execute_tx(call_tx, Duration::seconds(10)).unwrap();
     let action_receipt_id = outcome.transaction_outcome.outcome.receipt_ids[0];
     let action_outcome =
         outcome.receipts_outcome.iter().find(|r| r.id == action_receipt_id).unwrap();
+    let refund_receipt_id = action_outcome.outcome.receipt_ids[0];
     let action_height = env
         .validator()
         .client()
@@ -647,18 +651,17 @@ fn test_hint_ancestor_distance_misses_when_delay_exceeds_config() {
         &[ShardId::new(0), ShardId::new(1)],
     );
 
-    // window=0 forces hop 0 to inspect anchor height only; combined with
-    // max_hop_distance=0 walk has zero slack to reach cross-shard tx
-    // outcome (executed a block earlier).
     let result = handle(
         &mut env,
         GetReceiptToTx {
-            receipt_id: action_receipt_id,
+            receipt_id: refund_receipt_id,
             block_height: Some(action_height),
             shard_id: Some(action_shard),
             window: Some(0),
         },
     );
+    // The miss names the action receipt: hop 0 resolved the refund, and hop 1
+    // could not reach the tx.
     match result {
         Err(GetReceiptToTxError::UnknownReceipt(id)) => {
             assert_eq!(id, action_receipt_id);
