@@ -640,32 +640,50 @@ industry standard format, and can be interpreted by an extensive ecosystem of
 `INFO` is the default level for validator nodes. `DEBUG` is appropriate for
 development and test nodes.
 
+For unusual events, pick the level by how the event affects the node, not by
+how "interesting" it feels. The key distinction between `DEBUG`, `WARN`, and
+`ERROR` for unusual events is severity and recoverability:
+
+- **`DEBUG`**: something unusual happened, but the node handled it gracefully
+  and continues operating with no degradation.
+- **`WARN`**: something unexpected happened and the node is now in a degraded
+  state (slow, partially functional, etc.), but can plausibly recover on its
+  own or with operator action.
+- **`ERROR`**: something unexpected happened that the node is unlikely to
+  recover from without intervention.
+
+The full level breakdown (also covering routine events at `TRACE`, `DEBUG`, and
+`INFO`):
+
 - `TRACE` — tracing method execution and arbitrary fine-grained debug output.
   Not expected to be enabled globally; typically turned on for a specific target
-  when debugging a particular issue or collecting performance traces.
+  when debugging a particular issue or collecting performance traces. Anything
+  related to the node's routine participation in the network (steady-state
+  operation, keeping up with chain head, housekeeping, etc.) belongs here.
 - `DEBUG` — information useful to protocol developers but not to validators.
-  Reserved for significant events that reflect the node taking action at the
-  network level, such as producing a block or a chunk, or validating a state
-  witness. Anything related to the node's routine participation in the network
-  (steady-state operation, keeping up with chain head, housekeeping, etc.) does
-  not belong here and should be logged at `TRACE` instead. Examples of
-  legitimate `DEBUG` events: receiving an invalid or irrelevant state witness,
-  rejecting a block as invalid.
+  Covers two kinds of events:
+  1. Significant actions the node takes at the network level — for example,
+     producing a block or a chunk, or validating a state witness.
+  2. Unusual conditions that the node handled gracefully and continues
+     operating normally after — for example, receiving an invalid or
+     irrelevant state witness, or rejecting a block as invalid.
 - `INFO` — significant state changes that indicate the node is operating
-  normally and are useful to validators. Examples: node started state sync, node
-  fell out of sync.
-- `WARN` — only for conditions that are actionable by the validator. Indicates
-  the node is, or is about to be, in a suboptimal state unless something is
-  done. Examples:
+  normally and are useful to validators. This is the default level for
+  validator nodes. Examples: node started state sync, node fell out of sync.
+- `WARN` — the node is, or is about to be, in a degraded state (slow,
+  partially functional, suboptimal) with a realistic path to self-recovery or
+  operator-driven recovery. These should be actionable by the validator where
+  possible. Examples:
   - use of deprecated config keys;
   - OS network configuration (e.g. buffer sizes) is suboptimal and may cause
     slow communication with other nodes;
   - GC is not keeping up with block production (the distance between the header
     head and the GC head grows over time) — the message should suggest how to
     address it (which config values to adjust).
-- `ERROR` — something unexpected happened, but not severe enough to crash the
-  node with a panic. Errors are expected to be reported upstream so the root
-  cause can be investigated.
+- `ERROR` — something unexpected happened that the node is unlikely to recover
+  from on its own, but which is not severe enough to crash the node with a
+  panic. Errors are expected to be reported upstream so the root cause can be
+  investigated.
 
 ## Metrics
 
