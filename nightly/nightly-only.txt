@@ -1,9 +1,9 @@
 # List of tests to be executed only by the nightly runs, not as part of PR CI
 
 # Very expensive test: make sure Docker image can be build and run
-# TODO(spice-test): needs a spice version; the test runs a node from the docker image.
+# TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 pytest --skip-build --timeout=30m sanity/docker.py
 
 # Estimator Warehouse
-# TODO(spice-test): needs a spice version; spice may change the runtime config it measures.
+# TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 expensive --timeout=30m estimator-warehouse estimator_warehouse tests::ultra_slow_test_full_estimator
