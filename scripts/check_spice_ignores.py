@@ -23,13 +23,16 @@ written, `spice-ignore-ok` if SPICE does not apply.
 
 Test code that returns early on the SPICE feature, with
 `if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { ... return; }` or its
-`!` form, passes without running, so it fails the check: ignore the test with
-`cfg_attr` instead. A helper that should do nothing in one of the two builds
+`!` form, whatever comes before the return, passes without running, so it
+fails the check: ignore the test with `cfg_attr` instead. A helper that should do nothing in one of the two builds
 needs a `spice-return-ok: <reason>` comment right above the `if`. Only this
 spelling is caught: `cfg!(feature = "protocol_feature_spice")`, a local protocol
 version or a flag computed first are not. Nor is a test defined inside a
-macro body, which tree-sitter does not parse. Test code is any file under a test
-directory and any `#[cfg(test)]` module.
+macro body, which tree-sitter does not parse. A plain `#[ignore = "..."]` on a
+test inside an item gated on `protocol_feature_spice` is not checked either:
+clippy requires a reason there, but not a label. Test code is any file under a
+test directory or `test-utils`, any `tests.rs` or `test_utils.rs`, and any
+`#[cfg(test)]` module, inline or in its own file.
 """
 
 import collections
@@ -212,9 +215,29 @@ def is_test_path(path: str) -> bool:
     """Whether `path` holds tests or the helpers they call."""
     parts = pathlib.PurePath(path).parts
     name = parts[-1]
-    return (parts[0] in ("test-loop-tests", "integration-tests") or
-            "tests" in parts[:-1] or name == "tests.rs" or
+    return (parts[0] in ("test-loop-tests", "integration-tests", "test-utils")
+            or "tests" in parts[:-1] or name in ("tests.rs", "test_utils.rs") or
             name.endswith("_tests.rs"))
+
+
+MOD_DECLARATIONS = tree_sitter.Query(
+    RUST, "(mod_item name: (identifier) @name !body) @mod")
+
+
+def test_module_files(path: str, tree: tree_sitter.Tree) -> list[str]:
+    """The files of the `#[cfg(test)] mod <name>;` declarations in `path`: `<name>.rs`
+    and everything under `<name>/`, next to `path`, or under its directory for a
+    `mod.rs`, `lib.rs` or `main.rs`."""
+    source = pathlib.PurePath(path)
+    base = source.parent if source.name in (
+        "mod.rs", "lib.rs", "main.rs") else source.parent / source.stem
+    files = []
+    for _, captures in tree_sitter.QueryCursor(MOD_DECLARATIONS).matches(
+            tree.root_node):
+        if is_test_module(captures["mod"][0]):
+            name = text(captures["name"][0])
+            files += [str(base / f"{name}.rs"), str(base / name) + "/"]
+    return files
 
 
 def is_test_module(node: tree_sitter.Node) -> bool:
@@ -231,8 +254,8 @@ def is_test_module(node: tree_sitter.Node) -> bool:
 
 
 def is_spice_early_return(node: tree_sitter.Node) -> bool:
-    """Whether `node` is `if [!]<SPICE_CHECK> { ... return; }`, with only macro calls,
-    such as logging, before the return."""
+    """Whether `node` is `if [!]<SPICE_CHECK> { ... return; }`: a block on the spice
+    check that ends in a return, whatever comes before it."""
     condition = re.sub(r"\s", "", text(node.child_by_field_name("condition")))
     if condition.removeprefix("!") != SPICE_CHECK:
         return False
@@ -243,13 +266,10 @@ def is_spice_early_return(node: tree_sitter.Node) -> bool:
     ]
     if not statements:
         return False
-    *before, last = [
-        statement.named_children[0]
-        if statement.type == "expression_statement" else statement
-        for statement in statements
-    ]
-    return (last.type == "return_expression" and
-            all(statement.type == "macro_invocation" for statement in before))
+    last = statements[-1]
+    if last.type == "expression_statement":
+        last = last.named_children[0]
+    return last.type == "return_expression"
 
 
 def spice_early_returns(tree: tree_sitter.Tree,
@@ -289,9 +309,13 @@ def rust_violations() -> list[str]:
         for path in PARSE_ERROR_FILES
         if path not in files
     ]
+    sources = {path: pathlib.Path(path).read_bytes() for path in files}
+    trees = {path: PARSER.parse(source) for path, source in sources.items()}
+    test_files = [
+        file for path in files for file in test_module_files(path, trees[path])
+    ]
     for path in files:
-        source = pathlib.Path(path).read_bytes()
-        tree = PARSER.parse(source)
+        source, tree = sources[path], trees[path]
         if tree.root_node.has_error and path not in PARSE_ERROR_FILES:
             violations.append(
                 f"{path} (tree-sitter cannot parse it: add it to PARSE_ERROR_FILES "
@@ -322,7 +346,12 @@ def rust_violations() -> list[str]:
             REPORT[("rust-location", location)] += 1
             if kind is None:
                 violations.append(f"{path}:{line}")
-        for line in spice_early_returns(tree, is_test_path(path)):
+        for line in spice_early_returns(
+                tree,
+                is_test_path(path) or
+                any(path == file or
+                    (file.endswith("/") and path.startswith(file))
+                    for file in test_files)):
             is_ok = is_marked_return(lines, line)
             REPORT[("early-return", "ok" if is_ok else None)] += 1
             if not is_ok:

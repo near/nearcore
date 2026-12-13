@@ -108,7 +108,7 @@ class SpiceIgnoreTest(unittest.TestCase):
              True),
             (f"{check} return false; }}", True),
             (f"{check} do_work(); }}", False),
-            (f"{check} do_work(); return; }}", False),
+            (f"{check} do_work(); return; }}", True),
             ("if !ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { return; }",
              True),
         ]
@@ -153,6 +153,16 @@ class SpiceIgnoreTest(unittest.TestCase):
         self.assertEqual(
             check_spice_ignores.missing_spice_version_violations(lists),
             ["list.txt:6 (no spice version)"])
+
+    def test_test_module_files(self):
+        source = "#[cfg(test)]\nmod tests;\nmod other;\n"
+        tree = check_spice_ignores.PARSER.parse(source.encode())
+        self.assertEqual(
+            check_spice_ignores.test_module_files("a/src/lib.rs", tree),
+            ["a/src/tests.rs", "a/src/tests/"])
+        self.assertEqual(
+            check_spice_ignores.test_module_files("a/src/foo.rs", tree),
+            ["a/src/foo/tests.rs", "a/src/foo/tests/"])
 
     def test_pairing_keeps_other_features(self):
         command = check_spice_ignores.pytest_command
