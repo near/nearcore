@@ -283,7 +283,7 @@ impl<'a> ChainUpdate<'a> {
 
         // Add validated block to the db, even if it's not the canonical fork.
         self.chain_store_update.save_block(Arc::clone(&block));
-        self.chain_store_update.inc_block_refcount(prev_hash)?;
+        self.chain_store_update.inc_block_refcount(prev_hash);
 
         let prev_header = self.chain_store_update.get_previous_header(block.header())?;
         // The last pre-spice block ends a pre-spice epoch whose next epoch is spice.

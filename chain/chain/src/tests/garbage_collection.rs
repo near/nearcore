@@ -108,7 +108,7 @@ fn do_fork(
             store_update.save_block_merkle_tree(*prev_block.hash(), PartialMerkleTree::default());
         }
         store_update.save_block(block.clone());
-        store_update.inc_block_refcount(block.header().prev_hash()).unwrap();
+        store_update.inc_block_refcount(block.header().prev_hash());
         store_update.save_block_header(block.header().clone()).unwrap();
         let tip = Tip::from_header(block.header());
         if head.height < tip.height {
@@ -763,7 +763,7 @@ fn add_block(
     };
     blocks.push(block.clone());
     store_update.save_block(block.clone());
-    store_update.inc_block_refcount(block.header().prev_hash()).unwrap();
+    store_update.inc_block_refcount(block.header().prev_hash());
     store_update.save_block_header(block.header().clone()).unwrap();
     save_executed_head(&mut store_update, block.header());
     store_update

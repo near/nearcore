@@ -267,7 +267,7 @@ impl ChainStore {
             let mut chain_store_update = self.store_update();
             if let Some(block_hash) = blocks_current_height.first() {
                 let prev_hash = *chain_store_update.get_block_header(block_hash)?.prev_hash();
-                let prev_block_refcount = chain_store_update.get_block_refcount(&prev_hash)?;
+                let prev_block_refcount = chain_store_update.get_block_refcount(&prev_hash);
                 if prev_block_refcount > 1 {
                     tracing::debug!(
                         target: "garbage_collection",
@@ -499,8 +499,7 @@ impl ChainStore {
                 // and all its ancestors while there are no other sibling blocks rely on it.
                 let epoch_manager = epoch_manager.clone();
                 let mut chain_store_update = self.store_update();
-                let current_block_refcount =
-                    chain_store_update.get_block_refcount(&current_hash)?;
+                let current_block_refcount = chain_store_update.get_block_refcount(&current_hash);
                 if current_block_refcount == 0 {
                     let prev_hash =
                         *chain_store_update.get_block_header(&current_hash)?.prev_hash();
