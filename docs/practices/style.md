@@ -638,22 +638,9 @@ industry standard format, and can be interpreted by an extensive ecosystem of
 ### Event and span levels
 
 `INFO` is the default level for validator nodes. `DEBUG` is appropriate for
-development and test nodes.
-
-For unusual events, pick the level by how the event affects the node, not by
-how "interesting" it feels. The key distinction between `DEBUG`, `WARN`, and
-`ERROR` for unusual events is severity and recoverability:
-
-- **`DEBUG`**: something unusual happened, but the node handled it gracefully
-  and continues operating with no degradation.
-- **`WARN`**: something unexpected happened and the node is now in a degraded
-  state (slow, partially functional, etc.), but can plausibly recover on its
-  own or with operator action.
-- **`ERROR`**: something unexpected happened that the node is unlikely to
-  recover from without intervention.
-
-The full level breakdown (also covering routine events at `TRACE`, `DEBUG`, and
-`INFO`):
+development and test nodes. For events representing an unusual condition, pick
+the level by how the event affects the node (severity and recoverability), not
+by how "interesting" it feels.
 
 - `TRACE` — tracing method execution and arbitrary fine-grained debug output.
   Not expected to be enabled globally; typically turned on for a specific target
@@ -665,11 +652,11 @@ The full level breakdown (also covering routine events at `TRACE`, `DEBUG`, and
   1. Significant actions the node takes at the network level — for example,
      producing a block or a chunk, or validating a state witness.
   2. Unusual conditions that the node handled gracefully and continues
-     operating normally after — for example, receiving an invalid or
-     irrelevant state witness, or rejecting a block as invalid.
+     operating normally with no degradation — for example, receiving an
+     invalid or irrelevant state witness, or rejecting a block as invalid.
 - `INFO` — significant state changes that indicate the node is operating
-  normally and are useful to validators. This is the default level for
-  validator nodes. Examples: node started state sync, node fell out of sync.
+  normally and are useful to validators. Examples: node started state sync,
+  node fell out of sync.
 - `WARN` — the node is, or is about to be, in a degraded state (slow,
   partially functional, suboptimal) with a realistic path to self-recovery or
   operator-driven recovery. These should be actionable by the validator where
