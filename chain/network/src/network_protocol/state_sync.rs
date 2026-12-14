@@ -25,6 +25,7 @@ use std::net::SocketAddr;
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 #[borsh(use_discriminant = true)]
@@ -44,6 +45,7 @@ pub enum SnapshotHostInfo {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct SnapshotHostInfoV1 {
@@ -69,6 +71,7 @@ pub struct SnapshotHostInfoV1 {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct SnapshotHostInfoV2 {
@@ -253,6 +256,7 @@ impl SnapshotHostInfo {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct SyncSnapshotHosts {
@@ -280,6 +284,7 @@ pub enum SnapshotHostInfoVerificationError {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct StateHeaderRequest {
@@ -301,6 +306,7 @@ pub struct StateHeaderRequest {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct StatePartRequest {

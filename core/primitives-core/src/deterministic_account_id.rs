@@ -1,5 +1,5 @@
 use crate::global_contract::GlobalContractIdentifier;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_schema_checker_lib::ProtocolSchema;
 use serde_with::base64::Base64;
 use serde_with::serde_as;
@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Debug,
@@ -27,6 +28,7 @@ pub enum DeterministicAccountStateInit {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     PartialEq,
     Eq,
     Debug,

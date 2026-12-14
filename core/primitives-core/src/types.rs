@@ -80,6 +80,7 @@ pub type ShardIndex = usize;
     arbitrary::Arbitrary,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     Hash,

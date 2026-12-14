@@ -1,12 +1,13 @@
 use self::chunk_extra::ChunkExtra;
 use crate::account::{AccessKey, Account};
+use crate::borsh_bounded;
 use crate::errors::EpochError;
 use crate::hash::CryptoHash;
 use crate::merkle::merklize;
 use crate::shard_layout::ShardLayout;
 use crate::spice::chunk_endorsement::SpiceStoredVerifiedEndorsement;
 use crate::trie_key::TrieKey;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 pub use chunk_validator_stats::ChunkStats;
 use near_crypto::{PublicKey, PublicKeyHandle};
 use near_primitives_core::hash::hash;
@@ -135,6 +136,7 @@ pub struct StoreValue(
     derive_more::Into,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(transparent)]
@@ -515,7 +517,15 @@ impl StateChanges {
 }
 
 #[derive(
-    PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, serde::Serialize, ProtocolSchema,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    ProtocolSchema,
 )]
 pub struct StateRootNode {
     /// In Nightshade, data is the serialized TrieNodeWithSize.
@@ -552,6 +562,7 @@ impl StateRootNode {
     derive_more::AsRef,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     arbitrary::Arbitrary,
@@ -587,13 +598,22 @@ pub struct ApprovalStake {
 pub mod validator_stake {
     pub use super::ValidatorStakeV1;
     use crate::types::ApprovalStake;
-    use borsh::{BorshDeserialize, BorshSerialize};
+    use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
     use near_crypto::{KeyType, PublicKey};
     use near_primitives_core::types::{AccountId, Balance};
     use serde::Serialize;
 
     /// Stores validator and its stake.
-    #[derive(BorshSerialize, BorshDeserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+    #[derive(
+        BorshSerialize,
+        BorshDeserialize,
+        BorshDeserializeBounded,
+        Serialize,
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+    )]
     #[serde(tag = "validator_stake_struct_version")]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
@@ -792,30 +812,50 @@ pub mod validator_stake {
 
 /// Stores validator and its stake.
 #[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, Debug, Clone, PartialEq, Eq, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    ProtocolSchema,
 )]
 pub struct ValidatorStakeV1 {
     /// Account that stakes money.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub account_id: AccountId,
     /// Public key of the proposed validator.
     pub public_key: PublicKey,
     /// Stake / weight of the validator.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub stake: Balance,
 }
 
 pub mod chunk_extra {
     pub use super::ChunkExtraV1;
     use crate::bandwidth_scheduler::BandwidthRequests;
+    use crate::borsh_bounded;
     use crate::congestion_info::CongestionInfo;
     use crate::trie_split::TrieSplit;
     use crate::types::StateRoot;
     use crate::types::validator_stake::{ValidatorStake, ValidatorStakeIter};
-    use borsh::{BorshDeserialize, BorshSerialize};
+    use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
     use near_primitives_core::hash::CryptoHash;
     use near_primitives_core::types::{AccountId, Balance, Gas};
 
     /// Information after chunk was processed, used to produce or check next chunk.
-    #[derive(Debug, PartialEq, BorshSerialize, BorshDeserialize, Clone, Eq, serde::Serialize)]
+    #[derive(
+        Debug,
+        PartialEq,
+        BorshSerialize,
+        BorshDeserialize,
+        BorshDeserializeBounded,
+        Clone,
+        Eq,
+        serde::Serialize,
+    )]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
     pub enum ChunkExtra {
@@ -826,7 +866,16 @@ pub mod chunk_extra {
         V5(ChunkExtraV5) = 4,
     }
 
-    #[derive(Debug, PartialEq, BorshSerialize, BorshDeserialize, Clone, Eq, serde::Serialize)]
+    #[derive(
+        Debug,
+        PartialEq,
+        BorshSerialize,
+        BorshDeserialize,
+        BorshDeserializeBounded,
+        Clone,
+        Eq,
+        serde::Serialize,
+    )]
     pub struct ChunkExtraV2 {
         /// Post state root after applying give chunk.
         pub state_root: StateRoot,
@@ -839,11 +888,21 @@ pub mod chunk_extra {
         /// Gas limit, allows to increase or decrease limit based on expected time vs real time for computing the chunk.
         pub gas_limit: Gas,
         /// Total balance burnt after processing the current chunk.
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         pub balance_burnt: Balance,
     }
 
     /// V2 -> V3: add congestion info fields.
-    #[derive(Debug, PartialEq, BorshSerialize, BorshDeserialize, Clone, Eq, serde::Serialize)]
+    #[derive(
+        Debug,
+        PartialEq,
+        BorshSerialize,
+        BorshDeserialize,
+        BorshDeserializeBounded,
+        Clone,
+        Eq,
+        serde::Serialize,
+    )]
     pub struct ChunkExtraV3 {
         /// Post state root after applying give chunk.
         pub state_root: StateRoot,
@@ -856,13 +915,23 @@ pub mod chunk_extra {
         /// Gas limit, allows to increase or decrease limit based on expected time vs real time for computing the chunk.
         pub gas_limit: Gas,
         /// Total balance burnt after processing the current chunk.
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         pub balance_burnt: Balance,
         /// Congestion info about this shard after the chunk was applied.
         congestion_info: CongestionInfo,
     }
 
     /// V3 -> V4: add bandwidth requests field.
-    #[derive(Debug, PartialEq, BorshSerialize, BorshDeserialize, Clone, Eq, serde::Serialize)]
+    #[derive(
+        Debug,
+        PartialEq,
+        BorshSerialize,
+        BorshDeserialize,
+        BorshDeserializeBounded,
+        Clone,
+        Eq,
+        serde::Serialize,
+    )]
     pub struct ChunkExtraV4 {
         /// Post state root after applying give chunk.
         pub state_root: StateRoot,
@@ -875,6 +944,7 @@ pub mod chunk_extra {
         /// Gas limit, allows to increase or decrease limit based on expected time vs real time for computing the chunk.
         pub gas_limit: Gas,
         /// Total balance burnt after processing the current chunk.
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         pub balance_burnt: Balance,
         /// Congestion info about this shard after the chunk was applied.
         congestion_info: CongestionInfo,
@@ -883,7 +953,16 @@ pub mod chunk_extra {
     }
 
     /// V4 -> V5: add proposed_split (dynamic resharding)
-    #[derive(Debug, PartialEq, BorshSerialize, BorshDeserialize, Clone, Eq, serde::Serialize)]
+    #[derive(
+        Debug,
+        PartialEq,
+        BorshSerialize,
+        BorshDeserialize,
+        BorshDeserializeBounded,
+        Clone,
+        Eq,
+        serde::Serialize,
+    )]
     pub struct ChunkExtraV5 {
         /// Post state root after applying give chunk.
         pub state_root: StateRoot,
@@ -896,6 +975,7 @@ pub mod chunk_extra {
         /// Gas limit, allows to increase or decrease limit based on expected time vs real time for computing the chunk.
         pub gas_limit: Gas,
         /// Total balance burnt after processing the current chunk.
+        #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
         pub balance_burnt: Balance,
         /// Congestion info about this shard after the chunk was applied.
         congestion_info: CongestionInfo,
@@ -1091,7 +1171,15 @@ pub mod chunk_extra {
 
 /// Information after chunk was processed, used to produce or check next chunk.
 #[derive(
-    Debug, PartialEq, BorshSerialize, BorshDeserialize, Clone, Eq, ProtocolSchema, serde::Serialize,
+    Debug,
+    PartialEq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    Eq,
+    ProtocolSchema,
+    serde::Serialize,
 )]
 pub struct ChunkExtraV1 {
     /// Post state root after applying give chunk.
@@ -1105,6 +1193,7 @@ pub struct ChunkExtraV1 {
     /// Gas limit, allows to increase or decrease limit based on expected time vs real time for computing the chunk.
     pub gas_limit: Gas,
     /// Total balance burnt after processing the current chunk.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub balance_burnt: Balance,
 }
 
@@ -1191,6 +1280,7 @@ impl ValidatorStats {
     Default,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     Clone,
     Copy,
     Debug,
@@ -1356,6 +1446,7 @@ pub struct StateChangesForShard {
     Ord,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     ProtocolSchema,
@@ -1367,7 +1458,16 @@ pub struct SpiceChunkId {
 }
 
 /// Chunk application result.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ChunkExecutionResult {
     pub chunk_extra: ChunkExtra,
     pub outgoing_receipts_root: CryptoHash,
@@ -1481,7 +1581,9 @@ impl BlockExecutionResults {
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(
+    BorshSerialize, BorshDeserialize, BorshDeserializeBounded, Debug, Clone, PartialEq, Eq, Hash,
+)]
 pub struct ChunkExecutionResultHash(pub CryptoHash);
 
 impl ChunkExecutionResult {
