@@ -651,12 +651,14 @@ by how "interesting" it feels.
   Covers two kinds of events:
   1. Significant actions the node takes at the network level — for example,
      producing a block or a chunk, or validating a state witness.
-  2. Unusual conditions that the node handled gracefully and continues
-     operating normally with no degradation — for example, receiving an
-     invalid or irrelevant state witness, or rejecting a block as invalid.
+  2. Expected failure modes originating from outside the node that it handled
+     gracefully and continues operating normally with no degradation — for
+     example, receiving an invalid or irrelevant state witness, or rejecting a
+     block as invalid. Violations of the node's own invariants (such as a
+     missing block or epoch that should exist) do not belong here even when
+     the node is able to continue; use `WARN` or `ERROR` per the rules below.
 - `INFO` — significant state changes that indicate the node is operating
-  normally and are useful to validators. Examples: node started state sync,
-  node fell out of sync.
+  normally and are useful to validators. Example: node started state sync.
 - `WARN` — the node is, or is about to be, in a degraded state (slow,
   partially functional, suboptimal) with a realistic path to self-recovery or
   operator-driven recovery. These should be actionable by the validator where
@@ -667,9 +669,12 @@ by how "interesting" it feels.
   - GC is not keeping up with block production (the distance between the header
     head and the GC head grows over time) — the message should suggest how to
     address it (which config values to adjust).
-- `ERROR` — something unexpected happened that the node is unlikely to recover
-  from on its own, but which is not severe enough to crash the node with a
-  panic. Errors are expected to be reported upstream so the root cause can be
+- `ERROR` — something unexpected happened that is not something the validator
+  can fix on their own, typically a bug or invariant violation (e.g. a missing
+  block or epoch that should exist, an impossible state transition) — strictly
+  these should be `assert!`, but in many cases we choose to let the node
+  continue operating. Errors are not severe enough to crash the node with a
+  panic, but are expected to be reported upstream so the root cause can be
   investigated.
 
 ## Metrics
