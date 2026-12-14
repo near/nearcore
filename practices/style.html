@@ -720,25 +720,34 @@ industry standard format, and can be interpreted by an extensive ecosystem of
 <code>tracing</code> subscribers.</p>
 <h3 id="event-and-span-levels"><a class="header" href="#event-and-span-levels">Event and span levels</a></h3>
 <p><code>INFO</code> is the default level for validator nodes. <code>DEBUG</code> is appropriate for
-development and test nodes.</p>
+development and test nodes. For events representing an unusual condition, pick
+the level by how the event affects the node (severity and recoverability), not
+by how &quot;interesting&quot; it feels.</p>
 <ul>
 <li><code>TRACE</code> — tracing method execution and arbitrary fine-grained debug output.
 Not expected to be enabled globally; typically turned on for a specific target
-when debugging a particular issue or collecting performance traces.</li>
+when debugging a particular issue or collecting performance traces. Anything
+related to the node's routine participation in the network (steady-state
+operation, keeping up with chain head, housekeeping, etc.) belongs here.</li>
 <li><code>DEBUG</code> — information useful to protocol developers but not to validators.
-Reserved for significant events that reflect the node taking action at the
-network level, such as producing a block or a chunk, or validating a state
-witness. Anything related to the node's routine participation in the network
-(steady-state operation, keeping up with chain head, housekeeping, etc.) does
-not belong here and should be logged at <code>TRACE</code> instead. Examples of
-legitimate <code>DEBUG</code> events: receiving an invalid or irrelevant state witness,
-rejecting a block as invalid.</li>
+Covers two kinds of events:
+<ol>
+<li>Significant actions the node takes at the network level — for example,
+producing a block or a chunk, or validating a state witness.</li>
+<li>Expected failure modes originating from outside the node that it handled
+gracefully and continues operating normally with no degradation — for
+example, receiving an invalid or irrelevant state witness, or rejecting a
+block as invalid. Violations of the node's own invariants (such as a
+missing block or epoch that should exist) do not belong here even when
+the node is able to continue; use <code>WARN</code> or <code>ERROR</code> per the rules below.</li>
+</ol>
+</li>
 <li><code>INFO</code> — significant state changes that indicate the node is operating
-normally and are useful to validators. Examples: node started state sync, node
-fell out of sync.</li>
-<li><code>WARN</code> — only for conditions that are actionable by the validator. Indicates
-the node is, or is about to be, in a suboptimal state unless something is
-done. Examples:
+normally and are useful to validators. Example: node started state sync.</li>
+<li><code>WARN</code> — the node is, or is about to be, in a degraded state (slow,
+partially functional, suboptimal) with a realistic path to self-recovery or
+operator-driven recovery. These should be actionable by the validator where
+possible. Examples:
 <ul>
 <li>use of deprecated config keys;</li>
 <li>OS network configuration (e.g. buffer sizes) is suboptimal and may cause
@@ -748,9 +757,13 @@ head and the GC head grows over time) — the message should suggest how to
 address it (which config values to adjust).</li>
 </ul>
 </li>
-<li><code>ERROR</code> — something unexpected happened, but not severe enough to crash the
-node with a panic. Errors are expected to be reported upstream so the root
-cause can be investigated.</li>
+<li><code>ERROR</code> — something unexpected happened that is not something the validator
+can fix on their own, typically a bug or invariant violation (e.g. a missing
+block or epoch that should exist, an impossible state transition) — strictly
+these should be <code>assert!</code>, but in many cases we choose to let the node
+continue operating. Errors are not severe enough to crash the node with a
+panic, but are expected to be reported upstream so the root cause can be
+investigated.</li>
 </ul>
 <h2 id="metrics"><a class="header" href="#metrics">Metrics</a></h2>
 <p>Consider adding metrics to new functionality. For example, how often each type
