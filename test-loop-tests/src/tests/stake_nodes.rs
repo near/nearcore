@@ -1,9 +1,11 @@
 use crate::setup::builder::TestLoopBuilder;
+use crate::setup::env::TestLoopEnv;
 use crate::utils::account::{
     create_account_id, create_validator_ids, create_validators_spec, validators_spec_clients,
 };
 use crate::utils::transactions::get_shared_block_hash;
 use crate::utils::validators::get_epoch_all_validators_sorted;
+use itertools::Itertools;
 use near_async::messaging::Handler;
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
@@ -13,16 +15,18 @@ use near_client::{GetStateChanges, GetValidatorInfo, Query};
 use near_crypto::{KeyType, PublicKey, StakingKey};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::action::Action;
+use near_primitives::gas::Gas;
 use near_primitives::num_rational::Rational32;
 use near_primitives::test_utils::{create_test_signer, create_user_test_signer};
 use near_primitives::transaction::SignedTransaction;
+use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{
-    AccountId, AccountInfo, Balance, BlockId, BlockReference, EpochReference, ShardId,
+    AccountId, AccountInfo, Balance, BlockHeight, BlockId, BlockReference, EpochReference, ShardId,
 };
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
-    QueryRequest, QueryResponseKind, StateChangeCauseView, StateChangeValueView,
-    StateChangesRequestView,
+    ExecutionStatusView, FinalExecutionOutcomeView, QueryRequest, QueryResponseKind,
+    StateChangeCauseView, StateChangeValueView, StateChangesRequestView,
 };
 use primitive_types::U256;
 use rand::rngs::StdRng;
@@ -353,6 +357,145 @@ fn test_staking_with_hybrid_key() {
     let validators = client.epoch_manager.get_epoch_all_validators(&epoch_id).unwrap();
     let validator = validators.iter().find(|v| v.account_id() == &accounts[2]).unwrap();
     assert_eq!(validator.public_key(), &validator_key);
+}
+
+/// The case the hybrid key encoding is for: a staking pool, which cannot be upgraded, is
+/// initialized with a hybrid key and stakes with it, first in `new` and later in `ping`. Runs the
+/// real pool contract.
+#[test]
+fn test_staking_pool_with_hybrid_key() {
+    init_test_logger();
+    if !ProtocolFeature::PostQuantumCheckpoints.enabled(PROTOCOL_VERSION) {
+        tracing::info!("skipping the test, PostQuantumCheckpoints is not enabled in this build");
+        return;
+    }
+
+    let accounts = create_validator_ids(3);
+    let pool = &accounts[2];
+    let owner = create_account_id("owner");
+    let validator_key = create_test_signer(pool.as_str()).public_key();
+    let PublicKey::ED25519(ed25519) = validator_key.clone() else { panic!("not an Ed25519 key") };
+    let PublicKey::MLDSA65(pq_key) = PublicKey::from_seed(KeyType::MLDSA65, "pq-validator") else {
+        panic!("not an ML-DSA-65 key")
+    };
+    let hybrid_key = StakingKey::Hybrid { ed25519, pq_hash: pq_key.to_public_key_handle() };
+
+    let validators: Vec<AccountInfo> = accounts[..2]
+        .iter()
+        .map(|account| AccountInfo {
+            account_id: account.clone(),
+            public_key: create_test_signer(account.as_str()).public_key(),
+            amount: TESTING_INIT_STAKE,
+        })
+        .collect();
+    let mut env = TestLoopBuilder::new()
+        .validators_spec(ValidatorsSpec::raw(validators, 2, 2, 2))
+        .add_non_validator_client(pool)
+        .add_user_account(pool, Balance::from_near(10))
+        .add_user_account(&owner, TESTING_INIT_BALANCE)
+        .epoch_length(10)
+        .max_inflation_rate(Rational32::new(0, 1))
+        .track_all_shards()
+        .build();
+
+    let gas = Gas::from_teragas(100);
+    let timeout = Duration::seconds(10);
+    let pool_wasm =
+        include_bytes!("../../../runtime/runtime-params-estimator/res/staking_pool.wasm");
+    let deploy_tx = env.node(0).tx_deploy_contract(pool, pool_wasm.to_vec());
+    env.node_runner(0).run_tx(deploy_tx, timeout);
+
+    // `new` already stakes with the key, but the 10 NEAR of the pool are below the seat price, so
+    // that stake is refused. The pool becomes a validator after the deposit.
+    let new_args = serde_json::json!({
+        "owner_id": owner,
+        "stake_public_key": hybrid_key.to_public_key().to_string(),
+        "reward_fee_fraction": { "numerator": 0, "denominator": 1 },
+    });
+    let new_tx = env.node(0).tx_call(
+        pool,
+        pool,
+        "new",
+        new_args.to_string().into_bytes(),
+        Balance::ZERO,
+        gas,
+    );
+    env.node_runner(0).run_tx(new_tx, timeout);
+
+    let stake_tx = env.node(0).tx_call(
+        &owner,
+        pool,
+        "deposit_and_stake",
+        b"{}".to_vec(),
+        TESTING_INIT_STAKE,
+        gas,
+    );
+    let stake = env.node_runner(0).execute_tx(stake_tx, timeout).unwrap();
+    assert_receipts_succeeded(&stake);
+
+    let all_validators: Vec<String> = accounts.iter().map(|a| a.to_string()).collect();
+    env.node_runner(0).run_until(
+        |node| get_epoch_all_validators_sorted(node.client()) == all_validators,
+        Duration::seconds(60),
+    );
+    assert!(env.node(0).view_account_query(pool).unwrap().locked > TESTING_INIT_STAKE);
+    assert_pool_validator_key(&env, pool, &validator_key);
+
+    // `ping` stakes again with the key stored in the pool. That is a proposal in a block, while a
+    // validator that does not stake rolls over without one.
+    let ping_height = env.node(0).head().height;
+    let ping_tx = env.node(0).tx_call(&owner, pool, "ping", b"{}".to_vec(), Balance::ZERO, gas);
+    let ping = env.node_runner(0).execute_tx(ping_tx, timeout).unwrap();
+    assert_receipts_succeeded(&ping);
+    env.node_runner(0).run_for_number_of_blocks(5);
+    let proposals = proposals_of(&env, pool, ping_height);
+    assert!(!proposals.is_empty(), "ping did not stake");
+    proposals.iter().for_each(|proposal| assert_eq!(proposal.public_key(), &validator_key));
+
+    // The proposal takes effect two epochs later.
+    env.node_runner(0).run_until_new_epoch();
+    env.node_runner(0).run_until_new_epoch();
+    assert!(env.node(0).view_account_query(pool).unwrap().locked > TESTING_INIT_STAKE);
+    assert_pool_validator_key(&env, pool, &validator_key);
+}
+
+/// The final status of a transaction does not show a failed receipt in its tree, such as a
+/// refused stake action.
+#[track_caller]
+fn assert_receipts_succeeded(outcome: &FinalExecutionOutcomeView) {
+    outcome.receipts_outcome.iter().for_each(|receipt| {
+        let status = &receipt.outcome.status;
+        assert!(
+            matches!(status, ExecutionStatusView::SuccessValue(_)),
+            "receipt failed: {status:?}"
+        );
+    });
+}
+
+/// The staking proposals of `account_id` in the blocks from `from_height` on.
+fn proposals_of(
+    env: &TestLoopEnv,
+    account_id: &AccountId,
+    from_height: BlockHeight,
+) -> Vec<ValidatorStake> {
+    let client = env.node(0).client();
+    let head_height = client.chain.head().unwrap().height;
+    (from_height..=head_height)
+        .filter_map(|height| client.chain.get_block_hash_by_height(height).ok())
+        .map(|block_hash| client.epoch_manager.get_block_info(&block_hash).unwrap())
+        .flat_map(|block_info| {
+            let proposals = block_info.proposals_iter();
+            proposals.filter(|proposal| proposal.account_id() == account_id).collect_vec()
+        })
+        .collect()
+}
+
+fn assert_pool_validator_key(env: &TestLoopEnv, pool: &AccountId, expected: &PublicKey) {
+    let client = env.node(0).client();
+    let epoch_id = client.chain.head().unwrap().epoch_id;
+    let validators = client.epoch_manager.get_epoch_all_validators(&epoch_id).unwrap();
+    let validator = validators.iter().find(|v| v.account_id() == pool).unwrap();
+    assert_eq!(validator.public_key(), expected);
 }
 
 /// `execution_delay` is the number of blocks by which chunk endorsement propagation
