@@ -1,4 +1,6 @@
-use crate::signature::{ED25519PublicKey, MlDsa65PublicKeyHandle, PublicKey, Secp256K1PublicKey};
+use crate::signature::{
+    ED25519PublicKey, ML_DSA_65_HASH_LENGTH, MlDsa65PublicKeyHandle, PublicKey, Secp256K1PublicKey,
+};
 use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
 use near_schema_checker_lib::ProtocolSchema;
 use std::fmt::{self, Debug, Formatter};
@@ -6,6 +8,8 @@ use std::io::{Read, Write};
 
 const ED25519_LENGTH: usize = ed25519_dalek::PUBLIC_KEY_LENGTH;
 const SECP256K1_LENGTH: usize = 64;
+// A hybrid key fills the 64 bytes of a SECP256K1 key: the Ed25519 key followed by the hash.
+const _: () = assert!(ED25519_LENGTH + ML_DSA_65_HASH_LENGTH == SECP256K1_LENGTH);
 
 /// The key carried by a stake action.
 ///
@@ -85,7 +89,7 @@ impl From<PublicKey> for StakingKey {
                 let (ed25519_bytes, pq_hash_bytes) = bytes.split_at(ED25519_LENGTH);
                 let mut ed25519 = [0u8; ED25519_LENGTH];
                 ed25519.copy_from_slice(ed25519_bytes);
-                let mut pq_hash = [0u8; ED25519_LENGTH];
+                let mut pq_hash = [0u8; ML_DSA_65_HASH_LENGTH];
                 pq_hash.copy_from_slice(pq_hash_bytes);
                 Self::Hybrid {
                     ed25519: ED25519PublicKey(ed25519),
