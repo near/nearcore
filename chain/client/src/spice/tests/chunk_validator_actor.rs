@@ -558,10 +558,7 @@ fn simulate_chunk_application(
                 on_post_state_ready: None,
                 memtrie_pin: MaybePinnedMemtrieRoot::no_memtries(),
             },
-            {
-                let is_new_chunk = true;
-                Chain::get_apply_chunk_block_context(&block, prev_block.header(), is_new_chunk)
-            },
+            Chain::get_apply_chunk_block_context(&block, prev_block.header()),
             &TEST_RECEIPTS,
             transactions,
         )

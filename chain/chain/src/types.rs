@@ -901,7 +901,7 @@ mod tests {
             .build();
         assert_ne!(block.header().raw_timestamp(), prev_block.header().raw_timestamp());
 
-        let context = Chain::get_apply_chunk_block_context(&block, prev_block.header(), true);
+        let context = Chain::get_apply_chunk_block_context(&block, prev_block.header());
         assert_eq!(context.height, height);
         assert_eq!(context.block_timestamp, block.header().raw_timestamp());
         assert_eq!(context.prev_block_hash, *prev_block.hash());
