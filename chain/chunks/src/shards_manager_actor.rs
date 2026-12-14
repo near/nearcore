@@ -1632,11 +1632,13 @@ impl ShardsManagerActor {
     /// Rejects more requests than `MAX_SUPPORTED_SHARDS`, not the epoch's shard count:
     /// missing chunks and resharding carry requests over from earlier layouts.
     fn verify_chunk_bandwidth_requests(header: &ShardChunkHeader) -> Result<(), Error> {
-        let Some(BandwidthRequests::V1(bandwidth_requests)) = header.bandwidth_requests() else {
-            return Ok(());
-        };
-        if bandwidth_requests.requests.len() > MAX_SUPPORTED_SHARDS {
-            return Err(Error::TooManyBandwidthRequests);
+        match header.bandwidth_requests() {
+            None => {}
+            Some(BandwidthRequests::V1(bandwidth_requests)) => {
+                if bandwidth_requests.requests.len() > MAX_SUPPORTED_SHARDS {
+                    return Err(Error::TooManyBandwidthRequests);
+                }
+            }
         }
         Ok(())
     }
