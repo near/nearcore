@@ -204,7 +204,7 @@ fn read_all_pairs(db: &RocksDB, col_families: &Vec<DBCol>) -> DataSizeDistributi
                 size: column_size,
                 value_size: local_value_sizes.iter().map(|(&size, &count)| size * count).sum(),
             };
-            guard.insert(col_family.to_string(), column_family);
+            guard.insert(<&str>::from(col_family).to_string(), column_family);
         }
 
         update_map(&key_sizes, &local_key_sizes);
