@@ -601,6 +601,7 @@ pub mod validator_stake {
     use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
     use near_crypto::{KeyType, MlDsa65PublicKeyHandle, PublicKey};
     use near_primitives_core::types::{AccountId, Balance};
+    use near_schema_checker_lib::ProtocolSchema;
     use serde::Serialize;
 
     /// Stores validator and its stake.
@@ -613,6 +614,7 @@ pub mod validator_stake {
         Clone,
         PartialEq,
         Eq,
+        ProtocolSchema,
     )]
     #[serde(tag = "validator_stake_struct_version")]
     #[borsh(use_discriminant = true)]
@@ -883,6 +885,7 @@ pub struct ValidatorStakeV1 {
     Clone,
     PartialEq,
     Eq,
+    ProtocolSchema,
 )]
 pub struct ValidatorStakeV2 {
     /// Account that stakes money.
