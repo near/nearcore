@@ -1,12 +1,15 @@
 use super::{derive_epoch_sync_hash, update_sync_hashes};
-use crate::test_utils::get_chain_with_genesis;
-use crate::{Chain, ChainStore};
-use near_async::time::Clock;
+use crate::test_utils::{get_chain_with_genesis, setup};
+use crate::{Chain, ChainStore, ChainStoreAccess};
+use near_async::time::{Clock, FakeClock};
 use near_chain_configs::test_genesis::TestGenesisBuilder;
+use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::block::Tip;
 use near_primitives::block_header::BlockHeader;
 use near_primitives::hash::CryptoHash;
+use near_primitives::merkle::PartialMerkleTree;
 use near_primitives::shard_layout::ShardLayout;
+use near_primitives::test_utils::TestBlockBuilder;
 use near_primitives::types::EpochId;
 use near_primitives::utils::index_to_bytes;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature, ProtocolVersion};
@@ -314,4 +317,41 @@ fn test_is_final_descendant_of_sync_block_on_fork() {
             .is_final_descendant_of_sync_block(&fork_header, &sync_hash)
             .unwrap()
     );
+}
+
+#[test]
+fn receive_state_sync_block_skips_duplicate_extra_block_refcount() {
+    let clock = FakeClock::default();
+    let (mut chain, epoch_manager, _, signer) = setup(clock.clock());
+    let genesis = chain.get_block(&chain.genesis().hash().clone()).unwrap();
+    let mut block_merkle_tree = PartialMerkleTree::clone(
+        &chain.chain_store().get_block_merkle_tree(genesis.hash()).unwrap(),
+    );
+    let mut blocks = vec![genesis];
+    for _ in 0..4 {
+        let prev = blocks.last().unwrap();
+        let mut builder = TestBlockBuilder::from_prev_block(clock.clock(), prev, signer.clone())
+            .block_merkle_tree(&mut block_merkle_tree);
+        if prev.header().is_genesis() {
+            builder = builder.epoch_sync_data_hash(
+                epoch_manager.compute_epoch_sync_data_hash(prev.hash()).unwrap(),
+            );
+        }
+        let block = builder.build();
+        chain.sync_block_headers(vec![block.header().clone().into()]).unwrap();
+        blocks.push(block);
+    }
+
+    let extra_block = &blocks[2];
+    let prev_block = &blocks[3];
+    let sync_hash = *blocks[4].hash();
+
+    // Extra blocks require `prev_block` in store so `get_extra_sync_block_hashes` can find them.
+    chain.receive_state_sync_block(&sync_hash, Arc::clone(prev_block)).unwrap();
+    chain.receive_state_sync_block(&sync_hash, Arc::clone(extra_block)).unwrap();
+    assert_eq!(chain.chain_store().get_block_refcount(extra_block.hash()), 1);
+
+    // Repeated delivery of an extra block must not bump its refcount again.
+    chain.receive_state_sync_block(&sync_hash, Arc::clone(extra_block)).unwrap();
+    assert_eq!(chain.chain_store().get_block_refcount(extra_block.hash()), 1);
 }
