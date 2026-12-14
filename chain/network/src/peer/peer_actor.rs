@@ -3,10 +3,10 @@ use crate::concurrency::atomic_cell::AtomicCell;
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::config::PEERS_RESPONSE_MAX_PEERS;
 use crate::network_protocol::{
-    Edge, EdgeState, Encoding, MAX_TRACKED_SHARDS_PER_PEER, OwnedAccount, PartialEdgeInfo,
-    PeerChainInfoV2, PeerIdOrHash, PeerInfo, PeerMessageFrames, PeerMessageHeader, PeersRequest,
-    PeersResponse, RoutingTableUpdate, SnapshotHostInfoVerificationError, SyncAccountsData,
-    SyncSnapshotHosts, T2MessageBody, TieredMessageBody, from_unix_nanos, to_unix_nanos,
+    Edge, EdgeState, Encoding, OwnedAccount, PartialEdgeInfo, PeerChainInfoV2, PeerIdOrHash,
+    PeerInfo, PeerMessageFrames, PeerMessageHeader, PeersRequest, PeersResponse,
+    RoutingTableUpdate, SnapshotHostInfoVerificationError, SyncAccountsData, SyncSnapshotHosts,
+    T2MessageBody, TieredMessageBody, from_unix_nanos, to_unix_nanos,
 };
 use crate::peer::stream;
 use crate::peer::stream::IncomingFrame;
@@ -40,6 +40,7 @@ use near_o11y::log_assert;
 use near_o11y::log_assert_fail;
 use near_o11y::span_wrapped_msg::SpanWrapped;
 use near_primitives::network::PeerId;
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::utils::DisplayOption;
 use near_primitives::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, ProtocolVersion};
 use parking_lot::Mutex;
@@ -585,7 +586,7 @@ impl PeerActor {
             PeerStatus::Connecting(_, it) => it,
             _ => panic!("process_handshake called in non-connecting state"),
         };
-        if handshake.sender_chain_info.tracked_shards.len() > MAX_TRACKED_SHARDS_PER_PEER {
+        if handshake.sender_chain_info.tracked_shards.len() > MAX_SUPPORTED_SHARDS {
             tracing::debug!(
                 target: "network",
                 peer_id = %handshake.sender_peer_id,

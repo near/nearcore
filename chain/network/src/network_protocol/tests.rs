@@ -238,9 +238,9 @@ fn verify_signed_structs() {
 
 #[test]
 fn handshake_tracked_shards_too_many() {
-    use crate::network_protocol::MAX_TRACKED_SHARDS_PER_PEER;
     use crate::network_protocol::proto;
     use crate::network_protocol::proto_conv::ParsePeerChainInfoV2Error;
+    use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 
     let mut rng = make_rng(8475629384);
     let mut clock = time::FakeClock::default();
@@ -251,17 +251,17 @@ fn handshake_tracked_shards_too_many() {
 
     // len == cap: must succeed.
     let mut ok_proto = base.clone();
-    ok_proto.tracked_shards = (0..MAX_TRACKED_SHARDS_PER_PEER as u64).collect();
+    ok_proto.tracked_shards = (0..MAX_SUPPORTED_SHARDS as u64).collect();
     let parsed = PeerChainInfoV2::try_from(&ok_proto).expect("at-cap parse should succeed");
-    assert_eq!(parsed.tracked_shards.len(), MAX_TRACKED_SHARDS_PER_PEER);
+    assert_eq!(parsed.tracked_shards.len(), MAX_SUPPORTED_SHARDS);
 
     // len == cap + 1: must fail with TooManyTrackedShards, before any per-shard allocation.
     let mut too_many_proto = base;
-    too_many_proto.tracked_shards = (0..=MAX_TRACKED_SHARDS_PER_PEER as u64).collect();
+    too_many_proto.tracked_shards = (0..=MAX_SUPPORTED_SHARDS as u64).collect();
     match PeerChainInfoV2::try_from(&too_many_proto) {
         Err(ParsePeerChainInfoV2Error::TooManyTrackedShards { count, max }) => {
-            assert_eq!(count, MAX_TRACKED_SHARDS_PER_PEER + 1);
-            assert_eq!(max, MAX_TRACKED_SHARDS_PER_PEER);
+            assert_eq!(count, MAX_SUPPORTED_SHARDS + 1);
+            assert_eq!(max, MAX_SUPPORTED_SHARDS);
         }
         other => panic!("expected TooManyTrackedShards, got: {other:?}"),
     }
@@ -712,10 +712,10 @@ fn snapshot_host_info_signed_data() {
 
 #[test]
 fn snapshot_host_info_too_many_shards() {
-    use crate::network_protocol::MAX_SHARDS_PER_SNAPSHOT_HOST_INFO;
     use crate::network_protocol::proto;
     use crate::network_protocol::proto_conv::ParseSnapshotHostInfoError;
     use crate::network_protocol::state_sync::SnapshotHostInfo;
+    use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 
     let mut rng = make_rng(2847510394);
     // A host info with empty shards, so converting it to proto does not trip the
@@ -728,17 +728,17 @@ fn snapshot_host_info_too_many_shards() {
 
     // len == cap: must succeed.
     let mut ok_proto = base.clone();
-    ok_proto.shards = (0..MAX_SHARDS_PER_SNAPSHOT_HOST_INFO as u64).collect();
+    ok_proto.shards = (0..MAX_SUPPORTED_SHARDS as u64).collect();
     let parsed = SnapshotHostInfo::try_from(&ok_proto).expect("at-cap parse should succeed");
-    assert_eq!(parsed.shards().len(), MAX_SHARDS_PER_SNAPSHOT_HOST_INFO);
+    assert_eq!(parsed.shards().len(), MAX_SUPPORTED_SHARDS);
 
     // len == cap + 1: must fail with TooManyShards, before any per-shard allocation.
     let mut too_many = base;
-    too_many.shards = (0..=MAX_SHARDS_PER_SNAPSHOT_HOST_INFO as u64).collect();
+    too_many.shards = (0..=MAX_SUPPORTED_SHARDS as u64).collect();
     match SnapshotHostInfo::try_from(&too_many) {
         Err(ParseSnapshotHostInfoError::TooManyShards { count, max }) => {
-            assert_eq!(count, MAX_SHARDS_PER_SNAPSHOT_HOST_INFO + 1);
-            assert_eq!(max, MAX_SHARDS_PER_SNAPSHOT_HOST_INFO);
+            assert_eq!(count, MAX_SUPPORTED_SHARDS + 1);
+            assert_eq!(max, MAX_SUPPORTED_SHARDS);
         }
         other => panic!("expected TooManyShards, got: {other:?}"),
     }
