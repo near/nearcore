@@ -52,7 +52,6 @@ fn do_fork(
     states: &mut Vec<(Arc<Block>, Vec<StateRoot>, Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>>)>,
     max_changes: usize,
     verbose: bool,
-    final_block_height: Option<u64>,
 ) {
     if verbose {
         println!(
@@ -103,6 +102,8 @@ fn do_fork(
 
         let head = chain.head().unwrap();
         let epoch_manager = chain.epoch_manager.clone();
+        let final_height =
+            chain.chain_store().get_block_height(block.header().last_final_block()).unwrap();
         let mut store_update = chain.mut_chain_store().store_update();
         if i == 0 {
             store_update.save_block_merkle_tree(*prev_block.hash(), PartialMerkleTree::default());
@@ -114,8 +115,6 @@ fn do_fork(
         if head.height < tip.height {
             save_executed_head(&mut store_update, block.header());
         }
-        let final_height =
-            final_block_height.unwrap_or_else(|| block.header().height().saturating_sub(2));
         let epoch_manager_update = epoch_manager
             .record_block_info(
                 BlockInfo::from_header(block.header(), final_height, PROTOCOL_VERSION),
@@ -185,7 +184,6 @@ fn gc_fork_common(simple_chains: Vec<SimpleChain>, max_changes: usize) {
         vec![Vec::new(); num_shards as usize],
     ));
 
-    let mut final_height = None;
     for simple_chain in &simple_chains {
         let (source_block1, state_root1, _) = states1[simple_chain.from as usize].clone();
         do_fork(
@@ -197,11 +195,7 @@ fn gc_fork_common(simple_chains: Vec<SimpleChain>, max_changes: usize) {
             &mut states1,
             max_changes,
             verbose,
-            final_height,
         );
-        if final_height.is_none() {
-            final_height = states1.last().unwrap().0.header().height().checked_sub(2);
-        }
     }
 
     // GC execution
@@ -620,7 +614,7 @@ fn test_fork_far_away_from_epoch_end() {
         vec![Vec::new(); num_shards as usize],
     )];
 
-    for (simple_chain, final_height) in simple_chains.iter().zip([None, Some(3), None]) {
+    for simple_chain in &simple_chains {
         let (source_block, state_root, _) = states[simple_chain.from as usize].clone();
         do_fork(
             source_block,
@@ -631,7 +625,6 @@ fn test_fork_far_away_from_epoch_end() {
             &mut states,
             max_changes,
             verbose,
-            final_height,
         );
     }
 
@@ -670,17 +663,7 @@ fn test_fork_far_away_from_epoch_end() {
     // Now let's add one more block - and now the fork (and the rest) should be successfully removed.
     {
         let (source_block, state_root, _) = states.last().unwrap().clone();
-        do_fork(
-            source_block,
-            state_root,
-            tries,
-            &mut chain,
-            1,
-            &mut states,
-            max_changes,
-            verbose,
-            None,
-        );
+        do_fork(source_block, state_root, tries, &mut chain, 1, &mut states, max_changes, verbose);
     }
     chain
         .clear_data(&GCConfig { gc_blocks_limit: 100, ..GCConfig::default() })
@@ -771,13 +754,10 @@ fn add_block(
         .height_to_hashes
         .insert(height, Some(*block.header().hash()));
     store_update.save_next_block_hash(prev_block.hash(), *block.hash());
+    let final_height = store_update.get_block_height(block.header().last_final_block()).unwrap();
     let epoch_manager_update = epoch_manager
         .record_block_info(
-            BlockInfo::from_header(
-                block.header(),
-                block.header().height().saturating_sub(2),
-                PROTOCOL_VERSION,
-            ),
+            BlockInfo::from_header(block.header(), final_height, PROTOCOL_VERSION),
             *block.header().random_value(),
         )
         .unwrap();
