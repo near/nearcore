@@ -805,7 +805,7 @@ impl ShardsManagerActor {
         let fetch_from_archival = chunk_needs_to_be_fetched_from_archival(
                 &ancestor_hash, &self.chain_header_head.last_block_hash,
             self.epoch_manager.as_ref()).unwrap_or_else(|err| {
-                tracing::debug!(target: "chunks", ?err, "error during requesting partial encoded chunk, cannot determine whether to request from an archival node, defaulting to not");
+                tracing::error!(target: "chunks", ?err, "error during requesting partial encoded chunk, cannot determine whether to request from an archival node, defaulting to not");
                 false
             });
         let old_block = self.chain_header_head.last_block_hash != prev_block_hash
@@ -819,7 +819,7 @@ impl ShardsManagerActor {
                 me,
             )
             .unwrap_or_else(|err| {
-                tracing::debug!(
+                tracing::error!(
                     target: "chunks",
                     ?err,
                     ?ancestor_hash,
@@ -1157,7 +1157,7 @@ impl ShardsManagerActor {
                 receipts.into_iter().map(|receipt| (receipt.1.to_shard_id, receipt)).collect()
             }
             Err(e) => {
-                tracing::error!(target: "chunks", chunk_hash = ?chunk.chunk_hash(), ?e, "not sending chunk, failed to make outgoing receipts proofs");
+                tracing::debug!(target: "chunks", chunk_hash = ?chunk.chunk_hash(), ?e, "not sending chunk, failed to make outgoing receipts proofs");
                 return;
             }
         };
