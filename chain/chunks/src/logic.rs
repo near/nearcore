@@ -158,7 +158,7 @@ pub fn make_partial_encoded_chunk_from_owned_parts_and_needed_receipts(
     make_partial_encoded_chunk(header, parts, prev_outgoing_receipts, epoch_manager)
 }
 
-#[instrument(target = "chunks", level = "debug", "create_partial_chunk", skip_all, fields(
+#[instrument(target = "chunks", level = "trace", "create_partial_chunk", skip_all, fields(
     height = chunk.to_shard_chunk().height_created(),
     shard_id = %chunk.to_shard_chunk().shard_id(),
     chunk_hash = ?chunk.to_shard_chunk().chunk_hash(),

@@ -144,7 +144,7 @@ use reed_solomon_erasure::galois_8::ReedSolomon;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use tracing::{debug_span, instrument};
+use tracing::{instrument, trace_span};
 
 pub const CHUNK_REQUEST_RETRY: time::Duration = time::Duration::milliseconds(100);
 pub const CHUNK_REQUEST_SWITCH_TO_OTHERS: time::Duration = time::Duration::milliseconds(400);
@@ -356,7 +356,7 @@ impl HandlerWithContext<ShardsManagerRequestFromNetwork> for ShardsManagerActor 
     ) {
         match self.handle_network_request(msg) {
             HandleNetworkRequestResult::RetryProcessing(msg, duration) => {
-                tracing::debug!(target: "chunks", "retry processing of shards manager request from network message");
+                tracing::trace!(target: "chunks", "retry processing of shards manager request from network message");
 
                 ctx.run_later("retry processing chunk request", duration, move |this, _ctx| {
                     // Schedule retry processing the message once again if requested.
@@ -495,7 +495,7 @@ impl ShardsManagerActor {
         request_from_archival: bool,
         me: Option<&AccountId>,
     ) -> Result<(), near_chain::Error> {
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "chunks",
             "request_partial_encoded_chunk",
             ?chunk_hash,
@@ -595,12 +595,12 @@ impl ShardsManagerActor {
         }
 
         let no_account_id = me.is_none();
-        tracing::debug!(target: "chunks", num_requests = %bp_to_parts.len(), "will send requests to fetch chunk parts");
+        tracing::trace!(target: "chunks", num_requests = %bp_to_parts.len(), "will send requests to fetch chunk parts");
         for (target_account, part_ords) in bp_to_parts {
             // extra check that we are not sending request to ourselves.
             if no_account_id || me != target_account.as_ref() {
                 let prefer_peer = request_from_archival || rand::thread_rng().r#gen::<bool>();
-                tracing::debug!(
+                tracing::trace!(
                     target: "chunks",
                     ?part_ords,
                     %shard_id,
@@ -759,7 +759,7 @@ impl ShardsManagerActor {
         let height = chunk_header.height_created();
         let shard_id = chunk_header.shard_id();
         let chunk_hash = chunk_header.chunk_hash();
-        let _span = debug_span!(
+        let _span = trace_span!(
             target: "chunks",
             "request_chunk_single",
             ?chunk_hash,
@@ -768,13 +768,13 @@ impl ShardsManagerActor {
         .entered();
 
         if self.requested_partial_encoded_chunks.contains_key(&chunk_hash) {
-            tracing::debug!(target: "chunks", height, %shard_id, ?chunk_hash, "not requesting chunk, already being requested");
+            tracing::trace!(target: "chunks", height, %shard_id, ?chunk_hash, "not requesting chunk, already being requested");
             return;
         }
 
         if let Some(entry) = self.encoded_chunks.get(&chunk_header.chunk_hash()) {
             if entry.complete {
-                tracing::debug!(target: "chunks", height, %shard_id, ?chunk_hash, "not requesting chunk, already complete");
+                tracing::trace!(target: "chunks", height, %shard_id, ?chunk_hash, "not requesting chunk, already complete");
                 return;
             }
         } else {
@@ -782,7 +782,7 @@ impl ShardsManagerActor {
             // However, if the chunk had just been processed and marked as complete, it might have
             // been removed from the cache if it is out of horizon. So in this case, the chunk is
             // already complete and we don't need to request anything.
-            tracing::debug!(target: "chunks", height, %shard_id, ?chunk_hash, "not requesting chunk, already complete and GC-ed");
+            tracing::trace!(target: "chunks", height, %shard_id, ?chunk_hash, "not requesting chunk, already complete and GC-ed");
             return;
         }
 
@@ -800,7 +800,7 @@ impl ShardsManagerActor {
         );
 
         if mark_only {
-            tracing::debug!(target: "chunks", height, %shard_id, ?chunk_hash, "marked the chunk as being requested but did not send the request yet");
+            tracing::trace!(target: "chunks", height, %shard_id, ?chunk_hash, "marked the chunk as being requested but did not send the request yet");
             return;
         }
 
@@ -837,7 +837,7 @@ impl ShardsManagerActor {
         // we want to give some time for any `PartialEncodedChunkForward` messages to arrive
         // before we send requests.
         if !should_wait_for_chunk_forwarding || fetch_from_archival || old_block {
-            tracing::debug!(target: "chunks", height, %shard_id, ?chunk_hash, "requesting");
+            tracing::trace!(target: "chunks", height, %shard_id, ?chunk_hash, "requesting");
             let request_result = self.request_partial_encoded_chunk(
                 height,
                 &prev_block_hash,
@@ -853,7 +853,7 @@ impl ShardsManagerActor {
                 tracing::error!(target: "chunks", ?err, "error during requesting partial encoded chunk");
             }
         } else {
-            tracing::debug!(target: "chunks",should_wait_for_chunk_forwarding, fetch_from_archival, old_block,  "delaying the chunk request");
+            tracing::trace!(target: "chunks",should_wait_for_chunk_forwarding, fetch_from_archival, old_block,  "delaying the chunk request");
         }
     }
 
@@ -867,7 +867,7 @@ impl ShardsManagerActor {
         prev_hash: CryptoHash,
         me: Option<&AccountId>,
     ) {
-        let _span = debug_span!(
+        let _span = trace_span!(
             target: "chunks",
             "request_chunks",
             ?prev_hash,
@@ -893,7 +893,7 @@ impl ShardsManagerActor {
         ancestor_hash: CryptoHash,
         me: Option<&AccountId>,
     ) {
-        let _span = debug_span!(
+        let _span = trace_span!(
             target: "chunks",
             "request_chunks_for_orphan",
             ?ancestor_hash,
@@ -969,12 +969,12 @@ impl ShardsManagerActor {
             // In adversarial mode, do not respond to PartialEncodedChunkRequest messages.
             return;
         }
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "chunks",
             "process_partial_encoded_chunk_request",
             chunk_hash = %request.chunk_hash.0)
         .entered();
-        tracing::debug!(target: "chunks",
+        tracing::trace!(target: "chunks",
             chunk_hash = %request.chunk_hash.0,
             part_ords = ?request.part_ords,
             shards = ?request.tracking_shards,
@@ -1159,7 +1159,7 @@ impl ShardsManagerActor {
                 receipts.into_iter().map(|receipt| (receipt.1.to_shard_id, receipt)).collect()
             }
             Err(e) => {
-                tracing::warn!(target: "chunks", chunk_hash = ?chunk.chunk_hash(), ?e, "not sending chunk, failed to make outgoing receipts proofs");
+                tracing::debug!(target: "chunks", chunk_hash = ?chunk.chunk_hash(), ?e, "not sending chunk, failed to make outgoing receipts proofs");
                 return;
             }
         };
@@ -1173,7 +1173,7 @@ impl ShardsManagerActor {
         );
 
         if header.encoded_length() != encoded_length as u64 {
-            tracing::warn!(
+            tracing::error!(
                 target: "chunks",
                 chunk_hash = ?chunk.chunk_hash(),
                 expected = %header.encoded_length(),
@@ -1186,7 +1186,7 @@ impl ShardsManagerActor {
         let content = EncodedShardChunkBody { parts };
         let (encoded_merkle_root, merkle_paths) = content.get_merkle_hash_and_paths();
         if header.encoded_merkle_root() != &encoded_merkle_root {
-            tracing::warn!(
+            tracing::error!(
                 target: "chunks",
                 chunk_hash = ?chunk.chunk_hash(),
                 expected = ?header.encoded_merkle_root(),
@@ -1196,7 +1196,7 @@ impl ShardsManagerActor {
             return;
         }
         if merkle_paths.len() != content.parts.len() {
-            tracing::warn!(
+            tracing::error!(
                 target: "chunks",
                 chunk_hash = ?chunk.chunk_hash(),
                 expected = %merkle_paths.len(),
@@ -1230,7 +1230,7 @@ impl ShardsManagerActor {
         mut chunk: EncodedShardChunk,
         me: Option<&AccountId>,
     ) -> Result<ChunkDecodeResult, Error> {
-        let _span = debug_span!(
+        let _span = trace_span!(
             target: "chunks",
             "decode_encoded_chunk_if_complete",
             height_included = chunk.cloned_header().height_included(),
@@ -1383,7 +1383,7 @@ impl ShardsManagerActor {
                 let parts = forward.parts.into_iter().filter_map(|part| {
                     let part_ord = part.part_ord;
                     if part_ord > num_total_parts {
-                        tracing::warn!(target: "chunks", "received chunk part with part_ord greater than the total number of chunks");
+                        tracing::debug!(target: "chunks", "received chunk part with part_ord greater than the total number of chunks");
                         None
                     } else {
                         Some((part_ord, part))
@@ -1396,7 +1396,7 @@ impl ShardsManagerActor {
                 for part in forward.parts {
                     let part_ord = part.part_ord;
                     if part_ord > num_total_parts {
-                        tracing::warn!(target: "chunks", "received chunk part with part_ord greater than the total number of chunks");
+                        tracing::debug!(target: "chunks", "received chunk part with part_ord greater than the total number of chunks");
                         continue;
                     }
                     existing_parts.insert(part_ord, part);
@@ -1481,7 +1481,7 @@ impl ShardsManagerActor {
         anchor: Option<(CryptoHash, EpochId)>,
     ) -> Result<(), Error> {
         let chunk_hash = header.chunk_hash();
-        let _span = debug_span!(target: "chunks", "validate_chunk_header_preliminary", ?chunk_hash)
+        let _span = trace_span!(target: "chunks", "validate_chunk_header_preliminary", ?chunk_hash)
             .entered();
 
         let (epoch_id, epoch_id_confirmed) = {
@@ -1593,7 +1593,7 @@ impl ShardsManagerActor {
     ) -> Result<(), Error> {
         let chunk_hash = header.chunk_hash();
         let _span =
-            debug_span!(target: "chunks", "validate_chunk_header_full", ?chunk_hash).entered();
+            trace_span!(target: "chunks", "validate_chunk_header_full", ?chunk_hash).entered();
 
         let sig_valid = verify_chunk_header_signature_by_hash(self.epoch_manager.as_ref(), header)?;
         if !sig_valid {
@@ -1703,7 +1703,7 @@ impl ShardsManagerActor {
     ///    of it.
     #[instrument(
         target = "chunks",
-        level = "debug",
+        level = "trace",
         "process_partial_encoded_chunk",
         skip_all,
         fields(
@@ -1730,7 +1730,7 @@ impl ShardsManagerActor {
         };
         let chunk = partial_encoded_chunk.get_inner();
         let chunk_hash = chunk.chunk_hash().clone();
-        tracing::debug!(
+        tracing::trace!(
             target: "chunks",
             parts = ?chunk.parts().iter().map(|p| p.part_ord).collect::<Vec<_>>(),
             "process partial encoded chunk");
@@ -1744,9 +1744,9 @@ impl ShardsManagerActor {
             if entry.decode_failed {
                 return Ok(ProcessPartialEncodedChunkResult::DecodeFailed);
             }
-            tracing::debug!(target: "chunks", num_parts_in_cache = entry.parts.len(), total_needed = num_data_parts, tag_chunk_distribution = true);
+            tracing::trace!(target: "chunks", num_parts_in_cache = entry.parts.len(), total_needed = num_data_parts, tag_chunk_distribution = true);
         } else {
-            tracing::debug!(target: "chunks", num_parts_in_cache = 0, total_needed = num_data_parts, tag_chunk_distribution = true);
+            tracing::trace!(target: "chunks", num_parts_in_cache = 0, total_needed = num_data_parts, tag_chunk_distribution = true);
         }
 
         // 1.b Checking chunk height
@@ -1939,7 +1939,7 @@ impl ShardsManagerActor {
         me: Option<&AccountId>,
     ) -> Result<ProcessPartialEncodedChunkResult, Error> {
         let chunk_hash = header.chunk_hash();
-        let _span = debug_span!(
+        let _span = trace_span!(
             target: "chunks",
             "try_process_chunk_parts_and_receipts",
             height_included = header.height_included(),
@@ -1952,7 +1952,7 @@ impl ShardsManagerActor {
         let epoch_id = match self.epoch_manager.get_epoch_id_from_prev_block(&prev_block_hash) {
             Ok(epoch_id) => epoch_id,
             Err(_) => {
-                tracing::debug!(target: "chunks", ?prev_block_hash, "block not found");
+                tracing::trace!(target: "chunks", ?prev_block_hash, "block not found");
                 return Ok(ProcessPartialEncodedChunkResult::NeedBlock);
             }
         };
@@ -2032,7 +2032,7 @@ impl ShardsManagerActor {
             .shard_tracker
             .cares_about_shard_this_or_next_epoch(&prev_block_hash, header.shard_id());
 
-        tracing::debug!(target: "chunks", cares_about_shard, can_reconstruct, have_all_parts, have_all_receipts);
+        tracing::trace!(target: "chunks", cares_about_shard, can_reconstruct, have_all_parts, have_all_receipts);
         if !cares_about_shard && have_all_parts && have_all_receipts {
             // If we don't care about the shard, we only need the parts and the receipts that we
             // own, before marking the chunk as completed.
@@ -2080,7 +2080,7 @@ impl ShardsManagerActor {
                     return Ok(ProcessPartialEncodedChunkResult::HaveAllPartsAndReceipts);
                 }
                 ChunkDecodeResult::Invalid(encoded_chunk) => {
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "chunks",
                         ?chunk_hash,
                         height = header.height_created(),
@@ -2126,12 +2126,12 @@ impl ShardsManagerActor {
         partial_chunk: PartialEncodedChunk,
         shard_chunk: Option<ShardChunk>,
     ) {
-        let _span = debug_span!(target: "chunks", "complete_chunk").entered();
+        let _span = trace_span!(target: "chunks", "complete_chunk").entered();
         let chunk_hash = partial_chunk.chunk_hash();
         self.encoded_chunks.mark_entry_complete(&chunk_hash);
         self.encoded_chunks.remove_from_cache_if_outside_horizon(&chunk_hash);
         self.requested_partial_encoded_chunks.remove(&chunk_hash);
-        tracing::debug!(target: "chunks", ?chunk_hash, "completed chunk");
+        tracing::trace!(target: "chunks", ?chunk_hash, "completed chunk");
         let decoded_chunk = match shard_chunk {
             Some(chunk) => DecodedChunk::Valid(chunk),
             None => DecodedChunk::None,
@@ -2148,19 +2148,19 @@ impl ShardsManagerActor {
     /// complete when a new block is accepted.
     fn check_incomplete_chunks(&mut self, prev_block_hash: &CryptoHash, me: Option<&AccountId>) {
         let _span =
-            tracing::debug_span!(target: "chunks", "check_incomplete_chunks", ?prev_block_hash)
+            tracing::trace_span!(target: "chunks", "check_incomplete_chunks", ?prev_block_hash)
                 .entered();
         let mut chunks_to_process = vec![];
         if let Some(chunk_hashes) = self.encoded_chunks.get_incomplete_chunks(prev_block_hash) {
             for chunk_hash in chunk_hashes {
-                tracing::debug!(target: "chunks", ?chunk_hash, "incomplete chunk");
+                tracing::trace!(target: "chunks", ?chunk_hash, "incomplete chunk");
                 if let Some(entry) = self.encoded_chunks.get(chunk_hash) {
                     chunks_to_process.push(entry.header.clone());
                 }
             }
         }
         for header in chunks_to_process {
-            tracing::debug!(target: "chunks",
+            tracing::trace!(target: "chunks",
                 chunk_hash = ?header.chunk_hash(),
                 ?prev_block_hash,
                 "try to process incomplete chunk");
@@ -2408,7 +2408,7 @@ impl ShardsManagerActor {
     }
 
     pub fn handle_client_request(&mut self, request: ShardsManagerRequestFromClient) {
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "chunks",
             "shards_manager_request_from_client",
             "type" = <&'static str>::from(&request)
@@ -2419,7 +2419,7 @@ impl ShardsManagerActor {
         match request {
             ShardsManagerRequestFromClient::ProcessChunkHeaderFromBlock(chunk_header) => {
                 if let Err(e) = self.process_chunk_header_from_block(&chunk_header, me) {
-                    tracing::warn!(target: "chunks", ?e, "error processing chunk header from block");
+                    tracing::debug!(target: "chunks", ?e, "error processing chunk header from block");
                 }
             }
             ShardsManagerRequestFromClient::UpdateChainHeads { head, header_head } => {
@@ -2438,7 +2438,7 @@ impl ShardsManagerActor {
                     outgoing_receipts,
                     me,
                 ) {
-                    tracing::warn!(target: "chunks", ?e, "error distributing encoded chunk");
+                    tracing::error!(target: "chunks", ?e, "error distributing encoded chunk");
                 }
             }
             ShardsManagerRequestFromClient::RequestChunks { chunks_to_request, prev_hash } => {
@@ -2485,7 +2485,7 @@ impl ShardsManagerActor {
         &mut self,
         request: ShardsManagerRequestFromNetwork,
     ) -> HandleNetworkRequestResult {
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "chunks",
             "shards_manager_request_from_network",
             "type" = <&'static str>::from(&request)
