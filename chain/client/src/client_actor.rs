@@ -2158,7 +2158,7 @@ impl ClientActor {
             StateSyncBlockDestination::StorageWithRefcount => {
                 self.client.chain.save_block(block);
                 let mut store_update = self.client.chain.mut_chain_store().store_update();
-                store_update.inc_block_refcount(&block_hash).unwrap();
+                store_update.inc_block_refcount(&block_hash);
                 store_update.commit();
             }
         }

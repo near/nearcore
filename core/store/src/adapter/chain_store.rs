@@ -165,12 +165,9 @@ impl ChainStoreAdapter {
         )
     }
 
-    /// Returns a number of references for Block with `block_hash`
-    pub fn get_block_refcount(&self, block_hash: &CryptoHash) -> Result<u64, Error> {
-        option_to_not_found(
-            self.store.get_ser(DBCol::BlockRefCount, block_hash.as_ref()),
-            format_args!("BLOCK REFCOUNT: {}", block_hash),
-        )
+    /// Returns a number of references for Block with `block_hash`, 0 if it has no row.
+    pub fn get_block_refcount(&self, block_hash: &CryptoHash) -> u64 {
+        self.store.get_ser(DBCol::BlockRefCount, block_hash.as_ref()).unwrap_or(0)
     }
 
     /// Does this full block exist?
