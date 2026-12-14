@@ -36,8 +36,11 @@ fn track_block_tracks_exactly_the_needed_items_once() {
     assert!(!manager.is_tracking(&receipt_id(block, 1, 1)));
     assert!(!manager.is_tracking(&receipt_id(block, 0, 0)));
     // The second call did not duplicate the height index entry.
-    let proofs =
-        manager.manager.items.ids_in(..).filter(|(_, id)| matches!(id, DataId::ReceiptProof(_)));
+    let proofs = manager
+        .manager
+        .items
+        .ids_in(..)
+        .filter(|(_, id)| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))));
     assert_eq!(proofs.count(), 1);
 }
 
@@ -52,7 +55,13 @@ fn track_block_skips_items_already_on_disk() {
     manager.track_block(&block);
 
     assert!(!manager.is_tracking(&receipt_id(block, 0, 1)));
-    assert!(!manager.manager.items.ids_in(..).any(|(_, id)| matches!(id, DataId::ReceiptProof(_))));
+    assert!(
+        !manager
+            .manager
+            .items
+            .ids_in(..)
+            .any(|(_, id)| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))))
+    );
 }
 
 #[test]
@@ -544,7 +553,7 @@ fn a_pull_asks_each_producer_for_the_part_its_push_carries() {
     let requests = by_producer(manager.on_block_processed(&blocks[1]));
 
     for producer in producers() {
-        let push = server.build_push(&producer, &id, &receipt_data(0, 1)).unwrap();
+        let push = server.build_push(&producer, coded(&id), &receipt_data(0, 1)).unwrap();
         assert_eq!(requests[&producer][&id], ordinals(&[push.part.part_ord]));
     }
 }

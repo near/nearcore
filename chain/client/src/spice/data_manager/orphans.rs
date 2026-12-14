@@ -1,7 +1,8 @@
 use super::received::ContractAccesses;
 use super::{
-    ContractAccessesOutcome, DATA_PARTS_RATIO, DataId, MAX_MERKLE_PROOF_ITEMS, ParkedMessage,
-    ParkedOutput, ParkedSenderFault, PartsOutcome, SenderFault, SpiceDataManager, witness,
+    CodedId, ContractAccessesOutcome, DATA_PARTS_RATIO, DataId, MAX_MERKLE_PROOF_ITEMS,
+    ParkedMessage, ParkedOutput, ParkedSenderFault, PartsOutcome, SenderFault, SpiceDataManager,
+    witness,
 };
 use crate::spice::data_distributor_wire::Authenticated;
 use crate::spice::produces_shard_in;
@@ -115,7 +116,7 @@ struct Charge {
 
 struct ParkedBlock {
     parked_at: BlockHeight,
-    items: HashMap<DataId, ParkedItem>,
+    items: HashMap<CodedId, ParkedItem>,
     /// Contract accesses for the block's chunks, each sender's first per shard.
     accesses: HashMap<(ShardId, AccountId), (Charge, Authenticated<ContractAccesses>)>,
 }
@@ -140,7 +141,7 @@ impl OrphanPool {
     /// `budget`.
     pub(super) fn park(
         &mut self,
-        id: DataId,
+        id: CodedId,
         mut parked: ParkedParts,
         budget: u64,
         node_final_height: BlockHeight,
@@ -210,14 +211,14 @@ impl OrphanPool {
     }
 
     /// The items of `block_hash` with parked messages.
-    pub(super) fn parked_ids(&self, block_hash: &CryptoHash) -> Vec<DataId> {
+    pub(super) fn parked_ids(&self, block_hash: &CryptoHash) -> Vec<CodedId> {
         self.blocks
             .get(block_hash)
             .map_or_else(Vec::new, |block| block.items.keys().cloned().collect())
     }
 
     /// Removes the messages parked for `id` and refunds their senders.
-    pub(super) fn take(&mut self, id: &DataId) -> Vec<ParkedParts> {
+    pub(super) fn take(&mut self, id: &CodedId) -> Vec<ParkedParts> {
         let block_hash = id.block_hash();
         let Some(block) = self.blocks.get_mut(block_hash) else {
             return Vec::new();
@@ -329,7 +330,7 @@ impl SpiceDataManager {
         let mut handed_over =
             ParkedOutput { decoded: Vec::new(), producer_accesses, sender_faults };
         for id in self.orphans.parked_ids(block.hash()) {
-            if self.items.contains(&id) {
+            if self.items.contains(&DataId::Coded(id.clone())) {
                 handed_over.extend(self.hand_over_parked(&id));
             } else if !self.may_still_be_tracked(&id)? {
                 self.orphans.take(&id);
@@ -343,10 +344,11 @@ impl SpiceDataManager {
 
     /// Feeds the parts parked for the tracked item `id` to it. Returns the data decoded, one entry
     /// per decoded commitment, and the faults of the parts' senders.
-    pub(super) fn hand_over_parked(&mut self, id: &DataId) -> ParkedOutput {
+    pub(super) fn hand_over_parked(&mut self, id: &CodedId) -> ParkedOutput {
         let mut handed_over = ParkedOutput::default();
         for ParkedParts { sender, commitment, parts, .. } in self.orphans.take(id) {
-            let item = self.items.get(id).expect("parked parts are handed only to a tracked item");
+            let item =
+                self.items.coded(id).expect("parked parts are handed only to a tracked item");
             let producer_index = item.producer_index(&sender).ok_or(SenderFault::NotAProducer);
             let result =
                 producer_index.and_then(|index| self.add_parts(id, index, &commitment, parts));
@@ -435,7 +437,7 @@ impl SpiceDataManager {
     /// processed block while this node may still track the item.
     pub(super) fn handle_untracked_item(
         &mut self,
-        id: DataId,
+        id: CodedId,
         sender: AccountId,
         commitment: SpiceDataCommitment,
         parts: Vec<SpiceDataPart>,
@@ -451,7 +453,10 @@ impl SpiceDataManager {
             }
         }
         let header = self.chain_store.get_block_header_if_exists(id.block_hash());
-        if header.as_ref().is_some_and(|header| self.heights.expired(&id, header.height())) {
+        if header
+            .as_ref()
+            .is_some_and(|header| self.heights.expired(&DataId::Coded(id.clone()), header.height()))
+        {
             return Ok(PartsOutcome::NotWanted);
         }
         let block_epochs = match &header {

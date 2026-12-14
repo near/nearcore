@@ -466,6 +466,95 @@ fn refused_ecc_retains_compilation_admission() {
     assert_eq!(f.compilation_status(&other), None);
 }
 
+/// A receipt that an ECC creates is sent out, not run, while the chunk's ECCs run, so it admits
+/// no code then: the ECCs after it get the same compilation budget as in the producer's dry runs,
+/// which never run receipts.
+#[test]
+fn ecc_receipt_does_not_use_compilation_budget_of_later_eccs() {
+    let mut f = setup();
+    let calling_carol = ecc_contract(&ecc_body_calling_carol("who"));
+    let later = ecc_contract("nop");
+    let carol = wat_contract(r#"(module (func (export "who")) (func (export "unused")))"#);
+    f.install_cold(&[
+        f.receipt(0, vec![deploy(&calling_carol)]),
+        f.receipt(1, vec![deploy(&later)]),
+        f.receipt(2, vec![deploy(&carol)]),
+    ]);
+    // Room for the two ECCs' code, but not for carol's as well.
+    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk =
+        (calling_carol.len() + later.len()) as u64;
+    let result = f.apply_with_eccs(
+        &[],
+        vec![
+            EccTransaction::new(alice_account(), vec![0]),
+            EccTransaction::new(bob_account(), vec![1]),
+        ],
+    );
+    assert_eq!(result.outcomes.len(), 2);
+    assert_matches!(result.outcomes[0].outcome.status, ExecutionStatus::SuccessReceiptId(_));
+    assert_matches!(result.outcomes[1].outcome.status, ExecutionStatus::SuccessValue(_));
+    assert_eq!(result.cold_contract_bytes, (calling_carol.len() + later.len()) as u64);
+    assert!(
+        result.outgoing_receipts.iter().any(|receipt| receipt.receiver_id() == &carol_account()),
+        "the receipt to carol is sent out: {:?}",
+        result.outgoing_receipts
+    );
+    f.assert_cached(&calling_carol);
+    f.assert_cached(&later);
+    assert_eq!(f.compilation_status(&carol), None);
+}
+
+/// The lookup of an ECC's compilation status comes before the call's recording budget is set,
+/// so it is not counted against the budget, which a state init may have left almost none of.
+/// Counted, it would fail as a storage error that stops the chunk, rather than refuse the call.
+#[test]
+fn ecc_compilation_status_lookup_is_outside_the_recording_budget() {
+    let mut f = setup();
+    // Another code's status in the state, so the lookup reads trie nodes that nothing in the
+    // chunk recorded before it.
+    let other = budget_contracts()[0].clone();
+    f.apply(&[f.receipt(0, vec![deploy(&other)])]);
+    f.assert_cached(&other);
+    let code = ecc_contract("nop");
+    f.install_cold(&[f.receipt(1, vec![deploy(&code)])]);
+    // With no budget at all, only the lookup could go past it: a run of `nop` reads nothing.
+    Arc::make_mut(&mut f.state.config).external_calls_config.max_call_recorded_size = 0;
+
+    let eccs = vec![EccTransaction::new(bob_account(), vec![0])];
+    let pre_root = f.root;
+    let pre_congestion = f.state.congestion_info.clone();
+    let result = f.apply_with_eccs(&[], eccs.clone());
+    assert_eq!(result.outcomes.len(), 1);
+    assert_matches!(result.outcomes[0].outcome.status, ExecutionStatus::SuccessValue(_));
+    assert_eq!(result.cold_contract_bytes, code.len() as u64);
+
+    // The lookup is in the storage proof, so validators replay the chunk from it alone.
+    f.state.apply_reason = ApplyChunkReason::ValidateChunkStateWitness;
+    f.state.trie_access_tracker_state = Default::default();
+    let next_congestion = replace(&mut f.state.congestion_info, pre_congestion);
+    let replay = f
+        .runtime
+        .apply(
+            Trie::from_recorded_storage(result.proof.clone().unwrap(), pre_root)
+                .recording_reads_new_recorder(),
+            &None,
+            &f.state,
+            &[],
+            SignedValidPeriodTransactions::new(
+                eccs.into_iter().map(TransactionEnvelope::from).collect(),
+                vec![true],
+            ),
+            &f.epochs,
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(replay.state_root, result.state_root);
+    assert_eq!(replay.outcomes, result.outcomes);
+    f.state.apply_reason = ApplyChunkReason::UpdateTrackedShard;
+    f.state.congestion_info = next_congestion;
+    f.assert_cached(&code);
+}
+
 #[test]
 fn ecc_compilation_budget_is_protocol_gated() {
     let mut f = setup();
@@ -689,6 +778,54 @@ fn delayed_head_can_overrun_once_even_after_ecc_hits_the_limit() {
     assert_eq!(done.delayed_receipts_count, 1);
     assert_eq!(done.outcomes[0].id, *head.receipt_id());
     assert_eq!(f.apply(&[]).outcomes[0].id, *tail.receipt_id());
+}
+
+/// An ECC whose code does not fit the budget is skipped, but doesn't stop the chunk's receipts:
+/// they run as long as their code is compiled or fits what is left. The first receipt that does
+/// not fit still stops the ones after it.
+#[test]
+fn skipped_ecc_does_not_stop_receipts() {
+    let mut f = setup();
+    let ecc_code = ecc_contract("nop");
+    let [warm, cold, _] = budget_contracts();
+    f.apply(&[f.receipt(0, vec![deploy(&warm)])]);
+    f.assert_cached(&warm);
+    f.install_cold(&[f.receipt(1, vec![deploy(&ecc_code)]), f.receipt(2, vec![deploy(&cold)])]);
+    // Room for carol's code, but not for bob's.
+    assert!(cold.len() < ecc_code.len());
+    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk = cold.len() as u64;
+
+    let ecc = EccTransaction::new(bob_account(), vec![0]);
+    let fee = ecc_cost(&f.state.config, &ecc, f.state.gas_price).unwrap();
+    let warm_call = f.receipt(0, vec![call("main")]);
+    let cold_call = f.receipt(2, vec![call("main")]);
+    let too_big = f.receipt(1, vec![call("cb")]);
+    let after_too_big = f.receipt(0, vec![call("main")]);
+    let result = f.apply_with_eccs(
+        &[warm_call.clone(), cold_call.clone(), too_big.clone(), after_too_big.clone()],
+        vec![ecc],
+    );
+
+    // The skipped ECC gets no outcome and counts only its fee compute.
+    assert_eq!(result.metrics.unwrap().tx_gas_and_compute(), (0, fee.compute_burnt));
+    let ran = result.outcomes.iter().map(|outcome| outcome.id).collect_vec();
+    assert_eq!(ran, vec![*warm_call.receipt_id(), *cold_call.receipt_id()]);
+    for outcome in &result.outcomes {
+        assert_matches!(outcome.outcome.status, ExecutionStatus::SuccessValue(_));
+    }
+    assert_eq!(result.cold_contract_bytes, cold.len() as u64);
+    f.assert_cached(&cold);
+    assert_eq!(f.compilation_status(&ecc_code), None);
+    // Bob's code does not fit, so his receipt waits, and the one after it waits too.
+    assert_eq!(result.delayed_receipts_count, 2);
+
+    // With room for bob's code, both run, in order.
+    Arc::make_mut(&mut f.state.config).max_cold_contract_bytes_per_chunk = ecc_code.len() as u64;
+    let retry = f.apply(&[]);
+    let ran = retry.outcomes.iter().map(|outcome| outcome.id).collect_vec();
+    assert_eq!(ran, vec![*too_big.receipt_id(), *after_too_big.receipt_id()]);
+    assert_eq!(retry.delayed_receipts_count, 0);
+    f.assert_cached(&ecc_code);
 }
 
 #[test]

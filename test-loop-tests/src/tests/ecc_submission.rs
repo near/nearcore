@@ -70,7 +70,7 @@ const ECC_CONTRACT_LOG: &str = "checked";
 
 /// A contract whose ECC method logs `ECC_CONTRACT_LOG`, returns the payload, and refuses a call
 /// whose payload starts with `REFUSED_TAG`.
-fn ecc_contract() -> Vec<u8> {
+pub(crate) fn ecc_contract() -> Vec<u8> {
     let log_len = ECC_CONTRACT_LOG.len();
     near_test_contracts::wat_contract(&format!(
         r#"(module
@@ -96,7 +96,7 @@ fn ecc_contract() -> Vec<u8> {
 /// an ECC against the wall clock, and it drops an ECC that is late with all the time ECCs get, so
 /// on a slow machine, or at the first run of a contract that compiles it, the default 100 ms could
 /// lose an ECC that the test waits for.
-fn give_eccs_time(client_config: &mut ClientConfig) {
+pub(crate) fn give_eccs_time(client_config: &mut ClientConfig) {
     client_config.produce_chunk_add_transactions_time_limit = MutableConfigValue::new(
         Some(Duration::seconds(10)),
         "produce_chunk_add_transactions_time_limit",

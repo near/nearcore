@@ -185,7 +185,7 @@ pub(crate) fn action_function_call(
     apply_recorded_storage_garbage(function_call, runtime_ext.trie_update);
 
     let outcome = match preparation {
-        ContractPreparation::Ready { contract: code_ext, gas_counter } => {
+        ContractPreparation::Ready { contract: code_ext, gas_counter, .. } => {
             let contract_id = code_ext.identifier.clone();
             record_contract_call(runtime_ext.trie_update, &contract_id, &apply_state.apply_reason)?;
             if ProtocolFeature::ContractCompilationStatus

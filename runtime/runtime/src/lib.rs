@@ -3520,6 +3520,11 @@ fn record_transaction_receipt(
 
 /// Sends out the receipts of an accepted external call, which carry their ids already, through
 /// `receipt_sink`, as a receipt's run does, none local, and commits what sending them wrote.
+///
+/// None of them runs while the chunk's external calls run, so none admits code to the chunk's
+/// compilation budget before a later call. The chunk producer's dry runs rely on this: they run
+/// no receipts, and must leave the calls after them the same budget as apply does. Running these
+/// receipts in this chunk, for example as local receipts, would break that.
 fn send_ecc_receipts(
     processing_state: &mut ApplyProcessingReceiptState,
     receipt_sink: &mut ReceiptSink,

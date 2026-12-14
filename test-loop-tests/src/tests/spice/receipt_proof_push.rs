@@ -3,7 +3,7 @@ use crate::setup::network_rules::NetworkRequestsMatcher;
 use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
-use near_primitives::spice::partial_data::SpiceDataIdentifier;
+use near_primitives::spice::partial_data::{SpiceCodedDataIdentifier, SpiceDataContent};
 use near_primitives::types::{AccountId, EpochId, ShardId};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -39,8 +39,15 @@ fn test_spice_receipt_proof_push_goes_to_the_next_blocks_destination_producers()
                 let NetworkRequests::SpicePartialData { partial_data, recipients } = request else {
                     return;
                 };
-                let SpiceDataIdentifier::ReceiptProof { block_hash, from_shard_id, to_shard_id } =
-                    partial_data.id()
+                let SpiceDataContent::Coded {
+                    id:
+                        SpiceCodedDataIdentifier::ReceiptProof {
+                            block_hash,
+                            from_shard_id,
+                            to_shard_id,
+                        },
+                    ..
+                } = partial_data.content()
                 else {
                     return;
                 };
