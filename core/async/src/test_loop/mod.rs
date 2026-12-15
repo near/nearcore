@@ -391,12 +391,12 @@ impl TestLoopV2 {
         assert_eq!(self.current_time, event.due);
 
         if !event_ignored {
+            let callback = event.event.callback;
+            callback(&mut self.data);
+
             if let Some(callback) = &mut self.every_event_callback {
                 callback(&self.data);
             }
-
-            let callback = event.event.callback;
-            callback(&mut self.data);
         }
 
         // Push any new events into the queue. Do this before emitting the end log line,

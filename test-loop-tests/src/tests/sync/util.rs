@@ -138,9 +138,10 @@ pub fn run_until_synced(
     let source_handle = node_datas[source_node_idx].client_sender.actor_handle();
     test_loop.run_until(
         |data| {
-            let syncing_h = data.get(&syncing_handle).client.chain.head().unwrap().height;
+            let syncing_client = &data.get(&syncing_handle).client;
+            let syncing_h = syncing_client.chain.head().unwrap().height;
             let source_h = data.get(&source_handle).client.chain.head().unwrap().height;
-            syncing_h == source_h
+            syncing_h == source_h && !syncing_client.sync_handler.sync_status.is_syncing()
         },
         Duration::seconds(30),
     );
