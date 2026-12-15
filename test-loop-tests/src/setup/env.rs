@@ -115,7 +115,14 @@ impl TestLoopEnv {
             None => (None, None),
         };
         let cloud_storage = self.get_cloud_storage(node_data);
-        let storage = TestNodeStorage { hot_store, split_store, cold_db, cloud_storage };
+        let state_snapshot_handle = node_data.state_snapshot_handle.clone();
+        let storage = TestNodeStorage {
+            hot_store,
+            split_store,
+            cold_db,
+            cloud_storage,
+            state_snapshot_handle,
+        };
 
         NodeSetupState {
             account_id,

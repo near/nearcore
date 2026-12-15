@@ -19,15 +19,70 @@ use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives_core::hash::CryptoHash;
 use near_primitives_core::types::AccountId;
 use near_store::archive::cold_storage::{
-    test_copy_all_data_to_cold, test_get_store_reads, update_cold_db, update_cold_head,
+    test_copy_all_data_to_cold, update_cold_db, update_cold_head,
 };
 use near_store::db::metadata::{DB_VERSION, DbKind};
+use near_store::db::{DBIterator, DBSlice, DBTransaction, Database, StoreStatistics};
 use near_store::test_utils::create_test_node_storage_with_cold;
 use near_store::{COLD_HEAD_KEY, DBCol, HEAD_KEY, Store, set_genesis_height};
 use nearcore::NearConfig;
 use std::collections::HashSet;
 use std::str::FromStr;
+use std::sync::Arc;
 use strum::IntoEnumIterator;
+
+/// Hot database for `update_cold_db` that panics on any State read. Cold storage must
+/// copy State from TrieChanges, not read it from the hot State column.
+struct NoStateReadsDB {
+    hot_store: Store,
+}
+
+fn assert_not_state(col: DBCol) {
+    assert_ne!(col, DBCol::State, "update_cold_db must not read State from the hot db");
+}
+
+impl Database for NoStateReadsDB {
+    fn get_raw_bytes(&self, col: DBCol, key: &[u8]) -> Option<DBSlice<'_>> {
+        assert_not_state(col);
+        self.hot_store.database().get_raw_bytes(col, key)
+    }
+    fn iter<'a>(&'a self, col: DBCol) -> DBIterator<'a> {
+        assert_not_state(col);
+        self.hot_store.database().iter(col)
+    }
+    fn iter_prefix<'a>(&'a self, col: DBCol, key_prefix: &'a [u8]) -> DBIterator<'a> {
+        assert_not_state(col);
+        self.hot_store.database().iter_prefix(col, key_prefix)
+    }
+    fn iter_range<'a>(
+        &'a self,
+        col: DBCol,
+        lower_bound: Option<&[u8]>,
+        upper_bound: Option<&[u8]>,
+    ) -> DBIterator<'a> {
+        assert_not_state(col);
+        self.hot_store.database().iter_range(col, lower_bound, upper_bound)
+    }
+    fn iter_raw_bytes<'a>(&'a self, col: DBCol) -> DBIterator<'a> {
+        assert_not_state(col);
+        self.hot_store.database().iter_raw_bytes(col)
+    }
+    fn write(&self, _batch: DBTransaction) {
+        unreachable!("update_cold_db must not write to the hot db");
+    }
+    fn flush(&self) {}
+    fn compact(&self) {}
+    fn get_store_statistics(&self) -> Option<StoreStatistics> {
+        None
+    }
+    fn create_checkpoint(
+        &self,
+        _path: &std::path::Path,
+        _columns_to_keep: Option<&[DBCol]>,
+    ) -> anyhow::Result<()> {
+        unreachable!("update_cold_db must not checkpoint the hot db");
+    }
+}
 
 fn check_key(first_store: &Store, second_store: &Store, col: DBCol, key: &[u8]) {
     let pretty_key = near_fmt::StorageKey(key);
@@ -136,8 +191,6 @@ fn test_storage_after_commit_of_cold_update() {
 
     test_copy_all_data_to_cold(&cold_db, &env.clients[0].runtime_adapter.store());
 
-    let state_reads = test_get_store_reads(DBCol::State);
-
     let mut last_hash = *env.clients[0].chain.genesis().hash();
     for height in 1..max_height {
         let signer = InMemorySigner::test_signer(&test0());
@@ -187,6 +240,9 @@ fn test_storage_after_commit_of_cold_update() {
 
         let client = &env.clients[0];
         let client_store = client.runtime_adapter.store();
+        // assert that we don't read State from db, but from TrieChanges
+        let hot_store_without_state_reads =
+            Store::new(Arc::new(NoStateReadsDB { hot_store: client_store.clone() }));
         let epoch_id = client.epoch_manager.get_epoch_id(block.hash()).unwrap();
         let shard_layout = client.epoch_manager.get_shard_layout(&epoch_id).unwrap();
         let shard_uids = shard_layout.shard_uids().collect();
@@ -195,7 +251,7 @@ fn test_storage_after_commit_of_cold_update() {
             client.epoch_manager.is_resharding_boundary(prev_hash).unwrap().then_some(prev_hash);
         update_cold_db(
             cold_db,
-            &client_store,
+            &hot_store_without_state_reads,
             &shard_layout,
             &shard_uids,
             &height,
@@ -206,9 +262,6 @@ fn test_storage_after_commit_of_cold_update() {
 
         last_hash = *block.hash();
     }
-
-    // assert that we don't read State from db, but from TrieChanges
-    assert_eq!(state_reads, test_get_store_reads(DBCol::State));
 
     // We still need to filter out one chunk
     let mut no_check_rules: Vec<Box<dyn Fn(DBCol, &Box<[u8]>, &Box<[u8]>) -> bool>> = vec![];

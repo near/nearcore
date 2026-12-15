@@ -121,11 +121,10 @@ fn verify_make_snapshot(
     block: &Block,
 ) -> Result<(), anyhow::Error> {
     state_snapshot_test_env.shard_tries.delete_state_snapshot();
-    state_snapshot_test_env.shard_tries.create_state_snapshot(
-        block_hash,
-        &[(0, ShardUId::single_shard())],
-        block,
-    )?;
+    let included_shard_uids = state_snapshot_test_env
+        .shard_tries
+        .create_state_snapshot(block_hash, &[(0, ShardUId::single_shard())], block)?
+        .unwrap();
     // check that make_state_snapshot does not panic or err out
     // assert!(res.is_ok());
     let snapshot_path = ShardTries::get_state_snapshot_base_dir(
@@ -136,6 +135,9 @@ fn verify_make_snapshot(
     state_snapshot_test_env
         .shard_tries
         .maybe_open_state_snapshot(|_| Ok(vec![(0, ShardUId::single_shard())]))?;
+    // check that the reopened snapshot lists the same shards as the one just made
+    let reopened = state_snapshot_test_env.shard_tries.state_snapshot_hash_and_shards();
+    anyhow::ensure!(reopened == Some((block_hash, included_shard_uids)), "{reopened:?}");
     // check that the entry of STATE_SNAPSHOT_KEY is the latest block hash
     let db_state_snapshot_hash =
         state_snapshot_test_env.shard_tries.store().get_state_snapshot_hash()?;

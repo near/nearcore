@@ -1,4 +1,3 @@
-use crate::ChainStoreAccess;
 use crate::chain::Chain;
 use crate::garbage_collection::GCMode;
 use crate::test_utils::{
@@ -6,12 +5,14 @@ use crate::test_utils::{
     get_chain_with_num_shards,
 };
 use crate::types::Tip;
+use crate::{ChainStoreAccess, ChainStoreUpdate};
 use itertools::Itertools;
 use near_async::time::Clock;
 use near_chain_configs::{DEFAULT_GC_NUM_EPOCHS_TO_KEEP, GCConfig};
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::epoch_sync::update_epoch_sync_proof;
 use near_primitives::block::Block;
+use near_primitives::block_header::BlockHeader;
 use near_primitives::epoch_block_info::BlockInfo;
 use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::PartialMerkleTree;
@@ -21,13 +22,25 @@ use near_primitives::types::{BlockHeight, ShardId, StateRoot};
 use near_primitives::utils::{get_block_shard_id, index_to_bytes};
 use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::version::PROTOCOL_VERSION;
-use near_store::adapter::StoreAdapter;
+use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::test_utils::gen_changes;
 use near_store::trie::AccessOptions;
 use near_store::{DBCol, ShardTries, Trie, WrappedTrieChanges};
 use rand::Rng;
 use std::collections::HashSet;
 use std::sync::Arc;
+
+/// Saves the block of `header` as the head. Nothing executes the blocks of these tests, so for a
+/// spice block it also moves the final execution head, which GC does not pass.
+fn save_executed_head(store_update: &mut ChainStoreUpdate, header: &BlockHeader) {
+    let tip = Tip::from_header(header);
+    store_update.save_head(&tip).unwrap();
+    if header.is_spice() {
+        let mut spice_update = store_update.store().store_update();
+        spice_update.chain_store_update().set_spice_final_execution_head(&tip);
+        store_update.merge(spice_update);
+    }
+}
 
 // Build a chain of num_blocks on top of prev_block
 fn do_fork(
@@ -39,7 +52,6 @@ fn do_fork(
     states: &mut Vec<(Arc<Block>, Vec<StateRoot>, Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>>)>,
     max_changes: usize,
     verbose: bool,
-    final_block_height: Option<u64>,
 ) {
     if verbose {
         println!(
@@ -90,19 +102,19 @@ fn do_fork(
 
         let head = chain.head().unwrap();
         let epoch_manager = chain.epoch_manager.clone();
+        let final_height =
+            chain.chain_store().get_block_height(block.header().last_final_block()).unwrap();
         let mut store_update = chain.mut_chain_store().store_update();
         if i == 0 {
             store_update.save_block_merkle_tree(*prev_block.hash(), PartialMerkleTree::default());
         }
         store_update.save_block(block.clone());
-        store_update.inc_block_refcount(block.header().prev_hash()).unwrap();
+        store_update.inc_block_refcount(block.header().prev_hash());
         store_update.save_block_header(block.header().clone()).unwrap();
         let tip = Tip::from_header(block.header());
         if head.height < tip.height {
-            store_update.save_head(&tip).unwrap();
+            save_executed_head(&mut store_update, block.header());
         }
-        let final_height =
-            final_block_height.unwrap_or_else(|| block.header().height().saturating_sub(2));
         let epoch_manager_update = epoch_manager
             .record_block_info(
                 BlockInfo::from_header(block.header(), final_height, PROTOCOL_VERSION),
@@ -172,7 +184,6 @@ fn gc_fork_common(simple_chains: Vec<SimpleChain>, max_changes: usize) {
         vec![Vec::new(); num_shards as usize],
     ));
 
-    let mut final_height = None;
     for simple_chain in &simple_chains {
         let (source_block1, state_root1, _) = states1[simple_chain.from as usize].clone();
         do_fork(
@@ -184,11 +195,7 @@ fn gc_fork_common(simple_chains: Vec<SimpleChain>, max_changes: usize) {
             &mut states1,
             max_changes,
             verbose,
-            final_height,
         );
-        if final_height.is_none() {
-            final_height = states1.last().unwrap().0.header().height().checked_sub(2);
-        }
     }
 
     // GC execution
@@ -607,7 +614,7 @@ fn test_fork_far_away_from_epoch_end() {
         vec![Vec::new(); num_shards as usize],
     )];
 
-    for (simple_chain, final_height) in simple_chains.iter().zip([None, Some(3), None]) {
+    for simple_chain in &simple_chains {
         let (source_block, state_root, _) = states[simple_chain.from as usize].clone();
         do_fork(
             source_block,
@@ -618,7 +625,6 @@ fn test_fork_far_away_from_epoch_end() {
             &mut states,
             max_changes,
             verbose,
-            final_height,
         );
     }
 
@@ -657,17 +663,7 @@ fn test_fork_far_away_from_epoch_end() {
     // Now let's add one more block - and now the fork (and the rest) should be successfully removed.
     {
         let (source_block, state_root, _) = states.last().unwrap().clone();
-        do_fork(
-            source_block,
-            state_root,
-            tries,
-            &mut chain,
-            1,
-            &mut states,
-            max_changes,
-            verbose,
-            None,
-        );
+        do_fork(source_block, state_root, tries, &mut chain, 1, &mut states, max_changes, verbose);
     }
     chain
         .clear_data(&GCConfig { gc_blocks_limit: 100, ..GCConfig::default() })
@@ -750,21 +746,18 @@ fn add_block(
     };
     blocks.push(block.clone());
     store_update.save_block(block.clone());
-    store_update.inc_block_refcount(block.header().prev_hash()).unwrap();
+    store_update.inc_block_refcount(block.header().prev_hash());
     store_update.save_block_header(block.header().clone()).unwrap();
-    store_update.save_head(&Tip::from_header(block.header())).unwrap();
+    save_executed_head(&mut store_update, block.header());
     store_update
         .chain_store_cache_update
         .height_to_hashes
         .insert(height, Some(*block.header().hash()));
     store_update.save_next_block_hash(prev_block.hash(), *block.hash());
+    let final_height = store_update.get_block_height(block.header().last_final_block()).unwrap();
     let epoch_manager_update = epoch_manager
         .record_block_info(
-            BlockInfo::from_header(
-                block.header(),
-                block.header().height().saturating_sub(2),
-                PROTOCOL_VERSION,
-            ),
+            BlockInfo::from_header(block.header(), final_height, PROTOCOL_VERSION),
             *block.header().random_value(),
         )
         .unwrap();

@@ -332,7 +332,9 @@ pub struct Config {
     #[serde(with = "near_async::time::serde_duration_as_std")]
     #[serde(alias = "view_client_throttle_period")]
     pub state_request_throttle_period: Duration,
-    /// Maximum number of state requests served per throttle period
+    /// Maximum number of state requests admitted per throttle period, per state request server
+    /// thread. All the threads share one window, which admits this value times
+    /// `state_request_server_threads` requests.
     #[serde(alias = "view_client_num_state_requests_per_throttle_period")]
     pub state_requests_per_throttle_period: usize,
     /// Number of threads for StateRequestActor pool.
@@ -479,9 +481,8 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Tests use the `adv_*` RPC methods, so `test_features` builds accept them by default.
 fn default_adversarial_mode() -> AdversarialMode {
-    if cfg!(feature = "test_features") { AdversarialMode::Rpc } else { AdversarialMode::None }
+    AdversarialMode::None
 }
 
 fn is_default_adversarial_mode(mode: &AdversarialMode) -> bool {
@@ -1884,9 +1885,6 @@ pub fn load_test_config(seed: &str, addr: tcp::ListenerAddr, genesis: Genesis) -
     };
     set_local_tier1_proxy(&mut config, *addr, signer.public_key());
     config.network.tier1.connect_interval = Duration::seconds(1);
-    // In-process test nodes do not use the `adv_*` RPC methods, so they start without
-    // `ADVERSARY_CONSENT`.
-    config.adversarial_mode = AdversarialMode::None;
     NearConfig::new(
         config,
         genesis,
@@ -1930,15 +1928,8 @@ mod tests {
 
     #[test]
     fn test_adversarial_mode_config() {
-        let expected_default = if cfg!(feature = "test_features") {
-            AdversarialMode::Rpc
-        } else {
-            AdversarialMode::None
-        };
         let config: Config = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(config.adversarial_mode, expected_default);
-        // The default is not written, so config.json from a `test_features` build does not turn
-        // on adversarial behavior in a release build.
+        assert_eq!(config.adversarial_mode, AdversarialMode::None);
         let value = serde_json::to_value(&config).unwrap();
         assert!(value.get("adversarial_mode").is_none());
 
@@ -1947,7 +1938,7 @@ mod tests {
                 serde_json::from_value(json!({ "adversarial_mode": mode })).unwrap();
             assert_eq!(config.adversarial_mode, mode);
             let value = serde_json::to_value(&config).unwrap();
-            assert_eq!(value.get("adversarial_mode").is_some(), mode != expected_default);
+            assert_eq!(value.get("adversarial_mode").is_some(), mode != AdversarialMode::None);
         }
     }
 

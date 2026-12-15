@@ -14,7 +14,8 @@
 //!   a full GC pass: `tail == gc_stop - 1`.
 //! - `head - gc_stop` varies from `(gc-1)*EPOCH_LENGTH` to `gc*EPOCH_LENGTH - 1` depending
 //!   on where head sits within the current epoch. gc_stop is an epoch boundary, not a fixed
-//!   offset from head.
+//!   offset from head. With spice, GC counts from the final execution head (`gc_head`), which
+//!   trails the head by a few blocks.
 //!
 //! Covers the regression from #2980 where state sync cleared block infos needed
 //! for `gc_stop_height` computation.
@@ -41,33 +42,34 @@ const GC_EPOCHS: u64 = 3;
 /// Asserts:
 /// - `tail == gc_stop - 1`: GC clears blocks in `(tail, gc_stop)` exclusive, so after
 ///   a full pass the tail sits one below gc_stop.
-/// - `head - gc_stop` is in `[(gc-1)*EPOCH_LENGTH, gc*EPOCH_LENGTH - 1]`: gc_stop is an
-///   epoch boundary, so the exact offset depends on where head sits in the current epoch.
+/// - `gc_head - gc_stop` is in `[(gc-1)*EPOCH_LENGTH, gc*EPOCH_LENGTH - 1]`: gc_stop is an
+///   epoch boundary, so the exact offset depends on where gc_head sits in the current epoch.
 /// - Blocks in `(genesis_height + 1, tail)` are not accessible (GC'd or never downloaded).
 ///   Genesis block itself may be retained by the store even after GC if we did epoch sync.
 /// - Blocks from tail to head are accessible.
 fn assert_gc_boundaries(env: &TestLoopEnv, node_idx: usize) {
     let client = env.node(node_idx).client();
     let head = client.chain.head().unwrap();
+    let gc_head = client.chain.chain_store().gc_head().unwrap();
     let genesis_height = client.chain.genesis().height();
     let tail = client.chain.tail();
-    let gc_stop = client.runtime_adapter.get_gc_stop_height(&head.last_block_hash);
+    let gc_stop = client.runtime_adapter.get_gc_stop_height(&gc_head.last_block_hash);
 
     assert_eq!(
         tail,
         gc_stop - 1,
-        "tail should be gc_stop - 1: tail={tail}, gc_stop={gc_stop}, head={}",
-        head.height
+        "tail should be gc_stop - 1: tail={tail}, gc_stop={gc_stop}, gc_head={}",
+        gc_head.height
     );
 
-    let diff = head.height - gc_stop;
+    let diff = gc_head.height - gc_stop;
     let min_diff = (GC_EPOCHS - 1) * EPOCH_LENGTH;
     let max_diff = GC_EPOCHS * EPOCH_LENGTH - 1;
     assert!(
         diff >= min_diff && diff <= max_diff,
-        "head - gc_stop = {diff}, expected in [{min_diff}, {max_diff}] \
-         (head={}, gc_stop={gc_stop})",
-        head.height
+        "gc_head - gc_stop = {diff}, expected in [{min_diff}, {max_diff}] \
+         (gc_head={}, gc_stop={gc_stop})",
+        gc_head.height
     );
 
     // Blocks between genesis + 1 and tail should be GC'd or never downloaded.

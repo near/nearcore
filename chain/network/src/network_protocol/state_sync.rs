@@ -1,9 +1,9 @@
-use super::MAX_SHARDS_PER_SNAPSHOT_HOST_INFO;
 use crate::network_protocol::Arc;
 use near_crypto::SecretKey;
 use near_crypto::Signature;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::state_part::StatePartIndex;
 use near_primitives::types::EpochHeight;
 use near_primitives::types::ShardId;
@@ -25,6 +25,7 @@ use std::net::SocketAddr;
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 #[borsh(use_discriminant = true)]
@@ -44,6 +45,7 @@ pub enum SnapshotHostInfo {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct SnapshotHostInfoV1 {
@@ -69,6 +71,7 @@ pub struct SnapshotHostInfoV1 {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct SnapshotHostInfoV2 {
@@ -142,7 +145,6 @@ impl SnapshotHostInfo {
         addr: SocketAddr,
         secret_key: &SecretKey,
     ) -> Self {
-        #[cfg(not(test))]
         assert_eq!(&secret_key.public_key(), peer_id.public_key());
         let hash = SnapshotHostInfoV2::build_hash(&sync_hash, &epoch_height, &shards, &addr);
         let legacy_hash = SnapshotHostInfoV1::build_hash(&sync_hash, &epoch_height, &shards);
@@ -155,6 +157,16 @@ impl SnapshotHostInfo {
             signature: secret_key.sign(hash.as_ref()),
             legacy_signature: Some(secret_key.sign(legacy_hash.as_ref())),
         })
+    }
+
+    /// Replaces the peer id but keeps the signature, which then no longer verifies.
+    #[cfg(test)]
+    pub(crate) fn with_peer_id_unchecked(mut self, peer_id: PeerId) -> Self {
+        match &mut self {
+            Self::V1(info) => info.peer_id = peer_id,
+            Self::V2(info) => info.peer_id = peer_id,
+        }
+        self
     }
 
     pub fn peer_id(&self) -> &PeerId {
@@ -216,7 +228,7 @@ impl SnapshotHostInfo {
         // Number of shards must be limited, otherwise it'd be possible to create malicious
         // messages with millions of shard ids.
         let num_shards = self.shards().len();
-        if num_shards > MAX_SHARDS_PER_SNAPSHOT_HOST_INFO {
+        if num_shards > MAX_SUPPORTED_SHARDS {
             return Err(SnapshotHostInfoVerificationError::TooManyShards(num_shards));
         }
 
@@ -244,6 +256,7 @@ impl SnapshotHostInfo {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct SyncSnapshotHosts {
@@ -256,7 +269,7 @@ pub enum SnapshotHostInfoVerificationError {
     InvalidSignature,
     #[error(
         "SnapshotHostInfo contains more shards than allowed: \
-         {0} > {MAX_SHARDS_PER_SNAPSHOT_HOST_INFO} (MAX_SHARDS_PER_SNAPSHOT_HOST_INFO)"
+         {0} > {MAX_SUPPORTED_SHARDS} (MAX_SUPPORTED_SHARDS)"
     )]
     TooManyShards(usize),
 }
@@ -271,6 +284,7 @@ pub enum SnapshotHostInfoVerificationError {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct StateHeaderRequest {
@@ -292,6 +306,7 @@ pub struct StateHeaderRequest {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct StatePartRequest {

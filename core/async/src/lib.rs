@@ -56,18 +56,15 @@ pub struct ActorSystem {
 
 impl ActorSystem {
     pub fn new() -> Self {
-        let mut systems = ACTOR_SYSTEMS.lock();
         let (multithread_cancellation_sender, multithread_cancellation_receiver) =
             crossbeam_channel::bounded(0);
-        let ret = Self {
+        Self {
             tokio_cancellation_signal: CancellationToken::new(),
             multithread_cancellation_signal: Arc::new(Mutex::new(Some(
                 multithread_cancellation_sender,
             ))),
             multithread_cancellation_receiver,
-        };
-        systems.push(ret.clone());
-        ret
+        }
     }
 
     pub fn stop(&self) {
@@ -185,24 +182,5 @@ impl FutureSpawner for OwnedFutureSpawner {
 impl Drop for OwnedFutureSpawner {
     fn drop(&mut self) {
         self.handle.stop();
-    }
-}
-
-/// Used to determine whether shutdown_all_actors is being used properly. If there are multiple
-/// ActorSystems, shutdown_all_actors shall not be used, but instead the test needs to manage
-/// the shutdown of each ActorSystem individually.
-static ACTOR_SYSTEMS: Mutex<Vec<ActorSystem>> = Mutex::new(Vec::new());
-
-/// Shutdown all actors, assuming at most one ActorSystem.
-/// TODO(#14005): Ideally, shutting down actors should not be done by calling a global function.
-pub fn shutdown_all_actors() {
-    {
-        let systems = ACTOR_SYSTEMS.lock();
-        if systems.len() > 1 {
-            panic!("shutdown_all_actors should not be used when there are multiple ActorSystems");
-        }
-        if let Some(system) = systems.first() {
-            system.stop();
-        }
     }
 }

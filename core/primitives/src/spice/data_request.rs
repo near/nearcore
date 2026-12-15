@@ -1,3 +1,4 @@
+use crate::borsh_bounded;
 use crate::spice::partial_data::SpiceDataIdentifier;
 use crate::types::StaticSignatureDifferentiator;
 use crate::validator_signer::ValidatorSigner;
@@ -16,7 +17,14 @@ const PER_ENTRY_TOKEN_COST: u32 = 16;
 /// a data id plus the part ordinals wanted for it. Each entry is served or skipped independently.
 /// Signed by the requester for the one producer it is sent to.
 #[derive(
-    Debug, Clone, PartialEq, Eq, borsh::BorshSerialize, borsh::BorshDeserialize, ProtocolSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
@@ -25,7 +33,14 @@ pub enum SpiceDataRequest {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, borsh::BorshSerialize, borsh::BorshDeserialize, ProtocolSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct SpiceDataRequestV1 {
     inner: SpiceDataRequestInner,
@@ -33,10 +48,18 @@ pub struct SpiceDataRequestV1 {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, borsh::BorshSerialize, borsh::BorshDeserialize, ProtocolSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 struct SpiceDataRequestInner {
     wants: BTreeMap<SpiceDataIdentifier, BTreeSet<u64>>,
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     requester: AccountId,
 }
 
@@ -118,6 +141,7 @@ impl SpiceDataRequest {
 mod tests {
     use super::*;
     use crate::hash::CryptoHash;
+    use crate::spice::partial_data::SpiceCodedDataIdentifier;
     use crate::test_utils::create_test_signer;
     use near_primitives_core::types::ShardId;
 
@@ -125,10 +149,10 @@ mod tests {
     fn a_request_whose_wants_changed_after_signing_does_not_verify() {
         let producer: AccountId = "producer.near".parse().unwrap();
         let signer = create_test_signer("requester.near");
-        let id = SpiceDataIdentifier::Witness {
+        let id = SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::Witness {
             block_hash: CryptoHash::default(),
             shard_id: ShardId::new(0),
-        };
+        });
         let asked =
             SpiceDataRequest::new([(id.clone(), BTreeSet::from([0]))].into(), &producer, &signer);
         let SpiceDataRequest::V1(SpiceDataRequestV1 { mut inner, signature }) = asked.clone();

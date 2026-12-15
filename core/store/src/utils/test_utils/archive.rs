@@ -4,7 +4,7 @@ use crate::archive::cloud_storage::bucket_config::BucketConfig;
 use crate::archive::cloud_storage::config::create_test_cloud_storage;
 use crate::db::{ColdDB, Database, TestDB};
 use crate::metadata::{DB_VERSION, DbKind, DbVersion};
-use crate::{NodeStorage, Store};
+use crate::{InMemoryStateSnapshotHandle, NodeStorage, Store};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -71,6 +71,7 @@ pub struct TestNodeStorage {
     pub split_store: Option<Store>,
     pub cold_db: Option<Arc<ColdDB>>,
     pub cloud_storage: Option<Arc<CloudStorage>>,
+    pub state_snapshot_handle: InMemoryStateSnapshotHandle,
 }
 
 pub fn create_test_node_storage(
@@ -86,6 +87,7 @@ pub fn create_test_node_storage(
             split_store: None,
             cold_db: None,
             cloud_storage: None,
+            state_snapshot_handle: Default::default(),
         };
     }
     let hot_kind = if cold_enabled { DbKind::Hot } else { DbKind::RPC };
@@ -103,5 +105,6 @@ pub fn create_test_node_storage(
         split_store: storage.get_split_store(),
         cold_db: storage.cold_db().cloned(),
         cloud_storage: storage.get_cloud_storage().cloned(),
+        state_snapshot_handle: Default::default(),
     }
 }

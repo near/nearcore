@@ -46,8 +46,7 @@ fn slow_test_withheld_first_chunk_after_vm_config_upgrade_does_not_stall_shard()
     let contract_shard = shard_layout.account_id_to_shard_id(&contract);
     let contract_shard_index = shard_layout.get_shard_index(contract_shard).unwrap();
     let vote_date = |date| ProtocolUpgradeVotingSchedule::parse_datetime(date).unwrap();
-    let upgrade_schedule = ProtocolUpgradeVotingSchedule::new_from_env_or_schedule(
-        stale_protocol,
+    let upgrade_schedule = ProtocolUpgradeVotingSchedule::new(
         new_protocol,
         // Both dates precede the test loop's clock, so each epoch votes for the next version.
         vec![

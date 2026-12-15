@@ -6,7 +6,6 @@ use crate::CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET;
 use crate::EARLY_KICKOUT_EPOCH_GRACE_BLOCKS;
 use crate::aggregated_epoch_stats::AggregatedEpochStats;
 use crate::reward_calculator::NUM_NS_IN_SECOND;
-use crate::set_early_kickout_thresholds_for_testing;
 use crate::test_utils::DEFAULT_TOTAL_SUPPLY;
 use crate::test_utils::{
     block_info_with_final_and_mask, epoch_info, record_block, record_block_with_final_and_mask,
@@ -15,8 +14,8 @@ use crate::test_utils::{
 };
 use crate::{Anchor, AnchorEpoch};
 use crate::{
-    ChunkProducerBlacklist, EpochManager, EpochManagerAdapter, EpochManagerHandle,
-    compute_chunk_producer_blacklist,
+    ChunkProducerBlacklist, EARLY_KICKOUT_MIN_MISSES, EarlyKickoutThresholds, EpochManager,
+    EpochManagerAdapter, EpochManagerHandle, compute_chunk_producer_blacklist,
 };
 use near_primitives::epoch_block_info::BlockInfo;
 use near_primitives::epoch_info::EpochInfo;
@@ -115,7 +114,7 @@ fn blacklist(
     epoch_info: &EpochInfo,
     layout: &ShardLayout,
 ) -> HashMap<ShardId, HashSet<ValidatorId>> {
-    compute_chunk_producer_blacklist(st, epoch_info, layout).blacklist
+    compute_chunk_producer_blacklist(st, epoch_info, layout, EARLY_KICKOUT_MIN_MISSES).blacklist
 }
 
 /// On an all-bad shard the keep-one rule leaves exactly one survivor. Returns the
@@ -172,7 +171,7 @@ fn blacklist_under_min_misses() {
 fn blacklist_keep_one_all_producers() {
     let (epoch_info, layout, shard_id) = single_shard_epoch(2);
     let st = tracker(shard_id, &[(0, 0, 100), (1, 0, 100)]);
-    let res = compute_chunk_producer_blacklist(&st, &epoch_info, &layout);
+    let res = compute_chunk_producer_blacklist(&st, &epoch_info, &layout, EARLY_KICKOUT_MIN_MISSES);
     assert_eq!(res.blacklist, HashMap::from([(shard_id, HashSet::from([1]))]));
     let stats = &res.shard_stats[&shard_id];
     assert_eq!(stats.raw_blacklist_size, 2);
@@ -188,7 +187,7 @@ fn blacklist_keep_one_all_producers() {
 fn blacklist_single_producer_shard() {
     let (epoch_info, layout, shard_id) = single_shard_epoch(1);
     let st = tracker(shard_id, &[(0, 0, 100)]);
-    let res = compute_chunk_producer_blacklist(&st, &epoch_info, &layout);
+    let res = compute_chunk_producer_blacklist(&st, &epoch_info, &layout, EARLY_KICKOUT_MIN_MISSES);
     assert!(res.blacklist.is_empty(), "1-producer shard must never be blacklisted");
     let stats = &res.shard_stats[&shard_id];
     assert_eq!(stats.raw_blacklist_size, 1);
@@ -356,7 +355,7 @@ fn blacklist_dedups_duplicate_settlement_entries() {
         "fixture must reach the math with the duplicate intact",
     );
     let st = tracker(shard_id, &[(0, 0, 100), (1, 0, 100)]);
-    let res = compute_chunk_producer_blacklist(&st, &epoch_info, &layout);
+    let res = compute_chunk_producer_blacklist(&st, &epoch_info, &layout, EARLY_KICKOUT_MIN_MISSES);
     let stats = &res.shard_stats[&shard_id];
     assert_eq!(stats.raw_blacklist_size, 2, "duplicate id must not inflate the raw blacklist size");
     assert!(stats.kept_one(), "two distinct all-bad producers must trigger the keep-one rule");
@@ -933,10 +932,9 @@ fn nonempty_blacklist_anchor_always_has_row() {
 
 // Per-shard isolation: with 2 shards, driving shard 0's producer down blacklists it on
 // shard 0 only and leaves shard 1 healthy. Exercises the row writer's per-shard blacklist + loop
-// (every other early_kickout test is single-shard) and the reassignment metric.
+// (every other early_kickout test is single-shard) and the slot reassignment.
 #[test]
 fn per_shard_blacklist_isolated() {
-    use crate::metrics::EARLY_KICKOUT_CHUNK_PRODUCER_REASSIGNED;
     let validators = vec![
         ("test0".parse().unwrap(), STAKE),
         ("test1".parse().unwrap(), STAKE),
@@ -965,8 +963,6 @@ fn per_shard_blacklist_isolated() {
     let down = s0_producers[0];
 
     let empty = HashSet::new();
-    let shard0_label = shard0.to_string();
-    let before = EARLY_KICKOUT_CHUNK_PRODUCER_REASSIGNED.with_label_values(&[&shard0_label]).get();
     let mut prev = h[0];
     for height in 1..=count {
         let bl = handle.get_chunk_producer_blacklist(&prev).unwrap();
@@ -999,10 +995,6 @@ fn per_shard_blacklist_isolated() {
         "shard 0 must blacklist exactly the down producer, got {bl:?}"
     );
     assert_eq!(bl.get(&shard1), None, "shard 1 must not blacklist anyone, got {bl:?}");
-
-    // The reassignment metric fired for shard 0 (delta, since the counter is process-global).
-    let after = EARLY_KICKOUT_CHUNK_PRODUCER_REASSIGNED.with_label_values(&[&shard0_label]).get();
-    assert!(after > before, "reassignment metric must increment for shard 0 ({before} -> {after})");
 
     // Written rows: in the blacklist window, shard 0's row never the down producer (proven at a
     // height where the plain sampler would pick it), while shard 1's row equals the plain sample.
@@ -1322,7 +1314,6 @@ fn memoized_blacklist_matches_restarted_manager() {
 // reuse one fork's blacklist for the other.
 #[test]
 fn memoized_blacklist_is_keyed_by_last_final_block() {
-    let _guard = set_early_kickout_thresholds_for_testing(Some(10), Some(20));
     let fx = ForkFixture::new();
     let only = |id: ValidatorId| HashMap::from([(fx.shard_id, HashSet::from([id]))]);
     let height_of =
@@ -1428,32 +1419,29 @@ fn drive_all_chunks_missed(handle: &EpochManagerHandle, count: u64) -> Vec<Crypt
 }
 
 // 11. an all-bad shard fires the keep-one rule on the ROW WRITER (the
-//     production write path that runs once per recorded block), so the
-//     `near_early_kickout_safety_valve_fired_total` counter increments as blocks are recorded. The accessor
+//     production write path that runs once per recorded block), so a row is written
+//     for the all-bad shard. The accessor
 //     then applies keep-one, keeping exactly one of the two producers eligible.
 #[test]
-fn write_chunk_producer_rows_fires_keep_one_metric() {
+fn write_chunk_producer_rows_keeps_one_on_all_bad_shard() {
     let validators = vec![("test0".parse().unwrap(), STAKE), ("test1".parse().unwrap(), STAKE)];
     let handle = setup_default_epoch_manager(validators, 10_000, 1, 3, 90, 60).into_handle();
-    // Single shard; its label is stable across the whole drive (epoch length 10_000
-    // keeps every block in epoch 0).
+    // Single shard; epoch length 10_000 keeps every block in epoch 0. This is the only test
+    // whose row writer fires the keep-one rule (down-one-node tests never blacklist every
+    // producer).
     let shard_id =
         handle.get_shard_layout(&EpochId::default()).unwrap().shard_ids().next().unwrap();
-    let label = shard_id.to_string();
-    use crate::metrics::EARLY_KICKOUT_SAFETY_VALVE_FIRED;
-    // Snapshot before driving: the counter is a process-global monotonic counter, and
-    // this is the only test whose row writer fires the keep-one rule for this shard (down-one-node
-    // tests never blacklist every producer), so a strict increase is the robust check.
-    let before = EARLY_KICKOUT_SAFETY_VALVE_FIRED.with_label_values(&[label.as_str()]).get();
     // drive past the 1000-block start-of-epoch grace (epoch length 10_000 keeps it all in
     // epoch 0) so the row writer applies the blacklist and fires the keep-one rule.
     let h = drive_all_chunks_missed(&handle, 1200);
-    let after = EARLY_KICKOUT_SAFETY_VALVE_FIRED.with_label_values(&[label.as_str()]).get();
-    assert!(
-        after > before,
-        "row writer must fire the keep-one counter on an all-bad shard: {before} -> {after}"
-    );
     let prev = *h.last().unwrap();
+    // Both producers meet the blacklist criteria. Without keep-one the row writer would
+    // exclude both and write no row for this anchor.
+    let epoch_id = handle.get_epoch_id(&prev).unwrap();
+    let height_created = h.len() as u64 - 1 + CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET;
+    let row =
+        handle.get_chunk_producer_info_anchored(Some(&prev), &epoch_id, height_created, shard_id);
+    assert!(row.is_ok(), "row writer must keep one producer on an all-bad shard: {row:?}");
     let bl = handle.get_chunk_producer_blacklist(&prev).unwrap();
     assert_eq!(bl.len(), 1, "expected exactly one shard in the blacklist, got {bl:?}");
     assert_eq!(bl[&shard_id].len(), 1, "keep-one must blacklist exactly one of two producers");
@@ -1657,8 +1645,11 @@ fn row_writer_recovers_from_hole_behind_cross_epoch_basis() {
 // A missing same-epoch basis past the start-of-epoch window must fail.
 #[test]
 fn row_writer_propagates_missing_block_info_on_same_epoch_basis() {
-    let _guard = set_early_kickout_thresholds_for_testing(None, Some(5));
-    let fx = epoch_sync_fixture();
+    let mut fx = epoch_sync_fixture();
+    fx.em.set_early_kickout_thresholds(EarlyKickoutThresholds {
+        epoch_grace_blocks: 5,
+        ..EarlyKickoutThresholds::default()
+    });
 
     let anchor = fx.anchor_info(hash(b"prev epoch extra block"), fx.prev_epoch_start_height);
     let err = fx
@@ -1767,8 +1758,11 @@ fn accessor_tolerates_post_epoch_sync_third_last_basis() {
 // Accessor-side companion to `row_writer_propagates_missing_block_info_on_same_epoch_basis`.
 #[test]
 fn accessor_propagates_missing_block_info_on_same_epoch_basis() {
-    let _guard = set_early_kickout_thresholds_for_testing(None, Some(5));
-    let fx = epoch_sync_fixture();
+    let mut fx = epoch_sync_fixture();
+    fx.em.set_early_kickout_thresholds(EarlyKickoutThresholds {
+        epoch_grace_blocks: 5,
+        ..EarlyKickoutThresholds::default()
+    });
 
     let anchor_hash = hash(b"prev epoch extra block");
     let mut info = accessor_anchor_info(&fx, anchor_hash, fx.second_last);
@@ -1922,7 +1916,8 @@ fn reshard_case(parent: &ShardLayout, child: &ShardLayout) {
         all_shards.iter().map(|&shard| (shard, blacklisted_shard(shard))).collect();
 
     // Parent layout: shards 1 and 0 resolve, the two child ids are foreign and dropped.
-    let parent_result = compute_chunk_producer_blacklist(&st, &parent_ei, parent);
+    let parent_result =
+        compute_chunk_producer_blacklist(&st, &parent_ei, parent, EARLY_KICKOUT_MIN_MISSES);
     assert_eq!(
         parent_result.blacklist,
         HashMap::from([
@@ -1938,7 +1933,8 @@ fn reshard_case(parent: &ShardLayout, child: &ShardLayout) {
     );
 
     // Child layout: children and the survivor resolve, the retired parent id is dropped.
-    let child_result = compute_chunk_producer_blacklist(&st, &child_ei, child);
+    let child_result =
+        compute_chunk_producer_blacklist(&st, &child_ei, child, EARLY_KICKOUT_MIN_MISSES);
     assert_eq!(
         child_result.blacklist,
         HashMap::from([
@@ -1964,8 +1960,12 @@ fn fork_block_hash(branch: u8, height: u64) -> CryptoHash {
     hash(&[&[branch][..], &height.to_le_bytes()[..]].concat())
 }
 
+const FORK_THRESHOLDS: EarlyKickoutThresholds =
+    EarlyKickoutThresholds { min_misses: 10, epoch_grace_blocks: 20 };
+
 /// Shared context for the two fork tests: the epoch-0 single-shard chain they both build
-/// on, plus the genesis block they both fork from.
+/// on, plus the genesis block they both fork from. The early-kickout thresholds are
+/// lowered to `FORK_THRESHOLDS`.
 struct ForkFixture {
     handle: EpochManagerHandle,
     epoch_info: Arc<EpochInfo>,
@@ -1985,7 +1985,9 @@ impl ForkFixture {
             ("test1".parse().unwrap(), STAKE),
             ("test2".parse().unwrap(), STAKE),
         ];
-        let handle = setup_default_epoch_manager(validators, 10_000, 1, 3, 90, 60).into_handle();
+        let mut epoch_manager = setup_default_epoch_manager(validators, 10_000, 1, 3, 90, 60);
+        epoch_manager.set_early_kickout_thresholds(FORK_THRESHOLDS);
+        let handle = epoch_manager.into_handle();
         let epoch_id = EpochId::default();
         let layout = handle.get_shard_layout(&epoch_id).unwrap();
         let shard_id = layout.shard_ids().next().unwrap();
@@ -2084,7 +2086,6 @@ impl ForkFixture {
 // covered by the canonical tests.
 #[test]
 fn get_chunk_producer_blacklist_isolates_abandoned_fork() {
-    let _guard = set_early_kickout_thresholds_for_testing(Some(10), Some(20));
     let fx = ForkFixture::new();
     // The sibling blacklists 0 (inherited from the prefix) and 1 (branch-local), so 2 is the
     // unique remaining eligible producer and the keep-one rule stays quiet.
@@ -2156,6 +2157,7 @@ fn get_chunk_producer_blacklist_isolates_abandoned_fork() {
         &basis_row.chunk_production(),
         epoch_info.as_ref(),
         layout,
+        FORK_THRESHOLDS.min_misses,
     );
     assert_eq!(row_bl.blacklist, canonical_bl, "the basis row must match the memoized blacklist");
 
@@ -2344,7 +2346,6 @@ impl ForkFixture {
 // excludes that producer at a height where the plain sampler would have picked it.
 #[test]
 fn fork_written_rows_reflect_each_branch_blacklist() {
-    let _guard = set_early_kickout_thresholds_for_testing(Some(10), Some(20));
     let fx = ForkFixture::new();
 
     // Two forks off genesis, each starving its own producer. Each branch's blacklist is

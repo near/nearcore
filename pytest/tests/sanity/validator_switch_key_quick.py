@@ -4,6 +4,12 @@
 # the validating nodes. Stake that account with the new key
 # and make sure that the network doesn't stall even after
 # the non-validating node becomes a validator.
+#
+# This is the end-to-end test of moving a validator key to another node. It covers what test-loop
+# currently does not:
+# - reloading the key file on SIGHUP;
+# - the account announcement (`AdvertiseTier1Proxies`) that makes peers send the validator's
+#   messages to the new node.
 
 import unittest
 import sys, time
@@ -13,6 +19,7 @@ sys.path.append(str(pathlib.Path(__file__).resolve().parents[2] / 'lib'))
 
 from configured_logger import logger
 from cluster import start_cluster
+from transaction import sign_payment_tx
 from utils import wait_for_blocks
 
 EPOCH_LENGTH = 20
@@ -71,6 +78,7 @@ class ValidatorSwitchKeyQuickTest(unittest.TestCase):
         new_validator.remove_validator_key()
         new_validator.reload_updatable_config()
         wait_for_blocks(other_validator, count=5)
+        self.assertIsNone(new_validator.get_status()['validator_account_id'])
 
         new_validator.reset_validator_key(old_validator.validator_key)
         old_validator.kill()
@@ -116,9 +124,28 @@ class ValidatorSwitchKeyQuickTest(unittest.TestCase):
             logger.info(f'Synchronized {synchronized}')
             if synchronized and height_per_node[0] > target_height:
                 # If nodes are synchronized and the current height is close to `max_height` we can finish.
-                return
+                break
 
             wait_for_blocks(other_validator, count=1)
+
+        # Under spice blocks keep coming even if chunks are not executed, so also check that a
+        # transfer to test0 is applied with the moved key. Only the new validator tracks test0's
+        # shard, so read the balance there.
+        def test0_balance():
+            return int(new_validator.get_account('test0')['result']['amount'])
+
+        balance_before = test0_balance()
+        signer_key = other_validator.signer_key
+        nonce = other_validator.get_nonce_for_pk(signer_key.account_id,
+                                                 signer_key.pk) + 1
+        block_hash = other_validator.get_latest_block().hash_bytes
+        tx = sign_payment_tx(signer_key, 'test0', 100, nonce, block_hash)
+        self.assertIn('result', other_validator.send_tx(tx))
+        start_time = time.time()
+        while test0_balance() != balance_before + 100:
+            self.assertLess(time.time() - start_time, TIMEOUT,
+                            'The transfer to test0 was not applied')
+            wait_for_blocks(new_validator, count=1)
 
 
 if __name__ == '__main__':

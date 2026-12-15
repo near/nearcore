@@ -146,7 +146,7 @@ impl ChainStore {
         let start_time = std::time::Instant::now();
         let ChunkProductionKey { shard_id, epoch_id, height_created } =
             witness.chunk_production_key();
-        let _span = tracing::info_span!(target: "client", "save_latest_chunk_state_witness", ?height_created, %shard_id).entered();
+        let _span = tracing::trace_span!(target: "client", "save_latest_chunk_state_witness", ?height_created, %shard_id).entered();
 
         let serialized_witness = borsh::to_vec(witness).unwrap();
         let witness_size: u64 =
@@ -325,7 +325,7 @@ pub fn save_invalid_chunk_state_witness(
     witness: &ChunkStateWitness,
 ) -> Result<(), std::io::Error> {
     let start_time = std::time::Instant::now();
-    let _span = tracing::info_span!(
+    let _span = tracing::trace_span!(
         target: "client",
         "save_invalid_chunk_state_witness",
         witness_height = witness.chunk_header().height_created(),

@@ -24,6 +24,7 @@ use near_client::{
     ChunkEndorsementHandlerActor, PartialWitnessActor, RpcHandlerActor, StateRequestActor,
     ViewClientActor,
 };
+use near_epoch_manager::EarlyKickoutThresholds;
 use near_jsonrpc::client::{JsonRpcClient, RpcTransport};
 use near_jsonrpc::sharded_rpc::ShardedRpcPool;
 use near_jsonrpc::{RpcConfig, ViewClientSenderForRpc};
@@ -37,6 +38,7 @@ use near_primitives::network::PeerId;
 use near_primitives::types::{AccountId, Nonce};
 use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
 use near_primitives::validator_signer::ValidatorSigner;
+use near_store::InMemoryStateSnapshotHandle;
 use near_store::StoreConfig;
 use near_store::archive::cloud_storage::CloudStorage;
 use near_store::archive::cloud_storage::bucket_config::BucketConfig;
@@ -65,6 +67,7 @@ pub struct SharedState {
     /// PeerId, and the route back CryptoHash, so that individual network actors can do routing.
     pub network_shared_state: TestLoopNetworkSharedState,
     pub upgrade_schedule: ProtocolUpgradeVotingSchedule,
+    pub early_kickout_thresholds: EarlyKickoutThresholds,
     /// Stores all chunks ever observed on chain. Used by drop conditions to simulate network drops.
     pub chunks_storage: Arc<Mutex<TestLoopChunksStorage>>,
     /// List of drop conditions that apply to all nodes in the network.
@@ -118,6 +121,8 @@ pub struct NodeExecutionData {
     pub identifier: String,
     pub account_id: AccountId,
     pub peer_id: PeerId,
+    /// Passed on to the node's restart, which reopens the snapshot from it.
+    pub state_snapshot_handle: InMemoryStateSnapshotHandle,
     pub client_sender: TestLoopSender<ClientActor>,
     pub view_client_sender: TestLoopSender<ViewClientActor>,
     pub state_request_sender: TestLoopSender<StateRequestActor>,

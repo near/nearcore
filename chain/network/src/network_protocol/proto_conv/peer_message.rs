@@ -6,9 +6,9 @@ use crate::network_protocol::state_sync::{
     SnapshotHostInfo, SnapshotHostInfoV1, SnapshotHostInfoV2, SyncSnapshotHosts,
 };
 use crate::network_protocol::{
-    Disconnect, MAX_SHARDS_PER_SNAPSHOT_HOST_INFO, PeerMessage, PeersRequest, PeersResponse,
-    RoutedMessageV1, RoutedMessageV3, RoutingTableUpdate, StateRequestAck, SyncAccountsData,
-    TieredMessageBody, from_unix_nanos_i64, to_unix_nanos_i64,
+    Disconnect, PeerMessage, PeersRequest, PeersResponse, RoutedMessageV1, RoutedMessageV3,
+    RoutingTableUpdate, StateRequestAck, SyncAccountsData, TieredMessageBody, from_unix_nanos_i64,
+    to_unix_nanos_i64,
 };
 use crate::types::StateResponseInfo;
 use borsh::{BorshDeserialize as _, to_vec};
@@ -17,6 +17,7 @@ use near_async::time::error::ComponentRange;
 use near_primitives::block::{Block, BlockHeader};
 use near_primitives::challenge::Challenge;
 use near_primitives::optimistic_block::{OptimisticBlock, OptimisticBlockInner};
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::utils::compression::CompressedData;
 use protobuf::MessageField as MF;
 use std::io::Error as IoError;
@@ -121,7 +122,7 @@ pub enum ParseSnapshotHostInfoError {
     LegacySignature(ParseSignatureError),
     #[error("expected addr with signature, or legacy_signature alone")]
     UnknownVersion,
-    #[error("shards: {count} > {max} (MAX_SHARDS_PER_SNAPSHOT_HOST_INFO)")]
+    #[error("shards: {count} > {max} (MAX_SUPPORTED_SHARDS)")]
     TooManyShards { count: usize, max: usize },
 }
 
@@ -151,10 +152,10 @@ impl TryFrom<&proto::SnapshotHostInfo> for SnapshotHostInfo {
         // pre-authentication, so an unbounded `shards` list would let any peer force
         // multi-GB allocations from a single message. `verify()` also checks this cap, but
         // only after decoding, which is too late. Mirrors the tracked_shards handshake cap.
-        if x.shards.len() > MAX_SHARDS_PER_SNAPSHOT_HOST_INFO {
+        if x.shards.len() > MAX_SUPPORTED_SHARDS {
             return Err(Self::Error::TooManyShards {
                 count: x.shards.len(),
-                max: MAX_SHARDS_PER_SNAPSHOT_HOST_INFO,
+                max: MAX_SUPPORTED_SHARDS,
             });
         }
         let peer_id = try_from_required(&x.peer_id).map_err(Self::Error::PeerId)?;

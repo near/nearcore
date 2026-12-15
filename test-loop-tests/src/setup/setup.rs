@@ -29,7 +29,7 @@ use near_client::spice::data_distributor_actor::SpiceDataDistributorActor;
 use near_client::sync_jobs_actor::SyncJobsActor;
 use near_client::{
     AsyncComputationMultiSpawner, ChunkEndorsementHandlerActor, Client, PartialWitnessActor,
-    RpcHandlerActor, RpcHandlerConfig, StateRequestActor, ViewClientActor,
+    RpcHandlerActor, RpcHandlerConfig, StateRequestActor, StateRequestThrottle, ViewClientActor,
     ViewClientRequestManager,
 };
 use near_client::{
@@ -44,7 +44,7 @@ use near_primitives::network::PeerId;
 use near_primitives::test_utils::create_test_signer;
 use near_store::adapter::StoreAdapter;
 use near_store::config::SplitStorageConfig;
-use near_store::{StoreConfig, TrieConfig};
+use near_store::{StateSnapshotConfig, StoreConfig, TrieConfig};
 use near_vm_runner::{
     ContractRuntimeCache, FilesystemContractRuntimeCache, NoContractRuntimeCache,
 };
@@ -109,6 +109,7 @@ pub fn setup_client(
         &genesis.config,
         epoch_config_store.clone(),
     );
+    epoch_manager.write().set_early_kickout_thresholds(shared_state.early_kickout_thresholds);
 
     let contract_cache: Box<dyn ContractRuntimeCache> = if *disable_compiled_contract_cache {
         Box::new(NoContractRuntimeCache)
@@ -120,17 +121,17 @@ pub fn setup_client(
         .as_ref()
         .map(|writer_config| writer_config.snapshot_every_n_epochs)
         .unwrap_or(1);
+    let state_snapshot_handle = storage.state_snapshot_handle.clone();
     let runtime_adapter = NightshadeRuntime::test_with_trie_config(
-        &homedir,
         storage.hot_store.clone(),
         ContractRuntimeCache::handle(&contract_cache),
         &genesis.config,
         epoch_manager.clone(),
         runtime_config_store.clone(),
         TrieConfig::from_store_config(&store_config),
+        StateSnapshotConfig::in_memory(state_snapshot_handle.clone(), snapshot_every_n_epochs),
         client_config.gc.gc_num_epochs_to_keep,
         client_config.cloud_archival_writer.is_some(),
-        snapshot_every_n_epochs,
         client_config.save_receipt_to_tx,
         client_config.max_gas_burnt_view,
     );
@@ -219,22 +220,27 @@ pub fn setup_client(
                 &genesis.config,
                 epoch_config_store.clone(),
             );
+            view_epoch_manager
+                .write()
+                .set_early_kickout_thresholds(shared_state.early_kickout_thresholds);
             let view_shard_tracker = ShardTracker::new(
                 client_config.tracked_shards_config.clone(),
                 view_epoch_manager.clone(),
                 validator_signer.clone(),
             );
             let view_runtime_adapter = NightshadeRuntime::test_with_trie_config(
-                &homedir,
                 split_store.clone(),
                 ContractRuntimeCache::handle(&contract_cache),
                 &genesis.config,
                 view_epoch_manager.clone(),
                 runtime_config_store.clone(),
                 TrieConfig::from_store_config(&store_config),
+                StateSnapshotConfig::enabled_with_cadence(
+                    homedir.join("data"),
+                    snapshot_every_n_epochs,
+                ),
                 client_config.gc.gc_num_epochs_to_keep,
                 client_config.cloud_archival_writer.is_some(),
-                snapshot_every_n_epochs,
                 client_config.save_receipt_to_tx,
                 client_config.max_gas_burnt_view,
             );
@@ -260,8 +266,7 @@ pub fn setup_client(
         runtime_adapter.clone(),
         epoch_manager.clone(),
         *view_client_actor.chain.genesis().hash(),
-        client_config.state_request_throttle_period,
-        client_config.state_requests_per_throttle_period,
+        StateRequestThrottle::from_config(test_loop.clock(), &client_config),
     );
 
     let head = client.chain.head().unwrap();
@@ -605,6 +610,7 @@ pub fn setup_client(
         identifier: identifier.to_string(),
         account_id,
         peer_id,
+        state_snapshot_handle,
         client_sender,
         view_client_sender,
         state_request_sender,

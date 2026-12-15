@@ -16,6 +16,7 @@ mod tests {
     use near_primitives::types::Balance;
     use near_primitives::types::validator_stake::ValidatorStake;
     use near_primitives::utils::get_block_shard_id;
+    use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
     use near_store::DBCol;
     use std::collections::HashSet;
 
@@ -318,9 +319,6 @@ mod tests {
 
     /// A cross-epoch grandparent anchor resolves via the plain sampler, ignoring its DB row.
     #[test]
-    // TestBlockBuilder does not maintain spice's prev_last_certified_block_epoch_id
-    // across epoch boundaries, so header validation rejects the boundary block.
-    #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     fn test_cross_epoch_anchor_resolves_by_plain_sampling() {
         init_test_logger();
         let clock = FakeClock::new(Utc::from_unix_timestamp(1601510400).unwrap());
@@ -338,10 +336,18 @@ mod tests {
             let next_epoch_id =
                 epoch_manager.get_next_epoch_id_from_prev_block(&prev_hash).unwrap();
             clock.advance(Duration::milliseconds(1));
-            let block = TestBlockBuilder::from_prev_block(clock.clock(), &prev, signer.clone())
-                .epoch_id(epoch_id)
-                .next_epoch_id(next_epoch_id)
-                .build();
+            let mut builder =
+                TestBlockBuilder::from_prev_block(clock.clock(), &prev, signer.clone())
+                    .epoch_id(epoch_id)
+                    .next_epoch_id(next_epoch_id);
+            // The builder defaults this to the parent's epoch, which is wrong once the chain
+            // has crossed an epoch boundary without certifying anything.
+            if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
+                builder = builder.prev_last_certified_block_epoch_id(
+                    chain.spice_core_reader.prev_last_certified_block_epoch_id(&prev_hash).unwrap(),
+                );
+            }
+            let block = builder.build();
             hashes.push(*block.hash());
             chain.process_block_test(block).unwrap();
         }

@@ -932,11 +932,39 @@ pub static SPICE_INVALID_CHUNK_REPLACED_WITH_EMPTY_TOTAL: LazyLock<IntCounterVec
         .unwrap()
     });
 
+pub static SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES: LazyLock<IntCounterVec> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "near_spice_data_serve_over_cap_requested_bytes_total",
+            "Bytes requested by spice data requests over the requester's serve cap, by kind",
+            &["kind"],
+        )
+        .unwrap()
+    });
+
 pub static SPICE_DATA_REQUEST_FAULTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     try_create_int_counter_vec(
         "near_spice_data_request_faults_total",
         "Number of spice data requests rejected as the requester's fault, by reason",
         &["reason"],
+    )
+    .unwrap()
+});
+
+pub static SPICE_DATA_REJECTED_MESSAGES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "near_spice_data_rejected_messages_total",
+        "Number of spice data messages dropped before the data manager, blaming no sender, by message and reason",
+        &["message", "reason"],
+    )
+    .unwrap()
+});
+
+pub static SPICE_DATA_SENDER_FAULTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "near_spice_data_sender_faults_total",
+        "Number of spice data messages from an authenticated sender rejected as its fault, by message and reason",
+        &["message", "reason"],
     )
     .unwrap()
 });

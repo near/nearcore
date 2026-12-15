@@ -59,16 +59,4 @@ impl<'a> AncestryEndorsements<'a> {
     pub(crate) fn uncertified_chunk_ids(&self) -> impl Iterator<Item = &'a SpiceChunkId> + '_ {
         self.uncertified_chunks.keys().copied()
     }
-
-    /// Endorsements (designated and non-designated) already on chain for `chunk_id`.
-    pub(crate) fn on_chain_for(
-        &self,
-        chunk_id: &SpiceChunkId,
-    ) -> impl Iterator<Item = (&'a AccountId, &'a SpiceStoredVerifiedEndorsement)> + '_ {
-        self.on_chain
-            .get(chunk_id)
-            .into_iter()
-            .flatten()
-            .map(|(account_id, endorsement)| (*account_id, *endorsement))
-    }
 }

@@ -5,7 +5,7 @@ use crate::client::{
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::config;
 use crate::debug::{DebugStatus, GetDebugStatus};
-use crate::network_protocol::{self, T2MessageBody};
+use crate::network_protocol::T2MessageBody;
 use crate::network_protocol::{
     Disconnect, Edge, PeerIdOrHash, PeerMessage, Ping, Pong, RawRoutedMessage, StateHeaderRequest,
     StatePartRequest, StateRequestAck,
@@ -43,6 +43,7 @@ use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
 use near_primitives::genesis::GenesisId;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::state_sync::{PartOrHeader, StateRequestAckBody};
 use near_primitives::stateless_validation::partial_witness::VersionedPartialEncodedStateWitness;
 use near_primitives::types::ShardId;
@@ -50,7 +51,6 @@ use near_primitives::views::{
     ConnectionInfoView, EdgeView, KnownPeerStateView, NetworkGraphView, PeerStoreView,
     RecentOutboundConnectionsView, SnapshotHostInfoView, SnapshotHostsView,
 };
-use network_protocol::MAX_SHARDS_PER_SNAPSHOT_HOST_INFO;
 use rand::Rng;
 use rand::seq::{IteratorRandom, SliceRandom};
 use rand::thread_rng;
@@ -66,6 +66,12 @@ use tracing::Instrument as _;
 const EXPONENTIAL_BACKOFF_RATIO: f64 = 1.1;
 /// The initial waiting time between consecutive attempts to establish connection
 const MONITOR_PEERS_INITIAL_DURATION: time::Duration = time::Duration::milliseconds(10);
+/// How long to wait before we try again to advertise a snapshot, when the public address of
+/// this node is not known.
+const SNAPSHOT_CREATED_RETRY_PERIOD: time::Duration = time::Duration::seconds(5);
+/// How many times to try. The limit stops the retries for old snapshots from adding up on a
+/// node that never learns its address.
+const SNAPSHOT_CREATED_RETRY_ATTEMPTS: u32 = 120;
 /// How often should we check whether local edges match the connection pool.
 const FIX_LOCAL_EDGES_INTERVAL: time::Duration = time::Duration::seconds(60);
 /// How much time we give fix_local_edges() to resolve the discrepancies, before forcing disconnect.
@@ -948,6 +954,26 @@ impl PeerManagerActor {
         }
     }
 
+    /// Waits until the public address of this node is known, then handles `event` again.
+    fn advertise_snapshot_when_addr_known(&self, event: SnapshotHostEvent, attempts_left: u32) {
+        if attempts_left == 0 {
+            tracing::warn!(target: "network", ?event, "own public address is still not known, the snapshot is not advertised");
+            return;
+        }
+        self.handle.clone().run_later(
+            "retry_snapshot_created",
+            SNAPSHOT_CREATED_RETRY_PERIOD,
+            move |act, _| {
+                if act.state.my_public_addr.read().is_some() {
+                    let request = NetworkRequests::SnapshotHostEvent(event);
+                    act.handle_msg_network_requests(request, None);
+                } else {
+                    act.advertise_snapshot_when_addr_known(event, attempts_left - 1);
+                }
+            },
+        );
+    }
+
     fn handle_msg_network_requests(
         &self,
         msg: NetworkRequests,
@@ -1093,26 +1119,27 @@ impl PeerManagerActor {
                 // Don't advertise the snapshot if we don't know our public address yet, so that
                 // every advertisement carries one.
                 let Some(addr) = *self.state.my_public_addr.read() else {
-                    tracing::warn!(
-                        target: "network",
-                        "skipping snapshot host info broadcast: own public address is not known"
+                    // At startup the address comes later, from a TIER2 vote.
+                    self.advertise_snapshot_when_addr_known(
+                        SnapshotHostEvent::SnapshotCreated { sync_hash, epoch_height, shards },
+                        SNAPSHOT_CREATED_RETRY_ATTEMPTS,
                     );
                     return NetworkResponses::NoResponse;
                 };
 
-                if shards.len() > MAX_SHARDS_PER_SNAPSHOT_HOST_INFO {
+                if shards.len() > MAX_SUPPORTED_SHARDS {
                     tracing::warn!(
                         shards_len = shards.len(),
-                        %MAX_SHARDS_PER_SNAPSHOT_HOST_INFO,
-                        "peer manager sending out a snapshot host info message with too many shards, list will be truncated, please adjust max_shards_per_snapshot_host_info constant"
+                        %MAX_SUPPORTED_SHARDS,
+                        "peer manager sending out a snapshot host info message with too many shards, list will be truncated, please adjust the MAX_SUPPORTED_SHARDS constant"
                     );
 
-                    // We can's send out more than MAX_SHARDS_PER_SNAPSHOT_HOST_INFO shards because other nodes would
+                    // We can's send out more than MAX_SUPPORTED_SHARDS shards because other nodes would
                     // ban us for abusive behavior. Let's truncate the shards vector by choosing a random subset of
-                    // MAX_SHARDS_PER_SNAPSHOT_HOST_INFO shard ids. Choosing a random subset slightly increases the chances
+                    // MAX_SUPPORTED_SHARDS shard ids. Choosing a random subset slightly increases the chances
                     // that other nodes will have snapshot sync information about all shards from some node.
                     shards = shards
-                        .choose_multiple(&mut rand::thread_rng(), MAX_SHARDS_PER_SNAPSHOT_HOST_INFO)
+                        .choose_multiple(&mut rand::thread_rng(), MAX_SUPPORTED_SHARDS)
                         .copied()
                         .collect();
                 }

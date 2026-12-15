@@ -601,7 +601,7 @@ impl TrieViewer {
             execution_mode,
         );
         let outcome = match preparation {
-            ContractPreparation::Ready { contract: code_ext, gas_counter } => {
+            ContractPreparation::Ready { contract: code_ext, gas_counter, .. } => {
                 let contract_id_resolved = code_ext.identifier.clone();
                 // Views prepare directly: speculative tasks use non-view gas accounting.
                 near_vm_runner::reset_metrics();
