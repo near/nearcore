@@ -38,7 +38,9 @@ use near_primitives::types::{
     TransactionOrReceiptId,
 };
 use near_primitives::universal_state_init::{UniversalStateInit, UniversalStateInitV1};
-use near_primitives::views::{QueryRequest, StateChangesRequestView, StateInitView};
+use near_primitives::views::{
+    FinalExecutionStatus, QueryRequest, StateChangesRequestView, StateInitView,
+};
 use near_store::ShardUId;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1435,6 +1437,7 @@ fn test_rpc_key_views_by_handle() {
     );
     let outcome =
         h.env.runner_for_account(&h.alice_node).execute_tx(tx, Duration::seconds(5)).unwrap();
+    assert!(matches!(outcome.status, FinalExecutionStatus::SuccessValue(_)), "{outcome:?}");
     let added_in = outcome.receipts_outcome[0].block_hash;
     h.env.runner_for_account(&h.alice_node).run_for_number_of_blocks(2);
 

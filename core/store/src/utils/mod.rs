@@ -448,7 +448,7 @@ pub fn get_gas_key_nonce(
     public_key: &PublicKey,
     index: NonceIndex,
 ) -> Result<Option<Nonce>, StorageError> {
-    get(trie, &TrieKey::gas_key_nonce(account_id.clone(), public_key, index))
+    get_gas_key_nonce_by_handle(trie, account_id, &public_key.into(), index)
 }
 
 /// Variant of [`get_gas_key_nonce`] for callers that already hold a `PublicKeyHandle`.

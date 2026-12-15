@@ -73,11 +73,11 @@ responses:
   `PublicKey::ED25519`'s encoding.
 - `PublicKeyHandle::SECP256K1(Secp256K1PublicKey)` - borsh tag `1`, byte-identical
   to `PublicKey::SECP256K1`'s encoding.
-- `PublicKeyHandle::MlDsa65Hash(MlDsa65PublicKeyHandle)` - borsh tag `3`, 32-byte
-  SHA3-256 digest. Appears only as a result of parsing a trie key (e.g.
-  `view_access_key_list`), in a view request, or constructed via
-  `From<&PublicKey>` from a known full ML-DSA-65 pubkey. Cannot sign, cannot
-  verify, never appears in transactions or actions.
+- `PublicKeyHandle::MlDsa65(MlDsa65PublicKeyHandle)` - borsh tag `3`, 32-byte
+  SHA3-256 digest. Appears as a result of parsing a trie key (e.g.
+  `view_access_key_list`), in a view request, in the access keys of a
+  `UniversalStateInit`, or constructed via `From<&PublicKey>` from a known
+  full ML-DSA-65 pubkey. Cannot sign, cannot verify.
 
 The tag spaces are deliberately disjoint across the two types: `PublicKey`
 owns `{0, 1, 2}`, `PublicKeyHandle` owns `{0, 1, 3}`. Tag `2` (full ML-DSA-65 key)
@@ -124,7 +124,9 @@ chain entries to known keys. This matches the model already in use for
 ETH-style implicit accounts. The requests that name a single key
 (`view_access_key`, `view_gas_key_nonces`, `single_access_key_changes`) take
 either form in their `public_key` field (a `PublicKeyOrHandle`): the full
-pubkey or the `ml-dsa-65-hash:` handle.
+pubkey or the `ml-dsa-65-hash:` handle. A node that predates handle support
+rejects the handle form as a parse error, so in a sharded RPC pool handles
+work reliably only once every node of the pool is upgraded.
 
 Migration is zero, because the trie cannot contain any ML-DSA-65 entry on a
 pre-feature protocol - the action-validation gates prevent it.
@@ -211,7 +213,7 @@ Gas:
 ## Caveats
 
 1. **Borsh tag 2 is irreversibly assigned to `PublicKey::MLDSA65`** and
-   tag 3 to `PublicKeyHandle::MlDsa65Hash`. Once any block on a network has
+   tag 3 to `PublicKeyHandle::MlDsa65`. Once any block on a network has
    accepted an ML-DSA-65 transaction or AddKey, the tag-2 → full-pubkey and
    tag-3 → hash decodings are part of the chain's history.
 
@@ -237,7 +239,7 @@ Gas:
    paths still hit the heap once each but the impact is negligible.
 
 7. **The hash form is structurally separated from the wire form.** The
-   trie returns a `PublicKeyHandle::MlDsa65Hash`, which is a distinct type from
+   trie returns a `PublicKeyHandle::MlDsa65`, which is a distinct type from
    `PublicKey`; `Signature::verify` cannot even be expressed against a
    `PublicKeyHandle`. Code paths that fetch an access key from state and then
    want to verify a signature against it must obtain the full pubkey from

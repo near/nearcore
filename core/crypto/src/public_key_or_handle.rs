@@ -109,7 +109,7 @@ impl JsonSchema for PublicKeyOrHandle {
 #[cfg(all(test, feature = "rand"))]
 mod tests {
     use super::PublicKeyOrHandle;
-    use crate::signature::{KeyType, PublicKeyHandle, SecretKey};
+    use crate::signature::{KeyType, ML_DSA_65_HASH_PREFIX, PublicKey, PublicKeyHandle, SecretKey};
     use serde_json::{from_value, json, to_value};
 
     #[test]
@@ -130,6 +130,47 @@ mod tests {
             }
             // Only an ML-DSA-65 handle is a different string from its key.
             assert_eq!(from_key == from_handle, !key_type.is_post_quantum());
+        }
+    }
+
+    #[test]
+    fn test_parses_like_public_key() {
+        let key = SecretKey::from_seed(KeyType::ED25519, "test").public_key().to_string();
+        let data = key.strip_prefix("ed25519:").unwrap();
+        let upper_case = format!("ED25519:{data}");
+        let texts = [
+            key.as_str(),
+            data,
+            upper_case.as_str(),
+            "",
+            "ed25519:abc",
+            "foo:abc",
+            "ml-dsa-65:abc",
+        ];
+        for text in texts {
+            let parsed = text.parse::<PublicKeyOrHandle>().map_err(|err| err.to_string());
+            let expected = text.parse::<PublicKey>().map(PublicKeyOrHandle::from);
+            assert_eq!(parsed, expected.map_err(|err| err.to_string()), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_rejects_malformed_handle() {
+        let public_key = SecretKey::from_seed(KeyType::MLDSA65, "test").public_key();
+        let key = public_key.to_string();
+        let key_data = key.strip_prefix("ml-dsa-65:").unwrap();
+        let handle = PublicKeyHandle::from(&public_key).to_string();
+        let handle_data = handle.strip_prefix(ML_DSA_65_HASH_PREFIX).unwrap();
+        for text in [
+            ML_DSA_65_HASH_PREFIX.to_string(),
+            format!("{ML_DSA_65_HASH_PREFIX}abc"),
+            format!("{ML_DSA_65_HASH_PREFIX}{key_data}"),
+            format!("{ML_DSA_65_HASH_PREFIX}0OIl"),
+            format!("{handle} "),
+            // Unlike a key type, the handle prefix is case-sensitive.
+            format!("ML-DSA-65-HASH:{handle_data}"),
+        ] {
+            assert!(text.parse::<PublicKeyOrHandle>().is_err(), "{text}");
         }
     }
 }

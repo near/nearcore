@@ -436,7 +436,7 @@
         "type": "string"
       },
       "AccountWithPublicKey": {
-        "description": "Account ID with its public key.",
+        "description": "Account ID with one of its keys, named by public key or by handle.",
         "properties": {
           "account_id": {
             "$ref": "#/components/schemas/AccountId"
