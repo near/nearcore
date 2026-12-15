@@ -1,4 +1,5 @@
 use crate::commands::apply_range;
+use anyhow::Context;
 use near_chain::runtime::NightshadeRuntime;
 use near_chain::stateless_validation::chunk_validation::{
     MainStateTransitionCache, pre_validate_chunk_state_witness, validate_chunk_state_witness,
@@ -9,8 +10,11 @@ use near_epoch_manager::EpochManager;
 use near_epoch_manager::shard_assignment::shard_id_to_index;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_primitives::stateless_validation::ChunkProductionKey;
-use near_primitives::stateless_validation::state_witness::ChunkStateWitness;
+use near_primitives::stateless_validation::state_witness::{
+    ChunkStateWitness, EncodedChunkStateWitness,
+};
 use near_primitives::types::{BlockHeight, EpochId, ShardId};
+use near_primitives::utils::compression::CompressedData;
 use near_store::Store;
 use near_time::Clock;
 use nearcore::NearConfig;
@@ -82,7 +86,14 @@ fn setup_chain(home_dir: &Path, near_config: NearConfig, store: Store) -> Chain 
     .unwrap()
 }
 
-fn validate_witness(chain: &Chain, witness: ChunkStateWitness) {
+fn validate_witness(chain: &Chain, witness: ChunkStateWitness) -> anyhow::Result<()> {
+    // Round-trip the witness through its compressed on-wire form so that
+    // oversized witnesses (above `MAX_UNCOMPRESSED_STATE_WITNESS_SIZE`) and
+    // borsh/zstd encoding failures are caught here, matching the check that
+    // would reject such a witness during real distribution.
+    let (encoded, _) = EncodedChunkStateWitness::encode(&witness).context("encode witness")?;
+    let (witness, _): (ChunkStateWitness, _) = encoded.decode().context("decode witness")?;
+
     let pre_validation_output = pre_validate_chunk_state_witness(
         &witness,
         chain.chain_store(),
@@ -90,7 +101,7 @@ fn validate_witness(chain: &Chain, witness: ChunkStateWitness) {
         chain.epoch_manager.as_ref(),
         chain.runtime_adapter.as_ref(),
     )
-    .unwrap();
+    .context("pre-validation")?;
     let data_parts = chain.epoch_manager.num_data_parts();
     let parity_parts = chain.epoch_manager.num_total_parts() - data_parts;
     let rs = Arc::new(ReedSolomon::new(data_parts, parity_parts).unwrap());
@@ -104,7 +115,8 @@ fn validate_witness(chain: &Chain, witness: ChunkStateWitness) {
         false,
         rs,
     )
-    .unwrap();
+    .context("validation")?;
+    Ok(())
 }
 
 #[derive(clap::Parser)]
@@ -196,7 +208,19 @@ impl GenerateWitnessesCmd {
                     &chunk,
                 )
                 .unwrap();
-            validate_witness(&chain, state_witness);
+            let shard_id = self.shard_id;
+            match validate_witness(&chain, state_witness) {
+                Ok(()) => tracing::debug!(
+                    target: "state_viewer",
+                    %height, %shard_id, ?chunk_hash,
+                    "validated witness"
+                ),
+                Err(err) => tracing::debug!(
+                    target: "state_viewer",
+                    %height, %shard_id, ?chunk_hash, ?err,
+                    "witness validation failed"
+                ),
+            }
         }
         println!("Validation finished. Use `RUST_LOG=debug` to see validation result");
     }
@@ -288,7 +312,12 @@ impl ValidateWitnessCmd {
         let witness: ChunkStateWitness = borsh::BorshDeserialize::try_from_slice(&encoded_witness)
             .expect("Failed to deserialize witness");
         let chain = setup_chain(home_dir, near_config, store);
-        validate_witness(&chain, witness);
+        match validate_witness(&chain, witness) {
+            Ok(()) => tracing::debug!(target: "state_viewer", "validated witness"),
+            Err(err) => {
+                tracing::debug!(target: "state_viewer", ?err, "witness validation failed")
+            }
+        }
         println!("Validation finished. Use `RUST_LOG=debug` to see validation result");
     }
 }
