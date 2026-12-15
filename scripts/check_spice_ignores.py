@@ -197,14 +197,19 @@ def spice_ignores(
 
 def ignore_spice_attributes(
         tree: tree_sitter.Tree) -> typing.Iterator[tuple[int, str]]:
-    """Yields the line and the reason of each `#[ignore_spice("<reason>")]`."""
+    """Yields the line and the reason of each `#[ignore_spice("<reason>")]`.
+
+    Skips any other argument list: the macro fails to compile on it.
+    """
     for _, captures in tree_sitter.QueryCursor(ATTRIBUTES).matches(
             tree.root_node):
         if text(captures["name"][0]) != "ignore_spice":
             continue
-        [args] = arguments(captures["args"][0]) or [[]]
-        if len(args) == 1 and "string_literal" in args[0].type:
-            yield captures["item"][0].start_point[0] + 1, string_value(args[0])
+        args = arguments(captures["args"][0])
+        if (len(args) == 1 and len(args[0]) == 1 and
+                "string_literal" in args[0][0].type):
+            yield captures["item"][0].start_point[0] + 1, string_value(
+                args[0][0])
 
 
 def cfg_attr_ignores(

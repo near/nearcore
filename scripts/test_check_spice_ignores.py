@@ -84,7 +84,9 @@ class SpiceIgnoreTest(unittest.TestCase):
         source = (
             '#[ignore_spice("TODO(spice-test)")]\n#[test]\nfn a() {}\n'
             '#[ignore_spice(\n    "intentional: a reason"\n)]\n#[test]\nfn b() {}\n'
-            '#[spice_only_test]\nfn c() {}\n')
+            '#[spice_only_test]\nfn c() {}\n'
+            '#[ignore_spice("TODO(spice-test)", "extra")]\nfn d() {}\n'
+            '#[ignore_spice()]\nfn e() {}\n')
         tree = check_spice_ignores.PARSER.parse(source.encode())
         self.assertEqual(
             list(check_spice_ignores.ignore_spice_attributes(tree)),
