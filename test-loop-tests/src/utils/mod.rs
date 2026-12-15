@@ -1,7 +1,5 @@
 use crate::setup::state::NodeExecutionData;
-use near_async::test_loop::data::TestLoopData;
 use near_client::Client;
-use near_client::client_actor::ClientActor;
 use near_primitives::types::{AccountId, EpochId};
 use near_store::adapter::StoreAdapter;
 
@@ -10,7 +8,6 @@ pub(crate) mod certification;
 pub(crate) mod cloud_archival;
 pub(crate) mod contract_distribution;
 pub(crate) mod execution;
-pub(crate) mod loop_action;
 pub(crate) mod network;
 pub(crate) mod node;
 pub(crate) mod receipts;
@@ -54,14 +51,4 @@ pub(crate) fn epoch_ids_since_genesis(client: &Client) -> Vec<EpochId> {
         epoch_ids.push(epoch_id);
     }
     epoch_ids
-}
-
-/// Retrieves the client actor of the node having account_id equal to `client_account_id`.
-pub(crate) fn retrieve_client_actor<'a>(
-    node_datas: &'a [NodeExecutionData],
-    test_loop_data: &'a mut TestLoopData,
-    client_account_id: &AccountId,
-) -> &'a mut ClientActor {
-    let client_handle = get_node_data(node_datas, client_account_id).client_sender.actor_handle();
-    test_loop_data.get_mut(&client_handle)
 }

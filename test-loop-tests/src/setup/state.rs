@@ -89,6 +89,9 @@ pub struct SharedState {
     pub task_delay_fn: Option<Arc<dyn Fn(&AccountId, &str) -> Option<Duration> + Send + Sync>>,
     /// Fault injection for spice data distribution, armed by tests.
     pub spice_partial_data_faults: SpicePartialDataFaultState,
+    /// The nodes set up so far, in `TestLoopEnv::node_datas` order, for code that only gets the
+    /// test loop data, like the block observers' after-event hook.
+    pub node_datas: TestLoopDataHandle<Vec<NodeExecutionData>>,
 }
 
 /// This is the state associated with each node in the test loop environment before being built.

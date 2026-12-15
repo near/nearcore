@@ -31,20 +31,18 @@ pub fn far_horizon_height(epoch_length: u64) -> u64 {
 
 /// Set up sync status tracking for a node. Returns the history vector.
 ///
-/// Installs an `every_event_callback` on the test loop that records each
-/// distinct sync status transition. Consecutive identical statuses are
-/// deduplicated.
-///
-/// Note: Overwrites any previously installed `every_event_callback`.
+/// Records the node's current sync status, then each later transition from an
+/// after-event hook. Consecutive identical statuses are deduplicated.
 pub fn track_sync_status(
     test_loop: &mut TestLoopV2,
     node_datas: &[NodeExecutionData],
     node_idx: usize,
 ) -> Rc<RefCell<Vec<String>>> {
-    let history: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    let history_clone = history.clone();
     let node_handle = node_datas[node_idx].client_sender.actor_handle();
-    test_loop.set_every_event_callback(move |test_loop_data| {
+    let status = test_loop.data.get(&node_handle).client.sync_handler.sync_status.as_variant_name();
+    let history = Rc::new(RefCell::new(vec![status.to_string()]));
+    let history_clone = history.clone();
+    test_loop.add_after_event_hook(move |test_loop_data: &TestLoopData| {
         let client = &test_loop_data.get(&node_handle).client;
         let status = client.sync_handler.sync_status.as_variant_name();
         let mut h = history_clone.borrow_mut();

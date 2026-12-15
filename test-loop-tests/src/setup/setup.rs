@@ -322,11 +322,11 @@ pub fn setup_client(
         noop().into_sender()
     };
     let (shutdown_tx, mut shutdown_rx) = broadcast::channel::<ShutdownReason>(1);
-    let pending_denylist = test_loop.event_denylist();
+    let denylist = test_loop.data.denylist();
     let id = identifier.to_string();
     test_loop.future_spawner(identifier).spawn("ShutdownWatcher", async move {
         let _ = shutdown_rx.recv().await;
-        pending_denylist.lock().push(id);
+        denylist.lock().insert(id);
     });
 
     let client_actor = ClientActor::new(
@@ -649,5 +649,6 @@ pub fn setup_client(
         added.register(&node_data, &test_loop.data, chunks_storage.clone(), &network_rules);
     }
 
+    test_loop.data.get_mut(&shared_state.node_datas).push(node_data.clone());
     node_data
 }

@@ -70,7 +70,7 @@ use near_time::{Clock, Duration, FakeClock};
 use parking_lot::Mutex;
 use pending_events_sender::{CallbackEvent, PendingEventsSender, RawPendingEventsSender};
 use serde::Serialize;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::panicking;
@@ -102,14 +102,8 @@ pub struct TestLoopV2 {
     /// Shutdown flag. When this flag is true, delayed action runners will no
     /// longer post any new events to the event loop.
     shutting_down: Arc<AtomicBool>,
-    /// If present, a function to call to print something every time an event is
-    /// handled. Intended only for debugging.
-    every_event_callback: Option<Box<dyn FnMut(&TestLoopData)>>,
-    /// All events with this identifier are ignored in testloop execution environment.
-    denylisted_identifiers: HashSet<String>,
-    /// Buffer for identifiers that should be added to the denylist. Written to by
-    /// `ShutdownSignal` callbacks and drained at the start of each `process_event()`.
-    pending_denylist: Arc<Mutex<Vec<String>>>,
+    /// Functions called after each event that is not ignored, in the order they were added.
+    after_event_hooks: Vec<Box<dyn FnMut(&TestLoopData)>>,
 }
 
 /// An event waiting to be executed, ordered by the due time and then by ID.
@@ -216,9 +210,7 @@ impl TestLoopV2 {
             current_time: Duration::ZERO,
             clock: FakeClock::default(),
             shutting_down,
-            every_event_callback: None,
-            denylisted_identifiers: HashSet::new(),
-            pending_denylist: Arc::new(Mutex::new(Vec::new())),
+            after_event_hooks: Vec::new(),
         }
     }
 
@@ -264,30 +256,15 @@ impl TestLoopV2 {
         );
     }
 
-    /// Returns a clone of the event denylist buffer. Identifiers pushed into
-    /// this buffer are drained into the internal denylist at the start of each
-    /// `process_event()`, causing all events with those identifiers to be
-    /// ignored. This is the unified way to suppress events for a node, used
-    /// both by `ShutdownSignal` callbacks and by `kill_node`.
-    pub fn event_denylist(&self) -> Arc<Mutex<Vec<String>>> {
-        self.pending_denylist.clone()
-    }
-
-    /// Returns true if the given identifier has been denylisted (e.g. via
-    /// a shutdown signal). Checks both the committed denylist and the pending
-    /// buffer that hasn't been drained yet.
-    pub fn is_denylisted(&self, identifier: &str) -> bool {
-        self.denylisted_identifiers.contains(identifier)
-            || self.pending_denylist.lock().iter().any(|id| id == identifier)
-    }
-
     /// Returns a clock that will always return the current virtual time.
     pub fn clock(&self) -> Clock {
         self.clock.clock()
     }
 
-    pub fn set_every_event_callback(&mut self, callback: impl FnMut(&TestLoopData) + 'static) {
-        self.every_event_callback = Some(Box::new(callback));
+    /// Adds `hook`, called with the loop's data after each event that is not ignored, once the
+    /// event's callback has run. Hooks run in the order they were added.
+    pub fn add_after_event_hook(&mut self, hook: impl FnMut(&TestLoopData) + 'static) {
+        self.after_event_hooks.push(Box::new(hook));
     }
 
     /// Helper to push events we have just received into the heap.
@@ -367,14 +344,7 @@ impl TestLoopV2 {
             return;
         }
 
-        // Drain any identifiers that were pushed by ShutdownSignal callbacks.
-        {
-            let mut pending = self.pending_denylist.lock();
-            for id in pending.drain(..) {
-                self.denylisted_identifiers.insert(id);
-            }
-        }
-        let event_ignored = self.denylisted_identifiers.contains(&event.event.identifier);
+        let event_ignored = self.data.is_denylisted(&event.event.identifier);
         if tracing::enabled!(target: "test_loop", tracing::Level::INFO) {
             let start_json = serde_json::to_string(&EventStartLogOutput {
                 current_index: event.id,
@@ -391,12 +361,11 @@ impl TestLoopV2 {
         assert_eq!(self.current_time, event.due);
 
         if !event_ignored {
-            if let Some(callback) = &mut self.every_event_callback {
-                callback(&self.data);
-            }
+            (event.event.callback)(&mut self.data);
 
-            let callback = event.event.callback;
-            callback(&mut self.data);
+            for hook in &mut self.after_event_hooks {
+                hook(&self.data);
+            }
         }
 
         // Push any new events into the queue. Do this before emitting the end log line,
