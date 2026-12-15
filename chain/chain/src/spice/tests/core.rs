@@ -1557,10 +1557,10 @@ fn test_validate_core_statements_in_block_valid_execution_result_with_ancestral_
     assert_matches!(core_reader.validate_core_statements_in_block(&next_next_block), Ok(()));
 }
 
-#[test]
+#[spice_only_test]
 #[cfg_attr(
-    any(not(feature = "protocol_feature_spice"), feature = "byzantine_asserts"),
-    ignore = "spice only; the split endorsements trip a byzantine_assert"
+    feature = "byzantine_asserts",
+    ignore = "the split endorsements trip a byzantine_assert"
 )]
 fn test_process_block_with_designated_endorsements_split_between_results() {
     let (mut chain, core_reader) = setup();
