@@ -6,7 +6,7 @@ use super::WasmtimeVM;
 use super::load::{SectionLens, loaded_module_weight};
 use crate::prepare::prepare_contract;
 use near_parameters::RuntimeConfigStore;
-use near_parameters::vm::VMKind;
+use near_parameters::vm::{LimitConfig, VMKind};
 use near_primitives_core::version::PROTOCOL_VERSION;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::borrow::Cow;
@@ -70,6 +70,13 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+/// Element segments a contract may declare if the protocol config sets no
+/// `max_element_segments_per_contract`.
+const DEFAULT_MAX_ELEMENT_SEGMENTS: u64 = 1_000;
+/// Entries across all element segments a contract may declare if the protocol config sets no
+/// `max_element_segment_entries_per_contract`.
+const DEFAULT_MAX_ELEMENT_ENTRIES: u64 = 10_000;
+
 #[derive(Debug, Clone, Copy)]
 enum Shape {
     /// Hundreds of thousands of export names for one function.
@@ -89,10 +96,11 @@ enum Shape {
     /// A table at the table element limit, filled by one active element segment. Wasmtime keeps
     /// a precomputed image of the table.
     DenseTableInitializer,
-    /// Passive element segments up to Wasmtime's segment limit, each with one function index.
+    /// Passive element segments up to the element segment limit, each with one function index.
     ManyPassiveElementSegments,
-    /// Active element segments of `ref.func` expressions, filling the contract size limit.
-    /// Wasmtime cannot precompute a table image from expressions, so it keeps the segments.
+    /// Active element segments of `ref.func` expressions, up to the element segment and element
+    /// entry limits. Wasmtime cannot precompute a table image from expressions, so it keeps the
+    /// segments. Many small segments retain more heap than one large segment.
     FallbackElementInitialization,
 }
 
@@ -110,7 +118,11 @@ impl Shape {
         Shape::FallbackElementInitialization,
     ];
 
-    fn module(self) -> Vec<u8> {
+    fn module(self, limits: &LimitConfig) -> Vec<u8> {
+        let max_element_segments =
+            limits.max_element_segments_per_contract.unwrap_or(DEFAULT_MAX_ELEMENT_SEGMENTS);
+        let max_element_entries =
+            limits.max_element_segment_entries_per_contract.unwrap_or(DEFAULT_MAX_ELEMENT_ENTRIES);
         let mut module = WasmModule::new();
         let mut types = TypeSection::new();
         types.ty().function([], []);
@@ -190,13 +202,14 @@ impl Shape {
                 );
             }
             Shape::ManyPassiveElementSegments => {
-                for _ in 0..99_999 {
+                for _ in 0..max_element_segments {
                     elements.passive(Elements::Functions(Cow::Borrowed(&[0])));
                 }
             }
             Shape::FallbackElementInitialization => {
-                let expressions = vec![ConstExpr::ref_func(0); table_size as usize];
-                for _ in 0..139 {
+                let entries_per_segment = max_element_entries / max_element_segments;
+                let expressions = vec![ConstExpr::ref_func(0); entries_per_segment as usize];
+                for _ in 0..max_element_segments {
                     elements.active(
                         Some(0),
                         &ConstExpr::i32_const(0),
@@ -244,7 +257,7 @@ fn loaded_module_weight_covers_the_retained_heap() {
         ("ft_contract".to_string(), near_test_contracts::ft_contract().to_vec()),
         ("estimator_contract".to_string(), near_test_contracts::estimator_contract().to_vec()),
     ];
-    let shapes = Shape::ALL.map(|shape| (format!("{shape:?}"), shape.module()));
+    let shapes = Shape::ALL.map(|shape| (format!("{shape:?}"), shape.module(&config.limit_config)));
     for (name, wasm) in contracts.into_iter().chain(shapes) {
         let serialized = compile(&wasm);
         let before = LIVE_BYTES.with(Cell::get);
