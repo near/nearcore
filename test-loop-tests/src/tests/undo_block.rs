@@ -9,6 +9,7 @@ use near_undo_block::undo_block;
 fn test_undo_block(epoch_length: u64, stop_height: BlockHeight) {
     init_test_logger();
 
+    // Warmup would run the chain past `stop_height` before the test starts.
     let mut env =
         TestLoopBuilder::new().validators(1, 0).epoch_length(epoch_length).skip_warmup().build();
     let epoch_manager = env.validator().client().epoch_manager.clone();
