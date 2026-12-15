@@ -2218,10 +2218,8 @@ fn test_prepare_transactions_leaves_eccs_past_the_max_calls() {
 /// skipped at apply, so the producer leaves it out and hands it back with the skipped
 /// transactions, to go back into the pool. The next chunk takes it.
 #[test]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_leaves_an_ecc_past_the_compilation_budget() {
-    if !eccs_are_packed() {
-        return;
-    }
     if !ProtocolFeature::ContractCompilationStatus.enabled(PROTOCOL_VERSION) {
         init_test_logger();
         tracing::info!("skipping: no compilation budget in this build");
@@ -2279,10 +2277,8 @@ fn test_prepare_transactions_leaves_an_ecc_past_the_compilation_budget() {
 /// An ECC that its contract refuses is not in the chunk, so apply never compiles its code, and it
 /// uses none of the chunk's compilation budget: a later ECC to other cold code is still taken.
 #[test]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_refused_ecc_does_not_use_the_compilation_budget() {
-    if !eccs_are_packed() {
-        return;
-    }
     if !ProtocolFeature::ContractCompilationStatus.enabled(PROTOCOL_VERSION) {
         init_test_logger();
         tracing::info!("skipping: no compilation budget in this build");

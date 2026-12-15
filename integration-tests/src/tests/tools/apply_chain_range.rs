@@ -209,8 +209,7 @@ fn inclusion_height(chain_store: &ChainStore, tx_hash: &CryptoHash) -> BlockHeig
 /// With `only_contracts`, a chunk is applied when it has a transaction that deploys or calls a
 /// contract, which includes an ECC, and skipped when it has just a transfer or nothing.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_apply_chain_range_only_contracts_applies_ecc() {
     let epoch_length = 10;
     let (store, genesis, mut env) = setup(epoch_length);
