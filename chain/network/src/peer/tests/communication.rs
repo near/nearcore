@@ -16,8 +16,11 @@ use crate::types::{
 };
 use assert_matches::assert_matches;
 use near_async::{ActorSystem, time};
+use near_crypto::InMemorySigner;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
+use near_primitives::transaction::SignedTransaction;
+use near_primitives::types::AccountId;
 use near_primitives::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use std::sync::Arc;
 use std::time::Duration;
@@ -345,6 +348,19 @@ async fn connect_raw_stream(
     encoding: Encoding,
     decode_memory_limits: DecodeMemoryLimits,
 ) -> (PeerHandle, Stream) {
+    let (mut inbound, mut outbound, handshake) =
+        open_raw_stream(encoding, decode_memory_limits).await;
+    outbound.write(&handshake).await;
+    complete_raw_handshake(&mut inbound, &mut outbound).await;
+    (inbound, outbound)
+}
+
+/// Starts a peer with `decode_memory_limits` and opens a raw stream to it which speaks
+/// `encoding`. Returns the handshake that the stream has to send.
+async fn open_raw_stream(
+    encoding: Encoding,
+    decode_memory_limits: DecodeMemoryLimits,
+) -> (PeerHandle, Stream, PeerMessage) {
     init_test_logger();
     let mut rng = make_rng(89028037453);
     let mut clock = time::FakeClock::default();
@@ -356,10 +372,10 @@ async fn connect_raw_stream(
     let outbound_cfg = PeerConfig { network: chain.make_config(&mut rng), chain: chain.clone() };
     let (outbound_stream, inbound_stream) =
         tcp::Stream::loopback(inbound_cfg.id(), tcp::Tier::T2).await;
-    let mut inbound =
+    let inbound =
         PeerHandle::start_endpoint(clock.clock(), ActorSystem::new(), inbound_cfg, inbound_stream);
     let outbound_port = outbound_stream.local_addr.port();
-    let mut outbound = Stream::new_with_encoding(outbound_stream, encoding);
+    let outbound = Stream::new_with_encoding(outbound_stream, encoding);
 
     let handshake = PeerMessage::Tier2Handshake(Handshake {
         protocol_version: PROTOCOL_VERSION,
@@ -373,12 +389,15 @@ async fn connect_raw_stream(
         owned_account: None,
     });
     assert!(data::decode_charged_bytes(&handshake) <= decode_memory_limits.low_bytes);
-    outbound.write(&handshake).await;
+    (inbound, outbound, handshake)
+}
+
+/// Waits until the handshake written to `outbound` completes.
+async fn complete_raw_handshake(inbound: &mut PeerHandle, outbound: &mut Stream) {
     // The inbound side responds with a handshake in the negotiated encoding.
     let resp = outbound.read().await.unwrap();
     assert_matches!(resp, PeerMessage::Tier2Handshake(_));
     inbound.complete_handshake().await;
-    (inbound, outbound)
 }
 
 fn peers_request() -> PeerMessage {
@@ -390,9 +409,23 @@ fn big_block_headers_request() -> PeerMessage {
     PeerMessage::BlockHeadersRequest(vec![CryptoHash::default(); 10_000])
 }
 
-/// Limits under which `big_block_headers_request` is one byte over the limit of small kinds.
-fn limits_below_big_block_headers_request() -> DecodeMemoryLimits {
-    let low_bytes = data::decode_charged_bytes(&big_block_headers_request()) - 1;
+/// A message of a medium kind that is charged much more than the handshake.
+fn big_transaction() -> PeerMessage {
+    let account_id: AccountId = "test".parse().unwrap();
+    let signer = InMemorySigner::test_signer(&account_id);
+    let code = vec![0; 10_000];
+    PeerMessage::Transaction(SignedTransaction::deploy_contract(
+        1,
+        &account_id,
+        code,
+        &signer,
+        CryptoHash::default(),
+    ))
+}
+
+/// Limits under which `msg` is one byte over the limit of small kinds.
+fn limits_below(msg: &PeerMessage) -> DecodeMemoryLimits {
+    let low_bytes = data::decode_charged_bytes(msg) - 1;
     DecodeMemoryLimits { low_bytes, ..DecodeMemoryLimits::default() }
 }
 
@@ -430,7 +463,7 @@ async fn closing_reason(events: &mut broadcast::Receiver<Event>) -> ClosingReaso
 #[tokio::test]
 async fn test_message_over_decode_memory_limit_is_dropped() {
     let (inbound, mut outbound) =
-        connect_raw_stream(Encoding::Borsh, limits_below_big_block_headers_request()).await;
+        connect_raw_stream(Encoding::Borsh, limits_below(&big_block_headers_request())).await;
     let mut events = inbound.events.from_now();
     outbound.write(&big_block_headers_request()).await;
     outbound.write(&big_block_headers_request()).await;
@@ -439,6 +472,37 @@ async fn test_message_over_decode_memory_limit_is_dropped() {
         dropped_before_processed(&mut events, &peers_request()).await,
         [PeerMessageKind::BlockHeadersRequest; 2]
     );
+}
+
+/// Before the handshake completes, a message of any kind gets the limit of small kinds.
+#[tokio::test]
+async fn test_message_before_handshake_gets_low_limit() {
+    let (mut inbound, mut outbound, handshake) =
+        open_raw_stream(Encoding::Borsh, limits_below(&big_transaction())).await;
+    let mut events = inbound.events.from_now();
+    outbound.write(&big_transaction()).await;
+    outbound.write(&handshake).await;
+    complete_raw_handshake(&mut inbound, &mut outbound).await;
+    outbound.write(&big_transaction()).await;
+    outbound.write(&peers_request()).await;
+    assert_eq!(
+        dropped_before_processed(&mut events, &peers_request()).await,
+        [PeerMessageKind::Transaction]
+    );
+}
+
+/// A message sent right after the handshake can arrive while the peer is registering. It gets the
+/// limit of its kind, because it is decoded once the peer is ready.
+#[tokio::test]
+async fn test_message_during_registration_gets_its_limit() {
+    let (mut inbound, mut outbound, handshake) =
+        open_raw_stream(Encoding::Borsh, limits_below(&big_transaction())).await;
+    let mut events = inbound.events.from_now();
+    outbound.write(&handshake).await;
+    outbound.write(&big_transaction()).await;
+    outbound.write(&peers_request()).await;
+    complete_raw_handshake(&mut inbound, &mut outbound).await;
+    assert_eq!(dropped_before_processed(&mut events, &peers_request()).await, []);
 }
 
 #[tokio::test]
@@ -456,7 +520,7 @@ async fn test_mismatched_header_kind_closes_connection() {
 #[tokio::test]
 async fn test_mismatched_over_limit_body_is_dropped() {
     let (inbound, mut outbound) =
-        connect_raw_stream(Encoding::Borsh, limits_below_big_block_headers_request()).await;
+        connect_raw_stream(Encoding::Borsh, limits_below(&big_block_headers_request())).await;
     let mut events = inbound.events.from_now();
     let kind = PeerMessageKind::PeersRequest;
     outbound.write_frames(data::borsh_frames_with_kind(&big_block_headers_request(), kind)).await;

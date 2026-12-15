@@ -291,6 +291,11 @@ impl DecodeMemoryLimits {
         }
     }
 
+    /// Limits for a peer that hasn't completed the handshake. It can only send small kinds.
+    pub(crate) fn low_only(&self) -> Self {
+        Self { low_bytes: self.low_bytes, medium_bytes: self.low_bytes, high_bytes: self.low_bytes }
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
         let min = size_of::<PeerMessage>();
         anyhow::ensure!(
@@ -1209,6 +1214,11 @@ mod test {
         assert_eq!(limits.limit_bytes(DecodeMemoryTier::Low), 1);
         assert_eq!(limits.limit_bytes(DecodeMemoryTier::Medium), 2);
         assert_eq!(limits.limit_bytes(DecodeMemoryTier::High), 3);
+    }
+
+    #[test]
+    fn decode_memory_limits_low_only() {
+        assert_eq!(decode_memory_limits(1, 2, 3).low_only(), decode_memory_limits(1, 1, 1));
     }
 
     #[test]

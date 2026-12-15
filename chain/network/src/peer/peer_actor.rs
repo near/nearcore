@@ -1740,9 +1740,13 @@ impl messaging::Handler<IncomingFrame> for PeerActor {
                 this.tracker.lock().increment_received(&this.clock, msg.len() as u64);
             }
 
-            let limits = &this.network_state.config.decode_memory_limits;
+            let config_limits = this.network_state.config.decode_memory_limits;
+            let limits = match &this.peer_status {
+                PeerStatus::Connecting(..) => config_limits.low_only(),
+                PeerStatus::Ready(_) => config_limits,
+            };
             let DecodedFrames { msg: mut peer_msg, header, charged_bytes } =
-                match PeerMessage::deserialize_frames(&msg, limits) {
+                match PeerMessage::deserialize_frames(&msg, &limits) {
                     Ok(decoded) => decoded,
                     Err(ParsePeerMessageError::DecodeMemoryLimitExceeded { kind, exceeded }) => {
                         metrics::MessageDropped::DecodeMemoryLimitExceeded

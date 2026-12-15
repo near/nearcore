@@ -71,6 +71,9 @@ limits:
 * `high_bytes` (1 GiB by default) for large and huge kinds, such as state
   responses, state witnesses, contract code responses and epoch sync responses.
 
+Until a peer completes the handshake, all its messages use `low_bytes`, since
+only small kinds are valid before then.
+
 Set them in the "network" section of "config.json". A limit that is not set
 uses its default, and the defaults are not written to the file:
 
@@ -99,8 +102,8 @@ can be higher than the charges.
 
 Each limit applies to one decode. Messages from different peers can be decoded at
 the same time, and each decode has its own limit. The kind in the header is
-compared with the decoded body only after decoding, so any message can be
-charged up to `high_bytes`.
+compared with the decoded body only after decoding, so any message from a peer
+that completed the handshake can be charged up to `high_bytes`.
 
 A message over its limit is dropped, and the connection stays open. Dropped
 messages are counted in `near_dropped_message_by_type_and_reason_count` with the
