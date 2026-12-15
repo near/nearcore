@@ -1,6 +1,5 @@
 use crate::network_protocol::{
-    MAX_SHARDS_PER_SNAPSHOT_HOST_INFO, SnapshotHostInfoV1, SnapshotHostInfoV2,
-    SnapshotHostInfoVerificationError, testonly as data,
+    SnapshotHostInfoV1, SnapshotHostInfoV2, SnapshotHostInfoVerificationError, testonly as data,
 };
 use crate::snapshot_hosts::{Config, SnapshotHostInfoError, SnapshotHostsCache, priority_score};
 use crate::testonly::assert_is_superset;
@@ -13,6 +12,7 @@ use near_crypto::SecretKey;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::state_part::StatePartIndex;
 use near_primitives::types::EpochHeight;
 use near_primitives::types::ShardId;
@@ -140,14 +140,13 @@ async fn too_many_shards() {
     // info0 is valid
     let info0 = Arc::new(make_snapshot_host_info(&peer0, 1, sid_vec(&[0, 1, 2, 3]), &key0));
 
-    // info1 is invalid - it has more shard ids than MAX_SHARDS_PER_SNAPSHOT_HOST_INFO
+    // info1 is invalid - it has more shard ids than MAX_SUPPORTED_SHARDS
     let too_many_shards: Vec<ShardId> =
-        (0..(MAX_SHARDS_PER_SNAPSHOT_HOST_INFO as u64 + 1)).into_iter().map(Into::into).collect();
+        (0..(MAX_SUPPORTED_SHARDS as u64 + 1)).into_iter().map(Into::into).collect();
     let info1 = Arc::new(make_snapshot_host_info(&peer1, 1, too_many_shards, &key1));
 
     // info1.verify() should fail
-    let expected_error =
-        SnapshotHostInfoVerificationError::TooManyShards(MAX_SHARDS_PER_SNAPSHOT_HOST_INFO + 1);
+    let expected_error = SnapshotHostInfoVerificationError::TooManyShards(MAX_SUPPORTED_SHARDS + 1);
     assert_eq!(info1.verify(), Err(expected_error.clone()));
 
     // Inserting should return the expected error (TooManyShards)

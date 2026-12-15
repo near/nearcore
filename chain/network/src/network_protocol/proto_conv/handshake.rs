@@ -1,12 +1,12 @@
 /// Conversion functions for `Handshake` messages.
 use super::*;
 use crate::network_protocol::Encoding;
-use crate::network_protocol::MAX_TRACKED_SHARDS_PER_PEER;
 use crate::network_protocol::proto;
 use crate::network_protocol::{Handshake, HandshakeFailureReason};
 use crate::network_protocol::{PeerChainInfoV2, PeerInfo};
 use near_o11y::log_assert_fail;
 use near_primitives::genesis::GenesisId;
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use protobuf::MessageField as MF;
 
 impl From<&GenesisId> for proto::GenesisId {
@@ -37,17 +37,17 @@ impl TryFrom<&proto::GenesisId> for GenesisId {
 pub enum ParsePeerChainInfoV2Error {
     #[error("genesis_id {0}")]
     GenesisId(ParseRequiredError<ParseGenesisIdError>),
-    #[error("tracked_shards: {count} > {max} (MAX_TRACKED_SHARDS_PER_PEER)")]
+    #[error("tracked_shards: {count} > {max} (MAX_SUPPORTED_SHARDS)")]
     TooManyTrackedShards { count: usize, max: usize },
 }
 
 impl From<&PeerChainInfoV2> for proto::PeerChainInfo {
     fn from(x: &PeerChainInfoV2) -> Self {
         debug_assert!(
-            x.tracked_shards.len() <= MAX_TRACKED_SHARDS_PER_PEER,
-            "tracked_shards length {} exceeds MAX_TRACKED_SHARDS_PER_PEER ({})",
+            x.tracked_shards.len() <= MAX_SUPPORTED_SHARDS,
+            "tracked_shards length {} exceeds MAX_SUPPORTED_SHARDS ({})",
             x.tracked_shards.len(),
-            MAX_TRACKED_SHARDS_PER_PEER,
+            MAX_SUPPORTED_SHARDS,
         );
         Self {
             genesis_id: MF::some((&x.genesis_id).into()),
@@ -62,10 +62,10 @@ impl From<&PeerChainInfoV2> for proto::PeerChainInfo {
 impl TryFrom<&proto::PeerChainInfo> for PeerChainInfoV2 {
     type Error = ParsePeerChainInfoV2Error;
     fn try_from(p: &proto::PeerChainInfo) -> Result<Self, Self::Error> {
-        if p.tracked_shards.len() > MAX_TRACKED_SHARDS_PER_PEER {
+        if p.tracked_shards.len() > MAX_SUPPORTED_SHARDS {
             return Err(Self::Error::TooManyTrackedShards {
                 count: p.tracked_shards.len(),
-                max: MAX_TRACKED_SHARDS_PER_PEER,
+                max: MAX_SUPPORTED_SHARDS,
             });
         }
         Ok(Self {

@@ -1,6 +1,6 @@
 use crate::hash::CryptoHash;
 use crate::types::MerkleHash;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_schema_checker_lib::ProtocolSchema;
 
 #[derive(
@@ -10,6 +10,7 @@ use near_schema_checker_lib::ProtocolSchema;
     Eq,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     ProtocolSchema,
@@ -29,6 +30,7 @@ pub type MerklePath = Vec<MerklePathItem>;
     Eq,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     ProtocolSchema,

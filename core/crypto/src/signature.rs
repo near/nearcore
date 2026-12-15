@@ -1,7 +1,7 @@
 use crate::hash_domain::HashDomainTag;
 use crate::util::try_fixed_array;
 use aws_lc_rs::signature::{ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
 use ed25519_dalek::ed25519::signature::{Signer, Verifier};
 use near_schema_checker_lib::ProtocolSchema;
 use primitive_types::U256;
@@ -211,6 +211,9 @@ impl bolero::TypeGenerator for MlDsa65PublicKey {
     PartialEq,
     PartialOrd,
     Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
     derive_more::AsRef,
     derive_more::From,
     ProtocolSchema,
@@ -229,6 +232,35 @@ impl TryFrom<&[u8]> for MlDsa65PublicKeyHandle {
 impl Debug for MlDsa65PublicKeyHandle {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
         Display::fmt(&Bs58(&self.0), f)
+    }
+}
+
+/// Serialized the same way as `PublicKeyHandle::MlDsa65`: `ml-dsa-65-hash:<base58>`.
+impl serde::Serialize for MlDsa65PublicKeyHandle {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&PublicKeyHandle::MlDsa65(*self))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MlDsa65PublicKeyHandle {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match <PublicKeyHandle as serde::Deserialize>::deserialize(d)? {
+            PublicKeyHandle::MlDsa65(handle) => Ok(handle),
+            other => Err(serde::de::Error::custom(format!(
+                "expected an `{ML_DSA_65_HASH_PREFIX}` handle, got {other}"
+            ))),
+        }
+    }
+}
+
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for MlDsa65PublicKeyHandle {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "MlDsa65PublicKeyHandle".to_string().into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
     }
 }
 
@@ -425,6 +457,36 @@ impl BorshDeserialize for PublicKey {
                 "borsh tag 3 is reserved for PublicKeyHandle (ML-DSA-65 hash); not a valid PublicKey",
             )),
         }
+    }
+}
+
+/// Charges `boxed_len(tag)`, as a bounded `Box<[u8; N]>` would, then decodes with the plain
+/// decoder. `boxed_len` is 0 for inline variants and for unknown tags, which the plain decoder
+/// rejects.
+///
+/// Values and errors come from the plain decoder, so only the charge can drift from it.
+/// `boxed_len` must change when the plain decoder changes which variants it boxes.
+/// `keys_and_signatures_charge_only_ml_dsa_boxes` in near-primitives pins today's charges.
+fn deserialize_charging_boxed_variant<T: BorshDeserialize, R: Read>(
+    rd: &mut R,
+    budget: &mut Budget,
+    boxed_len: fn(u8) -> usize,
+) -> std::io::Result<T> {
+    let tag = u8::deserialize_bounded_alloc(rd, budget)?;
+    budget.charge_bytes(boxed_len(tag))?;
+    T::deserialize_reader(&mut [tag].as_slice().chain(rd))
+}
+
+/// Kept in sync with the plain impl as `deserialize_charging_boxed_variant` describes.
+impl BorshDeserializeBounded for PublicKey {
+    fn deserialize_bounded_alloc<R: Read>(
+        rd: &mut R,
+        budget: &mut Budget,
+    ) -> std::io::Result<Self> {
+        deserialize_charging_boxed_variant(rd, budget, |tag| match KeyTag::try_from(tag) {
+            Ok(KeyTag::MlDsa65Full) => ML_DSA_65_PUBLIC_KEY_LENGTH,
+            Ok(KeyTag::Ed25519 | KeyTag::Secp256k1 | KeyTag::MlDsa65Hash) | Err(_) => 0,
+        })
     }
 }
 
@@ -1181,6 +1243,19 @@ impl BorshDeserialize for Signature {
     }
 }
 
+/// Kept in sync with the plain impl as `deserialize_charging_boxed_variant` describes.
+impl BorshDeserializeBounded for Signature {
+    fn deserialize_bounded_alloc<R: Read>(
+        rd: &mut R,
+        budget: &mut Budget,
+    ) -> std::io::Result<Self> {
+        deserialize_charging_boxed_variant(rd, budget, |tag| match KeyType::try_from(tag) {
+            Ok(KeyType::MLDSA65) => ML_DSA_65_SIGNATURE_LENGTH,
+            Ok(KeyType::ED25519 | KeyType::SECP256K1) | Err(_) => 0,
+        })
+    }
+}
+
 impl Display for Signature {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         let buf;
@@ -1731,6 +1806,26 @@ mod tests {
         assert_eq!(bytes[0], 3u8);
         let kh2 = PublicKeyHandle::try_from_slice(&bytes).unwrap();
         assert_eq!(kh, kh2);
+    }
+
+    /// The bare `MlDsa65PublicKeyHandle` borsh-encodes as the raw 32 bytes and
+    /// uses the same JSON form as `PublicKeyHandle::MlDsa65`.
+    #[test]
+    fn test_ml_dsa_65_handle_borsh_and_serde() {
+        use super::{MlDsa65PublicKeyHandle, PublicKeyHandle};
+        use borsh::BorshDeserialize;
+        let hash = MlDsa65PublicKeyHandle([0x3Cu8; super::ML_DSA_65_HASH_LENGTH]);
+
+        let bytes = borsh::to_vec(&hash).unwrap();
+        assert_eq!(bytes, hash.0);
+        assert_eq!(MlDsa65PublicKeyHandle::try_from_slice(&bytes).unwrap(), hash);
+
+        let json = serde_json::to_string(&hash).unwrap();
+        assert_eq!(json, format!("\"{}\"", PublicKeyHandle::MlDsa65(hash)));
+        assert_eq!(serde_json::from_str::<MlDsa65PublicKeyHandle>(&json).unwrap(), hash);
+
+        let ed25519 = format!("\"ed25519:{}\"", super::Bs58(&[1u8; 32]));
+        assert!(serde_json::from_str::<MlDsa65PublicKeyHandle>(&ed25519).is_err());
     }
 
     /// Tag reservation is enforced both ways: tag 3 (the on-trie ML-DSA-65

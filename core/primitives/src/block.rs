@@ -26,7 +26,7 @@ use crate::{
     stateless_validation::chunk_endorsements_bitmap::ChunkEndorsementsBitmap,
     utils::get_block_metadata,
 };
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use itertools::Itertools;
 #[cfg(feature = "clock")]
 use near_primitives_core::types::ProtocolVersion;
@@ -52,7 +52,16 @@ pub enum BlockValidityError {
     },
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct BlockV1 {
     pub header: BlockHeader,
     pub chunks: Vec<ShardChunkHeaderV1>,
@@ -64,7 +73,16 @@ pub struct BlockV1 {
     pub vrf_proof: near_crypto::vrf::Proof,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct BlockV2 {
     pub header: BlockHeader,
     pub chunks: Vec<ShardChunkHeader>,
@@ -77,14 +95,32 @@ pub struct BlockV2 {
 }
 
 /// V2 -> V3: added BlockBodyV1
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct BlockV3 {
     pub header: BlockHeader,
     pub body: BlockBodyV1,
 }
 
 /// V3 -> V4: use versioned BlockBody
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct BlockV4 {
     pub header: BlockHeader,
     pub body: BlockBody,
@@ -92,7 +128,16 @@ pub struct BlockV4 {
 
 /// Versioned Block data structure.
 /// For each next version, document what are the changes between versions.
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum Block {

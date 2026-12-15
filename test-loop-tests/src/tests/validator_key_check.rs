@@ -5,7 +5,7 @@ use near_chain_configs::test_genesis::ValidatorsSpec;
 use near_chain_configs::test_utils::{TESTING_INIT_BALANCE, TESTING_INIT_STAKE};
 use near_crypto::KeyType;
 use near_o11y::testonly::init_test_logger;
-use near_primitives::action::{Action, StakeAction};
+use near_primitives::action::Action;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::AccountInfo;
 use near_primitives::validator_signer::InMemoryValidatorSigner;
@@ -78,10 +78,7 @@ fn test_validator_key_mismatch_after_on_chain_rotation() {
     let stake_tx = env.node(0).tx_from_actions(
         &accounts[2],
         &accounts[2],
-        vec![Action::Stake(Box::new(StakeAction {
-            stake: TESTING_INIT_STAKE,
-            public_key: on_chain_key,
-        }))],
+        vec![Action::stake(TESTING_INIT_STAKE, on_chain_key)],
     );
     env.node_runner(0).run_tx(stake_tx, Duration::seconds(5));
 

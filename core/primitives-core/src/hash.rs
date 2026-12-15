@@ -18,6 +18,7 @@ use std::io::Write;
     derive_more::AsMut,
     arbitrary::Arbitrary,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     borsh::BorshSerialize,
     ProtocolSchema,
 )]
