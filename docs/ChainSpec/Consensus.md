@@ -94,7 +94,7 @@ def on_block(self, block):
     if header.height <= self.head_height:
         return
 
-    last_final_block = store.get_block(header.last_final_block_hash)
+    last_final_block = store.get_block(header.last_final_block)
 
     self.head_height = header.height
     self.head_hash = block.hash()
