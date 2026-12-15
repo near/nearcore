@@ -1,6 +1,6 @@
 use crate::spice::data_manager::CodedId;
 use crate::spice::data_manager::certification;
-use near_chain::spice::all_stake_fallback::{fallback_eligible, is_fallback_only_chunk};
+use near_chain::spice::all_stake_fallback::ChunkRecipients;
 use near_chain::spice::chunk_application::shards_applied_itself;
 use near_chain::spice::core::get_uncertified_chunks;
 use near_chain::{Block, Error};
@@ -36,10 +36,7 @@ pub(crate) fn needed_items(
         if applied_itself.contains(&shard_id) {
             continue;
         }
-        let designated = epoch_manager
-            .get_chunk_validator_assignments(block.epoch_id(), shard_id, block.height())?
-            .contains(me);
-        if designated || is_fallback_only_chunk(epoch_manager, block, shard_id)? {
+        if ChunkRecipients::at_production(epoch_manager, block, shard_id)?.contains(me) {
             ids.push(CodedId::Witness(SpiceChunkId { block_hash: *block.hash(), shard_id }));
         }
     }
@@ -139,12 +136,9 @@ pub(crate) fn made_pullable_by(
             tracing::error!(target: "spice_data_distribution", ?chunk_id, "uncertified chunk's block header is missing");
             continue;
         };
-        let designated = epoch_manager
-            .get_chunk_validator_assignments(header.epoch_id(), chunk_id.shard_id, header.height())?
-            .contains(me);
-        if designated
-            || fallback_eligible(epoch_manager, &header, &chunk_info, parent.height() + 1)?
-        {
+        let recipients =
+            ChunkRecipients::carried_at(epoch_manager, &header, &chunk_info, parent.height() + 1)?;
+        if recipients.contains(me) {
             ids.push(CodedId::Witness(chunk_info.chunk_id));
         }
     }
