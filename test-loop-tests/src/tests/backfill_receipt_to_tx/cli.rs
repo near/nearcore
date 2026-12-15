@@ -108,7 +108,6 @@ fn test_backfill_matches_normal_processing() {
 
 /// Backfill is idempotent — running it twice produces the same result.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_backfill_idempotent() {
     init_test_logger();
 
@@ -190,7 +189,6 @@ fn test_backfill_idempotent() {
 /// 1. After completion, checkpoint equals the last processed height
 /// 2. Re-running from checkpoint processes 0 new entries (no skipped receipts)
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_checkpoint_does_not_skip_mid_height_receipts() {
     init_test_logger();
 
@@ -267,7 +265,6 @@ fn test_checkpoint_does_not_skip_mid_height_receipts() {
 /// then resumes from checkpoint+1 to head. Verifies that the combined
 /// result covers all heights with no gaps or duplicates.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_checkpoint_resume_after_partial_completion() {
     init_test_logger();
 
@@ -387,7 +384,6 @@ fn test_checkpoint_resume_after_partial_completion() {
 /// three store roles — exactly the silent-corruption failure mode Decision 2-A
 /// guards against.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_split_storage_wiring() {
     init_test_logger();
 
@@ -484,7 +480,6 @@ fn test_split_storage_wiring() {
 /// by running `process_one_batch` then deleting the checkpoint key. A full replay
 /// from genesis must produce identical final content (insert-only idempotency).
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_crash_between_entries_and_checkpoint_replay() {
     init_test_logger();
 

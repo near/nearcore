@@ -34,6 +34,7 @@ fn env_at(version: ProtocolVersion, signer: &AccountId) -> TestLoopEnv {
         .build()
 }
 
+// spice-ignore-ok: the test runs at a protocol version before spice.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 #[test]
 fn test_transfer_to_universal_account_rejected_while_banned() {
@@ -62,6 +63,7 @@ fn test_transfer_to_universal_account_rejected_while_banned() {
     );
 }
 
+// spice-ignore-ok: the test runs at a protocol version before spice.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 #[test]
 fn test_transfer_to_universal_account_creates_it_once_enabled() {
