@@ -1488,12 +1488,8 @@ impl ClientActor {
     /// finished because it was waiting for applying chunks to be done. This function checks
     /// if there are any "unfinished" blocks that are ready to be processed again and finish processing
     /// these blocks.
-    /// This function is called at two places, upon receiving ApplyChunkDoneMessage and `check_triggers`.
-    /// The job that executes applying chunks will send an ApplyChunkDoneMessage to ClientActor after
-    /// applying chunks is done, so when receiving ApplyChunkDoneMessage messages, ClientActor
-    /// calls this function to finish processing the unfinished blocks. ClientActor also calls
-    /// this function in `check_triggers`, because the actor queue may be blocked by other messages
-    /// and we want to prioritize block processing.
+    /// Called when `ApplyChunksDoneMessage` arrives. That message goes through the priority
+    /// sender (`ClientSenderForClient::new`), so it runs before other queued messages.
     fn try_process_unfinished_blocks(&mut self) {
         let _span = trace_span!(target: "client", "try_process_unfinished_blocks").entered();
         let (accepted_blocks, errors) = self.client.postprocess_ready_blocks(true);
