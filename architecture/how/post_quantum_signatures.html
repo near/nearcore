@@ -1,0 +1,487 @@
+<!DOCTYPE HTML>
+<html lang="en" class="sidebar-visible no-js light">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Post-Quantum Signatures (ML-DSA-65) - Guide to Nearcore Development</title>
+        <!-- Custom HTML head -->
+        <meta content="text/html; charset=utf-8" http-equiv="Content-Type">
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff" />
+
+        <link rel="icon" href="../../favicon.svg">
+        <link rel="shortcut icon" href="../../favicon.png">
+        <link rel="stylesheet" href="../../css/variables.css">
+        <link rel="stylesheet" href="../../css/general.css">
+        <link rel="stylesheet" href="../../css/chrome.css">
+        <link rel="stylesheet" href="../../css/print.css" media="print">
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../../fonts/fonts.css">
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" href="../../highlight.css">
+        <link rel="stylesheet" href="../../tomorrow-night.css">
+        <link rel="stylesheet" href="../../ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+    </head>
+    <body>
+        <!-- Provide site root to javascript -->
+        <script type="text/javascript">
+            var path_to_root = "../../";
+            var default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "navy" : "light";
+        </script>
+
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script type="text/javascript">
+            try {
+                var theme = localStorage.getItem('mdbook-theme');
+                var sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script type="text/javascript">
+            var theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            var html = document.querySelector('html');
+            html.classList.remove('no-js')
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add('js');
+        </script>
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script type="text/javascript">
+            var html = document.querySelector('html');
+            var sidebar = 'hidden';
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            }
+            html.classList.remove('sidebar-visible');
+            html.classList.add("sidebar-" + sidebar);
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <div class="sidebar-scrollbox">
+                <ol class="chapter"><li class="chapter-item expanded affix "><a href="../../index.html">Introduction</a></li><li class="chapter-item expanded affix "><li class="part-title">Protocol Specification</li><li class="chapter-item expanded "><a href="../../DataStructures/index.html"><strong aria-hidden="true">1.</strong> Data Structures</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../DataStructures/AccessKey.html"><strong aria-hidden="true">1.1.</strong> Access Keys</a></li><li class="chapter-item expanded "><a href="../../DataStructures/Account.html"><strong aria-hidden="true">1.2.</strong> Accounts</a></li><li class="chapter-item expanded "><a href="../../DataStructures/Block.html"><strong aria-hidden="true">1.3.</strong> Block and Block Header</a></li><li class="chapter-item expanded "><a href="../../DataStructures/DataTypes.html"><strong aria-hidden="true">1.4.</strong> Data Types</a></li><li class="chapter-item expanded "><a href="../../DataStructures/MerkleProof.html"><strong aria-hidden="true">1.5.</strong> Merkle Proofs</a></li><li class="chapter-item expanded "><a href="../../DataStructures/Transaction.html"><strong aria-hidden="true">1.6.</strong> Transaction</a></li></ol></li><li class="chapter-item expanded "><a href="../../ChainSpec/index.html"><strong aria-hidden="true">2.</strong> Chain Specification</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../ChainSpec/BlockProcessing.html"><strong aria-hidden="true">2.1.</strong> Block Processing</a></li><li class="chapter-item expanded "><a href="../../ChainSpec/Consensus.html"><strong aria-hidden="true">2.2.</strong> Consensus</a></li><li class="chapter-item expanded "><a href="../../ChainSpec/LightClient.html"><strong aria-hidden="true">2.3.</strong> Light Client</a></li><li class="chapter-item expanded "><a href="../../ChainSpec/SelectingBlockProducers.html"><strong aria-hidden="true">2.4.</strong> Selecting Chunk and Block Producers</a></li><li class="chapter-item expanded "><a href="../../ChainSpec/Transactions.html"><strong aria-hidden="true">2.5.</strong> Transactions in the Blockchain Layer</a></li><li class="chapter-item expanded "><a href="../../ChainSpec/Upgradability.html"><strong aria-hidden="true">2.6.</strong> Upgradability</a></li><li class="chapter-item expanded "><a href="../../ChainSpec/EpochAndStaking/index.html"><strong aria-hidden="true">2.7.</strong> Epochs and Staking</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../ChainSpec/EpochAndStaking/Epoch.html"><strong aria-hidden="true">2.7.1.</strong> Epoch</a></li><li class="chapter-item expanded "><a href="../../ChainSpec/EpochAndStaking/EpochManager.html"><strong aria-hidden="true">2.7.2.</strong> EpochManager</a></li><li class="chapter-item expanded "><a href="../../ChainSpec/EpochAndStaking/Staking.html"><strong aria-hidden="true">2.7.3.</strong> Staking and slashing</a></li></ol></li></ol></li><li class="chapter-item expanded "><a href="../../NetworkSpec/NetworkSpec.html"><strong aria-hidden="true">3.</strong> Network Specification</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../NetworkSpec/Messages.html"><strong aria-hidden="true">3.1.</strong> Messages</a></li><li class="chapter-item expanded "><a href="../../NetworkSpec/RoutingTableExchangeAlgorithm.html"><strong aria-hidden="true">3.2.</strong> Routing Table Exchange Algorithm</a></li></ol></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/index.html"><strong aria-hidden="true">4.</strong> Runtime Specification</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../RuntimeSpec/AccountStorage.html"><strong aria-hidden="true">4.1.</strong> Account Receipt Storage</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Actions.html"><strong aria-hidden="true">4.2.</strong> Actions</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/ApplyingChunk.html"><strong aria-hidden="true">4.3.</strong> Applying chunk</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Components/Components.html"><strong aria-hidden="true">4.4.</strong> Components</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../RuntimeSpec/Components/RuntimeCrate.html"><strong aria-hidden="true">4.4.1.</strong> Runtime Crate</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Components/BindingsSpec/BindingsSpec.html"><strong aria-hidden="true">4.4.2.</strong> Bindings Specification</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../RuntimeSpec/Components/BindingsSpec/ContextAPI.html"><strong aria-hidden="true">4.4.2.1.</strong> Context API</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Components/BindingsSpec/EconomicsAPI.html"><strong aria-hidden="true">4.4.2.2.</strong> Economics API</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Components/BindingsSpec/MathAPI.html"><strong aria-hidden="true">4.4.2.3.</strong> Math API</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Components/BindingsSpec/MiscellaneousAPI.html"><strong aria-hidden="true">4.4.2.4.</strong> Miscellaneous API</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Components/BindingsSpec/PromisesAPI.html"><strong aria-hidden="true">4.4.2.5.</strong> Promises API</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Components/BindingsSpec/RegistersAPI.html"><strong aria-hidden="true">4.4.2.6.</strong> Registers API</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Components/BindingsSpec/TrieAPI.html"><strong aria-hidden="true">4.4.2.7.</strong> Trie API</a></li></ol></li></ol></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Fees/Fees.html"><strong aria-hidden="true">4.5.</strong> Fees</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/FunctionCall.html"><strong aria-hidden="true">4.6.</strong> Function Call</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Preparation.html"><strong aria-hidden="true">4.7.</strong> Contract Preparation</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Receipts.html"><strong aria-hidden="true">4.8.</strong> Receipts</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Refunds.html"><strong aria-hidden="true">4.9.</strong> Refunds</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Runtime.html"><strong aria-hidden="true">4.10.</strong> Runtime</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Transactions.html"><strong aria-hidden="true">4.11.</strong> Transactions</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Scenarios/Scenarios.html"><strong aria-hidden="true">4.12.</strong> Scenarios</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../RuntimeSpec/Scenarios/FinancialTransaction.html"><strong aria-hidden="true">4.12.1.</strong> Financial Transaction</a></li><li class="chapter-item expanded "><a href="../../RuntimeSpec/Scenarios/CrossContractCall.html"><strong aria-hidden="true">4.12.2.</strong> Cross-ContractCall</a></li></ol></li></ol></li><li class="chapter-item expanded "><a href="../../Economics/Economics.html"><strong aria-hidden="true">5.</strong> Economics</a></li><li class="chapter-item expanded "><a href="../../GenesisConfig/GenesisConfig.html"><strong aria-hidden="true">6.</strong> GenesisConfig</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../GenesisConfig/ExtCostsConfig.html"><strong aria-hidden="true">6.1.</strong> ExtCostsConfig</a></li><li class="chapter-item expanded "><a href="../../GenesisConfig/VMConfig.html"><strong aria-hidden="true">6.2.</strong> VMConfig</a></li><li class="chapter-item expanded "><a href="../../GenesisConfig/StateRecord.html"><strong aria-hidden="true">6.3.</strong> StateRecord</a></li><li class="chapter-item expanded "><a href="../../GenesisConfig/RuntimeConfig.html"><strong aria-hidden="true">6.4.</strong> RuntimeConfig</a></li><li class="chapter-item expanded "><a href="../../GenesisConfig/RuntimeFeeConfig.html"><strong aria-hidden="true">6.5.</strong> RuntimeFeeConfig</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../GenesisConfig/RuntimeFeeConfig/AccessKeyCreationConfig.html"><strong aria-hidden="true">6.5.1.</strong> AccessKeyCreationConfig</a></li><li class="chapter-item expanded "><a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html"><strong aria-hidden="true">6.5.2.</strong> ActionCreationConfig</a></li><li class="chapter-item expanded "><a href="../../GenesisConfig/RuntimeFeeConfig/DataReceiptCreationConfig.html"><strong aria-hidden="true">6.5.3.</strong> DataReceiptCreationConfig</a></li><li class="chapter-item expanded "><a href="../../GenesisConfig/RuntimeFeeConfig/Fee.html"><strong aria-hidden="true">6.5.4.</strong> Fee</a></li><li class="chapter-item expanded "><a href="../../GenesisConfig/RuntimeFeeConfig/Fraction.html"><strong aria-hidden="true">6.5.5.</strong> Fraction</a></li><li class="chapter-item expanded "><a href="../../GenesisConfig/RuntimeFeeConfig/StorageUsageConfig.html"><strong aria-hidden="true">6.5.6.</strong> StorageUsageConfig</a></li></ol></li></ol></li><li class="chapter-item expanded "><li class="part-title">Architecture</li><li class="chapter-item expanded "><a href="../../architecture/index.html"><strong aria-hidden="true">7.</strong> Overview</a></li><li class="chapter-item expanded "><a href="../../architecture/how/index.html"><strong aria-hidden="true">8.</strong> How neard works</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../architecture/how/sync.html"><strong aria-hidden="true">8.1.</strong> How Sync Works</a></li><li class="chapter-item expanded "><a href="../../architecture/how/gc.html"><strong aria-hidden="true">8.2.</strong> Garbage Collection</a></li><li class="chapter-item expanded "><a href="../../architecture/how/epoch.html"><strong aria-hidden="true">8.3.</strong> How Epoch Works</a></li><li class="chapter-item expanded "><a href="../../architecture/how/tx_routing.html"><strong aria-hidden="true">8.4.</strong> Transaction Routing</a></li><li class="chapter-item expanded "><a href="../../architecture/how/tx_receipts.html"><strong aria-hidden="true">8.5.</strong> Transactions And Receipts</a></li><li class="chapter-item expanded "><a href="../../architecture/how/cross-shard.html"><strong aria-hidden="true">8.6.</strong> Cross shard transactions - deep dive</a></li><li class="chapter-item expanded "><a href="../../architecture/how/gas.html"><strong aria-hidden="true">8.7.</strong> Gas</a></li><li class="chapter-item expanded "><a href="../../architecture/how/receipt-congestion.html"><strong aria-hidden="true">8.8.</strong> Receipt Congestion</a></li><li class="chapter-item expanded "><a href="../../architecture/how/meta-tx.html"><strong aria-hidden="true">8.9.</strong> Meta transactions</a></li><li class="chapter-item expanded "><a href="../../architecture/how/serialization.html"><strong aria-hidden="true">8.10.</strong> Serialization: Borsh, Json, ProtoBuf</a></li><li class="chapter-item expanded "><a href="../../architecture/how/proofs.html"><strong aria-hidden="true">8.11.</strong> Proofs</a></li><li class="chapter-item expanded "><a href="../../architecture/how/resharding_v2.html"><strong aria-hidden="true">8.12.</strong> Resharding V2</a></li><li class="chapter-item expanded "><a href="../../architecture/how/optimistic_block.html"><strong aria-hidden="true">8.13.</strong> Optimistic block</a></li><li class="chapter-item expanded "><a href="../../architecture/how/post_quantum_signatures.html" class="active"><strong aria-hidden="true">8.14.</strong> Post-Quantum Signatures (ML-DSA-65)</a></li></ol></li><li class="chapter-item expanded "><a href="../../architecture/next/index.html"><strong aria-hidden="true">9.</strong> How neard will work</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../architecture/next/catchup_and_state_sync.html"><strong aria-hidden="true">9.1.</strong> Catchup and state sync improvements</a></li><li class="chapter-item expanded "><a href="../../architecture/next/malicious_chunk_producer_and_phase2.html"><strong aria-hidden="true">9.2.</strong> Malicious producers and phase 2</a></li></ol></li><li class="chapter-item expanded "><a href="../../architecture/storage.html"><strong aria-hidden="true">10.</strong> Storage</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../architecture/storage/flow.html"><strong aria-hidden="true">10.1.</strong> Storage Request Flow</a></li><li class="chapter-item expanded "><a href="../../architecture/storage/trie_storage.html"><strong aria-hidden="true">10.2.</strong> Trie Storage</a></li><li class="chapter-item expanded "><a href="../../architecture/storage/database.html"><strong aria-hidden="true">10.3.</strong> Database Format</a></li><li class="chapter-item expanded "><a href="../../architecture/storage/flat_storage.html"><strong aria-hidden="true">10.4.</strong> Flat Storage</a></li></ol></li><li class="chapter-item expanded "><a href="../../architecture/network.html"><strong aria-hidden="true">11.</strong> Network</a></li><li class="chapter-item expanded "><a href="../../architecture/gas/index.html"><strong aria-hidden="true">12.</strong> Gas Cost Parameters</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../architecture/gas/parameter_definition.html"><strong aria-hidden="true">12.1.</strong> Parameter Definitions</a></li><li class="chapter-item expanded "><a href="../../architecture/gas/gas_profile.html"><strong aria-hidden="true">12.2.</strong> Gas Profile</a></li><li class="chapter-item expanded "><a href="../../architecture/gas/estimator.html"><strong aria-hidden="true">12.3.</strong> Runtime Parameter Estimator</a></li></ol></li><li class="chapter-item expanded "><li class="part-title">Practices</li><li class="chapter-item expanded "><a href="../../practices/index.html"><strong aria-hidden="true">13.</strong> Overview</a></li><li class="chapter-item expanded "><a href="../../practices/rust.html"><strong aria-hidden="true">14.</strong> Rust 🦀</a></li><li class="chapter-item expanded "><a href="../../practices/workflows/index.html"><strong aria-hidden="true">15.</strong> Workflows</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../practices/workflows/run_a_node.html"><strong aria-hidden="true">15.1.</strong> Run a Node</a></li><li class="chapter-item expanded "><a href="../../practices/workflows/deploy_a_contract.html"><strong aria-hidden="true">15.2.</strong> Deploy a Contract</a></li><li class="chapter-item expanded "><a href="../../practices/workflows/gas_estimations.html"><strong aria-hidden="true">15.3.</strong> Run Gas Estimations</a></li><li class="chapter-item expanded "><a href="../../practices/workflows/localnet_on_many_machines.html"><strong aria-hidden="true">15.4.</strong> Localnet on many machines</a></li><li class="chapter-item expanded "><a href="../../practices/workflows/io_trace.html"><strong aria-hidden="true">15.5.</strong> IO tracing</a></li><li class="chapter-item expanded "><a href="../../practices/workflows/profiling.html"><strong aria-hidden="true">15.6.</strong> Profiling</a></li><li class="chapter-item expanded "><a href="../../practices/workflows/benchmarks.html"><strong aria-hidden="true">15.7.</strong> Benchmarks</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../practices/workflows/benchmarking_synthetic_workloads.html"><strong aria-hidden="true">15.7.1.</strong> Synthetic Workloads</a></li><li class="chapter-item expanded "><a href="../../practices/workflows/benchmarking_chunk_application_on_native_transfers.html"><strong aria-hidden="true">15.7.2.</strong> Native Transfer Chunk Application</a></li></ol></li><li class="chapter-item expanded "><a href="../../practices/workflows/otel_traces.html"><strong aria-hidden="true">15.8.</strong> Working with OpenTelemetry Traces</a></li><li class="chapter-item expanded "><a href="../../practices/workflows/futex_contention.html"><strong aria-hidden="true">15.9.</strong> Futex contention</a></li></ol></li><li class="chapter-item expanded "><a href="../../practices/style.html"><strong aria-hidden="true">16.</strong> Code Style</a></li><li class="chapter-item expanded "><a href="../../practices/docs.html"><strong aria-hidden="true">17.</strong> Documentation</a></li><li class="chapter-item expanded "><a href="../../practices/tracking_issues.html"><strong aria-hidden="true">18.</strong> Tracking Issues</a></li><li class="chapter-item expanded "><a href="../../practices/security_vulnerabilities.html"><strong aria-hidden="true">19.</strong> Security Vulnerabilities</a></li><li class="chapter-item expanded "><a href="../../practices/fast_builds.html"><strong aria-hidden="true">20.</strong> Fast Builds</a></li><li class="chapter-item expanded "><a href="../../practices/dependencies.html"><strong aria-hidden="true">21.</strong> Dependencies</a></li><li class="chapter-item expanded "><a href="../../practices/testing/index.html"><strong aria-hidden="true">22.</strong> Testing</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../../practices/testing/python_tests.html"><strong aria-hidden="true">22.1.</strong> Python Tests</a></li><li class="chapter-item expanded "><a href="../../practices/testing/test_utils.html"><strong aria-hidden="true">22.2.</strong> Testing Utils</a></li><li class="chapter-item expanded "><a href="../../practices/testing/coverage.html"><strong aria-hidden="true">22.3.</strong> Test Coverage</a></li></ol></li><li class="chapter-item expanded "><a href="../../practices/protocol_upgrade.html"><strong aria-hidden="true">23.</strong> Protocol Upgrade</a></li><li class="chapter-item expanded affix "><li class="part-title">Advanced configuration</li><li class="chapter-item expanded "><a href="../../advanced_configuration/networking.html"><strong aria-hidden="true">24.</strong> Networking</a></li><li class="chapter-item expanded affix "><li class="part-title">Custom test networks</li><li class="chapter-item expanded "><a href="../../../pytest/tests/mocknet/docs/forknet_scenario.html"><strong aria-hidden="true">25.</strong> Forknet scenarios</a></li><li class="chapter-item expanded "><a href="../../../pytest/tests/mocknet/docs/mirror.html"><strong aria-hidden="true">26.</strong> Mirror tool</a></li><li class="chapter-item expanded affix "><li class="part-title">Misc</li><li class="chapter-item expanded "><a href="../../misc/index.html"><strong aria-hidden="true">27.</strong> Overview</a></li><li class="chapter-item expanded "><a href="../../misc/state_sync_dump.html"><strong aria-hidden="true">28.</strong> State Sync Dump</a></li><li class="chapter-item expanded "><a href="../../misc/archival_data_recovery.html"><strong aria-hidden="true">29.</strong> Archival node - recovery of missing data</a></li><li class="chapter-item expanded "><a href="../../grafana-mcp-setup.html"><strong aria-hidden="true">30.</strong> Grafana MCP Setup for Claude Code</a></li><li class="chapter-item expanded "><a href="../../zulip-mcp-setup.html"><strong aria-hidden="true">31.</strong> Zulip MCP Setup for Claude Code</a></li></ol>
+            </div>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky bordered">
+                    <div class="left-buttons">
+                        <button id="sidebar-toggle" class="icon-button" type="button" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </button>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light (default)</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Guide to Nearcore Development</h1>
+
+                    <div class="right-buttons">
+                        <a href="../../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/near/nearcore/tree/master/docs" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/near/nearcore/edit/master/docs/./architecture/how/post_quantum_signatures.md" title="Suggest an edit" aria-label="Suggest an edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script type="text/javascript">
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
+<h1 id="post-quantum-signatures-ml-dsa-65"><a class="header" href="#post-quantum-signatures-ml-dsa-65">Post-Quantum Signatures (ML-DSA-65)</a></h1>
+<!-- cspell:ignore crockford -->
+<p>This document captures the main design decisions and known caveats of
+the post-quantum transaction-signature integration. It does not list every
+code change. For full details, read the integration PR
+(<a href="https://github.com/near/nearcore/pull/15731">#15731</a>), the stabilization PR
+(<a href="https://github.com/near/nearcore/pull/15878">#15878</a>, protocol version 85),
+the specification in
+<a href="https://github.com/near/NEPs/blob/master/neps/nep-0645.md">NEP-645</a>, and the
+cross-references below. This document describes nearcore 2.15 (stable protocol
+version 89).</p>
+<h2 id="summary"><a class="header" href="#summary">Summary</a></h2>
+<p>NEAR supports a third transaction-signature scheme - FIPS 204 <strong>ML-DSA-65</strong> -
+alongside the existing <code>ed25519</code> and <code>secp256k1</code> schemes. Existing schemes are
+NOT deprecated. ML-DSA-65 is accepted in transactions and as access keys.</p>
+<p>Contracts can also verify ML-DSA-65 signatures on-chain through the
+<code>ml_dsa_verify</code> host function (§6).</p>
+<p>Scope of the integration: transaction signing, access keys, and the
+<code>ml_dsa_verify</code> host function. Validator keys and block/chunk signatures remain
+unchanged and are out of scope. NEAR-style and ETH-style implicit accounts are
+also unchanged. <code>0u</code> universal accounts (see
+<a href="https://github.com/near/nearcore/issues/16096">#16096</a>) can be created with
+ML-DSA-65 full-access keys already installed (§3).</p>
+<h2 id="key-design-decisions"><a class="header" href="#key-design-decisions">Key design decisions</a></h2>
+<h3 id="1-algorithm-and-library"><a class="header" href="#1-algorithm-and-library">1. Algorithm and library</a></h3>
+<ul>
+<li><strong>ML-DSA-65</strong> is the medium of the three FIPS 204 variants (44 / 65 / 87).
+NIST Security Category 3 (~192-bit classical, ~96-bit Grover-equivalent).
+Sizes: pubkey 1952 B, signature 3309 B, raw private key 4032 B.</li>
+<li>Implementation: <code>aws_lc_rs::signature::ML_DSA_65</code> from <code>aws-lc-rs</code>, backed
+by <code>aws-lc-sys</code> (AWS-LC). nearcore uses the crate's default features. The
+library was recommended by Trail of Bits.</li>
+<li>The workspace <code>Cargo.toml</code> specifies <code>aws-lc-rs = &quot;1.18.2&quot;</code>, which allows
+any compatible 1.x release. A <code>Cargo.lock</code> update alone can therefore change
+the locked version. Rerun the ML-DSA-65 benchmarks whenever the locked version changes.</li>
+</ul>
+<h3 id="2-publickey-enum-extension-and-publickeyhandle-split"><a class="header" href="#2-publickey-enum-extension-and-publickeyhandle-split">2. <code>PublicKey</code> enum extension and <code>PublicKeyHandle</code> split</a></h3>
+<p><code>PublicKey</code> gains exactly one new variant - the full pubkey - and uses borsh
+tag <code>2</code>:</p>
+<ul>
+<li><code>PublicKey::MLDSA65(MlDsa65PublicKey)</code> - full 1952-byte public key. Carried
+in transactions, actions, and any wire format. Used for signature
+verification. Reports <code>key_type() == KeyType::MLDSA65</code>.</li>
+</ul>
+<p>The hash form does <strong>not</strong> live on <code>PublicKey</code>. It lives on a separate
+<code>PublicKeyHandle</code> enum, which is the type used by the trie-key layer, view-API
+responses and the state init of <code>0u</code> accounts (§3):</p>
+<ul>
+<li><code>PublicKeyHandle::ED25519(ED25519PublicKey)</code> - borsh tag <code>0</code>, byte-identical to
+<code>PublicKey::ED25519</code>'s encoding.</li>
+<li><code>PublicKeyHandle::SECP256K1(Secp256K1PublicKey)</code> - borsh tag <code>1</code>, byte-identical
+to <code>PublicKey::SECP256K1</code>'s encoding.</li>
+<li><code>PublicKeyHandle::MlDsa65(MlDsa65PublicKeyHandle)</code> - borsh tag <code>3</code> (named
+<code>KeyTag::MlDsa65Hash</code> in the code), holding a 32-byte SHA3-256 digest. It
+comes from parsing a trie key (e.g. <code>view_access_key_list</code>), from
+<code>From&lt;&amp;PublicKey&gt;</code> on a known full ML-DSA-65 pubkey, or from decoding a <code>0u</code>
+account's state init. It cannot sign and cannot verify.</li>
+</ul>
+<p>The tag spaces are deliberately disjoint across the two types: <code>PublicKey</code>
+owns <code>{0, 1, 2}</code>, <code>PublicKeyHandle</code> owns <code>{0, 1, 3}</code>. Tag <code>2</code> (full ML-DSA-65 key)
+is reserved on <code>PublicKey</code> and is by construction never written into the
+trie; tag <code>3</code> (hash) is reserved on <code>PublicKeyHandle</code> and never decodes as a
+<code>PublicKey</code>. This makes &quot;a full ML-DSA-65 key in the trie&quot; and &quot;an ML-DSA-65
+hash used as a signing key&quot; both unrepresentable at the type level.</p>
+<p>A <code>UniversalStateInit</code> action or an <code>EccTransaction</code> (an external contract
+call, which has no signer, public key, nonce or signature) can carry a state
+init whose full-access keys are <code>PublicKeyHandle</code> values. So the hash form also
+appears in transactions and receipts.</p>
+<p>Boxed inner storage (<code>Box&lt;[u8; 1952]&gt;</code>, <code>Box&lt;[u8; 3309]&gt;</code>, <code>Box&lt;[u8; 4032]&gt;</code>)
+is mandatory: an inline-sized variant would inflate every <code>PublicKey</code> /
+<code>Signature</code> / <code>SecretKey</code> to ~2 KiB everywhere it is held.</p>
+<h3 id="3-trie-storage-hashing"><a class="header" href="#3-trie-storage-hashing">3. Trie-storage hashing</a></h3>
+<p>ML-DSA-65 access keys are stored <strong>by hash, not by pubkey</strong>. The trie-key
+encoding for an <code>AccessKey</code> entry is:</p>
+<div class="table-wrapper"><table><thead><tr><th>variant</th><th>encoding (after column + account id)</th></tr></thead><tbody>
+<tr><td>ED25519</td><td><code>[tag=0] \|\| 32-byte raw pubkey</code></td></tr>
+<tr><td>SECP256K1</td><td><code>[tag=1] \|\| 64-byte raw pubkey</code></td></tr>
+<tr><td>ML-DSA-65</td><td><code>[tag=3] \|\| sha3_256(domain_tag \|\| raw_pubkey)</code> (33 bytes total)</td></tr>
+</tbody></table>
+</div>
+<p>Domain tag: <code>b&quot;near:ml-dsa-65-pubkey-hash:v1&quot;</code>, hashed before the pubkey
+bytes. Prevents collisions with other SHA-3 uses in the protocol. The tag is
+public as <code>near_crypto::hash_domain::HashDomainTag::MlDsa65PubkeyV1</code>, and
+<code>MlDsa65PublicKey::to_public_key_handle()</code> computes the hash, so wallets can
+compute the on-trie identifier from their own pubkey.</p>
+<p>SHA3-256 was chosen because a 256-bit digest is secure enough for the
+access-key lookup. A short digest also lets a key be named without its full
+1952-byte pubkey.</p>
+<p><code>0u</code> universal accounts use the short digest to name
+keys. A <code>0u</code> account is created from a state init (<code>UniversalStateInit</code>): the
+account's initial contract code, storage and full-access keys. The state init
+lists those keys as <code>PublicKeyHandle</code> values, so an ML-DSA-65 key is installed
+from its hash alone (<code>runtime/runtime/src/universal_account_id.rs</code>). The
+account id is not the key hash. It is <code>0u</code> followed by the Crockford base32
+encoding of the SHA3-256 of the raw state-init bytes. So the account id depends
+on every key, the code and the data in the state init. Any account can also
+add an ML-DSA-65 key with <code>AddKey</code>.</p>
+<p>Storage impact: an ML-DSA-65 access key occupies 33 bytes in the trie key
+portion versus 1953 if stored raw - about a 98% reduction. Storage stake
+drops from ~0.0200 NEAR (if stored raw) to ~0.00082 NEAR per full-access key -
+identical to an ed25519 key (same 33-byte trie id), a ~24x reduction once the
+fixed AccessKey body and per-record overhead (present in both forms) are
+counted.</p>
+<p>UX consequence: <code>view_access_key_list</code> returns <code>ml-dsa-65-hash:&lt;bs58&gt;</code> for
+ML-DSA-65 entries. Wallets and indexers must know their own pubkey to match
+chain entries to known keys. This matches the model already in use for
+ETH-style implicit accounts.</p>
+<h3 id="4-storage-usage-and-fee-plumbing"><a class="header" href="#4-storage-usage-and-fee-plumbing">4. Storage usage and fee plumbing</a></h3>
+<p><code>PublicKey</code> has two lengths:</p>
+<ul>
+<li><code>len()</code> reports the borsh-encoded length (33 / 65 / 1953 across the
+three <code>PublicKey</code> variants).</li>
+<li><code>trie_id_len()</code> reports the on-trie length (33 / 65 / <strong>33</strong>).</li>
+</ul>
+<p>The two diverge only for <code>PublicKey::MLDSA65</code>.</p>
+<p>The storage-stake calculation
+(<code>runtime/runtime/src/access_keys.rs::access_key_storage_usage</code>) uses
+<code>trie_id_len()</code>. Storage accounting for the keys in a <code>0u</code> account's state
+init uses <code>trie_id_len()</code> as well.</p>
+<p>The gas-key fee helpers (<code>gas_key_*_fee</code> in <code>core/parameters/src/cost.rs</code>) are
+called from <code>core/primitives/src/fees.rs</code> (transaction path) and
+<code>runtime/near-vm-runner/src/logic/host.rs</code> (host-function path). Two kinds of
+fee depend on the key length. One is the send (transmission) fee of
+<code>TransferToGasKey</code> and <code>WithdrawFromGasKey</code>. The other is the exec (storage)
+fee of those two actions and of adding a gas key. Two cases currently use the
+wrong length:</p>
+<ul>
+<li>In the transaction path, the <code>TransferToGasKey</code> and <code>WithdrawFromGasKey</code>
+send fee uses <code>trie_id_len()</code> (33 bytes, the on-trie length) instead of
+<code>len()</code> (1953 bytes, the borsh-encoded wire length).</li>
+<li>In the host-function path, the gas-key exec fee uses <code>len()</code> (1953 bytes,
+the borsh-encoded wire length) instead of <code>trie_id_len()</code> (33 bytes, the
+on-trie length). This applies to both the transfer and the add-key host
+functions.</li>
+</ul>
+<p>The other cases use the right length: the host-function send fee uses
+<code>len()</code>, and the transaction-path exec fees use <code>trie_id_len()</code>. For ed25519
+and secp256k1 keys the two lengths are equal, so only ML-DSA-65 keys are
+affected. A nightly-only protocol feature, <code>FixMlDsaCostCharging</code> (protocol
+version 157), switches those two cases to the expected lengths. It is not
+part of any release.</p>
+<h3 id="5-variable-time-verify"><a class="header" href="#5-variable-time-verify">5. Variable-time verify</a></h3>
+<p>ML-DSA verify is variable-time (rejection sampling on signature generation
+sets up patterns that show as small variance on verify).</p>
+<ul>
+<li>Concrete verify-time distribution from benches at
+<code>core/crypto/benches/{signatures.rs, verify_distribution.rs, ml_dsa_worst_case.rs}</code>: mean ≈ 80 µs (vs ~32 µs ed25519); the tail
+(p99.9 ≈ 170 µs, p99.99+ up to ~1.3 ms) is OS scheduling noise, not
+signature content - <strong>verified by benchmark</strong>: verify time is flat across
+all signature hint-weights (and a single fixed signature reproduces the
+whole distribution), so no maliciously-crafted signature can blow up
+verification time.</li>
+<li>Pricing: charged as <strong>gas at transaction conversion</strong> via the
+<code>ml_dsa_65_verification_cost</code> runtime parameter (100 Ggas - the extra
+verification cost of ML-DSA-65 over the classical schemes: ~2x the measured
+~50 µs mean difference at the 1 Tgas/s calibration target, leaving tail
+headroom). The charge is added to the transaction's <em>burnt</em> gas (per
+signature, including each <code>Delegate</code> action's inner signer), so it raises
+what the signer pays to buy the transaction but never the gas available to
+the resulting receipts; in-contract cross-contract calls are unaffected.
+<code>RuntimeFeesConfig</code> holds the charge per scheme in
+<code>signature_verification_costs: EnumMap&lt;SignatureKind, ParameterCost&gt;</code>.
+ed25519 and secp256k1 cost 0 there; only ML-DSA-65 has the extra charge.
+Pricing assumes no AVX2, which nodes are not required to have.</li>
+<li>Compute for a <code>Delegate</code> action's inner signature. Compute is counted
+against each shard's per-chunk compute limit, separately from gas. The inner
+signature is verified in <code>apply_delegate_action</code>, on the shard of the outer
+transaction's receiver, which is the delegate action's sender. Currently, its
+verification compute is counted on the shard of the outer
+transaction's signer (the relayer), when the transaction is converted to a
+receipt. The verification gas is burnt at that conversion. A nightly-only
+protocol feature, <code>FixMlDsaCostCharging</code> (protocol version 157), counts the
+compute on the receiver's shard instead. It is not part of any release.</li>
+</ul>
+<h3 id="6-ml_dsa_verify-host-function"><a class="header" href="#6-ml_dsa_verify-host-function">6. <code>ml_dsa_verify</code> host function</a></h3>
+<p>Contracts verify ML-DSA-65 signatures on-chain through <code>ml_dsa_verify</code>:</p>
+<pre><code class="language-text">ml_dsa_verify(sig_len, sig_ptr, msg_len, msg_ptr, pub_key_len, pub_key_ptr) -&gt; u64
+</code></pre>
+<ul>
+<li>Inputs follow the usual memory-or-register convention: pass <code>u64::MAX</code> as a
+length to declare that the corresponding pointer is a register id. Returns 1
+for a valid signature, 0 for an invalid one.</li>
+<li>The signature must be 3309 bytes and the public key the 1952-byte raw FIPS 204
+encoding. A length mismatch aborts the call with
+<code>HostError::MlDsaVerifyInvalidInput</code>; well-sized inputs that simply fail to
+verify return 0.</li>
+<li>The message is handed to the verifier as-is - ML-DSA hashes it internally, so
+the caller must not pre-hash - with an empty context string, matching
+transaction-level ML-DSA-65 signatures.</li>
+</ul>
+<p>Gas:</p>
+<div class="table-wrapper"><table><thead><tr><th>parameter</th><th>value</th></tr></thead><tbody>
+<tr><td><code>wasm_ml_dsa_verify_base</code></td><td><code>540_000_000_000</code> (540 Ggas)</td></tr>
+<tr><td><code>wasm_ml_dsa_verify_byte</code></td><td><code>11_000_000</code> (11 Mgas)</td></tr>
+</tbody></table>
+</div>
+<h3 id="7-out-of-scope-and-why"><a class="header" href="#7-out-of-scope-and-why">7. Out-of-scope (and why)</a></h3>
+<ul>
+<li><strong>Validator / staking keys</strong> stay ed25519. A stake action may also carry the
+hash of a validator's ML-DSA-65 key, see §9. <code>is_valid_staking_key</code>
+(<code>core/crypto/src/key_conversion.rs</code>) still returns false for any ML-DSA-65
+variant.</li>
+<li><strong>Implicit accounts</strong>: NEAR-style and ETH-style implicit accounts are unchanged,
+because their ids come from an ed25519 or secp256k1 key. The post-quantum
+implicit account is the <code>0u</code> universal account, whose id comes from a state
+init that can hold ML-DSA-65 keys (§3).</li>
+<li><strong>ETH wallet contract</strong> (<code>integration-tests/src/tests/features/wallet_contract.rs</code>)
+marks ML-DSA-65 unreachable in the AddKey selector path - wallet contracts
+are explicitly ed25519/secp256k1.</li>
+</ul>
+<h3 id="9-hybrid-staking-key-nightly-postquantumcheckpoints"><a class="header" href="#9-hybrid-staking-key-nightly-postquantumcheckpoints">9. Hybrid staking key (nightly, <code>PostQuantumCheckpoints</code>)</a></h3>
+<p>A stake action can carry an Ed25519 key together with the hash of a validator's
+ML-DSA-65 key. Staking pools cannot be upgraded, so the pair travels in the
+encoding of a SECP256K1 public key (tag <code>1</code>, 64 bytes), which was never a valid
+staking key: the 32 bytes of the Ed25519 key, then the 32-byte hash
+(<code>MlDsa65PublicKey::to_public_key_handle</code>).</p>
+<ul>
+<li><code>StakeAction.public_key</code> is a <code>StakingKey</code> (<code>core/crypto/src/staking_key.rs</code>).
+Its borsh, serde and JSON schema encodings are those of <code>PublicKey</code>, and the
+conversion to and from it is lossless, so transaction hashes and RPC views do
+not change. Decoding accepts everything <code>PublicKey</code> accepts, so an unsuitable
+key is still rejected by action validation, not by deserialization.</li>
+<li><code>promise_batch_action_stake</code> is unchanged. It already accepted a SECP256K1
+key, and only action validation rejected it.</li>
+<li>Before <code>PostQuantumCheckpoints</code> a hybrid key is rejected with the same
+<code>UnsuitableStakingKey</code> error as before, carrying the SECP256K1 key. The error
+is part of old receipt outcomes. From the feature on, the Ed25519 half has to
+pass <code>is_valid_ed25519_staking_key</code>. The hash is not checked.</li>
+<li>A real SECP256K1 key has the same encoding and stays invalid, with the same
+error. About 1 in 16 of them would otherwise pass, because their first half
+is a valid Ed25519 key. They are told apart by the curve: the 64 bytes of a
+real key are a point of secp256k1, and those of a hybrid key are not, except
+with probability about 2^-256. <code>StakingKey::from</code> makes such a key
+<code>Unsupported</code>.</li>
+<li>A hybrid key makes a <code>ValidatorStake::V2</code> proposal, which is the Ed25519 key,
+the stake and the hash. An Ed25519 key still makes a <code>V1</code> one, so nothing
+changes for validators without a hash. Nothing signs with the hash yet.</li>
+<li>The proposal goes through the chunk header, <code>BlockInfo</code> and <code>EpochInfo</code>
+unchanged, and a validator that does not stake again keeps its hash in the
+next epoch. Staking again with an Ed25519 key drops it.</li>
+<li><code>next_bp_hash</code> is computed from the borsh encoding of <code>ValidatorStake</code>, so it
+covers the hashes. That makes them part of the epoch sync proof.
+<code>ValidatorStakeView::V2</code> carries the hash, so a light client can still
+recompute the hash of <code>next_bps</code>.</li>
+</ul>
+<h2 id="caveats"><a class="header" href="#caveats">Caveats</a></h2>
+<ol>
+<li>
+<p><strong>Borsh tag 2 is irreversibly assigned to <code>PublicKey::MLDSA65</code></strong> and
+tag 3 to <code>PublicKeyHandle::MlDsa65</code>. Once any block on a network has
+accepted an ML-DSA-65 transaction or AddKey, the tag-2 → full-pubkey and
+tag-3 → hash decodings are part of the chain's history.</p>
+</li>
+<li>
+<p><strong><code>PublicKey::trie_id_len()</code> is a new contract</strong> that all storage-cost code
+must respect. Callers that use <code>len()</code> for trie-storage costing misprice
+ML-DSA-65 keys by ~1900 bytes. Two gas-key fees currently use the wrong
+length; see §4.</p>
+</li>
+<li>
+<p><strong>Variable-time verify</strong>: bounded but real. Gas pricing must cover the
+worst-case observed verify, not the average - this applies to both
+<code>ml_dsa_65_verification_cost</code> (§5) and <code>wasm_ml_dsa_verify_base</code> (§6).</p>
+</li>
+<li>
+<p><strong><code>Bs58</code> helper allocates on the heap.</strong> ML-DSA-65 pubkeys and signatures
+are too large for a fixed 96-byte stack buffer.</p>
+</li>
+<li>
+<p><strong><code>view_access_key_list</code> returns hashes, not pubkeys</strong>, for ML-DSA-65
+entries (§3).</p>
+</li>
+</ol>
+<h2 id="transaction-size"><a class="header" href="#transaction-size">Transaction size</a></h2>
+<p><code>SignedTransaction::get_size()</code> counts only the inner <code>Transaction</code> body.
+<code>SignedTransaction::wire_size()</code> returns the full borsh length, signature
+included, and <code>size_for_limits()</code> uses it for the <code>max_transaction_size</code> and
+<code>combined_transactions_size_limit</code> checks. <code>combined_transactions_size_limit</code>
+bounds the transaction bytes in the <code>ChunkStateWitness</code>. The mempool also
+counts <code>wire_size()</code>.</p>
+<p>Pricing the extra size, for example a per-byte gas charge at conversion time
+like the verification cost, is deferred. Counting <code>wire_size()</code> in the limits
+already keeps the witness size correct without it. <code>AddKey</code> and <code>DeleteKey</code>
+also have no per-byte charge for the ~1952-byte pubkey they carry.</p>
+<p>Action receipts carry the signer's full key in <code>signer_public_key</code>, or in
+<code>AuthorizationContext::AccessKey</code> for <code>ActionReceiptV3</code>. For an ML-DSA-65
+signer, the <code>signer_account_pk</code> host function returns the 1953-byte
+borsh-encoded key, and the contract pays the register-write cost for all 1953
+bytes.</p>
+<h2 id="known-gaps"><a class="header" href="#known-gaps">Known gaps</a></h2>
+<ol>
+<li>
+<p><strong>Mirror <code>show-keys from-pubkey</code> only accepts full pubkeys.</strong>
+<code>tools/mirror/src/key_util.rs::map_pub_key</code> parses a <code>PublicKey</code>, so the
+<code>ml-dsa-65-hash:</code> form that <code>view_access_key_list</code> returns - and that the
+other <code>show-keys</code> subcommands print - is rejected. Every other mirror and
+fork-network entry point maps ML-DSA-65 keys via <code>map_key_handle</code>.</p>
+</li>
+<li>
+<p><strong>Wallet/SDK support for the hash form.</strong> Add support for the
+<code>ml-dsa-65-hash:&lt;bs58&gt;</code> key format to <code>near-api-js</code> and <code>near-cli-rs</code>
+(external repos). The RPC format is described in §3.</p>
+</li>
+</ol>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../../architecture/how/optimistic_block.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+                            <a rel="next" href="../../architecture/next/index.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../../architecture/how/optimistic_block.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+                    <a rel="next" href="../../architecture/next/index.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+        <script type="text/javascript">
+            window.playground_copyable = true;
+        </script>
+        <script src="../../elasticlunr.min.js" type="text/javascript" charset="utf-8"></script>
+        <script src="../../mark.min.js" type="text/javascript" charset="utf-8"></script>
+        <script src="../../searcher.js" type="text/javascript" charset="utf-8"></script>
+        <script src="../../clipboard.min.js" type="text/javascript" charset="utf-8"></script>
+        <script src="../../highlight.js" type="text/javascript" charset="utf-8"></script>
+        <script src="../../book.js" type="text/javascript" charset="utf-8"></script>
+
+        <!-- Custom JS scripts -->
+    </body>
+</html>
