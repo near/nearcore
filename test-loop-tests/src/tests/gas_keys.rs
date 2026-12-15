@@ -71,7 +71,7 @@ pub(crate) fn get_gas_key_nonce(
         .rpc_node()
         .runtime_query(QueryRequest::ViewGasKeyNonces {
             account_id: account_id.clone(),
-            public_key: public_key.clone(),
+            public_key: public_key.into(),
         })
         .unwrap();
     let QueryResponseKind::GasKeyNonces(view) = response.kind else {
@@ -752,7 +752,7 @@ fn test_gas_key_add_full_access_host_function() {
         .rpc_node()
         .runtime_query(QueryRequest::ViewGasKeyNonces {
             account_id: account,
-            public_key: gas_key_signer.public_key(),
+            public_key: gas_key_signer.public_key().into(),
         })
         .unwrap();
     let QueryResponseKind::GasKeyNonces(nonces_view) = response.kind else {
@@ -812,7 +812,7 @@ fn test_gas_key_add_function_call_host_function() {
         .rpc_node()
         .runtime_query(QueryRequest::ViewGasKeyNonces {
             account_id: account,
-            public_key: gas_key_signer.public_key(),
+            public_key: gas_key_signer.public_key().into(),
         })
         .unwrap();
     let QueryResponseKind::GasKeyNonces(nonces_view) = response.kind else {

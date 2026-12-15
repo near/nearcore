@@ -1,3 +1,4 @@
+use near_crypto::PublicKeyOrHandle;
 use near_primitives::action::GlobalContractIdentifier;
 use near_primitives::errors::{ActionsValidationError, RuntimeError};
 use near_primitives::types::AccountId;
@@ -37,7 +38,7 @@ pub enum ViewAccessKeyError {
     #[error("account {requested_account_id} exists but is not initialized")]
     UninitializedAccount { requested_account_id: AccountId },
     #[error("Access key for public key #{public_key} does not exist")]
-    AccessKeyDoesNotExist { public_key: near_crypto::PublicKey },
+    AccessKeyDoesNotExist { public_key: PublicKeyOrHandle },
     #[error(
         "Account {requested_account_id} has more than {limit} access keys; use a paginated view_access_key_list request"
     )]
@@ -55,7 +56,7 @@ pub enum ViewGasKeyNoncesError {
     #[error("account {requested_account_id} exists but is not initialized")]
     UninitializedAccount { requested_account_id: AccountId },
     #[error("Gas key for public key #{public_key} does not exist")]
-    GasKeyDoesNotExist { public_key: near_crypto::PublicKey },
+    GasKeyDoesNotExist { public_key: PublicKeyOrHandle },
     #[error("Internal error: #{error_message}")]
     InternalError { error_message: String },
 }

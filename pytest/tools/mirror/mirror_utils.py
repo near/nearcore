@@ -426,9 +426,9 @@ def send_gas_key_transfers(node, gas_key, query_pk, num_txs, receiver_id,
 
     Each transfer uses the current nonce of its index plus one. A gas key
     created at height h starts its nonces near h * 1000000, so a nonce derived
-    from a counter can fall below it. `query_pk` is the key that
-    view_gas_key_nonces takes: `gas_key.pk` for ed25519 and `gas_key.full_pk`
-    for ML-DSA-65.
+    from a counter can fall below it. `query_pk` is the key passed to
+    view_gas_key_nonces: `gas_key.pk` for ed25519 and `gas_key.full_pk` for
+    ML-DSA-65.
     """
     nonces = get_gas_key_nonces(node, gas_key.account_id, query_pk)
     # gas_key.pk, not query_pk: for ML-DSA-65 it is the short key handle.

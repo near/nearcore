@@ -1,4 +1,5 @@
 use crate::types::query::RpcQueryError;
+use near_crypto::PublicKeyOrHandle;
 use near_primitives::hash::CryptoHash;
 use near_primitives::types::{AccountId, BlockHeight};
 
@@ -8,7 +9,7 @@ pub struct RpcViewGasKeyNoncesRequest {
     #[serde(flatten)]
     pub block_reference: near_primitives::types::BlockReference,
     pub account_id: near_primitives::types::AccountId,
-    pub public_key: near_crypto::PublicKey,
+    pub public_key: PublicKeyOrHandle,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
@@ -47,7 +48,7 @@ pub enum RpcViewGasKeyNoncesError {
     },
     #[error("Gas key for public key {public_key} does not exist while viewing")]
     UnknownGasKey {
-        public_key: near_crypto::PublicKey,
+        public_key: PublicKeyOrHandle,
         block_height: near_primitives::types::BlockHeight,
         block_hash: near_primitives::hash::CryptoHash,
     },

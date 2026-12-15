@@ -12,7 +12,7 @@ use crate::receipt_manager::ReceiptManager;
 use crate::universal_account_id::install_universal_state_init;
 use crate::verifier::{StorageStakingError, check_storage_stake};
 use crate::{ActionResult, ApplyState, PrevBlockContext};
-use near_crypto::{KeyType, PublicKey, PublicKeyHandle};
+use near_crypto::{KeyType, PublicKey, PublicKeyHandle, PublicKeyOrHandle};
 use near_parameters::{RuntimeConfig, RuntimeConfigStore};
 use near_primitives::account::{AccessKey, Account, AccountState};
 use near_primitives::action::{
@@ -39,8 +39,8 @@ use near_primitives_core::deterministic_account_id::{
 };
 use near_store::trie::AccessOptions;
 use near_store::{
-    Trie, TrieAccess, TrieUpdate, get_access_key, get_access_key_by_handle, get_account,
-    get_gas_key_nonce,
+    Trie, TrieAccess, TrieUpdate, get_access_key_by_handle, get_account,
+    get_gas_key_nonce_by_handle,
 };
 use near_vm_runner::logic::{ExecutionMode, ProtocolVersion, ReturnData};
 use near_vm_runner::{CompilePriority, ContractCode, ContractRuntimeCache};
@@ -226,9 +226,10 @@ impl TrieViewer {
         &self,
         state_update: &TrieUpdate,
         account_id: &AccountId,
-        public_key: &PublicKey,
+        public_key: &PublicKeyOrHandle,
     ) -> Result<AccessKey, errors::ViewAccessKeyError> {
-        if let Some(access_key) = get_access_key(state_update, account_id, public_key)? {
+        let handle = PublicKeyHandle::from(public_key);
+        if let Some(access_key) = get_access_key_by_handle(state_update, account_id, &handle)? {
             return Ok(access_key);
         }
         // Uninitialized accounts hold no keys, so they always miss.
@@ -337,9 +338,10 @@ impl TrieViewer {
         &self,
         state_update: &TrieUpdate,
         account_id: &AccountId,
-        public_key: &PublicKey,
+        public_key: &PublicKeyOrHandle,
     ) -> Result<Vec<Nonce>, errors::ViewGasKeyNoncesError> {
-        let access_key = match get_access_key(state_update, account_id, public_key)? {
+        let handle = PublicKeyHandle::from(public_key);
+        let access_key = match get_access_key_by_handle(state_update, account_id, &handle)? {
             Some(access_key) => access_key,
             None => {
                 let state = get_account(state_update, account_id)?.map(|account| account.state());
@@ -368,14 +370,13 @@ impl TrieViewer {
         };
         (0..gas_key_info.num_nonces)
             .map(|index| {
-                get_gas_key_nonce(state_update, account_id, public_key, index)?.ok_or_else(|| {
-                errors::ViewGasKeyNoncesError::InternalError {
+                let nonce = get_gas_key_nonce_by_handle(state_update, account_id, &handle, index)?;
+                nonce.ok_or_else(|| errors::ViewGasKeyNoncesError::InternalError {
                     error_message: format!(
                         "gas key nonce at index {} does not exist for account {} and public key {}",
                         index, account_id, public_key
                     ),
-                }
-            })
+                })
             })
             .collect()
     }
