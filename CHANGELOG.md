@@ -1,9 +1,5 @@
 # Changelog
 
-## [nightly]
-
-* Limit each WASM contract to 1,000 element segments and 10,000 total entries across all element segments. [#16556](https://github.com/near/nearcore/pull/16556)
-
 ## [unreleased]
 
 ### Protocol Changes
