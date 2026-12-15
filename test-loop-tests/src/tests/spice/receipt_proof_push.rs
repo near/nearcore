@@ -15,8 +15,7 @@ const NUM_EPOCHS: u64 = 4;
 /// The source shard's producers in the source block's epoch push a receipt proof to the
 /// destination shard's producers in the next block's epoch, which differ from the source epoch's
 /// on the last block of an epoch once chunk producers are shuffled between shards.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_receipt_proof_push_goes_to_the_next_blocks_destination_producers() {
     init_test_logger();
     let mut env = TestLoopBuilder::new()

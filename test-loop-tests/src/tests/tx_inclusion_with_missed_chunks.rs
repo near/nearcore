@@ -13,11 +13,10 @@ use near_primitives::views::FinalExecutionStatus;
 /// parameter: a tx targeting a shard with several consecutive missed chunks
 /// must still be accepted, since the missed-chunk count stays well below the
 /// threshold..
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "spice-ignore-ok: missing chunks are applied as empty new chunks, so the missed-chunk threshold being tested here never accrues."
+#[ignore_spice(
+    "intentional: missing chunks are applied as empty new chunks, so the missed-chunk threshold being tested here never accrues."
 )]
+#[test]
 fn slow_test_tx_inclusion_with_missed_chunks() {
     init_test_logger();
 

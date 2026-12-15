@@ -22,11 +22,10 @@ use near_store::test_utils::create_test_store;
 /// 2. Wipe the ReceiptToTx column.
 /// 3. Run the backfill function.
 /// 4. Verify that the backfilled entries match the originals.
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test): spice does not store the bodies of incoming receipts, see #17045."
+#[ignore_spice(
+    "TODO(spice-test): spice does not store the bodies of incoming receipts, see #17045."
 )]
+#[test]
 fn test_backfill_matches_normal_processing() {
     init_test_logger();
 

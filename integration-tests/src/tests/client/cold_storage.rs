@@ -171,8 +171,8 @@ fn create_tx_function_call(
 /// After every block updating a separate database with data from client's storage.
 /// After 4 epochs we check that everything, that exists in cold columns
 /// of the storage of the client also exists in the database to which we were writing.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_storage_after_commit_of_cold_update() {
     init_test_logger();
 
@@ -343,8 +343,8 @@ fn test_cold_db_head_update() {
 /// and more importantly SKIPS.
 /// Here we are testing that `update_cold_db` handles itself correctly
 /// if some heights are not present in blockchain.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_cold_db_copy_with_height_skips() {
     init_test_logger();
 

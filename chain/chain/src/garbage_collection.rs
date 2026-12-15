@@ -1499,8 +1499,7 @@ mod tests {
         key
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn non_split_archival_gc_keeps_invalid_chunk_evidence() {
         let mut chain = get_chain(Clock::real());
         let height = chain.chain_store().chunk_tail();
@@ -1518,8 +1517,7 @@ mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn hot_gc_deletes_invalid_chunk_evidence() {
         let mut chain = get_chain(Clock::real());
         let height = chain.chain_store().chunk_tail();
@@ -1534,8 +1532,7 @@ mod tests {
         assert!(!store.exists(DBCol::spice_invalid_chunks(), &key), "hot gc kept evidence");
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn state_sync_tail_update_deletes_invalid_chunk_evidence() {
         let mut chain = get_chain(Clock::real());
         let epoch_manager = chain.epoch_manager.clone();

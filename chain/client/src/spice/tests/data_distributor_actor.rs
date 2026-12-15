@@ -681,8 +681,7 @@ macro_rules! test_witness_distribution {
     ($($name:ident ( $num_producers:literal, $num_validators:literal ))+) => {
         mod test_witness_can_be_reconstructed {
             $(
-                #[test]
-                #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+                #[spice_only_test]
                 fn $name() {
                     super::test_witness_can_be_reconstructed_impl($num_producers, $num_validators);
                 }
@@ -690,8 +689,7 @@ macro_rules! test_witness_distribution {
         }
         mod test_witness_is_distributed_to_all_validators {
             $(
-                #[test]
-                #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+                #[spice_only_test]
                 fn $name() {
                     super::test_witness_is_distributed_to_all_validators_impl($num_producers, $num_validators);
                 }
@@ -823,8 +821,7 @@ macro_rules! test_receipts_distribution {
     ($($name:ident ( $num_producers:literal ))+) => {
         mod test_receipts_can_be_reconstructed {
             $(
-                #[test]
-                #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+                #[spice_only_test]
                 fn $name() {
                     super::test_receipts_can_be_reconstructed_impl($num_producers);
                 }
@@ -832,8 +829,7 @@ macro_rules! test_receipts_distribution {
         }
         mod test_receipts_are_distributed_to_all_validators {
             $(
-                #[test]
-                #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+                #[spice_only_test]
                 fn $name() {
                     super::test_receipts_are_distributed_to_all_validators_impl($num_producers);
                 }
@@ -1005,8 +1001,7 @@ macro_rules! test_invalid_incoming_partial_data {
         mod test_invalid_incoming_partial_data {
             use super::*;
             $(
-                #[test]
-                #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+                #[spice_only_test]
                 fn $name() {
                     let (_genesis, chain) = setup(2, 0);
                     let block = latest_block(&chain);
@@ -1128,8 +1123,7 @@ test_invalid_incoming_partial_data! {
     })
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_receipt_proof_from_a_non_producer_of_its_source_shard_is_its_senders_fault() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -1155,8 +1149,7 @@ fn test_a_receipt_proof_from_a_non_producer_of_its_source_shard_is_its_senders_f
     assert_matches!(outgoing_rc.try_recv(), Ok(_));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_garbage_decode_delivers_nothing_and_the_item_keeps_collecting() {
     // Two producers per shard, so each producer's own part decodes on its own.
     let (_genesis, chain) = setup(4, 0);
@@ -1200,8 +1193,7 @@ fn test_a_garbage_decode_delivers_nothing_and_the_item_keeps_collecting() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_two_candidates_for_one_id_both_reach_the_executor() {
     // Two producers per shard, so each producer's own part decodes on its own.
     let (_genesis, chain) = setup(4, 0);
@@ -1253,8 +1245,7 @@ fn test_two_candidates_for_one_id_both_reach_the_executor() {
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_incoming_partial_data_for_already_known_receipts() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -1299,8 +1290,7 @@ fn record_endorsement(chain: &Chain, chunk_id: SpiceChunkId, validator: &Account
     ));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_incoming_partial_data_for_already_endorsed_witness() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -1320,8 +1310,7 @@ fn test_incoming_partial_data_for_already_endorsed_witness() {
     assert_matches!(result, Ok(()));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_incoming_partial_data_for_witness_with_receipt_id() {
     let (_genesis, chain) = setup(4, 0);
     let block = latest_block(&chain);
@@ -1376,8 +1365,7 @@ fn assert_witness_delivered_from_another_producer(
     assert_eq!(drain_delivered_witnesses(outgoing_rc), vec![new_test_witness(block)]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_incoming_partial_data_for_receipt_with_witness_id() {
     let (_genesis, chain) = setup(4, 0);
     let block = latest_block(&chain);
@@ -1406,8 +1394,7 @@ fn test_incoming_partial_data_for_receipt_with_witness_id() {
     assert_witness_delivered_from_another_producer(&chain, &block, &mut actor, &mut outgoing_rc);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_incoming_partial_data_for_witness_with_wrong_shard_id() {
     let (_genesis, chain) = setup(4, 0);
     let block = latest_block(&chain);
@@ -1454,8 +1441,7 @@ fn test_incoming_partial_data_for_witness_with_wrong_shard_id() {
     assert_witness_delivered_from_another_producer(&chain, &block, &mut actor, &mut outgoing_rc);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_incoming_partial_data_for_witness_with_wrong_block_hash() {
     let (_genesis, chain) = setup(4, 0);
     let block = latest_block(&chain);
@@ -1491,8 +1477,7 @@ macro_rules! test_invalid_incoming_partial_data_without_block {
         mod test_invalid_incoming_partial_data_without_block {
             use super::*;
             $(
-                #[test]
-                #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+                #[spice_only_test]
                 fn $name() {
                     let (genesis, mut chain) = setup(2, 0);
                     let block = latest_block(&chain);
@@ -1596,8 +1581,7 @@ test_invalid_incoming_partial_data_without_block! {
 
 /// Witness parts for a block the node has not stored are parked whoever the node is: without
 /// the block the node cannot tell whom the witness is for.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_witness_parts_for_a_block_not_stored_are_parked_on_any_node() {
     let (genesis, mut chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -1620,8 +1604,7 @@ fn test_witness_parts_for_a_block_not_stored_are_parked_on_any_node() {
     assert_matches!(result, Ok(()));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_incoming_data_is_processed_with_block_arriving_late() {
     let (genesis, mut chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -1645,8 +1628,7 @@ fn test_incoming_data_is_processed_with_block_arriving_late() {
     assert_matches!(outgoing_rc.try_recv(), Ok(_));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_receipt_proof_for_a_stored_unprocessed_block_from_a_non_producer_is_not_parked() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -1677,8 +1659,7 @@ fn test_a_receipt_proof_for_a_stored_unprocessed_block_from_a_non_producer_is_no
 
 /// The startup walk counts the blocks it visits as processed, so data for them is not held for
 /// a trigger that already happened before the restart.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_receipt_proof_for_a_block_walked_on_startup_is_delivered_without_a_trigger() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -1696,8 +1677,7 @@ fn test_a_receipt_proof_for_a_block_walked_on_startup_is_delivered_without_a_tri
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_receipt_proof_not_needed_for_a_block_walked_on_startup_is_irrelevant() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -1729,8 +1709,7 @@ fn test_a_receipt_proof_not_needed_for_a_block_walked_on_startup_is_irrelevant()
 
 /// The startup walk starts at the cut-off, which follows certification on a node that applies
 /// no shard: the uncertified block at the final execution head is tracked too.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_tracking_witnesses_from_forks_on_start() {
     let (_genesis, mut chain) = setup_with_shard_layout(1, 1, ShardLayout::single_shard());
     let block = latest_block(&chain);
@@ -1776,8 +1755,7 @@ fn witnesses_tracked_on_start(
 /// With a pre-spice head on startup, the node tracks the boundary witnesses of every
 /// last pre-spice block past the final head, not only the head's. Here the head is a
 /// sibling of another last pre-spice block, at the same height.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_tracking_boundary_witnesses_from_forks_on_start() {
     init_test_logger();
     let signer = Arc::new(create_test_signer("test-producer-0"));
@@ -1805,8 +1783,7 @@ fn test_tracking_boundary_witnesses_from_forks_on_start() {
 
 /// A last pre-spice block whose body cannot be read must not stop the node tracking the
 /// witnesses of the other last pre-spice blocks on startup.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_tracking_boundary_witnesses_skips_a_block_it_cannot_read_on_start() {
     init_test_logger();
     let signer = Arc::new(create_test_signer("test-producer-0"));
@@ -1845,8 +1822,7 @@ fn test_tracking_boundary_witnesses_skips_a_block_it_cannot_read_on_start() {
 /// Activation seeds the spice final execution head to a pre-spice block, and
 /// `all_next_block_hashes` links no pre-spice block to its children. On startup the node
 /// must still reach the last pre-spice block, and the spice block past it.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_tracking_boundary_witnesses_from_pre_spice_final_execution_head_on_start() {
     init_test_logger();
     let signer = Arc::new(create_test_signer("test-producer-0"));
@@ -1892,8 +1868,7 @@ fn test_tracking_boundary_witnesses_from_pre_spice_final_execution_head_on_start
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_tracking_witnesses_we_already_endorsed_on_start() {
     let (_genesis, mut chain) = setup(1, 1);
     let block = latest_block(&chain);
@@ -1914,8 +1889,7 @@ fn test_not_tracking_witnesses_we_already_endorsed_on_start() {
     assert!(!actor.is_tracking(&DataId::Coded(CodedId::Witness(chunk_id))));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_tracking_witnesses_we_produce_on_start() {
     let (_genesis, mut chain) = setup(1, 1);
     let block = latest_block(&chain);
@@ -1935,8 +1909,7 @@ fn test_not_tracking_witnesses_we_produce_on_start() {
     assert!(!actor.is_tracking(&DataId::Coded(CodedId::Witness(chunk_id))));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_waiting_on_receipts_without_final_execution_head_on_start() {
     let (genesis, chain) = setup(2, 0);
     let (from_shard_id, to_shard_id) =
@@ -1964,8 +1937,7 @@ fn test_waiting_on_receipts_without_final_execution_head_on_start() {
     assert_eq!(requested_receipt_proofs(&mut outgoing_rc), vec![]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_waiting_on_receipts_from_forks_on_start() {
     let (genesis, mut chain) = setup(2, 0);
     let (from_shard_id, to_shard_id) =
@@ -1998,8 +1970,7 @@ fn test_waiting_on_receipts_from_forks_on_start() {
 }
 
 /// The source chunk was certified before a restart, and no later block certifies it again.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_proof_certified_before_a_restart_is_pulled_after_it() {
     let (genesis, mut chain) = setup(2, 0);
     let (from_shard_id, to_shard_id) =
@@ -2043,8 +2014,7 @@ fn save_execution_result(chain: &Chain, chunk_id: &SpiceChunkId) {
 
 /// A node applying a shard whose chunks it does not produce is pushed nothing for it, so it tracks
 /// the proofs into the shard only once the chunk executor misses them, and pulls them at once.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_receipt_proof_the_chunk_executor_misses_is_tracked_and_pulled_at_once() {
     let (genesis, chain) = setup(2, 0);
     let (from_shard_id, to_shard_id) =
@@ -2089,8 +2059,7 @@ fn test_a_receipt_proof_the_chunk_executor_misses_is_tracked_and_pulled_at_once(
     assert!(!actor.is_tracking(&id));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_waiting_on_receipts_we_already_have_on_start() {
     let (genesis, mut chain) = setup(2, 0);
     let (from_shard_id, to_shard_id) =
@@ -2127,8 +2096,7 @@ fn test_not_waiting_on_receipts_we_already_have_on_start() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_waiting_on_receipts_we_produce_on_start() {
     let (genesis, mut chain) = setup(2, 0);
     let (from_shard_id, to_shard_id) =
@@ -2158,8 +2126,7 @@ fn test_not_waiting_on_receipts_we_produce_on_start() {
 }
 
 /// A new block's witness is tracked but not pulled: the push has a block to arrive first.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_tracking_witness_for_new_block_when_validator() {
     let (genesis, mut chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2186,8 +2153,7 @@ fn test_tracking_witness_for_new_block_when_validator() {
     assert!(!requests.into_iter().map(|(id, _)| SpiceDataIdentifier::Coded(id)).contains(&data_id));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_tracking_witness_for_new_block_when_not_validator() {
     let (genesis, mut chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2210,8 +2176,7 @@ fn test_not_tracking_witness_for_new_block_when_not_validator() {
     assert!(!tracks_witness_of(&actor, &receiver_chain, &next_block));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_tracking_witness_for_new_block_without_signer() {
     let (genesis, mut chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2230,8 +2195,7 @@ fn test_not_tracking_witness_for_new_block_without_signer() {
     assert!(!tracks_witness_of(&actor, &receiver_chain, &next_block));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_waiting_on_receipts_we_do_not_produce_for_new_block() {
     let (genesis, mut chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2347,8 +2311,7 @@ fn pushed_receipt_proof_part(
 /// Once the source chunk is certified, the processed block pulls a receipt proof one
 /// pushed part short: the pushing producer is asked for the commitment's gaps and every
 /// silent producer for its own ordinal, in one request each.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_processed_block_pulls_a_certified_receipt_proof_from_its_producers() {
     let (_genesis, mut chain) = setup(8, 0);
     let block = latest_block(&chain);
@@ -2377,8 +2340,7 @@ fn test_processed_block_pulls_a_certified_receipt_proof_from_its_producers() {
     assert_eq!(requests, expected);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_waiting_on_receipts_we_produce_for_new_block() {
     let (genesis, mut chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2407,8 +2369,7 @@ fn test_not_waiting_on_receipts_we_produce_for_new_block() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_tracking_witnesses_of_shards_we_apply_for_new_block() {
     let (genesis, mut chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2431,8 +2392,7 @@ fn test_not_tracking_witnesses_of_shards_we_apply_for_new_block() {
     assert!(!tracks_witness_of(&actor, &receiver_chain, &next_block));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_requesting_data_we_already_received() {
     let (genesis, mut chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2457,8 +2417,7 @@ fn test_not_requesting_data_we_already_received() {
     assert!(!requests.into_iter().map(|(id, _)| SpiceDataIdentifier::Coded(id)).contains(&data_id));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_requesting_data_we_already_received_before_block() {
     let (genesis, mut chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2542,20 +2501,17 @@ fn reconstructs_pending_witness_across_key_rotation(sign_with_new_key: bool) -> 
 
 /// Data for a block not stored is checked against the sender's keys of the header head's epoch
 /// and the next, so data signed with the key a rotation in the next epoch brings in is used.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_pending_data_signed_with_the_key_rotated_in_by_the_next_epoch_is_used() {
     assert!(reconstructs_pending_witness_across_key_rotation(true));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_pending_data_signed_with_the_key_before_a_rotation_in_the_next_epoch_is_used() {
     assert!(reconstructs_pending_witness_across_key_rotation(false));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handling_data_request_with_receipts_in_store() {
     let (genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2604,8 +2560,7 @@ fn test_handling_data_request_with_receipts_in_store() {
     assert_eq!(reconstructed_receipt_proof, receipt_proof);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handling_data_request_with_witness_in_store() {
     let (genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2649,8 +2604,7 @@ fn test_handling_data_request_with_witness_in_store() {
     assert_eq!(drain_delivered_witnesses(&mut outgoing_rc), vec![state_witness]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handling_data_request_answers_with_the_code_of_the_named_chunk() {
     let (_genesis, mut chain) = setup(2, 0);
     let block = build_block(chain.epoch_manager.as_ref(), &latest_block(&chain));
@@ -2714,8 +2668,7 @@ fn test_handling_data_request_answers_with_the_code_of_the_named_chunk() {
     assert_eq!((verified_id, verified_code.code_hash(), sender), (code_id, &code_hash, producer));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handling_batched_data_request() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2776,8 +2729,7 @@ fn test_handling_batched_data_request() {
     assert_eq!(served, HashSet::from(expected));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handling_batched_data_request_serves_available_entries() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2834,8 +2786,7 @@ fn test_handling_batched_data_request_serves_available_entries() {
     assert_eq!(served, HashSet::from([SpiceDataIdentifier::Coded(witness_id)]));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handling_batched_data_request_continues_after_failing_entry() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2895,8 +2846,7 @@ fn test_handling_batched_data_request_continues_after_failing_entry() {
     assert_eq!(served, HashSet::from([SpiceDataIdentifier::Coded(witness_id)]));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_forged_data_request_sends_no_parts_and_counts_as_an_invalid_signature() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2934,8 +2884,7 @@ fn a_forged_data_request_sends_no_parts_and_counts_as_an_invalid_signature() {
     assert_eq!(actor.rejected_count(SpiceMessageKind::DataRequest, Rejected::InvalidSignature), 1);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handling_data_request_with_no_entries() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -2961,8 +2910,7 @@ fn test_handling_data_request_with_no_entries() {
     assert_eq!(actor.rejected_count(SpiceMessageKind::DataRequest, Rejected::NoEntries), 1);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_requesting_receipts_when_not_validator() {
     let (genesis, chain) = setup(2, 1);
     let requester_chain = new_chain(&chain, &genesis);
@@ -3040,8 +2988,7 @@ fn test_requesting_receipts_when_not_validator() {
 
 /// Verifies that contract accesses are served from the persistent store during catch-up
 /// when the in-memory LRU cache has been evicted.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_contract_accesses_served_from_store_on_catchup() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -3096,8 +3043,7 @@ fn test_contract_accesses_served_from_store_on_catchup() {
 
 /// Witness GC can delete the contract accesses after the witness was read for a request. The
 /// request is then dropped instead of panicking.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handling_data_request_with_contract_accesses_garbage_collected() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -3131,8 +3077,7 @@ fn test_handling_data_request_with_contract_accesses_garbage_collected() {
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_duplicate_contract_code_request_is_dropped() {
     let (_genesis, chain) = setup(1, 1);
     let block = latest_block(&chain);
@@ -3176,8 +3121,7 @@ fn test_duplicate_contract_code_request_is_dropped() {
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_contract_code_request_invalid_signature_rejected() {
     let (_genesis, chain) = setup(1, 1);
     let block = latest_block(&chain);
@@ -3212,8 +3156,7 @@ fn test_contract_code_request_invalid_signature_rejected() {
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_contract_code_request_invalid_contract_hash_rejected() {
     let (_genesis, chain) = setup(1, 1);
     let block = latest_block(&chain);
@@ -3262,8 +3205,7 @@ fn test_contract_code_request_invalid_contract_hash_rejected() {
     assert_matches!(outgoing_rc2.try_recv(), Err(TryRecvError::Empty));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_contract_code_request_with_repeated_hash_is_not_served() {
     let (_genesis, chain) = setup(1, 1);
     let block = latest_block(&chain);
@@ -3319,8 +3261,7 @@ fn test_contract_code_request_with_repeated_hash_is_not_served() {
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_contract_code_request_happy_path() {
     let (_genesis, chain) = setup(1, 1);
     let block = latest_block(&chain);
@@ -3525,8 +3466,7 @@ fn produce_block_certifying_uncertified_chunks(
     block
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_fork_data_below_the_final_head_is_dropped() {
     let (genesis, mut chain) = setup(2, 0);
     let (from_shard_id, to_shard_id) =
@@ -3597,8 +3537,7 @@ fn test_fork_data_below_the_final_head_is_dropped() {
     assert!(!actor.is_tracking(&proof_id(&next_block)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_fallback_endorsement_is_broadcast_on_every_block_until_it_is_on_chain() {
     // More validators than mandates per shard, so some are outside every chunk's designated set.
     let (_genesis, mut chain) = setup(2, 100);
@@ -3703,8 +3642,7 @@ fn requested_witness_chunk_ids(
         .collect()
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_witness_is_pushed_when_fallback_opens() {
     // More validators than mandates per shard, so some are outside every chunk's designated set.
     let (_genesis, mut chain) = setup(2, 100);
@@ -3730,8 +3668,7 @@ fn test_witness_is_pushed_when_fallback_opens() {
     assert_eq!(recipients, fallback_witness_recipients(&chain, &chunk_id));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_witness_is_pushed_only_once() {
     // More validators than mandates per shard, so some are outside every chunk's designated set.
     let (_genesis, mut chain) = setup(2, 100);
@@ -3756,8 +3693,7 @@ fn test_witness_is_pushed_only_once() {
     assert!(drain_outgoing_partial_data(&mut outgoing_rc).is_empty());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_witness_over_the_cap_is_not_retried_for_the_fallback_on_later_blocks() {
     // More validators than mandates per shard, so some are outside every chunk's designated set.
     let (_genesis, mut chain) = setup(2, 100);
@@ -3802,8 +3738,7 @@ fn test_a_witness_over_the_cap_is_not_retried_for_the_fallback_on_later_blocks()
 
 /// Witness GC can delete the contract accesses after the witness was read for the push. The chunk
 /// is then skipped instead of panicking.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_witness_is_not_pushed_with_contract_accesses_garbage_collected() {
     // More validators than mandates per shard, so some are outside every chunk's designated set.
     let (_genesis, mut chain) = setup(2, 100);
@@ -3830,8 +3765,7 @@ fn test_witness_is_not_pushed_with_contract_accesses_garbage_collected() {
     assert!(drain_outgoing_partial_data(&mut outgoing_rc).is_empty());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_fallback_only_witness_is_pushed_on_the_block_after_the_witness_is_saved() {
     // More validators than mandates per shard, so some are outside every chunk's designated set.
     let (_genesis, mut chain) = setup(2, 100);
@@ -3864,8 +3798,7 @@ fn test_fallback_only_witness_is_pushed_on_the_block_after_the_witness_is_saved(
 
 /// Producers push at the block whose child opens the fallback for the chunk; the receiver pulls
 /// from the next block on.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_fallback_witness_is_requested_from_the_block_after_the_push() {
     // More validators than mandates per shard, so some are outside every chunk's designated set.
     let (_genesis, mut chain) = setup(2, 100);
@@ -3932,8 +3865,7 @@ fn fallback_witness_recipient(chain: &Chain, chunk_id: &SpiceChunkId) -> Account
         .expect("no non-designated validator; increase the validator count")
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_pushed_fallback_only_witness_waits_for_its_block_to_arrive() {
     // More validators than mandates per shard, so some are outside every chunk's designated set.
     let (genesis, mut chain) = setup(2, 100);
@@ -4003,8 +3935,7 @@ fn deliver_fallback_push_before_opening(
 /// A validator outside the designated set keeps a fallback push that arrives before it sees the
 /// fallback open, and delivers it only at the opening, so a producer cannot make it validate a
 /// witness earlier.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_pushed_fallback_witness_is_delivered_at_the_fallback_opening_and_not_before() {
     let (before_opening, at_opening) = deliver_fallback_push_before_opening(false);
     assert_eq!(before_opening, vec![]);
@@ -4013,16 +3944,14 @@ fn test_pushed_fallback_witness_is_delivered_at_the_fallback_opening_and_not_bef
 
 /// A chunk certified on another fork has a stored execution result. A validator outside the
 /// designated set does not track its witness at the fallback opening on this fork.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_witness_certified_on_another_fork_is_not_delivered_at_the_fallback_opening() {
     let (before_opening, at_opening) = deliver_fallback_push_before_opening(true);
     assert_eq!(before_opening, vec![]);
     assert_eq!(at_opening, vec![]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handling_batched_data_request_gates_entries_separately() {
     let (_genesis, mut chain) = setup(2, 0);
     let block = latest_block(&chain);
@@ -4110,8 +4039,7 @@ fn test_handling_batched_data_request_gates_entries_separately() {
 /// A designated chunk validator catching up a shard it tracks from next epoch fetches the shard's
 /// witnesses for every block of the epoch: it never applies the shard in the epoch's first block,
 /// and its executor applies the later ones only once the catchup is finished.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_requesting_witnesses_of_a_shard_being_caught_up() {
     init_test_logger();
     let genesis = TestGenesisBuilder::new()
@@ -4220,8 +4148,7 @@ fn contract_accesses_setup() -> ContractAccessesSetup {
     ContractAccessesSetup { actor, outgoing_rc, chunk, producer }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_contract_accesses_with_a_bad_signature_do_not_reach_the_validator() {
     let ContractAccessesSetup { mut actor, mut outgoing_rc, chunk, producer } =
         contract_accesses_setup();
@@ -4241,8 +4168,7 @@ fn test_contract_accesses_with_a_bad_signature_do_not_reach_the_validator() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_contract_accesses_from_an_account_without_a_key_are_rejected_as_unknown_sender() {
     let ContractAccessesSetup { mut actor, mut outgoing_rc, chunk, .. } = contract_accesses_setup();
     let accesses = SpiceChunkContractAccesses::new(
@@ -4260,8 +4186,7 @@ fn test_contract_accesses_from_an_account_without_a_key_are_rejected_as_unknown_
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_verified_contract_accesses_reach_the_validator() {
     let ContractAccessesSetup { mut actor, mut outgoing_rc, chunk, producer } =
         contract_accesses_setup();
@@ -4283,8 +4208,7 @@ fn test_verified_contract_accesses_reach_the_validator() {
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_contract_accesses_for_a_block_not_known_yet_reach_the_validator_once_it_is_processed() {
     let (_genesis, mut chain) = setup(2, 1);
     let prev_block = latest_block(&chain);

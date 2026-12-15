@@ -876,8 +876,7 @@ fn test_fork_chunk_tail_updates() {
 
 /// Undo-block deletes the head block's spice witnesses and contract accesses. Both are keyed by
 /// block hash and shard id, not by shard uid.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_clear_head_block_data_spice_witnesses() {
     let mut chain = get_chain_with_num_shards(Clock::real(), 2);
     let epoch_manager = chain.epoch_manager.clone();

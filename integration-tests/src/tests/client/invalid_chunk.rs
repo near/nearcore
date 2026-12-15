@@ -8,8 +8,8 @@ use near_primitives::types::chunk_extra::ChunkExtra;
 use near_store::Trie;
 
 /// Check that attempt to process block on top of incorrect state root fails with the expected error.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_invalid_chunk_state() {
     let genesis = Genesis::test(vec!["test0".parse().unwrap()], 1);
     let mut env = TestEnv::builder(&genesis.config).nightshade_runtimes(&genesis).build();

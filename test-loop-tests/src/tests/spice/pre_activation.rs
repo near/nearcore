@@ -177,8 +177,7 @@ impl SpiceTrafficCounter {
 
 /// A pre-spice chain produces, validates, executes and garbage-collects normally under a
 /// spice build, and the spice actors neither write a spice column nor emit any traffic.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_pre_spice_chain_runs_under_spice_build() {
     init_test_logger();
 
@@ -212,8 +211,7 @@ fn test_pre_spice_chain_runs_under_spice_build() {
 /// Restarting a node on a pre-spice chain must be inert too: the actors' `start_actor`
 /// recovery paths read the store head, and an ungated one would request missing spice
 /// data or try to execute the chain from scratch.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_pre_spice_chain_survives_node_restart() {
     init_test_logger();
 
@@ -251,8 +249,7 @@ fn test_pre_spice_chain_survives_node_restart() {
 ///
 /// The drop counts are read off each actor's own gate, so the assertions also pin down
 /// *which* actor gated each kind.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
     init_test_logger();
 

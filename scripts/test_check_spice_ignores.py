@@ -62,12 +62,12 @@ class SpiceIgnoreTest(unittest.TestCase):
             (f"#[cfg_attr({SPICE}, ignore)]", None),
             (f'#[cfg_attr({SPICE}, ignore = "TODO(spice-test)")]',
              "TODO(spice-test)"),
-            (f'#[cfg_attr(\n    {SPICE},\n    ignore = "spice-ignore-ok: a \\"quoted\\" reason"\n)]',
-             'spice-ignore-ok: a "quoted" reason'),
+            (f'#[cfg_attr(\n    {SPICE},\n    ignore = "intentional: a \\"quoted\\" reason"\n)]',
+             'intentional: a "quoted" reason'),
             (f'#[cfg_attr({SPICE}, ignore = r"TODO(spice-test)")]',
              "TODO(spice-test)"),
-            (f'#[cfg_attr({SPICE}, ignore = r#"spice-ignore-ok: say "hi")"#)]',
-             'spice-ignore-ok: say "hi")'),
+            (f'#[cfg_attr({SPICE}, ignore = r#"intentional: say "hi")"#)]',
+             'intentional: say "hi")'),
         ]
         for attribute, expected in cases:
             with self.subTest(attribute=attribute):
@@ -80,17 +80,32 @@ class SpiceIgnoreTest(unittest.TestCase):
             f"cfg_attr({SPICE}, ignore = \"b\"))]\nfn t() {{}}\n")
         self.assertEqual(self.ignores(source), [(1, "b")])
 
+    def test_ignore_spice_attributes(self):
+        source = (
+            '#[ignore_spice("TODO(spice-test)")]\n#[test]\nfn a() {}\n'
+            '#[ignore_spice(\n    "intentional: a reason"\n)]\n#[test]\nfn b() {}\n'
+            '#[spice_only_test]\nfn c() {}\n')
+        tree = check_spice_ignores.PARSER.parse(source.encode())
+        self.assertEqual(
+            list(check_spice_ignores.ignore_spice_attributes(tree)),
+            [(1, "TODO(spice-test)"), (4, "intentional: a reason")])
+        self.assertEqual(self.ignores(source), [])
+
     def test_labels(self):
         label = check_spice_ignores.label
         self.assertEqual(label(["TODO(spice-test)"]), "todo:")
         self.assertEqual(label(["TODO(spice-test, spice-ecc)"]),
                          "todo:spice-ecc")
-        self.assertEqual(label(["spice-ignore-ok: runs before spice"]), "ok")
+        self.assertEqual(label(["ignore-spice-intentional: runs before spice"]),
+                         "ok")
+        self.assertEqual(
+            label(["intentional: runs before spice"], "intentional"), "ok")
+        self.assertIsNone(label(["intentional: runs before spice"]))
         self.assertIsNone(label(["TODO(spice): old tag"]))
         self.assertIsNone(label(["some other reason"]))
         self.assertIsNone(label(["TODO(spice-testing)"]))
-        self.assertIsNone(label(["spice-ignore-ok:"]))
-        self.assertIsNone(label(["spice-ignore-ok: "]))
+        self.assertIsNone(label(["ignore-spice-intentional:"]))
+        self.assertIsNone(label(["ignore-spice-intentional: "]))
         self.assertIsNone(label(["see TODO(spice-test) later"]))
         self.assertEqual(label(["# TODO(spice-test): Assess"]), "todo:")
 
@@ -144,7 +159,7 @@ class SpiceIgnoreTest(unittest.TestCase):
                 "pytest b.py",
                 f"# pytest b.py {spice}",
                 "pytest c.py",
-                "# spice-ignore-ok: not relevant",
+                "# ignore-spice-intentional: not relevant",
                 "pytest d.py",
             ]
         }

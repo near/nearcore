@@ -1,7 +1,6 @@
 use super::*;
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_producers_wants_are_packed_into_requests_within_the_wire_caps() {
     let (chain, blocks) = chain_with_blocks(3);
     let unpacked = PullConfig::default();
@@ -58,8 +57,7 @@ fn a_producers_wants_are_packed_into_requests_within_the_wire_caps() {
     assert_eq!(repacked, unpacked[0].wants);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_items_ask_larger_than_one_request_spans_requests() {
     let (chain, blocks) = chain_with_blocks(2);
     let cap = 3;

@@ -1,30 +1,31 @@
 #!/usr/bin/env python3
 """Checks that every test skipped under SPICE carries a label.
 
-A Rust test ignored under SPICE, by a `cfg_attr(<predicate>, ignore)` that
-turning the spice feature on can turn on, needs a reason that starts with a
-label:
+A Rust test is ignored under SPICE with the `near-test-macros` attribute
+`#[ignore_spice("<reason>")]`, which checks at compile time that the reason
+starts with a label:
 
-    #[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
-    #[cfg_attr(feature = "protocol_feature_spice", ignore = "spice-ignore-ok: <reason>")]
+    #[ignore_spice("TODO(spice-test)")]
+    #[ignore_spice("intentional: <reason>")]
 
 `TODO(spice-test)` marks a test that should run under SPICE once a fix or SPICE
 support lands. Another area's tag may follow it, and a reason may follow a
 colon, for example `TODO(spice-test, spice-resharding): <what is missing>`.
-`spice-ignore-ok` marks a test that SPICE does not apply to. Clippy's
-`ignore_without_reason` also rejects an ignore with no reason in CI.
+`intentional` marks a test that SPICE does not apply to. A raw
+`cfg_attr(<predicate>, ignore)` that turning the spice feature on can turn on
+fails the check: it skips that label check.
 
 A NayDuck run line with `protocol_feature_spice` that is commented out in
-`nightly/*.txt` needs one of those labels in a comment right above it. Every
-active pytest, expensive or mocknet line there also needs a SPICE version: the
-same command with `protocol_feature_spice`, active or commented out, or a
-comment right above it: `TODO(spice-test)` if the SPICE version is still to be
-written, `spice-ignore-ok` if SPICE does not apply.
+`nightly/*.txt` needs a label in a comment right above it: `TODO(spice-test)`
+or `ignore-spice-intentional: <reason>`. Every active pytest, expensive or
+mocknet line there also needs a SPICE version: the same command with
+`protocol_feature_spice`, active or commented out, or one of those labels in a
+comment right above it.
 
 Test code that returns early on the SPICE feature, with
 `if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { ... return; }` or its
 `!` form, whatever comes before the return, passes without running, so it
-fails the check: ignore the test with `cfg_attr` instead. A helper that should do nothing in one of the two builds
+fails the check: use `#[ignore_spice]` or `#[spice_only_test]` instead. A helper that should do nothing in one of the two builds
 needs a `spice-return-ok: <reason>` comment right above the `if`. Only this
 spelling is caught: `cfg!(feature = "protocol_feature_spice")`, a local protocol
 version or a flag computed first are not. Nor is a test defined inside a
@@ -55,17 +56,23 @@ NAYDUCK_RUN_LINE = re.compile(r"^#\s*(?:pytest|expensive|mocknet)\s")
 # Counts for the report, keyed by what was counted.
 REPORT: collections.Counter = collections.Counter()
 
+# The label of an intended ignore: in a Rust `ignore_spice` reason, and in a
+# NayDuck comment, where nothing else says it is about SPICE.
+RUST_INTENTIONAL = "intentional"
+NAYDUCK_INTENTIONAL = "ignore-spice-intentional"
 
-def label(lines: list[str]) -> typing.Optional[str]:
-    """`ok` for `spice-ignore-ok: <reason>`, `todo:<area tags>` for `TODO(spice-test...)`.
+
+def label(lines: list[str],
+          intentional: str = NAYDUCK_INTENTIONAL) -> typing.Optional[str]:
+    """`ok` for `<intentional>: <reason>`, `todo:<area tags>` for `TODO(spice-test...)`.
 
     Each line may start with a comment mark. The label must start the line and match
     exactly: `TODO(spice-test)` or `TODO(spice-test, <area>, ...)`, optionally followed by
-    `: <text>`, or `spice-ignore-ok: <reason>`. Returns None if no line has one.
+    `: <text>`, or `<intentional>: <reason>`. Returns None if no line has one.
     """
     for line in lines:
         text = re.sub(r"^(?://+|#+)\s*", "", line.strip())
-        if re.fullmatch(r"spice-ignore-ok: \S.*", text, re.S):
+        if re.fullmatch(re.escape(intentional) + r": \S.*", text, re.S):
             return "ok"
         todo = re.fullmatch(r"TODO\(spice-test((?:, [\w-]+)*)\)(?:: \S.*)?",
                             text, re.S)
@@ -186,6 +193,18 @@ def spice_ignores(
         for cfg, reason in cfg_attr_ignores(captures["args"][0]):
             if enables_under_spice(cfg):
                 yield captures["item"][0].start_point[0] + 1, reason
+
+
+def ignore_spice_attributes(
+        tree: tree_sitter.Tree) -> typing.Iterator[tuple[int, str]]:
+    """Yields the line and the reason of each `#[ignore_spice("<reason>")]`."""
+    for _, captures in tree_sitter.QueryCursor(ATTRIBUTES).matches(
+            tree.root_node):
+        if text(captures["name"][0]) != "ignore_spice":
+            continue
+        [args] = arguments(captures["args"][0]) or [[]]
+        if len(args) == 1 and "string_literal" in args[0].type:
+            yield captures["item"][0].start_point[0] + 1, string_value(args[0])
 
 
 def cfg_attr_ignores(
@@ -325,8 +344,13 @@ def rust_violations() -> list[str]:
                 f"{path} (tree-sitter parses it now: remove it from PARSE_ERROR_FILES)"
             )
         lines = source.decode().splitlines()
-        for line, reason in spice_ignores(tree):
-            kind = label([reason or ""])
+        for line, _ in spice_ignores(tree):
+            REPORT[("rust-raw", None)] += 1
+            violations.append(
+                f"{path}:{line} (a raw cfg_attr ignore under spice: use "
+                "#[ignore_spice(\"<label>...\")] instead)")
+        for line, reason in ignore_spice_attributes(tree):
+            kind = label([reason], RUST_INTENTIONAL)
             REPORT[("rust", kind and kind.split(":")[0])] += 1
             if kind and kind.startswith("todo:"):
                 REPORT[("rust-todo-tag", kind[5:] or "no area tag")] += 1
@@ -344,8 +368,6 @@ def rust_violations() -> list[str]:
                 parts[:2]) if parts[0] in ("chain", "core", "runtime",
                                            "tools") else parts[0]
             REPORT[("rust-location", location)] += 1
-            if kind is None:
-                violations.append(f"{path}:{line}")
         for line in spice_early_returns(
                 tree,
                 is_test_path(path) or
@@ -356,8 +378,9 @@ def rust_violations() -> list[str]:
             REPORT[("early-return", "ok" if is_ok else None)] += 1
             if not is_ok:
                 violations.append(
-                    f"{path}:{line} (returns early on the spice feature: ignore the test "
-                    "with cfg_attr instead, or mark a helper that should do nothing "
+                    f"{path}:{line} (returns early on the spice feature: use "
+                    "#[ignore_spice] or #[spice_only_test] instead, or mark a helper "
+                    "that should do nothing "
                     "there with `spice-return-ok: <reason>`)")
     return violations
 
@@ -453,11 +476,7 @@ def missing_spice_version_violations(lists: dict[str, list[str]]) -> list[str]:
 
 
 def print_report() -> None:
-    names = {
-        "todo": "TODO(spice-test)",
-        "ok": "spice-ignore-ok",
-        None: "unlabeled"
-    }
+    names = {"todo": "TODO(spice-test)", "ok": "intentional", None: "unlabeled"}
 
     def by_label(kind: str) -> str:
         return ", ".join(
@@ -474,6 +493,8 @@ def print_report() -> None:
     print("Spice test ignore report:")
     print(f"  Rust tests ignored under spice: {rust_total}")
     print(f"    {by_label('rust')}")
+    if REPORT[("rust-raw", None)]:
+        print(f"    raw cfg_attr ignores: {REPORT[('rust-raw', None)]}")
     tags = ", ".join(
         f"{tag}: {count}" for tag, count in entries("rust-todo-tag"))
     print(f"    TODO(spice-test) by area: {tags}")
@@ -521,11 +542,12 @@ def main() -> int:
     for violation in violations:
         print(f"  {violation}", file=sys.stderr)
     print(
-        "\nGive a Rust ignore a reason that starts with `TODO(spice-test)` or\n"
-        "`spice-ignore-ok: <reason>`, and a NayDuck line one of those in a comment above\n"
-        "it. For a NayDuck line with no spice version, add the\n"
-        "spice version (commented out under a `TODO(spice-test)` if it does not pass yet)\n"
-        "or a `spice-ignore-ok` comment. See the Testing section of AGENTS.md.",
+        "\nIgnore a Rust test under SPICE with `#[ignore_spice(\"TODO(spice-test)\")]` or\n"
+        "`#[ignore_spice(\"intentional: <reason>\")]` above `#[test]`, and give a NayDuck line\n"
+        "a `TODO(spice-test)` or `ignore-spice-intentional: <reason>` comment above it. For a\n"
+        "NayDuck line with no spice version, add the spice version (commented out under a\n"
+        "`TODO(spice-test)` if it does not pass yet) or an `ignore-spice-intentional` comment.\n"
+        "See the Testing section of AGENTS.md.",
         file=sys.stderr,
     )
     return 1

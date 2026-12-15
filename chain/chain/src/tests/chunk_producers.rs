@@ -869,10 +869,7 @@ mod pre_activation_tests {
     const PV_BEFORE_EARLY_KICKOUT: ProtocolVersion =
         ProtocolFeature::EarlyKickout.protocol_version() - 1;
 
-    #[cfg_attr(
-        feature = "protocol_feature_spice",
-        ignore = "spice-ignore-ok: pins pre-spice version"
-    )]
+    #[ignore_spice("intentional: pins pre-spice version")]
     #[test]
     fn test_resolution_matches_legacy_computation_when_feature_off() {
         init_test_logger();

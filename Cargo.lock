@@ -3289,6 +3289,7 @@ dependencies = [
  "near-store",
  "near-telemetry",
  "near-test-contracts",
+ "near-test-macros",
  "near-undo-block",
  "near-vm-runner",
  "nearcore",
@@ -4032,6 +4033,7 @@ dependencies = [
  "near-schema-checker-lib",
  "near-store",
  "near-test-contracts",
+ "near-test-macros",
  "near-vm-runner",
  "num-rational 0.3.2",
  "parking_lot 0.12.1",
@@ -4152,6 +4154,7 @@ dependencies = [
  "near-runtime",
  "near-store",
  "near-telemetry",
+ "near-test-macros",
  "near-vm-runner",
  "num-rational 0.3.2",
  "parking_lot 0.12.1",
@@ -4319,6 +4322,7 @@ dependencies = [
  "near-primitives",
  "near-schema-checker-lib",
  "near-store",
+ "near-test-macros",
  "num-bigint 0.3.3",
  "num-rational 0.3.2",
  "parking_lot 0.12.1",
@@ -5048,6 +5052,15 @@ dependencies = [
  "wasm-smith",
  "wasmprinter 0.236.1",
  "wat",
+]
+
+[[package]]
+name = "near-test-macros"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.106",
 ]
 
 [[package]]
@@ -7793,6 +7806,7 @@ dependencies = [
  "near-runtime",
  "near-store",
  "near-test-contracts",
+ "near-test-macros",
  "near-vm-runner",
  "nearcore",
  "p256",

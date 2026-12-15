@@ -195,11 +195,8 @@ fn test_rpc_chunk_bogus_hash_parallel_fallback() {
 /// ParallelTakeFirst fans out to all nodes. The receipt lives on one shard, so
 /// the node that doesn't have it returns UnknownReceipt. The strategy must
 /// return the successful result from the other node, not propagate the failure.
+#[ignore_spice("TODO(spice-test): SPICE does not save receipts to DBCol::Receipts, see #17045.")]
 #[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test): SPICE does not save receipts to DBCol::Receipts, see #17045."
-)]
 fn test_rpc_parallel_take_first_partial_failure() {
     init_test_logger();
     let mut h = TwoShardHarness::new();

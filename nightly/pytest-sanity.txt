@@ -61,7 +61,7 @@ pytest sanity/slow_chunk.py --features nightly
 # TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/slow_chunk.py --features nightly,protocol_feature_spice
 
-# spice-ignore-ok: under spice a chunk is included without waiting for endorsements, so a large
+# ignore-spice-intentional: under spice a chunk is included without waiting for endorsements, so a large
 # witness causes no missing chunks. `test_spice_large_witness_is_certified` in
 # `test-loop-tests/src/tests/spice/large_witness.rs` covers the spice witness path.
 pytest sanity/large_witness.py --features nightly

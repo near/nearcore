@@ -48,8 +48,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_execution_by_shard_id_with_no_execution_results() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -58,8 +57,7 @@ fn test_get_execution_by_shard_id_with_no_execution_results() {
     assert_eq!(execution_results, HashMap::new());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_execution_by_shard_id_with_some_execution_results() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -79,8 +77,7 @@ fn test_get_execution_by_shard_id_with_some_execution_results() {
     assert!(execution_results.contains_key(&chunk_header.shard_id()));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_execution_by_shard_id_with_all_execution_results() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -103,8 +100,7 @@ fn test_get_execution_by_shard_id_with_all_execution_results() {
     assert_eq!(execution_results.len(), chunks.len());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_block_execution_results_for_genesis() {
     let (chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -113,8 +109,7 @@ fn test_get_block_execution_results_for_genesis() {
     assert_eq!(execution_results.unwrap().0.len(), genesis.chunks().len());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_block_execution_results_with_no_execution_results() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -124,8 +119,7 @@ fn test_get_block_execution_results_with_no_execution_results() {
     assert!(execution_results.is_none())
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_block_execution_results_with_some_execution_results_missing() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -144,8 +138,7 @@ fn test_get_block_execution_results_with_some_execution_results_missing() {
     assert!(execution_results.is_none())
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_block_execution_results_with_all_execution_results_present() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -170,8 +163,7 @@ fn test_get_block_execution_results_with_all_execution_results_present() {
     assert_eq!(execution_results.0.len(), chunks.len());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_last_certified_state_root_when_execution_results_column_is_behind() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -201,8 +193,7 @@ fn test_last_certified_state_root_when_execution_results_column_is_behind() {
     assert_ne!(root, Some(CryptoHash::default()));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_last_certified_state_root_when_execution_results_column_is_partially_written() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -243,8 +234,7 @@ fn test_last_certified_state_root_when_execution_results_column_is_partially_wri
     assert_eq!(root, Some(expected));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_all_execution_results_exist_when_all_exist() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -263,8 +253,7 @@ fn test_all_execution_results_exist_when_all_exist() {
     assert!(core_reader.all_execution_results_exist(block.header()).unwrap());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_all_execution_results_exist_when_some_are_missing() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -282,8 +271,7 @@ fn test_all_execution_results_exist_when_some_are_missing() {
     assert!(!core_reader.all_execution_results_exist(block.header()).unwrap());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_for_genesis() {
     let (chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -295,8 +283,7 @@ fn test_core_statements_for_next_block_for_genesis() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_when_block_is_not_recorded() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -308,8 +295,7 @@ fn test_core_statements_for_next_block_when_block_is_not_recorded() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_contains_no_endorsements() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -321,8 +307,7 @@ fn test_core_statements_for_next_block_contains_no_endorsements() {
     assert_eq!(core_statements, vec![]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_contains_no_endorsements_for_fork_block() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -349,8 +334,7 @@ fn test_core_statements_for_next_block_contains_no_endorsements_for_fork_block()
     assert_eq!(core_statements.len(), 0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_contains_new_endorsements_below_threshold() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -383,8 +367,7 @@ fn test_core_statements_for_next_block_contains_new_endorsements_below_threshold
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_contains_new_execution_results() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -411,8 +394,7 @@ fn test_core_statements_for_next_block_contains_new_execution_results() {
     }));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_with_endorsements_creates_valid_block() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -432,8 +414,7 @@ fn test_core_statements_for_next_block_with_endorsements_creates_valid_block() {
     assert!(core_reader.validate_core_statements_in_block(&next_block).is_ok());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_with_execution_results_creates_valid_block() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -479,8 +460,7 @@ fn test_max_referenced_chunks_leaves_headroom_for_max_num_shards() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_past_the_limit_creates_valid_block() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -522,8 +502,7 @@ fn test_core_statements_for_next_block_past_the_limit_creates_valid_block() {
     assert!(result.is_ok(), "produced block was rejected: {result:?}");
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_counts_chunks_endorsed_below_threshold() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -553,8 +532,7 @@ fn test_core_statements_for_next_block_counts_chunks_endorsed_below_threshold() 
 
 /// An uncertified chunk the producer holds nothing for contributes no core statements, so it must
 /// not consume the `MAX_REFERENCED_CHUNKS_PER_BLOCK` budget either.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_budget_skips_chunks_without_statements() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -578,8 +556,7 @@ fn test_core_statements_for_next_block_budget_skips_chunks_without_statements() 
     assert_eq!(core_statements, vec![endorsement_into_core_statement(endorsement)]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_contains_no_already_included_execution_results() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -610,8 +587,7 @@ fn test_core_statements_for_next_block_contains_no_already_included_execution_re
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_contains_no_already_included_endorsement() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -638,8 +614,7 @@ fn test_core_statements_for_next_block_contains_no_already_included_endorsement(
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_contains_no_endorsements_for_included_execution_result() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -674,8 +649,7 @@ fn test_core_statements_for_next_block_contains_no_endorsements_for_included_exe
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_core_statements_for_next_block_contains_all_endorsements() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -702,8 +676,7 @@ fn test_core_statements_for_next_block_contains_all_endorsements() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_endorsement_stats_only_credit_certified_result() {
     // Enough validators that the chunk still certifies when one of them endorses
     // a different result (`has_more_than_two_thirds_stake` is strict).
@@ -748,8 +721,7 @@ fn test_endorsement_stats_only_credit_certified_result() {
     assert_eq!(correct.produced, correct.expected);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_endorsement_stats_accumulate_within_epoch() {
     let (mut chain, _core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -807,8 +779,7 @@ fn test_endorsement_stats_accumulate_within_epoch() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_fold_endorsement_stats_resets_at_epoch_boundary() {
     let stat = |produced, expected| SpiceChunkEndorsementStats { produced, expected };
     let contribution = vec![stat(1, 1), stat(0, 1), stat(0, 0)];
@@ -825,8 +796,7 @@ fn test_fold_endorsement_stats_resets_at_epoch_boundary() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_credit_chunk_endorsement_stats_skips_departed_validators() {
     let accounts: Vec<AccountId> =
         ["current0", "current1", "departed"].iter().map(|a| a.parse().unwrap()).collect();
@@ -862,8 +832,7 @@ pub(super) fn run_record_uncertified_chunks_for_block(chain: &mut Chain, block: 
     chain_store_update.commit();
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_record_block_for_block_without_endorsements() {
     let (mut chain, _core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -871,8 +840,7 @@ fn test_record_block_for_block_without_endorsements() {
     run_record_uncertified_chunks_for_block(&mut chain, &block);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_record_block_for_block_with_endorsements() {
     let (mut chain, _core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -898,8 +866,7 @@ fn test_record_block_for_block_with_endorsements() {
     run_record_uncertified_chunks_for_block(&mut chain, &next_block);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_record_block_for_block_with_execution_results() {
     let (mut chain, _core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -926,8 +893,7 @@ fn test_record_block_for_block_with_execution_results() {
     run_record_uncertified_chunks_for_block(&mut chain, &next_block);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_endorsements_from_forks_can_be_used_in_other_forks() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -950,8 +916,7 @@ fn test_endorsements_from_forks_can_be_used_in_other_forks() {
     assert_eq!(core_statements, vec![core_endorsement]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_parent_not_recorded() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -963,8 +928,7 @@ fn test_validate_core_statements_in_block_with_parent_not_recorded() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_endorsement_with_invalid_account_id() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -987,8 +951,7 @@ fn test_validate_core_statements_in_block_with_endorsement_with_invalid_account_
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_endorsement_with_invalid_signature() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1019,8 +982,7 @@ fn test_validate_core_statements_in_block_with_endorsement_with_invalid_signatur
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_endorsement_already_included() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1045,8 +1007,7 @@ fn test_validate_core_statements_in_block_with_endorsement_already_included() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_endorsement_for_unknown_block() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1071,8 +1032,7 @@ fn test_validate_core_statements_in_block_with_endorsement_for_unknown_block() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_duplicate_endorsement() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1095,8 +1055,7 @@ fn test_validate_core_statements_in_block_with_duplicate_endorsement() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_equivocating_endorsement() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1132,8 +1091,7 @@ fn test_validate_core_statements_in_block_with_equivocating_endorsement() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_duplicate_execution_result() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1173,8 +1131,7 @@ fn test_validate_core_statements_in_block_with_duplicate_execution_result() {
     assert_eq!(index, duplicate_index);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_too_many_referenced_chunks() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1205,8 +1162,7 @@ fn test_validate_core_statements_in_block_with_too_many_referenced_chunks() {
     assert_eq!(limit, MAX_REFERENCED_CHUNKS_PER_BLOCK);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_counts_chunks_not_statements() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1259,8 +1215,7 @@ fn test_validate_core_statements_in_block_counts_chunks_not_statements() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_too_many_core_statements() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1301,8 +1256,7 @@ fn test_validate_core_statements_in_block_with_too_many_core_statements() {
     assert_eq!(limit, max_core_statements);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_child_execution_result_included_before_parent() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1343,8 +1297,7 @@ fn test_validate_core_statements_in_block_with_child_execution_result_included_b
     assert_eq!(parent_chunk_header.shard_id(), shard_id);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_execution_result_included_without_enough_endorsements()
  {
     let (mut chain, core_reader) = setup();
@@ -1375,8 +1328,7 @@ fn test_validate_core_statements_in_block_with_execution_result_included_without
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_execution_result_included_without_endorsements() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1401,8 +1353,7 @@ fn test_validate_core_statements_in_block_with_execution_result_included_without
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_enough_endorsements_but_no_execution_result() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1437,8 +1388,7 @@ fn test_validate_core_statements_in_block_with_enough_endorsements_but_no_execut
     assert_eq!(chunk_header.shard_id(), shard_id);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_with_execution_result_different_from_endorsed_one() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1476,8 +1426,7 @@ fn test_validate_core_statements_in_block_with_execution_result_different_from_e
     assert_eq!(index, execution_result_index);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_valid_with_no_core_statements() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1487,8 +1436,7 @@ fn test_validate_core_statements_in_block_valid_with_no_core_statements() {
     assert_matches!(core_reader.validate_core_statements_in_block(&next_block), Ok(()));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_valid_with_not_enough_on_chain_endorsements_for_execution_result()
  {
     let (mut chain, core_reader) = setup();
@@ -1521,8 +1469,7 @@ fn test_validate_core_statements_in_block_valid_with_not_enough_on_chain_endorse
     assert_matches!(core_reader.validate_core_statements_in_block(&next_block), Ok(()));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_valid_endorsements_without_execution_result() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1546,8 +1493,7 @@ fn test_validate_core_statements_in_block_valid_endorsements_without_execution_r
     assert_matches!(core_reader.validate_core_statements_in_block(&next_block), Ok(()));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_valid_endorsements_with_execution_result() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1573,8 +1519,7 @@ fn test_validate_core_statements_in_block_valid_endorsements_with_execution_resu
     assert_matches!(core_reader.validate_core_statements_in_block(&next_block), Ok(()));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_core_statements_in_block_valid_execution_result_with_ancestral_endorsements() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1649,8 +1594,7 @@ fn test_process_block_with_designated_endorsements_split_between_results() {
     assert_eq!(block_uncertified_chunks.count(), block.chunks().len());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_block_with_execution_result_for_nonexistent_shard() {
     let (mut chain, _core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1700,8 +1644,7 @@ fn test_process_block_with_execution_result_for_nonexistent_shard() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_newly_certified_block_execution_results_for_next_block_with_no_certifications() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1721,8 +1664,7 @@ fn test_get_newly_certified_block_execution_results_for_next_block_with_no_certi
     assert_eq!(genesis_execution_results, execution_results[0]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_newly_certified_block_execution_results_for_next_block_with_execution_result_in_core() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -1745,8 +1687,7 @@ fn test_get_newly_certified_block_execution_results_for_next_block_with_executio
     assert!(execution_results.is_empty());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_newly_certified_block_execution_results_for_next_block_with_last_block_certified() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1764,8 +1705,7 @@ fn test_get_newly_certified_block_execution_results_for_next_block_with_last_blo
     assert_eq!(block_execution_results(&block), execution_results[0]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_newly_certified_block_execution_results_for_next_block_with_old_block_certified() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1794,8 +1734,7 @@ fn test_get_newly_certified_block_execution_results_for_next_block_with_old_bloc
     assert!(execution_results.is_empty());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_newly_certified_block_execution_results_for_next_block_with_certification_split_between_core_and_core_statements()
  {
     let (mut chain, core_reader) = setup();
@@ -1830,8 +1769,7 @@ fn test_get_newly_certified_block_execution_results_for_next_block_with_certific
 // `SpiceCoreWriterActor` having processed the blocks. This matters during orphan processing,
 // when multiple blocks can be processed in quick succession and the core writer (which
 // runs asynchronously) may not have caught up yet.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_newly_certified_block_execution_results_without_core_writer_execution_result_in_core() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1853,8 +1791,7 @@ fn test_get_newly_certified_block_execution_results_without_core_writer_executio
     assert!(execution_results.is_empty());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_newly_certified_block_execution_results_without_core_writer_old_block_certified() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1882,8 +1819,7 @@ fn test_get_newly_certified_block_execution_results_without_core_writer_old_bloc
     assert!(execution_results.is_empty());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_newly_certified_block_execution_results_multi_block_single_step() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -1906,8 +1842,7 @@ fn test_get_newly_certified_block_execution_results_multi_block_single_step() {
     assert_eq!(block_execution_results(&b2), execution_results[1]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_get_newly_certified_block_execution_results_multi_block_incremental() {
     let (mut chain, core_reader) = setup();
     let mut core_writer_actor = core_writer_actor(&chain);
@@ -2216,8 +2151,7 @@ fn execution_result_core_statement(
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_uncertified_validator_proposals_single_chunk() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -2239,15 +2173,13 @@ fn test_uncertified_validator_proposals_single_chunk() {
     assert_eq!(result[0].stake(), Balance::from_near(100));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_find_newly_certified_empty_inputs() {
     let result = find_newly_certified_block_hashes(&[], SpiceCoreStatements::empty());
     assert!(result.is_empty());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_uncertified_validator_proposals_multiple_heights_different_accounts() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -2281,8 +2213,7 @@ fn test_uncertified_validator_proposals_multiple_heights_different_accounts() {
     assert_eq!(result[1].stake(), Balance::from_near(200));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_find_newly_certified_partial_certification() {
     let block_hash = CryptoHash::hash_bytes(&[1]);
     let shard_0 = ShardId::new(0);
@@ -2298,8 +2229,7 @@ fn test_find_newly_certified_partial_certification() {
     assert!(result.is_empty());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_uncertified_validator_proposals_multiple_heights_same_account() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -2334,8 +2264,7 @@ fn test_uncertified_validator_proposals_multiple_heights_same_account() {
     assert_eq!(result[1].stake(), Balance::from_near(200));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_uncertified_validator_proposals_execution_results_fallback() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -2356,8 +2285,7 @@ fn test_uncertified_validator_proposals_execution_results_fallback() {
     assert_eq!(result[0].stake(), Balance::from_near(100));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_find_newly_certified_full_certification() {
     let block_a = CryptoHash::hash_bytes(&[1]);
     let block_b = CryptoHash::hash_bytes(&[2]);

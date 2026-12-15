@@ -43,8 +43,7 @@ fn test_stake_nodes() {
     test_stake_nodes_impl(epoch_length, execution_delay);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_stake_nodes_delayed_execution() {
     let epoch_length = 10;
     let execution_delay = 4;
@@ -103,8 +102,7 @@ fn test_validator_kickout() {
     test_validator_kickout_impl(epoch_length, execution_delay);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validator_kickout_delayed_execution() {
     let epoch_length = 15;
     let execution_delay = 4;
@@ -213,8 +211,7 @@ fn test_validator_join() {
     test_validator_join_impl(epoch_length, execution_delay);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validator_join_delayed_execution() {
     let epoch_length = 30;
     let execution_delay = 4;
@@ -298,8 +295,7 @@ fn test_staking_join_and_leave() {
     test_staking_join_and_leave_impl(0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_staking_join_and_leave_delayed_execution() {
     test_staking_join_and_leave_impl(4);
 }
@@ -630,8 +626,7 @@ fn test_staking_join_and_leave_impl(execution_delay: u64) {
 /// Verifies that a validator who unstakes and then re-stakes in an uncertified chunk
 /// near the epoch boundary does NOT have their stake returned. The re-stake proposal
 /// from the uncertified chunk should be picked up by get_uncertified_validator_proposals.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_uncertified_restake_prevents_stake_return() {
     init_test_logger();
 

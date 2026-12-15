@@ -257,8 +257,8 @@ impl Test {
     }
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunks_produced_and_distributed_all_in_all_shards() {
     Test {
         min_validators: 4,
@@ -269,8 +269,8 @@ fn slow_test_chunks_produced_and_distributed_all_in_all_shards() {
     .run()
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunks_produced_and_distributed_2_vals_per_shard() {
     Test {
         min_validators: 2,
@@ -281,8 +281,8 @@ fn slow_test_chunks_produced_and_distributed_2_vals_per_shard() {
     .run()
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunks_produced_and_distributed_one_val_per_shard() {
     Test {
         min_validators: 1,
@@ -296,8 +296,8 @@ fn slow_test_chunks_produced_and_distributed_one_val_per_shard() {
 // Nothing the chunk distribution config can do should break chunk distribution
 // because we always fallback on the p2p mechanism. This test runs with a config
 // where `enabled: false`.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunks_produced_and_distributed_chunk_distribution_network_disabled() {
     let config = ChunkDistributionNetworkConfig {
         enabled: false,
@@ -315,8 +315,8 @@ fn slow_test_chunks_produced_and_distributed_chunk_distribution_network_disabled
 // Nothing the chunk distribution config can do should break chunk distribution
 // because we always fallback on the p2p mechanism. This test runs with a config
 // where the URIs are not real endpoints.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunks_produced_and_distributed_chunk_distribution_network_wrong_urls() {
     let config = ChunkDistributionNetworkConfig {
         enabled: false,
@@ -338,8 +338,8 @@ fn slow_test_chunks_produced_and_distributed_chunk_distribution_network_wrong_ur
 // because we always fallback on the p2p mechanism. This test runs with a config
 // where the `get` URI points at a random http server (therefore it does not
 // return valid chunks).
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunks_produced_and_distributed_chunk_distribution_network_incorrect_get_return() {
     let config = ChunkDistributionNetworkConfig {
         enabled: false,
@@ -354,8 +354,8 @@ fn slow_test_chunks_produced_and_distributed_chunk_distribution_network_incorrec
     .run_with_chunk_distribution_network(config)
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunks_produced_and_distributed_all_in_all_shards_should_succeed_even_without_forwarding()
  {
     Test {
@@ -367,8 +367,8 @@ fn slow_test_chunks_produced_and_distributed_all_in_all_shards_should_succeed_ev
     .run()
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunks_produced_and_distributed_2_vals_per_shard_should_succeed_even_without_forwarding()
  {
     Test {
@@ -380,8 +380,8 @@ fn slow_test_chunks_produced_and_distributed_2_vals_per_shard_should_succeed_eve
     .run()
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunks_produced_and_distributed_one_val_per_shard_should_succeed_even_without_forwarding()
  {
     Test {
@@ -402,8 +402,8 @@ fn slow_test_chunks_produced_and_distributed_one_val_per_shard_should_succeed_ev
 /// Note that due to #7385 (which sends chunk forwarding messages irrespective of shard assignment),
 /// we disable chunk forwarding messages for the following tests, so we can focus on chunk
 /// requesting behavior.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunks_recovered_from_others() {
     Test {
         min_validators: 2,
@@ -418,8 +418,8 @@ fn slow_test_chunks_recovered_from_others() {
 /// part test4 needs. The only way test4 can recover the part is by reconstructing the whole chunk,
 /// but they won't do it for the first 3 seconds, and 3s block_timeout means that the block producers
 /// only wait for 3000/2 milliseconds until they produce a block with some chunks missing
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunks_recovered_from_full_timeout_too_short() {
     Test {
         min_validators: 1,
@@ -435,8 +435,8 @@ fn slow_test_chunks_recovered_from_full_timeout_too_short() {
 
 /// Same test as above, but the timeout is sufficiently large for test4 now to reconstruct the full
 /// chunk
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunks_recovered_from_full() {
     Test {
         min_validators: 1,

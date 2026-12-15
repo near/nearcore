@@ -116,8 +116,7 @@ fn single_honest_setup() -> (Vec<Arc<Block>>, DataId, TestManager, Liars, Produc
     (blocks[1..].to_vec(), id, manager, liars, honest)
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_single_honest_producer_whose_push_arrived_completes_at_the_next_block() {
     let (blocks, id, mut manager, liars, honest) = single_honest_setup();
     liars.push_own_parts(&mut manager, &id);
@@ -145,8 +144,7 @@ fn a_single_honest_producer_whose_push_arrived_completes_at_the_next_block() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_single_honest_producer_whose_push_was_dropped_is_found_by_the_own_ordinal_pull() {
     let (blocks, id, mut manager, liars, honest) = single_honest_setup();
     liars.push_own_parts(&mut manager, &id);
@@ -165,8 +163,7 @@ fn a_single_honest_producer_whose_push_was_dropped_is_found_by_the_own_ordinal_p
     assert!(answer_requests(&mut manager, &id, requests, &liars, &honest));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_single_honest_producer_is_found_after_every_fake_decoded_as_garbage() {
     let (blocks, id, mut manager, liars, honest) = single_honest_setup();
     liars.decode_fakes_as_garbage(&mut manager, &id);

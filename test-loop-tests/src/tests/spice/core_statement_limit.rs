@@ -9,8 +9,7 @@ use std::collections::HashSet;
 /// reference, then releases them all at once. The producer then holds endorsements for more chunks
 /// than it can put in one block, so the limit binds for several blocks in a row, and the chain has
 /// to keep certifying until it has caught up.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_core_statement_limit_binds_and_chain_catches_up() {
     init_test_logger();
 

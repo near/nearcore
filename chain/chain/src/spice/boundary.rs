@@ -144,8 +144,7 @@ mod tests {
 
     /// A row seeded for a pre-spice block is read back by the core reader, while a
     /// pre-spice block without one keeps reading as "nothing to certify".
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_core_reader_returns_seeded_uncertified_chunks_of_pre_spice_block() {
         let mut chain = setup_pre_spice_chain(1);
         let epoch_manager = chain.epoch_manager.clone();
@@ -171,8 +170,7 @@ mod tests {
 
     /// Postprocessing the last pre-spice block seeds its row; postprocessing its parent,
     /// an ordinary pre-spice block, seeds nothing.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_seeding_writes_the_row_of_the_last_pre_spice_block_only() {
         let mut chain = setup_pre_spice_chain_with_epoch_length(2, 5);
         let epoch_manager = chain.epoch_manager.clone();
@@ -208,8 +206,7 @@ mod tests {
 
     /// A first spice block seeds the execution heads and nothing else: its parent's row
     /// is the parent's own postprocessing's to write.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_seeding_at_the_first_spice_block_writes_the_execution_heads_only() {
         let mut chain = setup_pre_spice_chain(1);
         let epoch_manager = chain.epoch_manager.clone();
@@ -243,8 +240,7 @@ mod tests {
     /// Recording the first spice block's row in the order of block postprocessing, with
     /// its parent's row committed by the parent's own postprocessing, carries the
     /// parent's seeded chunks over unchanged alongside the block's own.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_recording_the_first_spice_block_carries_seeded_boundary_chunks() {
         let mut chain = setup_pre_spice_chain_with_epoch_length(2, 5);
         let epoch_manager = chain.epoch_manager.clone();
@@ -302,8 +298,7 @@ mod tests {
 
     /// Recording the first spice block's row without its parent's seeded row is an
     /// error: continuing would drop the boundary chunks from certification for good.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_record_first_spice_block_errors_without_seeded_parent_row() {
         let mut chain = setup_pre_spice_chain_with_epoch_length(2, 5);
         let epoch_manager = chain.epoch_manager.clone();

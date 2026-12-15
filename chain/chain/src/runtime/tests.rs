@@ -997,8 +997,8 @@ fn test_state_sync() {
     assert_eq!(account.locked, TESTING_INIT_STAKE);
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_get_validator_info() {
     let num_nodes = 2;
     let validators = (0..num_nodes)
@@ -2110,8 +2110,8 @@ fn drain_eccs_from_pool(pool: &mut TransactionPool) -> Vec<(String, Vec<u8>)> {
 
 /// The producer takes the first ECC to arrive for each contract, and leaves the rest of them in
 /// the pool.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_packs_one_ecc_per_contract() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let mut pool = pool_with_eccs([
@@ -2159,8 +2159,8 @@ fn get_test_env_with_room_for_two_kilobyte_eccs() -> (TestEnv, Chain, Transactio
 
 /// Once the chunk's ECCs take their share of its transaction bytes, the rest stay in the pool,
 /// and the next chunk takes them.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_leaves_eccs_past_the_size_share() {
     let (env, chain, _) = get_test_env_with_room_for_two_kilobyte_eccs();
     let contracts = ["test1", "test2", "test3", "test4"];
@@ -2186,8 +2186,8 @@ fn test_prepare_transactions_leaves_eccs_past_the_size_share() {
 
 /// Once the chunk holds `max_calls_per_chunk` ECCs, the rest stay in the pool, and the next chunk
 /// takes them.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_leaves_eccs_past_the_max_calls() {
     let mut runtime_config = RuntimeConfig::test();
     runtime_config.external_calls_config.max_calls_per_chunk = 2;
@@ -2217,8 +2217,8 @@ fn test_prepare_transactions_leaves_eccs_past_the_max_calls() {
 /// An ECC whose cold code does not fit in what is left of the chunk's compilation budget would be
 /// skipped at apply, so the producer leaves it out and hands it back with the skipped
 /// transactions, to go back into the pool. The next chunk takes it.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_leaves_an_ecc_past_the_compilation_budget() {
     if !ProtocolFeature::ContractCompilationStatus.enabled(PROTOCOL_VERSION) {
         init_test_logger();
@@ -2276,8 +2276,8 @@ fn test_prepare_transactions_leaves_an_ecc_past_the_compilation_budget() {
 
 /// An ECC that its contract refuses is not in the chunk, so apply never compiles its code, and it
 /// uses none of the chunk's compilation budget: a later ECC to other cold code is still taken.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_refused_ecc_does_not_use_the_compilation_budget() {
     if !ProtocolFeature::ContractCompilationStatus.enabled(PROTOCOL_VERSION) {
         init_test_logger();
@@ -2330,8 +2330,8 @@ fn test_prepare_transactions_refused_ecc_does_not_use_the_compilation_budget() {
 /// The ECCs of a chunk take no more than their share of its transaction bytes, or the chunk
 /// would be invalid. The ones past the share wait in the pool, and signed transactions still go
 /// into the chunk.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_keeps_eccs_to_their_size_share() {
     let (env, chain, mut pool) = get_test_env_with_room_for_two_kilobyte_eccs();
     let num_signed_txs = pool.len();
@@ -2350,8 +2350,8 @@ fn test_prepare_transactions_keeps_eccs_to_their_size_share() {
 
 /// An ECC that does not fit in what the chunk has left for transactions waits in the pool, and
 /// the packing goes on without it.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_leaves_an_ecc_that_does_not_fit() {
     let mut runtime_config = RuntimeConfig::test();
     runtime_config.witness_config.combined_transactions_size_limit = 1000;
@@ -2370,8 +2370,8 @@ fn test_prepare_transactions_leaves_an_ecc_that_does_not_fit() {
 
 /// A cancelled preparation stops at the first group of ECCs it visits, as at any other group:
 /// the limits are checked before the visit.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_cancel_stops_at_ecc_groups() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let mut pool = pool_with_eccs([ecc("test1", 1), ecc("test2", 1)]);
@@ -2534,8 +2534,8 @@ fn test_external_call_cache_repeats_only_an_accepted_final_canonical_inclusion()
 
 /// A producer leaves a repeat of a call that ran in a final block out of the chunk, and drops it
 /// from the pool, while it packs other calls.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_drops_a_repeat_of_an_ecc_that_ran() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let genesis = chain.genesis().clone();
@@ -2582,8 +2582,8 @@ fn test_prepare_transactions_leaves_eccs_in_pool_when_there_is_no_room() {
 }
 
 /// An ECC to an account with no contract is dropped, as nobody can run it.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_drops_eccs_to_accounts_without_contract() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let mut pool =
@@ -2598,8 +2598,8 @@ fn test_prepare_transactions_drops_eccs_to_accounts_without_contract() {
 
 /// A call whose state init derives to another account fails apply's validity check. One can reach
 /// the pool only unchecked, such as after a reorg, and the producer leaves it out of the chunk.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_drops_an_ecc_whose_state_init_is_for_another_account() {
     // The init names a global contract that accepts the call, so only the validity check refuses
     // it.
@@ -2636,8 +2636,8 @@ fn test_prepare_transactions_drops_an_ecc_whose_state_init_is_for_another_accoun
 
 /// ECCs to accounts that use a global contract, by hash or by the account that deployed it, are
 /// packed like the ones to accounts with a local contract.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_packs_eccs_to_accounts_with_global_contracts() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let mut pool = pool_with_eccs([ecc("test1", 1), ecc("test2", 1)]);
@@ -2672,8 +2672,8 @@ fn test_prepare_transactions_packs_eccs_to_accounts_with_global_contracts() {
 
 /// An ECC that went into the previous chunk, which is not in a block yet, is not packed again.
 /// The producer takes the next one, and the pool gets back both in the order they came.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_skips_eccs_of_the_previous_chunk() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let mut pool = pool_with_eccs([ecc("test1", 1), ecc("test1", 2), ecc("test1", 3)]);
@@ -2692,8 +2692,8 @@ fn test_prepare_transactions_skips_eccs_of_the_previous_chunk() {
 
 /// The producer packs an ECC that its contract accepts, and drops one that the contract refuses,
 /// without giving up the contract's place in the chunk: the next ECC to the same contract goes in.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_packs_accepted_eccs_and_drops_refused_ones() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let mut pool = pool_with_eccs([ecc("test1", 1), ecc("test2", REFUSED_TAG), ecc("test2", 2)]);
@@ -2746,8 +2746,8 @@ fn tiny_share_cases() -> [(&'static str, SetTinyShares); 2] {
 /// Once the ECCs of a chunk use up their share of its compute or of its storage proof, the producer
 /// takes no more of them, and they stay in the pool. Apply refuses a call past a share, so the
 /// producer must not pack one.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_stops_at_a_full_share() {
     let contracts = ["test1", "test2", "test3"];
     let tests = tiny_share_cases();
@@ -2764,8 +2764,8 @@ fn test_prepare_transactions_stops_at_a_full_share() {
 
 /// An ECC that its contract refuses is not in the chunk, so it uses none of the chunk's shares:
 /// an ECC after it is still taken.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_refused_ecc_does_not_use_the_shares() {
     let contracts = ["test1", "test2", "test3", "test4"];
     let tests = tiny_share_cases();
@@ -2870,8 +2870,8 @@ fn prepare_eccs_early(
 /// chunk finds it. Reading what the parent wrote from its pending changes costs nothing, while
 /// apply reads it from the trie, so an ECC that reads too much of it is refused there. Here a
 /// value that is over what an ECC's run may record is refused by the run, and the ECC is dropped.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_early_drops_an_ecc_that_reads_too_much_of_the_parent_writes() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let config = env.runtime.get_runtime_config(PROTOCOL_VERSION);
@@ -2898,8 +2898,8 @@ fn test_prepare_transactions_early_drops_an_ecc_that_reads_too_much_of_the_paren
 
 /// An ECC whose contract the parent chunk deployed, with its account, code and data in the nodes
 /// that the parent's apply sent, runs and is packed.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_early_packs_an_ecc_to_a_contract_the_parent_deployed() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let key = TrieKey::ContractData { account_id: "test1".parse().unwrap(), key: b"k".to_vec() };
@@ -2922,8 +2922,8 @@ fn test_prepare_transactions_early_packs_an_ecc_to_a_contract_the_parent_deploye
 }
 
 /// An ECC waits for the nodes of the parent chunk's apply, and runs once they come, however late.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_early_waits_for_the_parent_nodes() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let mut pool = pool_with_eccs([ecc("test1", 1)]);
@@ -2948,8 +2948,8 @@ fn test_prepare_transactions_early_waits_for_the_parent_nodes() {
 /// preparation goes on without ECCs, with the signed transactions it has. That is so if the
 /// parent's apply fails, if the nodes do not come before the time for ECCs is up, even when the
 /// preparation as a whole has no time limit, and if the preparation is cancelled while it waits.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_early_puts_back_eccs_without_the_parent_nodes() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let short_ecc_time =
@@ -3015,8 +3015,8 @@ fn deploy_ecc_contracts(env: &mut TestEnv, account_ids: &[&str]) {
 /// A call whose run fails with an error of the runtime fails the preparation, as such an error
 /// fails the application of a chunk. It is not a refusal of the contract. Here the contract asks for
 /// the total stake of an epoch that does not exist.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_fails_when_the_run_of_an_ecc_fails() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let mut pool = pool_with_eccs([ecc("test1", FAILING_TAG), ecc("test2", 1)]);
@@ -3056,8 +3056,8 @@ fn recorded_size_of_contract_checks(env: &TestEnv, contracts: &[&str]) -> usize 
 /// The reads of a refused ECC stay out of the storage proof. Otherwise a later ECC would get the
 /// nodes the refused one read for free, and fit at the producer but not at apply.
 #[cfg(feature = "test_features")]
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_leaves_the_reads_of_refused_eccs_out_of_the_storage_proof() {
     let (mut env, chain, _) = get_test_env_with_chain_and_pool();
     let contracts = ["test1", "test2"];
@@ -3079,8 +3079,8 @@ fn test_prepare_transactions_leaves_the_reads_of_refused_eccs_out_of_the_storage
 
 /// The preparation stops taking ECCs once what it read is over the soft limit of the storage
 /// proof, as it stops taking signed transactions.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_stops_taking_eccs_at_the_storage_proof_limit() {
     let mut runtime_config = RuntimeConfig::test();
     runtime_config.witness_config.new_transactions_validation_state_size_soft_limit = 1;
@@ -3096,8 +3096,8 @@ fn test_prepare_transactions_stops_taking_eccs_at_the_storage_proof_limit() {
 }
 
 /// Signed transactions go into the chunk before any ECC, whatever the order in the pool.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_packs_signed_transactions_before_eccs() {
     let (env, chain, mut pool) = get_test_env_with_chain_and_pool();
     for contract_id in ["test1", "test2", "test3", "test4"] {
@@ -3125,8 +3125,8 @@ fn test_prepare_transactions_packs_signed_transactions_before_eccs() {
 
 /// An ECC runs on the balance its contract has left after the signed transactions that are ahead of
 /// it in the chunk.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_runs_an_ecc_on_the_balance_signed_transactions_left() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let shard_uid = test_shard_uid(&env);
@@ -3169,8 +3169,8 @@ fn test_prepare_transactions_runs_an_ecc_on_the_balance_signed_transactions_left
 
 /// A signed transaction of the contract that preparation rejects is not in the chunk. The ECC
 /// goes on and runs on the account as it is in the state, and is packed.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_runs_an_ecc_after_a_rejected_signed_transaction_of_its_contract() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let trie = env.runtime.tries.get_trie_for_shard(test_shard_uid(&env), env.state_roots[0]);
@@ -3211,8 +3211,8 @@ const HELD_ECC_WAIT: Duration = Duration::milliseconds(500);
 /// background. If it had the whole time for ECCs to itself it is dropped, as it would not finish
 /// next time either. Until it is done the next chunks take no ECCs, and then they take them again.
 #[cfg(feature = "test_features")]
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_leaves_out_a_late_ecc_and_takes_no_others_while_it_runs() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let held = ecc("test1", 1);
@@ -3253,8 +3253,8 @@ fn test_prepare_transactions_leaves_out_a_late_ecc_and_takes_no_others_while_it_
 /// A late ECC that started late, because the signed transactions left less time than ECCs may
 /// take, is put back: it may finish in time when it has more.
 #[cfg(feature = "test_features")]
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_puts_back_a_late_ecc_that_started_late() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let held = ecc("test1", 1);
@@ -3288,8 +3288,8 @@ fn test_prepare_transactions_puts_back_a_late_ecc_that_started_late() {
 /// producer needs it to put back an ECC that was late, or that did not get to run, since it is
 /// the one that takes the ECC out of the pool. Without a list of skipped ECCs it would lose them.
 #[cfg(feature = "test_features")]
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_returns_the_late_ecc_that_started_late() {
     let (mut env, chain, _) = get_test_env_with_chain_and_pool();
     deploy_ecc_contracts(&mut env, &["test1"]);
@@ -3323,8 +3323,8 @@ fn test_prepare_transactions_returns_the_late_ecc_that_started_late() {
 }
 
 /// With no time for ECCs, none are taken, and they stay in the pool.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_takes_no_eccs_without_time_for_them() {
     let (env, chain, mut pool) = get_test_env_with_chain_and_pool();
     let num_signed_txs = pool.len();
@@ -3364,8 +3364,7 @@ fn test_time_limits_of_eccs() {
 }
 
 /// TODO(spice-ecc): the producer does not pack ECCs under Spice yet, so they all stay in the pool.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_prepare_transactions_does_not_pack_eccs_under_spice() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let mut pool = pool_with_eccs([ecc("test1", 1), ecc("test2", 1)]);
@@ -3401,8 +3400,8 @@ fn give_contracts_to_a_staker_and_non_stakers(
 /// the dry run does not, so a contract with stake, or the protocol treasury, could see another
 /// balance in each. The producer holds back the calls to such a contract in the first chunk of an
 /// epoch, and takes them in the next chunk. Other contracts are not held back.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_holds_back_eccs_to_updated_accounts_at_the_start_of_an_epoch() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let treasury = env.runtime.genesis_config.protocol_treasury_account.to_string();
@@ -3440,8 +3439,8 @@ fn test_prepare_transactions_holds_back_eccs_to_updated_accounts_at_the_start_of
 }
 
 /// An account without a contract is not held back at the start of an epoch, but dropped as ever.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_drops_eccs_to_accounts_without_contract_at_the_start_of_an_epoch() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let mut pool = pool_with_eccs([ecc("nobody", 1)]);
@@ -3480,8 +3479,8 @@ fn test_block_context_flags_the_last_block_of_an_epoch() {
 }
 
 /// ECCs of a contract in a congested shard are dropped, as signed transactions to it are.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_prepare_transactions_drops_eccs_to_a_congested_shard() {
     let (env, chain, _) = get_test_env_with_chain_and_pool();
     let mut pool = pool_with_eccs([ecc("test1", 1)]);

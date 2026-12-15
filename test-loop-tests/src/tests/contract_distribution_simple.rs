@@ -77,24 +77,24 @@ fn test_contract_distribution_single_account(wait_cache_populate: bool, clear_ca
 }
 
 /// Tests a simple scenario where we deploy and call a contract.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_contract_distribution_deploy_and_call_single_account() {
     test_contract_distribution_single_account(false, false);
 }
 
 /// Tests a simple scenario where we deploy and call a contract.
 /// Waits for deploy action to take effect in contract cache before issuing the call actions.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_contract_distribution_wait_cache_populate_single_account() {
     test_contract_distribution_single_account(true, false);
 }
 
 /// Tests a simple scenario where we deploy a contract, and then we wait for cache to fill and
 /// then clear the compiled contract cache and finally call the deployed contract call.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_contract_distribution_call_after_clear_single_account() {
     test_contract_distribution_single_account(true, true);
 }
@@ -159,31 +159,31 @@ fn test_contract_distribution_different_accounts(wait_cache_populate: bool, clea
 }
 
 /// Tests a simple scenario where we deploy and call a contract on two different accounts.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_contract_distribution_deploy_and_call_different_accounts() {
     test_contract_distribution_different_accounts(false, false);
 }
 
 /// Tests a simple scenario where we deploy and call a contract on two different accounts.
 /// Waits for deploy action to take effect in contract cache before issuing the call actions.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_contract_distribution_wait_cache_populate_different_accounts() {
     test_contract_distribution_different_accounts(false, false);
 }
 
 /// Tests a simple scenario where we deploy a contract on two different accounts, and then we wait for cache to fill and
 /// then clear the compiled contract cache and finally call the deployed contract on the two accounts.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_contract_distribution_call_after_clear_different_accounts() {
     test_contract_distribution_different_accounts(true, true);
 }
 
 /// Executes a test that deploys and calls different contracts to the same account.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_contract_distribution_deploy_and_call_multiple_contracts() {
     init_test_logger();
     // We need 1 more non-validator account to create, deploy-contract, and delete.

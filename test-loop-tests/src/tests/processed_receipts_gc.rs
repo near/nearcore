@@ -455,11 +455,10 @@ fn test_data_receipt_receipt_to_tx_gc() {
 /// PromiseResume receipts are created when a yield times out. Their ReceiptToTx entries
 /// are tracked via `ReceiptSource::ReceiptToTxGc` in ProcessedReceiptIds and cleaned up
 /// during GC.
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test): no PromiseResume receipt is found at the yield timeout under spice."
+#[ignore_spice(
+    "TODO(spice-test): no PromiseResume receipt is found at the yield timeout under spice."
 )]
+#[test]
 fn test_promise_resume_receipt_to_tx_gc() {
     init_test_logger();
 
