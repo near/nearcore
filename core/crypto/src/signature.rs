@@ -210,6 +210,9 @@ impl bolero::TypeGenerator for MlDsa65PublicKey {
     PartialEq,
     PartialOrd,
     Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
     derive_more::AsRef,
     derive_more::From,
     ProtocolSchema,
@@ -228,6 +231,35 @@ impl TryFrom<&[u8]> for MlDsa65PublicKeyHandle {
 impl Debug for MlDsa65PublicKeyHandle {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
         Display::fmt(&Bs58(&self.0), f)
+    }
+}
+
+/// Serialized the same way as `PublicKeyHandle::MlDsa65`: `ml-dsa-65-hash:<base58>`.
+impl serde::Serialize for MlDsa65PublicKeyHandle {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&PublicKeyHandle::MlDsa65(*self))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MlDsa65PublicKeyHandle {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match <PublicKeyHandle as serde::Deserialize>::deserialize(d)? {
+            PublicKeyHandle::MlDsa65(handle) => Ok(handle),
+            other => Err(serde::de::Error::custom(format!(
+                "expected an `{ML_DSA_65_HASH_PREFIX}` handle, got {other}"
+            ))),
+        }
+    }
+}
+
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for MlDsa65PublicKeyHandle {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "MlDsa65PublicKeyHandle".to_string().into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
     }
 }
 
@@ -779,11 +811,13 @@ impl SecretKey {
 
     #[cfg(feature = "rand")]
     pub fn from_random(key_type: KeyType) -> SecretKey {
-        use secp256k1::rand::rngs::OsRng;
+        use secp256k1::rand::{RngCore, rngs::OsRng};
 
         match key_type {
             KeyType::ED25519 => {
-                let keypair = ed25519_dalek::SigningKey::generate(&mut OsRng);
+                let mut seed = [0u8; ed25519_dalek::SECRET_KEY_LENGTH];
+                OsRng.fill_bytes(&mut seed);
+                let keypair = ed25519_dalek::SigningKey::from_bytes(&seed);
                 SecretKey::ED25519(ED25519SecretKey(keypair.to_keypair_bytes()))
             }
             KeyType::SECP256K1 => SecretKey::SECP256K1(secp256k1::SecretKey::new(&mut OsRng)),
@@ -1771,6 +1805,26 @@ mod tests {
         assert_eq!(bytes[0], 3u8);
         let kh2 = PublicKeyHandle::try_from_slice(&bytes).unwrap();
         assert_eq!(kh, kh2);
+    }
+
+    /// The bare `MlDsa65PublicKeyHandle` borsh-encodes as the raw 32 bytes and
+    /// uses the same JSON form as `PublicKeyHandle::MlDsa65`.
+    #[test]
+    fn test_ml_dsa_65_handle_borsh_and_serde() {
+        use super::{MlDsa65PublicKeyHandle, PublicKeyHandle};
+        use borsh::BorshDeserialize;
+        let hash = MlDsa65PublicKeyHandle([0x3Cu8; super::ML_DSA_65_HASH_LENGTH]);
+
+        let bytes = borsh::to_vec(&hash).unwrap();
+        assert_eq!(bytes, hash.0);
+        assert_eq!(MlDsa65PublicKeyHandle::try_from_slice(&bytes).unwrap(), hash);
+
+        let json = serde_json::to_string(&hash).unwrap();
+        assert_eq!(json, format!("\"{}\"", PublicKeyHandle::MlDsa65(hash)));
+        assert_eq!(serde_json::from_str::<MlDsa65PublicKeyHandle>(&json).unwrap(), hash);
+
+        let ed25519 = format!("\"ed25519:{}\"", super::Bs58(&[1u8; 32]));
+        assert!(serde_json::from_str::<MlDsa65PublicKeyHandle>(&ed25519).is_err());
     }
 
     /// Tag reservation is enforced both ways: tag 3 (the on-trie ML-DSA-65

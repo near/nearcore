@@ -16,7 +16,7 @@ use crate::sharding::{ShardChunkHeader, ShardChunkHeaderV3};
 use crate::stateless_validation::chunk_endorsements_bitmap::ChunkEndorsementsBitmap;
 use crate::transaction::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction,
-    DeployContractAction, NonceMode, SignedTransaction, StakeAction, Transaction, TransactionNonce,
+    DeployContractAction, NonceMode, SignedTransaction, Transaction, TransactionNonce,
     TransactionV0, TransactionV1, TransferAction,
 };
 #[cfg(feature = "clock")]
@@ -159,7 +159,7 @@ impl Transaction {
     }
 
     pub fn stake(mut self, stake: Balance, public_key: PublicKey) -> Self {
-        self.actions_mut().push(Action::Stake(Box::new(StakeAction { stake, public_key })));
+        self.actions_mut().push(Action::stake(stake, public_key));
         self
     }
     pub fn add_key(mut self, public_key: PublicKey, access_key: AccessKey) -> Self {
@@ -290,7 +290,7 @@ impl SignedTransaction {
             signer_id.clone(),
             signer_id,
             signer,
-            vec![Action::Stake(Box::new(StakeAction { stake, public_key }))],
+            vec![Action::stake(stake, public_key)],
             block_hash,
         )
     }
@@ -710,6 +710,21 @@ impl BlockHeader {
             BlockHeader::BlockHeaderV6(header) => header.inner_rest.chunk_headers_root = value,
             BlockHeader::BlockHeaderV7(header) => header.inner_rest.chunk_headers_root = value,
             BlockHeader::BlockHeaderV8(header) => header.inner_rest.chunk_headers_root = value,
+        }
+    }
+
+    pub fn set_random_value(&mut self, value: CryptoHash) {
+        match self {
+            BlockHeader::BlockHeaderV1(_)
+            | BlockHeader::BlockHeaderV2(_)
+            | BlockHeader::BlockHeaderV3(_) => {
+                unreachable!("old header should not appear in tests")
+            }
+            BlockHeader::BlockHeaderV4(header) => header.inner_rest.random_value = value,
+            BlockHeader::BlockHeaderV5(header) => header.inner_rest.random_value = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_rest.random_value = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_rest.random_value = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_rest.random_value = value,
         }
     }
 

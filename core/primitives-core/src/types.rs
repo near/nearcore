@@ -90,6 +90,7 @@ pub type ShardIndex = usize;
     Eq,
     PartialOrd,
     Ord,
+    ProtocolSchema,
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ShardId(u64);

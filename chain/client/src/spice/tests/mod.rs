@@ -1,7 +1,8 @@
+use crate::spice::data_manager::{CodedId, DataId, ReceiptProofId};
 use near_async::time::Clock;
-use near_chain::Chain;
 use near_chain::spice::boundary::is_last_pre_spice_block;
 use near_chain::test_utils::get_fake_next_block_chunk_headers;
+use near_chain::{Chain, ChainStoreAccess};
 use near_chain_configs::Genesis;
 use near_chain_configs::test_genesis::{TestGenesisBuilder, ValidatorsSpec};
 use near_primitives::bandwidth_scheduler::BandwidthRequests;
@@ -12,6 +13,7 @@ use near_primitives::gas::Gas;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardChunkHeader, ShardChunkHeaderV3};
+use near_primitives::spice::partial_data::SpiceDataIdentifier;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::test_utils::{
     TestBlockBuilder, create_test_signer, pre_spice_protocol_version,
@@ -24,6 +26,27 @@ use std::sync::Arc;
 mod chunk_executor_actor;
 mod chunk_validator_actor;
 mod data_distributor_actor;
+mod data_distributor_wire;
+
+/// The wire id of a witness or receipt proof.
+pub(crate) fn coded_wire_id(id: &DataId) -> SpiceDataIdentifier {
+    let DataId::Coded(id) = id;
+    SpiceDataIdentifier::Coded(id.into())
+}
+
+impl DataId {
+    pub(crate) fn receipt_proof(
+        block_hash: CryptoHash,
+        from_shard_id: ShardId,
+        to_shard_id: ShardId,
+    ) -> Self {
+        Self::Coded(CodedId::ReceiptProof(ReceiptProofId::new(
+            block_hash,
+            from_shard_id,
+            to_shard_id,
+        )))
+    }
+}
 
 /// Saves `block` and records it in the epoch manager the way block postprocessing
 /// does, without processing the block: the epoch manager has to know the block
@@ -32,17 +55,15 @@ mod data_distributor_actor;
 pub(crate) fn save_and_record_block(chain: &mut Chain, block: &Arc<Block>) {
     let protocol_version =
         chain.epoch_manager.get_epoch_protocol_version(block.header().epoch_id()).unwrap();
+    let final_height =
+        chain.chain_store.get_block_height(block.header().last_final_block()).unwrap();
     let mut store_update = chain.chain_store.store_update();
     store_update.save_block(block.clone());
     store_update.save_block_header(block.header().clone()).unwrap();
     for chunk_header in block.chunks().iter_raw() {
         store_update.save_chunk(ShardChunk::new(chunk_header.clone(), vec![], vec![]));
     }
-    let block_info = BlockInfo::from_header(
-        block.header(),
-        block.header().height().saturating_sub(2),
-        protocol_version,
-    );
+    let block_info = BlockInfo::from_header(block.header(), final_height, protocol_version);
     let epoch_manager_update =
         chain.epoch_manager.record_block_info(block_info, *block.header().random_value()).unwrap();
     store_update.merge(epoch_manager_update.store_update.into());

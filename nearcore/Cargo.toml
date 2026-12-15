@@ -131,7 +131,7 @@ nightly = [
     "near-rosetta-rpc?/nightly",
     "near-store/nightly",
     "near-telemetry/nightly",
-    "near-transactions-generator/nightly",
+    "near-transactions-generator?/nightly",
     "near-vm-runner/nightly",
     "near-runtime/nightly",
     "testlib/nightly",

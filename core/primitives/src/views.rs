@@ -41,7 +41,7 @@ use crate::transaction::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction,
     DeployContractAction, ECC_ESCAPE_BYTE, EccTransaction, ExecutionMetadata, ExecutionOutcome,
     ExecutionOutcomeWithIdAndProof, ExecutionStatus, NonceMode, PartialExecutionOutcome,
-    PartialExecutionStatus, SignedTransaction, StakeAction, TransactionEnvelope, TransferAction,
+    PartialExecutionStatus, SignedTransaction, TransactionEnvelope, TransferAction,
 };
 use crate::trie_key::TrieKey;
 use crate::trie_split::TrieSplit;
@@ -55,7 +55,7 @@ use crate::universal_state_init::RawStateInit;
 use crate::utils::create_ecc_outcome_id;
 use crate::version::{ProtocolVersion, Version};
 use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
-use near_crypto::{PublicKey, PublicKeyHandle, Signature};
+use near_crypto::{MlDsa65PublicKeyHandle, PublicKey, PublicKeyHandle, Signature};
 use near_fmt::{AbbrBytes, Slice};
 use near_parameters::config::CongestionControlConfig;
 use near_parameters::view::CongestionControlConfigView;
@@ -1643,7 +1643,7 @@ impl From<Action> for ActionView {
             },
             Action::Transfer(action) => ActionView::Transfer { deposit: action.deposit },
             Action::Stake(action) => {
-                ActionView::Stake { stake: action.stake, public_key: action.public_key }
+                ActionView::Stake { stake: action.stake, public_key: action.public_key.into() }
             }
             Action::AddKey(action) => ActionView::AddKey {
                 public_key: action.public_key,
@@ -1716,9 +1716,7 @@ impl TryFrom<ActionView> for Action {
                 Action::function_call_with_deposit(method_name, args, gas, deposit)
             }
             ActionView::Transfer { deposit } => Action::Transfer(TransferAction { deposit }),
-            ActionView::Stake { stake, public_key } => {
-                Action::Stake(Box::new(StakeAction { stake, public_key }))
-            }
+            ActionView::Stake { stake, public_key } => Action::stake(stake, public_key),
             ActionView::AddKey { public_key, access_key } => {
                 Action::AddKey(Box::new(AddKeyAction { public_key, access_key: access_key.into() }))
             }
@@ -2065,17 +2063,10 @@ impl BorshSerialize for TransactionEnvelopeView {
 
 impl BorshDeserialize for TransactionEnvelopeView {
     fn deserialize_reader<R: Read>(reader: &mut R) -> Result<Self, IoError> {
-        let prefix = [u8::deserialize_reader(reader)?];
-        if prefix[0] == ECC_ESCAPE_BYTE {
-            return Ok(Self::Unsigned(EccTransactionView::deserialize_reader(reader)?));
-        }
-        let mut reader = prefix.chain(reader);
-        Ok(Self::Signed(SignedTransactionView::deserialize_reader(&mut reader)?))
+        borsh_bounded::deserialize_unbounded(reader)
     }
 }
 
-/// Kept in sync with the plain impl by
-/// `test_transaction_envelope_view_bounded_decode_matches_plain`.
 impl BorshDeserializeBounded for TransactionEnvelopeView {
     fn deserialize_bounded_alloc<R: Read>(
         reader: &mut R,
@@ -2608,7 +2599,7 @@ pub struct FinalExecutionOutcomeWithReceiptView {
 }
 
 pub mod validator_stake_view {
-    pub use super::ValidatorStakeViewV1;
+    pub use super::{ValidatorStakeViewV1, ValidatorStakeViewV2};
     use crate::types::validator_stake::ValidatorStake;
     use borsh::{BorshDeserialize, BorshSerialize};
     use near_primitives_core::types::AccountId;
@@ -2621,6 +2612,7 @@ pub mod validator_stake_view {
     #[serde(tag = "validator_stake_struct_version")]
     pub enum ValidatorStakeView {
         V1(ValidatorStakeViewV1),
+        V2(ValidatorStakeViewV2),
     }
 
     impl ValidatorStakeView {
@@ -2632,6 +2624,7 @@ pub mod validator_stake_view {
         pub fn take_account_id(self) -> AccountId {
             match self {
                 Self::V1(v1) => v1.account_id,
+                Self::V2(v2) => v2.account_id,
             }
         }
 
@@ -2639,6 +2632,7 @@ pub mod validator_stake_view {
         pub fn account_id(&self) -> &AccountId {
             match self {
                 Self::V1(v1) => &v1.account_id,
+                Self::V2(v2) => &v2.account_id,
             }
         }
     }
@@ -2651,6 +2645,12 @@ pub mod validator_stake_view {
                     public_key: v1.public_key,
                     stake: v1.stake,
                 }),
+                ValidatorStake::V2(v2) => Self::V2(ValidatorStakeViewV2 {
+                    account_id: v2.account_id,
+                    public_key: v2.public_key,
+                    stake: v2.stake,
+                    pq_key_hash: v2.pq_key_hash,
+                }),
             }
         }
     }
@@ -2659,6 +2659,9 @@ pub mod validator_stake_view {
         fn from(view: ValidatorStakeView) -> Self {
             match view {
                 ValidatorStakeView::V1(v1) => Self::new_v1(v1.account_id, v1.public_key, v1.stake),
+                ValidatorStakeView::V2(v2) => {
+                    Self::new_v2(v2.account_id, v2.public_key, v2.pq_key_hash, v2.stake)
+                }
             }
         }
     }
@@ -2679,6 +2682,25 @@ pub struct ValidatorStakeViewV1 {
     pub account_id: AccountId,
     pub public_key: PublicKey,
     pub stake: Balance,
+}
+
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ValidatorStakeViewV2 {
+    pub account_id: AccountId,
+    pub public_key: PublicKey,
+    pub stake: Balance,
+    /// Hash of the validator's ML-DSA-65 public key.
+    pub pq_key_hash: MlDsa65PublicKeyHandle,
 }
 
 #[derive(
@@ -3619,10 +3641,7 @@ impl CongestionInfoView {
 #[cfg(test)]
 mod envelope_view_tests {
     use super::{ActionView, EccTransactionView, TransactionEnvelopeView};
-    use crate::test_utils::{
-        assert_bounded_charge, assert_bounded_decode_matches_plain,
-        assert_bounded_decode_matches_plain_on_corruptions,
-    };
+    use crate::test_utils::assert_bounded_charge;
     use crate::transaction::{EccTransaction, SignedTransaction};
     use near_crypto::InMemorySigner;
     use near_primitives_core::hash::CryptoHash;
@@ -3650,16 +3669,6 @@ mod envelope_view_tests {
     }
 
     #[test]
-    fn test_transaction_envelope_view_bounded_decode_matches_plain() {
-        for view in [signed_transaction_view(), external_call_view()] {
-            let bytes = borsh::to_vec(&view).unwrap();
-            let decoded = assert_bounded_decode_matches_plain::<TransactionEnvelopeView>(&bytes);
-            assert_eq!(decoded.unwrap(), view);
-            assert_bounded_decode_matches_plain_on_corruptions::<TransactionEnvelopeView>(&bytes);
-        }
-    }
-
-    #[test]
     fn test_transaction_envelope_view_bounded_charge() {
         let root = size_of::<TransactionEnvelopeView>();
         let signed = root + "alice.near".len() + "bob.near".len() + size_of::<ActionView>();
@@ -3678,6 +3687,7 @@ mod envelope_view_tests {
 #[cfg(not(feature = "nightly"))]
 mod tests {
     use super::envelope_view_tests::{external_call_view, signed_transaction_view};
+    use super::validator_stake_view::ValidatorStakeView;
     use super::{
         ChunkHeaderView, ChunkTransactionView, ExecutionMetadataView,
         FinalExecutionOutcomeViewEnum, QueryRequest, ReceiptView, StateInitView,
@@ -3695,17 +3705,52 @@ mod tests {
         ECC_ESCAPE_BYTE, EccTransaction, ExecutionMetadata, TransactionEnvelope,
     };
     use crate::trie_split::TrieSplit;
+    use crate::types::validator_stake::ValidatorStake;
     use crate::universal_state_init::RawStateInit;
-    use crate::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION};
+    use crate::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, ProtocolFeature};
     use crate::views::GlobalContractIdentifierView;
     use assert_matches::assert_matches;
     use borsh::BorshDeserialize;
-    use near_crypto::{KeyType, PublicKey};
+    use near_crypto::{KeyType, MlDsa65PublicKeyHandle, PublicKey, PublicKeyHandle};
     use near_primitives_core::hash::CryptoHash;
     use near_primitives_core::serialize::to_base64;
     use near_primitives_core::types::Balance;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    /// The view of a validator with a post-quantum key round-trips and shows the hash.
+    #[test]
+    fn test_validator_stake_view_pq_key_hash() {
+        let pq_key_hash = MlDsa65PublicKeyHandle([9; 32]);
+        let hybrid = ValidatorStake::new_v2(
+            "alice.near".parse().unwrap(),
+            PublicKey::empty(KeyType::ED25519),
+            pq_key_hash,
+            Balance::from_near(1),
+        );
+        let view = ValidatorStakeView::from(hybrid.clone());
+        assert_eq!(ValidatorStake::from(view.clone()), hybrid);
+        assert_eq!(
+            borsh::from_slice::<ValidatorStakeView>(&borsh::to_vec(&view).unwrap()).unwrap(),
+            view
+        );
+        // Light clients hash the view's bytes in place of the validator's, so they must match.
+        assert_eq!(borsh::to_vec(&view).unwrap(), borsh::to_vec(&hybrid).unwrap());
+
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["validator_stake_struct_version"], "V2");
+        assert_eq!(json["pq_key_hash"], json!(PublicKeyHandle::MlDsa65(pq_key_hash).to_string()));
+        assert_eq!(serde_json::from_value::<ValidatorStakeView>(json).unwrap(), view);
+
+        let plain = ValidatorStake::new(
+            "bob.near".parse().unwrap(),
+            PublicKey::empty(KeyType::ED25519),
+            Balance::from_near(1),
+        );
+        let json = serde_json::to_value(ValidatorStakeView::from(plain)).unwrap();
+        assert_eq!(json["validator_stake_struct_version"], "V1");
+        assert!(json.get("pq_key_hash").is_none());
+    }
 
     /// Each `state_init` form's JSON round-trips, and an unset one is left out.
     #[test]
@@ -4135,5 +4180,94 @@ mod tests {
         json: serde_json::Value,
     ) -> GlobalContractIdentifierView {
         serde_json::from_value(json).unwrap()
+    }
+
+    /// A fixed block header in the JSON form the `block` RPC returns. The values are arbitrary;
+    /// `hash` is a placeholder, since the conversion to `BlockHeader` recomputes it.
+    fn golden_header_view(latest_protocol_version: u32) -> super::BlockHeaderView {
+        serde_json::from_value(serde_json::json!({
+            "height": 4,
+            "prev_height": 3,
+            "epoch_id": "11111111111111111111111111111111",
+            "next_epoch_id": "AuatKw3hiGmXed3uT2u4Die6ZRGZhEHn34kTyVpGnYLM",
+            "hash": "11111111111111111111111111111111",
+            "prev_hash": "BUcVEkMq3DcZzDGgeh1sb7FFuD86XYcXpEt25Cf34LuP",
+            "prev_state_root": "Bn786g4GdJJigSP4qRSaVCfeMotWVX88cV1LTZhD6o3z",
+            "block_body_hash": "4K3NiGuqYGqKPnYp6XeGd2kdN4P9veL6rYcWkLKWXZCu",
+            "chunk_receipts_root": "9ETNjrt6MkwTgSVMMbpukfxRshSD1avBUUa4R4NuqwHv",
+            "chunk_headers_root": "Fk7jeakmi8eruvv4L4ToKs7MV1YG64ETZtASQYjGBWK1",
+            "chunk_tx_root": "7tkzFg8RHBmMw1ncRJZCCZAizgq4rwCftTKYLce8RU8t",
+            "outcome_root": "7tkzFg8RHBmMw1ncRJZCCZAizgq4rwCftTKYLce8RU8t",
+            "chunks_included": 1,
+            "challenges_root": "11111111111111111111111111111111",
+            "timestamp": 1642022757141096960u64,
+            "timestamp_nanosec": "1642022757141096960",
+            "random_value": "GxYrjCxQtfG2K7hX6w4aPs3usTskzfCkbVc2icSQMF7h",
+            "validator_proposals": [],
+            "chunk_mask": [true],
+            "gas_price": "1000000000",
+            "block_ordinal": 4,
+            "total_supply": "3000000000000000000000000000000000",
+            "challenges_result": [],
+            "last_final_block": "GTudmqKJQjEVCrdi31vcHqXoEpvEScmZ9BhBf3gPJ4pp",
+            "last_ds_final_block": "BUcVEkMq3DcZzDGgeh1sb7FFuD86XYcXpEt25Cf34LuP",
+            "next_bp_hash": "236RGxQc2xSqukyiBkixtZSqKu679ZxeS6vP8zzAL9vW",
+            "block_merkle_root": "Gf3uWgULzc5WDuaAq4feehh7M1TFRFxTWVv2xH6AsnpA",
+            "epoch_sync_data_hash": "4JTQn5LGcxdx4xstsAXgXHcP3oHKatzdzHBw6atBDSWV",
+            "approvals": [
+                "ed25519:5Jdeg8rk5hAbcooyxXQSTcxBgUK39Z8Qtfkhqmpi26biU26md5wBiFvkAEGXrMyn3sgq3cTMG8Lr3HD7RxWPjkPh",
+                "ed25519:4vqTaN6bucu6ALsb1m15e8HWGGxLQeKJhWrcU8zPRrzfkZbakaSzW8rfas2ZG89rFKheZUyrnZRKooRny6YKFyKi"
+            ],
+            "signature": "ed25519:5mGi9dyuyt7TnSpPFjbEWSJThDdiEV9NNQB11knXvRbxSv8XfBT5tdVVFypeqpZjeB3fD7qgJpWhTj3KvdGbcXdu",
+            "latest_protocol_version": latest_protocol_version,
+            "chunk_endorsements": [[]],
+            "shard_split": null,
+            "prev_last_certified_block_epoch_id": "AuatKw3hiGmXed3uT2u4Die6ZRGZhEHn34kTyVpGnYLM",
+            "spice_chunk_endorsement_stats": [{"produced": 1, "expected": 1}],
+            "chunk_execution_root": "Fk7jeakmi8eruvv4L4ToKs7MV1YG64ETZtASQYjGBWK1"
+        }))
+        .unwrap()
+    }
+
+    fn block_hash(view: &super::BlockHeaderView) -> String {
+        crate::block_header::BlockHeader::from(view.clone()).hash().to_string()
+    }
+
+    #[test]
+    fn test_block_header_view_golden_hashes_v6() {
+        // A protocol version before SPICE, so the view becomes a V6 header. It is fixed because
+        // the protocol version is part of the hash.
+        const PRE_SPICE_PROTOCOL_VERSION: u32 = 85;
+        assert!(!ProtocolFeature::Spice.enabled(PRE_SPICE_PROTOCOL_VERSION));
+        let mut view = golden_header_view(PRE_SPICE_PROTOCOL_VERSION);
+        assert_eq!(block_hash(&view), "FBcx8PKXWQtSKfmJQvH6be2tNf8PRHbYUNYFX9XoxUGa");
+
+        view.block_body_hash =
+            Some("4rMxTeTF9LehPbzB2xhVa4xWVtbyjRfvL7qsxc8sL7WP".parse().unwrap());
+        assert_eq!(block_hash(&view), "FAn344x1fj21imw7vVvV4iD9MVpLc6Hiu1yBPsmbmAEn");
+
+        view.epoch_sync_data_hash = None;
+        assert_eq!(block_hash(&view), "DD2m1gUMpqwmvMAYx4Ksz46X36pwGJ1cRZKwKd7tFnD1");
+
+        view.approvals[1] = None;
+        assert_eq!(block_hash(&view), "385ho8UR9G3eEJvcCRRHr4JyNXRGyLPEX3qyWBx6NKc8");
+    }
+
+    #[test]
+    fn test_block_header_view_golden_hashes_v8() {
+        // The first SPICE protocol version, so the view becomes a V8 header. The protocol version
+        // is part of the hash: moving it changes these hashes.
+        let mut view = golden_header_view(ProtocolFeature::Spice.protocol_version());
+        assert_eq!(block_hash(&view), "997GVd13gtx1FURrxM8ao1AhSnBtB2encX4zkEdyk9az");
+
+        view.block_body_hash =
+            Some("4rMxTeTF9LehPbzB2xhVa4xWVtbyjRfvL7qsxc8sL7WP".parse().unwrap());
+        assert_eq!(block_hash(&view), "38JaXHLjT4XGTpuorr3TruXDMC7FWMEtkm2cfvkvNywB");
+
+        view.epoch_sync_data_hash = None;
+        assert_eq!(block_hash(&view), "88wkaYfAiZVuJ9gbFRkYwf5aCrmjZ5Xucar8bQYsfeLF");
+
+        view.approvals[1] = None;
+        assert_eq!(block_hash(&view), "GiW2PF8J5EnAEqeN4ccwRBhREXMScRyLVPEHCoGrydY1");
     }
 }

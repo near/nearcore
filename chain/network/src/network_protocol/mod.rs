@@ -126,14 +126,14 @@ impl PeerMessageFrames {
 }
 
 /// Header of a borsh-encoded message, sent as a separate frame before the body.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, ProtocolSchema)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub(crate) enum PeerMessageHeader {
     V1(PeerMessageHeaderV1) = 0,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, ProtocolSchema)]
 pub(crate) struct PeerMessageHeaderV1 {
     kind: PeerMessageKind,
     trace_context: Option<TraceContext>,
@@ -158,7 +158,15 @@ impl PeerMessageHeader {
 }
 
 #[derive(
-    PartialEq, Eq, Clone, Debug, Hash, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct PeerAddr {
     pub addr: std::net::SocketAddr,
@@ -211,7 +219,15 @@ impl std::str::FromStr for PeerAddr {
 /// the global state that is distributed in the form of AccountData is bounded
 /// as well.
 #[derive(
-    Clone, PartialEq, Eq, Debug, Hash, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct AccountData {
     /// ID of the node that handles the account key (aka validator key).
@@ -227,7 +243,15 @@ pub struct AccountData {
 /// It allows to decide which AccountData is newer (authoritative)
 /// and discard the older versions.
 #[derive(
-    PartialEq, Eq, Debug, Hash, Clone, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Debug,
+    Hash,
+    Clone,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct VersionedAccountData {
     /// The wrapped account data.
@@ -274,30 +298,6 @@ pub(crate) fn from_unix_nanos_i64(nanos: i64) -> time::Utc {
 /// It is important to have such a constraint on the serialized proto,
 /// because it may contain many unknown fields (which are dropped during parsing).
 pub const MAX_ACCOUNT_DATA_SIZE_BYTES: usize = 10000; // 10kB
-
-/// Limit on the number of shard ids in a single [`SnapshotHostInfo`](state_sync::SnapshotHostInfo) message.
-/// The number of shards has to be limited, otherwise a malicious attack could fill the snapshot host cache
-/// with millions of shards.
-/// The assumption is that no single host is going to track state for more than 512 shards. Keeping state for
-/// a shard requires significant resources, so a single peer shouldn't be able to handle too many of them.
-/// If this assumption changes in the future, this limit will have to be revisited.
-///
-/// Warning: adjusting this constant directly will break upgradeability. A new versioned-node would not interop
-/// correctly with an old-versioned node; it could send an excessively large message to an old node.
-/// If we ever want to change it we will need to introduce separate send and receive limits,
-/// increase the receive limit in one release then increase the send limit in the next.
-pub const MAX_SHARDS_PER_SNAPSHOT_HOST_INFO: usize = 512;
-
-/// Limit on the number of shard ids in a peer's [`PeerChainInfoV2::tracked_shards`] sent during
-/// the handshake. Reached pre-authentication on raw TCP, so the cap is tight: mainnet has 9
-/// shards today; 128 leaves ~14x headroom for future resharding. Rejecting a handshake whose
-/// `tracked_shards` exceeds this cap prevents an unauthenticated peer from forcing
-/// multi-GB `Vec<ShardId>` allocations during handshake parsing.
-///
-/// Warning: this is a receive-side cap. It is safe to tighten unilaterally because honest
-/// peers send at most the network's actual shard count (today: 9). Loosening it later would
-/// require the same send/receive-skew handling described for `MAX_SHARDS_PER_SNAPSHOT_HOST_INFO`.
-pub const MAX_TRACKED_SHARDS_PER_PEER: usize = 128;
 
 impl VersionedAccountData {
     /// Serializes AccountData using `encoding` and signs it using `signer`.
@@ -359,7 +359,15 @@ const OWNED_ACCOUNT_SIGNATURE_DIFFERENTIATOR: &str = "OwnedAccount";
 
 /// Signature of a struct, made with an account key.
 #[derive(
-    Clone, PartialEq, Eq, Debug, Hash, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
@@ -394,7 +402,15 @@ impl AccountKeySignature {
 // in an Arc, so the Arc can be moved inside (except that constructing malformed
 // SignedAccountData for tests may get a little tricky).
 #[derive(
-    PartialEq, Eq, Debug, Hash, Clone, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Debug,
+    Hash,
+    Clone,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct SignedAccountData {
     account_data: VersionedAccountData,
@@ -446,7 +462,15 @@ impl SignedAccountData {
 /// Proof that a given peer owns the account key.
 /// Included in every handshake sent by a validator node.
 #[derive(
-    Clone, PartialEq, Eq, Debug, Hash, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct OwnedAccount {
     pub(crate) account_key: PublicKey,
@@ -480,7 +504,15 @@ impl OwnedAccount {
 }
 
 #[derive(
-    Clone, PartialEq, Eq, Debug, Hash, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct SignedOwnedAccount {
     owned_account: OwnedAccount,
@@ -521,7 +553,15 @@ impl SignedOwnedAccount {
 }
 
 #[derive(
-    PartialEq, Eq, Clone, Debug, Default, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    Default,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct RoutingTableUpdate {
     pub edges: Vec<Edge>,
@@ -535,7 +575,14 @@ impl RoutingTableUpdate {
 
 /// Structure representing handshake between peers.
 #[derive(
-    PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct Handshake {
     /// Current protocol version.
@@ -565,6 +612,7 @@ pub struct Handshake {
     BorshSerialize,
     BorshDeserialize,
     BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
@@ -576,7 +624,14 @@ pub enum HandshakeFailureReason {
 
 /// See SyncAccountsData in network_protocol/network.proto.
 #[derive(
-    PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct SyncAccountsData {
     pub accounts_data: Vec<Arc<SignedAccountData>>,
@@ -586,7 +641,14 @@ pub struct SyncAccountsData {
 
 /// Message sent to request a PeersResponse
 #[derive(
-    PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct PeersRequest {
     /// Limits the number of peers to send back
@@ -597,7 +659,14 @@ pub struct PeersRequest {
 
 /// Message sent as a response to PeersRequest
 #[derive(
-    PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct PeersResponse {
     /// Peers drawn from the PeerStore of the responding node,
@@ -609,7 +678,14 @@ pub struct PeersResponse {
 
 /// Message sent when gracefully disconnecting from the other peer.
 #[derive(
-    PartialEq, Eq, Clone, Debug, BorshSerialize, BorshDeserialize, BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct Disconnect {
     /// Advises the other peer to remove the connection from storage
@@ -628,6 +704,7 @@ pub struct Disconnect {
     BorshSerialize,
     BorshDeserialize,
     BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]

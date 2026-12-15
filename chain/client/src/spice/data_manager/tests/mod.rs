@@ -1,7 +1,9 @@
-use super::item::{CodedTracker, CommitmentState, FetchItem, PartInsertResult};
-use super::request::{CheckedDataRequest, Requester};
+use super::item::{CodedItem, CodedTracker, CommitmentState, PartInsertResult};
+use super::request::Requester;
 use super::*;
 use crate::spice::chunk_executor_actor::{save_receipt_proof, save_witness_and_contract_accesses};
+use crate::spice::data_distributor_wire::{Authenticated, Rejected, WireError, WireVerifier};
+use crate::spice::tests::coded_wire_id;
 use assert_matches::assert_matches;
 use near_async::time::Clock;
 use near_chain::test_utils::{get_chain_with_genesis, process_block_sync};
@@ -18,7 +20,7 @@ use near_primitives::reed_solomon::{ReedSolomonEncoder, reed_solomon_part_length
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::{ReceiptProof, ShardProof};
 use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataIdentifier, SpicePartialData,
+    SpiceDataCommitment, SpiceDataContent, SpiceDataIdentifier, SpicePartialData,
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::state::PartialState;
@@ -39,7 +41,6 @@ mod item;
 mod manager;
 mod orphans;
 mod request;
-mod sender;
 mod serve;
 mod serve_cap;
 
@@ -58,8 +59,18 @@ fn encoder() -> Arc<ReedSolomonEncoder> {
 }
 
 /// The id every item test collects under: receipts of shard 0 bound for shard 1.
-fn item_id() -> DataId {
-    DataId::receipt_proof(CryptoHash::default(), ShardId::new(0), ShardId::new(1))
+fn item_id() -> CodedId {
+    CodedId::ReceiptProof(ReceiptProofId::new(
+        CryptoHash::default(),
+        ShardId::new(0),
+        ShardId::new(1),
+    ))
+}
+
+/// The coded id `id` names.
+fn coded(id: &DataId) -> &CodedId {
+    let DataId::Coded(id) = id;
+    id
 }
 
 fn receipt_data(from_shard: u64, to_shard: u64) -> SpiceData {
@@ -89,7 +100,7 @@ fn receipt_data_with_proof(
 
 /// `data` as decoded for `id` under its own commitment.
 fn decoded_data(id: &DataId, data: SpiceData) -> Decoded {
-    id.verify_data(data).expect("the data is the data the id names")
+    coded(id).verify_data(data).expect("the data is the data the id names")
 }
 
 /// Merklizes `parts` into a commitment and verifies each part against it.
@@ -130,7 +141,7 @@ fn encode_garbage(encoded_length: usize) -> (SpiceDataCommitment, Vec<VerifiedCo
 }
 
 /// Commitments of `item` still collecting parts.
-fn tracked_commitments(item: &FetchItem) -> HashSet<&SpiceDataCommitment> {
+fn tracked_commitments(item: &CodedItem) -> HashSet<&SpiceDataCommitment> {
     item.commitments()
         .into_iter()
         .flatten()
@@ -145,15 +156,15 @@ fn producer(index: usize) -> AccountId {
 }
 
 /// An item whose producers are `producer(0)` to `producer(count - 1)`.
-fn item_with_producers(count: usize) -> FetchItem {
+fn item_with_producers(count: usize) -> CodedItem {
     let producers = (0..count).map(producer).collect();
-    FetchItem::new(1, EpochId::default(), EpochId::default(), producers)
+    CodedItem::new(item_id(), 1, producers)
 }
 
 /// Inserts the first `DATA_PARTS` of `parts`, one from each of `senders`, and returns the
 /// result of the last insert.
 fn insert_data_parts(
-    item: &mut FetchItem,
+    item: &mut CodedItem,
     encoder: &Arc<ReedSolomonEncoder>,
     parts: Vec<VerifiedCodedPart>,
     senders: Range<usize>,
@@ -161,7 +172,7 @@ fn insert_data_parts(
     assert_eq!(senders.len(), DATA_PARTS);
     let mut last = None;
     for (index, (part, sender)) in parts.into_iter().zip(senders).enumerate() {
-        let result = item.insert_part(encoder, &item_id(), sender, part);
+        let result = item.insert_part(encoder, sender, part);
         if index + 1 < DATA_PARTS {
             assert_matches!(result, PartInsertResult::Accepted);
         }
@@ -172,7 +183,7 @@ fn insert_data_parts(
 
 /// Decodes `parts` into the item and returns the data.
 fn decode(
-    item: &mut FetchItem,
+    item: &mut CodedItem,
     encoder: &Arc<ReedSolomonEncoder>,
     parts: Vec<VerifiedCodedPart>,
     senders: Range<usize>,
@@ -299,7 +310,9 @@ fn signed_by(
     commitment: &SpiceDataCommitment,
     parts: Vec<SpiceDataPart>,
 ) -> SpicePartialData {
-    SpicePartialData::new(SpiceDataIdentifier::from(id), commitment.clone(), parts, signer)
+    let DataId::Coded(id) = id;
+    let content = SpiceDataContent::Coded { id: id.into(), commitment: commitment.clone(), parts };
+    SpicePartialData::new(content, signer)
 }
 
 /// A signer for `account` with a key other than its test signer's.
@@ -388,7 +401,10 @@ fn save_witness(chain: &Chain, block: &Block, data: &SpiceData) {
 }
 
 fn witness_id(block: &Block, shard: u64) -> DataId {
-    DataId::Witness(SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(shard) })
+    DataId::Coded(CodedId::Witness(SpiceChunkId {
+        block_hash: *block.hash(),
+        shard_id: ShardId::new(shard),
+    }))
 }
 
 /// Writes `block` to the store as the final execution head.
@@ -411,12 +427,29 @@ fn test_server(chain: &Chain) -> SpiceDataServer {
 
 /// The item of a request for `ordinals` of `id`.
 fn requested_item(id: &DataId, ordinals: BTreeSet<u64>) -> RequestedItem {
-    let wants = [(SpiceDataIdentifier::from(id), ordinals)].into();
-    let (_requester, mut items) =
-        CheckedDataRequest::new(wants, Requester::Unverified(account("requester.near")))
-            .expect("the request is within the limits")
-            .into_parts();
-    items.remove(0)
+    let DataId::Coded(id) = id;
+    RequestedItem::new(RequestedId::Coded(id.clone()), ordinals).unwrap()
+}
+
+/// The wire module of a node on `chain_store` and `epoch_manager`.
+fn wire(
+    chain_store: &ChainStoreAdapter,
+    epoch_manager: &Arc<dyn EpochManagerAdapter>,
+) -> WireVerifier {
+    WireVerifier::new(chain_store.clone(), epoch_manager.clone())
+}
+
+impl SpiceDataManager {
+    /// `data` checked by the wire module of this node.
+    fn verify(&self, data: SpicePartialData) -> Result<Authenticated<ReceivedData>, WireError> {
+        wire(&self.chain_store, &self.epoch_manager).verify_partial_data(data)
+    }
+
+    /// Hands `data` to the manager through the wire module, as the actor does.
+    fn receive(&mut self, data: SpicePartialData) -> Result<PartsOutcome, SenderFault> {
+        let data = self.verify(data).expect("the test message passes the wire checks");
+        self.on_parts_received(data)
+    }
 }
 
 /// A shard tracker for a node that applies `shard`.

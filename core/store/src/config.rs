@@ -437,6 +437,21 @@ impl RocksDbConfig {
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
+
+    /// Value of RocksDB's `max_subcompactions` for the whole database.
+    ///
+    /// RocksDB has no per column family setting: `max_subcompactions` is a
+    /// field of `DBOptions` and a value set on column family options is
+    /// dropped when the database is opened. The column groups still carry the
+    /// field, so that existing configs keep working, and the database gets the
+    /// largest value any group asks for.
+    pub fn max_subcompactions(&self) -> u32 {
+        use strum::IntoEnumIterator;
+        DBCol::iter()
+            .map(|col| RocksDbCfConfig::resolve_for_column(col, self).max_subcompactions)
+            .max()
+            .unwrap_or(1)
+    }
 }
 
 fn default_rocksdb_bytes_per_sync() -> bytesize::ByteSize {
@@ -513,6 +528,8 @@ define_cf_config_fields! {
         level_zero_file_num_compaction_trigger: i32,
         level_zero_slowdown_writes_trigger: i32,
         level_zero_stop_writes_trigger: i32,
+        /// Not a per column setting in RocksDB: the database uses the largest
+        /// value of all column groups, see `RocksDbConfig::max_subcompactions`.
         max_subcompactions: u32,
         target_file_size_base: bytesize::ByteSize,
         max_write_buffer_number: i32,
@@ -625,5 +642,9 @@ mod tests {
         let high_base = RocksDbCfConfig::high_load_defaults();
         let high = RocksDbCfConfig::resolve_for_column(crate::DBCol::State, &cfg);
         assert_eq!(high.max_write_buffer_number, high_base.max_write_buffer_number);
+
+        // The database gets the largest value of all groups.
+        assert_eq!(cfg.max_subcompactions(), 3);
+        assert_eq!(RocksDbConfig::default().max_subcompactions(), 2);
     }
 }

@@ -132,10 +132,11 @@ far behind it is:
 
 For more details, see the [sync documentation](./sync.md).
 
-**Note:** when a block is received and its height is no more than 500 + the
-node’s current head height, the node requests its previous block automatically.
-This is called orphan sync and helps speed up the syncing process. If the
-height is more than 500 + the node’s current head height, the block is dropped.
+**Note:** when a block is received whose previous block the node does not have,
+and its height is less than 32 (`MAX_ORPHAN_SIZE`) above the node’s current
+head height, the node requests the previous block from the peer that sent it.
+This is called orphan sync and lets a node that missed a few blocks catch up
+without block sync.
 
 ## How `ClientActor` works
 

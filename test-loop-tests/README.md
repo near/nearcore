@@ -13,6 +13,12 @@ This framework is an attempt to achieve the best of all our previous frameworks,
 - `src/examples/` — **start here** — minimal self-contained examples demonstrating the API
 - `src/tests/` — full integration tests
 
+## Features
+
+The crate builds only with `--features test_features` (see `src/lib.rs`). Use
+test hooks such as adversarial messages and `test_only_*` methods directly. Do
+not gate code in this crate with `#[cfg(feature = "test_features")]`.
+
 Here's a step-by-step guide on how to create a test.
 
 ## 1. Build the environment

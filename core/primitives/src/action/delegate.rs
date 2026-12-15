@@ -442,18 +442,10 @@ mod private_non_delegate_action {
 
     impl borsh::de::BorshDeserialize for NonDelegateAction {
         fn deserialize_reader<R: Read>(rd: &mut R) -> ::core::result::Result<Self, Error> {
-            match u8::deserialize_reader(rd)? {
-                n if DELEGATE_VARIANT_NUMBERS.contains(&n) => Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "DelegateAction mustn't contain a nested one",
-                )),
-                n => borsh::de::EnumExt::deserialize_variant(rd, n).map(Self),
-            }
+            borsh_bounded::deserialize_unbounded(rd)
         }
     }
 
-    /// Kept in sync with the plain impl by
-    /// `test_non_delegate_action_bounded_decode_matches_plain`.
     impl BorshDeserializeBounded for NonDelegateAction {
         fn deserialize_bounded_alloc<R: Read>(
             rd: &mut R,
@@ -475,10 +467,7 @@ mod private_non_delegate_action {
 mod tests {
     use super::*;
     use crate::action::{CreateAccountAction, FunctionCallAction, TransferAction};
-    use crate::test_utils::{
-        assert_bounded_charge, assert_bounded_decode_matches_plain,
-        assert_bounded_decode_matches_plain_on_corruptions,
-    };
+    use crate::test_utils::assert_bounded_charge;
     use near_crypto::{InMemorySigner, KeyType};
     use near_primitives_core::types::{Balance, Gas};
 
@@ -709,19 +698,18 @@ mod tests {
     }
 
     #[test]
-    fn test_non_delegate_action_bounded_decode_matches_plain() {
+    fn test_non_delegate_action_refuses_every_delegate_tag() {
         for tag in DELEGATE_VARIANT_NUMBERS {
-            let err = assert_bounded_decode_matches_plain::<NonDelegateAction>(&[tag]).unwrap_err();
+            let err = NonDelegateAction::try_from_slice(&[tag]).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
         }
-        for bytes in [&[200][..], &[]] {
-            assert!(assert_bounded_decode_matches_plain::<NonDelegateAction>(bytes).is_err());
-        }
+        assert_eq!(
+            NonDelegateAction::try_from_slice(&[200]).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
         let transfer = Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(1) });
         let bytes = borsh::to_vec(&transfer).unwrap();
-        let decoded = assert_bounded_decode_matches_plain::<NonDelegateAction>(&bytes).unwrap();
-        assert_eq!(Action::from(decoded), transfer);
-        assert_bounded_decode_matches_plain_on_corruptions::<NonDelegateAction>(&bytes);
+        assert_eq!(Action::from(NonDelegateAction::try_from_slice(&bytes).unwrap()), transfer);
     }
 
     #[test]

@@ -63,7 +63,7 @@ fn build_chain() {
     let hash = chain.head().unwrap().last_block_hash;
     if cfg!(feature = "nightly") {
         // cspell:disable-next-line
-        insta::assert_snapshot!(hash, @"AiT4cS2JKudRd44itswGppa6LyCfu6zFLFwmhBxgP6d9");
+        insta::assert_snapshot!(hash, @"4ZuKkB7YB9XcDitYJAVFzv7aHhvdNHkdCEv3jpQcUZ5N");
     } else {
         // cspell:disable-next-line
         insta::assert_snapshot!(hash, @"8vSa6ZurjAqiAnpV4wd23KjeAFLVhbwyDPJbfongBmY2");
@@ -83,7 +83,7 @@ fn build_chain() {
     let hash = chain.head().unwrap().last_block_hash;
     if cfg!(feature = "nightly") {
         // cspell:disable-next-line
-        insta::assert_snapshot!(hash, @"FWS47vsoSEx3JaB3HvzVmjfdbdrWKhAnBrcd72qte93H");
+        insta::assert_snapshot!(hash, @"Cf4hvWPS4jeNehgD6tGMktBV4Jub5shyYAcF3DvqQE99");
     } else {
         // cspell:disable-next-line
         insta::assert_snapshot!(hash, @"87nFAMnaKVg3fjVKYFs6zmKarwy7moizoiPHxzLLS9Sj");

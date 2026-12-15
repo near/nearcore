@@ -4,8 +4,10 @@
 //! `near_primitives::borsh_bounded` when primitives-core does not depend on the type's crate.
 //!
 //! Rules for bounded decoding:
-//! - A type with a hand-written `BorshDeserialize` needs a hand-written `BorshDeserializeBounded`
-//!   next to it, not a derived one. `scripts/check_borsh_bounded.py` checks this.
+//! - A type that needs a hand-written decoder writes it once, as its `BorshDeserializeBounded`,
+//!   and implements `BorshDeserialize` with `deserialize_unbounded`. A derived
+//!   `BorshDeserializeBounded` next to a hand-written `BorshDeserialize` would skip the checks of
+//!   the latter. `scripts/check_borsh_bounded.py` checks for that.
 //! - A caller must only drop the input on `LimitExceeded`. It must never ban a peer or make a
 //!   block or chunk invalid. Each node sets its own limit, and charges can differ between builds.
 
@@ -13,6 +15,12 @@ use crate::types::{AccountId, Balance, ShardId};
 use borsh::io::{Read, Result};
 use borsh::{BorshDeserialize, BorshDeserializeBounded, Budget};
 use near_gas::NearGas;
+
+/// Plain decoding for a type whose decoder is written once, as its `BorshDeserializeBounded`.
+/// The budget has no limit, so on 64-bit targets no charge can fail.
+pub fn deserialize_unbounded<T: BorshDeserializeBounded, R: Read>(reader: &mut R) -> Result<T> {
+    T::deserialize_bounded_alloc(reader, &mut Budget::from_bytes(usize::MAX))
+}
 
 /// Charges the id's length, as a bounded `Box<str>` would, before reading its bytes. The plain
 /// decoder then reads the id, so values and errors stay those of `near-account-id`.

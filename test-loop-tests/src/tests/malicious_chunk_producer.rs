@@ -1,4 +1,3 @@
-#![cfg(feature = "test_features")] // required for adversarial behaviors
 //! Test behaviors of the network when the chunk producer is malicious or misbehaving.
 
 use crate::setup::builder::TestLoopBuilder;
@@ -951,10 +950,7 @@ fn test_forged_transfer_over_locked_stake_does_not_crash_target() {
         let mut stake_receipt = action_receipt(producer, vec![]);
         stake_receipt.actions = vec![
             Action::Transfer(TransferAction { deposit: funding }),
-            Action::Stake(Box::new(near_primitives::action::StakeAction {
-                stake,
-                public_key: create_test_signer("forged-validator-key").public_key(),
-            })),
+            Action::stake(stake, create_test_signer("forged-validator-key").public_key()),
         ];
         let overflowing_deposit = Balance::from_yoctonear(u128::MAX / 2 + u128::MAX / 8);
         let mut transfer = action_receipt(producer, vec![]);
