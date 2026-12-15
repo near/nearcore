@@ -82,7 +82,7 @@ fn slow_test_spice_congestion_and_bandwidth_with_execution_lag() {
     // bandwidth scheduler runs. This workload only burns gas, so outgoing buffers
     // stay below `base_bandwidth` and the scheduler emits no non-empty bandwidth
     // *requests* — that is covered by
-    // `ultra_slow_test_bandwidth_scheduler_three_shards_random_receipts`.
+    // `slow_test_bandwidth_scheduler_three_shards_random_receipts`.
     let mut max_lag: u64 = 0;
     let mut max_delayed_gas: u128 = 0;
     let mut saw_bandwidth_scheduler_output = false;

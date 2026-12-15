@@ -73,7 +73,7 @@ fn slow_test_smart_contract_self_call_testnet() {
 }
 
 #[test]
-fn ultra_slow_test_smart_contract_bad_method_name_testnet() {
+fn slow_test_smart_contract_bad_method_name_testnet() {
     run_testnet_test!(test_smart_contract_bad_method_name);
 }
 
@@ -198,11 +198,11 @@ fn slow_test_add_access_key_with_allowance_testnet() {
 }
 
 #[test]
-fn ultra_slow_test_delete_access_key_with_allowance_testnet() {
+fn slow_test_delete_access_key_with_allowance_testnet() {
     run_testnet_test!(test_delete_access_key_with_allowance);
 }
 
 #[test]
-fn ultra_slow_test_access_key_smart_contract_testnet() {
+fn slow_test_access_key_smart_contract_testnet() {
     run_testnet_test!(test_access_key_smart_contract);
 }

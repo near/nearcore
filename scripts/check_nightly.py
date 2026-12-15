@@ -8,8 +8,8 @@ Returns with success if that's the case; with failure otherwise.
 An expensive test is one which beings with the `ultra_slow_test_` prefix:
 
     #[test]
-    fn ultra_slow_test_gc_random_large() {
-        test_gc_random_common(25);
+    fn ultra_slow_test_my_feature() {
+        /* ... */
     }
 
 Expensive tests are not executed when running `cargo test` nor are they run in
@@ -36,7 +36,7 @@ def expensive_tests_in_file(path: pathlib.Path) -> typing.Iterable[str]:
     Args:
         path: Path to the Rust source file.
     Yields:
-        Names of functions defining expensive tests (e.g. `ultra_slow_test_gc_random_large`
+        Names of functions defining expensive tests (e.g. `ultra_slow_test_my_feature`
         in example above).
     """
     with open(path) as rd:

@@ -273,7 +273,7 @@ prefixing their name with `slow_test_` or `ultra_slow_test_`:
 
 ```rust
 #[test]
-fn ultra_slow_test_catchup_random_single_part_sync() {
+fn slow_test_catchup_random_single_part_sync() {
     test_catchup_random_single_part_sync_common(false, false, 13)
 }
 ```
@@ -283,13 +283,18 @@ with a typical `just nextest` invocation. You can run them with `just
 nextest-slow` or `just nextest-all` locally. CI will run the slow
 tests and the `ultra_slow` ones are left to run on Nayduck.
 
+Keep slow tests under 30 seconds in the `dev-release` profile; CI kills them
+after 90 seconds. Before you mark a test `ultra_slow`, try to make it faster or
+split it into several slow tests. CI does not run `ultra_slow` tests, so a PR
+that breaks one still merges.
+
 Because `ultra_slow` tests are run on nayduck, they need to be explicitly
 included in `nightly/expensive.txt` file; for example:
 
 ```text
-expensive --timeout=1800 near-client near_client tests::catching_up::ultra_slow_test_catchup_random_single_part_sync
-expensive --timeout=1800 near-client near_client tests::catching_up::ultra_slow_test_catchup_random_single_part_sync --features nightly
-expensive --timeout=1800 near-client near_client tests::catching_up::ultra_slow_test_catchup_random_single_part_sync --features nightly,protocol_feature_spice
+expensive --timeout=1800 my-crate my_crate tests::my_module::ultra_slow_test_my_feature
+expensive --timeout=1800 my-crate my_crate tests::my_module::ultra_slow_test_my_feature --features nightly
+expensive --timeout=1800 my-crate my_crate tests::my_module::ultra_slow_test_my_feature --features nightly,protocol_feature_spice
 ```
 
 For more details regarding nightly tests see `nightly/README.md`.
