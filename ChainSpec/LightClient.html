@@ -168,12 +168,21 @@ and no longer maintained. Avoid using it.</p>
 
 pub enum ValidatorStakeView {
     V1(ValidatorStakeViewV1),
+    V2(ValidatorStakeViewV2),
 }
 
 pub struct ValidatorStakeViewV1 {
     pub account_id: AccountId,
     pub public_key: PublicKey,
     pub stake: Balance,
+}
+
+pub struct ValidatorStakeViewV2 {
+    pub account_id: AccountId,
+    pub public_key: PublicKey,
+    pub stake: Balance,
+    // Hash of the validator's ML-DSA-65 public key.
+    pub pq_key_hash: [u8; 32],
 }
 
 pub struct BlockHeaderInnerLiteView {
@@ -247,7 +256,7 @@ pub struct LightClientBlockView {
 <li>The signatures present in <code>approvals_after_next</code> correspond to more than 2/3 of the total stake (see next section).</li>
 <li>If <code>next_bps</code> is not none, <code>sha256(borsh(next_bps))</code> corresponds to the <code>next_bp_hash</code> in <code>inner_lite</code>.</li>
 </ol>
-<p>Rule (6) hashes the borsh encoding of the list in <code>next_bps</code>. The hash does not include the <code>Option</code> around the list. The list is encoded as a u32 length followed by its entries. Each entry is encoded as the <code>ValidatorStakeView</code> enum above: a one-byte version tag (<code>0</code> for <code>V1</code>), then <code>account_id</code>, <code>public_key</code> and <code>stake</code>. In JSON, the version is the field <code>validator_stake_struct_version</code> with the value <code>&quot;V1&quot;</code>. Blocks produced before protocol version 49 hash the entries without the version tag.</p>
+<p>Rule (6) hashes the borsh encoding of the list in <code>next_bps</code>. The hash does not include the <code>Option</code> around the list. The list is encoded as a u32 length followed by its entries. Each entry is encoded as the <code>ValidatorStakeView</code> enum above: a one-byte version tag (<code>0</code> for <code>V1</code>, <code>1</code> for <code>V2</code>), then <code>account_id</code>, <code>public_key</code> and <code>stake</code>. A <code>V2</code> entry continues with <code>pq_key_hash</code>, the 32 raw bytes without a length prefix. <code>V2</code> is used for a validator that staked with a hybrid key (an Ed25519 key together with the hash of an ML-DSA-65 key), so it can appear only once post-quantum checkpoints are enabled in the protocol. In JSON, the version is the field <code>validator_stake_struct_version</code> with the value <code>&quot;V1&quot;</code> or <code>&quot;V2&quot;</code>, and <code>pq_key_hash</code> is a string of the form <code>ml-dsa-65-hash:&lt;base58 hash&gt;</code>. Blocks produced before protocol version 49 hash the entries without the version tag.</p>
 <pre><code class="language-python">def validate_and_update_head(block_view):
     global head
     global epoch_block_producers_map
