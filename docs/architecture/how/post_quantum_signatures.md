@@ -20,7 +20,7 @@ NOT deprecated. ML-DSA-65 has been accepted in transactions and as access keys
 since protocol version 85.
 
 Contracts can also verify ML-DSA-65 signatures on-chain through the
-`ml_dsa_verify` host function (§7), which is gated separately from the
+`ml_dsa_verify` host function (§6), which is gated separately from the
 transaction-signature work. It is available from protocol version 87
 (nearcore 2.14.0).
 
@@ -29,7 +29,7 @@ Scope of the integration: transaction signing, access keys, and the
 unchanged and are out of scope. NEAR-style and ETH-style implicit accounts are
 also unchanged. `0u` universal accounts (protocol version 88, see
 [#16096](https://github.com/near/nearcore/issues/16096)) can be created with
-ML-DSA-65 full-access keys already installed (§4).
+ML-DSA-65 full-access keys already installed (§3).
 
 ## Key design decisions
 
@@ -60,7 +60,7 @@ tag `2`:
 
 The hash form does **not** live on `PublicKey`. It lives on a separate
 `PublicKeyHandle` enum, which is the type used by the trie-key layer, view-API
-responses and the state init of `0u` accounts (§4):
+responses and the state init of `0u` accounts (§3):
 
 - `PublicKeyHandle::ED25519(ED25519PublicKey)` - borsh tag `0`, byte-identical to
   `PublicKey::ED25519`'s encoding.
@@ -133,7 +133,7 @@ chain entries to known keys. This matches the model already in use for
 ETH-style implicit accounts.
 
 No migration was needed, because the trie could not contain any ML-DSA-65
-entry before activation. The action-validation gates (§2) prevented it.
+entry before activation. Action validation rejected ML-DSA-65 keys until then.
 
 ### 4. Storage usage and fee plumbing
 
@@ -248,10 +248,10 @@ Gas:
   variant.
 - **Implicit accounts** (NEAR-style and ETH-style) are unchanged. `0u`
   universal accounts (protocol version 88) can be created with ML-DSA-65
-  full-access keys listed in their state init; see §4.
+  full-access keys listed in their state init; see §3.
 - **Host functions / on-chain verification primitives**: out of scope for the
   initial transaction-signature integration - `ml_dsa_verify` landed afterwards
-  under its own config gate, see §7.
+  under its own config gate, see §6.
 - **ETH wallet contract** (`integration-tests/src/tests/features/wallet_contract.rs`)
   marks ML-DSA-65 unreachable in the AddKey selector path - wallet contracts
   are explicitly ed25519/secp256k1.
@@ -265,13 +265,13 @@ Gas:
 
 2. **`PublicKey::trie_id_len()` is a new contract** that all
    storage-cost code must respect. Callers that still use `len()` for
-   trie-storage costing will misprice ML-DSA-65 keys by ~1900 bytes. See §5
+   trie-storage costing will misprice ML-DSA-65 keys by ~1900 bytes. See §4
    for the two gas-key fee paths that use the wrong key length in nearcore
    2.15.
 
 3. **Variable-time verify**: bounded but real. Gas pricing must cover the
    worst-case observed verify, not the average - this applies to both
-   `ml_dsa_65_verification_cost` (§6) and `wasm_ml_dsa_verify_base` (§7).
+   `ml_dsa_65_verification_cost` (§5) and `wasm_ml_dsa_verify_base` (§6).
 
 4. **`view_access_key_list` returns hashes, not pubkeys**, for ML-DSA-65
    entries. Public-facing wallets/explorers need to know their own pubkey to
@@ -313,7 +313,7 @@ so the history is legible:
 - **Verification pricing.** Signature verification is charged as gas at
   transaction conversion via `signature_verification_costs:
   EnumMap<SignatureKind, ParameterCost>` on `RuntimeFeesConfig`, fed by the
-  `ml_dsa_65_verification_cost` parameter (§6). ed25519/secp256k1 stay 0 for
+  `ml_dsa_65_verification_cost` parameter (§5). ed25519/secp256k1 stay 0 for
   backwards compatibility; only ML-DSA-65 carries the extra 100 Ggas charge.
   See "size axis" below for the matching accounting fix.
 - **Domain-tag export.** The hash domain tag is public as
@@ -329,7 +329,7 @@ so the history is legible:
   `view_access_key_list` returns ML-DSA-65 keys as `ml-dsa-65-hash:<bs58>`.
 - **Post-quantum accounts.** `0u` universal accounts (protocol version 88)
   can be created with ML-DSA-65 full-access keys, installed from their hashes
-  (§4). The account id is derived from the whole state init, not from a single
+  (§3). The account id is derived from the whole state init, not from a single
   key hash.
 
 ### Size axis (accounting done, pricing deferred)
