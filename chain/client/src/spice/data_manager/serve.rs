@@ -1,8 +1,8 @@
 use super::certification;
 use super::encode::{EncodedData, EncodedLengthTooLarge, encode};
-use super::request::{RequestedItem, Requester, RequesterFault};
+use super::request::{PartsInRange, RequestedItem, Requester, RequesterFault};
 use super::serve_cap::ServedBytes;
-use super::{CodedId, DATA_PARTS_RATIO, RequestedId, ServePolicies, SpiceData, producers_in_epoch};
+use super::{CodedId, DATA_PARTS_RATIO, DataId, ServePolicies, SpiceData, producers_in_epoch};
 use crate::metrics;
 use itertools::Itertools as _;
 use near_chain::Error;
@@ -27,8 +27,8 @@ pub(crate) struct Push {
 #[must_use]
 #[derive(Debug)]
 pub(crate) enum ServeOutcome {
-    /// The requested parts, encoded under `commitment`.
-    Served { commitment: SpiceDataCommitment, parts: Vec<SpiceDataPart> },
+    /// The requested parts of `id`, encoded under `commitment`.
+    Served { id: CodedId, commitment: SpiceDataCommitment, parts: Vec<SpiceDataPart> },
     /// This node has not stored the item's data.
     NotStored,
 }
@@ -125,13 +125,16 @@ impl SpiceDataServer {
         requester: &Requester,
         item: &RequestedItem,
     ) -> Result<ServeOutcome, ServeError> {
-        let (requested_id, ordinals) = (item.id(), item.ordinals());
-        let id = &requested_id.data_id();
-        let producing_chunk = requested_id.producing_chunk();
+        let RequestedItem::Coded { id: coded_id, ordinals } = item else {
+            // Producers do not serve contract code yet.
+            return Ok(ServeOutcome::NotStored);
+        };
+        let id = &DataId::Coded(coded_id.clone());
+        let producing_chunk = coded_id.producing_chunk();
         let header = self.chain_store.get_block_header(&producing_chunk.block_hash)?;
         let shard_layout =
             self.epoch_manager.get_shard_layout(header.epoch_id()).map_err(Error::from)?;
-        if !requested_id.shard_ids().all(|shard_id| shard_layout.shard_ids().contains(&shard_id)) {
+        if !coded_id.shard_ids().all(|shard_id| shard_layout.shard_ids().contains(&shard_id)) {
             return Err(RequesterFault::UnknownShard.into());
         }
         let epoch_info =
@@ -140,7 +143,7 @@ impl SpiceDataServer {
         if !producers.contains(me) {
             return Err(RequesterFault::NotAProducer.into());
         }
-        let requested = item.parts_in_range(producers.len() as u64)?;
+        let requested = PartsInRange::coded(ordinals, producers.len() as u64)?;
         let height = header.height();
         let over_cap = match requester {
             Requester::Verified(account) => {
@@ -158,7 +161,6 @@ impl SpiceDataServer {
                 self.over_cap_requested_bytes += cost;
             }
         }
-        let RequestedId::Coded(coded_id) = requested_id;
         let Some(data) = self.policies.stored_data(coded_id) else {
             return Ok(ServeOutcome::NotStored);
         };
@@ -166,7 +168,7 @@ impl SpiceDataServer {
             encode(&self.encoders.entry(producers.len()), coded_id, &data)?;
         let part_length = parts.first().expect("the producer set is not empty").part.len() as u64;
         let parts: Vec<_> =
-            parts.into_iter().filter(|part| ordinals.contains(&part.part_ord)).collect();
+            parts.into_iter().filter(|part| ordinals.as_set().contains(&part.part_ord)).collect();
         if let (Requester::Verified(account), None) = (requester, over_cap) {
             let lowest_uncertified = certification::lowest_uncertified_height(&self.chain_store)?;
             self.served_bytes.charge(
@@ -178,7 +180,7 @@ impl SpiceDataServer {
                 lowest_uncertified,
             );
         }
-        Ok(ServeOutcome::Served { commitment, parts })
+        Ok(ServeOutcome::Served { id: coded_id.clone(), commitment, parts })
     }
 
     #[cfg(test)]

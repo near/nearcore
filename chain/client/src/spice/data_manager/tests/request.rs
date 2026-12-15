@@ -1,6 +1,7 @@
 use super::*;
 use crate::spice::data_distributor_wire::CheckedDataRequest;
 use near_primitives::spice::data_request::SpiceDataRequest;
+use near_primitives::spice::partial_data::{SpiceCodeId, SpiceCodedDataIdentifier};
 use near_store::{DBCol, HEAD_KEY};
 
 fn test_checker(chain: &Chain) -> WireVerifier {
@@ -8,7 +9,7 @@ fn test_checker(chain: &Chain) -> WireVerifier {
 }
 
 /// A request for `ordinals` of each of `count` distinct receipt proofs.
-fn wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceDataIdentifier, BTreeSet<u64>> {
+fn wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceCodedDataIdentifier, BTreeSet<u64>> {
     (0..count)
         .map(|shard| {
             let id =
@@ -18,14 +19,16 @@ fn wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceDataIdentifier, BTreeSet
         .collect()
 }
 
-/// `wants`, signed by the second producer for the first, as the first producer checks it at
-/// genesis.
+/// `wants` and `codes`, signed by the second producer for the first, as the first producer checks
+/// them at genesis.
 fn check(
-    wants: BTreeMap<SpiceDataIdentifier, BTreeSet<u64>>,
+    wants: BTreeMap<SpiceCodedDataIdentifier, BTreeSet<u64>>,
+    codes: BTreeSet<SpiceCodeId>,
 ) -> Result<CheckedDataRequest, WireError> {
     let (chain, _blocks) = chain_with_blocks(1);
     let me = &producers()[0];
-    let request = SpiceDataRequest::new(wants, me, &create_test_signer(producers()[1].as_str()));
+    let signer = create_test_signer(producers()[1].as_str());
+    let request = SpiceDataRequest::new(wants, codes, me, &signer);
     test_checker(&chain).check_request(me, request)
 }
 
@@ -36,22 +39,26 @@ fn a_request_at_the_limits_is_accepted_with_every_item() {
     let first_item_parts = (MAX_REQUESTED_PARTS - (MAX_REQUESTED_DATA_IDS - 1)) as u64;
     *wants.values_mut().next().unwrap() = (0..first_item_parts).collect();
 
-    let (_requester, items) = check(wants).unwrap().into_parts();
+    let (_requester, items) = check(wants, BTreeSet::new()).unwrap().into_parts();
 
     assert_eq!(items.len(), MAX_REQUESTED_DATA_IDS);
-    assert_eq!(items.iter().map(|item| item.ordinals().len()).sum::<usize>(), MAX_REQUESTED_PARTS);
+    let parts = items.iter().map(|item| match item {
+        RequestedItem::Coded { ordinals, .. } => ordinals.as_set().len(),
+        RequestedItem::ContractCode(_) => 0,
+    });
+    assert_eq!(parts.sum::<usize>(), MAX_REQUESTED_PARTS);
 }
 
 #[test]
 fn a_request_without_items_is_refused() {
-    let request = check(BTreeMap::new());
+    let request = check(BTreeMap::new(), BTreeSet::new());
 
     assert_matches!(request, Err(WireError::Rejected(Rejected::NoEntries)));
 }
 
 #[test]
 fn a_request_with_more_items_than_the_limit_is_refused() {
-    let request = check(wants(MAX_REQUESTED_DATA_IDS as u64 + 1, &[0]));
+    let request = check(wants(MAX_REQUESTED_DATA_IDS as u64 + 1, &[0]), BTreeSet::new());
 
     assert_matches!(request, Err(WireError::Rejected(Rejected::TooManyEntries)));
 }
@@ -61,7 +68,7 @@ fn a_request_with_an_item_without_ordinals_is_refused() {
     let mut wants = wants(2, &[0]);
     wants.values_mut().next().unwrap().clear();
 
-    let request = check(wants);
+    let request = check(wants, BTreeSet::new());
 
     assert_matches!(request, Err(WireError::Rejected(Rejected::EntryWithoutOrdinals)));
 }
@@ -70,7 +77,7 @@ fn a_request_with_an_item_without_ordinals_is_refused() {
 fn a_request_with_more_ordinals_than_the_limit_is_refused() {
     let item_ordinals: Vec<u64> = (0..MAX_REQUESTED_PARTS as u64 / 2 + 1).collect();
 
-    let request = check(wants(2, &item_ordinals));
+    let request = check(wants(2, &item_ordinals), BTreeSet::new());
 
     assert_matches!(request, Err(WireError::Rejected(Rejected::TooManyOrdinals)));
 }
@@ -80,7 +87,8 @@ fn a_request_over_the_limits_is_rejected_for_its_limits_before_its_signature_is_
     let (chain, _blocks) = chain_with_blocks(1);
     let me = &producers()[0];
     let wants = wants(MAX_REQUESTED_DATA_IDS as u64 + 1, &[0]);
-    let request = SpiceDataRequest::new(wants, me, &other_key_signer(&producers()[1]));
+    let request =
+        SpiceDataRequest::new(wants, BTreeSet::new(), me, &other_key_signer(&producers()[1]));
 
     let checked = test_checker(&chain).check_request(me, request);
 
@@ -88,7 +96,10 @@ fn a_request_over_the_limits_is_rejected_for_its_limits_before_its_signature_is_
 }
 
 /// A request for `ordinals` of each of `count` distinct witnesses.
-fn witness_wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceDataIdentifier, BTreeSet<u64>> {
+fn witness_wants(
+    count: u64,
+    ordinals: &[u64],
+) -> BTreeMap<SpiceCodedDataIdentifier, BTreeSet<u64>> {
     (0..count)
         .map(|shard| {
             let id = DataId::Coded(CodedId::Witness(SpiceChunkId {
@@ -105,14 +116,14 @@ fn a_request_at_the_witness_limit_is_accepted_with_every_item() {
     let mut wants = witness_wants(MAX_REQUESTED_WITNESSES as u64, &[0]);
     wants.extend(self::wants(MAX_REQUESTED_DATA_IDS as u64 - MAX_REQUESTED_WITNESSES as u64, &[0]));
 
-    let (_requester, items) = check(wants).unwrap().into_parts();
+    let (_requester, items) = check(wants, BTreeSet::new()).unwrap().into_parts();
 
     assert_eq!(items.len(), MAX_REQUESTED_DATA_IDS);
 }
 
 #[test]
 fn a_request_with_more_witnesses_than_the_limit_is_refused() {
-    let request = check(witness_wants(MAX_REQUESTED_WITNESSES as u64 + 1, &[0]));
+    let request = check(witness_wants(MAX_REQUESTED_WITNESSES as u64 + 1, &[0]), BTreeSet::new());
 
     assert_matches!(request, Err(WireError::Rejected(Rejected::TooManyWitnesses)));
 }
@@ -134,7 +145,8 @@ fn proof_request(
     signer: &ValidatorSigner,
 ) -> SpiceDataRequest {
     let id = receipt_id(&blocks[0], 0, 1);
-    SpiceDataRequest::new([(coded_wire_id(&id), ordinals(&[0]))].into(), producer, signer)
+    let wants = [(coded_wire_id(&id), ordinals(&[0]))].into();
+    SpiceDataRequest::new(wants, BTreeSet::new(), producer, signer)
 }
 
 #[test]
@@ -268,4 +280,41 @@ fn a_request_from_a_non_validator_is_accepted_unverified() {
 
     let (checked_requester, _items) = checked.unwrap().into_parts();
     assert_eq!(checked_requester, Requester::Unverified(outsider));
+}
+
+/// `count` distinct contract code entries.
+fn codes(count: u8) -> BTreeSet<SpiceCodeId> {
+    (0..count)
+        .map(|index| SpiceCodeId {
+            block_hash: CryptoHash::default(),
+            shard_id: ShardId::new(0),
+            code_hash: CryptoHash::hash_bytes(&[index]).into(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_request_with_more_code_entries_than_the_limit_is_refused() {
+    let request = check(BTreeMap::new(), codes(MAX_REQUESTED_CODES as u8 + 1));
+
+    assert_matches!(request, Err(WireError::Rejected(Rejected::TooManyCodes)));
+}
+
+#[test]
+fn a_request_with_only_code_entries_is_accepted_with_every_item() {
+    let (_requester, items) =
+        check(BTreeMap::new(), codes(MAX_REQUESTED_CODES as u8)).unwrap().into_parts();
+
+    assert_eq!(items.len(), MAX_REQUESTED_CODES);
+    assert!(items.iter().all(|item| matches!(item, RequestedItem::ContractCode(_))));
+}
+
+#[test]
+fn a_request_at_the_code_and_witness_limits_is_accepted_with_every_item() {
+    let mut wants = witness_wants(MAX_REQUESTED_WITNESSES as u64, &[0]);
+    wants.extend(self::wants(MAX_REQUESTED_DATA_IDS as u64 - MAX_REQUESTED_WITNESSES as u64, &[0]));
+
+    let (_requester, items) = check(wants, codes(MAX_REQUESTED_CODES as u8)).unwrap().into_parts();
+
+    assert_eq!(items.len(), MAX_REQUESTED_DATA_IDS + MAX_REQUESTED_CODES);
 }

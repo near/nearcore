@@ -13,7 +13,7 @@ use near_primitives::gas::Gas;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardChunkHeader, ShardChunkHeaderV3};
-use near_primitives::spice::partial_data::SpiceDataIdentifier;
+use near_primitives::spice::partial_data::SpiceCodedDataIdentifier;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::test_utils::{
     TestBlockBuilder, create_test_signer, pre_spice_protocol_version,
@@ -29,9 +29,9 @@ mod data_distributor_actor;
 mod data_distributor_wire;
 
 /// The wire id of a witness or receipt proof.
-pub(crate) fn coded_wire_id(id: &DataId) -> SpiceDataIdentifier {
+pub(crate) fn coded_wire_id(id: &DataId) -> SpiceCodedDataIdentifier {
     let DataId::Coded(id) = id;
-    SpiceDataIdentifier::Coded(id.into())
+    id.into()
 }
 
 impl DataId {

@@ -79,7 +79,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_proof_under_the_pushed_co
     assert_eq!(pushed.commitment, commitment);
     assert_matches!(
         served,
-        ServeOutcome::Served { commitment: served_commitment, parts: served_parts }
+        ServeOutcome::Served { commitment: served_commitment, parts: served_parts, .. }
             if served_commitment == commitment
                 && served_parts == parts_with_ordinals(&parts, &requested)
     );
@@ -266,7 +266,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_
     assert_eq!(pushed.part, parts[0]);
     assert_matches!(
         served,
-        ServeOutcome::Served { commitment: served_commitment, parts: served_parts }
+        ServeOutcome::Served { commitment: served_commitment, parts: served_parts, .. }
             if served_commitment == commitment
                 && served_parts == parts_with_ordinals(&parts, &requested)
     );

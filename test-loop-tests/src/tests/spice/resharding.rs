@@ -14,7 +14,7 @@ use near_o11y::testonly::init_test_logger;
 use near_primitives::epoch_manager::EpochConfigStore;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::spice::data_request::SpiceDataRequest;
-use near_primitives::spice::partial_data::{SpiceCodedDataIdentifier, SpiceDataIdentifier};
+use near_primitives::spice::partial_data::SpiceCodedDataIdentifier;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, ShardId};
 use near_primitives::version::PROTOCOL_VERSION;
@@ -165,13 +165,14 @@ fn test_spice_receipt_proof_request_names_destination_in_the_source_blocks_layou
     let request = |to_shard: ShardId| SpiceDataRequestMessage {
         request: SpiceDataRequest::new(
             BTreeMap::from([(
-                SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::ReceiptProof {
+                SpiceCodedDataIdentifier::ReceiptProof {
                     block_hash: last_before,
                     from_shard_id: from_shard,
                     to_shard_id: to_shard,
-                }),
+                },
                 BTreeSet::from([0]),
             )]),
+            BTreeSet::new(),
             &producer,
             &create_test_signer("requester.near"),
         ),

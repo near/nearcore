@@ -20,7 +20,7 @@ use near_primitives::reed_solomon::{ReedSolomonEncoder, reed_solomon_part_length
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::{ReceiptProof, ShardProof};
 use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataContent, SpiceDataIdentifier, SpicePartialData,
+    SpiceDataCommitment, SpiceDataContent, SpicePartialData,
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::state::PartialState;
@@ -428,7 +428,7 @@ fn test_server(chain: &Chain) -> SpiceDataServer {
 /// The item of a request for `ordinals` of `id`.
 fn requested_item(id: &DataId, ordinals: BTreeSet<u64>) -> RequestedItem {
     let DataId::Coded(id) = id;
-    RequestedItem::new(RequestedId::Coded(id.clone()), ordinals).unwrap()
+    RequestedItem::Coded { id: id.clone(), ordinals: NonEmptyOrdinals::new(ordinals).unwrap() }
 }
 
 /// The wire module of a node on `chain_store` and `epoch_manager`.

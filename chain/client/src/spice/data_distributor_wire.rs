@@ -2,8 +2,9 @@
 //! messages and converts between wire types and the data manager's types.
 
 use crate::spice::data_manager::{
-    CodedId, ContractAccesses, MAX_MERKLE_PROOF_ITEMS, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS,
-    MAX_REQUESTED_WITNESSES, ReceiptProofId, ReceivedData, RequestedId, RequestedItem, Requester,
+    CodedId, ContractAccesses, ContractCodeId, MAX_CONTRACT_SIZE, MAX_MERKLE_PROOF_ITEMS,
+    MAX_REQUESTED_CODES, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES,
+    NonEmptyOrdinals, ReceiptProofId, ReceivedData, RequestedId, RequestedItem, Requester,
     max_coded_length,
 };
 use near_chain::Error;
@@ -13,8 +14,8 @@ use near_primitives::errors::EpochError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
-    SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent, SpiceDataIdentifier,
-    SpiceDataPart, SpicePartialData, SpiceVerifiedPartialData, VerifyPartialDataError,
+    SpiceCodeId, SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent, SpiceDataPart,
+    SpicePartialData, SpiceVerifiedPartialData, VerifyPartialDataError,
 };
 use near_primitives::stateless_validation::contract_distribution::{
     MAX_CONTRACTS_PER_REQUEST, SpiceChunkContractAccesses,
@@ -60,6 +61,8 @@ pub(crate) enum Rejected {
     TooManyEntries,
     #[error("request with too many witness entries")]
     TooManyWitnesses,
+    #[error("request with too many contract code entries")]
+    TooManyCodes,
     #[error("request entry without ordinals")]
     EntryWithoutOrdinals,
     #[error("request with too many ordinals")]
@@ -87,10 +90,10 @@ pub(crate) enum WireError {
     Chain(#[from] Error),
 }
 
-/// A data request within what every server accepts: it has items, at most
-/// [`MAX_REQUESTED_DATA_IDS`] and at most [`MAX_REQUESTED_WITNESSES`] of them witnesses, each
-/// asks for at least one ordinal, and at most [`MAX_REQUESTED_PARTS`] in total. Constructed only
-/// by [`WireVerifier`].
+/// A data request within what every server accepts: it has items; its coded items are at most
+/// [`MAX_REQUESTED_DATA_IDS`], at most [`MAX_REQUESTED_WITNESSES`] of them witnesses, and they ask
+/// for at most [`MAX_REQUESTED_PARTS`] ordinals in total; its contract code items are at most
+/// [`MAX_REQUESTED_CODES`]. Constructed only by [`WireVerifier`].
 #[derive(Debug)]
 pub(crate) struct CheckedDataRequest {
     requester: Requester,
@@ -166,11 +169,21 @@ impl WireVerifier {
         let verified = data.into_verified(&keys).map_err(|err| match err {
             VerifyPartialDataError::InvalidSignature => Rejected::InvalidSignature,
         })?;
-        let SpiceVerifiedPartialData::Coded(verified) = verified;
-        let (id, commitment, parts, sender) = verified.into_parts();
-        Ok(Authenticated {
-            sender,
-            payload: ReceivedData::Coded { id: CodedId::from(&id), commitment, parts },
+        Ok(match verified {
+            SpiceVerifiedPartialData::Coded(verified) => {
+                let (id, commitment, parts, sender) = verified.into_parts();
+                Authenticated {
+                    sender,
+                    payload: ReceivedData::Coded { id: CodedId::from(&id), commitment, parts },
+                }
+            }
+            SpiceVerifiedPartialData::Blob(verified) => {
+                let (id, blob, sender) = verified.into_parts();
+                Authenticated {
+                    sender,
+                    payload: ReceivedData::Blob { id: ContractCodeId::from(&id), blob },
+                }
+            }
         })
     }
 
@@ -206,55 +219,59 @@ impl WireVerifier {
         me: &AccountId,
         request: SpiceDataRequest,
     ) -> Result<CheckedDataRequest, WireError> {
-        check_limits(request.wants())?;
+        check_limits(request.wants(), request.codes())?;
         let keys = self.head_keys(request.requester())?;
-        let (wants, requester) = if keys.is_empty() {
-            let (wants, requester) = request.into_unverified();
-            (wants, Requester::Unverified(requester))
+        let (wants, codes, requester) = if keys.is_empty() {
+            let (wants, codes, requester) = request.into_unverified();
+            (wants, codes, Requester::Unverified(requester))
         } else {
-            let (wants, requester) =
+            let (wants, codes, requester) =
                 request.into_verified(me, &keys).ok_or(Rejected::InvalidSignature)?;
-            (wants, Requester::Verified(requester))
+            (wants, codes, Requester::Verified(requester))
         };
-        let items = wants
-            .into_iter()
-            .map(|(id, ordinals)| {
-                RequestedItem::new(requested_id(&id), ordinals)
-                    .expect("check_limits rejects entries without ordinals")
-            })
-            .collect();
-        Ok(CheckedDataRequest { requester, items })
+        let coded = wants.into_iter().map(|(id, ordinals)| RequestedItem::Coded {
+            id: CodedId::from(&id),
+            ordinals: NonEmptyOrdinals::new(ordinals)
+                .expect("check_limits rejects entries without ordinals"),
+        });
+        let codes = codes.iter().map(|id| RequestedItem::ContractCode(ContractCodeId::from(id)));
+        Ok(CheckedDataRequest { requester, items: coded.chain(codes).collect() })
     }
 }
 
 /// Whether `data` carries what its kind may: at least one part and at most
 /// [`MAX_REQUESTED_PARTS`], proofs no taller than [`MAX_MERKLE_PROOF_ITEMS`], and an encoded
-/// length within the kind's cap.
+/// length or contract code within the kind's cap.
 fn within_size_bounds(data: &SpicePartialData) -> bool {
-    let SpiceDataContent::Coded { id, commitment, parts } = data.content();
-    let max_length = max_coded_length(&CodedId::from(id));
-    !parts.is_empty()
-        && parts.len() <= MAX_REQUESTED_PARTS
-        && parts.iter().all(|part| part.merkle_proof.len() <= MAX_MERKLE_PROOF_ITEMS)
-        && commitment.encoded_length <= max_length
+    match data.content() {
+        SpiceDataContent::Coded { id, commitment, parts } => {
+            !parts.is_empty()
+                && parts.len() <= MAX_REQUESTED_PARTS
+                && parts.iter().all(|part| part.merkle_proof.len() <= MAX_MERKLE_PROOF_ITEMS)
+                && commitment.encoded_length <= max_coded_length(&CodedId::from(id))
+        }
+        SpiceDataContent::ContractCode { bytes, .. } => bytes.len() as u64 <= MAX_CONTRACT_SIZE,
+    }
 }
 
-/// Whether `wants` is within the limits documented on [`CheckedDataRequest`].
-fn check_limits(wants: &BTreeMap<SpiceDataIdentifier, BTreeSet<u64>>) -> Result<(), Rejected> {
-    if wants.is_empty() {
+/// Whether `wants` and `codes` are within the limits documented on [`CheckedDataRequest`].
+fn check_limits(
+    wants: &BTreeMap<SpiceCodedDataIdentifier, BTreeSet<u64>>,
+    codes: &BTreeSet<SpiceCodeId>,
+) -> Result<(), Rejected> {
+    if wants.is_empty() && codes.is_empty() {
         return Err(Rejected::NoEntries);
     }
     if wants.len() > MAX_REQUESTED_DATA_IDS {
         return Err(Rejected::TooManyEntries);
     }
-    let witnesses = wants
-        .keys()
-        .filter(|id| {
-            matches!(id, SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::Witness { .. }))
-        })
-        .count();
+    let witnesses =
+        wants.keys().filter(|id| matches!(id, SpiceCodedDataIdentifier::Witness { .. })).count();
     if witnesses > MAX_REQUESTED_WITNESSES {
         return Err(Rejected::TooManyWitnesses);
+    }
+    if codes.len() > MAX_REQUESTED_CODES {
+        return Err(Rejected::TooManyCodes);
     }
     if wants.values().any(BTreeSet::is_empty) {
         return Err(Rejected::EntryWithoutOrdinals);
@@ -265,27 +282,18 @@ fn check_limits(wants: &BTreeMap<SpiceDataIdentifier, BTreeSet<u64>>) -> Result<
     Ok(())
 }
 
-pub(crate) fn wire_id(id: &RequestedId) -> SpiceDataIdentifier {
-    match id {
-        RequestedId::Coded(id) => SpiceDataIdentifier::Coded(id.into()),
-    }
+pub(crate) fn wire_id(id: &RequestedId) -> SpiceCodedDataIdentifier {
+    let RequestedId::Coded(id) = id;
+    id.into()
 }
 
 /// The wire content of the parts of `id` served under `commitment`.
 pub(crate) fn wire_content(
-    id: &RequestedId,
+    id: &CodedId,
     commitment: SpiceDataCommitment,
     parts: Vec<SpiceDataPart>,
 ) -> SpiceDataContent {
-    match id {
-        RequestedId::Coded(id) => SpiceDataContent::Coded { id: id.into(), commitment, parts },
-    }
-}
-
-pub(crate) fn requested_id(id: &SpiceDataIdentifier) -> RequestedId {
-    match id {
-        SpiceDataIdentifier::Coded(id) => RequestedId::Coded(id.into()),
-    }
+    SpiceDataContent::Coded { id: id.into(), commitment, parts }
 }
 
 impl From<&CodedId> for SpiceCodedDataIdentifier {
@@ -312,6 +320,15 @@ impl From<&SpiceCodedDataIdentifier> for CodedId {
             SpiceCodedDataIdentifier::Witness { block_hash, shard_id } => {
                 Self::Witness(SpiceChunkId { block_hash: *block_hash, shard_id: *shard_id })
             }
+        }
+    }
+}
+
+impl From<&SpiceCodeId> for ContractCodeId {
+    fn from(id: &SpiceCodeId) -> Self {
+        Self {
+            chunk: SpiceChunkId { block_hash: id.block_hash, shard_id: id.shard_id },
+            code_hash: id.code_hash.clone(),
         }
     }
 }

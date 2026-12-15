@@ -18,7 +18,7 @@ mod serve_cap;
 use crate::spice::data_distributor_wire::Authenticated;
 use crate::spice::produces_shard_in;
 pub use data_id::{CodedId, DataId, ReceiptProofId};
-pub(crate) use data_id::{Decoded, RequestedId};
+pub(crate) use data_id::{ContractCodeId, Decoded, RequestedId};
 pub(crate) use encode::{EncodedData, EncodedLengthTooLarge, encode};
 use heights::{ChainHeights, ExpiredHeights, LowestNeededHeights};
 use item::VerifiedCodedPart;
@@ -44,12 +44,13 @@ use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use orphans::OrphanPool;
 pub(crate) use policy::ServePolicies;
+pub(crate) use policy::contract_code::MAX_CONTRACT_SIZE;
 use policy::{receipt_proof, witness};
 pub(crate) use pull::{Config as PullConfig, PullRequest};
 use pull::{Deliveries, Pulls};
 pub(crate) use received::{ContractAccesses, ReceivedData};
 pub use request::RequesterFault;
-pub(crate) use request::{RequestedItem, Requester};
+pub(crate) use request::{NonEmptyOrdinals, RequestedItem, Requester};
 pub(crate) use serve::{Push, PushError, ServeError, ServeOutcome, SpiceDataServer};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
@@ -74,6 +75,10 @@ pub(crate) const MAX_REQUESTED_DATA_IDS: usize = 32;
 /// witness of up to 64 MiB.
 pub(crate) const MAX_REQUESTED_WITNESSES: usize = 2;
 
+/// Max number of contract code entries a single batched request may carry. Serving one reads
+/// and sends up to 4 MiB.
+pub(crate) const MAX_REQUESTED_CODES: usize = 4;
+
 #[cfg(test)]
 mod tests;
 
@@ -93,6 +98,8 @@ pub(crate) enum SenderFault {
     ConflictingCommitment,
     #[error("sender is not a producer of the item")]
     NotAProducer,
+    #[error("contract code does not hash to the code hash its id names")]
+    CodeHashMismatch,
 }
 
 impl SenderFault {
@@ -591,11 +598,22 @@ impl SpiceDataManager {
     /// it. Otherwise the whole message is checked before any part is inserted, so a bad message
     /// leaves the item untouched. A checked message counts as the sender's answer to its pending
     /// request. Decoded data is checked against the commitment and the id before it is returned.
+    /// Contract code is checked against the code hash its id names.
     pub(crate) fn on_parts_received(
         &mut self,
         data: Authenticated<ReceivedData>,
     ) -> Result<PartsOutcome, SenderFault> {
-        let (sender, ReceivedData::Coded { id, commitment, parts }) = data.into_parts();
+        let (sender, data) = data.into_parts();
+        let (id, commitment, parts) = match data {
+            ReceivedData::Blob { id, blob } => {
+                if blob.code_hash() != &id.code_hash {
+                    return Err(SenderFault::CodeHashMismatch);
+                }
+                tracing::debug!(target: "spice_data_distribution", ?id, ?sender, "received contract code no one asked for");
+                return Ok(PartsOutcome::NotWanted);
+            }
+            ReceivedData::Coded { id, commitment, parts } => (id, commitment, parts),
+        };
         let Some(item) = self.items.coded(&id) else {
             return self.handle_untracked_item(id, sender, commitment, parts);
         };
