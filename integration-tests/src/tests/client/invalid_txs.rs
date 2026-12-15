@@ -138,9 +138,9 @@ fn test_invalid_transactions_no_panic() {
 
 /// Test that processing a chunk with invalid transactions within it does not invalidate the entire
 /// chunk and discards just the invalid transactions within.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
 #[cfg(feature = "nightly")]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_invalid_transactions_dont_invalidate_chunk() {
     near_o11y::testonly::init_test_logger();
     let accounts =

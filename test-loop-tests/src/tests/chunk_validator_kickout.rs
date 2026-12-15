@@ -157,11 +157,10 @@ fn run_test_chunk_validator_kickout(accounts: Vec<AccountId>, test_case: TestCas
 }
 
 /// Checks that chunk validator with low endorsement stats is kicked out when the chunks it would validate are all dropped.
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test): spice applies a dropped chunk as empty and its validators still endorse it, so the validator is not kicked out. A spice version should assert that."
+#[ignore_spice(
+    "TODO(spice-test): spice applies a dropped chunk as empty and its validators still endorse it, so the validator is not kicked out. A spice version should assert that."
 )]
+#[test]
 fn slow_test_chunk_validator_kicked_out_when_chunks_dropped() {
     let accounts = create_accounts();
     let test_case = TestCase::DropChunksValidatedBy(accounts[NUM_PRODUCER_ACCOUNTS + 1].clone());

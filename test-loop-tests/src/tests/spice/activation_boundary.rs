@@ -61,8 +61,7 @@ fn build_pre_spice_chain_voting_for_spice() -> TestLoopEnv {
 }
 
 /// Basic upgrade test: a pre-spice chain votes itself into spice.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_protocol_upgrade_to_spice() {
     init_test_logger();
     let mut env = build_pre_spice_chain_voting_for_spice().warmup();
@@ -84,8 +83,7 @@ fn test_protocol_upgrade_to_spice() {
 }
 
 /// The upgrade with every chunk missing at the last pre-spice block.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_protocol_upgrade_to_spice_missing_chunks_at_boundary() {
     init_test_logger();
     let mut env = build_pre_spice_chain_voting_for_spice()
@@ -105,8 +103,7 @@ fn test_protocol_upgrade_to_spice_missing_chunks_at_boundary() {
 
 /// The upgrade with staggered gaps straddling the anchor: one shard's chunk missing at
 /// the last pre-spice block, the other's missing there and at the block before it.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_protocol_upgrade_to_spice_staggered_missing_chunks_at_boundary() {
     init_test_logger();
     let mut env = build_pre_spice_chain_voting_for_spice()
@@ -128,8 +125,7 @@ fn test_protocol_upgrade_to_spice_staggered_missing_chunks_at_boundary() {
 
 /// The upgrade with endorsements delayed, so the boundary results stay pending for a few
 /// blocks and the supply identity is checked across blocks that certify nothing yet.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_protocol_upgrade_to_spice_with_execution_delay() {
     init_test_logger();
     let mut env = build_pre_spice_chain_voting_for_spice().warmup();
@@ -437,8 +433,7 @@ fn assert_boundary_results_validated(env: &TestLoopEnv, last_pre_spice: &Block) 
 /// must be idempotent. On startup the executor must re-bootstrap the boundary and the
 /// data distributor must resume waiting on the boundary witnesses, so the node follows
 /// the chain across it without panicking.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_restart_mid_boundary() {
     run_restart_across_boundary(|node| {
         is_last_pre_spice_block(node.client().epoch_manager.as_ref(), &node.head().last_block_hash)
@@ -449,8 +444,7 @@ fn test_restart_mid_boundary() {
 /// Kill a node once its head is a spice block but it has not executed past the boundary,
 /// so its spice execution heads are still the pre-spice blocks activation seeded them to.
 /// On startup the executor must reach the first spice block from there.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_restart_after_first_spice_block() {
     run_restart_across_boundary(|node| {
         let chain_store = &node.client().chain.chain_store;
@@ -521,8 +515,7 @@ fn run_restart_across_boundary(kill_at: impl Fn(&TestLoopNode<'_>) -> bool) {
 
 /// A cross-shard transfer in flight at the boundary: a transaction included in a
 /// pre-spice chunk whose receipt executes in the first spice epoch.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_protocol_upgrade_to_spice_receipt_in_flight() {
     init_test_logger();
     let mut env = build_pre_spice_chain_voting_for_spice().warmup();
@@ -544,8 +537,7 @@ fn test_protocol_upgrade_to_spice_receipt_in_flight() {
 
 /// View queries addressed at blocks on both sides of the boundary, on a node that
 /// crossed it.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_protocol_upgrade_to_spice_view_queries() {
     init_test_logger();
     let mut env = build_pre_spice_chain_voting_for_spice().warmup();
@@ -643,8 +635,7 @@ fn observed_chunk_pattern(
 /// for it at the last pre-spice block, carried by the sending shard's chunks after its
 /// last one, and applied exactly once by its first spice chunk; across missing-chunk
 /// patterns on both shards, including gaps on the sending shard.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_protocol_upgrade_to_spice_applies_each_receipt_once_with_mixed_missing_chunks() {
     init_test_logger();
     // Chunks of each shard at heights H-4, H-3, H-2, H-1, where H is the first spice

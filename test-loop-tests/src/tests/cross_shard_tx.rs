@@ -285,8 +285,8 @@ fn ultra_slow_test_cross_shard_tx() {
     });
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn ultra_slow_test_cross_shard_tx_drop_chunks() {
     test_cross_shard_tx_common(Params {
         num_transfers: 64,
@@ -295,8 +295,8 @@ fn ultra_slow_test_cross_shard_tx_drop_chunks() {
     });
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn ultra_slow_test_cross_shard_tx_with_validator_rotation() {
     test_cross_shard_tx_common(Params {
         num_transfers: 24,
@@ -305,8 +305,8 @@ fn ultra_slow_test_cross_shard_tx_with_validator_rotation() {
     });
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn ultra_slow_test_cross_shard_tx_with_validator_rotation_drop_chunks() {
     test_cross_shard_tx_common(Params {
         num_transfers: 24,

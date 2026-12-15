@@ -57,8 +57,7 @@ fn submit_transfers(
 /// Submit P_MAX + 2 transactions. The pending transaction queue should
 /// throttle inclusion to at most P_MAX at a time from one account.
 /// All transactions are eventually included after certification frees slots.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_ptq_p_max() {
     init_test_logger();
 
@@ -96,8 +95,7 @@ fn test_ptq_p_max() {
 /// submit another transaction reusing the same nonce. The certified state
 /// still has the old nonce, but the pending transaction queue's max_nonce
 /// should cause the RPC to reject the replay with InvalidNonce.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_ptq_nonce_constraint() {
     init_test_logger();
 
@@ -149,8 +147,7 @@ fn test_ptq_nonce_constraint() {
 ///
 /// Submit transactions across multiple blocks. Verify that P_MAX counts
 /// transactions from all uncertified blocks, not just the latest one.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_ptq_accumulates_across_blocks() {
     init_test_logger();
 
@@ -201,8 +198,7 @@ fn test_ptq_accumulates_across_blocks() {
 ///
 /// Submit transactions, wait for certification to advance past them, then
 /// verify new transactions from the same account are admitted freely.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_ptq_cleanup_on_certification() {
     init_test_logger();
 
@@ -326,8 +322,7 @@ fn setup_gas_key_spice_env(
 /// txs and wait for inclusion (but not certification). Then submit one more
 /// via execute_tx. The pending transaction queue tracks the first 2 as
 /// pending, so the RPC rejects the third with NotEnoughGasKeyBalance.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_ptq_gas_key_balance_enforcement() {
     init_test_logger();
 
@@ -382,8 +377,7 @@ fn test_ptq_gas_key_balance_enforcement() {
 /// key tx via execute_tx. The pending transaction queue accumulates both
 /// withdrawals, so the RPC rejects the gas key tx with
 /// NotEnoughGasKeyBalance.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_ptq_withdraw_from_gas_key() {
     init_test_logger();
 
@@ -447,8 +441,7 @@ fn test_ptq_withdraw_from_gas_key() {
 /// 2 txs on different indices to exhaust the shared balance, then submit a
 /// 3rd on yet another index. The 3rd should be rejected, proving the balance
 /// is pooled across indices rather than tracked independently.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_ptq_gas_key_multiple_nonce_indices() {
     init_test_logger();
 
@@ -500,8 +493,7 @@ fn test_ptq_gas_key_multiple_nonce_indices() {
 /// exceeds the remaining balance. The gas key tx's deposit is paid from the
 /// account balance, so the pending transaction queue's paid_from_balance
 /// constraint causes the RPC to reject it with NotEnoughBalanceForDeposit.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_ptq_account_balance_access_key_gas_key_combined() {
     init_test_logger();
 

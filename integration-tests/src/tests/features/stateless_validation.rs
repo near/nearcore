@@ -244,20 +244,20 @@ fn run_chunk_validation_test(
     env.print_summary();
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn slow_test_chunk_validation_no_missing_chunks() {
     run_chunk_validation_test(42, 0.0, 0.0, PROTOCOL_VERSION);
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_chunk_validation_low_missing_chunks() {
     run_chunk_validation_test(43, 0.3, 0.0, PROTOCOL_VERSION);
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_chunk_validation_high_missing_chunks() {
     run_chunk_validation_test(44, 0.81, 0.0, PROTOCOL_VERSION);
 }

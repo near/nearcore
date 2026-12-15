@@ -47,11 +47,10 @@ fn slow_test_congestion_control_simple() {
     env.node_runner(0).run_for_number_of_blocks(2 * epoch_length as usize);
 }
 
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "spice-ignore-ok: missing chunks are applied as empty new chunks, so missed_chunks_count is always 0 and shards never enter ShardStuck."
+#[ignore_spice(
+    "intentional: missing chunks are applied as empty new chunks, so missed_chunks_count is always 0 and shards never enter ShardStuck."
 )]
+#[test]
 fn slow_test_one_shard_congested() {
     init_test_logger();
 

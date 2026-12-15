@@ -15,8 +15,7 @@ use std::sync::Arc;
 /// Size of the storage proof garbage, in the runtime's megabytes of 1_000_000 bytes.
 const GARBAGE_SIZE_MBS: u64 = 20;
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_large_witness_is_certified() {
     init_test_logger();
 

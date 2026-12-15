@@ -95,8 +95,8 @@ async fn query_status_not_crash() {
     actor_system.stop();
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[tokio::test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 async fn test_execution_outcome_for_chunk() {
     init_test_logger();
     let actor_system = ActorSystem::new();

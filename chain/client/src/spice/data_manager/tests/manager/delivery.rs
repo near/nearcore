@@ -1,7 +1,6 @@
 use super::*;
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_without_an_item_for_a_processed_block_are_not_wanted() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 1, 0);
@@ -15,8 +14,7 @@ fn parts_without_an_item_for_a_processed_block_are_not_wanted() {
     assert_matches!(result, Ok(PartsOutcome::NotWanted));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_with_a_bad_signature_are_rejected_before_the_manager_and_change_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -33,8 +31,7 @@ fn parts_with_a_bad_signature_are_rejected_before_the_manager_and_change_nothing
     assert_matches!(result, Ok(PartsOutcome::Decoded(data)) if data == decoded_data(&id, receipt_data(0, 1)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn received_data_is_delivered_on_decode_and_its_commitment_settled() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -54,8 +51,7 @@ fn received_data_is_delivered_on_decode_and_its_commitment_settled() {
     assert!(manager.is_tracking(&id));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_second_commitment_for_a_delivered_id_is_delivered_too() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -79,8 +75,7 @@ fn a_second_commitment_for_a_delivered_id_is_delivered_too() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn assembled_data_failing_its_id_check_is_settled_on_the_spot() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -103,8 +98,7 @@ fn assembled_data_failing_its_id_check_is_settled_on_the_spot() {
     assert_matches!(result, Ok(PartsOutcome::AlreadySettled));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_message_with_a_failing_part_is_rejected_whole_whatever_the_position() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -133,8 +127,7 @@ fn a_message_with_a_failing_part_is_rejected_whole_whatever_the_position() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_message_with_more_parts_than_total_is_rejected_before_any_proof_check() {
     let (chain, blocks) = chain_with_blocks(1);
     let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
@@ -154,8 +147,7 @@ fn a_message_with_more_parts_than_total_is_rejected_before_any_proof_check() {
     assert!(manager.bound_commitment(&id, &producer).is_none());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_repeated_ordinal_rejects_the_message_whole() {
     let (chain, blocks) = chain_with_blocks(1);
     let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
@@ -175,8 +167,7 @@ fn a_repeated_ordinal_rejects_the_message_whole() {
     assert!(manager.bound_commitment(&id, &producer).is_none());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_authenticated_sender_that_is_not_a_producer_is_blamed_before_any_proof_check() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -194,8 +185,7 @@ fn an_authenticated_sender_that_is_not_a_producer_is_blamed_before_any_proof_che
     manager.deliver(&producers()[0], &id, &receipt_data(0, 1));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_empty_message_is_rejected_whether_or_not_the_id_is_tracked() {
     let (chain, blocks) = chain_with_blocks(1);
     let untracked = receipt_id(&blocks[0], 1, 0);
@@ -215,8 +205,7 @@ fn an_empty_message_is_rejected_whether_or_not_the_id_is_tracked() {
     assert!(manager.bound_commitment(&tracked, &producer).is_none());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_message_over_the_per_message_cap_is_rejected_and_changes_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let untracked = receipt_id(&blocks[0], 1, 0);

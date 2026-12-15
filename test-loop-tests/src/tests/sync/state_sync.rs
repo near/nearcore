@@ -291,12 +291,9 @@ fn test_state_sync_simple_five_node() {
     assert_certification_kept_up(&env);
 }
 
+#[ignore_spice("intentional: the synced chunk extra comes from the certified execution result.")]
 #[test]
 #[should_panic(expected = "Invalid Gas Used")]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "spice-ignore-ok: the synced chunk extra comes from the certified execution result."
-)]
 fn test_state_sync_chunk_extra_divergence_stops_the_node() {
     init_test_logger();
     let accounts = make_accounts(10);
@@ -339,11 +336,10 @@ fn test_state_sync_empty_shard() {
 // Drop shard 0's chunk at offset 0 (first block of each epoch). The sync hash requires
 // all shards to have included >=2 new chunks, so missing shard 0's first chunk shifts the
 // sync hash later by one block.
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "spice-ignore-ok: its sync block is the epoch's first block, whatever chunks are missing."
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
 )]
+#[test]
 fn test_state_sync_miss_chunks_first_block() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -373,11 +369,10 @@ fn test_state_sync_miss_chunks_first_block() {
 
 // Drop shards 0 and 1 chunks at offset 1 (second block of each epoch). Similar to
 // first_block but the miss is one block later.
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "spice-ignore-ok: its sync block is the epoch's first block, whatever chunks are missing."
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
 )]
+#[test]
 fn test_state_sync_miss_chunks_second_block() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -405,11 +400,10 @@ fn test_state_sync_miss_chunks_second_block() {
 
 // Drop shards 0 and 2 chunks at offset 2 (third block of each epoch). The sync hash is
 // shifted one block later than usual.
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "spice-ignore-ok: its sync block is the epoch's first block, whatever chunks are missing."
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
 )]
+#[test]
 fn test_state_sync_miss_chunks_third_block() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -437,11 +431,10 @@ fn test_state_sync_miss_chunks_third_block() {
 
 // Miss chunks at the sync hash block itself (4th block, shards 0, 1). The sync hash block
 // has missing chunks, testing that state sync handles this edge case correctly.
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "spice-ignore-ok: its sync block is the epoch's first block, whatever chunks are missing."
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
 )]
+#[test]
 fn test_state_sync_miss_chunks_sync_block() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -470,11 +463,10 @@ fn test_state_sync_miss_chunks_sync_block() {
 
 // Miss shard 1 at offset 3 (sync hash block) and shard 3 at offset 1. Combines an early
 // miss with a miss at the sync hash — a composite of the first_block and sync_block patterns.
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "spice-ignore-ok: its sync block is the epoch's first block, whatever chunks are missing."
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
 )]
+#[test]
 fn test_state_sync_miss_chunks_sync_prev_block() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -503,11 +495,10 @@ fn test_state_sync_miss_chunks_sync_prev_block() {
 // Complex miss pattern: all 4 shards have interleaved chunk misses in the blocks leading
 // up to the sync hash. Each shard reaches its "2 new chunks" threshold at a different block,
 // significantly delaying the sync hash relative to epoch start.
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "spice-ignore-ok: its sync block is the epoch's first block, whatever chunks are missing."
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
 )]
+#[test]
 fn test_state_sync_miss_chunks_before_last_chunk_included() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -538,11 +529,10 @@ fn test_state_sync_miss_chunks_before_last_chunk_included() {
 // Combination of all chunk miss patterns across 4 shards simultaneously:
 // shard 0: miss near sync hash    shard 1: miss at AND past sync hash
 // shard 2: interleaved early      shard 3: miss only at sync hash block
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "spice-ignore-ok: its sync block is the epoch's first block, whatever chunks are missing."
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
 )]
+#[test]
 fn test_state_sync_miss_chunks_multiple() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);

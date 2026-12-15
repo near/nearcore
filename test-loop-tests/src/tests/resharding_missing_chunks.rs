@@ -50,11 +50,10 @@ struct BlockRecord {
 /// A shard that misses all chunks for the epoch(s) preceding a resharding split
 /// must still be able to reshard and let its children produce chunks. Before the
 /// fix the children halt permanently.
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test, spice-resharding): Spice uses a separate chunk-validation path (`spice_validate_chunk_state_witness`) that this fix and scenario don't cover; resharding under spice is not supported yet."
+#[ignore_spice(
+    "TODO(spice-test, spice-resharding): Spice uses a separate chunk-validation path (`spice_validate_chunk_state_witness`) that this fix and scenario don't cover; resharding under spice is not supported yet."
 )]
+#[test]
 fn slow_test_resharding_parent_missing_full_epoch_before_split() {
     init_test_logger();
 

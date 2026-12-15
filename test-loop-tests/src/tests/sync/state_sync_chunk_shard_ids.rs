@@ -73,8 +73,8 @@ fn remove_incoming_receipts_proofs_at_or_below_height(
     num_proofs - num_proofs_above_height
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_set_state_header_rejects_chunk_from_other_shard() {
     init_test_logger();
     let mut env = TestLoopBuilder::new()
@@ -107,8 +107,8 @@ fn test_set_state_header_rejects_chunk_from_other_shard() {
     assert!(rejection.to_string().contains("failed: chunk isn't included into block"));
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_set_state_header_rejects_prev_chunk_from_other_shard() {
     init_test_logger();
     let synced_shard_id = ShardId::new(0);

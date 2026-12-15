@@ -62,8 +62,8 @@ fn test_not_process_height_twice() {
 /// Runs for the case when we are processing optimistic block, so the full
 /// block can't be put in processing.
 #[cfg(feature = "test_features")]
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_not_process_same_block_twice() {
     use assert_matches::assert_matches;
 
@@ -277,55 +277,50 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(mode: BadConges
     }
 }
 
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
 )]
+#[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_receipt_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
         BadCongestionInfoMode::CorruptReceiptBytes,
     );
 }
 
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
 )]
+#[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_delayed_receipts_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
         BadCongestionInfoMode::CorruptDelayedReceiptsBytes,
     );
 }
 
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
 )]
+#[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_buffered_receipts_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
         BadCongestionInfoMode::CorruptBufferedReceiptsBytes,
     );
 }
 
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
 )]
+#[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_allowed_shard() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
         BadCongestionInfoMode::CorruptAllowedShard,
     );
 }
 
-#[test]
-#[cfg_attr(
-    feature = "protocol_feature_spice",
-    ignore = "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
 )]
+#[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_none() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(BadCongestionInfoMode::None);
 }

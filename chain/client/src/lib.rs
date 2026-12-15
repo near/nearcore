@@ -1,3 +1,8 @@
+// Lets tests use `#[ignore_spice(...)]` and `#[spice_only_test]` without a path.
+#[cfg(test)]
+#[macro_use]
+extern crate near_test_macros;
+
 pub use crate::chunk_endorsement_handler::{
     ChunkEndorsementHandlerActor, spawn_chunk_endorsement_handler_actor,
 };

@@ -77,8 +77,8 @@ fn safe_produce_blocks(
     }
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_apply_chain_range() {
     let epoch_length = 4;
     let (store, genesis, mut env) = setup(epoch_length);
@@ -121,8 +121,8 @@ fn test_apply_chain_range() {
     );
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test)")]
 fn test_apply_chain_range_no_chunks() {
     let epoch_length = 4;
     let (store, genesis, mut env) = setup(epoch_length);
@@ -208,8 +208,8 @@ fn inclusion_height(chain_store: &ChainStore, tx_hash: &CryptoHash) -> BlockHeig
 
 /// With `only_contracts`, a chunk is applied when it has a transaction that deploys or calls a
 /// contract, which includes an ECC, and skipped when it has just a transfer or nothing.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_apply_chain_range_only_contracts_applies_ecc() {
     let epoch_length = 10;
     let (store, genesis, mut env) = setup(epoch_length);

@@ -92,8 +92,7 @@ impl TestManager {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn accesses_from_a_producer_of_a_known_blocks_chunk_are_passed_on() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -107,8 +106,7 @@ fn accesses_from_a_producer_of_a_known_blocks_chunk_are_passed_on() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn accesses_from_a_validator_not_producing_a_known_blocks_chunk_are_its_fault() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -120,8 +118,7 @@ fn accesses_from_a_validator_not_producing_a_known_blocks_chunk_are_its_fault() 
     assert_matches!(outcome, Err(SenderFault::NotAProducer));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn accesses_for_a_block_not_known_yet_are_released_once_per_sender_when_it_is_processed() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -143,8 +140,7 @@ fn accesses_for_a_block_not_known_yet_are_released_once_per_sender_when_it_is_pr
 
 /// Accesses for an unknown block are parked from the producers of the header head's epochs, and
 /// handed over only from the producers of their block's epoch. The other senders are at fault.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parked_accesses_from_a_sender_not_producing_the_chunk_are_its_fault_when_the_block_arrives() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -170,8 +166,7 @@ fn parked_accesses_from_a_sender_not_producing_the_chunk_are_its_fault_when_the_
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn accesses_for_an_unknown_block_are_parked_from_producers_of_the_header_heads_epochs() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -187,8 +182,7 @@ fn accesses_for_an_unknown_block_are_parked_from_producers_of_the_header_heads_e
     assert_matches!(send(&mut manager), Ok(ContractAccessesOutcome::Parked));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn accesses_for_an_unknown_block_from_a_sender_producing_the_shard_in_neither_header_head_epoch_are_not_wanted()
  {
     let (mut chain, blocks) = chain_with_blocks(2);
@@ -205,8 +199,7 @@ fn accesses_for_an_unknown_block_from_a_sender_producing_the_shard_in_neither_he
     assert!(output.handed_over.sender_faults.is_empty());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn one_sender_parking_accesses_for_many_blocks_does_not_displace_another_senders_accesses() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -228,8 +221,7 @@ fn one_sender_parking_accesses_for_many_blocks_does_not_displace_another_senders
     assert_eq!(manager.producer_accesses_on_processed(&unknown), vec![producer]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_sender_over_its_budget_has_new_accesses_not_wanted_and_earlier_ones_released_when_the_block_is_processed()
  {
     let (mut chain, blocks) = chain_with_blocks(2);
@@ -259,8 +251,7 @@ fn a_sender_over_its_budget_has_new_accesses_not_wanted_and_earlier_ones_release
     assert_eq!(manager.producer_accesses_on_processed(&unknown), vec![producer]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parked_accesses_are_dropped_once_the_final_head_advances_by_the_age_limit() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -282,8 +273,7 @@ fn parked_accesses_are_dropped_once_the_final_head_advances_by_the_age_limit() {
     assert!(manager.producer_accesses_on_processed(&unknown).is_empty());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_producers_repeated_accesses_for_a_chunk_are_not_passed_on_again_but_another_producers_are() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -303,8 +293,7 @@ fn a_producers_repeated_accesses_for_a_chunk_are_not_passed_on_again_but_another
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn accesses_below_the_witness_lowest_needed_height_are_not_wanted_after_their_chunk_is_pruned() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -337,8 +326,7 @@ fn accesses_below_the_witness_lowest_needed_height_are_not_wanted_after_their_ch
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn accesses_released_from_parking_are_not_passed_on_again_when_their_sender_resends_them() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -356,8 +344,7 @@ fn accesses_released_from_parking_are_not_passed_on_again_when_their_sender_rese
     assert_matches!(outcome, Ok(ContractAccessesOutcome::NotWanted));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn accesses_for_an_unknown_block_from_a_producer_only_of_the_header_heads_next_epoch_are_parked() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -383,8 +370,7 @@ fn accesses_for_an_unknown_block_from_a_producer_only_of_the_header_heads_next_e
     assert_matches!(outcome, Ok(ContractAccessesOutcome::Parked));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn code_bytes_not_hashing_to_their_id_are_a_code_hash_mismatch_of_their_signer() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -395,8 +381,7 @@ fn code_bytes_not_hashing_to_their_id_are_a_code_hash_mismatch_of_their_signer()
     assert_matches!(result, Err(SenderFault::CodeHashMismatch));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_oversized_blob_is_rejected_before_its_signature() {
     let (chain, blocks) = chain_with_blocks(2);
     let manager = TestManager::new(&chain);
@@ -413,8 +398,7 @@ fn an_oversized_blob_is_rejected_before_its_signature() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_blob_with_a_bad_signature_is_rejected_and_blames_no_one() {
     let (chain, blocks) = chain_with_blocks(2);
     let manager = TestManager::new(&chain);
@@ -430,8 +414,7 @@ fn a_blob_with_a_bad_signature_is_rejected_and_blames_no_one() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn contract_code_no_one_asked_for_is_not_wanted() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);

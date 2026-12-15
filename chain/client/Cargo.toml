@@ -60,6 +60,7 @@ near-vm-runner.workspace = true
 near-runtime.workspace = true
 
 [dev-dependencies]
+near-test-macros.workspace = true
 assert_matches.workspace = true
 near-primitives = { workspace = true, features = ["clock", "solomon", "rand"] }
 criterion.workspace = true

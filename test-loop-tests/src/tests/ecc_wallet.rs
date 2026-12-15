@@ -367,8 +367,8 @@ fn assert_never_land(env: &mut TestLoopEnv, calls: &[EccTransaction]) {
 /// - a function call request runs its receipt.
 ///
 /// The wallet pays for each call it accepts.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_wallet_accepts_valid_calls() {
     init_test_logger();
     let sponsor = create_account_id("sponsor");
@@ -454,8 +454,8 @@ fn test_wallet_accepts_valid_calls() {
 /// - a nonce from a later block height is refused.
 ///
 /// Submitted, none of these calls lands, and nothing moves.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_wallet_refuses_replays() {
     init_test_logger();
     let sponsor = create_account_id("sponsor");
@@ -504,8 +504,8 @@ fn test_wallet_refuses_replays() {
 /// The wallet refuses a call that its passkey didn't sign, or that is bound to another chain or
 /// another wallet, each for its own reason. Submitted, none of these calls lands. The same
 /// request, signed properly, is then accepted.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_wallet_refuses_bad_signatures_and_bindings() {
     init_test_logger();
     let sponsor = create_account_id("sponsor");
@@ -631,8 +631,8 @@ fn test_wallet_refuses_bad_signatures_and_bindings() {
 /// which restores its initial state. A request P that the old wallet ran is, after re-creation:
 /// - accepted as the new wallet's first call, which sets the floor and runs nothing;
 /// - then refused by the floor while it is still unexpired.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_wallet_floor_survives_recreation() {
     init_test_logger();
     let sponsor = create_account_id("sponsor");
@@ -700,8 +700,8 @@ fn test_wallet_floor_survives_recreation() {
 /// reads, parses and hashes them, and copies them into a receipt. The run stays within the burnt
 /// gas budget, and the runtime's cap on recorded storage, or it would be refused. One byte more is
 /// refused by RPC.
+#[ignore_spice("TODO(spice-test, spice-ecc)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore = "TODO(spice-test, spice-ecc)")]
 fn test_wallet_accepts_the_largest_call() {
     init_test_logger();
     let sponsor = create_account_id("sponsor");
