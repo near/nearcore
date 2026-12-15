@@ -37,9 +37,8 @@ fn test_ecc_is_exempt_from_validity_period() {
     assert_eq!(validity, vec![true, false]);
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn build_chain() {
     init_test_logger();
     let clock = FakeClock::new(Utc::from_unix_timestamp(1601510400).unwrap()); // 2020-10-01 00:00:00
@@ -307,9 +306,8 @@ fn block_chunk_headers_iter() {
 /// Check that if block is processed while optimistic block is in processing,
 /// it is marked as pending and can be processed later.
 #[cfg(feature = "test_features")]
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_pending_block() {
     init_test_logger();
     let clock = Clock::real();
@@ -383,9 +381,8 @@ fn test_pending_block() {
 /// don't know which one gets finalized. To simplify optimistic logic, we
 /// skip pending pool and process block right away.
 #[cfg(feature = "test_features")]
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_pending_block_same_height() {
     use near_crypto::{KeyType, Signature};
 
@@ -450,8 +447,7 @@ fn test_pending_block_same_height() {
     assert_eq!(chain.head().unwrap().height, 2);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn process_block_fails_with_invalid_prev_last_certified_block_epoch_id() {
     init_test_logger();
     let (mut chain, _, _, signer) = setup(Clock::real());

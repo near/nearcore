@@ -58,8 +58,7 @@ fn served_parts(outcome: Result<ServeOutcome, ServeError>) -> usize {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_producer_serves_the_requested_parts_of_its_stored_proof_under_the_pushed_commitment() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -85,8 +84,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_proof_under_the_pushed_co
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn data_over_its_kinds_cap_is_neither_pushed_nor_served() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -105,8 +103,7 @@ fn data_over_its_kinds_cap_is_neither_pushed_nor_served() {
     assert_matches!(served, Err(ServeError::DataTooLarge(_)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_push_carries_only_the_pushing_producers_own_part() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -119,8 +116,7 @@ fn a_push_carries_only_the_pushing_producers_own_part() {
     assert_eq!(pushed.part, parts[2]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_push_never_goes_to_a_producer() {
     // For this test we need a node that is a chunk producer of both shard 0 (so it produces the
     // proof) and shard 1 (so it is a recipient), because we want to test that a push skips it.
@@ -144,8 +140,7 @@ fn a_push_never_goes_to_a_producer() {
     assert!(!pushed.recipients.contains(&me));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_proof_below_the_final_execution_head_is_still_served() {
     let (chain, blocks) = chain_with_blocks(2);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -160,8 +155,7 @@ fn a_proof_below_the_final_execution_head_is_still_served() {
     assert_matches!(served, ServeOutcome::Served { .. });
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_request_to_a_node_that_is_not_a_producer_is_refused() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -177,8 +171,7 @@ fn a_request_to_a_node_that_is_not_a_producer_is_refused() {
     assert_matches!(served, Err(ServeError::Requester(RequesterFault::NotAProducer)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_proof_not_in_the_store_serves_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -191,8 +184,7 @@ fn a_proof_not_in_the_store_serves_nothing() {
     assert_matches!(served, ServeOutcome::NotStored);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_ordinal_outside_the_producer_set_is_refused() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -208,8 +200,7 @@ fn an_ordinal_outside_the_producer_set_is_refused() {
     assert_matches!(served, Err(ServeError::Requester(RequesterFault::OrdinalOutsideProducerSet)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_shard_outside_the_layout_is_refused() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut server = test_server(&chain);
@@ -230,8 +221,7 @@ fn a_shard_outside_the_layout_is_refused() {
     assert_matches!(unknown_to, Err(ServeError::Requester(RequesterFault::UnknownShard)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_witness_shard_outside_the_layout_is_refused() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut server = test_server(&chain);
@@ -245,8 +235,7 @@ fn a_witness_shard_outside_the_layout_is_refused() {
     assert_matches!(served, Err(ServeError::Requester(RequesterFault::UnknownShard)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_commitment() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = witness_id(&blocks[0], 0);
@@ -272,8 +261,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_witness_push_goes_to_the_chunks_validators_that_do_not_produce_it() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = witness_id(&blocks[0], 0);
@@ -296,8 +284,7 @@ fn a_witness_push_goes_to_the_chunks_validators_that_do_not_produce_it() {
     assert_eq!(pushed.recipients, expected);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_witness_not_in_the_store_serves_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut server = test_server(&chain);
@@ -313,8 +300,7 @@ fn a_witness_not_in_the_store_serves_nothing() {
     assert_matches!(served, ServeOutcome::NotStored);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_collects_it() {
     let genesis = TestGenesisBuilder::new()
         .shard_layout(ShardLayout::multi_shard(2, 0))
@@ -399,8 +385,7 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
     assert_matches!(served, Ok(ServeOutcome::NotStored) | Err(ServeError::Chain(_)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_validators_first_two_full_answers_are_charged_and_later_ones_are_served_uncharged() {
     let (chain, blocks) = chain_with_blocks(1);
     let height = blocks[0].header().height();
@@ -419,8 +404,7 @@ fn a_validators_first_two_full_answers_are_charged_and_later_ones_are_served_unc
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_record_is_dropped_once_its_block_is_certified() {
     let (mut chain, blocks) = chain_with_blocks(1);
     let old = &blocks[0];
@@ -444,8 +428,7 @@ fn a_record_is_dropped_once_its_block_is_certified() {
     assert!(server.served_bytes().served(block.header().height(), &new_id, &validator()).is_some());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_request_that_would_cross_the_cap_is_served_and_charges_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let height = blocks[0].header().height();
@@ -463,8 +446,7 @@ fn a_request_that_would_cross_the_cap_is_served_and_charges_nothing() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_faulty_request_over_a_full_cap_is_still_a_fault() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut server = test_server(&chain);
@@ -487,8 +469,7 @@ fn a_faulty_request_over_a_full_cap_is_still_a_fault() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn unverified_requests_are_served_and_leave_no_record() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut server = test_server(&chain);
@@ -501,8 +482,7 @@ fn unverified_requests_are_served_and_leave_no_record() {
     assert_eq!(server.served_bytes().len(), 0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_request_over_the_cap_is_counted_even_when_the_item_is_no_longer_stored() {
     let (chain, blocks) = chain_with_blocks(1);
     let height = blocks[0].header().height();

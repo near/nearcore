@@ -252,7 +252,7 @@ impl RpcHandlerActor {
                 }
             };
             let constraints = if spice_certified_header.is_some() {
-                // TODO(spice): hold ECCs to these constraints as well, once the producer packs
+                // TODO(spice-ecc): hold ECCs to these constraints as well, once the producer packs
                 // them under Spice
                 match tx.as_signed() {
                     Some(signed_tx) if self.config.spice_pending_transaction_queue_enabled => {

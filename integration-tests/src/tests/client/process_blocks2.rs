@@ -62,9 +62,8 @@ fn test_not_process_height_twice() {
 /// Runs for the case when we are processing optimistic block, so the full
 /// block can't be put in processing.
 #[cfg(feature = "test_features")]
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_not_process_same_block_twice() {
     use assert_matches::assert_matches;
 
@@ -218,12 +217,6 @@ impl BadCongestionInfoMode {
 }
 
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(mode: BadCongestionInfoMode) {
-    // Congestion info isn't part of chunks with spice so it doesn't make sense to test when
-    // congestion info is bad in chunks.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        return;
-    }
-
     let accounts = TestEnvBuilder::make_accounts(1);
     let genesis = Genesis::test_sharded_new_version(accounts, 1, 4);
     let mut env = TestEnv::builder_from_genesis(&genesis).build();
@@ -284,6 +277,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(mode: BadConges
     }
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_receipt_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -291,6 +287,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_receipt_bytes() {
     );
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_delayed_receipts_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -298,6 +297,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_delayed_rece
     );
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_buffered_receipts_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -305,6 +307,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_buffered_rec
     );
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_allowed_shard() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -312,6 +317,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_allowed_shar
     );
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_none() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(BadCongestionInfoMode::None);

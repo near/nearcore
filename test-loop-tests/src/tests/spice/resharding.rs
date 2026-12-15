@@ -27,8 +27,7 @@ use std::sync::Arc;
 /// to compute num_shards. With resharding and certification lag, this caused a
 /// panic when the shard count changed between the certified block's epoch and
 /// the current block's epoch.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_certified_results_across_resharding() {
     init_test_logger();
 
@@ -99,8 +98,7 @@ fn test_spice_certified_results_across_resharding() {
 /// A receipt proof from the last block before a resharding names its destination in that
 /// block's shard layout: its producer serves a request naming the split shard and refuses one
 /// naming a shard it splits into.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_receipt_proof_request_names_destination_in_the_source_blocks_layout() {
     init_test_logger();
 

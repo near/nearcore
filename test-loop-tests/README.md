@@ -19,11 +19,22 @@ The crate builds only with `--features test_features` (see `src/lib.rs`). Use
 test hooks such as adversarial messages and `test_only_*` methods directly. Do
 not gate code in this crate with `#[cfg(feature = "test_features")]`.
 
-A test that does not run under SPICE is ignored with
-`#[cfg_attr(feature = "protocol_feature_spice", ignore)]` and a comment above it:
-`// TODO(spice-test): <what is missing>` if it should run once SPICE supports it, or
-`// spice-ignore-ok: <reason>` if SPICE does not apply to it. `git grep spice-ignore-ok`
-lists the intended ones.
+A test that does not run under SPICE has `#[ignore_spice("<reason>")]` above `#[test]`.
+The reason starts with a label:
+
+- `TODO(spice-test)` if it should run once SPICE supports it. Add `: <what is missing>`
+  when known, for example `#[ignore_spice("TODO(spice-test): <what is missing>")]`.
+- `intentional: <reason>` if SPICE does not apply to it. A test that pins a protocol version
+  before SPICE uses `#[ignore_spice("intentional: pins pre-spice version")]`.
+
+The macro rejects any other reason. `cargo test` prints the reason, and
+`git grep '"intentional: '` lists the intended ones.
+
+Do not return early from a test on the SPICE feature instead: it would pass without running.
+A SPICE-only test uses `#[spice_only_test]` in place of `#[test]`. A test helper that should
+do nothing in one of the two builds needs `// spice-return-ok: <reason>` right above its
+`if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION)`. `scripts/check_spice_ignores.py`
+checks these rules in CI.
 
 Here's a step-by-step guide on how to create a test.
 

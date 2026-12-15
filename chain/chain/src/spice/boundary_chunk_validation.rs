@@ -667,8 +667,7 @@ mod tests {
     /// anchor's height and prev hash, the anchor's prev block's gas price, and the
     /// anchor's real missed-chunk counts (the other shard's chunk is missing in
     /// the anchor).
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_boundary_witness_uses_pre_spice_anchor_context() {
         let boundary_chain = setup_boundary_chain();
         let output = boundary_chain.run_pre_validation(&boundary_chain.witness()).unwrap();
@@ -727,8 +726,7 @@ mod tests {
 
     /// The last pre-spice block is attested by a boundary witness only: a regular
     /// witness keyed to it must be rejected.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_regular_witness_rejected_for_last_pre_spice_block() {
         let boundary_chain = setup_boundary_chain();
         let block = &boundary_chain.boundary_block;
@@ -758,8 +756,7 @@ mod tests {
 
     /// A boundary witness attests the last pre-spice block only: one keyed to an
     /// earlier pre-spice block, whose chunk never certifies, must be rejected.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_boundary_witness_rejected_for_earlier_pre_spice_block() {
         let boundary_chain = setup_boundary_chain();
         let mut witness = boundary_chain.witness();
@@ -772,8 +769,7 @@ mod tests {
 
     /// The proof set must cover every chunk included within the consumed range:
     /// dropping the mid-range contribution is rejected.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_boundary_witness_rejected_without_mid_range_source_proof() {
         let boundary_chain = setup_boundary_chain();
         let mut witness = boundary_chain.witness();
@@ -787,8 +783,7 @@ mod tests {
 
     /// The boundary block's chunk is missing, so the witness must carry its
     /// old-chunk transition: one without any is rejected before the main apply.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_boundary_witness_rejected_without_implicit_transitions() {
         let boundary_chain = setup_boundary_chain();
         let mut witness = boundary_chain.witness();
@@ -801,8 +796,7 @@ mod tests {
     }
 
     /// An implicit transition must be keyed to the block it replays.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_boundary_witness_rejected_for_implicit_transition_at_wrong_block() {
         let boundary_chain = setup_boundary_chain();
         let witness = boundary_chain.witness_with_implicit_transition(
@@ -817,8 +811,7 @@ mod tests {
     }
 
     /// A claimed post state root other than the replay's must be rejected.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_boundary_witness_rejected_for_wrong_implicit_post_state_root() {
         let boundary_chain = setup_boundary_chain();
         let witness = boundary_chain.witness_with_implicit_transition(
@@ -839,8 +832,7 @@ mod tests {
 
     /// A replay moves only the state root forward: every other field is carried
     /// over from the main transition's chunk extra.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_boundary_witness_implicit_transition_carries_main_chunk_extra() {
         let boundary_chain = setup_boundary_chain();
         let boundary_block_hash = *boundary_chain.boundary_block.hash();
@@ -861,8 +853,7 @@ mod tests {
 
     /// The witness a chunk producer assembles from its own pre-spice apply must be
     /// the one the validator accepts.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_producer_boundary_witness_round_trips_through_validation() {
         let mut boundary_chain = setup_boundary_chain();
 
@@ -895,8 +886,7 @@ mod tests {
 
     /// A producer whose source receipt proofs do not reproduce the receipts its recorded
     /// transition applied must fail rather than build a witness validators would reject.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_producer_boundary_witness_rejects_inconsistent_receipts_hash() {
         let mut boundary_chain = setup_boundary_chain();
         boundary_chain.record_pre_spice_chunk_and_receipts();
@@ -918,8 +908,7 @@ mod tests {
         let err = boundary_chain.producer_witness().unwrap_err();
         assert!(err.to_string().contains("source receipt proofs hash to"), "{err}");
     }
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_undelivered_receipts_across_several_carrying_chunks() {
         init_test_logger();
         let mut chain = setup_pre_spice_chain(2);
@@ -1030,8 +1019,7 @@ mod tests {
     }
 
     /// A carrier targets exactly the shards whose last pre-spice chunk precedes it.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_carrier_targets_exclude_shards_with_chunk_at_or_after_carrier() {
         init_test_logger();
         let mut chain = setup_pre_spice_chain(3);
@@ -1083,8 +1071,7 @@ mod tests {
         assert_eq!(targets_by_carrier_prev_block, expected_targets_by_carrier_prev_block);
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_boundary_witness_rejected_without_undelivered_receipt_proof() {
         let boundary_chain = setup_boundary_chain();
         let mut witness = boundary_chain.witness();
@@ -1096,8 +1083,7 @@ mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_boundary_witness_rejected_for_tampered_undelivered_receipt_proof() {
         let boundary_chain = setup_boundary_chain();
         let mut witness = boundary_chain.witness();

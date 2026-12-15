@@ -27,10 +27,10 @@ fn make_env() -> TestLoopEnv {
         .build()
 }
 
+#[ignore_spice(
+    "intentional: spice distributes witnesses via its own data-distribution path, not the V2 partial-witness path this test drives."
+)]
 #[test]
-// spice-ignore-ok: spice distributes witnesses via its own data-distribution path, not the V2
-// partial-witness path this test drives.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_v2_witness_immediate_resolution() {
     init_test_logger();
     let mut env = make_env();

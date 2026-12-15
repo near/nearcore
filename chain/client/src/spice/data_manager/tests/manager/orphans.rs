@@ -4,8 +4,7 @@ use crate::spice::data_manager::orphans::{
 };
 use near_store::FINAL_HEAD_KEY;
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_an_unprocessed_block_are_parked_and_decoded_at_its_trigger_once() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain).manager;
@@ -23,8 +22,7 @@ fn parts_for_an_unprocessed_block_are_parked_and_decoded_at_its_trigger_once() {
     assert_eq!(manager.on_block_processed(blocks[1].hash(), now).handed_over.decoded, vec![]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_replayed_message_for_an_unprocessed_block_is_collecting_and_decodes_once_at_its_trigger() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain).manager;
@@ -42,8 +40,7 @@ fn a_replayed_message_for_an_unprocessed_block_is_collecting_and_decodes_once_at
     assert_eq!(decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_parked_by_several_producers_are_decoded_together_at_the_trigger() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain).manager;
@@ -60,8 +57,7 @@ fn parts_parked_by_several_producers_are_decoded_together_at_the_trigger() {
     assert_eq!(decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_parked_message_with_a_bad_merkle_proof_is_dropped_at_the_trigger_and_the_rest_decode() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain).manager;
@@ -83,8 +79,7 @@ fn a_parked_message_with_a_bad_merkle_proof_is_dropped_at_the_trigger_and_the_re
     assert_eq!(decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_an_unknown_block_are_decoded_once_it_is_processed() {
     let (mut chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain).manager;
@@ -110,8 +105,7 @@ fn parts_for_an_unknown_block_are_decoded_once_it_is_processed() {
 /// Parts for an unknown block are parked by the producers of the header head's epochs, and
 /// handed over at the trigger only from the producers of their block's epoch. The other senders
 /// are at fault.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parked_parts_from_a_sender_not_producing_the_item_in_its_blocks_epoch_are_its_fault_at_hand_over()
  {
     let (mut chain, blocks) = chain_with_blocks(1);
@@ -147,8 +141,7 @@ fn parked_parts_from_a_sender_not_producing_the_item_in_its_blocks_epoch_are_its
     assert_matches!(result, Ok(PartsOutcome::Decoded(_)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_a_block_whose_epoch_data_is_not_stored_are_rejected() {
     let (chain, _) = chain_with_blocks(1);
     let manager = TestManager::new(&chain).manager;
@@ -166,8 +159,7 @@ fn parts_for_a_block_whose_epoch_data_is_not_stored_are_rejected() {
     assert_matches!(result, Err(WireError::Rejected(Rejected::UnknownEpoch)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_parked_receipt_proof_into_an_unknown_shard_is_not_wanted_when_its_block_is_processed() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain).manager;
@@ -184,8 +176,7 @@ fn a_parked_receipt_proof_into_an_unknown_shard_is_not_wanted_when_its_block_is_
     assert_matches!(result, Ok(PartsOutcome::NotWanted));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_parked_for_a_block_are_decoded_at_its_trigger_after_a_higher_block_was_processed() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain).manager;
@@ -203,8 +194,7 @@ fn parts_parked_for_a_block_are_decoded_at_its_trigger_after_a_higher_block_was_
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_an_untracked_item_of_a_processed_block_are_not_wanted() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -224,8 +214,7 @@ fn parts_for_an_untracked_item_of_a_processed_block_are_not_wanted() {
 
 /// A producer's charge covers only parts that may still be used: the trigger that finds no use
 /// for what it parked frees it, so its next push parks at once rather than after the age limit.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_producer_whose_parked_parts_are_swept_can_park_its_next_push() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -256,8 +245,7 @@ fn a_producer_whose_parked_parts_are_swept_can_park_its_next_push() {
     assert_matches!(push_next(&mut manager), Ok(PartsOutcome::Collecting));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_a_stored_block_not_processed_yet_are_parked_after_a_higher_block_is_tracked() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
@@ -273,8 +261,7 @@ fn parts_for_a_stored_block_not_processed_yet_are_parked_after_a_higher_block_is
     assert_eq!(decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_an_untracked_item_of_a_processed_block_at_the_final_execution_head_are_refused_before_the_sender_is_checked()
  {
     let (chain, blocks) = chain_with_blocks(3);
@@ -297,8 +284,7 @@ fn parts_for_an_untracked_item_of_a_processed_block_at_the_final_execution_head_
 }
 
 /// No block below the final execution head is processed again, so parked parts would never be released.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_an_untracked_item_of_a_stored_block_below_the_final_execution_head_are_not_wanted() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
@@ -313,8 +299,7 @@ fn parts_for_an_untracked_item_of_a_stored_block_below_the_final_execution_head_
 }
 
 /// The final head can pass a block whose trigger is still queued.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_a_canonical_block_at_or_below_the_final_head_not_processed_yet_are_decoded_at_its_trigger()
  {
     let (chain, blocks) = chain_with_blocks(3);
@@ -332,8 +317,7 @@ fn parts_for_a_canonical_block_at_or_below_the_final_head_not_processed_yet_are_
     assert_eq!(output.handed_over.decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_a_fork_block_at_or_below_the_final_head_are_not_wanted() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -352,8 +336,7 @@ fn parts_for_a_fork_block_at_or_below_the_final_head_are_not_wanted() {
 
 /// Parts for a fork block above the final head wait for its trigger, even when a block at its
 /// height was processed.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_a_fork_block_not_processed_yet_are_decoded_at_its_trigger() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -371,8 +354,7 @@ fn parts_for_a_fork_block_not_processed_yet_are_decoded_at_its_trigger() {
     assert_eq!(output.handed_over.decoded, vec![decoded_data(&fork_id, receipt_data(0, 1))]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn sender_over_its_cap_gets_not_wanted_and_its_earlier_parts_still_decode_at_trigger() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -406,8 +388,7 @@ fn sender_over_its_cap_gets_not_wanted_and_its_earlier_parts_still_decode_at_tri
 }
 
 /// The final head can pass a block whose trigger is still queued.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_are_dropped_once_final_head_advances_by_age_limit_past_where_they_were_parked() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
@@ -431,8 +412,7 @@ fn parts_are_dropped_once_final_head_advances_by_age_limit_past_where_they_were_
     assert_eq!(output.handed_over.decoded, vec![]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_reaching_age_limit_on_their_own_blocks_trigger_are_decoded() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -454,8 +434,7 @@ fn parts_reaching_age_limit_on_their_own_blocks_trigger_are_decoded() {
     assert_eq!(output.handed_over.decoded, vec![decoded_data(&id, receipt_data(0, 1))]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_unknown_block_are_not_wanted_while_final_head_is_unreadable() {
     let (chain, _) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
@@ -471,8 +450,7 @@ fn parts_for_unknown_block_are_not_wanted_while_final_head_is_unreadable() {
     assert_matches!(result, Ok(PartsOutcome::NotWanted));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_a_block_with_a_known_header_from_a_producer_only_of_the_header_heads_epoch_are_its_fault()
  {
     let (chain, blocks) = chain_with_blocks(1);
@@ -487,8 +465,7 @@ fn parts_for_a_block_with_a_known_header_from_a_producer_only_of_the_header_head
     assert_matches!(result, Err(SenderFault::NotAProducer));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn parts_for_an_unknown_block_from_a_producer_only_of_the_header_heads_next_epoch_are_parked() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain).manager;
@@ -516,8 +493,7 @@ fn parts_for_an_unknown_block_from_a_producer_only_of_the_header_heads_next_epoc
     assert_matches!(result, Ok(PartsOutcome::Collecting));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_sender_not_producing_the_item_cannot_park_parts_for_an_unknown_block() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain).manager;
