@@ -124,7 +124,7 @@ impl ExternalCallCache {
         match self.is_final_in_window(cached) {
             Ok(is_final_in_window) => is_final_in_window && self.is_canonical(cached),
             Err(error) => {
-                tracing::debug!(target: "runtime", ?error, "repeat check failed");
+                tracing::error!(target: "runtime", ?error, "repeat check failed");
                 false
             }
         }
