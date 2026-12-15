@@ -16,18 +16,15 @@ version 89).
 
 NEAR supports a third transaction-signature scheme - FIPS 204 **ML-DSA-65** -
 alongside the existing `ed25519` and `secp256k1` schemes. Existing schemes are
-NOT deprecated. ML-DSA-65 has been accepted in transactions and as access keys
-since protocol version 85.
+NOT deprecated. ML-DSA-65 is accepted in transactions and as access keys.
 
 Contracts can also verify ML-DSA-65 signatures on-chain through the
-`ml_dsa_verify` host function (§6), which is gated separately from the
-transaction-signature work. It is available from protocol version 87
-(nearcore 2.14.0).
+`ml_dsa_verify` host function (§6).
 
 Scope of the integration: transaction signing, access keys, and the
 `ml_dsa_verify` host function. Validator keys and block/chunk signatures remain
 unchanged and are out of scope. NEAR-style and ETH-style implicit accounts are
-also unchanged. `0u` universal accounts (protocol version 88, see
+also unchanged. `0u` universal accounts (see
 [#16096](https://github.com/near/nearcore/issues/16096)) can be created with
 ML-DSA-65 full-access keys already installed (§3).
 
@@ -105,7 +102,7 @@ SHA3-256 was chosen because a 256-bit digest is secure enough for the
 access-key lookup. A short digest also lets a key be named without its full
 1952-byte pubkey.
 
-`0u` universal accounts (protocol version 88) use the short digest to name
+`0u` universal accounts use the short digest to name
 keys. A `0u` account is created from a state init (`UniversalStateInit`): the
 account's initial contract code, storage and full-access keys. The state init
 lists those keys as `PublicKeyHandle` values, so an ML-DSA-65 key is installed
@@ -147,8 +144,8 @@ called from `core/primitives/src/fees.rs` (transaction path) and
 `runtime/near-vm-runner/src/logic/host.rs` (host-function path). Two kinds of
 fee depend on the key length. One is the send (transmission) fee of
 `TransferToGasKey` and `WithdrawFromGasKey`. The other is the exec (storage)
-fee of those two actions and of adding a gas key. In nearcore 2.15, two cases
-use the wrong length:
+fee of those two actions and of adding a gas key. Two cases currently use the
+wrong length:
 
 - In the transaction path, the `TransferToGasKey` and `WithdrawFromGasKey`
   send fee uses `trie_id_len()` (33 bytes, the on-trie length) instead of
@@ -200,8 +197,8 @@ sets up patterns that show as small variance on verify).
 - Compute for a `Delegate` action's inner signature. Compute is counted
   against each shard's per-chunk compute limit, separately from gas. The inner
   signature is verified in `apply_delegate_action`, on the shard of the outer
-  transaction's receiver, which is the delegate action's sender. In nearcore
-  2.15, its verification compute is counted on the shard of the outer
+  transaction's receiver, which is the delegate action's sender. Currently, its
+  verification compute is counted on the shard of the outer
   transaction's signer (the relayer), when the transaction is converted to a
   receipt. The verification gas is burnt at that conversion. A nightly-only
   protocol feature, `FixMlDsaCostCharging` (protocol version 157), counts the
@@ -238,7 +235,10 @@ Gas:
 - **Validator / staking keys** remain ed25519-only. `is_valid_staking_key`
   (`core/crypto/src/key_conversion.rs`) returns false for any ML-DSA-65
   variant.
-- **Implicit accounts** (NEAR-style and ETH-style) are unchanged.
+- **Implicit accounts**: NEAR-style and ETH-style implicit accounts are unchanged,
+  because their ids come from an ed25519 or secp256k1 key. The post-quantum
+  implicit account is the `0u` universal account, whose id comes from a state
+  init that can hold ML-DSA-65 keys (§3).
 - **ETH wallet contract** (`integration-tests/src/tests/features/wallet_contract.rs`)
   marks ML-DSA-65 unreachable in the AddKey selector path - wallet contracts
   are explicitly ed25519/secp256k1.
@@ -250,11 +250,10 @@ Gas:
    accepted an ML-DSA-65 transaction or AddKey, the tag-2 → full-pubkey and
    tag-3 → hash decodings are part of the chain's history.
 
-2. **`PublicKey::trie_id_len()` is a new contract** that all
-   storage-cost code must respect. Callers that still use `len()` for
-   trie-storage costing will misprice ML-DSA-65 keys by ~1900 bytes. See §4
-   for the two gas-key fee paths that use the wrong key length in nearcore
-   2.15.
+2. **`PublicKey::trie_id_len()` is a new contract** that all storage-cost code
+   must respect. Callers that use `len()` for trie-storage costing misprice
+   ML-DSA-65 keys by ~1900 bytes. Two gas-key fees currently use the wrong
+   length; see §4.
 
 3. **Variable-time verify**: bounded but real. Gas pricing must cover the
    worst-case observed verify, not the average - this applies to both
@@ -263,20 +262,28 @@ Gas:
 4. **`Bs58` helper allocates on the heap.** ML-DSA-65 pubkeys and signatures
    are too large for a fixed 96-byte stack buffer.
 
+5. **`view_access_key_list` returns hashes, not pubkeys**, for ML-DSA-65
+   entries (§3).
+
 ## Transaction size
 
 `SignedTransaction::get_size()` counts only the inner `Transaction` body.
 `SignedTransaction::wire_size()` returns the full borsh length, signature
 included, and `size_for_limits()` uses it for the `max_transaction_size` and
-`combined_transactions_size_limit` checks. The mempool also counts
-`wire_size()`. No gas is charged for the extra size of an ML-DSA-65 signature,
-for example a per-byte surcharge at conversion time. `AddKey` and `DeleteKey`
+`combined_transactions_size_limit` checks. `combined_transactions_size_limit`
+bounds the transaction bytes in the `ChunkStateWitness`. The mempool also
+counts `wire_size()`.
+
+Pricing the extra size, for example a per-byte gas charge at conversion time
+like the verification cost, is deferred. Counting `wire_size()` in the limits
+already keeps the witness size correct without it. `AddKey` and `DeleteKey`
 also have no per-byte charge for the ~1952-byte pubkey they carry.
 
 Action receipts carry the signer's full key in `signer_public_key`, or in
-`AuthorizationContext::AccessKey` for `ActionReceiptV3`. For an ML-DSA-65 signer, the `signer_account_pk` host function
-returns the 1953-byte borsh-encoded key, and the contract pays the
-register-write cost for all 1953 bytes.
+`AuthorizationContext::AccessKey` for `ActionReceiptV3`. For an ML-DSA-65
+signer, the `signer_account_pk` host function returns the 1953-byte
+borsh-encoded key, and the contract pays the register-write cost for all 1953
+bytes.
 
 ## Known gaps
 
