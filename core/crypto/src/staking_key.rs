@@ -177,7 +177,8 @@ impl schemars::JsonSchema for StakingKey {
     }
 }
 
-#[cfg(test)]
+// `SecretKey::from_seed` needs the `rand` feature.
+#[cfg(all(test, feature = "rand"))]
 mod tests {
     use super::*;
     use crate::{KeyType, SecretKey};
