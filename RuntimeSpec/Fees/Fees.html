@@ -150,7 +150,7 @@ This cost consists of extra attached gas, attached deposits and the transaction 
 <li>A fee for creation of the receipt</li>
 <li>A fee for every action</li>
 </ul>
-<p>Every <a href="/GenesisConfig/RuntimeFeeConfig/Fee.html">Fee</a> consists of 3 values measured in gas:</p>
+<p>Every <a href="../../GenesisConfig/RuntimeFeeConfig/Fee.html">Fee</a> consists of 3 values measured in gas:</p>
 <ul>
 <li><code>send_sir</code> and <code>send_not_sir</code> - the gas burned when the action is being created to be sent to a receiver.
 <ul>
@@ -163,18 +163,18 @@ This cost consists of extra attached gas, attached deposits and the transaction 
 <h2 id="receipt-creation-cost"><a class="header" href="#receipt-creation-cost">Receipt creation cost</a></h2>
 <p>Fees are charged for 2 types of receipts:</p>
 <ul>
-<li>Action receipts <a href="/RuntimeSpec/Receipts.html#actionreceipt">ActionReceipt</a></li>
-<li>Data receipts <a href="/RuntimeSpec/Receipts.html#datareceipt">DataReceipt</a></li>
+<li>Action receipts <a href="../Receipts.html#actionreceipt">ActionReceipt</a></li>
+<li>Data receipts <a href="../Receipts.html#datareceipt">DataReceipt</a></li>
 </ul>
-<p>A transaction is converted into an <a href="/RuntimeSpec/Receipts.html#actionreceipt">ActionReceipt</a>.
+<p>A transaction is converted into an <a href="../Receipts.html#actionreceipt">ActionReceipt</a>.
 Data receipts are used for data dependencies and will be discussed separately.</p>
-<p>The <code>Fee</code> for an action receipt creation is described in the config <a href="/GenesisConfig/RuntimeFeeConfig.html#action_receipt_creation_config"><code>action_receipt_creation_config</code></a>.</p>
+<p>The <code>Fee</code> for an action receipt creation is described in the config <a href="../../GenesisConfig/RuntimeFeeConfig.html#action_receipt_creation_config"><code>action_receipt_creation_config</code></a>.</p>
 <p>Example: when a signed transaction is being converted into a receipt, the gas for <code>action_receipt_creation_config.send</code> is being burned immediately,
 while the gas for <code>action_receipt_creation_config.execution</code> is only charged, but not burned. It'll be burned when
 the newly created receipt is executed on the receiver's account.</p>
 <h2 id="fees-for-actions"><a class="header" href="#fees-for-actions">Fees for actions</a></h2>
-<p>Every <a href="/RuntimeSpec/Actions"><code>Action</code></a> has a corresponding Fee(s).
-The fees of most actions are described in the config <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html"><code>action_creation_config</code></a>.
+<p>Every <a href="../Actions.html"><code>Action</code></a> has a corresponding Fee(s).
+The fees of most actions are described in the config <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html"><code>action_creation_config</code></a>.
 The fees of the global contract, state init and gas key actions are not part of that config.
 This page names those fees by their runtime parameter names, such as <code>action_gas_key_transfer</code>.
 Similar to a receipt creation costs, the <code>send</code> gas is burned when an action is added to a receipt to be sent, and the <code>execution</code> gas is only charged, but not burned.</p>
@@ -182,68 +182,68 @@ Similar to a receipt creation costs, the <code>send</code> gas is burned when an
 <p>Here is the list of actions and their corresponding fees:</p>
 <ul>
 <li>
-<p><a href="/RuntimeSpec/Actions.html#createaccountaction">CreateAccount</a> uses</p>
+<p><a href="../Actions.html#createaccountaction">CreateAccount</a> uses</p>
 <ul>
-<li>the base fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#create_account_cost"><code>create_account_cost</code></a></li>
+<li>the base fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#create_account_cost"><code>create_account_cost</code></a></li>
 </ul>
 </li>
 <li>
-<p><a href="/RuntimeSpec/Actions.html#deploycontractaction">DeployContract</a> uses the sum of the following fees:</p>
+<p><a href="../Actions.html#deploycontractaction">DeployContract</a> uses the sum of the following fees:</p>
 <ul>
-<li>the base fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#deploy_contract_cost"><code>deploy_contract_cost</code></a></li>
-<li>the fee per byte of the contract code to be deployed with the fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#deploy_contract_cost_per_byte"><code>deploy_contract_cost_per_byte</code></a>
+<li>the base fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#deploy_contract_cost"><code>deploy_contract_cost</code></a></li>
+<li>the fee per byte of the contract code to be deployed with the fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#deploy_contract_cost_per_byte"><code>deploy_contract_cost_per_byte</code></a>
 To compute the number of bytes for a deploy contract action <code>deploy_contract_action</code> use <code>deploy_contract_action.code.len()</code></li>
 </ul>
 </li>
 <li>
-<p><a href="/RuntimeSpec/Actions.html#functioncallaction">FunctionCall</a> uses the sum of the following fees:</p>
+<p><a href="../Actions.html#functioncallaction">FunctionCall</a> uses the sum of the following fees:</p>
 <ul>
-<li>the base fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#function_call_cost"><code>function_call_cost</code></a></li>
-<li>the fee per byte of method name string and per byte of arguments with the fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#function_call_cost_per_byte"><code>function_call_cost_per_byte</code></a>.
+<li>the base fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#function_call_cost"><code>function_call_cost</code></a></li>
+<li>the fee per byte of method name string and per byte of arguments with the fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#function_call_cost_per_byte"><code>function_call_cost_per_byte</code></a>.
 To compute the number of bytes for a function call action <code>function_call_action</code> use <code>function_call_action.method_name.as_bytes().len() + function_call_action.args.len()</code></li>
 </ul>
 </li>
 <li>
-<p><a href="/RuntimeSpec/Actions.html#transferaction">Transfer</a> uses one of the following fees:</p>
+<p><a href="../Actions.html#transferaction">Transfer</a> uses one of the following fees:</p>
 <ul>
-<li>if the <code>receiver_id</code> is a <a href="/DataStructures/Account.html#near-implicit-account-id">NEAR-implicit account ID</a>, then a sum of base fees is used:
+<li>if the <code>receiver_id</code> is a <a href="../../DataStructures/Account.html#near-implicit-account-id">NEAR-implicit account ID</a>, then a sum of base fees is used:
 <ul>
-<li>the create account base fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#create_account_cost"><code>create_account_cost</code></a></li>
-<li>the transfer base fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#transfer_cost"><code>transfer_cost</code></a></li>
-<li>the add full access key base fee <a href="/GenesisConfig/RuntimeFeeConfig/AccessKeyCreationConfig.html#full_access_cost"><code>add_key_cost.full_access_cost</code></a></li>
+<li>the create account base fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#create_account_cost"><code>create_account_cost</code></a></li>
+<li>the transfer base fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#transfer_cost"><code>transfer_cost</code></a></li>
+<li>the add full access key base fee <a href="../../GenesisConfig/RuntimeFeeConfig/AccessKeyCreationConfig.html#full_access_cost"><code>add_key_cost.full_access_cost</code></a></li>
 </ul>
 </li>
-<li>if the <code>receiver_id</code> is an <a href="/DataStructures/Account.html#eth-implicit-account-id">ETH-implicit account ID</a>, a <a href="/DataStructures/Account.html#deterministic-account-id">deterministic account ID</a>, or from protocol version 88 (nearcore 2.14.0) a universal (<code>0u</code>) account ID, then a sum of base fees is used:
+<li>if the <code>receiver_id</code> is an <a href="../../DataStructures/Account.html#eth-implicit-account-id">ETH-implicit account ID</a>, a <a href="../../DataStructures/Account.html#deterministic-account-id">deterministic account ID</a>, or from protocol version 88 (nearcore 2.14.0) a universal (<code>0u</code>) account ID, then a sum of base fees is used:
 <ul>
-<li>the create account base fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#create_account_cost"><code>create_account_cost</code></a></li>
-<li>the transfer base fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#transfer_cost"><code>transfer_cost</code></a></li>
+<li>the create account base fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#create_account_cost"><code>create_account_cost</code></a></li>
+<li>the transfer base fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#transfer_cost"><code>transfer_cost</code></a></li>
 </ul>
 </li>
 <li>for any other <code>receiver_id</code>, only the base fee is used:
 <ul>
-<li>the transfer base fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#transfer_cost"><code>transfer_cost</code></a></li>
+<li>the transfer base fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#transfer_cost"><code>transfer_cost</code></a></li>
 </ul>
 </li>
 </ul>
 </li>
 <li>
-<p><a href="/RuntimeSpec/Actions.html#stakeaction">Stake</a> uses</p>
+<p><a href="../Actions.html#stakeaction">Stake</a> uses</p>
 <ul>
-<li>the base fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#stake_cost"><code>stake_cost</code></a></li>
+<li>the base fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#stake_cost"><code>stake_cost</code></a></li>
 </ul>
 </li>
 <li>
-<p><a href="/RuntimeSpec/Actions.html#addkeyaction">AddKey</a> uses one of the following fees:</p>
+<p><a href="../Actions.html#addkeyaction">AddKey</a> uses one of the following fees:</p>
 <ul>
-<li>if the access key is <a href="/DataStructures/AccessKey"><code>AccessKeyPermission::FullAccess</code></a> the base fee is used
+<li>if the access key is <a href="../../DataStructures/AccessKey.html"><code>AccessKeyPermission::FullAccess</code></a> the base fee is used
 <ul>
-<li>the add full access key base fee <a href="/GenesisConfig/RuntimeFeeConfig/AccessKeyCreationConfig.html#full_access_cost"><code>add_key_cost.full_access_cost</code></a></li>
+<li>the add full access key base fee <a href="../../GenesisConfig/RuntimeFeeConfig/AccessKeyCreationConfig.html#full_access_cost"><code>add_key_cost.full_access_cost</code></a></li>
 </ul>
 </li>
-<li>if the access key is <a href="/DataStructures/AccessKey.html#accesskeypermissionfunctioncall"><code>AccessKeyPermission::FunctionCall</code></a> the sum of the fees is used
+<li>if the access key is <a href="../../DataStructures/AccessKey.html#accesskeypermissionfunctioncall"><code>AccessKeyPermission::FunctionCall</code></a> the sum of the fees is used
 <ul>
-<li>the add function call permission access key base fee <a href="/GenesisConfig/RuntimeFeeConfig/AccessKeyCreationConfig.html#function_call_cost"><code>add_key_cost.function_call_cost</code></a></li>
-<li>the fee per byte of method names with extra byte for every method with the fee <a href="/GenesisConfig/RuntimeFeeConfig/AccessKeyCreationConfig.html#function_call_cost_per_byte"><code>add_key_cost.function_call_cost_per_byte</code></a>
+<li>the add function call permission access key base fee <a href="../../GenesisConfig/RuntimeFeeConfig/AccessKeyCreationConfig.html#function_call_cost"><code>add_key_cost.function_call_cost</code></a></li>
+<li>the fee per byte of method names with extra byte for every method with the fee <a href="../../GenesisConfig/RuntimeFeeConfig/AccessKeyCreationConfig.html#function_call_cost_per_byte"><code>add_key_cost.function_call_cost_per_byte</code></a>
 To compute the number of bytes for <code>function_call_permission</code> use <code>function_call_permission.method_names.iter().map(|name| name.as_bytes().len() as u64 + 1).sum::&lt;u64&gt;()</code></li>
 </ul>
 </li>
@@ -260,17 +260,17 @@ The <code>2</code> counts the column byte and the separator byte of the trie key
 </ul>
 </li>
 <li>
-<p><a href="/RuntimeSpec/Actions.html#deletekeyaction">DeleteKey</a> uses</p>
+<p><a href="../Actions.html#deletekeyaction">DeleteKey</a> uses</p>
 <ul>
-<li>the base fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#delete_key_cost"><code>delete_key_cost</code></a></li>
+<li>the base fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#delete_key_cost"><code>delete_key_cost</code></a></li>
 </ul>
 </li>
 <li>
-<p><a href="/RuntimeSpec/Actions.html#deleteaccountaction">DeleteAccount</a> uses the base fee <a href="/GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#delete_account_cost"><code>delete_account_cost</code></a>.
+<p><a href="../Actions.html#deleteaccountaction">DeleteAccount</a> uses the base fee <a href="../../GenesisConfig/RuntimeFeeConfig/ActionCreationConfig.html#delete_account_cost"><code>delete_account_cost</code></a>.
 The remaining balance goes to <code>beneficiary_id</code> in a balance refund receipt, which has no fee.</p>
 </li>
 <li>
-<p><a href="/RuntimeSpec/Actions.html#delegate-actions">Delegate</a> uses the sum of the following fees. <code>DelegateV2</code> uses the same fees:</p>
+<p><a href="../Actions.html#delegate-actions">Delegate</a> uses the sum of the following fees. <code>DelegateV2</code> uses the same fees:</p>
 <ul>
 <li>the base fee <code>delegate_cost</code></li>
 <li>the <code>send</code> fees of the inner actions, which are burned when the transaction is converted into a receipt</li>
@@ -279,16 +279,16 @@ These fees are prepaid for the receipt that the delegate action creates. The pre
 </ul>
 </li>
 <li>
-<p><a href="/RuntimeSpec/Actions.html#deployglobalcontractaction">DeployGlobalContract</a> uses the sum of the following fees:</p>
+<p><a href="../Actions.html#deployglobalcontractaction">DeployGlobalContract</a> uses the sum of the following fees:</p>
 <ul>
 <li>the base fee <code>action_deploy_global_contract</code></li>
 <li>the fee per byte of the contract code <code>action_deploy_global_contract_per_byte</code>.
 To compute the number of bytes use <code>deploy_global_contract_action.code.len()</code></li>
 </ul>
-<p>The action also burns tokens for the code storage, see <a href="/RuntimeSpec/Actions.html#deployglobalcontractaction">DeployGlobalContractAction</a>.</p>
+<p>The action also burns tokens for the code storage, see <a href="../Actions.html#deployglobalcontractaction">DeployGlobalContractAction</a>.</p>
 </li>
 <li>
-<p><a href="/RuntimeSpec/Actions.html#useglobalcontractaction">UseGlobalContract</a> uses the sum of the following fees:</p>
+<p><a href="../Actions.html#useglobalcontractaction">UseGlobalContract</a> uses the sum of the following fees:</p>
 <ul>
 <li>the base fee <code>action_use_global_contract</code></li>
 <li>the fee per byte of the contract identifier <code>action_use_global_contract_per_identifier_byte</code>.
@@ -297,7 +297,7 @@ It is 32 for a code hash and the length of the account ID for an account ID.</li
 </ul>
 </li>
 <li>
-<p><a href="/RuntimeSpec/Actions.html#deterministicstateinitaction">DeterministicStateInit</a> uses the sum of the following fees:</p>
+<p><a href="../Actions.html#deterministicstateinitaction">DeterministicStateInit</a> uses the sum of the following fees:</p>
 <ul>
 <li>the base fee <code>action_deterministic_state_init</code></li>
 <li>the fee per byte of the storage keys and values <code>action_deterministic_state_init_per_byte</code>.
@@ -328,7 +328,7 @@ is enabled.</li>
 <li>the fee per byte of the serialized state init <code>action_universal_state_init_per_byte</code>.
 To compute the number of bytes use <code>universal_state_init_action.state_init.0.len()</code></li>
 <li>the fee per storage entry <code>action_universal_state_init_per_entry</code>, for each storage entry in the decoded state init</li>
-<li>the add full access key base fee <a href="/GenesisConfig/RuntimeFeeConfig/AccessKeyCreationConfig.html#full_access_cost"><code>add_key_cost.full_access_cost</code></a>, for each access key in the decoded state init</li>
+<li>the add full access key base fee <a href="../../GenesisConfig/RuntimeFeeConfig/AccessKeyCreationConfig.html#full_access_cost"><code>add_key_cost.full_access_cost</code></a>, for each access key in the decoded state init</li>
 </ul>
 </li>
 </ul>
@@ -396,7 +396,7 @@ fees are burnt later, by the <code>value_return</code> call of the function that
 <p>Inside <code>VMLogic</code>, the fees are tracked in the <code>GasCounter</code> struct.
 The VM itself is called in the <code>action_function_call</code> inside <code>Runtime</code>. When all actions are processed, the result is returned as a <code>VMOutcome</code>, which is later merged with <code>ActionResult</code>.</p>
 <h2 id="gas-key-transactions"><a class="header" href="#gas-key-transactions">Gas key transactions</a></h2>
-<p>From protocol version 85 (nearcore 2.13.0), a transaction can be signed with a <a href="/DataStructures/AccessKey.html#gas-keys">gas key</a>.
+<p>From protocol version 85 (nearcore 2.13.0), a transaction can be signed with a <a href="../../DataStructures/AccessKey.html#gas-keys">gas key</a>.
 Its fees are the same as for a transaction signed with a regular access key, but its cost is paid from two balances:</p>
 <ul>
 <li>The gas cost is paid from the gas key balance. It is <code>gas_burnt</code> converted at the current gas price, plus <code>gas_remaining</code> converted at the receipt gas price.
@@ -405,7 +405,7 @@ The receipt gas price is the larger of the current gas price and <code>min_gas_p
 </ul>
 <p>If the gas key balance does not cover the gas cost, the transaction fails with <code>NotEnoughGasKeyBalance</code> and nothing is charged.
 If the account balance does not cover the deposits, or does not cover the storage of the account after them, the transaction fails with <code>NotEnoughBalanceForDeposit</code>.
-In that case the gas key is charged only for <code>gas_burnt</code>, at the current gas price. See <a href="/RuntimeSpec/Transactions.html#gas-key-transactions">Gas key transactions</a>.
+In that case the gas key is charged only for <code>gas_burnt</code>, at the current gas price. See <a href="../Transactions.html#gas-key-transactions">Gas key transactions</a>.
 Gas refunds of a gas key transaction go back to the gas key balance, see <a href="../Refunds.html#gas-key-balance-refunds">Refunds</a>.</p>
 <h1 id="example"><a class="header" href="#example">Example</a></h1>
 <!-- cspell:ignore VGYT Fwya Wckywk Ejuz -->

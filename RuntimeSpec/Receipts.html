@@ -266,7 +266,7 @@ Refund receipts have a gas price of 0.</p>
 </ul>
 <p>Associated data in bytes. <code>None</code> indicates an error during execution.</p>
 <h2 id="creating-receipt"><a class="header" href="#creating-receipt">Creating Receipt</a></h2>
-<p>Receipts can be generated during the execution of a <a href="/RuntimeSpec/Transactions#signed-transaction">SignedTransaction</a> (see <a href="./Scenarios/FinancialTransaction.html">example</a>) or during application of some <code>ActionReceipt</code> which contains a <a href="#actions"><code>FunctionCall</code></a> action. The result of the <code>FunctionCall</code> could be either another <code>ActionReceipt</code> or a <code>DataReceipt</code> (returned data).</p>
+<p>Receipts can be generated during the execution of a <a href="Transactions.html#signed-transaction">SignedTransaction</a> (see <a href="./Scenarios/FinancialTransaction.html">example</a>) or during application of some <code>ActionReceipt</code> which contains a <a href="#actions"><code>FunctionCall</code></a> action. The result of the <code>FunctionCall</code> could be either another <code>ActionReceipt</code> or a <code>DataReceipt</code> (returned data).</p>
 <h2 id="receipt-matching"><a class="header" href="#receipt-matching">Receipt Matching</a></h2>
 <p>Runtime doesn't require that Receipts come in a particular order. Each Receipt is processed individually. The goal of the <code>Receipt Matching</code> process is to match all <a href="#actionreceipt"><code>ActionReceipt</code>s</a> to the corresponding <a href="#datareceipt"><code>DataReceipt</code>s</a>.</p>
 <h2 id="processing-actionreceipt"><a class="header" href="#processing-actionreceipt">Processing ActionReceipt</a></h2>

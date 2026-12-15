@@ -395,12 +395,12 @@ value is 10.</p>
 </span></code></pre></pre>
 <p><strong>Outcome</strong>:</p>
 <ul>
-<li>Adds a new <a href="/DataStructures/AccessKey.html">AccessKey</a> to the receiver's account and associates it with a <code>public_key</code> provided.</li>
+<li>Adds a new <a href="../DataStructures/AccessKey.html">AccessKey</a> to the receiver's account and associates it with a <code>public_key</code> provided.</li>
 <li>For a regular key, the <code>nonce</code> field of the provided <code>AccessKey</code> is ignored. The nonce is set to <code>block_height * 1_000_000 - 1</code>
 (<code>(block_height - 1) * 1_000_000</code> before protocol version 89).</li>
-<li>If the permission is <code>GasKeyFullAccess</code> or <code>GasKeyFunctionCall</code>, the new key is a <a href="/DataStructures/AccessKey.html#gas-keys">gas key</a> with a balance of 0.
+<li>If the permission is <code>GasKeyFullAccess</code> or <code>GasKeyFunctionCall</code>, the new key is a <a href="../DataStructures/AccessKey.html#gas-keys">gas key</a> with a balance of 0.
 The <code>nonce</code> field of the key is set to 0. The runtime also creates <code>num_nonces</code> nonce records for the key, each set to <code>block_height * 1_000_000 - 1</code> (<code>(block_height - 1) * 1_000_000</code> before protocol version 89).
-These records add to the storage usage of the account, see <a href="/DataStructures/AccessKey.html#gas-key-nonces">Gas Key Nonces</a>.</li>
+These records add to the storage usage of the account, see <a href="../DataStructures/AccessKey.html#gas-key-nonces">Gas Key Nonces</a>.</li>
 </ul>
 <h3 id="errors-4"><a class="header" href="#errors-4">Errors</a></h3>
 <p><strong>Validation Error</strong>:</p>
@@ -491,8 +491,8 @@ AddKeyAlreadyExists { account_id: AccountId, public_key: PublicKey }
 </span></code></pre></pre>
 <p><strong>Outcome</strong>:</p>
 <ul>
-<li>Deletes the <a href="/DataStructures/AccessKey.html">AccessKey</a> associated with <code>public_key</code>.</li>
-<li>If the key is a <a href="/DataStructures/AccessKey.html#gas-keys">gas key</a>, its balance is burnt and all its nonce records are removed.</li>
+<li>Deletes the <a href="../DataStructures/AccessKey.html">AccessKey</a> associated with <code>public_key</code>.</li>
+<li>If the key is a <a href="../DataStructures/AccessKey.html#gas-keys">gas key</a>, its balance is burnt and all its nonce records are removed.</li>
 </ul>
 <h3 id="errors-5"><a class="header" href="#errors-5">Errors</a></h3>
 <p><strong>Execution Error</strong>:</p>
@@ -530,7 +530,7 @@ GasKeyBalanceTooHigh { account_id: AccountId, public_key: Option&lt;PublicKey&gt
 <p><strong>Outcomes</strong>:</p>
 <ul>
 <li>The account, as well as all the data stored under the account, is deleted and the tokens are transferred to <code>beneficiary_id</code>.</li>
-<li>The balances of all <a href="/DataStructures/AccessKey.html#gas-keys">gas keys</a> of the account are burnt.</li>
+<li>The balances of all <a href="../DataStructures/AccessKey.html#gas-keys">gas keys</a> of the account are burnt.</li>
 </ul>
 <h3 id="errors-6"><a class="header" href="#errors-6">Errors</a></h3>
 <p><strong>Validation Error</strong>:</p>
@@ -598,7 +598,7 @@ GasKeyBalanceTooHigh { account_id: AccountId, public_key: Option&lt;PublicKey&gt
 }
 <span class="boring">}
 </span></code></pre></pre>
-<p>Adds <code>deposit</code> to the balance of the <a href="/DataStructures/AccessKey.html#gas-keys">gas key</a> with the given <code>public_key</code> on the receiver account.
+<p>Adds <code>deposit</code> to the balance of the <a href="../DataStructures/AccessKey.html#gas-keys">gas key</a> with the given <code>public_key</code> on the receiver account.
 Any account can send this action, so an account can fund a gas key of another account.
 The <code>deposit</code> is paid by the sender in the same way as the <code>deposit</code> of a <code>Transfer</code>.
 A contract can create this action with the <code>promise_batch_action_transfer_to_gas_key</code> host function.</p>
@@ -632,7 +632,7 @@ GasKeyDoesNotExist { account_id: AccountId, public_key: PublicKey }
 }
 <span class="boring">}
 </span></code></pre></pre>
-<p>Moves <code>amount</code> from the balance of the <a href="/DataStructures/AccessKey.html#gas-keys">gas key</a> with the given <code>public_key</code> to the balance of the receiver account.
+<p>Moves <code>amount</code> from the balance of the <a href="../DataStructures/AccessKey.html#gas-keys">gas key</a> with the given <code>public_key</code> to the balance of the receiver account.
 The <code>predecessor_id</code> and <code>receiver_id</code> must be equal.
 No host function creates this action, so it can only come from a transaction or from the actions of a delegate action.
 From protocol version 87 (nearcore 2.14.0), it cannot be inside a delegate action.</p>
@@ -673,7 +673,7 @@ InsufficientGasKeyBalance { account_id: AccountId, public_key: PublicKey, balanc
 <span class="boring">}
 </span></code></pre></pre>
 <h2 id="delegatev2"><a class="header" href="#delegatev2">DelegateV2</a></h2>
-<p><code>DelegateV2</code> is a version of the <a href="#delegate-actions">delegate action</a> that a <a href="/DataStructures/AccessKey.html#gas-keys">gas key</a> can sign.
+<p><code>DelegateV2</code> is a version of the <a href="#delegate-actions">delegate action</a> that a <a href="../DataStructures/AccessKey.html#gas-keys">gas key</a> can sign.
 It is accepted at protocol versions 85 and 86.</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
@@ -703,7 +703,7 @@ pub struct DelegateActionV2 {
 }
 <span class="boring">}
 </span></code></pre></pre>
-<p><code>DelegateActionV2</code> has the same fields as <code>DelegateAction</code>, except that <code>nonce</code> is a <a href="/RuntimeSpec/Transactions.html"><code>TransactionNonce</code></a>.
+<p><code>DelegateActionV2</code> has the same fields as <code>DelegateAction</code>, except that <code>nonce</code> is a <a href="Transactions.html"><code>TransactionNonce</code></a>.
 The signature is over the SHA-256 hash of the Borsh encoding of the 4-byte prefix <code>(1 &lt;&lt; 30) + 611</code> (NEP-611), followed by the <code>VersionedDelegateActionPayload</code>.
 The payload starts with the variant byte <code>0</code> for <code>V2</code>.
 A <code>Delegate</code> action uses the prefix <code>(1 &lt;&lt; 30) + 366</code> (NEP-366) instead.
@@ -825,7 +825,7 @@ DelegateActionAccessKeyError
 <span class="boring">}
 </span></code></pre></pre>
 <ul>
-<li>If the action is a <code>Delegate</code> and its <code>public_key</code> belongs to a <a href="/DataStructures/AccessKey.html#gas-keys">gas key</a>, the following error is returned. A <code>Delegate</code> action must be signed with a regular access key.</li>
+<li>If the action is a <code>Delegate</code> and its <code>public_key</code> belongs to a <a href="../DataStructures/AccessKey.html#gas-keys">gas key</a>, the following error is returned. A <code>Delegate</code> action must be signed with a regular access key.</li>
 </ul>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {

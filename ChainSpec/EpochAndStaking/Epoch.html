@@ -157,7 +157,7 @@ each height and shard have a chunk producer.</p>
 <p><code>epoch_length</code> is defined in <code>genesis_config</code> and has a value of <code>43200</code> height delta on mainnet (12 hours at 1 block per second).</p>
 <p>Since every final block must have two more blocks on top of it, it means that the last block in an epoch will have a height of at least <code>block.last_finalized_height + 2</code>, so for the last block it holds that <code>block.height + 1 &gt;= estimated_next_epoch_start</code>. Its height will be at least <code>estimated_next_epoch_start - 1</code>.</p>
 <p>Note that an epoch only ends when there is a final block above a certain height. If there are no final blocks, the epoch will be stretched until the required final block appears. An epoch can potentially be longer than <code>epoch_length</code>.</p>
-<p><img src="/images/epoch_end_diagram.png" alt="Diagram of epoch end" /></p>
+<p><img src="../../images/epoch_end_diagram.png" alt="Diagram of epoch end" /></p>
 <h3 id="epochheight"><a class="header" href="#epochheight">EpochHeight</a></h3>
 <p>Epochs on one chain can be identified by height, which is defined the following way:</p>
 <ul>

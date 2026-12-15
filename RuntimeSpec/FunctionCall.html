@@ -160,7 +160,7 @@ the inputs and what are the outputs. Suppose runtime received the following Acti
 </span></code></pre></pre>
 <h3 id="input_data_ids-to-promiseresults"><a class="header" href="#input_data_ids-to-promiseresults"><code>input_data_ids</code> to <code>PromiseResult</code>s</a></h3>
 <p><code>ActionReceipt.input_data_ids</code> must be satisfied before execution (see
-<a href="/RuntimeSpec/Receipts#receipt-matching">Receipt Matching</a>). Each of <code>ActionReceipt.input_data_ids</code> will be converted to
+<a href="Receipts.html#receipt-matching">Receipt Matching</a>). Each of <code>ActionReceipt.input_data_ids</code> will be converted to
 the <code>PromiseResult::Successful(Vec&lt;u8&gt;)</code> if <code>data_id.data</code> is <code>Some(Vec&lt;u8&gt;)</code> otherwise if
 <code>data_id.data</code> is <code>None</code> promise will be <code>PromiseResult::Failed</code>.</p>
 <h2 id="input"><a class="header" href="#input">Input</a></h2>
@@ -212,7 +212,7 @@ difference of the <code>FunctionCall</code> action.</p>
 <li><code>logs</code> - during contract execution, utf8/16 string log records could be created. Logs are not
 persistent currently.</li>
 <li><code>new_receipts</code> - new <code>ActionReceipts</code> created during the execution. These receipts are going to
-be sent to the respective <code>receiver_id</code>s (see <a href="/RuntimeSpec/Receipts#receipt-matching">Receipt Matching explanation</a>)</li>
+be sent to the respective <code>receiver_id</code>s (see <a href="Receipts.html#receipt-matching">Receipt Matching explanation</a>)</li>
 <li>result could be either <a href="#value-result"><code>ReturnData::Value(Vec&lt;u8&gt;)</code></a> or
 <a href="#receiptindex-result"><code>ReturnData::ReceiptIndex(u64)</code></a>`</li>
 </ul>
