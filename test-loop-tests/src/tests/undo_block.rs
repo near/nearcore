@@ -9,7 +9,8 @@ use near_undo_block::undo_block;
 fn test_undo_block(epoch_length: u64, stop_height: BlockHeight) {
     init_test_logger();
 
-    let mut env = TestLoopBuilder::new().validators(1, 0).epoch_length(epoch_length).build();
+    let mut env =
+        TestLoopBuilder::new().validators(1, 0).epoch_length(epoch_length).skip_warmup().build();
     let epoch_manager = env.validator().client().epoch_manager.clone();
     let genesis_height = env.shared_state.genesis.config.genesis_height;
     let transaction_validity_period = env.shared_state.genesis.config.transaction_validity_period;
@@ -22,6 +23,7 @@ fn test_undo_block(epoch_length: u64, stop_height: BlockHeight) {
     let mut chain_store =
         ChainStore::new(node_state.storage.hot_store.clone(), true, transaction_validity_period);
     let old_head = chain_store.head().unwrap();
+    assert_eq!(old_head.height, genesis_height + stop_height);
 
     // Apply: undo the head block.
     undo_block(&mut chain_store, epoch_manager.as_ref()).unwrap();
