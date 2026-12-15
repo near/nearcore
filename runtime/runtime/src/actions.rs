@@ -312,7 +312,7 @@ pub(crate) fn action_deploy_contract(
     next_config: Option<Arc<VmConfig>>,
     cache: Option<&dyn ContractRuntimeCache>,
 ) -> Result<(), StorageError> {
-    let _span = tracing::debug_span!(target: "runtime", "action_deploy_contract").entered();
+    let _span = tracing::trace_span!(target: "runtime", "action_deploy_contract").entered();
     clear_account_contract_storage_usage(state_update, account_id, account)?;
 
     let code = ContractCode::new(deploy_contract.code.clone(), None);

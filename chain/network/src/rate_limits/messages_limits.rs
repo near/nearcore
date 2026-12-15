@@ -304,6 +304,8 @@ fn get_key_and_token_cost(message: &PeerMessage) -> Option<(RateLimitedPeerMessa
                 T1MessageBody::ContractCodeRequest(_) => Some((ContractCodeRequest, 1)),
                 T1MessageBody::ContractCodeResponse(_) => Some((ContractCodeResponse, 1)),
                 T1MessageBody::VersionedChunkEndorsement(_) => Some((ChunkEndorsement, 1)),
+                // TODO(spice-data-distribution): give contract code content (up to 4 MiB) a key of
+                // its own, so code cannot use up the tokens witness parts need.
                 T1MessageBody::SpicePartialData(_) => Some((SpicePartialData, 1)),
                 T1MessageBody::SpiceChunkEndorsement(_) => Some((SpiceChunkEndorsement, 1)),
                 T1MessageBody::SpiceDataRequest(request) => {

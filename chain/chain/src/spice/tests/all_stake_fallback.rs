@@ -1,6 +1,6 @@
 use crate::spice::all_stake_fallback::{
-    SPICE_FALLBACK_CERTIFICATION_DELAY, all_stake_fallback_assignment, fallback_only_shard_index,
-    is_fallback_only_chunk,
+    ChunkRecipients, SPICE_FALLBACK_CERTIFICATION_DELAY, all_stake_fallback_assignment,
+    fallback_only_shard_index, is_fallback_only_chunk,
 };
 use crate::spice::core::SpiceCoreReader;
 use crate::spice::core_writer_actor::ProcessedBlock;
@@ -997,4 +997,91 @@ fn test_schedule_fires_at_a_slot_boundary_on_a_real_chain() {
     let (fallback_only_block, _) =
         grow_chain_to_fallback_only_block(&mut chain, epoch_length as usize);
     assert_eq!(fallback_only_block.header().height() % blocks_between, 0);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn chunk_recipients_hold_only_the_designated_validators_until_the_fallback_opens_then_the_epoch() {
+    let validators = many_validators();
+    let (mut chain, core_reader) = setup_with_validators(&validators);
+    let genesis = chain.genesis_block();
+    let block1 = append_block(&mut chain, &genesis, vec![]);
+    let certify_block1 = certify_block_designated(&chain, &block1);
+    let block2 = append_block(&mut chain, &block1, vec![]);
+    // Certifies block1, so block2's chunks are certifiable since block3.
+    let block3 = append_block(&mut chain, &block2, certify_block1);
+
+    let (chunk_header, non_designated) = find_non_designated(&chain, &block2, &validators);
+    let (designated, _) = split_designated(&chain, &block2, &chunk_header, &validators);
+    let chunk_id = SpiceChunkId { block_hash: *block2.hash(), shard_id: chunk_header.shard_id() };
+    let chunk_info = core_reader.uncertified_chunk_info(block3.hash(), &chunk_id).unwrap().unwrap();
+    let recipients_at = |carrying_height| {
+        ChunkRecipients::carried_at(
+            chain.epoch_manager.as_ref(),
+            block2.header(),
+            &chunk_info,
+            carrying_height,
+        )
+        .unwrap()
+    };
+
+    let opening_height = block3.header().height() + SPICE_FALLBACK_CERTIFICATION_DELAY;
+    let before = recipients_at(opening_height - 1);
+    assert!(designated.iter().all(|account| before.contains(account)));
+    assert!(!before.contains(&non_designated));
+    let after = recipients_at(opening_height);
+    assert!(designated.iter().all(|account| after.contains(account)));
+    assert!(after.contains(&non_designated));
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn chunk_recipients_at_production_hold_every_epoch_validator_only_for_a_fallback_only_chunk() {
+    let (validators, mut chain) = chain_with_minority_designated_stake();
+    let (fallback_only_block, fallback_only_shard) =
+        grow_chain_to_fallback_only_block(&mut chain, 40);
+    let epoch_manager = chain.epoch_manager.as_ref();
+
+    let fallback_only = ChunkRecipients::at_production(
+        epoch_manager,
+        fallback_only_block.header(),
+        fallback_only_shard,
+    )
+    .unwrap();
+    for validator in &validators {
+        assert!(fallback_only.contains(&validator.parse().unwrap()));
+    }
+
+    let other_chunk = fallback_only_block
+        .chunks()
+        .iter_raw()
+        .find(|chunk| chunk.shard_id() != fallback_only_shard)
+        .unwrap()
+        .clone();
+    let (designated, non_designated) =
+        split_designated(&chain, &fallback_only_block, &other_chunk, &validators);
+    let other = ChunkRecipients::at_production(
+        epoch_manager,
+        fallback_only_block.header(),
+        other_chunk.shard_id(),
+    )
+    .unwrap();
+    assert!(designated.iter().all(|account| other.contains(account)));
+    assert!(non_designated.iter().all(|account| !other.contains(account)));
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn chunk_recipients_never_hold_an_account_outside_the_chunks_epoch() {
+    let (_validators, mut chain) = chain_with_minority_designated_stake();
+    let (fallback_only_block, fallback_only_shard) =
+        grow_chain_to_fallback_only_block(&mut chain, 40);
+
+    let recipients = ChunkRecipients::at_production(
+        chain.epoch_manager.as_ref(),
+        fallback_only_block.header(),
+        fallback_only_shard,
+    )
+    .unwrap();
+    assert!(!recipients.contains(&"not-a-validator".parse().unwrap()));
 }

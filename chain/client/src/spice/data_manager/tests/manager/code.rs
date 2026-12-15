@@ -3,6 +3,7 @@ use crate::spice::data_manager::orphans::{
     MIN_PARKED_ACCESSES_CHARGE, PARKED_BLOCK_MAX_AGE, sender_budget,
 };
 use near_primitives::hash::hash;
+use near_primitives::spice::partial_data::{SpiceCodeId, SpiceDataContent};
 use near_primitives::stateless_validation::contract_distribution::{
     CodeHash, SpiceChunkContractAccesses,
 };
@@ -21,6 +22,21 @@ fn chunk(block: &Block, shard: u64) -> SpiceChunkId {
 /// The chunk of shard 0 in a block that never arrives.
 fn never_arriving_chunk(index: u64) -> SpiceChunkId {
     SpiceChunkId { block_hash: hash(&index.to_le_bytes()), shard_id: ShardId::new(0) }
+}
+
+/// `bytes` sent as the code about `chunk`.
+fn code_content(chunk: &SpiceChunkId, bytes: &[u8]) -> SpiceDataContent {
+    let id = SpiceCodeId {
+        block_hash: chunk.block_hash,
+        shard_id: chunk.shard_id,
+        code_hash: code_hash(),
+    };
+    SpiceDataContent::ContractCode { id, bytes: bytes.into() }
+}
+
+/// The code `sender` sends about `chunk`, signed by its test signer.
+fn blob_from(sender: &AccountId, chunk: &SpiceChunkId, bytes: &[u8]) -> SpicePartialData {
+    SpicePartialData::new(code_content(chunk, bytes), &create_test_signer(sender.as_str()))
 }
 
 /// The contract accesses `sender` signs for `chunk`, listing the code.
@@ -365,4 +381,63 @@ fn accesses_for_an_unknown_block_from_a_producer_only_of_the_header_heads_next_e
     let outcome = manager.send_accesses(accesses_from(&sender, &chunk(&unknown, 0)));
 
     assert_matches!(outcome, Ok(ContractAccessesOutcome::Parked));
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn code_bytes_not_hashing_to_their_id_are_a_code_hash_mismatch_of_their_signer() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let liar = shard_producer(0, 1);
+
+    let result = manager.manager.receive(blob_from(&liar, &chunk(&blocks[0], 0), b"other bytes"));
+
+    assert_matches!(result, Err(SenderFault::CodeHashMismatch));
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn an_oversized_blob_is_rejected_before_its_signature() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let manager = TestManager::new(&chain);
+    let holder = shard_producer(0, 1);
+    let oversized = vec![0; MAX_CONTRACT_SIZE as usize + 1];
+    let forged = SpicePartialData::new(
+        code_content(&chunk(&blocks[0], 0), &oversized),
+        &other_key_signer(&holder),
+    );
+
+    assert_matches!(
+        manager.manager.verify(forged),
+        Err(WireError::Rejected(Rejected::SizeOutOfBounds))
+    );
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_blob_with_a_bad_signature_is_rejected_and_blames_no_one() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let manager = TestManager::new(&chain);
+    let holder = shard_producer(0, 1);
+    let forged = SpicePartialData::new(
+        code_content(&chunk(&blocks[0], 0), b"other bytes"),
+        &other_key_signer(&holder),
+    );
+
+    assert_matches!(
+        manager.manager.verify(forged),
+        Err(WireError::Rejected(Rejected::InvalidSignature))
+    );
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn contract_code_no_one_asked_for_is_not_wanted() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let holder = shard_producer(0, 1);
+
+    let result = manager.manager.receive(blob_from(&holder, &chunk(&blocks[0], 0), CODE));
+
+    assert_matches!(result, Ok(PartsOutcome::NotWanted));
 }

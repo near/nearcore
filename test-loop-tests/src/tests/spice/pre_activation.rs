@@ -23,7 +23,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
-    SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent, SpiceDataIdentifier,
+    SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent,
     testonly_create_spice_partial_data,
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
@@ -290,7 +290,8 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
     });
     node_data.spice_data_distributor_sender.send(SpiceDataRequestMessage {
         request: SpiceDataRequest::new(
-            BTreeMap::from([(SpiceDataIdentifier::Coded(data_id), BTreeSet::from([0]))]),
+            BTreeMap::from([(data_id, BTreeSet::from([0]))]),
+            BTreeSet::new(),
             &node_data.account_id,
             &signer,
         ),

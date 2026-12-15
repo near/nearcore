@@ -72,7 +72,6 @@ harness = false
 [features]
 # if enabled, we assert in most situations that are impossible unless some byzantine behavior is observed.
 byzantine_asserts = ["near-chain/byzantine_asserts"]
-shadow_chunk_validation = ["near-chain/shadow_chunk_validation"]
 # Opt-in for tests that need real GCS credentials (read from SERVICE_ACCOUNT env var).
 gcs_credentials = []
 protocol_feature_spice = [

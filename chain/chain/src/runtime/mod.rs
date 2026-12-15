@@ -351,7 +351,7 @@ impl NightshadeRuntime {
                         metrics::ECC_DRY_RUNS
                             .with_label_values(&[shard_label.as_str(), no_state.label()])
                             .inc();
-                        tracing::debug!(target: "runtime", ?no_state, "no state to run ECCs on, they stay in the pool");
+                        tracing::trace!(target: "runtime", ?no_state, "no state to run ECCs on, they stay in the pool");
                         // The ECC goes back to the pool, ahead of the ones behind it.
                         result.skipped.push(ecc);
                         result.limited_by = no_state.limit();
@@ -691,7 +691,7 @@ impl NightshadeRuntime {
     }
 
     /// Processes state update.
-    #[instrument(target = "runtime", level = "debug", "process_state_update", skip_all)]
+    #[instrument(target = "runtime", level = "trace", "process_state_update", skip_all)]
     fn process_state_update(
         &self,
         trie: Trie,
@@ -728,7 +728,7 @@ impl NightshadeRuntime {
         let validator_accounts_update = {
             let epoch_manager = self.epoch_manager.read();
             let shard_layout = epoch_manager.get_shard_layout(&epoch_id)?;
-            tracing::debug!(
+            tracing::trace!(
                 target: "runtime",
                 next_block_epoch_start = epoch_manager.is_next_block_epoch_start(prev_block_hash).unwrap()
             );
@@ -799,7 +799,7 @@ impl NightshadeRuntime {
             set_proposed_split_metrics(shard_uid, proposed_split.as_ref());
         }
 
-        tracing::debug!(
+        tracing::trace!(
             target: "runtime",
             epoch_height,
             ?epoch_id,
@@ -1020,7 +1020,7 @@ impl NightshadeRuntime {
         state_root: &StateRoot,
         part_id: StatePartId,
     ) -> Result<StatePart, Error> {
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "runtime",
             "obtain_state_part",
             part_idx = part_id.index,
@@ -1335,7 +1335,7 @@ impl RuntimeAdapter for NightshadeRuntime {
 
     #[instrument(
         target = "runtime",
-        level = "debug",
+        level = "trace",
         "runtime_prepare_transactions",
         skip_all,
         fields(
@@ -1393,7 +1393,7 @@ impl RuntimeAdapter for NightshadeRuntime {
 
     #[instrument(
         target = "runtime",
-        level = "debug",
+        level = "trace",
         "runtime_prepare_transactions_extra",
         skip_all,
         fields(
@@ -1757,7 +1757,7 @@ impl RuntimeAdapter for NightshadeRuntime {
         }
     }
 
-    #[instrument(target = "runtime", level = "info", skip_all, fields(height = block.height, shard_id = %chunk.shard_uid.shard_id()))]
+    #[instrument(target = "runtime", level = "trace", skip_all, fields(height = block.height, shard_id = %chunk.shard_uid.shard_id()))]
     fn apply_chunk(
         &self,
         storage_config: RuntimeStorageConfig,
@@ -2058,7 +2058,7 @@ impl RuntimeAdapter for NightshadeRuntime {
         state_root: &StateRoot,
         part_id: StatePartId,
     ) -> Result<StatePart, Error> {
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "runtime",
             "obtain_state_part",
             part_idx = part_id.index,
@@ -2228,7 +2228,7 @@ impl RuntimeAdapter for NightshadeRuntime {
         epoch_id: &EpochId,
         contract_codes: Vec<ContractCode>,
     ) -> Result<(), Error> {
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "runtime",
             "precompile_contracts",
             num_contracts = contract_codes.len())

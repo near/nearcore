@@ -1,5 +1,5 @@
-use super::RequestedId;
-use near_primitives::types::AccountId;
+use super::{CodedId, ContractCodeId};
+use near_primitives::types::{AccountId, SpiceChunkId};
 use std::collections::BTreeSet;
 use strum::IntoStaticStr;
 
@@ -25,10 +25,10 @@ impl RequesterFault {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Requester {
     /// Signed the request for this node with its validator key of the chain head's epoch or the
-    /// next.
+    /// next; with none there, with its key of the epoch of a chunk a contract code item claims, or
+    /// the next.
     Verified(AccountId),
-    /// Named by the request, with no validator key of the chain head's epoch or the next to check
-    /// it.
+    /// Named by the request, with no validator key of those epochs to check it.
     Unverified(AccountId),
 }
 
@@ -42,35 +42,39 @@ impl Requester {
 
 /// One item of a checked data request.
 #[derive(Debug)]
-pub(crate) struct RequestedItem {
-    id: RequestedId,
-    /// Never empty.
-    ordinals: BTreeSet<u64>,
+pub(crate) enum RequestedItem {
+    /// The parts of `id` with `ordinals`.
+    Coded { id: CodedId, ordinals: NonEmptyOrdinals },
+    /// The contract code `id` names.
+    ContractCode(ContractCodeId),
 }
 
 impl RequestedItem {
-    /// The item asking for `ordinals` of `id`, or `None` if `ordinals` is empty.
-    pub(crate) fn new(id: RequestedId, ordinals: BTreeSet<u64>) -> Option<Self> {
+    /// The chunk whose producers serve the item: the coded data's producing chunk, or the chunk a
+    /// contract code request claims.
+    pub(crate) fn producing_chunk(&self) -> &SpiceChunkId {
+        match self {
+            Self::Coded { id, .. } => id.producing_chunk(),
+            Self::ContractCode(id) => &id.chunk,
+        }
+    }
+}
+
+/// The part ordinals a request asks for of one item: at least one.
+#[derive(Debug)]
+pub(crate) struct NonEmptyOrdinals(BTreeSet<u64>);
+
+impl NonEmptyOrdinals {
+    /// `ordinals`, or `None` if it is empty.
+    pub(crate) fn new(ordinals: BTreeSet<u64>) -> Option<Self> {
         if ordinals.is_empty() {
             return None;
         }
-        Some(Self { id, ordinals })
+        Some(Self(ordinals))
     }
 
-    pub(crate) fn id(&self) -> &RequestedId {
-        &self.id
-    }
-
-    pub(crate) fn ordinals(&self) -> &BTreeSet<u64> {
-        &self.ordinals
-    }
-
-    /// The requested ordinals, checked against an item with `producers` parts.
-    pub(crate) fn parts_in_range(&self, producers: u64) -> Result<PartsInRange, RequesterFault> {
-        if self.ordinals.last().is_some_and(|highest| *highest >= producers) {
-            return Err(RequesterFault::OrdinalOutsideProducerSet);
-        }
-        Ok(PartsInRange { parts: self.ordinals.len() as u64, producers })
+    pub(crate) fn as_set(&self) -> &BTreeSet<u64> {
+        &self.0
     }
 }
 
@@ -82,6 +86,18 @@ pub(crate) struct PartsInRange {
 }
 
 impl PartsInRange {
+    /// The parts with `ordinals` of an item encoded into `producers` parts.
+    pub(crate) fn coded(
+        ordinals: &NonEmptyOrdinals,
+        producers: u64,
+    ) -> Result<Self, RequesterFault> {
+        let ordinals = ordinals.as_set();
+        if ordinals.last().is_some_and(|highest| *highest >= producers) {
+            return Err(RequesterFault::OrdinalOutsideProducerSet);
+        }
+        Ok(Self { parts: ordinals.len() as u64, producers })
+    }
+
     pub(crate) fn parts(&self) -> u64 {
         self.parts
     }

@@ -697,7 +697,7 @@ impl Runtime {
         if log.is_empty() {
             return;
         }
-        tracing::debug!(target: "runtime", logs = %log.join("\n"));
+        tracing::trace!(target: "runtime", logs = %log.join("\n"));
     }
 
     fn apply_action(
@@ -2042,14 +2042,14 @@ impl Runtime {
             }
             if let Some(mut account) = account {
                 if let Some(reward) = validator_accounts_update.validator_rewards.get(account_id) {
-                    tracing::debug!(target: "runtime", %account_id, %reward, locked = %account.locked(), "account adding reward to stake");
+                    tracing::trace!(target: "runtime", %account_id, %reward, locked = %account.locked(), "account adding reward to stake");
                     let locked = account.locked().checked_add(*reward).ok_or_else(|| {
                         RuntimeError::UnexpectedIntegerOverflow("update_validator_accounts".into())
                     })?;
                     account.set_locked(locked).or_inconsistent_state(account_id)?;
                 }
 
-                tracing::debug!(target: "runtime",
+                tracing::trace!(target: "runtime",
                        %account_id, locked = %account.locked(), %max_of_stakes,
                        "account stake and max of stakes"
                 );
@@ -2072,7 +2072,7 @@ impl Runtime {
                             "update_validator_accounts - return stake".into(),
                         )
                     })?;
-                tracing::debug!(target: "runtime", %account_id, %return_stake, "account return stake");
+                tracing::trace!(target: "runtime", %account_id, %return_stake, "account return stake");
                 let locked = account.locked().checked_sub(return_stake).ok_or_else(|| {
                     RuntimeError::UnexpectedIntegerOverflow(
                         "update_validator_accounts - set_locked".into(),
@@ -2145,7 +2145,7 @@ impl Runtime {
     /// containing invalid transactions does make it to here, these transactions are skipped. This
     /// does pollute the chain with junk data, but it also allows the protocol to make progress, as
     /// the only alternative way to handle these transactions is to make the entire chunk invalid.
-    #[instrument(target = "runtime", level = "debug", "apply", skip_all, fields(
+    #[instrument(target = "runtime", level = "trace", "apply", skip_all, fields(
         protocol_version = apply_state.current_protocol_version,
         num_transactions = signed_txs.len(),
         gas_burnt = tracing::field::Empty,
@@ -2298,7 +2298,7 @@ impl Runtime {
     /// insufficient NEAR balance, etc.) will be skipped, producing no receipts.
     #[instrument(
         target = "runtime",
-        level = "debug",
+        level = "trace",
         "process_transactions",
         skip_all,
         fields(tag_block_production = true)
@@ -2694,7 +2694,7 @@ impl Runtime {
         mut receipt_sink: &mut ReceiptSink,
         mut validator_proposals: &mut Vec<ValidatorStake>,
     ) -> Result<ProcessingResult<()>, RuntimeError> {
-        let span = tracing::debug_span!(
+        let span = tracing::trace_span!(
             target: "runtime",
             "process_receipt",
             receipt_id = %receipt.receipt_id(),
@@ -2762,7 +2762,7 @@ impl Runtime {
         Ok(ProcessingResult::Processed(()))
     }
 
-    #[instrument(target = "runtime", level = "debug", "process_local_receipts", skip_all, fields(
+    #[instrument(target = "runtime", level = "trace", "process_local_receipts", skip_all, fields(
         num_receipts = processing_state.local_receipts.len(),
         gas_burnt = tracing::field::Empty,
         compute_usage = tracing::field::Empty,
@@ -2857,7 +2857,7 @@ impl Runtime {
 
     #[instrument(
         target = "runtime",
-        level = "debug",
+        level = "trace",
         "process_delayed_receipts",
         skip_all,
         fields(num_receipts = processing_state.delayed_receipts.upper_bound_len(), gas_burnt, compute_usage)
@@ -2972,7 +2972,7 @@ impl Runtime {
         Ok(())
     }
 
-    #[instrument(target = "runtime", level = "debug", "process_incoming_receipts", skip_all, fields(
+    #[instrument(target = "runtime", level = "trace", "process_incoming_receipts", skip_all, fields(
         num_receipts = processing_state.incoming_receipts.len(),
         gas_burnt = tracing::field::Empty,
         compute_usage = tracing::field::Empty,
@@ -3110,7 +3110,7 @@ impl Runtime {
     /// Returns a structure containing the result of the processing.
     #[instrument(
         target = "runtime",
-        level = "debug",
+        level = "trace",
         "process_receipts",
         skip_all,
         fields(tag_block_production = true)
@@ -3181,7 +3181,7 @@ impl Runtime {
 
     #[instrument(
         target = "runtime",
-        level = "debug",
+        level = "trace",
         "validate_apply_state_update",
         skip_all,
         fields(tag_block_production = true)
@@ -3305,7 +3305,7 @@ impl Runtime {
             // queues: one for data that is going to be required soon, and the other that it would
             // only work when otherwise idle.
             let discarded_prefetch_requests = prefetcher.clear();
-            tracing::debug!(target: "runtime", discarded_prefetch_requests);
+            tracing::trace!(target: "runtime", discarded_prefetch_requests);
         }
 
         // Dedup proposals from the same account.
@@ -3373,11 +3373,11 @@ impl ApplyState {
             return Ok(congestion_info.congestion_info);
         }
 
-        tracing::warn!(target: "runtime", "starting to bootstrap congestion info, this might take a while");
+        tracing::info!(target: "runtime", "starting to bootstrap congestion info, this might take a while");
         let start = std::time::Instant::now();
         let result = bootstrap_congestion_info(trie, self.shard_id);
         let time = start.elapsed();
-        tracing::warn!(target: "runtime", ?time, "bootstrapping congestion info done");
+        tracing::info!(target: "runtime", ?time, "bootstrapping congestion info done");
         let computed = result?;
         Ok(computed)
     }

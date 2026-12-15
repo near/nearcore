@@ -31,7 +31,7 @@ pub(crate) fn action_deploy_global_contract(
     deploy_contract: &DeployGlobalContractAction,
     result: &mut ActionResult,
 ) -> Result<(), RuntimeError> {
-    let _span = tracing::debug_span!(target: "runtime", "action_deploy_global_contract").entered();
+    let _span = tracing::trace_span!(target: "runtime", "action_deploy_global_contract").entered();
 
     let storage_cost = apply_state
         .config
@@ -70,7 +70,7 @@ pub(crate) fn action_use_global_contract(
     action: &UseGlobalContractAction,
     result: &mut ActionResult,
 ) -> Result<(), RuntimeError> {
-    let _span = tracing::debug_span!(target: "runtime", "action_use_global_contract").entered();
+    let _span = tracing::trace_span!(target: "runtime", "action_use_global_contract").entered();
     use_global_contract(state_update, account_id, account, &action.contract_identifier, result)
 }
 
@@ -117,7 +117,7 @@ pub(crate) fn apply_global_contract_distribution_receipt(
     receipt_sink: &mut ReceiptSink,
     receipt_to_tx: &mut Vec<(CryptoHash, ReceiptToTxInfo)>,
 ) -> Result<ProcessingResult<Compute>, RuntimeError> {
-    let _span = tracing::debug_span!(
+    let _span = tracing::trace_span!(
         target: "runtime",
         "apply_global_contract_distribution_receipt",
     )

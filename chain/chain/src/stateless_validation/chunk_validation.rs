@@ -5,7 +5,6 @@ use crate::chain::{
 use crate::resharding::event_type::ReshardingEventType;
 use crate::resharding::manager::ReshardingManager;
 use crate::sharding::{get_receipts_shuffle_salt, shuffle_receipt_proofs};
-use crate::stateless_validation::processing_tracker::ProcessingDoneTracker;
 use crate::store::filter_incoming_receipts_for_shard;
 use crate::store::latest_witnesses::save_invalid_chunk_state_witness;
 use crate::types::{
@@ -16,8 +15,6 @@ use crate::validate::{
 };
 use crate::{Chain, ChainStore, ChainStoreAccess};
 use lru::LruCache;
-use near_async::futures::AsyncComputationSpawnerExt;
-use near_async::futures::RayonAsyncComputationSpawner;
 use near_chain_primitives::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
@@ -29,13 +26,10 @@ use near_primitives::receipt::Receipt;
 use near_primitives::shard_layout::{ShardLayout, ShardUId};
 use near_primitives::sharding::{ChunkHash, ReceiptProof, ShardChunkHeader};
 use near_primitives::stateless_validation::ChunkProductionKey;
-use near_primitives::stateless_validation::state_witness::{
-    ChunkStateWitness, EncodedChunkStateWitness,
-};
+use near_primitives::stateless_validation::state_witness::ChunkStateWitness;
 use near_primitives::transaction::check_external_calls_in_chunk;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{AccountId, ShardId, ShardIndex};
-use near_primitives::utils::compression::CompressedData;
 use near_runtime::SignedValidPeriodTransactions;
 use near_store::flat::BlockInfo;
 use near_store::trie::ops::resharding::RetainMode;
@@ -45,7 +39,6 @@ use reed_solomon_erasure::galois_8::ReedSolomon;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Instant;
 
 #[allow(clippy::large_enum_variant)]
 pub enum MainTransition {
@@ -849,108 +842,6 @@ pub fn validate_chunk_state_witness(
         }
     }
     result
-}
-
-impl Chain {
-    pub fn shadow_validate_state_witness(
-        &self,
-        witness: ChunkStateWitness,
-        epoch_manager: &dyn EpochManagerAdapter,
-        processing_done_tracker: Option<ProcessingDoneTracker>,
-        rs: Arc<ReedSolomon>,
-    ) -> Result<(), Error> {
-        let shard_id = witness.chunk_header().shard_id();
-        let height_created = witness.chunk_header().height_created();
-        let chunk_hash = witness.chunk_header().chunk_hash().clone();
-        let parent_span = tracing::trace_span!(
-            target: "chain", "shadow_validate", %shard_id, height_created);
-        let (encoded_witness, raw_witness_size) = {
-            let shard_id_label = shard_id.to_string();
-            let encode_timer =
-                crate::stateless_validation::metrics::CHUNK_STATE_WITNESS_ENCODE_TIME
-                    .with_label_values(&[shard_id_label.as_str()])
-                    .start_timer();
-            let (encoded_witness, raw_witness_size) = EncodedChunkStateWitness::encode(&witness)?;
-            encode_timer.observe_duration();
-            crate::stateless_validation::metrics::record_witness_size_metrics(
-                raw_witness_size,
-                encoded_witness.size_bytes(),
-                &witness,
-            );
-            let decode_timer =
-                crate::stateless_validation::metrics::CHUNK_STATE_WITNESS_DECODE_TIME
-                    .with_label_values(&[shard_id_label.as_str()])
-                    .start_timer();
-
-            let _witness: ChunkStateWitness = encoded_witness.decode()?.0;
-            decode_timer.observe_duration();
-            (encoded_witness, raw_witness_size)
-        };
-        let pre_validation_start = Instant::now();
-        let pre_validation_result = pre_validate_chunk_state_witness(
-            &witness,
-            self.chain_store(),
-            self.genesis_block(),
-            epoch_manager,
-            self.runtime_adapter.as_ref(),
-        )?;
-        tracing::debug!(
-            parent: &parent_span,
-            %shard_id,
-            ?chunk_hash,
-            witness_size = encoded_witness.size_bytes(),
-            raw_witness_size,
-            pre_validation_elapsed = ?pre_validation_start.elapsed(),
-            "completed shadow chunk pre-validation"
-        );
-        let epoch_manager = self.epoch_manager.clone();
-        let runtime_adapter = self.runtime_adapter.clone();
-        let store = self.chain_store.store();
-        Arc::new(RayonAsyncComputationSpawner).spawn("shadow_validate", move || {
-            // processing_done_tracker must survive until the processing is finished.
-            let _processing_done_tracker_capture: Option<ProcessingDoneTracker> =
-                processing_done_tracker;
-
-            let validation_start = Instant::now();
-
-            match validate_chunk_state_witness(
-                witness,
-                pre_validation_result,
-                epoch_manager.as_ref(),
-                runtime_adapter.as_ref(),
-                &MainStateTransitionCache::default(),
-                store,
-                false,
-                rs,
-            ) {
-                Ok(_) => {
-                    tracing::debug!(
-                        parent: &parent_span,
-                        %shard_id,
-                        ?chunk_hash,
-                        validation_elapsed = ?validation_start.elapsed(),
-                        "completed shadow chunk validation"
-                    );
-                }
-                Err(err) => {
-                    crate::stateless_validation::metrics::CHUNK_WITNESS_VALIDATION_FAILED_TOTAL
-                        .with_label_values(&[
-                            shard_id.to_string().as_str(),
-                            err.prometheus_label_value(),
-                        ])
-                        .inc();
-                    tracing::error!(
-                        parent: &parent_span,
-                        ?err,
-                        %shard_id,
-                        ?chunk_hash,
-                        "shadow chunk validation failed"
-                    );
-                }
-            }
-        });
-        Ok(())
-    }
 }
 
 #[cfg(test)]
