@@ -479,15 +479,14 @@ def print_report() -> None:
     print(f"    TODO(spice-test) by area: {tags}")
     untagged = REPORT[("rust-todo-tag", "no area tag")]
     if untagged:
-        print(f"    no area tag: {untagged}")
-        print(f"      bare TODO(spice-test): "
+        print(f"      no area tag, bare TODO(spice-test): "
               f"{REPORT[('rust-untagged-reason', 'bare')]}, with a reason: "
               f"{REPORT[('rust-untagged-reason', 'reason')]}")
         modules = entries("rust-untagged-module")
         shown = ", ".join(
             f"{module}: {count}" for module, count in modules[:10])
         rest = sum(count for _, count in modules[10:])
-        print(f"      by module: {shown}" +
+        print(f"      no area tag, by module: {shown}" +
               (f", other: {rest}" if rest else ""))
     locations = ", ".join(
         f"{location}: {count}" for location, count in entries("rust-location"))
