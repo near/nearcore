@@ -923,7 +923,7 @@ impl PeerManagerActor {
                     if transport.send_message(tcp::Tier::T3, host.clone(), Arc::new(msg)) {
                         continue;
                     }
-                    tracing::trace!(
+                    tracing::debug!(
                         target: "network",
                         %host,
                         "dropping state request, no tier3 connection to snapshot host"
@@ -1237,7 +1237,7 @@ impl PeerManagerActor {
                                 break;
                             }
                         } else {
-                            tracing::trace!(target: "network", chunk_hash=?request.chunk_hash, "failed to find any matching peer for chunk");
+                            tracing::debug!(target: "network", chunk_hash=?request.chunk_hash, "failed to find any matching peer for chunk");
                         }
                     }
                 }
@@ -1657,7 +1657,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                                     (StateRequestAckBody::Busy, None)
                                 }
                                 Ok(StateRequestResponse::Error) => {
-                                    tracing::trace!(target: "network", ?request, "client can't serve the request");
+                                    tracing::debug!(target: "network", ?request, "client can't serve the request");
                                     (StateRequestAckBody::Error, None)
                                 }
                                 Err(err) => {
@@ -1693,7 +1693,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                                     (StateRequestAckBody::Busy, None)
                                 }
                                 Ok(StateRequestResponse::Error) => {
-                                    tracing::trace!(target: "network", ?request, "client can't serve the request");
+                                    tracing::debug!(target: "network", ?request, "client can't serve the request");
                                     (StateRequestAckBody::Error, None)
                                 }
                                 Err(err) => {
@@ -1732,7 +1732,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                         },
                     );
                     if !state.send_message_to_peer(&clock, tcp::Tier::T2, routed_message, transport.as_ref()) {
-                        tracing::trace!(target: "network", sender = %sender, "failed to route ack");
+                        tracing::debug!(target: "network", sender = %sender, "failed to route ack");
                     }
                 }
 
