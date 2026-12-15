@@ -122,7 +122,7 @@ mod tests {
             "TODO(spice)",
             "TODO(spice-testing)",
             "TODO(spice-test",
-            "TODO(spice-test, spice-eccc)",
+            "TODO(spice-test, spice-other)",
             "TODO(spice-test,spice-ecc)",
             "TODO(spice-test):",
             "TODO(spice-test):  two spaces",
