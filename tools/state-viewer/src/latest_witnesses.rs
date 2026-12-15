@@ -1,6 +1,8 @@
 use crate::commands::apply_range;
 use near_chain::runtime::NightshadeRuntime;
-use near_chain::stateless_validation::processing_tracker::ProcessingDoneTracker;
+use near_chain::stateless_validation::chunk_validation::{
+    MainStateTransitionCache, pre_validate_chunk_state_witness, validate_chunk_state_witness,
+};
 use near_chain::stateless_validation::state_witness::CreateWitnessResult;
 use near_chain::{Chain, ChainGenesis, ChainStore, ChainStoreAccess, DoomslugThresholdMode};
 use near_epoch_manager::EpochManager;
@@ -78,6 +80,31 @@ fn setup_chain(home_dir: &Path, near_config: NearConfig, store: Store) -> Chain 
         near_config.validator_signer,
     )
     .unwrap()
+}
+
+fn validate_witness(chain: &Chain, witness: ChunkStateWitness) {
+    let pre_validation_output = pre_validate_chunk_state_witness(
+        &witness,
+        chain.chain_store(),
+        chain.genesis_block(),
+        chain.epoch_manager.as_ref(),
+        chain.runtime_adapter.as_ref(),
+    )
+    .unwrap();
+    let data_parts = chain.epoch_manager.num_data_parts();
+    let parity_parts = chain.epoch_manager.num_total_parts() - data_parts;
+    let rs = Arc::new(ReedSolomon::new(data_parts, parity_parts).unwrap());
+    validate_chunk_state_witness(
+        witness,
+        pre_validation_output,
+        chain.epoch_manager.as_ref(),
+        chain.runtime_adapter.as_ref(),
+        &MainStateTransitionCache::default(),
+        chain.chain_store.store(),
+        false,
+        rs,
+    )
+    .unwrap();
 }
 
 #[derive(clap::Parser)]
@@ -169,20 +196,7 @@ impl GenerateWitnessesCmd {
                     &chunk,
                 )
                 .unwrap();
-            let processing_done_tracker = ProcessingDoneTracker::new();
-            let waiter = processing_done_tracker.make_waiter();
-            let data_parts = epoch_manager.num_data_parts();
-            let parity_parts = epoch_manager.num_total_parts() - data_parts;
-            let rs = Arc::new(ReedSolomon::new(data_parts, parity_parts).unwrap());
-            chain
-                .shadow_validate_state_witness(
-                    state_witness,
-                    chain.epoch_manager.as_ref(),
-                    Some(processing_done_tracker),
-                    rs,
-                )
-                .unwrap();
-            waiter.wait();
+            validate_witness(&chain, state_witness);
         }
         println!("Validation finished. Use `RUST_LOG=debug` to see validation result");
     }
@@ -274,20 +288,7 @@ impl ValidateWitnessCmd {
         let witness: ChunkStateWitness = borsh::BorshDeserialize::try_from_slice(&encoded_witness)
             .expect("Failed to deserialize witness");
         let chain = setup_chain(home_dir, near_config, store);
-        let processing_done_tracker = ProcessingDoneTracker::new();
-        let waiter = processing_done_tracker.make_waiter();
-        let data_parts = chain.epoch_manager.num_data_parts();
-        let parity_parts = chain.epoch_manager.num_total_parts() - data_parts;
-        let rs = Arc::new(ReedSolomon::new(data_parts, parity_parts).unwrap());
-        chain
-            .shadow_validate_state_witness(
-                witness,
-                chain.epoch_manager.as_ref(),
-                Some(processing_done_tracker),
-                rs,
-            )
-            .unwrap();
-        waiter.wait();
+        validate_witness(&chain, witness);
         println!("Validation finished. Use `RUST_LOG=debug` to see validation result");
     }
 }
