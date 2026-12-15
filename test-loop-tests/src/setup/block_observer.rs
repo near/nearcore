@@ -70,11 +70,16 @@ impl BlockObservers {
             node_datas.iter().map(|node_data| TestLoopNode { data, node_data }).collect();
         self.entries.retain_mut(|entry| {
             let node = match &entry.source {
-                BlockSource::SlowestNode => nodes
-                    .iter()
-                    .filter(|node| node.is_live())
-                    .min_by_key(|node| node.head().height)
-                    .unwrap(),
+                BlockSource::SlowestNode => {
+                    let Some(node) = nodes
+                        .iter()
+                        .filter(|node| node.is_live())
+                        .min_by_key(|node| node.head().height)
+                    else {
+                        return true;
+                    };
+                    node
+                }
                 BlockSource::Node(identifier) => {
                     nodes.iter().find(|node| node.node_data.identifier == *identifier).unwrap()
                 }
