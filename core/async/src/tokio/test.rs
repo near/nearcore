@@ -400,7 +400,7 @@ async fn test_instrumenting_future() {
 #[tokio::test]
 async fn test_tokio_priority_message_runs_before_queued_messages() {
     struct RecordingActor {
-        handled: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        handled: Arc<parking_lot::Mutex<Vec<&'static str>>>,
     }
     impl Actor for RecordingActor {}
 
@@ -408,7 +408,7 @@ async fn test_tokio_priority_message_runs_before_queued_messages() {
     struct Record(&'static str);
     impl Handler<Record> for RecordingActor {
         fn handle(&mut self, msg: Record) {
-            self.handled.lock().unwrap().push(msg.0);
+            self.handled.lock().push(msg.0);
         }
     }
 
@@ -421,11 +421,11 @@ async fn test_tokio_priority_message_runs_before_queued_messages() {
         fn handle(&mut self, msg: BlockUntilReleased) {
             msg.started.send(()).unwrap();
             msg.release.recv().unwrap();
-            self.handled.lock().unwrap().push("blocking");
+            self.handled.lock().push("blocking");
         }
     }
 
-    let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handled = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let actor_system = ActorSystem::new();
     let handle = actor_system.spawn_tokio_actor(RecordingActor { handled: handled.clone() });
     let priority_sender = handle.priority_sender();
@@ -440,9 +440,6 @@ async fn test_tokio_priority_message_runs_before_queued_messages() {
     release_sender.send(()).unwrap();
     handle.send_async(Record("last")).await.unwrap();
 
-    assert_eq!(
-        *handled.lock().unwrap(),
-        vec!["blocking", "priority", "normal_1", "normal_2", "last"]
-    );
+    assert_eq!(*handled.lock(), vec!["blocking", "priority", "normal_1", "normal_2", "last"]);
     actor_system.stop();
 }
