@@ -75,9 +75,9 @@ responses:
   to `PublicKey::SECP256K1`'s encoding.
 - `PublicKeyHandle::MlDsa65Hash(MlDsa65PublicKeyHandle)` - borsh tag `3`, 32-byte
   SHA3-256 digest. Appears only as a result of parsing a trie key (e.g.
-  `view_access_key_list`) or constructed via `From<&PublicKey>` from a known
-  full ML-DSA-65 pubkey. Cannot sign, cannot verify, never appears in
-  transactions or actions.
+  `view_access_key_list`), in a view request, or constructed via
+  `From<&PublicKey>` from a known full ML-DSA-65 pubkey. Cannot sign, cannot
+  verify, never appears in transactions or actions.
 
 The tag spaces are deliberately disjoint across the two types: `PublicKey`
 owns `{0, 1, 2}`, `PublicKeyHandle` owns `{0, 1, 3}`. Tag `2` (full ML-DSA-65 key)
@@ -121,7 +121,10 @@ counted.
 UX consequence: `view_access_key_list` returns `ml-dsa-65-hash:<bs58>` for
 ML-DSA-65 entries. Wallets and indexers must know their own pubkey to match
 chain entries to known keys. This matches the model already in use for
-ETH-style implicit accounts.
+ETH-style implicit accounts. The requests that name a single key
+(`view_access_key`, `view_gas_key_nonces`, `single_access_key_changes`) take
+either form in their `public_key` field (a `PublicKeyOrHandle`): the full
+pubkey or the `ml-dsa-65-hash:` handle.
 
 Migration is zero, because the trie cannot contain any ML-DSA-65 entry on a
 pre-feature protocol - the action-validation gates prevent it.
@@ -303,10 +306,12 @@ These do not block stabilization and are tracked as follow-up work:
     fork-network entry point maps ML-DSA-65 keys via `map_key_handle`.
 
 2. **Wallet/SDK story for the view-RPC change.** Add the
-   `near-api-js`/`near-cli-rs` side of the change (external repos), document
-   the hash format, and decide whether to expose a separate
-   `view_access_key_hash` endpoint or keep everything inside the `public_key`
-   field with the new prefix.
+   `near-api-js`/`near-cli-rs` side of the change (external repos) and
+   document the hash format. The view requests keep everything inside the
+   `public_key` field with the new prefix, there is no separate endpoint.
+   `near-jsonrpc-client-rs` reads the key out of the `query` "access key ...
+   does not exist while viewing" message as a `PublicKey` and has to accept
+   the handle there too.
 
 3. **Implicit-account derivation for PQ keys.** Briefing's open question (1).
     Not part of this feature, but the access-key hashing here has set the

@@ -1,3 +1,4 @@
+use near_crypto::PublicKeyOrHandle;
 use near_primitives::errors::ActionsValidationError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::types::{AccountId, BlockHeight};
@@ -70,13 +71,13 @@ pub enum RpcQueryError {
     },
     #[error("Access key for public key {public_key} does not exist while viewing")]
     UnknownAccessKey {
-        public_key: near_crypto::PublicKey,
+        public_key: PublicKeyOrHandle,
         block_height: near_primitives::types::BlockHeight,
         block_hash: near_primitives::hash::CryptoHash,
     },
     #[error("Gas key for public key {public_key} does not exist while viewing")]
     UnknownGasKey {
-        public_key: near_crypto::PublicKey,
+        public_key: PublicKeyOrHandle,
         block_height: near_primitives::types::BlockHeight,
         block_hash: near_primitives::hash::CryptoHash,
     },

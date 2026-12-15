@@ -32,7 +32,7 @@ pub const ML_DSA_65_HASH_LENGTH: usize = 32;
 /// Wire-format prefix for an ML-DSA-65 access-key identifier (the SHA3-256
 /// digest, not the full pubkey). Used in `view_access_key_list` responses
 /// and accepted by `PublicKeyHandle::from_str`.
-const ML_DSA_65_HASH_PREFIX: &str = "ml-dsa-65-hash:";
+pub(crate) const ML_DSA_65_HASH_PREFIX: &str = "ml-dsa-65-hash:";
 
 #[derive(Debug, Copy, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(bolero::TypeGenerator))]

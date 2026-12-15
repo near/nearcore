@@ -442,7 +442,7 @@
             "$ref": "#/components/schemas/AccountId"
           },
           "public_key": {
-            "$ref": "#/components/schemas/PublicKey"
+            "$ref": "#/components/schemas/PublicKeyOrHandle"
           }
         },
         "required": [
@@ -8514,6 +8514,11 @@
         "title": "PublicKeyHandle",
         "type": "string"
       },
+      "PublicKeyOrHandle": {
+        "description": "A public key, or its handle as listed by `view_access_key_list`, e.g. `ml-dsa-65-hash:...`.",
+        "title": "PublicKeyOrHandle",
+        "type": "string"
+      },
       "RawStateInit": {
         "description": "Raw bytes containing borsh-serialized `UniversalStateInit`.\n\nThis is the protocol's view of a state init, not a mere transport wrapper: the\naccount ID is SHA3-256 over exactly these bytes. The typed form is a decoded\n*view* of them, used to install the state and to price the action, and it is\nnever re-serialized to derive an ID. From `CanonicalUniversalStateInit` on, only\nthe canonical encoding is accepted (see `UniversalStateInit::from_raw_strict`), so\neach logical value has one ID.\n\nIt also lets an immutable contract pass through a `UniversalStateInit` version it\npredates: the bytes travel verbatim, so a version added after the contract was\ncompiled still works.\n\nBorsh-serializing `RawStateInit` writes a 4-byte length prefix before the\nbytes, which is how the `UniversalStateInit` action carries it as a field;\nover serde the bytes are base64. Neither is what the account ID hashes: that\nis `self.0` alone, never `borsh::to_vec(self)`.",
         "title": "RawStateInit",
@@ -11315,7 +11320,7 @@
                 "$ref": "#/components/schemas/BlockId"
               },
               "public_key": {
-                "$ref": "#/components/schemas/PublicKey"
+                "$ref": "#/components/schemas/PublicKeyOrHandle"
               }
             },
             "required": [
@@ -11335,7 +11340,7 @@
                 "$ref": "#/components/schemas/Finality"
               },
               "public_key": {
-                "$ref": "#/components/schemas/PublicKey"
+                "$ref": "#/components/schemas/PublicKeyOrHandle"
               }
             },
             "required": [
@@ -11352,7 +11357,7 @@
                 "$ref": "#/components/schemas/AccountId"
               },
               "public_key": {
-                "$ref": "#/components/schemas/PublicKey"
+                "$ref": "#/components/schemas/PublicKeyOrHandle"
               },
               "sync_checkpoint": {
                 "$ref": "#/components/schemas/SyncCheckpoint"
@@ -15723,7 +15728,7 @@
           "name": "public_key",
           "required": false,
           "schema": {
-            "$ref": "#/components/schemas/PublicKey"
+            "$ref": "#/components/schemas/PublicKeyOrHandle"
           }
         },
         {

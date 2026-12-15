@@ -905,7 +905,7 @@ async fn fetch_access_key_nonce(
             BlockReference::Finality(Finality::None),
             QueryRequest::ViewAccessKey {
                 account_id: account_id.clone(),
-                public_key: public_key.clone(),
+                public_key: public_key.into(),
             },
         ))
         .await
@@ -938,7 +938,7 @@ async fn fetch_gas_key_nonces(
             BlockReference::Finality(Finality::None),
             QueryRequest::ViewGasKeyNonces {
                 account_id: account_id.clone(),
-                public_key: public_key.clone(),
+                public_key: public_key.into(),
             },
         ))
         .await

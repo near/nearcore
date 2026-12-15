@@ -54,7 +54,7 @@ use crate::universal_state_init::RawStateInit;
 use crate::utils::create_ecc_outcome_id;
 use crate::version::{ProtocolVersion, Version};
 use borsh::{BorshDeserialize, BorshSerialize};
-use near_crypto::{PublicKey, PublicKeyHandle, Signature};
+use near_crypto::{PublicKey, PublicKeyHandle, PublicKeyOrHandle, Signature};
 use near_fmt::{AbbrBytes, Slice};
 use near_parameters::config::CongestionControlConfig;
 use near_parameters::view::CongestionControlConfigView;
@@ -428,7 +428,7 @@ pub enum QueryRequest {
     },
     ViewAccessKey {
         account_id: AccountId,
-        public_key: PublicKey,
+        public_key: PublicKeyOrHandle,
     },
     ViewAccessKeyList {
         account_id: AccountId,
@@ -439,7 +439,7 @@ pub enum QueryRequest {
     },
     ViewGasKeyNonces {
         account_id: AccountId,
-        public_key: PublicKey,
+        public_key: PublicKeyOrHandle,
     },
     CallFunction {
         account_id: AccountId,

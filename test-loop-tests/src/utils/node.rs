@@ -14,7 +14,7 @@ use near_client::client_actor::ClientActor;
 use near_client::{
     Client, ProcessTxRequest, ProcessTxResponse, Query, QueryError, ViewClientActor,
 };
-use near_crypto::PublicKey;
+use near_crypto::PublicKeyOrHandle;
 use near_jsonrpc::client::JsonRpcClient;
 use near_jsonrpc_primitives::errors::RpcError;
 use near_jsonrpc_primitives::types::query::{RpcQueryRequest, RpcQueryResponse};
@@ -287,11 +287,11 @@ impl<'a> TestLoopNode<'a> {
     pub fn view_access_key_query(
         &self,
         account_id: &AccountId,
-        public_key: &PublicKey,
+        public_key: impl Into<PublicKeyOrHandle>,
     ) -> Result<AccessKeyView, QueryError> {
         let response = self.runtime_query(QueryRequest::ViewAccessKey {
             account_id: account_id.clone(),
-            public_key: public_key.clone(),
+            public_key: public_key.into(),
         })?;
         let QueryResponseKind::AccessKey(access_key_view) = response.kind else {
             panic!("unexpected query response type")
@@ -302,11 +302,11 @@ impl<'a> TestLoopNode<'a> {
     pub fn view_gas_key_nonces_query(
         &self,
         account_id: &AccountId,
-        public_key: &PublicKey,
+        public_key: impl Into<PublicKeyOrHandle>,
     ) -> Result<Vec<Nonce>, QueryError> {
         let response = self.runtime_query(QueryRequest::ViewGasKeyNonces {
             account_id: account_id.clone(),
-            public_key: public_key.clone(),
+            public_key: public_key.into(),
         })?;
         let QueryResponseKind::GasKeyNonces(view) = response.kind else {
             panic!("unexpected query response type")

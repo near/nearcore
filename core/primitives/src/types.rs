@@ -8,7 +8,7 @@ use crate::spice::chunk_endorsement::SpiceStoredVerifiedEndorsement;
 use crate::trie_key::TrieKey;
 use borsh::{BorshDeserialize, BorshSerialize};
 pub use chunk_validator_stats::ChunkStats;
-use near_crypto::{PublicKey, PublicKeyHandle};
+use near_crypto::{PublicKey, PublicKeyHandle, PublicKeyOrHandle};
 use near_primitives_core::hash::hash;
 /// Reexport primitive types
 pub use near_primitives_core::types::*;
@@ -53,7 +53,7 @@ pub enum Finality {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct AccountWithPublicKey {
     pub account_id: AccountId,
-    pub public_key: PublicKey,
+    pub public_key: PublicKeyOrHandle,
 }
 
 /// Account info for validators

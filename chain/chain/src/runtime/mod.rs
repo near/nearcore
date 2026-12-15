@@ -20,7 +20,7 @@ use near_async::thread_pool::{
 };
 use near_async::time::{Duration, Instant};
 use near_chain_configs::{GenesisConfig, MIN_GC_NUM_EPOCHS_TO_KEEP, ProtocolConfig};
-use near_crypto::{PublicKey, PublicKeyHandle};
+use near_crypto::{PublicKeyHandle, PublicKeyOrHandle};
 use near_epoch_manager::shard_assignment::account_id_to_shard_id;
 use near_epoch_manager::{EpochManager, EpochManagerAdapter, EpochManagerHandle};
 use near_parameters::{RuntimeConfig, RuntimeConfigStore};
@@ -2772,7 +2772,7 @@ impl near_runtime::adapter::ViewRuntimeAdapter for NightshadeRuntime {
         shard_uid: &ShardUId,
         state_root: MerkleHash,
         account_id: &AccountId,
-        public_key: &PublicKey,
+        public_key: &PublicKeyOrHandle,
     ) -> Result<AccessKey, near_runtime::state_viewer::errors::ViewAccessKeyError> {
         let state_update = self.tries.new_trie_update_view(*shard_uid, state_root);
         self.trie_viewer.view_access_key(&state_update, account_id, public_key)
@@ -2798,7 +2798,7 @@ impl near_runtime::adapter::ViewRuntimeAdapter for NightshadeRuntime {
         shard_uid: &ShardUId,
         state_root: MerkleHash,
         account_id: &AccountId,
-        public_key: &PublicKey,
+        public_key: &PublicKeyOrHandle,
     ) -> Result<Vec<Nonce>, near_runtime::state_viewer::errors::ViewGasKeyNoncesError> {
         let state_update = self.tries.new_trie_update_view(*shard_uid, state_root);
         self.trie_viewer.view_gas_key_nonces(&state_update, account_id, public_key)
