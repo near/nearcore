@@ -7,7 +7,9 @@ use crate::test_utils::{
 use crate::types::{AccountId, Balance, ShardId};
 use borsh::error::LimitExceeded;
 use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
-use near_crypto::{ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH, PublicKey, Signature};
+use near_crypto::{
+    ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH, PublicKey, Signature, StakingKey,
+};
 use ordered_float::NotNan;
 use std::fmt::Debug;
 
@@ -173,6 +175,15 @@ fn keys_and_signatures_charge_only_ml_dsa_boxes() {
     for (bytes, boxed) in signatures() {
         let signature = assert_bounded_charge::<Signature>(&bytes, size_of::<Signature>() + boxed);
         assert_eq!(signature, Signature::try_from_slice(&bytes).unwrap());
+    }
+}
+
+/// A staking key has the encoding of a public key and is charged like one.
+#[test]
+fn staking_keys_charge_like_public_keys() {
+    for (bytes, boxed) in keys() {
+        let key = assert_bounded_charge::<StakingKey>(&bytes, size_of::<StakingKey>() + boxed);
+        assert_eq!(key, StakingKey::try_from_slice(&bytes).unwrap());
     }
 }
 

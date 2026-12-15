@@ -4,10 +4,10 @@ use crate::borsh_bounded;
 use crate::{
     deterministic_account_id::DeterministicAccountStateInit,
     trie_key::GlobalContractCodeIdentifier,
-    universal_state_init::{RawStateInit, UniversalStateInit, state_init_counts},
+    universal_state_init::{RawStateInit, state_init_counts},
 };
 use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
-use near_crypto::PublicKey;
+use near_crypto::{PublicKey, StakingKey};
 use near_primitives_core::account::AccessKey;
 // This type used to be defined here, then moved to core primitives to give access to the vm
 // runtime. Reexporting it here avoids breakage on depending crates.
@@ -313,7 +313,7 @@ pub struct StakeAction {
     #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub stake: Balance,
     /// Validator key which will be used to sign transactions on behalf of signer_id
-    pub public_key: PublicKey,
+    pub public_key: StakingKey,
 }
 
 #[derive(
@@ -452,6 +452,10 @@ impl Action {
         }))
     }
 
+    pub fn stake(stake: Balance, public_key: impl Into<StakingKey>) -> Self {
+        Action::Stake(Box::new(StakeAction { stake, public_key: public_key.into() }))
+    }
+
     /// Whether this is a delegate action (meta transaction). Delegate actions
     /// must not be nested inside one another, so this is the single predicate
     /// the nesting guard and JSON schema filter rely on. Exhaustive by design:
@@ -490,64 +494,6 @@ impl Action {
             Action::UniversalStateInit(a) => a.deposit,
             Action::TransferToGasKey(a) => a.deposit,
             _ => Balance::ZERO,
-        }
-    }
-
-    /// Returns `true` if this action carries (anywhere in its structure) a
-    /// post-quantum public key or signature.
-    ///
-    /// Two layers of exhaustive matching by design: the outer match over
-    /// `Action` variants forces a compile-time decision when a new variant
-    /// is added; `KeyType::is_post_quantum` forces the same for any new
-    /// signature scheme. Do not collapse the action arms into a wildcard.
-    pub fn post_quantum_signatures_required(&self) -> bool {
-        match self {
-            // No key material on the wire.
-            Action::CreateAccount(_)
-            | Action::DeployContract(_)
-            | Action::FunctionCall(_)
-            | Action::Transfer(_)
-            | Action::DeleteAccount(_)
-            | Action::DeployGlobalContract(_)
-            | Action::UseGlobalContract(_)
-            | Action::DeterministicStateInit(_) => false,
-            // Installs access keys as handles; any of them may be an ML-DSA-65 hash.
-            // A state init that does not decode carries no keys as far as this is
-            // concerned; it is rejected by action validation before it can run.
-            Action::UniversalStateInit(a) => UniversalStateInit::from_raw_lenient(&a.state_init)
-                .is_ok_and(|state_init| {
-                    state_init
-                        .access_keys()
-                        .iter()
-                        .any(|handle| handle.key_type().is_post_quantum())
-                }),
-            // Each of these carries a single pubkey.
-            Action::Stake(a) => a.public_key.key_type().is_post_quantum(),
-            Action::AddKey(a) => a.public_key.key_type().is_post_quantum(),
-            Action::DeleteKey(a) => a.public_key.key_type().is_post_quantum(),
-            Action::TransferToGasKey(a) => a.public_key.key_type().is_post_quantum(),
-            Action::WithdrawFromGasKey(a) => a.public_key.key_type().is_post_quantum(),
-            // Recursive: a delegate action carries an inner signer pubkey,
-            // its signature, and a nested set of actions; any of them can
-            // transport post-quantum key material.
-            Action::Delegate(sda) => {
-                sda.delegate_action.public_key.key_type().is_post_quantum()
-                    || sda.signature.key_type().is_post_quantum()
-                    || sda
-                        .delegate_action
-                        .get_actions()
-                        .iter()
-                        .any(Action::post_quantum_signatures_required)
-            }
-            Action::DelegateV2(sda) => {
-                sda.delegate_action.public_key().key_type().is_post_quantum()
-                    || sda.signature.key_type().is_post_quantum()
-                    || sda
-                        .delegate_action
-                        .get_actions()
-                        .iter()
-                        .any(Action::post_quantum_signatures_required)
-            }
         }
     }
 
