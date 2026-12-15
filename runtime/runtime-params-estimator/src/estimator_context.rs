@@ -208,6 +208,7 @@ impl<'c> EstimatorContext<'c> {
             vm_generation: Default::default(),
             cache: Some(Box::new(cache)),
             is_new_chunk: true,
+            prev_validator_proposals: Vec::new(),
             save_receipt_to_tx: false,
             congestion_info,
             bandwidth_requests: BlockBandwidthRequests::empty(),

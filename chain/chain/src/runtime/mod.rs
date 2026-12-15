@@ -46,6 +46,7 @@ use near_primitives::transaction::{
     TransactionEnvelope, ValidatedEcc, ValidatedTransaction, ValidatedTransactionEnvelope,
 };
 use near_primitives::trie_split::TrieSplit;
+use near_primitives::types::validator_stake::{ValidatorStake, ValidatorStakeIter};
 use near_primitives::types::{
     AccountId, Balance, BlockHeight, EpochHeight, EpochId, EpochInfoProvider, Gas, MerkleHash,
     Nonce, NumShards, ShardId, StateRoot, StateRootNode,
@@ -724,6 +725,7 @@ impl NightshadeRuntime {
             memtrie_pin: _memtrie_pin,
         } = chunk;
         let shard_id = shard_uid.shard_id();
+        let prev_validator_proposals: Vec<ValidatorStake> = last_validator_proposals.collect();
         let epoch_id = self.epoch_manager.get_epoch_id_from_prev_block(prev_block_hash)?;
         let validator_accounts_update = {
             let epoch_manager = self.epoch_manager.read();
@@ -748,7 +750,7 @@ impl NightshadeRuntime {
                         shard_layout.account_id_to_shard_id(account_id) == shard_id
                     })
                     .collect();
-                let last_proposals = last_validator_proposals
+                let last_proposals = ValidatorStakeIter::new(&prev_validator_proposals)
                     .filter(|v| shard_layout.account_id_to_shard_id(v.account_id()) == shard_id)
                     .fold(HashMap::new(), |mut acc, v| {
                         let (account_id, stake) = v.account_and_stake();
@@ -839,6 +841,7 @@ impl NightshadeRuntime {
             vm_generation: self.runtime_config_store.vm_generation(current_protocol_version),
             cache: Some(self.compiled_contract_cache.handle()),
             is_new_chunk,
+            prev_validator_proposals,
             save_receipt_to_tx,
             congestion_info,
             bandwidth_requests,

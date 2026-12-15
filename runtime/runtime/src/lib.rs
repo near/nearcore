@@ -254,6 +254,12 @@ pub struct ApplyState {
     pub trie_access_tracker_state: Arc<ext::AccountingState>,
     /// Whether the chunk being applied is new.
     pub is_new_chunk: bool,
+    /// The proposals of the previous chunk of the shard. The stats of `prev_block` do not hold
+    /// them yet, because they reach a block with the header of this chunk. The stake action reads
+    /// them to see the key an account staked with last. A chunk has one proposal per account.
+    /// With SPICE, at an epoch boundary, the list joins the uncertified chunks, oldest first, so
+    /// the last proposal of an account is its latest.
+    pub prev_validator_proposals: Vec<ValidatorStake>,
     /// Whether to record receipt-to-transaction origin mappings.
     pub save_receipt_to_tx: bool,
     /// Congestion level on each shard based on the latest known chunk header of each shard.
@@ -305,6 +311,7 @@ impl ApplyState {
             cache,
             trie_access_tracker_state: Default::default(),
             is_new_chunk: true,
+            prev_validator_proposals: Vec::new(),
             save_receipt_to_tx: false,
             congestion_info: BlockCongestionInfo::default(),
             bandwidth_requests: BlockBandwidthRequests::empty(),
@@ -899,6 +906,7 @@ impl Runtime {
                     account_id,
                     stake,
                     &apply_state.prev_block.hash,
+                    &apply_state.prev_validator_proposals,
                     epoch_info_provider,
                     apply_state.current_protocol_version,
                 )?;

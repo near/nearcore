@@ -541,6 +541,7 @@ impl TrieViewer {
             vm_generation: Default::default(),
             cache: view_state.cache,
             is_new_chunk: false,
+            prev_validator_proposals: Vec::new(),
             save_receipt_to_tx: false,
             congestion_info: Default::default(),
             bandwidth_requests: BlockBandwidthRequests::empty(),

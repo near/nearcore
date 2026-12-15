@@ -280,9 +280,19 @@ staking key: the 32 bytes of the Ed25519 key, then the 32-byte hash
   - A proposal of the account in the current epoch decides, and without one its
     entry in the next epoch's validators does. A chunk that starts an epoch
     looks only at those validators.
-  - Only the proposals recorded in blocks up to the parent block are seen, so
-    those of the preceding chunk are not. A validator that is in the next
-    epoch's validators with a hash is never missed.
+  - Only the proposals recorded in blocks up to the parent block are seen. A
+    proposal is recorded with the header of the next chunk of its shard (with
+    SPICE, with the certified execution result), so the stats lack the
+    proposals of the previous chunk. The runtime adds them from the header of
+    the chunk it applies (`ApplyState::prev_validator_proposals`), also after
+    missing chunks, and the latest proposal of the account decides.
+  - Two gaps remain: earlier stake actions in the chunk being applied, and with
+    SPICE the proposals of chunks whose result is not certified yet, except at
+    an epoch boundary, where the header lists them. An account that is already
+    in the next epoch's validators with a hash is not affected, because only
+    hybrid proposals can have been accepted for it. A new hybrid staker is not
+    protected in the gaps: an Ed25519 stake action there is accepted, and
+    replaces its hybrid proposal.
   - A hybrid proposal that wins no seat still counts until the epoch ends.
   - The account can switch once it is not in the next epoch's validators: after
     its unstake takes effect, or after a kickout. The unstake has to be a stake
@@ -291,8 +301,11 @@ staking key: the 32 bytes of the Ed25519 key, then the 32-byte hash
     account, not the staking key, and a hybrid key with another hash is
     accepted. It protects against an accidental switch, for example by old
     tooling. If the owner of a hybrid staking pool sets an Ed25519 staking key,
-    the pings of the pool fail, including its `stake(0, key)` fallback, until
-    the key is reset. No funds are lost.
+    the calls to the pool still succeed, but the stake action they send is
+    refused, and so is the `stake(0, key)` that `on_stake_action` sends as a
+    fallback. The books of the pool then drift from the locked balance of its
+    account, so withdrawals of unstaked funds can fail until the key is reset.
+    No funds are lost.
 - `next_bp_hash` is computed from the borsh encoding of `ValidatorStake`, so it
   covers the hashes. That makes them part of the epoch sync proof.
   `ValidatorStakeView::V2` carries the hash, so a light client can still

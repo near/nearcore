@@ -543,6 +543,42 @@ fn test_staking_pool_with_hybrid_key() {
     env.node_runner(0).run_until_new_epoch();
     assert!(env.node(0).view_account_query(pool).unwrap().locked > TESTING_INIT_STAKE);
     assert_pool_validator(&env, pool, &validator_key, &pq_key_hash);
+
+    // An owner who sets the plain Ed25519 key gets two refused stake actions: the one that
+    // `update_staking_key` sends, and the `stake(0, key)` that the callback of the pool sends as a
+    // fallback. The call itself succeeds, and the pool stays a validator with its hash.
+    let locked = env.node(0).view_account_query(pool).unwrap().locked;
+    let update_height = env.node(0).head().height;
+    let update_args = serde_json::json!({ "stake_public_key": validator_key.to_string() });
+    let update_tx = env.node(0).tx_call(
+        &owner,
+        pool,
+        "update_staking_key",
+        update_args.to_string().into_bytes(),
+        Balance::ZERO,
+        gas,
+    );
+    let update = env.node_runner(0).execute_tx(update_tx, timeout).unwrap();
+    assert_eq!(update.status, FinalExecutionStatus::SuccessValue(vec![]));
+    let refused_count = update
+        .receipts_outcome
+        .iter()
+        .filter(|receipt| is_downgrade_refusal(&receipt.outcome.status))
+        .count();
+    assert_eq!(refused_count, 2, "{:?}", update.receipts_outcome);
+    env.node_runner(0).run_for_number_of_blocks(5);
+    assert!(proposals_of(&env, pool, update_height).is_empty(), "a refused action proposed");
+    assert_eq!(env.node(0).view_account_query(pool).unwrap().locked, locked);
+    env.node_runner(0).run_until_new_epoch();
+    env.node_runner(0).run_until_new_epoch();
+    assert_pool_validator(&env, pool, &validator_key, &pq_key_hash);
+}
+
+fn is_downgrade_refusal(status: &ExecutionStatusView) -> bool {
+    let ExecutionStatusView::Failure(TxExecutionError::ActionError(err)) = status else {
+        return false;
+    };
+    matches!(err.kind, ActionErrorKind::HybridStakingKeyDowngrade { .. })
 }
 
 /// The final status of a transaction does not show a failed receipt in its tree, such as a

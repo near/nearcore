@@ -222,6 +222,7 @@ impl RuntimeUser {
             vm_generation: VmGeneration(0),
             cache: None,
             is_new_chunk: true,
+            prev_validator_proposals: Vec::new(),
             save_receipt_to_tx: false,
             congestion_info,
             bandwidth_requests: BlockBandwidthRequests::empty(),

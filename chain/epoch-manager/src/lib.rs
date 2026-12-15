@@ -1778,8 +1778,8 @@ impl EpochManager {
         Ok(seat_price.checked_div(u128::from(stake_divisor)).unwrap())
     }
 
-    /// Whether the account stakes with a hybrid key, as seen by a chunk built on top of
-    /// `prev_block_hash`.
+    /// Whether the account stakes with a hybrid key, as seen by a chunk applied in a block whose
+    /// parent is `prev_block_hash`.
     ///
     /// A proposal made in the current epoch overrides everything else, because it decides the
     /// validators of the epoch after next. Without one, the account stays in the validators of the
@@ -1788,9 +1788,19 @@ impl EpochManager {
     /// read. That also avoids the stats row of the previous epoch's last block, which a node that
     /// epoch synced does not have.
     ///
-    /// Only the proposals recorded in blocks up to `prev_block_hash` are seen. A chunk's proposals
-    /// reach a block with the next chunk header, so those of the preceding chunk are still
-    /// missing. A validator that is in the next epoch's validators with a hash is never missed.
+    /// Only the proposals recorded in blocks up to `prev_block_hash` are seen. A proposal is
+    /// recorded with the header of the next chunk of its shard (with SPICE, with the certified
+    /// execution result). The runtime adds the proposals in the header of the chunk it applies,
+    /// which are the ones of the previous chunk, also after missing chunks, see
+    /// `ApplyState::prev_validator_proposals`. Still unseen are:
+    /// - the proposals of earlier actions in the chunk being applied,
+    /// - with SPICE, the proposals of chunks whose result is not certified yet, except at an
+    ///   epoch boundary, where the header lists them.
+    ///
+    /// An account that is already in the next epoch's validators with a hash is not affected,
+    /// because only hybrid proposals can have been accepted for it. A new hybrid staker is not
+    /// protected in the gaps above: an Ed25519 stake action there is accepted, and replaces its
+    /// hybrid proposal.
     pub fn stakes_with_hybrid_key(
         &self,
         prev_block_hash: &CryptoHash,

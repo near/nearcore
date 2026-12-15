@@ -61,6 +61,7 @@ pub(crate) fn action_stake(
     account_id: &AccountId,
     stake: &StakeAction,
     last_block_hash: &CryptoHash,
+    prev_validator_proposals: &[ValidatorStake],
     epoch_info_provider: &dyn EpochInfoProvider,
     current_protocol_version: ProtocolVersion,
 ) -> Result<(), RuntimeError> {
@@ -83,18 +84,6 @@ pub(crate) fn action_stake(
             )));
         }
     };
-    // A stake action replaces the account's proposal, so an Ed25519 key would drop the hash. An
-    // Ed25519 unstake is refused too, because it would replace the proposal with one without the
-    // hash, and a later Ed25519 stake would pass.
-    if proposal.pq_key_hash().is_none()
-        && ProtocolFeature::PostQuantumCheckpoints.enabled(current_protocol_version)
-        && epoch_info_provider.stakes_with_hybrid_key(last_block_hash, account_id)?
-    {
-        result.result =
-            Err(ActionErrorKind::HybridStakingKeyDowngrade { account_id: account_id.clone() }
-                .into());
-        return Ok(());
-    }
     let increment = stake.stake.saturating_sub(account.locked());
 
     if let Some(new_balance) = account.amount().checked_sub(increment) {
@@ -118,6 +107,25 @@ pub(crate) fn action_stake(
             }
         }
 
+        // A stake action replaces the account's proposal, so an Ed25519 key would drop the hash.
+        // An Ed25519 unstake is refused too, because it would replace the proposal with one
+        // without the hash, and a later Ed25519 stake would pass. This is checked after the
+        // failures above, because it reads the stats of the parent block.
+        if proposal.pq_key_hash().is_none()
+            && ProtocolFeature::PostQuantumCheckpoints.enabled(current_protocol_version)
+            && stakes_with_hybrid_key(
+                account_id,
+                prev_validator_proposals,
+                last_block_hash,
+                epoch_info_provider,
+            )?
+        {
+            result.result =
+                Err(ActionErrorKind::HybridStakingKeyDowngrade { account_id: account_id.clone() }
+                    .into());
+            return Ok(());
+        }
+
         result.validator_proposals.push(proposal);
         if stake.stake > account.locked() {
             // We've checked above `account.amount >= increment`
@@ -134,6 +142,24 @@ pub(crate) fn action_stake(
         .into());
     }
     Ok(())
+}
+
+/// Whether the account stakes with a hybrid key. The stats of the parent block do not hold the
+/// proposals of the previous chunk yet, and those are newer, so the latest of them decides first.
+/// What is still unseen is described at `EpochInfoProvider::stakes_with_hybrid_key`.
+fn stakes_with_hybrid_key(
+    account_id: &AccountId,
+    prev_validator_proposals: &[ValidatorStake],
+    last_block_hash: &CryptoHash,
+    epoch_info_provider: &dyn EpochInfoProvider,
+) -> Result<bool, RuntimeError> {
+    // The last proposal of the account is the latest: a chunk has one per account, and the
+    // chunks that SPICE joins at an epoch boundary come oldest first.
+    let latest = prev_validator_proposals.iter().rev().find(|p| p.account_id() == account_id);
+    if let Some(proposal) = latest {
+        return Ok(proposal.pq_key_hash().is_some());
+    }
+    Ok(epoch_info_provider.stakes_with_hybrid_key(last_block_hash, account_id)?)
 }
 
 /// Tries to refund gas to a gas key's balance.
@@ -1338,6 +1364,7 @@ mod tests {
             vm_generation: Default::default(),
             cache: None,
             is_new_chunk: false,
+            prev_validator_proposals: Vec::new(),
             save_receipt_to_tx: false,
             congestion_info: BlockCongestionInfo::default(),
             bandwidth_requests: BlockBandwidthRequests::empty(),
@@ -2640,6 +2667,8 @@ mod tests {
         let epoch_info_provider = near_primitives::test_utils::MockEpochInfoProvider::default();
         let (res, result, _) = run_action_stake_on(
             Balance::from_near(1),
+            Balance::ZERO,
+            &[],
             public_key,
             &epoch_info_provider,
             hybrid_keys_version(),
@@ -2647,9 +2676,12 @@ mod tests {
         (res, result)
     }
 
-    /// Runs a stake action of `alice.near`, who has 10 NEAR and nothing locked.
+    /// Runs a stake action of `alice.near`, who has 10 NEAR and `locked` locked, after the chunk
+    /// before proposed `prev_validator_proposals`.
     fn run_action_stake_on(
         stake: Balance,
+        locked: Balance,
+        prev_validator_proposals: &[ValidatorStake],
         public_key: StakingKey,
         epoch_info_provider: &dyn EpochInfoProvider,
         protocol_version: ProtocolVersion,
@@ -2659,6 +2691,7 @@ mod tests {
             Balance::from_near(10),
             near_primitives::hash::CryptoHash::default(),
         );
+        account.set_locked(locked).unwrap();
         let mut result = ActionResult::default();
         let res = action_stake(
             &mut account,
@@ -2666,6 +2699,7 @@ mod tests {
             &account_id,
             &StakeAction { stake, public_key },
             &near_primitives::hash::CryptoHash::default(),
+            prev_validator_proposals,
             epoch_info_provider,
             protocol_version,
         );
@@ -2727,19 +2761,121 @@ mod tests {
     #[test]
     fn test_action_stake_ed25519_key_downgrading_a_hybrid_staker_is_refused() {
         let provider = hybrid_stakers_provider();
-        for stake in [Balance::from_near(1), Balance::ZERO] {
+        // Staking 1 NEAR from nothing, and unstaking from 1 NEAR.
+        let cases =
+            [(Balance::from_near(1), Balance::ZERO), (Balance::ZERO, Balance::from_near(1))];
+        for (stake, locked) in cases {
             let key = StakingKey::Ed25519(stake_ed25519_key());
             let (res, result, account) =
-                run_action_stake_on(stake, key, &provider, hybrid_keys_version());
+                run_action_stake_on(stake, locked, &[], key, &provider, hybrid_keys_version());
             res.unwrap();
             let expected = ActionErrorKind::HybridStakingKeyDowngrade {
                 account_id: "alice.near".parse().unwrap(),
             };
-            assert_eq!(result.result, Err(expected.into()), "stake {stake}");
+            assert_eq!(result.result, Err(expected.into()), "stake {stake}, locked {locked}");
             assert!(result.validator_proposals.is_empty());
-            assert_eq!(account.locked(), Balance::ZERO);
+            assert_eq!(account.locked(), locked);
             assert_eq!(account.amount(), Balance::from_near(10));
         }
+    }
+
+    /// Failures that need no epoch data come first, so they never pay for the lookup.
+    #[test]
+    fn test_action_stake_cheap_failures_skip_the_hybrid_key_lookup() {
+        let provider = near_primitives::test_utils::MockEpochInfoProvider {
+            fail_hybrid_key_lookup: true,
+            ..Default::default()
+        };
+        let key = || StakingKey::Ed25519(stake_ed25519_key());
+        let version = hybrid_keys_version();
+        let too_much = Balance::from_near(100);
+
+        let (res, result, _) =
+            run_action_stake_on(too_much, Balance::ZERO, &[], key(), &provider, version);
+        res.unwrap();
+        let kind = result.result.unwrap_err().kind;
+        assert!(matches!(kind, ActionErrorKind::TriesToStake { .. }), "{kind:?}");
+
+        let (res, result, _) =
+            run_action_stake_on(Balance::ZERO, Balance::ZERO, &[], key(), &provider, version);
+        res.unwrap();
+        let kind = result.result.unwrap_err().kind;
+        assert!(matches!(kind, ActionErrorKind::TriesToUnstake { .. }), "{kind:?}");
+    }
+
+    fn proposal_of(account_id: &str, pq_hash: Option<u8>) -> ValidatorStake {
+        let account_id: AccountId = account_id.parse().unwrap();
+        let key = PublicKey::ED25519(stake_ed25519_key());
+        let stake = Balance::from_near(1);
+        match pq_hash {
+            Some(byte) => ValidatorStake::new_v2(
+                account_id,
+                key,
+                near_crypto::MlDsa65PublicKeyHandle([byte; 32]),
+                stake,
+            ),
+            None => ValidatorStake::new(account_id, key, stake),
+        }
+    }
+
+    /// The stats of the parent block do not hold the proposals of the previous chunk yet, but
+    /// they are newer, so they decide first, and without a lookup.
+    #[test]
+    fn test_action_stake_ed25519_key_after_a_hybrid_proposal_of_the_previous_chunk_is_refused() {
+        let provider = near_primitives::test_utils::MockEpochInfoProvider {
+            fail_hybrid_key_lookup: true,
+            ..Default::default()
+        };
+        let prev_proposals = [proposal_of("alice.near", Some(3))];
+        let key = StakingKey::Ed25519(stake_ed25519_key());
+        let (res, result, _) = run_action_stake_on(
+            Balance::from_near(1),
+            Balance::ZERO,
+            &prev_proposals,
+            key,
+            &provider,
+            hybrid_keys_version(),
+        );
+        res.unwrap();
+        let expected = ActionErrorKind::HybridStakingKeyDowngrade {
+            account_id: "alice.near".parse().unwrap(),
+        };
+        assert_eq!(result.result, Err(expected.into()));
+        assert!(result.validator_proposals.is_empty());
+    }
+
+    /// Only the proposals of the account count, and the latest of them decides. A list has two
+    /// proposals of an account only with SPICE, at an epoch boundary, where it joins the
+    /// uncertified chunks, oldest first.
+    #[test]
+    fn test_action_stake_ed25519_key_follows_the_latest_proposal_of_the_account() {
+        let provider = near_primitives::test_utils::MockEpochInfoProvider::default();
+        let run = |prev_validator_proposals: &[ValidatorStake]| {
+            let key = StakingKey::Ed25519(stake_ed25519_key());
+            let (res, result, _) = run_action_stake_on(
+                Balance::from_near(1),
+                Balance::ZERO,
+                prev_validator_proposals,
+                key,
+                &provider,
+                hybrid_keys_version(),
+            );
+            res.unwrap();
+            result
+        };
+        let refused = ActionErrorKind::HybridStakingKeyDowngrade {
+            account_id: "alice.near".parse().unwrap(),
+        };
+
+        let result = run(&[proposal_of("bob.near", Some(3))]);
+        assert!(result.result.is_ok(), "{:?}", result.result);
+
+        let result = run(&[proposal_of("alice.near", None), proposal_of("alice.near", Some(3))]);
+        assert_eq!(result.result, Err(refused.into()));
+
+        let result = run(&[proposal_of("alice.near", Some(3)), proposal_of("alice.near", None)]);
+        assert!(result.result.is_ok(), "{:?}", result.result);
+        assert_eq!(result.validator_proposals.len(), 1);
     }
 
     /// A hybrid staker can stay on a hybrid key.
@@ -2750,20 +2886,36 @@ mod tests {
             pq_hash: near_crypto::MlDsa65PublicKeyHandle([3; 32]),
         };
         let provider = hybrid_stakers_provider();
-        let (res, result, _) =
-            run_action_stake_on(Balance::from_near(1), key, &provider, hybrid_keys_version());
+        let (res, result, _) = run_action_stake_on(
+            Balance::from_near(1),
+            Balance::ZERO,
+            &[],
+            key,
+            &provider,
+            hybrid_keys_version(),
+        );
         res.unwrap();
         assert!(result.result.is_ok(), "{:?}", result.result);
         assert_eq!(result.validator_proposals.len(), 1);
     }
 
-    /// The check does not apply before hybrid keys are enabled.
+    /// The check does not apply before hybrid keys are enabled, and the lookup is not even made,
+    /// so replaying old blocks never needs the stats it reads.
     #[test]
     fn test_action_stake_ed25519_key_by_a_hybrid_staker_before_the_feature() {
-        let provider = hybrid_stakers_provider();
+        let provider = near_primitives::test_utils::MockEpochInfoProvider {
+            fail_hybrid_key_lookup: true,
+            ..hybrid_stakers_provider()
+        };
         let key = StakingKey::Ed25519(stake_ed25519_key());
-        let (res, result, _) =
-            run_action_stake_on(Balance::from_near(1), key, &provider, hybrid_keys_version() - 1);
+        let (res, result, _) = run_action_stake_on(
+            Balance::from_near(1),
+            Balance::ZERO,
+            &[],
+            key,
+            &provider,
+            hybrid_keys_version() - 1,
+        );
         res.unwrap();
         assert!(result.result.is_ok(), "{:?}", result.result);
         assert_eq!(result.validator_proposals.len(), 1);
@@ -2777,8 +2929,14 @@ mod tests {
             ..Default::default()
         };
         let key = StakingKey::Ed25519(stake_ed25519_key());
-        let (res, result, account) =
-            run_action_stake_on(Balance::from_near(1), key, &provider, hybrid_keys_version());
+        let (res, result, account) = run_action_stake_on(
+            Balance::from_near(1),
+            Balance::ZERO,
+            &[],
+            key,
+            &provider,
+            hybrid_keys_version(),
+        );
         assert!(matches!(res, Err(RuntimeError::ValidatorError(_))), "{res:?}");
         assert!(result.validator_proposals.is_empty());
         assert_eq!(account.locked(), Balance::ZERO);
