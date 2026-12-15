@@ -112,7 +112,7 @@ pub struct TestLoopV2 {
     pending_denylist: Arc<Mutex<Vec<String>>>,
 }
 
-/// An event waiting to be executed, ordered by the due time and then by ID.
+/// An event waiting to be executed, ordered by the due time, then by priority, then by ID.
 struct EventInHeap {
     event: CallbackEvent,
     due: Duration,
@@ -135,7 +135,9 @@ impl PartialOrd for EventInHeap {
 
 impl Ord for EventInHeap {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.due, self.id).cmp(&(other.due, other.id)).reverse()
+        (self.due, self.event.priority, self.id)
+            .cmp(&(other.due, other.event.priority, other.id))
+            .reverse()
     }
 }
 

@@ -1,7 +1,7 @@
 use crate::futures::{DelayedActionRunner, FutureSpawner};
 use crate::instrumentation::InstrumentedThreadWriterSharedPart;
 use crate::messaging::{AsyncSendError, CanSend, CanSendAsync, HandlerWithContext};
-use crate::tokio::runtime_handle::{TokioRuntimeHandle, TokioRuntimeMessage};
+use crate::tokio::runtime_handle::{TokioPrioritySender, TokioRuntimeHandle, TokioRuntimeMessage};
 use crate::{next_message_sequence_num, pretty_type_name};
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -16,23 +16,47 @@ where
     M: Debug + Send + 'static,
 {
     fn send(&self, message: M) {
-        let seq = next_message_sequence_num();
-        let message_type = pretty_type_name::<M>();
-        tracing::trace!(target: "tokio_runtime", seq, message_type, ?message, "sending sync message");
-
-        let function = |actor: &mut A, ctx: &mut dyn DelayedActionRunner<A>| {
-            actor.handle(message, ctx);
-        };
-
-        let message = TokioRuntimeMessage {
-            seq,
-            enqueued_time_ns: self.instrumentation.current_time(),
-            name: message_type,
-            function: Box::new(function),
-        };
+        let message = sync_message(&self.instrumentation, message);
+        let seq = message.seq;
         if let Err(_) = self.send_message(message) {
             tracing::debug!(target: "tokio_runtime", seq, "ignoring sync message, receiving actor is being shut down");
         }
+    }
+}
+
+impl<A, M> CanSend<M> for TokioPrioritySender<A>
+where
+    A: HandlerWithContext<M> + 'static,
+    M: Debug + Send + 'static,
+{
+    fn send(&self, message: M) {
+        let message = sync_message(&self.0.instrumentation, message);
+        let seq = message.seq;
+        if let Err(_) = self.0.send_priority_message(message) {
+            tracing::debug!(target: "tokio_runtime", seq, "ignoring sync message, receiving actor is being shut down");
+        }
+    }
+}
+
+fn sync_message<A, M>(
+    instrumentation: &InstrumentedThreadWriterSharedPart,
+    message: M,
+) -> TokioRuntimeMessage<A>
+where
+    A: HandlerWithContext<M> + 'static,
+    M: Debug + Send + 'static,
+{
+    let seq = next_message_sequence_num();
+    let message_type = pretty_type_name::<M>();
+    tracing::trace!(target: "tokio_runtime", seq, message_type, ?message, "sending sync message");
+    let function = |actor: &mut A, ctx: &mut dyn DelayedActionRunner<A>| {
+        actor.handle(message, ctx);
+    };
+    TokioRuntimeMessage {
+        seq,
+        enqueued_time_ns: instrumentation.current_time(),
+        name: message_type,
+        function: Box::new(function),
     }
 }
 

@@ -42,9 +42,36 @@ impl PendingEventsSender {
         callback: TestLoopCallback,
         delay: Duration,
     ) {
-        let identifier = self.identifier.clone();
-        (self.sender.0)(CallbackEvent { identifier, description, callback, delay });
+        self.send_event(description, callback, delay, EventPriority::Normal);
     }
+
+    /// Like `send_with_delay`, but the event runs before normal events due at the same time.
+    pub fn send_priority_with_delay(
+        &self,
+        description: String,
+        callback: TestLoopCallback,
+        delay: Duration,
+    ) {
+        self.send_event(description, callback, delay, EventPriority::High);
+    }
+
+    fn send_event(
+        &self,
+        description: String,
+        callback: TestLoopCallback,
+        delay: Duration,
+        priority: EventPriority,
+    ) {
+        let identifier = self.identifier.clone();
+        (self.sender.0)(CallbackEvent { identifier, description, callback, delay, priority });
+    }
+}
+
+/// Events due at the same time run in this order, then in the order they were sent.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum EventPriority {
+    High,
+    Normal,
 }
 
 /// CallbackEvent for testloop is a simple event with a single callback which gets executed. This takes in
@@ -57,4 +84,5 @@ pub(crate) struct CallbackEvent {
     pub(crate) delay: Duration,
     pub(crate) identifier: String,
     pub(crate) description: String,
+    pub(crate) priority: EventPriority,
 }

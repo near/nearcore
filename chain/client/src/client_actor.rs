@@ -272,7 +272,8 @@ pub fn start_client(
     let client_actor = actor_system.spawn_tokio_actor(client_actor_inner);
 
     client_sender_for_sync_jobs.bind(client_actor.clone().into_multi_sender());
-    client_sender_for_client.bind(client_actor.clone().into_multi_sender());
+    client_sender_for_client
+        .bind(ClientSenderForClient::new(client_actor.clone(), client_actor.priority_sender()));
     chain_sender_for_state_sync.bind(client_actor.clone().into_multi_sender());
     chunk_validation_adapter.bind(chunk_validation_actor_addr.clone().into_multi_sender());
 
@@ -289,6 +290,20 @@ pub fn start_client(
 pub struct ClientSenderForClient {
     pub apply_chunks_done: Sender<SpanWrapped<ApplyChunksDoneMessage>>,
     pub on_post_state_ready: Sender<SpanWrapped<PostStateReadyMessage>>,
+}
+
+impl ClientSenderForClient {
+    /// `apply_chunks_done` goes through `priority_sender`, so finished blocks are postprocessed
+    /// before the actor handles its other queued messages.
+    pub fn new(
+        sender: impl CanSend<SpanWrapped<PostStateReadyMessage>> + 'static,
+        priority_sender: impl CanSend<SpanWrapped<ApplyChunksDoneMessage>> + 'static,
+    ) -> Self {
+        Self {
+            apply_chunks_done: priority_sender.into_sender(),
+            on_post_state_ready: sender.into_sender(),
+        }
+    }
 }
 
 #[derive(Clone, MultiSend, MultiSenderFrom)]
@@ -1379,8 +1394,6 @@ impl ClientActor {
                 }
             }
         }
-
-        self.try_process_unfinished_blocks();
 
         let mut delay = near_async::time::Duration::seconds(1);
         let now = self.clock.now_utc();

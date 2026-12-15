@@ -20,8 +20,8 @@ use near_chain_configs::{MutableConfigValue, ReshardingHandle};
 use near_chunks::shards_manager_actor::ShardsManagerActor;
 use near_client::archive::cloud_archival_writer::create_cloud_archival_writer;
 use near_client::archive::cold_store_actor::create_cold_store_actor;
-use near_client::client_actor::ClientActor;
 use near_client::client_actor::ShutdownReason;
+use near_client::client_actor::{ClientActor, ClientSenderForClient};
 use near_client::gc_actor::GCActor;
 use near_client::spice::chunk_executor_actor::ChunkExecutorActor;
 use near_client::spice::chunk_validator_actor::SpiceChunkValidatorActor;
@@ -185,6 +185,7 @@ pub fn setup_client(
 
     let chunk_validation_client_sender = LateBoundSender::<ChunkValidationSender>::new();
 
+    let client_sender_for_client = LateBoundSender::<ClientSenderForClient>::new();
     let client = Client::new(
         test_loop.clock(),
         client_config.clone(),
@@ -203,7 +204,7 @@ pub fn setup_client(
         resharding_sender.as_multi_sender(),
         Arc::new(test_loop.future_spawner(identifier)),
         client_adapter.as_multi_sender(),
-        client_adapter.as_multi_sender(),
+        client_sender_for_client.as_multi_sender(),
         chunk_validation_client_sender.as_multi_sender(),
         block_notification_watch_sender,
         upgrade_schedule.clone(),
@@ -553,6 +554,8 @@ pub fn setup_client(
 
     let client_sender =
         test_loop.data.register_actor(identifier, client_actor, Some(client_adapter));
+    client_sender_for_client
+        .bind(ClientSenderForClient::new(client_sender.clone(), client_sender.priority_sender()));
     let view_client_sender = test_loop.data.register_actor(identifier, view_client_actor, None);
     let state_request_sender = test_loop.data.register_actor(identifier, state_request_actor, None);
     let rpc_handler_sender =

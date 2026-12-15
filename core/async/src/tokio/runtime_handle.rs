@@ -23,6 +23,7 @@ pub(super) struct TokioRuntimeMessage<A> {
 pub struct TokioRuntimeHandle<A> {
     /// The sender is used to send messages to the actor running in the Tokio runtime.
     sender: mpsc::UnboundedSender<TokioRuntimeMessage<A>>,
+    priority_sender: mpsc::UnboundedSender<TokioRuntimeMessage<A>>,
     pub(super) instrumentation: Arc<InstrumentedThreadWriterSharedPart>,
     /// The runtime_handle used to post futures to the Tokio runtime.
     /// This is a handle, meaning it does not prevent the runtime from shutting down.
@@ -39,6 +40,7 @@ impl<A> Clone for TokioRuntimeHandle<A> {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
+            priority_sender: self.priority_sender.clone(),
             instrumentation: self.instrumentation.clone(),
             runtime_handle: self.runtime_handle.clone(),
             cancel: self.cancel.clone(),
@@ -52,6 +54,11 @@ where
 {
     pub fn sender(&self) -> Arc<TokioRuntimeHandle<A>> {
         Arc::new(self.clone())
+    }
+
+    /// Only for rare messages: a steady stream of them keeps normal messages waiting.
+    pub fn priority_sender(&self) -> TokioPrioritySender<A> {
+        TokioPrioritySender(self.clone())
     }
 
     pub fn future_spawner(&self) -> Box<dyn FutureSpawner> {
@@ -68,13 +75,31 @@ impl<A> TokioRuntimeHandle<A> {
         &self,
         message: TokioRuntimeMessage<A>,
     ) -> Result<(), mpsc::error::SendError<TokioRuntimeMessage<A>>> {
+        self.send_message_on(&self.sender, message)
+    }
+
+    pub(super) fn send_priority_message(
+        &self,
+        message: TokioRuntimeMessage<A>,
+    ) -> Result<(), mpsc::error::SendError<TokioRuntimeMessage<A>>> {
+        self.send_message_on(&self.priority_sender, message)
+    }
+
+    fn send_message_on(
+        &self,
+        channel: &mpsc::UnboundedSender<TokioRuntimeMessage<A>>,
+        message: TokioRuntimeMessage<A>,
+    ) -> Result<(), mpsc::error::SendError<TokioRuntimeMessage<A>>> {
         let name = message.name;
-        self.sender.send(message).map(|_| {
+        channel.send(message).map(|_| {
             // Only increment the queue if the message was successfully sent.
             self.instrumentation.queue().enqueue(name);
         })
     }
 }
+
+/// Sends messages that the actor runs before its queued normal messages.
+pub struct TokioPrioritySender<A>(pub(super) TokioRuntimeHandle<A>);
 
 /// See ActorSystem::spawn_tokio_actor.
 pub(crate) fn spawn_tokio_actor<A>(
@@ -107,6 +132,7 @@ impl<A: Actor> Drop for CallStopWhenDropping<A> {
 pub struct TokioRuntimeBuilder<A: Actor + Send + 'static> {
     handle: TokioRuntimeHandle<A>,
     receiver: Option<mpsc::UnboundedReceiver<TokioRuntimeMessage<A>>>,
+    priority_receiver: Option<mpsc::UnboundedReceiver<TokioRuntimeMessage<A>>>,
     shared_instrumentation: Arc<InstrumentedThreadWriterSharedPart>,
     system_cancellation_signal: CancellationToken,
     runtime: Option<Runtime>,
@@ -121,6 +147,8 @@ impl<A: Actor + Send + 'static> TokioRuntimeBuilder<A> {
             .expect("Failed to create Tokio runtime");
 
         let (sender, receiver) = mpsc::unbounded_channel::<TokioRuntimeMessage<A>>();
+        let (priority_sender, priority_receiver) =
+            mpsc::unbounded_channel::<TokioRuntimeMessage<A>>();
         let instrumented_queue = InstrumentedQueue::new(&actor_name);
         let shared_instrumentation =
             InstrumentedThreadWriterSharedPart::new(actor_name, instrumented_queue);
@@ -138,6 +166,7 @@ impl<A: Actor + Send + 'static> TokioRuntimeBuilder<A> {
         let cancel = CancellationToken::new();
         let handle = TokioRuntimeHandle {
             sender,
+            priority_sender,
             runtime_handle: runtime.handle().clone(),
             cancel,
             instrumentation: shared_instrumentation.clone(),
@@ -146,6 +175,7 @@ impl<A: Actor + Send + 'static> TokioRuntimeBuilder<A> {
         Self {
             handle,
             receiver: Some(receiver),
+            priority_receiver: Some(priority_receiver),
             shared_instrumentation,
             system_cancellation_signal,
             runtime: Some(runtime),
@@ -161,6 +191,7 @@ impl<A: Actor + Send + 'static> TokioRuntimeBuilder<A> {
         let inner_runtime_handle = runtime_handle.runtime_handle.clone();
         let runtime = self.runtime.take().unwrap();
         let mut receiver = self.receiver.take().unwrap();
+        let mut priority_receiver = self.priority_receiver.take().unwrap();
         let shared_instrumentation = self.shared_instrumentation.clone();
         let actor_name = pretty_type_name::<A>();
         inner_runtime_handle.spawn(async move {
@@ -172,6 +203,8 @@ impl<A: Actor + Send + 'static> TokioRuntimeBuilder<A> {
             let mut window_update_timer = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tokio::select! {
+                    // Branches are polled in order, so priority messages run before normal ones.
+                    biased;
                     _ = self.system_cancellation_signal.cancelled() => {
                         tracing::debug!(target: "tokio_runtime", actor_name, "shutting down tokio runtime due to actor system shutdown");
                         break;
@@ -184,14 +217,11 @@ impl<A: Actor + Send + 'static> TokioRuntimeBuilder<A> {
                         tracing::trace!(target: "tokio_runtime", "advancing instrumentation window");
                         shared_instrumentation.with_thread_local_writer(|writer| writer.advance_window_if_needed());
                     }
+                    Some(message) = priority_receiver.recv() => {
+                        execute_message(message, &mut actor.actor, &mut runtime_handle, &shared_instrumentation, actor_name);
+                    }
                     Some(message) = receiver.recv() => {
-                        let seq = message.seq;
-                        shared_instrumentation.queue().dequeue(message.name);
-                        tracing::trace!(target: "tokio_runtime", seq, actor_name, "executing message");
-                        let dequeue_time_ns = shared_instrumentation.current_time().saturating_sub(message.enqueued_time_ns);
-                        shared_instrumentation.with_thread_local_writer(|writer| writer.start_event(message.name, dequeue_time_ns));
-                        (message.function)(&mut actor.actor, &mut runtime_handle);
-                        shared_instrumentation.with_thread_local_writer(|writer| writer.end_event(message.name));
+                        execute_message(message, &mut actor.actor, &mut runtime_handle, &shared_instrumentation, actor_name);
                     }
                     // Note: If the sender is closed, that stops being a selectable option.
                     // This is valid: we can spawn a tokio runtime without a handle, just to keep
@@ -200,6 +230,26 @@ impl<A: Actor + Send + 'static> TokioRuntimeBuilder<A> {
             }
         });
     }
+}
+
+fn execute_message<A>(
+    message: TokioRuntimeMessage<A>,
+    actor: &mut A,
+    runtime_handle: &mut TokioRuntimeHandle<A>,
+    shared_instrumentation: &Arc<InstrumentedThreadWriterSharedPart>,
+    actor_name: &str,
+) where
+    A: 'static,
+{
+    let seq = message.seq;
+    shared_instrumentation.queue().dequeue(message.name);
+    tracing::trace!(target: "tokio_runtime", seq, actor_name, "executing message");
+    let dequeue_time_ns =
+        shared_instrumentation.current_time().saturating_sub(message.enqueued_time_ns);
+    shared_instrumentation
+        .with_thread_local_writer(|writer| writer.start_event(message.name, dequeue_time_ns));
+    (message.function)(actor, runtime_handle);
+    shared_instrumentation.with_thread_local_writer(|writer| writer.end_event(message.name));
 }
 
 impl<A> Drop for TokioRuntimeBuilder<A>

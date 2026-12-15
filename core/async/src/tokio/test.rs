@@ -396,3 +396,53 @@ async fn test_instrumenting_future() {
         expected_processing_time_ns, expected_dequeue_time_ns
     );
 }
+
+#[tokio::test]
+async fn test_tokio_priority_message_runs_before_queued_messages() {
+    struct RecordingActor {
+        handled: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+    impl Actor for RecordingActor {}
+
+    #[derive(Debug)]
+    struct Record(&'static str);
+    impl Handler<Record> for RecordingActor {
+        fn handle(&mut self, msg: Record) {
+            self.handled.lock().unwrap().push(msg.0);
+        }
+    }
+
+    #[derive(Debug)]
+    struct BlockUntilReleased {
+        started: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl Handler<BlockUntilReleased> for RecordingActor {
+        fn handle(&mut self, msg: BlockUntilReleased) {
+            msg.started.send(()).unwrap();
+            msg.release.recv().unwrap();
+            self.handled.lock().unwrap().push("blocking");
+        }
+    }
+
+    let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let actor_system = ActorSystem::new();
+    let handle = actor_system.spawn_tokio_actor(RecordingActor { handled: handled.clone() });
+    let priority_sender = handle.priority_sender();
+
+    let (started_sender, started_receiver) = std::sync::mpsc::channel();
+    let (release_sender, release_receiver) = std::sync::mpsc::channel();
+    handle.send(BlockUntilReleased { started: started_sender, release: release_receiver });
+    started_receiver.recv().unwrap();
+    handle.send(Record("normal_1"));
+    handle.send(Record("normal_2"));
+    priority_sender.send(Record("priority"));
+    release_sender.send(()).unwrap();
+    handle.send_async(Record("last")).await.unwrap();
+
+    assert_eq!(
+        *handled.lock().unwrap(),
+        vec!["blocking", "priority", "normal_1", "normal_2", "last"]
+    );
+    actor_system.stop();
+}

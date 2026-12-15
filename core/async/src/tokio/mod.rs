@@ -6,4 +6,4 @@ mod sender;
 mod test;
 
 pub use futures::CancellableFutureSpawner;
-pub use runtime_handle::TokioRuntimeHandle;
+pub use runtime_handle::{TokioPrioritySender, TokioRuntimeHandle};

@@ -82,16 +82,26 @@ where
     A: Actor + HandlerWithContext<M> + 'static,
 {
     fn send(&self, msg: M) {
-        let mut this = self.clone();
-        let description = event_description::<A, M>(&msg);
-        let callback = move |data: &mut TestLoopData| {
-            let actor = data.get_mut(&this.actor_handle);
-            actor.handle(msg, &mut this);
-        };
-        self.pending_events_sender.send_with_delay(
+        let (description, callback) = self.handle_message_event(msg);
+        self.pending_events_sender.send_with_delay(description, callback, self.sender_delay);
+    }
+}
+
+/// Sends messages that run before normal events due at the same time, like
+/// `TokioPrioritySender` does for a tokio actor.
+pub struct TestLoopPrioritySender<A: 'static>(TestLoopSender<A>);
+
+impl<M, A> CanSend<M> for TestLoopPrioritySender<A>
+where
+    M: Debug + Send + 'static,
+    A: Actor + HandlerWithContext<M> + 'static,
+{
+    fn send(&self, msg: M) {
+        let (description, callback) = self.0.handle_message_event(msg);
+        self.0.pending_events_sender.send_priority_with_delay(
             description,
-            Box::new(callback),
-            self.sender_delay,
+            callback,
+            self.0.sender_delay,
         );
     }
 }
@@ -133,6 +143,24 @@ where
     }
 
     /// Returns a new TestLoopSender which sends messages with the given delay.
+    pub fn priority_sender(&self) -> TestLoopPrioritySender<A> {
+        TestLoopPrioritySender(self.clone())
+    }
+
+    fn handle_message_event<M>(&self, msg: M) -> (String, Box<dyn FnOnce(&mut TestLoopData) + Send>)
+    where
+        M: Debug + Send + 'static,
+        A: Actor + HandlerWithContext<M>,
+    {
+        let mut this = self.clone();
+        let description = event_description::<A, M>(&msg);
+        let callback = move |data: &mut TestLoopData| {
+            let actor = data.get_mut(&this.actor_handle);
+            actor.handle(msg, &mut this);
+        };
+        (description, Box::new(callback))
+    }
+
     pub fn with_delay(self, delay: Duration) -> Self {
         Self { sender_delay: delay, ..self }
     }
