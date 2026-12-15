@@ -1,3 +1,4 @@
+// See runtime/near-vm-runner/README.md why we need this.
 #![allow(clippy::duplicate_mod)]
 
 use super::{WASMTIME_VERSION, apply_version_specific_config, wasmtime};
