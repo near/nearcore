@@ -2,7 +2,7 @@
 
 <!-- cspell:ignore crockford -->
 
-This document captures the load-bearing design decisions and known caveats of
+This document captures the main design decisions and known caveats of
 the post-quantum transaction-signature integration. It does not list every
 code change. For full details, read the integration PR
 ([#15731](https://github.com/near/nearcore/pull/15731)), the stabilization PR
@@ -41,10 +41,6 @@ ML-DSA-65 full-access keys already installed (§3).
 - Implementation: `aws_lc_rs::signature::ML_DSA_65` from `aws-lc-rs`, backed
   by `aws-lc-sys` (AWS-LC). nearcore uses the crate's default features. The
   library was recommended by Trail of Bits.
-- Before `aws-lc-rs` 1.18.1, ML-DSA was available only behind the `unstable`
-  cargo feature, and nearcore pinned an exact version. From 1.18.1, ML-DSA is in
-  the stable `signature` module. The older paths under `aws_lc_rs::unstable`
-  remain as deprecated aliases.
 - The workspace `Cargo.toml` specifies `aws-lc-rs = "1.18.2"`, which allows
   any compatible 1.x release. A `Cargo.lock` update alone can therefore change
   the locked version. Rerun the ML-DSA-65 benchmarks whenever the locked version changes.
@@ -79,13 +75,10 @@ trie; tag `3` (hash) is reserved on `PublicKeyHandle` and never decodes as a
 `PublicKey`. This makes "a full ML-DSA-65 key in the trie" and "an ML-DSA-65
 hash used as a signing key" both unrepresentable at the type level.
 
-Before protocol version 88 the hash form never appeared in transactions or
-actions. From protocol version 88, a `UniversalStateInit` action carries an
-encoded state init whose full-access keys are `PublicKeyHandle` values.
-Because transactions and receipts carry that action, the hash form now travels
-inside them. From protocol version 89, an `EccTransaction` can carry a state
-init too. An `EccTransaction` is an external contract call: a call that
-carries no signer, public key, nonce or signature.
+A `UniversalStateInit` action or an `EccTransaction` (an external contract
+call, which has no signer, public key, nonce or signature) can carry a state
+init whose full-access keys are `PublicKeyHandle` values. So the hash form also
+appears in transactions and receipts.
 
 Boxed inner storage (`Box<[u8; 1952]>`, `Box<[u8; 3309]>`, `Box<[u8; 4032]>`)
 is mandatory: an inline-sized variant would inflate every `PublicKey` /
@@ -103,7 +96,10 @@ encoding for an `AccessKey` entry is:
 | ML-DSA-65  | `[tag=3] \|\| sha3_256(domain_tag \|\| raw_pubkey)` (33 bytes total) |
 
 Domain tag: `b"near:ml-dsa-65-pubkey-hash:v1"`, hashed before the pubkey
-bytes. Prevents collisions with other SHA-3 uses in the protocol.
+bytes. Prevents collisions with other SHA-3 uses in the protocol. The tag is
+public as `near_crypto::hash_domain::HashDomainTag::MlDsa65PubkeyV1`, and
+`MlDsa65PublicKey::to_public_key_handle()` computes the hash, so wallets can
+compute the on-trie identifier from their own pubkey.
 
 SHA3-256 was chosen because a 256-bit digest is secure enough for the
 access-key lookup. A short digest also lets a key be named without its full
@@ -117,8 +113,7 @@ from its hash alone (`runtime/runtime/src/universal_account_id.rs`). The
 account id is not the key hash. It is `0u` followed by the Crockford base32
 encoding of the SHA3-256 of the raw state-init bytes. So the account id depends
 on every key, the code and the data in the state init. Any account can also
-add an ML-DSA-65 key with `AddKey`, which has been possible since protocol
-version 85.
+add an ML-DSA-65 key with `AddKey`.
 
 Storage impact: an ML-DSA-65 access key occupies 33 bytes in the trie key
 portion versus 1953 if stored raw - about a 98% reduction. Storage stake
@@ -173,8 +168,7 @@ part of any release.
 ### 5. Variable-time verify
 
 ML-DSA verify is variable-time (rejection sampling on signature generation
-sets up patterns that show as small variance on verify). For the initial
-integration:
+sets up patterns that show as small variance on verify).
 
 - Concrete verify-time distribution from benches at
   `core/crypto/benches/{signatures.rs, verify_distribution.rs,
@@ -199,9 +193,10 @@ integration:
   headroom). The charge is added to the transaction's *burnt* gas (per
   signature, including each `Delegate` action's inner signer), so it raises
   what the signer pays to buy the transaction but never the gas available to
-  the resulting receipts; in-contract cross-contract calls are unaffected. See
-  the verification-pricing note under "Resolved during integration" for the
-  full mechanism.
+  the resulting receipts; in-contract cross-contract calls are unaffected.
+  `RuntimeFeesConfig` holds the charge per scheme in
+  `signature_verification_costs: EnumMap<SignatureKind, ParameterCost>`.
+  ed25519 and secp256k1 cost 0 there; only ML-DSA-65 has the extra charge.
 - Compute for a `Delegate` action's inner signature. Compute is counted
   against each shard's per-chunk compute limit, separately from gas. The inner
   signature is verified in `apply_delegate_action`, on the shard of the outer
@@ -243,12 +238,7 @@ Gas:
 - **Validator / staking keys** remain ed25519-only. `is_valid_staking_key`
   (`core/crypto/src/key_conversion.rs`) returns false for any ML-DSA-65
   variant.
-- **Implicit accounts** (NEAR-style and ETH-style) are unchanged. `0u`
-  universal accounts (protocol version 88) can be created with ML-DSA-65
-  full-access keys listed in their state init; see §3.
-- **Host functions / on-chain verification primitives**: out of scope for the
-  initial transaction-signature integration - `ml_dsa_verify` landed afterwards
-  under its own config gate, see §6.
+- **Implicit accounts** (NEAR-style and ETH-style) are unchanged.
 - **ETH wallet contract** (`integration-tests/src/tests/features/wallet_contract.rs`)
   marks ML-DSA-65 unreachable in the AddKey selector path - wallet contracts
   are explicitly ed25519/secp256k1.
@@ -270,90 +260,25 @@ Gas:
    worst-case observed verify, not the average - this applies to both
    `ml_dsa_65_verification_cost` (§5) and `wasm_ml_dsa_verify_base` (§6).
 
-4. **`view_access_key_list` returns hashes, not pubkeys**, for ML-DSA-65
-   entries. Public-facing wallets/explorers need to know their own pubkey to
-   reconcile.
+4. **`Bs58` helper allocates on the heap.** ML-DSA-65 pubkeys and signatures
+   are too large for a fixed 96-byte stack buffer.
 
-5. **`Bs58` helper now allocates** (was stack-bounded to 96 bytes via
-   `debug_assert!`). ML-DSA-65 pubkeys/signatures exceed that bound by
-   ~20×; the dynamic allocation is necessary. ed25519/secp256k1 display
-   paths still hit the heap once each but the impact is negligible.
+## Transaction size
 
-6. **The hash form is structurally separated from the full-key form.** The
-   trie returns a `PublicKeyHandle::MlDsa65`, which is a distinct type from
-   `PublicKey`; `Signature::verify` cannot even be expressed against a
-   `PublicKeyHandle`. Code paths that fetch an access key from state and then
-   want to verify a signature against it must obtain the full pubkey from
-   the wire (the transaction or action carries it).
-
-7. **Schema hash cascade.** Adding the new variants to `PublicKey` and
-   `Signature` changed their `ProtocolSchema` hashes, which cascaded to
-   every containing type (`Transaction`, `Action`, `Receipt`, etc.).
-   `tools/protocol-schema-check/res/protocol_schema.toml` was regenerated when
-   the variants were introduced. Stabilization changed only protocol-version
-   numbers, not type structure. The schema therefore needed no further update,
-   and the schema check reports no changes.
-
-## Resolved during integration
-
-These were tracked as open during development and are now done; recorded here
-so the history is legible:
-
-- **Rosetta-RPC ML-DSA-65 representation.** `chain/rosetta-rpc/src/models.rs`
-  now carries `CurveType::MlDsa65` and `SignatureType::MlDsa65`, with the
-  `From<KeyType> for CurveType`, `TryFrom<&PublicKey>`, and `SignatureType`
-  conversions all implemented (no `unreachable!()` / panic) and unit-tested.
-  The upstream Mesh `CurveType` addition landed as
-  [mesh-specifications#129](https://github.com/coinbase/mesh-specifications/pull/129);
-  Mesh clients that haven't picked it up yet may reject the new value, which
-  is accepted.
-- **Verification pricing.** Signature verification is charged as gas at
-  transaction conversion via `signature_verification_costs:
-  EnumMap<SignatureKind, ParameterCost>` on `RuntimeFeesConfig`, fed by the
-  `ml_dsa_65_verification_cost` parameter (§5). ed25519/secp256k1 stay 0 for
-  backwards compatibility; only ML-DSA-65 carries the extra 100 Ggas charge.
-  See "size axis" below for the matching accounting fix.
-- **Domain-tag export.** The hash domain tag is public as
-  `near_crypto::hash_domain::HashDomainTag::MlDsa65PubkeyV1` (with a public
-  `as_bytes()`); `MlDsa65PublicKey::to_public_key_handle()` is the public hash
-  helper. Wallets can recompute the on-trie identifier from their own pubkey.
-- **Test-loop integration tests.** `test-loop-tests/src/tests/ml_dsa_access_key.rs`
-  (full-access and function-call key end-to-end) and
-  `ml_dsa_verification_cost.rs` (outer-tx and inner-delegate gas charge) cover
-  the protocol-boundary behaviour.
-- **View-RPC lookup.** No separate hash lookup endpoint was added.
-  `view_access_key` and `view_gas_key_nonces` take the full public key, and
-  `view_access_key_list` returns ML-DSA-65 keys as `ml-dsa-65-hash:<bs58>`.
-- **Post-quantum accounts.** `0u` universal accounts (protocol version 88)
-  can be created with ML-DSA-65 full-access keys, installed from their hashes
-  (§3). The account id is derived from the whole state init, not from a single
-  key hash.
-
-### Size axis (accounting done, pricing deferred)
-
-`SignedTransaction::get_size()` counts only the inner `Transaction` body, so it
-under-counted every ML-DSA-65 tx by its ~3.3 KiB signature - including inside
-`combined_transactions_size_limit`, the bound on transaction bytes carried by
-the `ChunkStateWitness`. `SignedTransaction::wire_size()` returns the full
-borsh length (signature included), and `size_for_limits()` uses it for the
-`max_transaction_size` and `combined_transactions_size_limit` gates. The
-mempool counts `wire_size()` unconditionally, since it physically buffers the
-signature. *Pricing* the extra
-size - e.g. a per-wire-byte gas surcharge at conversion time, mirroring the
-verify cost - is deferred: the accounting fix closes the witness-honesty gap on
-its own, independent of any later pricing decision. A per-byte component on
-`AddKey`/`DeleteKey` for the ~1952-byte pubkey they carry on the wire is in the
-same deferred bucket.
+`SignedTransaction::get_size()` counts only the inner `Transaction` body.
+`SignedTransaction::wire_size()` returns the full borsh length, signature
+included, and `size_for_limits()` uses it for the `max_transaction_size` and
+`combined_transactions_size_limit` checks. The mempool also counts
+`wire_size()`. No gas is charged for the extra size of an ML-DSA-65 signature,
+for example a per-byte surcharge at conversion time. `AddKey` and `DeleteKey`
+also have no per-byte charge for the ~1952-byte pubkey they carry.
 
 Action receipts carry the signer's full key in `signer_public_key`, or in
-`AuthorizationContext::AccessKey` for `ActionReceiptV3` (introduced in protocol
-version 89). For an ML-DSA-65 signer, the `signer_account_pk` host function
+`AuthorizationContext::AccessKey` for `ActionReceiptV3`. For an ML-DSA-65 signer, the `signer_account_pk` host function
 returns the 1953-byte borsh-encoded key, and the contract pays the
 register-write cost for all 1953 bytes.
 
-## Remaining follow-ups (post-stabilization)
-
-These do not block stabilization and are tracked as follow-up work:
+## Known gaps
 
 1. **Mirror `show-keys from-pubkey` only accepts full pubkeys.**
     `tools/mirror/src/key_util.rs::map_pub_key` parses a `PublicKey`, so the
@@ -363,4 +288,4 @@ These do not block stabilization and are tracked as follow-up work:
 
 2. **Wallet/SDK support for the hash form.** Add support for the
    `ml-dsa-65-hash:<bs58>` key format to `near-api-js` and `near-cli-rs`
-   (external repos). The RPC side is decided; see "View-RPC lookup" above.
+   (external repos). The RPC format is described in §3.
