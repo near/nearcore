@@ -4,27 +4,15 @@
 
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
-use crate::setup::env::TestLoopEnv;
-use near_async::time::Duration;
+use crate::tests::sync::util::await_sync_hash;
 use near_chain::Chain;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::block::Block;
-use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::merklize;
 use near_primitives::sharding::ChunkHashHeight;
 use near_primitives::state_sync::ShardStateSyncResponseHeader;
 use near_primitives::types::{BlockHeight, ShardId, ShardIndex};
 use std::collections::HashMap;
-
-fn await_sync_hash(env: &mut TestLoopEnv) -> CryptoHash {
-    env.node_runner(0).run_until_new_epoch();
-    env.node_runner(0).run_until(
-        |node| node.client().chain.get_sync_hash(&node.head().last_block_hash).unwrap().is_some(),
-        Duration::seconds(20),
-    );
-    let node = env.node(0);
-    node.client().chain.get_sync_hash(&node.head().last_block_hash).unwrap().unwrap()
-}
 
 /// Every merkle path and the state root node stay valid for the other shard, so only the chunk's
 /// index in the block tells the two chunks apart.

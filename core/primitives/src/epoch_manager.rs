@@ -1,5 +1,5 @@
 use crate::num_rational::Rational32;
-use crate::shard_layout::ShardLayout;
+use crate::shard_layout::{MAX_SUPPORTED_SHARDS, ShardLayout};
 use crate::types::validator_stake::ValidatorStake;
 use crate::types::{
     AccountId, Balance, BlockChunkValidatorStats, BlockHeightDelta, NonZeroEpochHeight, NumSeats,
@@ -15,8 +15,6 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const AGGREGATOR_KEY: &[u8] = b"AGGREGATOR";
-
 /// Configuration for dynamic resharding feature
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DynamicReshardingConfig {
@@ -28,7 +26,7 @@ pub struct DynamicReshardingConfig {
     /// usage below this ratio, parent shard will *not* be marked for split.
     pub min_child_memory_usage: u64,
     /// Maximum number of shards in the network. When this number is reached, no further
-    /// resharding will be scheduled.
+    /// resharding will be scheduled. Must not exceed `MAX_SUPPORTED_SHARDS`.
     pub max_number_of_shards: NumShards,
     /// Minimum number of epochs until next resharding can be scheduled.
     /// Must be greater than `0`: allowing back-to-back reshardings is unsafe because
@@ -51,7 +49,7 @@ impl Default for DynamicReshardingConfig {
         Self {
             memory_usage_threshold: 999_999_999_999_999,
             min_child_memory_usage: 999_999_999_999_999,
-            max_number_of_shards: 999_999_999_999_999,
+            max_number_of_shards: MAX_SUPPORTED_SHARDS as NumShards,
             min_epochs_between_resharding: NonZeroEpochHeight::new(999_999_999_999_999).unwrap(),
             force_split_shards: vec![],
             block_split_shards: vec![],
@@ -400,13 +398,30 @@ impl EpochConfigStore {
         let mut store = Self::load_default_epoch_configs(chain_id);
 
         if !store.is_empty() {
-            return Some(Self { store });
+            return Some(Self::new(store));
         }
         if let Some(config_dir) = config_dir {
             store = Self::load_epoch_config_from_file_system(config_dir.to_str().unwrap());
         }
 
-        if store.is_empty() { None } else { Some(Self { store }) }
+        if store.is_empty() { None } else { Some(Self::new(store)) }
+    }
+
+    fn new(store: BTreeMap<ProtocolVersion, Arc<EpochConfig>>) -> Self {
+        for config in store.values() {
+            Self::assert_config_valid(config);
+        }
+        Self { store }
+    }
+
+    /// sanity check to make sure that the config is valid.
+    fn assert_config_valid(config: &EpochConfig) {
+        let max_num_shards = config.max_num_shards();
+        assert!(
+            max_num_shards <= MAX_SUPPORTED_SHARDS as NumShards,
+            "epoch config invalid: max_num_shards \
+                 ({max_num_shards}) exceeds MAX_SUPPORTED_SHARDS ({MAX_SUPPORTED_SHARDS})",
+        );
     }
 
     /// Loads the default epoch configs for the given chain from the CONFIGS array.
@@ -457,7 +472,7 @@ impl EpochConfigStore {
     }
 
     pub fn test(store: BTreeMap<ProtocolVersion, Arc<EpochConfig>>) -> Self {
-        Self { store }
+        Self::new(store)
     }
 
     pub fn test_single_version(
@@ -521,8 +536,9 @@ impl EpochConfigStore {
 
 #[cfg(test)]
 mod tests {
-    use super::EpochConfigStore;
+    use super::{DynamicReshardingConfig, EpochConfigStore, ShardLayoutConfig};
     use crate::epoch_manager::EpochConfig;
+    use crate::shard_layout::MAX_SUPPORTED_SHARDS;
     use near_primitives_core::types::ProtocolVersion;
     use near_primitives_core::version::PROTOCOL_VERSION;
     use num_rational::Rational32;
@@ -635,6 +651,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds MAX_SUPPORTED_SHARDS")]
+    fn store_rejects_config_above_max_supported_shards() {
+        let mut config = EpochConfigStore::for_chain_id("mainnet", None)
+            .unwrap()
+            .get_config(PROTOCOL_VERSION)
+            .as_ref()
+            .clone();
+        config.shard_layout_config = ShardLayoutConfig::Dynamic {
+            dynamic_resharding_config: DynamicReshardingConfig {
+                max_number_of_shards: MAX_SUPPORTED_SHARDS as u64 + 1,
+                ..Default::default()
+            },
+        };
+        EpochConfigStore::test_single_version(PROTOCOL_VERSION, config);
     }
 
     fn parse_config_file(chain_id: &str, protocol_version: ProtocolVersion) -> Option<EpochConfig> {

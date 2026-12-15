@@ -1,5 +1,5 @@
 use crate::spice::chunk_executor_actor::receipt_proof_exists;
-use crate::spice::data_manager::{DataId, ReceiptProofId};
+use crate::spice::data_manager::{CodedId, ReceiptProofId};
 use near_chain::spice::chunk_application::shards_applied_itself;
 use near_chain::{Block, Error};
 use near_epoch_manager::EpochManagerAdapter;
@@ -50,14 +50,18 @@ pub(crate) fn needed_items(
     shard_tracker: &ShardTracker,
     me: Option<&AccountId>,
     block: &BlockHeader,
-) -> Result<Vec<DataId>, Error> {
+) -> Result<Vec<CodedId>, Error> {
     let NeededShards { sources, destinations } =
         needed_shards(epoch_manager, shard_tracker, me, block)?;
     // TODO(spice-resharding): Handle resharding
     let mut ids = Vec::with_capacity(sources.len() * destinations.len());
     for from_shard in sources {
         for to_shard in &destinations {
-            ids.push(DataId::receipt_proof(*block.hash(), from_shard, *to_shard));
+            ids.push(CodedId::ReceiptProof(ReceiptProofId::new(
+                *block.hash(),
+                from_shard,
+                *to_shard,
+            )));
         }
     }
     Ok(ids)
@@ -91,13 +95,19 @@ pub(crate) fn is_done(store: &Store, source: &SpiceChunkId, to_shard: ShardId) -
     receipt_proof_exists(store, &source.block_hash, to_shard, source.shard_id)
 }
 
+/// Whether this node may start tracking an untracked proof of a processed block: never. A pushed
+/// proof is tracked at its block's trigger, a pull-only one before it is pulled.
+pub(crate) fn may_still_be_tracked() -> bool {
+    false
+}
+
 /// The proofs into every shard from every chunk `block` certifies, whether or not they are pushed
 /// to this node: the item's map, chosen when it was tracked, decides.
 pub(crate) fn made_pullable_by(
     chain_store: &ChainStoreAdapter,
     epoch_manager: &dyn EpochManagerAdapter,
     block: &Block,
-) -> Result<Vec<DataId>, Error> {
+) -> Result<Vec<CodedId>, Error> {
     let mut shards_by_source_block: HashMap<CryptoHash, Vec<ShardId>> = HashMap::new();
     let mut ids = Vec::new();
     for (source, _) in block.spice_core_statements().iter_execution_results() {
@@ -115,7 +125,7 @@ pub(crate) fn made_pullable_by(
             }
         };
         for to_shard in to_shards.iter() {
-            ids.push(DataId::ReceiptProof(ReceiptProofId {
+            ids.push(CodedId::ReceiptProof(ReceiptProofId {
                 source: source.clone(),
                 to_shard: *to_shard,
             }));

@@ -23,6 +23,5 @@ near-chain.workspace = true
 nearcore.workspace = true
 
 [dev-dependencies]
-testlib.workspace = true
 serde_json.workspace = true
 near-client.workspace = true

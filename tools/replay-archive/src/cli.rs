@@ -253,7 +253,7 @@ impl ReplayController {
                 shard_id,
                 replay_output.outgoing_receipts,
             );
-            let _ = store_update.commit()?;
+            store_update.commit();
         }
 
         Ok(ReplayBlockOutput::Replayed(block, total_gas_burnt))
@@ -470,7 +470,7 @@ impl ReplayController {
             shuffle_receipt_proofs(&mut receipts, get_receipts_shuffle_salt(block));
             store_update.save_incoming_receipt(&block_hash, shard_id, Arc::new(receipts));
         }
-        store_update.commit().unwrap();
+        store_update.commit();
         Ok(())
     }
 
@@ -494,7 +494,7 @@ impl ReplayController {
             self.epoch_manager.as_ref(),
             &mut store_update,
         )?;
-        let _ = store_update.commit()?;
+        store_update.commit();
         Ok(())
     }
 }

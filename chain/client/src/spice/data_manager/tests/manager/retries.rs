@@ -618,7 +618,7 @@ fn the_requests_for_pushed_items_precede_and_never_share_a_request_with_pull_onl
     manager.track_block(&blocks[1]);
     manager.certify_up_to(blocks[1].header().height());
     let pull_only_source = manager.certified_chunk(&blocks[0], 0);
-    let pull_only_id = receipt_id(&blocks[0], 0, 1);
+    let pull_only_id = RequestedId::Coded(coded(&receipt_id(&blocks[0], 0, 1)).clone());
 
     let requests = manager.need(1, &[pull_only_source]);
 

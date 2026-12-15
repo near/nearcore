@@ -15,6 +15,7 @@ use near_chain_configs::test_genesis::{
 };
 use near_chain_configs::test_utils::TestClientConfigParams;
 use near_chain_configs::{ClientConfig, DumpConfig, Genesis, SyncConfig, TrackedShardsConfig};
+use near_epoch_manager::EarlyKickoutThresholds;
 use near_jsonrpc::RpcConfig;
 use near_jsonrpc::client::{JsonRpcClient, RpcTransport};
 use near_jsonrpc::sharded_rpc::ShardedRpcNode;
@@ -24,13 +25,15 @@ use near_primitives::gas::Gas;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::types::{AccountId, Balance, BlockHeight, NumBlocks, NumShards};
 use near_primitives::upgrade_schedule::ProtocolUpgradeVotingSchedule;
-use near_primitives::version::{ProtocolVersion, get_protocol_upgrade_schedule};
+use near_primitives::version::{
+    ProtocolVersion, get_protocol_upgrade_schedule_without_env_override,
+};
 use near_primitives_core::num_rational::Rational32;
+use near_store::StoreConfig;
 use near_store::archive::cloud_storage::bucket_config::BucketConfig;
 use near_store::archive::cloud_storage::config::test_cloud_archival_config;
 use near_store::genesis::initialize_genesis_state;
 use near_store::test_utils::{TestNodeStorage, create_test_node_storage};
-use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -72,6 +75,7 @@ pub(crate) struct TestLoopBuilder {
     /// Upgrade schedule which determines when the clients start voting for new protocol versions.
     /// If not explicitly set, the chain_id from genesis determines the schedule.
     upgrade_schedule: Option<ProtocolUpgradeVotingSchedule>,
+    early_kickout_thresholds: EarlyKickoutThresholds,
     /// Accounts whose clients should be configured in an RPC pool.
     rpc_pool: Option<Vec<AccountId>>,
     /// Archive-wide config for cloud archival clients. Defaults to
@@ -109,6 +113,7 @@ impl TestLoopBuilder {
             enable_rpc: false,
             rpc_config: RpcConfig::default(),
             upgrade_schedule: None,
+            early_kickout_thresholds: EarlyKickoutThresholds::default(),
             rpc_pool: None,
             bucket_config: BucketConfig::canonical(),
             rpc_pool_fault_handles: HashMap::new(),
@@ -327,6 +332,16 @@ impl TestLoopBuilder {
         self
     }
 
+    pub fn add_non_validator_clients<'a>(
+        mut self,
+        accounts: impl IntoIterator<Item = &'a AccountId>,
+    ) -> Self {
+        for account_id in accounts {
+            self = self.add_non_validator_client(account_id);
+        }
+        self
+    }
+
     /// Set the accounts whose clients should be configured as cold DB split store archival nodes in the test loop.
     /// These accounts must already be in the `clients` list.
     pub(crate) fn cold_storage_archival_clients(self, accounts: Vec<AccountId>) -> Self {
@@ -426,6 +441,8 @@ impl TestLoopBuilder {
         self
     }
 
+    /// Sets whether nodes load memtries for their tracked shards. Nodes added
+    /// later with `TestLoopEnv::node_state_builder` start from this setting too.
     pub fn load_memtries_for_tracked_shards(mut self, load_memtries: bool) -> Self {
         self.load_memtries_for_tracked_shards = load_memtries;
         self
@@ -438,6 +455,11 @@ impl TestLoopBuilder {
 
     pub fn protocol_upgrade_schedule(mut self, schedule: ProtocolUpgradeVotingSchedule) -> Self {
         self.upgrade_schedule = Some(schedule);
+        self
+    }
+
+    pub fn early_kickout_thresholds(mut self, thresholds: EarlyKickoutThresholds) -> Self {
+        self.early_kickout_thresholds = thresholds;
         self
     }
 
@@ -574,9 +596,9 @@ impl TestLoopBuilder {
             self.test_loop.data.register_actor("UnreachableActor", UnreachableActor {}, None);
         self.test_loop.data.denylist().lock().insert("UnreachableActor".to_string());
 
-        let upgrade_schedule = self
-            .upgrade_schedule
-            .unwrap_or_else(|| get_protocol_upgrade_schedule(&genesis.config.chain_id));
+        let upgrade_schedule = self.upgrade_schedule.unwrap_or_else(|| {
+            get_protocol_upgrade_schedule_without_env_override(&genesis.config.chain_id)
+        });
         let node_datas = self.test_loop.data.register_data(Vec::new());
         let shared_state = SharedState {
             genesis,
@@ -586,6 +608,7 @@ impl TestLoopBuilder {
             runtime_config_store: self.runtime_config_store,
             network_shared_state: TestLoopNetworkSharedState::new(unreachable_actor_sender),
             upgrade_schedule,
+            early_kickout_thresholds: self.early_kickout_thresholds,
             chunks_storage: Default::default(),
             drop_conditions: Default::default(),
             load_memtries_for_tracked_shards: self.load_memtries_for_tracked_shards,
@@ -593,7 +616,6 @@ impl TestLoopBuilder {
             warmup_pending,
             bucket_config: self.bucket_config.clone(),
             task_delay_fn: self.task_delay_fn.clone(),
-            spice_endorsement_delay: Arc::new(Mutex::new(Default::default())),
             spice_partial_data_faults: Default::default(),
             node_datas,
         };
@@ -639,6 +661,7 @@ impl TestLoopBuilder {
             .cold_storage(enable_cold_storage)
             .cloud_storage(enable_cloud_storage)
             .bucket_config(self.bucket_config.clone())
+            .load_memtries_for_tracked_shards(self.load_memtries_for_tracked_shards)
             .config_modifier(config_modifier)
             .build()
     }
@@ -652,6 +675,7 @@ pub struct NodeStateBuilder<'a> {
     enable_cold_storage: bool,
     enable_cloud_storage: bool,
     bucket_config: BucketConfig,
+    store_config: StoreConfig,
     config_modifier: Option<Box<dyn Fn(&mut ClientConfig) + 'a>>,
 }
 
@@ -664,6 +688,10 @@ impl<'a> NodeStateBuilder<'a> {
             enable_cold_storage: false,
             enable_cloud_storage: false,
             bucket_config: BucketConfig::canonical(),
+            store_config: StoreConfig {
+                load_memtries_for_tracked_shards: true,
+                ..Default::default()
+            },
             config_modifier: None,
         }
     }
@@ -688,6 +716,11 @@ impl<'a> NodeStateBuilder<'a> {
         self
     }
 
+    pub fn load_memtries_for_tracked_shards(mut self, load_memtries: bool) -> Self {
+        self.store_config.load_memtries_for_tracked_shards = load_memtries;
+        self
+    }
+
     pub fn config_modifier(mut self, modifier: impl Fn(&mut ClientConfig) + 'a) -> Self {
         self.config_modifier = Some(Box::new(modifier));
         self
@@ -697,7 +730,13 @@ impl<'a> NodeStateBuilder<'a> {
         let client_config = self.create_client_config();
         let storage = self.setup_storage(client_config.chain_id.clone());
         let account_id = self.account_id.unwrap();
-        NodeSetupState { account_id, client_config, storage, validator_signer: None }
+        NodeSetupState {
+            account_id,
+            client_config,
+            storage,
+            validator_signer: None,
+            store_config: self.store_config,
+        }
     }
 
     fn create_client_config(&self) -> ClientConfig {

@@ -281,7 +281,7 @@ mod tests {
             &first_spice,
         )
         .unwrap();
-        chain_store_update.commit().unwrap();
+        chain_store_update.commit();
 
         let seeded =
             boundary_uncertified_chunks(epoch_manager.as_ref(), last_pre_spice.header()).unwrap();

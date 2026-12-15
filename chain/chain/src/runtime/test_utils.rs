@@ -40,16 +40,15 @@ impl NightshadeRuntime {
     }
 
     pub fn test_with_trie_config(
-        home_dir: &Path,
         store: Store,
         compiled_contract_cache: Box<dyn ContractRuntimeCache>,
         genesis_config: &GenesisConfig,
         epoch_manager: Arc<EpochManagerHandle>,
         runtime_config_store: Option<RuntimeConfigStore>,
         trie_config: TrieConfig,
+        state_snapshot_config: StateSnapshotConfig,
         gc_num_epochs_to_keep: u64,
         is_cloud_archival_writer: bool,
-        snapshot_every_n_epochs: u64,
         save_receipt_to_tx: bool,
         max_gas_burnt_view: Option<Gas>,
     ) -> Arc<Self> {
@@ -64,10 +63,7 @@ impl NightshadeRuntime {
             runtime_config_store,
             gc_num_epochs_to_keep,
             trie_config,
-            StateSnapshotConfig::enabled_with_cadence(
-                home_dir.join("data"),
-                snapshot_every_n_epochs,
-            ),
+            state_snapshot_config,
             DEFAULT_STATE_PARTS_COMPRESSION_LEVEL,
             RuntimeOptions {
                 is_cloud_archival_writer,

@@ -116,7 +116,7 @@ impl BlockSync {
     /// pub for testing
     #[instrument(
         target = "sync",
-        level = "debug",
+        level = "trace",
         skip_all,
         fields(head_last_block_hash, head_height, header_head_height, num_requests)
     )]
@@ -167,7 +167,7 @@ impl BlockSync {
                 },
             };
             if let BlockKnowledge::Known(err) = chain.check_block_known(&next_hash) {
-                tracing::debug!(
+                tracing::trace!(
                     target: "sync",
                     block_hash = ?next_hash,
                     ?err,
@@ -189,7 +189,7 @@ impl BlockSync {
             };
 
             if let Some(peer) = peer {
-                tracing::debug!(
+                tracing::trace!(
                     target: "sync",
                     block_hash = ?next_hash,
                     block_height = next_height,

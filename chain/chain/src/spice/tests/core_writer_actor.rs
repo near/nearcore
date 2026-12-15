@@ -734,7 +734,7 @@ fn test_certified_last_pre_spice_result_mismatching_local_apply_panics() {
         &shard_uid,
         ChunkExtra::new_with_only_state_root(&CryptoHash::hash_bytes(b"local")).into(),
     );
-    store_update.commit().unwrap();
+    store_update.commit();
 
     let chunks = last_pre_spice.chunks();
     let chunk_header =

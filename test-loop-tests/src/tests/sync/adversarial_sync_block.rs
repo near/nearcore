@@ -79,7 +79,7 @@ fn test_forged_sync_block_body_is_rejected() {
 
     // The victim publishes its sync hash on entering StateSync. The interceptor needs it to
     // tell the sync-hash request from the prev/extra block requests: only the sync-hash block
-    // goes to the orphan pool, and only the orphan pool body is ever read back.
+    // is kept in memory by the chain, and only that body is ever read back.
     let sync_hash: Arc<Mutex<Option<CryptoHash>>> = Arc::new(Mutex::new(None));
     let sync_hash_cell = sync_hash.clone();
     let sync_hash_reader = sync_hash.clone();
@@ -88,7 +88,7 @@ fn test_forged_sync_block_body_is_rejected() {
     let forged_chunks: Arc<Mutex<Option<Vec<ShardChunkHeader>>>> = Arc::new(Mutex::new(None));
     let forged_chunks_reader = forged_chunks.clone();
 
-    // Set if the forged body is ever seen inside the victim's orphan pool.
+    // Set if the forged body is ever kept as the victim's sync block.
     let forgery_stored = Arc::new(AtomicBool::new(false));
     let forgery_stored_writer = forgery_stored.clone();
 
@@ -101,10 +101,10 @@ fn test_forged_sync_block_body_is_rejected() {
         }
 
         let Some(sync_hash) = *sync_hash_cell.lock() else { return };
-        let Some(orphan) = client.chain.get_orphan(&sync_hash) else { return };
+        let Some(block) = client.chain.state_sync_block(&sync_hash) else { return };
         let forged_chunks = forged_chunks_reader.lock();
         let Some(forged_chunks) = forged_chunks.as_ref() else { return };
-        if orphan.chunks().iter_raw().eq(forged_chunks.iter()) {
+        if block.chunks().iter_raw().eq(forged_chunks.iter()) {
             forgery_stored_writer.store(true, Ordering::SeqCst);
         }
     });
@@ -187,7 +187,7 @@ fn test_forged_sync_block_body_is_rejected() {
     let sync_hash = sync_hash_reader.lock().expect("victim never entered state sync");
     assert!(
         !forgery_stored.load(Ordering::SeqCst),
-        "forged sync block was stored in the orphan pool under the honest hash {sync_hash}"
+        "forged sync block was kept as the sync block under the honest hash {sync_hash}"
     );
     // TODO(spice-test): the test network delivers spice data over direct links only, so once the
     // victim bans the forging peer it misses that producer's receipt proofs and stops executing.

@@ -295,18 +295,6 @@ fn to_state_changes_internal(err: RpcError) -> RpcStateChangesError {
     RpcStateChangesError::InternalError { error_message: err.to_string() }
 }
 
-/// Returns `true` if the request references no accounts or keys, i.e.
-/// `extract_target_shards` would return an empty set for any shard layout.
-fn state_changes_request_is_empty(request: &StateChangesRequestView) -> bool {
-    match request {
-        StateChangesRequestView::AccountChanges { account_ids }
-        | StateChangesRequestView::AllAccessKeyChanges { account_ids }
-        | StateChangesRequestView::ContractCodeChanges { account_ids }
-        | StateChangesRequestView::DataChanges { account_ids, .. } => account_ids.is_empty(),
-        StateChangesRequestView::SingleAccessKeyChanges { keys } => keys.is_empty(),
-    }
-}
-
 /// Extracts the set of target shards from a `StateChangesRequestView`.
 /// Returns the unique shards the request's accounts/keys belong to. Returns
 /// an empty set if the request has no accounts or keys.
@@ -924,11 +912,9 @@ impl JsonRpcHandler {
         }
         Ok(match request.method.as_ref() {
             "adv_disable_header_sync" => self.adv_disable_header_sync(request.params),
-            "adv_disable_doomslug" => self.adv_disable_doomslug(request.params),
             "adv_produce_blocks" => self.adv_produce_blocks(request.params),
             "adv_produce_chunks" => self.adv_produce_chunks(request.params),
             "adv_switch_to_height" => self.adv_switch_to_height(request.params),
-            "adv_get_saved_blocks" => self.adv_get_saved_blocks(request.params).await,
             "adv_check_store" => self.adv_check_store(request.params).await,
             _ => return Err(request),
         })
@@ -2394,18 +2380,6 @@ impl JsonRpcHandler {
             );
         }
 
-        // Short-circuit requests with no target accounts/keys *before* the
-        // local view client lookup. Under spice, a non-validator RPC node may
-        // see the block header before its chunks are applied, making
-        // `GetBlock(BlockId::Height(h))` transiently return `UNKNOWN_BLOCK`.
-        // With nothing to fan out there is no reason to resolve the block.
-        if state_changes_request_is_empty(&request.state_changes_request) {
-            return serialize_response(RpcStateChangesInBlockResponse {
-                block_hash: CryptoHash::default(),
-                changes: vec![],
-            });
-        }
-
         // Resolve block locally.
         let block: BlockView = self
             .view_client_send(GetBlock(request.block_reference))
@@ -2417,10 +2391,16 @@ impl JsonRpcHandler {
         let shard_layout = self.shard_layout_for_epoch(&epoch_id)?;
 
         // Determine which shards we need based on the account_ids in the request.
-        // A non-empty request always yields at least one target shard, so we
-        // do not need a second empty-set guard here.
+        // If there are no target accounts/keys, the underlying handler returns
+        // empty results anyway — skip the scatter-gather entirely.
         let target_shards: HashSet<ShardId> =
             extract_target_shards(&request.state_changes_request, &shard_layout);
+        if target_shards.is_empty() {
+            return serialize_response(RpcStateChangesInBlockResponse {
+                block_hash,
+                changes: vec![],
+            });
+        }
 
         let get_params_for_shard_group = |shards: &[ShardId]| {
             let sub_request = filter_request_to_shard_group(
@@ -2914,12 +2894,6 @@ impl JsonRpcHandler {
         Ok(Value::String(String::new()))
     }
 
-    fn adv_disable_doomslug(&self, _params: Value) -> Result<Value, RpcError> {
-        self.client_sender.send(near_client::NetworkAdversarialMessage::AdvDisableDoomslug);
-        self.view_client_sender.send(near_client::NetworkAdversarialMessage::AdvDisableDoomslug);
-        Ok(Value::String(String::new()))
-    }
-
     fn adv_produce_blocks(&self, params: Value) -> Result<Value, RpcError> {
         let (num_blocks, only_valid) = crate::api::Params::parse(params)?;
         self.client_sender
@@ -2948,20 +2922,6 @@ impl JsonRpcHandler {
         self.view_client_sender
             .send(near_client::NetworkAdversarialMessage::AdvSwitchToHeight(height));
         Ok(Value::String(String::new()))
-    }
-
-    async fn adv_get_saved_blocks(&self, _params: Value) -> Result<Value, RpcError> {
-        match self
-            .client_sender
-            .send_async(near_client::NetworkAdversarialMessage::AdvGetSavedBlocks)
-            .await
-        {
-            Ok(result) => match result {
-                Some(value) => serialize_response(value),
-                None => Err(RpcError::server_error::<String>(None)),
-            },
-            _ => Err(RpcError::server_error::<String>(None)),
-        }
     }
 
     /// First, stop GC by sending a message to GC Actor. Then run store validator inside Client.

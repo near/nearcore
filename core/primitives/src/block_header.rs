@@ -1,3 +1,4 @@
+use crate::borsh_bounded;
 use crate::challenge::SlashedValidator;
 use crate::hash::{CryptoHash, hash};
 use crate::merkle::combine_hash;
@@ -8,9 +9,10 @@ use crate::types::{
     AccountId, Balance, BlockHeight, EpochId, MerkleHash, NumBlocks, ShardId,
     SpiceChunkEndorsementStats,
 };
+use crate::utils::impl_init_bounded;
 use crate::validator_signer::ValidatorSigner;
 use crate::version::ProtocolVersion;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_crypto::{KeyType, PublicKey, Signature};
 use near_primitives_core::version::ProtocolFeature;
 use near_schema_checker_lib::ProtocolSchema;
@@ -19,6 +21,7 @@ use near_time::Utc;
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -50,6 +53,7 @@ pub struct BlockHeaderInnerLite {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -80,7 +84,15 @@ pub struct BlockHeaderInnerLiteV2 {
 }
 
 #[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, Debug, Clone, Eq, PartialEq, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
 )]
 pub struct BlockHeaderInnerRest {
     /// Root hash of the previous chunks' outgoing receipts in the given block.
@@ -101,8 +113,10 @@ pub struct BlockHeaderInnerRest {
     /// Mask for new chunks included in the block
     pub chunk_mask: Vec<bool>,
     /// Gas price for chunks in the next block.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub next_gas_price: Balance,
     /// Total supply of tokens in the system
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub total_supply: Balance,
     /// List of challenges result from previous block.
     #[deprecated]
@@ -122,7 +136,15 @@ pub struct BlockHeaderInnerRest {
 
 /// Remove `chunks_included` from V1
 #[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, Debug, Clone, Eq, PartialEq, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
 )]
 pub struct BlockHeaderInnerRestV2 {
     /// Root hash of the previous chunks' outgoing receipts in the given block.
@@ -141,8 +163,10 @@ pub struct BlockHeaderInnerRestV2 {
     /// Mask for new chunks included in the block
     pub chunk_mask: Vec<bool>,
     /// Gas price for chunks in the next block.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub next_gas_price: Balance,
     /// Total supply of tokens in the system
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub total_supply: Balance,
     /// List of challenges result from previous block.
     #[deprecated]
@@ -165,7 +189,15 @@ pub struct BlockHeaderInnerRestV2 {
 /// Add `epoch_sync_data_hash`
 /// Use new `ValidatorStake` struct
 #[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, Debug, Clone, Eq, PartialEq, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
 )]
 pub struct BlockHeaderInnerRestV3 {
     /// Root hash of the previous chunks' outgoing receipts in the given block.
@@ -184,8 +216,10 @@ pub struct BlockHeaderInnerRestV3 {
     /// Mask for new chunks included in the block
     pub chunk_mask: Vec<bool>,
     /// Gas price for chunks in the next block.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub next_gas_price: Balance,
     /// Total supply of tokens in the system
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub total_supply: Balance,
     /// List of challenges result from previous block.
     #[deprecated]
@@ -214,6 +248,7 @@ pub struct BlockHeaderInnerRestV3 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -241,8 +276,10 @@ pub struct BlockHeaderInnerRestV4 {
     /// Mask for new chunks included in the block
     pub chunk_mask: Vec<bool>,
     /// Gas price for chunks in the next block.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub next_gas_price: Balance,
     /// Total supply of tokens in the system
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub total_supply: Balance,
     /// List of challenges result from previous block.
     #[deprecated]
@@ -271,6 +308,7 @@ pub struct BlockHeaderInnerRestV4 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -298,8 +336,10 @@ pub struct BlockHeaderInnerRestV5 {
     /// Mask for new chunks included in the block
     pub chunk_mask: Vec<bool>,
     /// Gas price for chunks in the next block.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub next_gas_price: Balance,
     /// Total supply of tokens in the system
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub total_supply: Balance,
     /// List of challenges result from previous block.
     #[deprecated]
@@ -330,6 +370,7 @@ pub struct BlockHeaderInnerRestV5 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -354,8 +395,10 @@ pub struct BlockHeaderInnerRestV6 {
     /// Mask for new chunks included in the block
     pub chunk_mask: Vec<bool>,
     /// Gas price for chunks in the next block.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub next_gas_price: Balance,
     /// Total supply of tokens in the system
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub total_supply: Balance,
 
     /// Last block that has full BFT finality
@@ -381,6 +424,7 @@ pub struct BlockHeaderInnerRestV6 {
     /// Shard ID and boundary account for the upcoming resharding.
     /// This field may be set only for the last block of an epoch.
     /// Split proposed at the end of epoch N will be executed in epoch N+2.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::option_shard_id_and_account_id")]
     pub shard_split: Option<(ShardId, AccountId)>,
 }
 
@@ -388,6 +432,7 @@ pub struct BlockHeaderInnerRestV6 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -412,8 +457,10 @@ pub struct BlockHeaderInnerRestV7 {
     /// Mask for new chunks included in the block
     pub chunk_mask: Vec<bool>,
     /// Gas price for chunks in the next block.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub next_gas_price: Balance,
     /// Total supply of tokens in the system
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub total_supply: Balance,
 
     /// Last block that has full BFT finality
@@ -439,6 +486,7 @@ pub struct BlockHeaderInnerRestV7 {
     /// Shard ID and boundary account for the upcoming resharding.
     /// This field may be set only for the last block of an epoch.
     /// Split proposed at the end of epoch N will be executed in epoch N+2.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::option_shard_id_and_account_id")]
     pub shard_split: Option<(ShardId, AccountId)>,
 
     /// Epoch ID of the last block whose spice execution results are certified.
@@ -455,6 +503,7 @@ pub struct BlockHeaderInnerRestV7 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -479,8 +528,10 @@ pub struct BlockHeaderInnerRestV8 {
     /// Mask for new chunks included in the block
     pub chunk_mask: Vec<bool>,
     /// Gas price for chunks in the next block.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub next_gas_price: Balance,
     /// Total supply of tokens in the system
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub total_supply: Balance,
 
     /// Last block that has full BFT finality
@@ -506,6 +557,7 @@ pub struct BlockHeaderInnerRestV8 {
     /// Shard ID and boundary account for the upcoming resharding.
     /// This field may be set only for the last block of an epoch.
     /// Split proposed at the end of epoch N will be executed in epoch N+2.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::option_shard_id_and_account_id")]
     pub shard_split: Option<(ShardId, AccountId)>,
 
     /// Epoch ID of the last block whose spice execution results are certified.
@@ -521,6 +573,7 @@ pub struct BlockHeaderInnerRestV8 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -537,12 +590,21 @@ pub enum ApprovalInner {
 
 /// Block approval by other block producers with a signature
 #[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, Debug, Clone, PartialEq, Eq, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    ProtocolSchema,
 )]
 pub struct Approval {
     pub inner: ApprovalInner,
     pub target_height: BlockHeight,
     pub signature: Signature,
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub account_id: AccountId,
 }
 
@@ -601,9 +663,17 @@ impl ApprovalMessage {
 }
 
 #[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, Debug, Clone, Eq, PartialEq, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
 )]
-#[borsh(init=init)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct BlockHeaderV1 {
     pub prev_hash: CryptoHash,
 
@@ -632,9 +702,17 @@ impl BlockHeaderV1 {
 
 /// V1 -> V2: Remove `chunks_included` from `inner_rest`
 #[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, Debug, Clone, Eq, PartialEq, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
 )]
-#[borsh(init=init)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct BlockHeaderV2 {
     pub prev_hash: CryptoHash,
 
@@ -654,9 +732,17 @@ pub struct BlockHeaderV2 {
 /// V2 -> V3: Add `prev_height` to `inner_rest` and use new `ValidatorStake`
 // Add `block_ordinal` to `inner_rest`
 #[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, Debug, Clone, Eq, PartialEq, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
 )]
-#[borsh(init=init)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct BlockHeaderV3 {
     pub prev_hash: CryptoHash,
 
@@ -677,6 +763,7 @@ pub struct BlockHeaderV3 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -685,7 +772,7 @@ pub struct BlockHeaderV3 {
     Default,
     ProtocolSchema,
 )]
-#[borsh(init=init)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct BlockHeaderV4 {
     pub prev_hash: CryptoHash,
 
@@ -706,6 +793,7 @@ pub struct BlockHeaderV4 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -714,7 +802,7 @@ pub struct BlockHeaderV4 {
     Default,
     ProtocolSchema,
 )]
-#[borsh(init=init)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct BlockHeaderV5 {
     pub prev_hash: CryptoHash,
 
@@ -735,6 +823,7 @@ pub struct BlockHeaderV5 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -743,7 +832,7 @@ pub struct BlockHeaderV5 {
     Default,
     ProtocolSchema,
 )]
-#[borsh(init=init)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct BlockHeaderV6 {
     pub prev_hash: CryptoHash,
 
@@ -765,6 +854,7 @@ pub struct BlockHeaderV6 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -773,7 +863,7 @@ pub struct BlockHeaderV6 {
     Default,
     ProtocolSchema,
 )]
-#[borsh(init=init)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct BlockHeaderV7 {
     pub prev_hash: CryptoHash,
 
@@ -795,6 +885,7 @@ pub struct BlockHeaderV7 {
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     Debug,
     Clone,
@@ -803,7 +894,7 @@ pub struct BlockHeaderV7 {
     Default,
     ProtocolSchema,
 )]
-#[borsh(init=init)]
+#[borsh(init = init, init_bounded = init_bounded)]
 pub struct BlockHeaderV8 {
     pub prev_hash: CryptoHash,
 
@@ -820,6 +911,17 @@ pub struct BlockHeaderV8 {
     #[borsh(skip)]
     pub hash: CryptoHash,
 }
+
+impl_init_bounded!(
+    BlockHeaderV1,
+    BlockHeaderV2,
+    BlockHeaderV3,
+    BlockHeaderV4,
+    BlockHeaderV5,
+    BlockHeaderV6,
+    BlockHeaderV7,
+    BlockHeaderV8,
+);
 
 impl BlockHeaderV2 {
     pub fn init(&mut self) {
@@ -905,7 +1007,15 @@ enum SignatureSource<'a> {
 /// Versioned BlockHeader data structure.
 /// For each next version, document what are the changes between versions.
 #[derive(
-    BorshSerialize, BorshDeserialize, serde::Serialize, Debug, Clone, Eq, PartialEq, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    serde::Serialize,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
 )]
 pub enum BlockHeader {
     BlockHeaderV1(BlockHeaderV1),
@@ -1977,5 +2087,39 @@ pub fn compute_bp_hash_from_validator_stakes(
     } else {
         let stakes = validator_stakes.into_iter().map(|stake| stake.clone().into_v1());
         CryptoHash::hash_borsh_iter(stakes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{
+        assert_bounded_decode_matches_plain, assert_bounded_decode_matches_plain_on_truncations,
+    };
+    use crate::version::PROTOCOL_VERSION;
+
+    #[test]
+    fn test_block_header_with_shard_split_bounded_decode_matches_plain() {
+        let hash = CryptoHash::default();
+        let mut header = BlockHeader::genesis(
+            PROTOCOL_VERSION,
+            0,
+            hash,
+            hash,
+            hash,
+            hash,
+            hash,
+            1,
+            Utc::UNIX_EPOCH,
+            Balance::ZERO,
+            Balance::ZERO,
+            hash,
+        );
+        header.set_shard_split(Some((ShardId::new(1), "split.near".parse().unwrap())));
+        header.init();
+        let bytes = borsh::to_vec(&header).unwrap();
+        let decoded = assert_bounded_decode_matches_plain::<BlockHeader>(&bytes).unwrap();
+        assert_eq!(decoded, header);
+        assert_bounded_decode_matches_plain_on_truncations::<BlockHeader>(&bytes);
     }
 }

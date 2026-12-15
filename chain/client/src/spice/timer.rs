@@ -109,7 +109,7 @@ impl SpiceTimer {
 
         let ready = required_delay_ns <= time_since_last_block_ns;
 
-        tracing::debug!(
+        tracing::trace!(
             target: "client",
             target_height,
             certification_height,

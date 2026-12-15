@@ -14,10 +14,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use tracing::debug_span;
 
 /// Maximum number of orphans chain can store.
-const MAX_ORPHAN_SIZE: usize = 1024;
+pub const MAX_ORPHAN_SIZE: usize = 32;
 
 /// Maximum age of orphan to store in the chain.
 const MAX_ORPHAN_AGE_SECS: u64 = 300;
@@ -296,7 +295,7 @@ impl Chain {
             );
         }
 
-        tracing::debug!(
+        tracing::trace!(
             target: "chain",
             ?block_hash,
             orphans_count = %self.orphans.len(),
@@ -355,7 +354,7 @@ impl Chain {
                                         .iter()
                                         .map(|chunk| (chunk.shard_id(), chunk.chunk_hash()))
                                         .collect::<Vec<_>>();
-                                    tracing::debug!(target: "chain", orphan_hash = ?orphan.hash(), ?missing_chunks_list, "request missing chunks for orphan");
+                                    tracing::trace!(target: "chain", orphan_hash = ?orphan.hash(), ?missing_chunks_list, "request missing chunks for orphan");
                                     Some(OrphanMissingChunks {
                                         missing_chunks,
                                         epoch_id,
@@ -381,18 +380,18 @@ impl Chain {
 
     /// Check for orphans that are ready to be processed or request missing chunks, process these blocks.
     /// `prev_hash`: hash of the block that is just accepted
+    #[tracing::instrument(
+        level = "trace",
+        target = "chain",
+        skip_all,
+        fields(?prev_hash, num_orphans = self.orphans.len()),
+    )]
     pub fn check_orphans(
         &mut self,
         prev_hash: CryptoHash,
         block_processing_artifacts: &mut BlockProcessingArtifact,
         apply_chunks_done_sender: ApplyChunksDoneSender,
     ) {
-        let _span = debug_span!(
-            target: "chain",
-            "check_orphans",
-            ?prev_hash,
-            num_orphans = self.orphans.len())
-        .entered();
         // Check if there are orphans we can process.
         // check within the descendants of `prev_hash` to see if there are orphans there that
         // are ready to request missing chunks for
@@ -409,7 +408,7 @@ impl Chain {
             }
         }
         if let Some(orphans) = self.orphans.remove_by_prev_hash(prev_hash) {
-            tracing::debug!(target: "chain", found_orphans = orphans.len(), "check orphans");
+            tracing::trace!(target: "chain", found_orphans = orphans.len(), "check orphans");
             for orphan in orphans {
                 let block_hash = orphan.hash();
                 self.blocks_delay_tracker.mark_block_unorphaned(&block_hash);
@@ -420,17 +419,17 @@ impl Chain {
                     apply_chunks_done_sender.clone(),
                 );
                 if let Err(err) = res {
-                    tracing::debug!(target: "chain", ?block_hash, ?err, "orphan declined");
+                    tracing::trace!(target: "chain", ?block_hash, ?err, "orphan declined");
                 }
             }
-            tracing::debug!(
+            tracing::trace!(
                 target: "chain",
                 remaining_orphans=self.orphans.len(),
                 "check orphans",
             );
         }
         if let Some(optimistic_block) = self.orphans.remove_optimistic(&prev_hash) {
-            tracing::debug!(target: "chain", ?optimistic_block, "check optimistic orphan");
+            tracing::trace!(target: "chain", ?optimistic_block, "check optimistic orphan");
             self.preprocess_optimistic_block(optimistic_block, apply_chunks_done_sender);
         }
     }
@@ -445,12 +444,6 @@ impl Chain {
     #[inline]
     pub fn is_orphan(&self, hash: &CryptoHash) -> bool {
         self.orphans.contains(hash)
-    }
-
-    /// Returns the block currently held in the orphan pool under `hash`, if any.
-    #[inline]
-    pub fn get_orphan(&self, hash: &CryptoHash) -> Option<Arc<Block>> {
-        self.orphans.get(hash).map(|orphan| Arc::clone(orphan.block.get_inner()))
     }
 }
 
@@ -561,7 +554,7 @@ mod tests {
 
         let mut pool = OrphanBlockPool::new();
 
-        // 1025 orphans, all children of P, at distinct heights.
+        // MAX_ORPHAN_SIZE + 1 orphans, all children of P, at distinct heights.
         // Height-based eviction removes the highest ones first.
         for i in 0..=(MAX_ORPHAN_SIZE as u64) {
             let child = make_block_at(&parent, base_height + 1 + i, parent_hash, &signer);

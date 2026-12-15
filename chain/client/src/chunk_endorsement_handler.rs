@@ -9,7 +9,7 @@ impl Handler<ChunkEndorsementMessage> for ChunkEndorsementHandlerActor {
     fn handle(&mut self, msg: ChunkEndorsementMessage) {
         let endorsement = msg.0;
         if let Err(err) = self.chunk_endorsement_tracker.process_chunk_endorsement(&endorsement) {
-            tracing::error!(
+            tracing::debug!(
                 target: "client",
                 ?err,
                 account_id = %endorsement.account_id(),

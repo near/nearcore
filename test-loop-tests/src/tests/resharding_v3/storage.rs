@@ -156,7 +156,6 @@ fn slow_test_resharding_v3_load_memtrie() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_slower_post_processing_tasks() {
@@ -192,7 +191,6 @@ fn slow_test_resharding_v3_slower_post_processing_tasks() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "test_features"), ignore)]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_shard_shuffling_slower_post_processing_tasks() {

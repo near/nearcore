@@ -1,5 +1,4 @@
 use crate::config::NetworkConfig;
-use crate::network_protocol::MAX_SHARDS_PER_SNAPSHOT_HOST_INFO;
 use crate::network_protocol::SnapshotHostInfo;
 use crate::network_protocol::SyncSnapshotHosts;
 use crate::peer_manager;
@@ -18,6 +17,7 @@ use near_crypto::SecretKey;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::types::EpochHeight;
 use near_primitives::types::ShardId;
 use peer_manager::testonly::FDS_PER_PEER;
@@ -39,14 +39,12 @@ fn make_snapshot_host_info(
     let shards = (0..max_shard_id).choose_multiple(rng, shards_num);
     let shards = shards.into_iter().sorted().map(ShardId::new).collect();
     let sync_hash = CryptoHash::hash_borsh(epoch_height);
-    Arc::new(SnapshotHostInfo::new(
-        peer_id.clone(),
-        sync_hash,
-        epoch_height,
-        shards,
-        data::make_addr(rng),
-        secret_key,
-    ))
+    let signer = PeerId::new(secret_key.public_key());
+    let addr = data::make_addr(rng);
+    Arc::new(
+        SnapshotHostInfo::new(signer, sync_hash, epoch_height, shards, addr, secret_key)
+            .with_peer_id_unchecked(peer_id.clone()),
+    )
 }
 
 /// Makes the config of a peer manager that advertises snapshots. Hosts advertise snapshots
@@ -267,7 +265,7 @@ async fn too_many_shards_not_broadcast() {
 
     tracing::info!(target:"test", "send an invalid sync snapshot hosts message from peer1, one of the host infos has more shard ids than allowed");
     let too_many_shards: Vec<ShardId> =
-        (0..(MAX_SHARDS_PER_SNAPSHOT_HOST_INFO as u64 + 1)).map(Into::into).collect();
+        (0..(MAX_SUPPORTED_SHARDS as u64 + 1)).map(Into::into).collect();
     let invalid_info = Arc::new(SnapshotHostInfo::new(
         peer1_config.node_id(),
         CryptoHash::hash_borsh(rng.r#gen::<u64>()),
@@ -424,7 +422,7 @@ async fn large_shard_id_in_cache() {
     pm.wait_for_snapshot_hosts(&want).await;
 }
 
-// When PeerManager receives a request to share SnapshotHostInfo with more than MAX_SHARDS_PER_SNAPSHOT_HOST_INFO
+// When PeerManager receives a request to share SnapshotHostInfo with more than MAX_SUPPORTED_SHARDS
 // shards it should truncate the list of shards to prevent being banned for abusive behavior by other peers.
 // Truncation is done by choosing a random subset from the original list of shards.
 #[tokio::test]
@@ -455,7 +453,7 @@ async fn too_many_shards_truncate() {
     tracing::info!(target:"test", "ask peer manager to send out an invalid sync snapshot hosts message, the info has more shard ids than allowed");
     // Create a list of shards with twice as many shard ids as is allowed
     let too_many_shards: Vec<ShardId> =
-        (0..(2 * MAX_SHARDS_PER_SNAPSHOT_HOST_INFO as u64)).map(Into::into).collect();
+        (0..(2 * MAX_SUPPORTED_SHARDS as u64)).map(Into::into).collect();
 
     let sync_hash = CryptoHash::hash_borsh(rng.r#gen::<u64>());
     let epoch_height: EpochHeight = rng.r#gen();
@@ -482,19 +480,19 @@ async fn too_many_shards_truncate() {
     assert_eq!(info.epoch_height(), epoch_height);
     assert_eq!(info.sync_hash(), sync_hash);
 
-    // The list of shards should contain MAX_SHARDS_PER_SNAPSHOT_HOST_INFO randomly sampled, unique shard ids taken from too_many_shards
-    assert_eq!(info.shards().len(), MAX_SHARDS_PER_SNAPSHOT_HOST_INFO);
+    // The list of shards should contain MAX_SUPPORTED_SHARDS randomly sampled, unique shard ids taken from too_many_shards
+    assert_eq!(info.shards().len(), MAX_SUPPORTED_SHARDS);
     for &shard_id in info.shards() {
         // Shard ids are taken from the original vector
         let shard_id: usize = shard_id.into();
-        assert!(shard_id < 2 * MAX_SHARDS_PER_SNAPSHOT_HOST_INFO);
+        assert!(shard_id < 2 * MAX_SUPPORTED_SHARDS);
     }
     // The shard_ids are sorted and unique (no two elements are equal, hence the < condition instead of <=)
     // cspell:ignore twoelems
     assert!(info.shards().windows(2).all(|twoelems| twoelems[0] < twoelems[1]));
     // The list isn't truncated by choosing the first half of the shards vec, it should be chosen randomly.
-    // MAX_SHARDS_PER_SNAPSHOT_HOST_INFO is at least 128, so the chance of this check failing due to randomness is extremely low.
-    assert_ne!(info.shards(), &too_many_shards[..MAX_SHARDS_PER_SNAPSHOT_HOST_INFO]);
+    // MAX_SUPPORTED_SHARDS is at least 128, so the chance of this check failing due to randomness is extremely low.
+    assert_ne!(info.shards(), &too_many_shards[..MAX_SUPPORTED_SHARDS]);
 }
 
 /// Test that a SnapshotHostInfo message with no shards isn't broadcast by PeerManager.
@@ -680,6 +678,63 @@ async fn no_public_addr_not_broadcast() {
     let addr = **pm.cfg.node_addr.as_ref().unwrap();
     assert_eq!(pm.with_state(|s| async move { *s.my_public_addr.read() }).await, Some(addr));
     let _: () = pm.actor.send_async(snapshot_created()).await.unwrap();
+    let want = SnapshotHostInfo::new(
+        pm.peer_info().id,
+        sync_hash,
+        epoch_height,
+        shards,
+        addr,
+        &pm.cfg.node_key,
+    );
+    wait_for_host_info(&mut peer1, &want, &[]).await;
+}
+
+/// Test that a snapshot created before the public address is known is advertised once the
+/// address is learned, without another `SnapshotCreated`. This happens at startup, when the
+/// client announces the snapshot it already holds before any peer has voted on the address.
+#[tokio::test]
+async fn snapshot_advertised_once_public_addr_known() {
+    init_test_logger();
+    let mut rng = make_rng(921853233);
+    let rng = &mut rng;
+    let mut clock = time::FakeClock::default();
+    let chain = Arc::new(data::Chain::make(&mut clock, rng, 10));
+    let clock = clock.clock();
+    let clock = &clock;
+
+    tracing::info!(target:"test", "create a peer manager without peers, so that it doesn't know its public address");
+    let pm = peer_manager::testonly::start(
+        clock.clone(),
+        near_store::db::TestDB::new(),
+        chain.make_config(rng),
+        chain.clone(),
+    )
+    .await;
+    assert_eq!(pm.with_state(|s| async move { *s.my_public_addr.read() }).await, None);
+
+    tracing::info!(target:"test", "create a snapshot once, before the address is known");
+    let sync_hash = CryptoHash::hash_borsh(rng.r#gen::<u64>());
+    let epoch_height: EpochHeight = rng.r#gen();
+    let shards = vec![ShardId::new(0)];
+    let new_epoch_event = PeerManagerMessageRequest::NetworkRequests(
+        NetworkRequests::SnapshotHostEvent(SnapshotHostEvent::ChainProgressed { epoch_height }),
+    );
+    let snapshot_created =
+        PeerManagerMessageRequest::NetworkRequests(NetworkRequests::SnapshotHostEvent(
+            SnapshotHostEvent::SnapshotCreated { sync_hash, epoch_height, shards: shards.clone() },
+        ));
+    let _: () = pm.actor.send_async(new_epoch_event).await.unwrap();
+    let _: () = pm.actor.send_async(snapshot_created).await.unwrap();
+
+    tracing::info!(target:"test", "connect a peer, the peer manager learns its public address from it");
+    let mut peer1 =
+        pm.start_inbound(chain.clone(), chain.make_config(rng)).await.handshake(clock).await;
+    let empty_sync_msg = peer1.events.recv_until(take_sync_snapshot_msg).await;
+    assert_eq!(empty_sync_msg.hosts, vec![]);
+
+    tracing::info!(target:"test", "expect the snapshot to be advertised with the learned address");
+    // The retry runs on a real timer, so this waits up to `SNAPSHOT_CREATED_RETRY_PERIOD`.
+    let addr = **pm.cfg.node_addr.as_ref().unwrap();
     let want = SnapshotHostInfo::new(
         pm.peer_info().id,
         sync_hash,

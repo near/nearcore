@@ -360,6 +360,10 @@ impl NightshadeRuntime {
                 }
             }
             let state = run_state.take().expect("the state of the first run is made above");
+            // The compilations admitted before the run. A refused call is not in the chunk, so
+            // apply never admits its code: the admission of its run is forgotten, or the calls
+            // after it would see less of the chunk's compilation budget than apply gives them.
+            let compilations = state.contract_compilation_checkpoint();
             // The absolute maximum time a single run can get.
             let run_has_whole_time = full_eccs_share_available && num_runs == 0;
             num_runs += 1;
@@ -423,6 +427,7 @@ impl NightshadeRuntime {
                         .inc();
                     tracing::trace!(target: "runtime", tx=?ecc.get_hash(), ?error, "discarding ECC that its contract refuses");
                     result.num_refused += 1;
+                    state.restore_contract_compilations(compilations);
                 }
                 // Apply would skip the call, so it stays in the pool for a later chunk. Like a
                 // refused call, it is not in the chunk and counts toward nothing.
@@ -2113,7 +2118,7 @@ impl RuntimeAdapter for NightshadeRuntime {
         let shard_uid = self.get_shard_uid_from_epoch_id(shard_id, epoch_id)?;
         let mut store_update = tries.store_update();
         tries.apply_all(&trie_changes, shard_uid, &mut store_update);
-        tracing::debug!(target: "chain", %shard_id, values_count = %flat_state_delta.len(), "inserting values to flat storage");
+        tracing::trace!(target: "chain", %shard_id, values_count = %flat_state_delta.len(), "inserting values to flat storage");
         // TODO: `apply_to_flat_state` inserts values with random writes, which can be time consuming.
         //       Optimize taking into account that flat state values always correspond to a consecutive range of keys.
         flat_state_delta.apply_to_flat_state(&mut store_update.flat_store_update(), shard_uid);
