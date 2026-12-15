@@ -174,15 +174,7 @@ sets up patterns that show as small variance on verify).
   signature content - **verified by benchmark**: verify time is flat across
   all signature hint-weights (and a single fixed signature reproduces the
   whole distribution), so no maliciously-crafted signature can blow up
-  verification time. Measured single-core on an Intel Core Ultra 9 185H,
-  with `aws-lc-rs` 1.16.2.
-- Later library versions are faster on CPUs with AVX2. From `aws-lc-rs`
-  1.18.1, AWS-LC uses an AVX2 backend where available.
-  In [#16420](https://github.com/near/nearcore/pull/16420), the
-  `ml_dsa_worst_case` benchmark on an AMD Ryzen 9 5950X showed the mean verify
-  time falling from about 111 µs to about 45 µs with AVX2. Without AVX2 it did
-  not change. AVX2 is not a hardware
-  requirement for nodes, so pricing should keep covering the slower path.
+  verification time.
 - Pricing: charged as **gas at transaction conversion** via the
   `ml_dsa_65_verification_cost` runtime parameter (100 Ggas - the extra
   verification cost of ML-DSA-65 over the classical schemes: ~2x the measured
@@ -194,6 +186,7 @@ sets up patterns that show as small variance on verify).
   `RuntimeFeesConfig` holds the charge per scheme in
   `signature_verification_costs: EnumMap<SignatureKind, ParameterCost>`.
   ed25519 and secp256k1 cost 0 there; only ML-DSA-65 has the extra charge.
+  Pricing assumes no AVX2, which nodes are not required to have.
 - Compute for a `Delegate` action's inner signature. Compute is counted
   against each shard's per-chunk compute limit, separately from gas. The inner
   signature is verified in `apply_delegate_action`, on the shard of the outer
