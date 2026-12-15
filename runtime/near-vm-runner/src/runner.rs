@@ -249,7 +249,7 @@ impl VMKindExt for VMKind {
         match self {
             #[cfg(feature = "wasmtime_vm")]
             Self::Wasmtime => {
-                if config.wasmtime_48 {
+                if config.wasmtime_48_0_11 {
                     Some(Box::new(crate::wasmtime_48_runner::WasmtimeVM::new(config)))
                 } else {
                     Some(Box::new(crate::wasmtime_45_runner::WasmtimeVM::new(config)))

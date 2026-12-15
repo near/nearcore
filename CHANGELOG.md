@@ -4,7 +4,6 @@
 
 ### Protocol Changes
 
-* Upgraded the contract runtime to Wasmtime 48.0.5.
 
 ### Non-protocol Changes
 

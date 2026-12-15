@@ -9,13 +9,21 @@ use assert_matches::assert_matches;
 use near_parameters::vm::VMKind;
 use near_vm_runner::CompilePriority;
 use near_vm_runner::logic::errors::CompilationError;
+#[cfg(feature = "test_features")]
+use near_vm_runner::logic::errors::VMRunnerError;
+use near_vm_runner::prepare;
+#[cfg(feature = "test_features")]
+use near_vm_runner::{ContractCode, MockContractRuntimeCache, precompile_contract};
+use std::env;
+use std::sync::Arc;
+#[cfg(feature = "test_features")]
+use std::time::{Duration, Instant};
 
 mod compiler_daemon {
-    pub use near_vm_runner::compiler_daemon::*;
-
     use near_parameters::vm::LimitConfig;
     use near_vm_runner::CompilePriority;
     use near_vm_runner::compiler_daemon as implementation;
+    pub use near_vm_runner::compiler_daemon::*;
     use near_vm_runner::logic::errors::{CompilationError, VMRunnerError};
 
     pub fn compile_in_subprocess(
@@ -40,15 +48,6 @@ mod compiler_daemon {
         implementation::compile_in_subprocess(prepared_code, limit_config, priority, version)
     }
 }
-#[cfg(feature = "test_features")]
-use near_vm_runner::logic::errors::VMRunnerError;
-use near_vm_runner::prepare;
-#[cfg(feature = "test_features")]
-use near_vm_runner::{ContractCode, MockContractRuntimeCache, precompile_contract};
-use std::env;
-use std::sync::Arc;
-#[cfg(feature = "test_features")]
-use std::time::{Duration, Instant};
 
 const TEST_POOL_SIZE: usize = 4;
 

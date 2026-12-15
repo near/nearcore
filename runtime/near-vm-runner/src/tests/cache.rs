@@ -226,13 +226,13 @@ fn test_wasmtime_48_artifact_output_stability() {
         10277454382572670711,
     ];
     let compiled_hashes = [
-        5318140329905998884,
-        13259275477635306387,
-        13622922136670371419,
-        12662284745264379445,
-        8473449960270955283,
-        9066765416848662389,
-        10232210943655321086,
+        5407437248829208952,
+        17495812854276031755,
+        8229477883158190378,
+        1079208463753391441,
+        15496791674279700297,
+        17298792398375088095,
+        6525013745090710537,
     ];
     let mut got_prepared_hashes = Vec::with_capacity(seeds.len());
     let mut got_compiled_hashes = Vec::with_capacity(seeds.len());
@@ -322,7 +322,7 @@ fn test_wasmtime_48_sparse_contract_stability() {
     use crate::wasmtime_48_runner::WasmtimeVM;
 
     let expected_prepared_hash: u64 = 16694328674582109973;
-    let expected_compiled_hash: u64 = 15970173946266203448;
+    let expected_compiled_hash: u64 = 8557412820178962891;
     let contract = ContractCode::new(sparse_wasm_contract(), None);
     let config = test_vm_config(Some(VMKind::Wasmtime));
     let prepared_code =
