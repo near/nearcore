@@ -28,7 +28,7 @@ The reason starts with a label:
   before SPICE uses `#[ignore_spice("intentional: pins pre-spice version")]`.
 
 The macro rejects any other reason. `cargo test` prints the reason, and
-`git grep 'ignore_spice("intentional'` lists the intended ones.
+`git grep '"intentional: '` lists the intended ones.
 
 Do not return early from a test on the SPICE feature instead: it would pass without running.
 A SPICE-only test uses `#[spice_only_test]` in place of `#[test]`. A test helper that should

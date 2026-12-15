@@ -73,7 +73,7 @@ fn test_attr(test: &ItemFn) -> Option<&syn::Attribute> {
 
 fn check_label(reason: &str) -> Result<(), String> {
     if let Some(rest) = reason.strip_prefix("intentional: ") {
-        if rest.trim().is_empty() {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
             return Err("give the reason SPICE does not apply after `intentional: `".into());
         }
         return Ok(());
@@ -92,8 +92,47 @@ fn check_label(reason: &str) -> Result<(), String> {
             return Err(format!("unknown area `{area}`, expected one of: {}", AREAS.join(", ")));
         }
     }
-    if !note.is_empty() && (!note.starts_with(": ") || note[2..].trim().is_empty()) {
+    let bad_note = note
+        .strip_prefix(": ")
+        .is_none_or(|text| text.is_empty() || text.starts_with(char::is_whitespace));
+    if !note.is_empty() && bad_note {
         return Err("write the note as `TODO(spice-test): <what is missing>`".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_label;
+
+    #[test]
+    fn test_check_label() {
+        for ok in [
+            "TODO(spice-test)",
+            "TODO(spice-test, spice-ecc)",
+            "TODO(spice-test): what is missing",
+            "TODO(spice-test, cloud_archival): what is missing",
+            "intentional: a reason",
+        ] {
+            assert_eq!(check_label(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "",
+            "slow",
+            "TODO(spice)",
+            "TODO(spice-testing)",
+            "TODO(spice-test",
+            "TODO(spice-test, spice-eccc)",
+            "TODO(spice-test,spice-ecc)",
+            "TODO(spice-test):",
+            "TODO(spice-test):  two spaces",
+            "TODO(spice-test) no colon",
+            "intentional:",
+            "intentional: ",
+            "intentional:  two spaces",
+            "spice-ignore-ok: old label",
+        ] {
+            assert!(check_label(bad).is_err(), "{bad}");
+        }
+    }
 }

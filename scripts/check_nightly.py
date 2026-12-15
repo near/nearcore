@@ -28,7 +28,7 @@ import nayduck
 IGNORED_SUBDIRS = ("target", "target_expensive", "sandbox")
 
 EXPENSIVE_DIRECTIVES = ["fn ultra_slow_test_", "async fn ultra_slow_test_"]
-TEST_DIRECTIVES = ["#[test]", "#[tokio::test]"]
+TEST_DIRECTIVES = ["#[test]", "#[tokio::test]", "#[spice_only_test]"]
 
 
 def expensive_tests_in_file(path: pathlib.Path) -> typing.Iterable[str]:

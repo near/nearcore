@@ -57,28 +57,11 @@ class SpiceIgnoreTest(unittest.TestCase):
                 found = self.ignores(f"{attribute}\nfn t() {{}}\n")
                 self.assertEqual(bool(found), expected)
 
-    def test_reasons(self):
-        cases = [
-            (f"#[cfg_attr({SPICE}, ignore)]", None),
-            (f'#[cfg_attr({SPICE}, ignore = "TODO(spice-test)")]',
-             "TODO(spice-test)"),
-            (f'#[cfg_attr(\n    {SPICE},\n    ignore = "intentional: a \\"quoted\\" reason"\n)]',
-             'intentional: a "quoted" reason'),
-            (f'#[cfg_attr({SPICE}, ignore = r"TODO(spice-test)")]',
-             "TODO(spice-test)"),
-            (f'#[cfg_attr({SPICE}, ignore = r#"intentional: say "hi")"#)]',
-             'intentional: say "hi")'),
-        ]
-        for attribute, expected in cases:
-            with self.subTest(attribute=attribute):
-                [(line, reason)] = self.ignores(f"\n{attribute}\nfn t() {{}}\n")
-                self.assertEqual((line, reason), (2, expected))
-
     def test_sibling_nested_ignores(self):
         source = (
             f"#[cfg_attr({NIGHTLY}, cfg_attr(not({SPICE}), ignore = \"a\"), "
             f"cfg_attr({SPICE}, ignore = \"b\"))]\nfn t() {{}}\n")
-        self.assertEqual(self.ignores(source), [(1, "b")])
+        self.assertEqual(self.ignores(source), [1])
 
     def test_ignore_spice_attributes(self):
         source = (
@@ -92,6 +75,15 @@ class SpiceIgnoreTest(unittest.TestCase):
             list(check_spice_ignores.ignore_spice_attributes(tree)),
             [(1, "TODO(spice-test)"), (4, "intentional: a reason")])
         self.assertEqual(self.ignores(source), [])
+
+    def test_spice_only_tests_with_test(self):
+        source = ("#[spice_only_test]\nfn a() {}\n"
+                  "#[test]\n#[spice_only_test]\nfn b() {}\n"
+                  "#[spice_only_test]\n// comment\n#[test]\nfn c() {}\n"
+                  "#[spice_only_test]\n#[tokio::test]\nasync fn d() {}\n")
+        tree = check_spice_ignores.PARSER.parse(source.encode())
+        self.assertEqual(
+            list(check_spice_ignores.spice_only_tests_with_test(tree)), [4, 6])
 
     def test_labels(self):
         label = check_spice_ignores.label

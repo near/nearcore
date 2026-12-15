@@ -182,17 +182,42 @@ def string_value(literal: tree_sitter.Node) -> str:
     return re.sub(r"\\(.)", r"\1", re.sub(r'^[bc]?"|"$', "", text(literal)))
 
 
-def spice_ignores(
-    tree: tree_sitter.Tree
-) -> typing.Iterator[tuple[int, typing.Optional[str]]]:
-    """Yields the line and the reason of each `cfg_attr` that ignores a test under spice."""
+def spice_ignores(tree: tree_sitter.Tree) -> typing.Iterator[int]:
+    """Yields the line of each `cfg_attr` that ignores a test under spice."""
     for _, captures in tree_sitter.QueryCursor(ATTRIBUTES).matches(
             tree.root_node):
         if text(captures["name"][0]) != "cfg_attr":
             continue
-        for cfg, reason in cfg_attr_ignores(captures["args"][0]):
-            if enables_under_spice(cfg):
-                yield captures["item"][0].start_point[0] + 1, reason
+        if any(
+                enables_under_spice(cfg)
+                for cfg, _ in cfg_attr_ignores(captures["args"][0])):
+            yield captures["item"][0].start_point[0] + 1
+
+
+BARE_ATTRIBUTES = tree_sitter.Query(
+    RUST, "(attribute_item (attribute (identifier) @name !arguments)) @item")
+
+
+def spice_only_tests_with_test(tree: tree_sitter.Tree) -> typing.Iterator[int]:
+    """Yields the line of each `#[spice_only_test]` on an item that also has `#[test]`.
+
+    `#[test]` above `#[spice_only_test]` expands first, so the test is registered twice
+    and one copy runs without spice. The macro cannot see that `#[test]`.
+    """
+    for _, captures in tree_sitter.QueryCursor(BARE_ATTRIBUTES).matches(
+            tree.root_node):
+        if text(captures["name"][0]) != "spice_only_test":
+            continue
+        item = captures["item"][0]
+        siblings = []
+        for step in ("prev_named_sibling", "next_named_sibling"):
+            node = getattr(item, step)
+            while node and node.type in ("attribute_item", "line_comment",
+                                         "block_comment"):
+                siblings.append(node)
+                node = getattr(node, step)
+        if any(re.sub(r"\s", "", text(node)) == "#[test]" for node in siblings):
+            yield item.start_point[0] + 1
 
 
 def ignore_spice_attributes(
@@ -349,7 +374,11 @@ def rust_violations() -> list[str]:
                 f"{path} (tree-sitter parses it now: remove it from PARSE_ERROR_FILES)"
             )
         lines = source.decode().splitlines()
-        for line, _ in spice_ignores(tree):
+        for line in spice_only_tests_with_test(tree):
+            violations.append(
+                f"{path}:{line} (#[spice_only_test] with #[test]: remove #[test], "
+                "or the test also runs without spice)")
+        for line in spice_ignores(tree):
             REPORT[("rust-raw", None)] += 1
             violations.append(
                 f"{path}:{line} (a raw cfg_attr ignore under spice: use "
@@ -373,6 +402,9 @@ def rust_violations() -> list[str]:
                 parts[:2]) if parts[0] in ("chain", "core", "runtime",
                                            "tools") else parts[0]
             REPORT[("rust-location", location)] += 1
+            if kind is None:
+                violations.append(
+                    f"{path}:{line} (ignore_spice reason without a label)")
         for line in spice_early_returns(
                 tree,
                 is_test_path(path) or
