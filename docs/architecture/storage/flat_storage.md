@@ -276,10 +276,8 @@ during Chain creation.
 
 ### Regular block processing vs. catchups
 
-For these two use cases we have two different flows: first one is handled in Chain.postprocess_block,
-the second one in Chain.block_catch_up_postprocess. Both, when results of applying chunk are ready,
-should call Chain.process_apply_chunk_result → RuntimeAdapter.get_flat_storage_for_shard →
-FlatStorage.add_block, and when results of applying ALL processed/postprocessed chunks are ready,
-should call RuntimeAdapter.get_flat_storage_for_shard → FlatStorage.update_flat_head.
-
-(because applying some chunk may result in error and we may need to exit there without updating flat head - ?)
+For these two use cases we have two different flows: first one is handled in Chain.postprocess_ready_block,
+the second one in Chain.block_catch_up_postprocess. In both, ChainUpdate.process_apply_chunk_result
+saves the results of each applied chunk and calls FlatStorageManager.save_flat_state_changes, which
+calls FlatStorage.add_delta. After that, Chain.update_flat_storage_and_memtrie calls
+FlatStorageManager.update_flat_storage_for_shard for each shard to move the flat head.
