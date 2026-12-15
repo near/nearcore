@@ -72,6 +72,7 @@ mod validator_stats;
 const EPOCH_CACHE_SIZE: usize = 50;
 const CHUNK_VALIDATORS_CACHE_SIZE: usize = 1000;
 const CHUNK_PRODUCER_BLACKLIST_CACHE_SIZE: usize = 128;
+const HYBRID_PROPOSERS_CACHE_SIZE: usize = 64;
 
 const EARLY_KICKOUT_MIN_MISSES: u64 = 100;
 const EARLY_KICKOUT_PRODUCTION_THRESHOLD_NUMERATOR: u64 = 80;
@@ -338,6 +339,10 @@ pub struct EpochManager {
     /// Cache for chunk producer blacklists, keyed by last final block hash. Used to avoid
     /// recomputing the blacklist when fork siblings share a last final block.
     chunk_producer_blacklists: SyncLruCache<CryptoHash, Arc<ChunkProducerBlacklist>>,
+    /// For each account with a proposal in the stats of a block, whether that proposal carries a
+    /// hybrid key hash. Keyed by block hash. Lets the stake actions of a block share one read of
+    /// the stats row, see `stakes_with_hybrid_key`.
+    hybrid_proposers: SyncLruCache<CryptoHash, Arc<HashMap<AccountId, bool>>>,
     early_kickout_thresholds: EarlyKickoutThresholds,
 }
 
@@ -441,6 +446,7 @@ impl EpochManager {
             epoch_chunk_producers_unique: SyncLruCache::new(EPOCH_CACHE_SIZE),
             chunk_validators_cache: SyncLruCache::new(CHUNK_VALIDATORS_CACHE_SIZE),
             chunk_producer_blacklists: SyncLruCache::new(CHUNK_PRODUCER_BLACKLIST_CACHE_SIZE),
+            hybrid_proposers: SyncLruCache::new(HYBRID_PROPOSERS_CACHE_SIZE),
             early_kickout_thresholds: EarlyKickoutThresholds::default(),
         };
         if !epoch_manager.has_epoch_info(&EpochId::default())? {
@@ -1807,9 +1813,9 @@ impl EpochManager {
         account_id: &AccountId,
     ) -> Result<bool, EpochError> {
         if !self.is_next_block_epoch_start(prev_block_hash)? {
-            let aggregator = self.get_aggregated_epoch_stats(prev_block_hash)?;
-            if let Some(proposal) = aggregator.all_proposals().get(account_id) {
-                return Ok(proposal.pq_key_hash().is_some());
+            let proposers = self.hybrid_proposers(prev_block_hash)?;
+            if let Some(&hybrid) = proposers.get(account_id) {
+                return Ok(hybrid);
             }
         }
         let next_epoch_id = self.get_next_epoch_id_from_prev_block(prev_block_hash)?;
@@ -1821,6 +1827,25 @@ impl EpochManager {
 
 /// Private utilities for EpochManager.
 impl EpochManager {
+    /// Reads the stats of the block once, and shares the result between the stake actions that
+    /// are applied on top of it. Once recorded, the stats of a block do not change.
+    fn hybrid_proposers(
+        &self,
+        block_hash: &CryptoHash,
+    ) -> Result<Arc<HashMap<AccountId, bool>>, EpochError> {
+        self.hybrid_proposers.get_or_try_put(*block_hash, |block_hash| {
+            let aggregator = self.get_aggregated_epoch_stats(block_hash)?;
+            let proposers = aggregator
+                .all_proposals()
+                .iter()
+                .map(|(account_id, proposal)| {
+                    (account_id.clone(), proposal.pq_key_hash().is_some())
+                })
+                .collect();
+            Ok(Arc::new(proposers))
+        })
+    }
+
     /// Returns true if the next block after the given block will be in the next epoch.
     ///
     /// Parameters:

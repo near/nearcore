@@ -1345,6 +1345,33 @@ fn test_stakes_with_hybrid_key_follows_the_latest_proposal() {
     assert!(em.stakes_with_hybrid_key(&h[4], &account).unwrap());
 }
 
+/// The stats row of a block is read once, and the stake actions on top of the block share it.
+#[test]
+fn test_stakes_with_hybrid_key_reads_the_stats_of_a_block_once() {
+    let stake_amount = Balance::from_yoctonear(1_000_000);
+    let validators = vec![("test0".parse().unwrap(), stake_amount)];
+    let mut em = setup_default_epoch_manager(validators, 100, 1, 1, 90, 60);
+    let account: AccountId = "test0".parse().unwrap();
+    let other: AccountId = "test1".parse().unwrap();
+
+    let h = hash_range(3);
+    record_block(&mut em, CryptoHash::default(), h[0], 0, vec![]);
+    record_block(&mut em, h[0], h[1], 1, vec![hybrid_stake(account.clone(), stake_amount)]);
+    record_block(&mut em, h[1], h[2], 2, vec![]);
+    assert!(em.stakes_with_hybrid_key(&h[1], &account).unwrap());
+
+    // Drop the rows. The block that was read answers from the cache, the other one cannot.
+    let mut update = em.store.store().store_update();
+    h.iter().for_each(|hash| update.delete(near_store::DBCol::AggregatedEpochStats, hash.as_ref()));
+    update.commit();
+    assert!(em.stakes_with_hybrid_key(&h[1], &account).unwrap());
+    assert!(!em.stakes_with_hybrid_key(&h[1], &other).unwrap());
+    assert!(matches!(
+        em.stakes_with_hybrid_key(&h[2], &account),
+        Err(EpochError::MissingBlock(hash)) if hash == h[2]
+    ));
+}
+
 /// Without a proposal in the epoch, the next epoch's validators decide, and the proposals of
 /// the finished epoch are not looked at when a chunk starts a new epoch.
 #[test]
