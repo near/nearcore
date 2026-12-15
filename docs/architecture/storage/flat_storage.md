@@ -259,7 +259,8 @@ The core methods are:
   is present in the flat state for this block.
 * `iter_range(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> FlatStateIterator` — iterates over
   flat‑state entries in a given key range for the shard, reading from `DBCol::FlatState` at the
-  current flat head. This is primarily used for range queries and tools.
+  current flat head. It does not apply the deltas between the flat head and the view's block, so
+  it can return older values than `get_value`. This is primarily used for range queries and tools.
 * `get_head_hash(&self) -> CryptoHash` and `shard_uid(&self) -> ShardUId` — expose the underlying
   flat storage head and shard identity for observability and debugging.
 
