@@ -1,5 +1,5 @@
 use super::*;
-use crate::spice::data_distributor_wire::CheckedDataRequest;
+use crate::spice::data_distributor_wire::{CheckedDataRequest, wire_id};
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{SpiceCodeId, SpiceCodedDataIdentifier};
 use near_store::{DBCol, HEAD_KEY};
@@ -269,6 +269,119 @@ fn a_request_signed_for_another_producer_is_rejected() {
     assert_matches!(checked, Err(WireError::Rejected(Rejected::InvalidSignature)));
 }
 
+/// Moves the head into epochs without `requester`, as after it left the validator set.
+fn move_head_past(chain: &Chain, requester: &AccountId) {
+    let without_requester = EpochId(hash(b"without the requester"));
+    store_epoch(chain, &without_requester, |info| {
+        info.validator_to_index.remove(requester);
+    });
+    move_head_to_epochs(chain, without_requester, without_requester);
+}
+
+#[test]
+fn a_code_request_from_a_validator_that_left_the_set_is_verified_with_its_chunks_epoch_keys() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let me = &producers()[0];
+    let requester = &producers()[1];
+    move_head_past(&chain, requester);
+    let code = SpiceCodeId {
+        block_hash: *blocks[0].hash(),
+        shard_id: ShardId::new(0),
+        code_hash: CryptoHash::hash_bytes(b"code").into(),
+    };
+    let signer = create_test_signer(requester.as_str());
+    let request = SpiceDataRequest::new(BTreeMap::new(), BTreeSet::from([code]), me, &signer);
+
+    let checked = test_checker(&chain).check_request(me, request);
+
+    let (checked_requester, _items) = checked.unwrap().into_parts();
+    assert_eq!(checked_requester, Requester::Verified(requester.clone()));
+}
+
+#[test]
+fn a_coded_request_from_a_validator_that_left_the_set_stays_unverified() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let me = &producers()[0];
+    let requester = &producers()[1];
+    move_head_past(&chain, requester);
+    let request = proof_request(&blocks, me, &create_test_signer(requester.as_str()));
+
+    let checked = test_checker(&chain).check_request(me, request);
+
+    let (checked_requester, _items) = checked.unwrap().into_parts();
+    assert_eq!(checked_requester, Requester::Unverified(requester.clone()));
+}
+
+#[test]
+fn a_code_request_claiming_a_stored_block_whose_epoch_is_not_stored_is_rejected_as_unknown_epoch() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let me = &producers()[0];
+    let requester = &producers()[1];
+    let epoch_not_stored = EpochId(hash(b"epoch not stored"));
+    let block_signer = Arc::new(create_test_signer(me.as_str()));
+    let block = TestBlockBuilder::from_prev_block(Clock::real(), &blocks[0], block_signer)
+        .epoch_id(epoch_not_stored)
+        .next_epoch_id(epoch_not_stored)
+        .build();
+    let mut store_update = chain.chain_store.store().chain_store().store_update();
+    store_update.set_block_header_only(block.header());
+    store_update.commit();
+    move_head_past(&chain, requester);
+    let code = SpiceCodeId {
+        block_hash: *block.hash(),
+        shard_id: ShardId::new(0),
+        code_hash: CryptoHash::hash_bytes(b"code").into(),
+    };
+    let signer = create_test_signer(requester.as_str());
+    let request = SpiceDataRequest::new(BTreeMap::new(), BTreeSet::from([code]), me, &signer);
+
+    let checked = test_checker(&chain).check_request(me, request);
+
+    assert_matches!(checked, Err(WireError::Rejected(Rejected::UnknownEpoch)));
+}
+
+#[test]
+fn a_code_request_claiming_only_blocks_not_stored_from_a_validator_that_left_the_set_stays_unverified()
+ {
+    let (chain, _blocks) = chain_with_blocks(1);
+    let me = &producers()[0];
+    let requester = &producers()[1];
+    move_head_past(&chain, requester);
+    let code = SpiceCodeId {
+        block_hash: hash(b"block not stored"),
+        shard_id: ShardId::new(0),
+        code_hash: CryptoHash::hash_bytes(b"code").into(),
+    };
+    let signer = create_test_signer(requester.as_str());
+    let request = SpiceDataRequest::new(BTreeMap::new(), BTreeSet::from([code]), me, &signer);
+
+    let checked = test_checker(&chain).check_request(me, request);
+
+    let (checked_requester, _items) = checked.unwrap().into_parts();
+    assert_eq!(checked_requester, Requester::Unverified(requester.clone()));
+}
+
+#[test]
+fn a_code_request_signed_with_a_rotated_out_key_is_rejected() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let me = &producers()[0];
+    let requester = &producers()[1];
+    let rotated = EpochId(hash(b"rotated"));
+    store_epoch_with_key(&chain, &rotated, &other_key_signer(requester));
+    move_head_to_epochs(&chain, rotated, rotated);
+    let code = SpiceCodeId {
+        block_hash: *blocks[0].hash(),
+        shard_id: ShardId::new(0),
+        code_hash: CryptoHash::hash_bytes(b"code").into(),
+    };
+    let rotated_out = create_test_signer(requester.as_str());
+    let request = SpiceDataRequest::new(BTreeMap::new(), BTreeSet::from([code]), me, &rotated_out);
+
+    let checked = test_checker(&chain).check_request(me, request);
+
+    assert_matches!(checked, Err(WireError::Rejected(Rejected::InvalidSignature)));
+}
+
 #[test]
 fn a_request_from_a_non_validator_is_accepted_unverified() {
     let (chain, blocks) = chain_with_blocks(1);
@@ -291,6 +404,36 @@ fn codes(count: u8) -> BTreeSet<SpiceCodeId> {
             code_hash: CryptoHash::hash_bytes(&[index]).into(),
         })
         .collect()
+}
+
+#[test]
+fn a_coded_entry_is_accepted_as_the_coded_id_the_puller_asked_for() {
+    let chunk =
+        SpiceChunkId { block_hash: CryptoHash::hash_bytes(b"block"), shard_id: ShardId::new(1) };
+    let receipt_proof = DataId::receipt_proof(chunk.block_hash, chunk.shard_id, ShardId::new(2));
+    let DataId::Coded(receipt_proof) = receipt_proof;
+    for id in [receipt_proof, CodedId::Witness(chunk)] {
+        let wants = [(wire_id(&RequestedId::Coded(id.clone())), ordinals(&[0]))].into();
+
+        let (_requester, items) = check(wants, BTreeSet::new()).unwrap().into_parts();
+
+        assert_matches!(&items[..], [RequestedItem::Coded { id: got, .. }] if *got == id);
+    }
+}
+
+#[test]
+fn a_code_entry_is_accepted_as_the_code_of_its_hash_at_its_chunk() {
+    let codes = codes(1);
+    let code = codes.first().unwrap().clone();
+
+    let (_requester, items) = check(BTreeMap::new(), codes).unwrap().into_parts();
+
+    assert_matches!(
+        &items[..],
+        [RequestedItem::ContractCode(id)]
+            if id.chunk == SpiceChunkId { block_hash: code.block_hash, shard_id: code.shard_id }
+                && id.code_hash == code.code_hash
+    );
 }
 
 #[test]

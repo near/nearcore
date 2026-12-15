@@ -14,7 +14,7 @@ use crate::spice::data_manager::{
 };
 use crate::spice::tests::{
     build_pre_spice_block, build_to_last_pre_spice_block, coded_wire_id,
-    pre_spice_boundary_genesis, save_and_record_block,
+    pre_spice_boundary_genesis, save_and_record_block, store_code,
 };
 use assert_matches::assert_matches;
 use itertools::Itertools as _;
@@ -71,8 +71,9 @@ use near_primitives::spice::chunk_endorsement::{
 };
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
-    SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent, SpiceDataIdentifier,
-    SpiceDataPart, SpicePartialData, SpiceVerifiedPartialData, testonly_create_spice_partial_data,
+    SpiceCodeId, SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent,
+    SpiceDataIdentifier, SpiceDataPart, SpicePartialData, SpiceVerifiedPartialData,
+    testonly_create_spice_partial_data,
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::state::{PartialState, TrieValue};
@@ -2646,6 +2647,71 @@ fn test_handling_data_request_with_witness_in_store() {
     });
 
     assert_eq!(drain_delivered_witnesses(&mut outgoing_rc), vec![state_witness]);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_handling_data_request_answers_with_the_code_of_the_named_chunk() {
+    let (_genesis, mut chain) = setup(2, 0);
+    let block = build_block(chain.epoch_manager.as_ref(), &latest_block(&chain));
+    process_block(&mut chain, &block);
+    let chunk = SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(0) };
+    let code: &[u8] = b"contract code";
+    let code_hash = CodeHash(hash(code));
+    store_code(&chain, &chunk, &[code], &[code]);
+
+    let producers = chain
+        .epoch_manager
+        .get_epoch_chunk_producers_for_shard(block.header().epoch_id(), chunk.shard_id)
+        .unwrap();
+    let producer = producers[0].clone();
+    let requester = chain
+        .epoch_manager
+        .get_chunk_validator_assignments(
+            block.header().epoch_id(),
+            chunk.shard_id,
+            block.header().height(),
+        )
+        .unwrap()
+        .ordered_chunk_validators()
+        .into_iter()
+        .find(|validator| *validator != producer)
+        .expect("a designated validator other than the producer");
+    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
+    let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
+
+    let code_id = SpiceCodeId {
+        block_hash: chunk.block_hash,
+        shard_id: chunk.shard_id,
+        code_hash: code_hash.clone(),
+    };
+    let signer = create_test_signer(requester.as_str());
+    actor.handle(SpiceDataRequestMessage {
+        request: SpiceDataRequest::new(
+            BTreeMap::new(),
+            BTreeSet::from([code_id.clone()]),
+            &producer,
+            &signer,
+        ),
+        recv_permit: RecvMessagePermit::none(),
+    });
+
+    let mut sent = drain_outgoing_partial_data(&mut outgoing_rc);
+    assert_eq!(sent.len(), 1);
+    let (partial_data, recipients) = sent.swap_remove(0);
+    assert_eq!(recipients, HashSet::from([requester]));
+    assert_matches!(
+        partial_data.content(),
+        SpiceDataContent::ContractCode { id, bytes } if *id == code_id && &**bytes == code
+    );
+    let signer = create_test_signer(producer.as_str());
+    let Ok(SpiceVerifiedPartialData::Blob(blob)) =
+        partial_data.into_verified(&[signer.public_key()])
+    else {
+        panic!("the code verifies under the producer's key");
+    };
+    let (verified_id, verified_code, sender) = blob.into_parts();
+    assert_eq!((verified_id, verified_code.code_hash(), sender), (code_id, &code_hash, producer));
 }
 
 #[test]

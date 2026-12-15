@@ -20,7 +20,7 @@ use near_primitives::spice::partial_data::{
 use near_primitives::stateless_validation::contract_distribution::{
     MAX_CONTRACTS_PER_REQUEST, SpiceChunkContractAccesses,
 };
-use near_primitives::types::{AccountId, SpiceChunkId};
+use near_primitives::types::{AccountId, EpochId, SpiceChunkId};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -67,7 +67,7 @@ pub(crate) enum Rejected {
     EntryWithoutOrdinals,
     #[error("request with too many ordinals")]
     TooManyOrdinals,
-    #[error("epoch data of the message's block is not stored")]
+    #[error("epoch data of a block the message names is not stored")]
     UnknownEpoch,
     #[error("sender has no validator key in the epochs the message is checked against")]
     UnknownSender,
@@ -123,9 +123,22 @@ impl WireVerifier {
         Self { chain_store, epoch_manager }
     }
 
+    /// The keys `account_id` has as a validator of `epochs`. Epoch data that is not stored, as
+    /// during epoch sync, is [`Rejected::UnknownEpoch`].
+    fn keys_in_epochs(
+        &self,
+        epochs: &[EpochId],
+        account_id: &AccountId,
+    ) -> Result<Vec<PublicKey>, WireError> {
+        match self.epoch_manager.get_validator_keys_in_epochs(epochs, account_id) {
+            Ok(keys) => Ok(keys),
+            Err(EpochError::EpochOutOfBounds(_)) => Err(Rejected::UnknownEpoch.into()),
+            Err(err) => Err(Error::from(err).into()),
+        }
+    }
+
     /// The keys `account_id` has as a validator of `block_hash`'s epoch or the next, or of the
-    /// header head's if the block is not stored. Epoch data that is not stored, as during epoch
-    /// sync, is [`Rejected::UnknownEpoch`].
+    /// header head's if the block is not stored.
     fn block_keys(
         &self,
         block_hash: &CryptoHash,
@@ -138,19 +151,34 @@ impl WireVerifier {
                 [header_head.epoch_id, header_head.next_epoch_id]
             }
         };
-        match self.epoch_manager.get_validator_keys_in_epochs(&epochs, account_id) {
-            Ok(keys) => Ok(keys),
-            Err(EpochError::EpochOutOfBounds(_)) => Err(Rejected::UnknownEpoch.into()),
-            Err(err) => Err(Error::from(err).into()),
-        }
+        self.keys_in_epochs(&epochs, account_id)
     }
 
-    /// The keys `account_id` has as a validator of the chain head's epoch or the next.
-    fn head_keys(&self, account_id: &AccountId) -> Result<Vec<PublicKey>, Error> {
+    /// The keys the requester of `request` has as a validator of the chain head's epoch or the
+    /// next. Only when it has none there: its keys of the epoch of each stored block a contract
+    /// code entry claims, or the next. Epoch data of the chain head is this node's own, so its
+    /// absence is a read failure, not a rejection.
+    fn request_keys(&self, request: &SpiceDataRequest) -> Result<Vec<PublicKey>, WireError> {
         let head = self.chain_store.head()?;
-        Ok(self
+        let head_keys = self
             .epoch_manager
-            .get_validator_keys_in_epochs(&[head.epoch_id, head.next_epoch_id], account_id)?)
+            .get_validator_keys_in_epochs(&[head.epoch_id, head.next_epoch_id], request.requester())
+            .map_err(Error::from)?;
+        if !head_keys.is_empty() {
+            return Ok(head_keys);
+        }
+        let mut epochs = Vec::new();
+        for code in request.codes() {
+            let Some(header) = self.chain_store.get_block_header_if_exists(&code.block_hash) else {
+                continue;
+            };
+            for epoch_id in [*header.epoch_id(), *header.next_epoch_id()] {
+                if !epochs.contains(&epoch_id) {
+                    epochs.push(epoch_id);
+                }
+            }
+        }
+        self.keys_in_epochs(&epochs, request.requester())
     }
 
     /// The data of `data`, if it is within its kind's size bounds and signed by its sender. The
@@ -212,15 +240,17 @@ impl WireVerifier {
     }
 
     /// `request` if it is within the limits documented on [`CheckedDataRequest`] and, when its
-    /// requester has validator keys in the chain head's epoch or the next, signed with one of them for
-    /// `me`. The limits are checked before the signature.
+    /// requester has validator keys in the chain head's epoch or the next, signed with one of them
+    /// for `me`; a requester with no key there is checked against its keys of the epoch of each
+    /// chunk a contract code entry claims, or the next. The limits are checked before the
+    /// signature.
     pub(crate) fn check_request(
         &self,
         me: &AccountId,
         request: SpiceDataRequest,
     ) -> Result<CheckedDataRequest, WireError> {
         check_limits(request.wants(), request.codes())?;
-        let keys = self.head_keys(request.requester())?;
+        let keys = self.request_keys(&request)?;
         let (wants, codes, requester) = if keys.is_empty() {
             let (wants, codes, requester) = request.into_unverified();
             (wants, codes, Requester::Unverified(requester))
@@ -320,6 +350,21 @@ impl From<&SpiceCodedDataIdentifier> for CodedId {
             SpiceCodedDataIdentifier::Witness { block_hash, shard_id } => {
                 Self::Witness(SpiceChunkId { block_hash: *block_hash, shard_id: *shard_id })
             }
+        }
+    }
+}
+
+/// The wire content of the contract code `id` names, served whole.
+pub(crate) fn wire_code_content(id: &ContractCodeId, bytes: Box<[u8]>) -> SpiceDataContent {
+    SpiceDataContent::ContractCode { id: id.into(), bytes }
+}
+
+impl From<&ContractCodeId> for SpiceCodeId {
+    fn from(id: &ContractCodeId) -> Self {
+        Self {
+            block_hash: id.chunk.block_hash,
+            shard_id: id.chunk.shard_id,
+            code_hash: id.code_hash.clone(),
         }
     }
 }
