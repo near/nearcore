@@ -24,7 +24,7 @@ fn test_undo_block(epoch_length: u64, stop_height: BlockHeight) {
     let old_head = chain_store.head().unwrap();
 
     // Apply: undo the head block.
-    undo_block(&mut chain_store, &*epoch_manager).unwrap();
+    undo_block(&mut chain_store, epoch_manager.as_ref()).unwrap();
 
     // Check: the head is the previous block.
     let new_head = chain_store.head().unwrap();
