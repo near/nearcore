@@ -185,8 +185,10 @@ clients), so it is wrapped in `RwLock` and all operations are done through `&sel
 The most important methods are:
 
 * `add_delta(delta: FlatStateDelta)` — records state changes for a newly processed block. The
-  method writes the delta and its metadata to `DBCol::FlatStateChanges`/`DBCol::FlatStateDeltaMetadata`
-  and caches it in memory. It ensures that the new block is reachable from the current flat head.
+  method caches the delta in memory and returns a `FlatStoreUpdateAdapter` that writes it to
+  `DBCol::FlatStateChanges`/`DBCol::FlatStateDeltaMetadata`; the caller commits it together with
+  the rest of the block's changes. It ensures that the new block is reachable from the current
+  flat head.
 * `update_flat_head(block_hash: &CryptoHash)` — advances the flat head towards the given block.
   Internally it finds a path from the current flat head to `block_hash`, applies the corresponding
   deltas to `DBCol::FlatState`, updates `DBCol::FlatStorageStatus` with the new `flat_head`, and
@@ -194,9 +196,9 @@ The most important methods are:
 * `clear_state(store_update: &mut FlatStoreUpdateAdapter)` — removes all flat state values and
   deltas for this shard from the database and marks the status as `FlatStorageStatus::Empty`.
 * `get_head_hash()` — returns the hash of the current flat head block.
-* `set_flat_head_update_mode(enabled: bool)` — turns advancing the flat head on or off. When
-  disabled, calls to `update_flat_head` become no‑ops. This is used, for example, while taking
-  state snapshots so that flat storage does not move ahead.
+* `hold_flat_head()` — returns a `FlatHeadHold` guard. While any guard is alive, calls to
+  `update_flat_head` are no‑ops. Several holds can exist at once, for example from a state
+  snapshot and from background memtrie loading.
 
 ## FlatStorageManager
 
@@ -235,9 +237,8 @@ Its main responsibilities are:
   * `resharding_catchup_height_reached(...)` — inspects `FlatStorageStatus` for a set of shards
     undergoing resharding and reports how far their resharding catchup has progressed.
   * `want_snapshot(block_hash, min_chunk_prev_height)` and `snapshot_taken(block_hash)` — coordinate
-    state snapshots with flat storage. While a snapshot for `block_hash` is pending, the manager
-    disables advancing flat heads on all `FlatStorage` instances; once `snapshot_taken` is called
-    for the same block hash, head updates are re‑enabled.
+    state snapshots with flat storage. `want_snapshot` takes a hold on every `FlatStorage` and
+    keeps the guards in the pending snapshot; `snapshot_taken` for the same block hash drops them.
   * `snapshot_height_wanted()` / `snapshot_hash_wanted()` — expose the requested snapshot point to
     other components (for example, resharding logic) so they do not advance beyond it.
 
