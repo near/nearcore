@@ -132,9 +132,6 @@ ML-DSA-65 entries. Wallets and indexers must know their own pubkey to match
 chain entries to known keys. This matches the model already in use for
 ETH-style implicit accounts.
 
-No migration was needed, because the trie could not contain any ML-DSA-65
-entry before activation. Action validation rejected ML-DSA-65 keys until then.
-
 ### 4. Storage usage and fee plumbing
 
 `PublicKey` has two lengths:
