@@ -97,6 +97,7 @@ mod stale_pooled_txs;
 mod sync;
 mod transaction_cost_invariants;
 mod tx_inclusion_with_missed_chunks;
+mod undo_block;
 mod universal_account_id;
 mod unknown_prev_chunk_preemption;
 mod v2_partial_witness_resolution;

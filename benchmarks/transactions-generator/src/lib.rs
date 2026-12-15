@@ -1526,7 +1526,7 @@ impl TxGenerator {
     ) -> anyhow::Result<u64> {
         let q = Query {
             block_reference: BlockReference::latest(),
-            request: QueryRequest::ViewAccessKey { account_id, public_key },
+            request: QueryRequest::ViewAccessKey { account_id, public_key: public_key.into() },
         };
 
         match view_client.query_sender.send_async(q).await {

@@ -1,5 +1,5 @@
 use crate::near_primitives::shard_layout::ShardUId;
-use near_crypto::{PublicKey, PublicKeyHandle};
+use near_crypto::{PublicKeyHandle, PublicKeyOrHandle};
 use near_primitives::account::{AccessKey, Account};
 use near_primitives::action::GlobalContractIdentifier;
 use near_primitives::hash::CryptoHash;
@@ -51,7 +51,7 @@ pub trait ViewRuntimeAdapter {
         shard_uid: &ShardUId,
         state_root: MerkleHash,
         account_id: &AccountId,
-        public_key: &PublicKey,
+        public_key: &PublicKeyOrHandle,
     ) -> Result<AccessKey, crate::state_viewer::errors::ViewAccessKeyError>;
 
     fn view_access_keys(
@@ -71,7 +71,7 @@ pub trait ViewRuntimeAdapter {
         shard_uid: &ShardUId,
         state_root: MerkleHash,
         account_id: &AccountId,
-        public_key: &PublicKey,
+        public_key: &PublicKeyOrHandle,
     ) -> Result<Vec<Nonce>, crate::state_viewer::errors::ViewGasKeyNoncesError>;
 
     fn view_state(

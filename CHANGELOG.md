@@ -18,6 +18,7 @@
 * `MIN_SUPPORTED_DB_VERSION` is raised from 45 to 51, the database version of 2.14, and the migrations from older versions are removed. A node with a database at version 45 to 50, such as one from 2.13, must first run 2.14 or 2.15 once to migrate it. Older databases already needed an older release first.
 * A node reserves some of its inbound Tier 3 connection capacity for validators. `network.inbound_tier3_connections_reserved_for_validators` defaults to a quarter of `network.max_inbound_tier3_connections`.
 * `view_state dump_tx` now also dumps external contract calls (ECCs), as base64 of their borsh encoding like signed transactions. `view_state apply_tx` accepts the outcome id of an included ECC, and `view_state apply_range --only-contracts` counts an ECC as a contract transaction.
+* The `view_access_key`, `view_gas_key_nonces` and `single_access_key_changes` requests also accept a key handle (`ml-dsa-65-hash:...`) as `public_key`. In the Rust API these `public_key` fields, and the ones in the unknown access key and gas key errors, are now a `PublicKeyOrHandle` instead of a `PublicKey`.
 
 ## [2.15.0]
 

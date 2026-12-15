@@ -302,7 +302,7 @@ fn setup_gas_key_spice_env(
         .validator()
         .runtime_query(QueryRequest::ViewGasKeyNonces {
             account_id: account.clone(),
-            public_key: gas_key_signer.public_key(),
+            public_key: gas_key_signer.public_key().into(),
         })
         .unwrap();
     let QueryResponseKind::GasKeyNonces(view) = response.kind else {

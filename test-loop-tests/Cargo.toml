@@ -62,6 +62,7 @@ near-replay.workspace = true
 near-store.workspace = true
 near-runtime.workspace = true
 near-test-contracts.workspace = true
+near-undo-block.workspace = true
 near-vm-runner.workspace = true
 nearcore = { workspace = true, features = ["json_rpc"] }
 testlib.workspace = true
@@ -97,6 +98,7 @@ nightly = [
     "near-primitives-core/nightly",
     "near-primitives/nightly",
     "near-store/nightly",
+    "near-undo-block/nightly",
     "near-vm-runner/nightly",
     "nearcore/nightly",
     "testlib/nightly",

@@ -1007,7 +1007,10 @@ fn test_uninitialized_account_views() {
             limit: None,
             include_proof: false,
         },
-        QueryRequest::ViewAccessKey { account_id: account.clone(), public_key: public_key.clone() },
+        QueryRequest::ViewAccessKey {
+            account_id: account.clone(),
+            public_key: public_key.clone().into(),
+        },
         QueryRequest::ViewAccessKeyList {
             account_id: account.clone(),
             after_key: None,
@@ -1015,7 +1018,7 @@ fn test_uninitialized_account_views() {
         },
         QueryRequest::ViewGasKeyNonces {
             account_id: account.clone(),
-            public_key: public_key.clone(),
+            public_key: public_key.clone().into(),
         },
     ];
 

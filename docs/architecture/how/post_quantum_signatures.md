@@ -61,9 +61,9 @@ responses and the state init of `0u` accounts (§3):
   to `PublicKey::SECP256K1`'s encoding.
 - `PublicKeyHandle::MlDsa65(MlDsa65PublicKeyHandle)` - borsh tag `3` (named
   `KeyTag::MlDsa65Hash` in the code), holding a 32-byte SHA3-256 digest. It
-  comes from parsing a trie key (e.g. `view_access_key_list`), from
-  `From<&PublicKey>` on a known full ML-DSA-65 pubkey, or from decoding a `0u`
-  account's state init. It cannot sign and cannot verify.
+  comes from parsing a trie key (e.g. `view_access_key_list`), from a view
+  request, from `From<&PublicKey>` on a known full ML-DSA-65 pubkey, or from
+  decoding a `0u` account's state init. It cannot sign and cannot verify.
 
 The tag spaces are deliberately disjoint across the two types: `PublicKey`
 owns `{0, 1, 2}`, `PublicKeyHandle` owns `{0, 1, 3}`. Tag `2` (full ML-DSA-65 key)
@@ -122,7 +122,12 @@ counted.
 UX consequence: `view_access_key_list` returns `ml-dsa-65-hash:<bs58>` for
 ML-DSA-65 entries. Wallets and indexers must know their own pubkey to match
 chain entries to known keys. This matches the model already in use for
-ETH-style implicit accounts.
+ETH-style implicit accounts. The requests that name a single key
+(`view_access_key`, `view_gas_key_nonces`, `single_access_key_changes`) take
+either form in their `public_key` field (a `PublicKeyOrHandle`): the full
+pubkey or the `ml-dsa-65-hash:` handle. A node that predates handle support
+rejects the handle form as a parse error, so in a sharded RPC pool handles
+work reliably only once every node of the pool is upgraded.
 
 ### 4. Storage usage and fee plumbing
 
@@ -326,3 +331,6 @@ bytes.
 2. **Wallet/SDK support for the hash form.** Add support for the
    `ml-dsa-65-hash:<bs58>` key format to `near-api-js` and `near-cli-rs`
    (external repos). The RPC format is described in §3.
+   `near-jsonrpc-client-rs` reads the key out of the `query` "access key ...
+   does not exist while viewing" message as a `PublicKey` and has to accept
+   the handle there too.
