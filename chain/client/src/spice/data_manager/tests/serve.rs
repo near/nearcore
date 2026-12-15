@@ -1,5 +1,5 @@
 use super::*;
-use crate::spice::data_manager::policy::witness;
+use crate::spice::data_manager::certification;
 use near_chain::test_utils::{
     get_chain_with_genesis_and_epoch_config_store, get_chain_with_num_shards,
     produce_spice_block_certifying_parent,
@@ -79,7 +79,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_proof_under_the_pushed_co
     assert_eq!(pushed.commitment, commitment);
     assert_matches!(
         served,
-        ServeOutcome::Served { commitment: served_commitment, parts: served_parts }
+        ServeOutcome::Served { commitment: served_commitment, parts: served_parts, .. }
             if served_commitment == commitment
                 && served_parts == parts_with_ordinals(&parts, &requested)
     );
@@ -266,7 +266,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_
     assert_eq!(pushed.part, parts[0]);
     assert_matches!(
         served,
-        ServeOutcome::Served { commitment: served_commitment, parts: served_parts }
+        ServeOutcome::Served { commitment: served_commitment, parts: served_parts, .. }
             if served_commitment == commitment
                 && served_parts == parts_with_ordinals(&parts, &requested)
     );
@@ -431,7 +431,9 @@ fn a_record_is_dropped_once_its_block_is_certified() {
     assert!(server.served_bytes().served(old.header().height(), &old_id, &validator()).is_some());
 
     let mut block = old.clone();
-    while witness::lowest_needed_height(&chain.chain_store).unwrap() <= old.header().height() {
+    while certification::lowest_uncertified_height(&chain.chain_store).unwrap()
+        <= old.header().height()
+    {
         assert!(block.header().height() < old.header().height() + 10, "never certified");
         block = produce_spice_block_certifying_parent(&mut chain, &block);
     }

@@ -5,33 +5,38 @@ use near_chain::test_utils::get_fake_next_block_chunk_headers;
 use near_chain::{Chain, ChainStoreAccess};
 use near_chain_configs::Genesis;
 use near_chain_configs::test_genesis::{TestGenesisBuilder, ValidatorsSpec};
+use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_primitives::bandwidth_scheduler::BandwidthRequests;
 use near_primitives::block::Block;
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::epoch_block_info::BlockInfo;
 use near_primitives::gas::Gas;
-use near_primitives::hash::CryptoHash;
+use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardChunkHeader, ShardChunkHeaderV3};
-use near_primitives::spice::partial_data::SpiceDataIdentifier;
+use near_primitives::spice::partial_data::SpiceCodedDataIdentifier;
 use near_primitives::stateless_validation::ChunkProductionKey;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::test_utils::{
     TestBlockBuilder, create_test_signer, pre_spice_protocol_version,
 };
-use near_primitives::types::{Balance, BlockHeight, ShardId};
+use near_primitives::types::{Balance, BlockHeight, ShardId, SpiceChunkId};
+use near_primitives::utils::get_contract_accesses_key;
 use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::version::ProtocolFeature;
+use near_store::DBCol;
+use near_store::adapter::trie_store::TrieStoreAdapter;
+use std::num::NonZero;
 use std::sync::Arc;
 
 mod chunk_executor_actor;
 mod chunk_validator_actor;
 mod data_distributor_actor;
-mod data_distributor_wire;
 
 /// The wire id of a witness or receipt proof.
-pub(crate) fn coded_wire_id(id: &DataId) -> SpiceDataIdentifier {
+pub(crate) fn coded_wire_id(id: &DataId) -> SpiceCodedDataIdentifier {
     let DataId::Coded(id) = id;
-    SpiceDataIdentifier::Coded(id.into())
+    id.into()
 }
 
 impl DataId {
@@ -46,6 +51,33 @@ impl DataId {
             to_shard_id,
         )))
     }
+}
+
+/// Stores the code hashes of `accessed` as the contract accesses of `chunk`, and each of `in_trie`
+/// in the trie of `chunk`'s shard.
+pub(crate) fn store_code(
+    chain: &Chain,
+    chunk: &SpiceChunkId,
+    accessed: &[&[u8]],
+    in_trie: &[&[u8]],
+) {
+    let store = chain.chain_store.store();
+    let accesses: Vec<CodeHash> = accessed.iter().map(|code| CodeHash(hash(code))).collect();
+    let mut update = store.store_update();
+    update.set(
+        DBCol::contract_accesses(),
+        &get_contract_accesses_key(&chunk.block_hash, chunk.shard_id),
+        &borsh::to_vec(&accesses).unwrap(),
+    );
+    update.commit();
+    let epoch_id = chain.epoch_manager.get_epoch_id(&chunk.block_hash).unwrap();
+    let shard_uid =
+        shard_id_to_uid(chain.epoch_manager.as_ref(), chunk.shard_id, &epoch_id).unwrap();
+    let mut trie_update = TrieStoreAdapter::new(store).store_update();
+    for code in in_trie {
+        trie_update.increment_refcount_by(shard_uid, &hash(code), code, NonZero::new(1).unwrap());
+    }
+    trie_update.commit();
 }
 
 /// Saves `block` and records it in the epoch manager the way block postprocessing
