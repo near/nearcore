@@ -1,5 +1,6 @@
 //! Fetch engine and serve side for SPICE data distribution.
 
+mod certification;
 mod code_chunks;
 mod data_id;
 mod encode;
@@ -562,7 +563,7 @@ impl SpiceDataManager {
     /// first final execution head is recorded.
     pub(crate) fn startup_cutoff(&self) -> Result<Tip, Error> {
         let final_execution_head = self.chain_store.spice_final_execution_head()?;
-        let last_certified = witness::last_certified_as_of_final_head(&self.chain_store)?;
+        let last_certified = certification::last_certified_as_of_final_head(&self.chain_store)?;
         let lowest = final_execution_head.height.min(last_certified.height());
         let mut cutoff = Arc::unwrap_or_clone(final_execution_head);
         for height in (lowest..cutoff.height).rev() {

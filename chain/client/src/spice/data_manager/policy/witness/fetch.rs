@@ -1,7 +1,8 @@
 use crate::spice::data_manager::CodedId;
+use crate::spice::data_manager::certification;
 use near_chain::spice::all_stake_fallback::{fallback_eligible, is_fallback_only_chunk};
 use near_chain::spice::chunk_application::shards_applied_itself;
-use near_chain::spice::core::{get_last_certified_block_header, get_uncertified_chunks};
+use near_chain::spice::core::get_uncertified_chunks;
 use near_chain::{Block, Error};
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
@@ -12,7 +13,6 @@ use near_primitives::utils::{get_endorsements_key, get_execution_results_key};
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::{DBCol, Store};
-use std::sync::Arc;
 
 /// The witnesses of `block` that `me` validates without applying the chunk itself: as a
 /// designated validator, or as any validator of the epoch for a chunk only the all-stake fallback
@@ -95,18 +95,10 @@ fn is_epoch_validator(
     }
 }
 
-/// The lowest height whose witnesses may still be needed: the one above the last block certified
-/// as of the final head, since every chunk at or below that block is certified.
+/// The lowest height whose witnesses may still be needed: the lowest uncertified height, since a
+/// certified chunk's witness is not.
 pub(crate) fn lowest_needed_height(chain_store: &ChainStoreAdapter) -> Result<BlockHeight, Error> {
-    Ok(last_certified_as_of_final_head(chain_store)?.height() + 1)
-}
-
-/// The last block certified as of the final head.
-pub(crate) fn last_certified_as_of_final_head(
-    chain_store: &ChainStoreAdapter,
-) -> Result<Arc<BlockHeader>, Error> {
-    let final_head = chain_store.final_head()?;
-    get_last_certified_block_header(chain_store, &final_head.last_block_hash)
+    certification::lowest_uncertified_height(chain_store)
 }
 
 /// Whether witnesses are pushed to `me`: to any node with an account.

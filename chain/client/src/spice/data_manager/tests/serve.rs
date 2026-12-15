@@ -1,5 +1,5 @@
 use super::*;
-use crate::spice::data_manager::policy::witness;
+use crate::spice::data_manager::certification;
 use near_chain::test_utils::{
     get_chain_with_genesis_and_epoch_config_store, get_chain_with_num_shards,
     produce_spice_block_certifying_parent,
@@ -431,7 +431,9 @@ fn a_record_is_dropped_once_its_block_is_certified() {
     assert!(server.served_bytes().served(old.header().height(), &old_id, &validator()).is_some());
 
     let mut block = old.clone();
-    while witness::lowest_needed_height(&chain.chain_store).unwrap() <= old.header().height() {
+    while certification::lowest_uncertified_height(&chain.chain_store).unwrap()
+        <= old.header().height()
+    {
         assert!(block.header().height() < old.header().height() + 10, "never certified");
         block = produce_spice_block_certifying_parent(&mut chain, &block);
     }

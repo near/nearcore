@@ -1,5 +1,5 @@
+use super::certification;
 use super::encode::{EncodedData, EncodedLengthTooLarge, encode};
-use super::policy::witness;
 use super::request::{RequestedItem, Requester, RequesterFault};
 use super::serve_cap::ServedBytes;
 use super::{CodedId, DATA_PARTS_RATIO, RequestedId, ServePolicies, SpiceData, producers_in_epoch};
@@ -168,7 +168,7 @@ impl SpiceDataServer {
         let parts: Vec<_> =
             parts.into_iter().filter(|part| ordinals.contains(&part.part_ord)).collect();
         if let (Requester::Verified(account), None) = (requester, over_cap) {
-            let lowest_uncertified = witness::lowest_needed_height(&self.chain_store)?;
+            let lowest_uncertified = certification::lowest_uncertified_height(&self.chain_store)?;
             self.served_bytes.charge(
                 height,
                 id,
