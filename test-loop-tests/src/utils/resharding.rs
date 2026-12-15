@@ -441,32 +441,6 @@ pub(crate) fn install_block_action(
     });
 }
 
-/// Submits a transaction that creates `new_account_id` from `originator`.
-pub(crate) fn create_account(
-    env: &TestLoopEnv,
-    rpc_id: &AccountId,
-    originator: &AccountId,
-    new_account_id: &AccountId,
-    amount: Balance,
-    nonce: u64,
-) -> CryptoHash {
-    let node = env.node_for_account(rpc_id);
-    let signer = create_user_test_signer(originator);
-    let new_signer: Signer = create_user_test_signer(new_account_id);
-
-    let tx = SignedTransaction::create_account(
-        nonce,
-        originator.clone(),
-        new_account_id.clone(),
-        amount,
-        new_signer.public_key(),
-        &signer,
-        node.head().last_block_hash,
-    );
-
-    node.submit_tx(tx)
-}
-
 #[derive(Clone)]
 pub(crate) struct AccountDeletedAfterSplit {
     account_id: AccountId,
@@ -503,20 +477,18 @@ impl AccountDeletedAfterSplit {
     }
 
     /// Submits the transaction that creates the account, and returns its hash. The parent account
-    /// creates it with 10 NEAR, using its first nonce.
+    /// creates it with 10 NEAR.
     pub(crate) fn submit_create_transaction(
         &self,
         env: &TestLoopEnv,
         request_node_account_id: &AccountId,
     ) -> CryptoHash {
-        create_account(
-            env,
-            request_node_account_id,
+        let node = env.node_for_account(request_node_account_id);
+        node.submit_tx(node.tx_create_account(
             &self.beneficiary_id,
             &self.account_id,
             Balance::from_near(10),
-            2,
-        )
+        ))
     }
 
     /// Asserts that the account was deleted at the first block of the new shard layout, that its

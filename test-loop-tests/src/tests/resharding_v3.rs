@@ -83,6 +83,12 @@ const INCREASED_TESTLOOP_NUM_EPOCHS_TO_WAIT: u64 = 12 + DYNAMIC_RESHARDING_EXTRA
 /// These tests have 9-entry shard sequences and need extra epochs for state cleanup verification.
 const TRACKED_SHARD_SCHEDULE_NUM_EPOCHS_TO_WAIT: u64 = 13 + DYNAMIC_RESHARDING_EXTRA_EPOCHS;
 
+/// Time the setup transactions get before the test checks that they succeeded.
+const SETUP_TRANSACTIONS_WAIT: Duration = Duration::milliseconds(2300);
+
+/// Time a global contract deployment gets before the transactions that use the contract.
+const GLOBAL_CONTRACT_DEPLOY_WAIT: Duration = Duration::seconds(5);
+
 /// Account used in resharding tests as a split boundary.
 const NEW_BOUNDARY_ACCOUNT: &str = "account6";
 
@@ -1252,7 +1258,12 @@ impl ReshardingTest {
 
     /// Runs for the time the setup transactions need, then checks that they succeeded.
     fn wait_for_setup_transactions(&mut self, txs: &[CryptoHash]) {
-        self.env.test_loop.run_for(Duration::seconds(5));
+        self.wait_for_setup_transactions_for(txs, SETUP_TRANSACTIONS_WAIT);
+    }
+
+    /// Runs for `duration`, then checks that the setup transactions succeeded.
+    fn wait_for_setup_transactions_for(&mut self, txs: &[CryptoHash], duration: Duration) {
+        self.env.test_loop.run_for(duration);
         check_txs(
             &self.env.test_loop.data,
             &self.env.node_datas,

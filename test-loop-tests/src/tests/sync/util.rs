@@ -34,9 +34,10 @@ pub fn track_sync_status(
     node_datas: &[NodeExecutionData],
     node_idx: usize,
 ) -> Rc<RefCell<Vec<String>>> {
-    let history: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    let history_clone = history.clone();
     let node_handle = node_datas[node_idx].client_sender.actor_handle();
+    let status = test_loop.data.get(&node_handle).client.sync_handler.sync_status.as_variant_name();
+    let history = Rc::new(RefCell::new(vec![status.to_string()]));
+    let history_clone = history.clone();
     test_loop.add_after_event_hook(move |test_loop_data: &TestLoopData| {
         let client = &test_loop_data.get(&node_handle).client;
         let status = client.sync_handler.sync_status.as_variant_name();

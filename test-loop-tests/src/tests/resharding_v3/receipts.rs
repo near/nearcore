@@ -1,7 +1,8 @@
 use super::{
-    ChainStateDebugPrint, DEFAULT_EPOCH_LENGTH, GC_NUM_EPOCHS_TO_KEEP, INCREASED_EPOCH_LENGTH,
-    InitialShardChecks, NEW_BOUNDARY_ACCOUNT, ReshardingTest, TestReshardingParametersBuilder,
-    TrieSanityChecks, account_in_right_child, get_base_shard_layout,
+    ChainStateDebugPrint, DEFAULT_EPOCH_LENGTH, GC_NUM_EPOCHS_TO_KEEP, GLOBAL_CONTRACT_DEPLOY_WAIT,
+    INCREASED_EPOCH_LENGTH, InitialShardChecks, NEW_BOUNDARY_ACCOUNT, ReshardingTest,
+    TestReshardingParametersBuilder, TrieSanityChecks, account_in_right_child,
+    get_base_shard_layout,
 };
 use crate::utils::node::TestLoopNode;
 use crate::utils::resharding::{
@@ -208,9 +209,10 @@ fn test_resharding_v3_global_contract_base(
         .build_test();
 
     // The global contract has to be deployed before the account that uses it sends its first call.
-    test.wait_for_setup_transactions(&[
-        test.submit_deploy_global_contract(&global_contract_deployer, deploy_mode)
-    ]);
+    test.wait_for_setup_transactions_for(
+        &[test.submit_deploy_global_contract(&global_contract_deployer, deploy_mode)],
+        GLOBAL_CONTRACT_DEPLOY_WAIT,
+    );
     test.wait_for_setup_transactions(&[
         test.submit_use_global_contract(&global_contract_user, identifier),
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id),
