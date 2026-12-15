@@ -1830,6 +1830,7 @@ mod tests {
         assert!(sig.verify(KAT_MESSAGE, &pk), "self-produced signature must verify");
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_ml_dsa_65_verify_raw_matches_signature_verify() {
         let sk = SecretKey::from_seed(KeyType::MLDSA65, "raw-verify-seed");
