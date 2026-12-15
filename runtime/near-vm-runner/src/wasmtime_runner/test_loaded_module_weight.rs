@@ -70,13 +70,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-/// Element segments a contract may declare if the protocol config sets no
-/// `max_element_segments_per_contract`.
-const DEFAULT_MAX_ELEMENT_SEGMENTS: u64 = 1_000;
-/// Entries across all element segments a contract may declare if the protocol config sets no
-/// `max_element_segment_entries_per_contract`.
-const DEFAULT_MAX_ELEMENT_ENTRIES: u64 = 10_000;
-
 #[derive(Debug, Clone, Copy)]
 enum Shape {
     /// Hundreds of thousands of export names for one function.
@@ -119,10 +112,8 @@ impl Shape {
     ];
 
     fn module(self, limits: &LimitConfig) -> Vec<u8> {
-        let max_element_segments =
-            limits.max_element_segments_per_contract.unwrap_or(DEFAULT_MAX_ELEMENT_SEGMENTS);
-        let max_element_entries =
-            limits.max_element_segment_entries_per_contract.unwrap_or(DEFAULT_MAX_ELEMENT_ENTRIES);
+        let max_segments = limits.max_element_segments_per_contract;
+        let max_entries = limits.max_element_segment_entries_per_contract;
         let mut module = WasmModule::new();
         let mut types = TypeSection::new();
         types.ty().function([], []);
@@ -202,14 +193,18 @@ impl Shape {
                 );
             }
             Shape::ManyPassiveElementSegments => {
-                for _ in 0..max_element_segments {
+                let segments = max_segments.unwrap_or(99_999).min(max_entries.unwrap_or(99_999));
+                for _ in 0..segments {
                     elements.passive(Elements::Functions(Cow::Borrowed(&[0])));
                 }
             }
             Shape::FallbackElementInitialization => {
-                let entries_per_segment = max_element_entries / max_element_segments;
+                // Without protocol limits, 139 full tables nearly fill the contract size limit.
+                let segments = max_segments.unwrap_or(139);
+                let entries = max_entries.unwrap_or(139 * table_size);
+                let entries_per_segment = (entries / segments).min(table_size);
                 let expressions = vec![ConstExpr::ref_func(0); entries_per_segment as usize];
-                for _ in 0..max_element_segments {
+                for _ in 0..segments {
                     elements.active(
                         Some(0),
                         &ConstExpr::i32_const(0),
