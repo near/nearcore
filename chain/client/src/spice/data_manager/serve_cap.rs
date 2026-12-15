@@ -1,4 +1,4 @@
-use super::DataId;
+use super::CodedId;
 use super::certification::FinalHeights;
 use super::request::PartsInRange;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
@@ -19,7 +19,7 @@ pub(super) const CODE_RECORD_FINAL_HEIGHTS: BlockHeight = 3;
 /// Bytes this node served each verified requester per item, kept by the item's block height.
 #[derive(Default)]
 pub(crate) struct ServedBytes {
-    by_height: BTreeMap<BlockHeight, HashMap<(DataId, AccountId), ServedRecord>>,
+    by_height: BTreeMap<BlockHeight, HashMap<(CodedId, AccountId), ServedRecord>>,
 }
 
 /// Bytes served to one requester for one item. Never above `cap`.
@@ -35,7 +35,7 @@ impl ServedBytes {
     pub(crate) fn over_cap(
         &self,
         height: BlockHeight,
-        id: &DataId,
+        id: &CodedId,
         account: &AccountId,
         requested: PartsInRange,
     ) -> Option<u64> {
@@ -52,7 +52,7 @@ impl ServedBytes {
     pub(crate) fn charge(
         &mut self,
         height: BlockHeight,
-        id: &DataId,
+        id: &CodedId,
         account: &AccountId,
         requested: PartsInRange,
         part_length: u64,
@@ -78,7 +78,7 @@ impl ServedBytes {
     pub(crate) fn served(
         &self,
         height: BlockHeight,
-        id: &DataId,
+        id: &CodedId,
         account: &AccountId,
     ) -> Option<u64> {
         let records = self.by_height.get(&height)?;

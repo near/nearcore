@@ -50,7 +50,7 @@ fn a_block_listing_an_id_twice_tracks_it_once() {
     let (chain, blocks) = chain_with_blocks(5);
     let block = &blocks[4];
     let mut manager = TestManager::new(&chain);
-    let DataId::Coded(id) = receipt_id(block, 0, 1);
+    let DataId::Coded(id) = receipt_id(block, 0, 1) else { panic!("a receipt proof is coded") };
 
     manager.manager.track_pushed(block.header(), vec![id.clone(), id]).unwrap();
 
@@ -333,7 +333,7 @@ fn expiry_drops_the_expired_items_from_every_index() {
 
     manager.assert_forgotten(&expired);
     assert!(manager.is_pullable(&live));
-    assert!(manager.manager.delivered_items.contains_key(&live));
+    assert!(manager.manager.delivered_items.contains_key(coded(&live)));
 }
 
 #[test]

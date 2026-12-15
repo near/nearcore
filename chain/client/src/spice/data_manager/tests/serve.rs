@@ -410,12 +410,21 @@ fn a_validators_first_two_full_answers_are_charged_and_later_ones_are_served_unc
         let full_answer = TOTAL_PARTS as u64 * part_length;
 
         assert_eq!(serve(&mut server, &requester, &id, &all_ordinals()), TOTAL_PARTS);
-        assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(full_answer));
+        assert_eq!(
+            server.served_bytes().served(height, coded(&id), &validator()),
+            Some(full_answer)
+        );
         assert_eq!(serve(&mut server, &requester, &id, &all_ordinals()), TOTAL_PARTS);
-        assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(2 * full_answer));
+        assert_eq!(
+            server.served_bytes().served(height, coded(&id), &validator()),
+            Some(2 * full_answer)
+        );
         assert_eq!(serve(&mut server, &requester, &id, &all_ordinals()), TOTAL_PARTS);
         assert_eq!(serve(&mut server, &requester, &id, &all_ordinals()), TOTAL_PARTS);
-        assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(2 * full_answer));
+        assert_eq!(
+            server.served_bytes().served(height, coded(&id), &validator()),
+            Some(2 * full_answer)
+        );
     }
 }
 
@@ -428,7 +437,9 @@ fn a_record_is_dropped_once_its_block_is_certified() {
     let requester = Requester::Verified(validator());
     let [(old_id, _), _] = stored_items(&chain, old);
     serve(&mut server, &requester, &old_id, &all_ordinals());
-    assert!(server.served_bytes().served(old.header().height(), &old_id, &validator()).is_some());
+    assert!(
+        server.served_bytes().served(old.header().height(), coded(&old_id), &validator()).is_some()
+    );
 
     let mut block = old.clone();
     while certification::lowest_uncertified_height(&chain.chain_store).unwrap()
@@ -440,8 +451,16 @@ fn a_record_is_dropped_once_its_block_is_certified() {
     let [(new_id, _), _] = stored_items(&chain, &block);
     serve(&mut server, &requester, &new_id, &all_ordinals());
 
-    assert_eq!(server.served_bytes().served(old.header().height(), &old_id, &validator()), None);
-    assert!(server.served_bytes().served(block.header().height(), &new_id, &validator()).is_some());
+    assert_eq!(
+        server.served_bytes().served(old.header().height(), coded(&old_id), &validator()),
+        None
+    );
+    assert!(
+        server
+            .served_bytes()
+            .served(block.header().height(), coded(&new_id), &validator())
+            .is_some()
+    );
 }
 
 #[test]
@@ -457,9 +476,15 @@ fn a_request_that_would_cross_the_cap_is_served_and_charges_nothing() {
         serve(&mut server, &requester, &id, &ordinals(&[0, 1, 2, 3]));
 
         assert_eq!(serve(&mut server, &requester, &id, &ordinals(&[0, 1])), 2);
-        assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(9 * part_length));
+        assert_eq!(
+            server.served_bytes().served(height, coded(&id), &validator()),
+            Some(9 * part_length)
+        );
         assert_eq!(serve(&mut server, &requester, &id, &ordinals(&[0])), 1);
-        assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(10 * part_length));
+        assert_eq!(
+            server.served_bytes().served(height, coded(&id), &validator()),
+            Some(10 * part_length)
+        );
     }
 }
 
@@ -520,6 +545,6 @@ fn a_request_over_the_cap_is_counted_even_when_the_item_is_no_longer_stored() {
     let served =
         server.requested_parts(&producers()[0], &requester, &requested_item(&id, all_ordinals()));
     assert_matches!(served, Ok(ServeOutcome::NotStored));
-    assert_eq!(server.served_bytes().served(height, &id, &validator()), Some(full_cap));
+    assert_eq!(server.served_bytes().served(height, coded(&id), &validator()), Some(full_cap));
     assert_eq!(server.over_cap_requested_bytes(), TOTAL_PARTS as u64 * part_length);
 }

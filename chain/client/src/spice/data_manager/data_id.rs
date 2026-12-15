@@ -2,17 +2,20 @@ use super::item::{AssembledDataError, SpiceData};
 use near_primitives::block_header::BlockHeader;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
+use near_primitives::spice::partial_data::CodeBlob;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{BlockHeight, ShardId, SpiceChunkId};
 use std::iter;
 
-/// Identity of one piece of distributed data the engine serves or tracks.
-/// Methods depend only on the id and the data it names, never on the chain.
+/// Identity of a tracked item of any kind, as tests name it.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataId {
     /// Data erasure coded by the producers of the chunk that produces it.
     Coded(CodedId),
+    /// Contract code one chunk misses. Served by the producers of any chunk that accessed it.
+    ContractCode { chunk: SpiceChunkId, code_hash: CodeHash },
 }
 
 /// Identity of data produced by one chunk's producers and erasure coded among them.
@@ -35,7 +38,7 @@ pub struct ReceiptProofId {
 }
 
 /// An id of data that belongs to one block, with that block's height read from the block's header.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct AtHeight<Id> {
     id: Id,
     height: BlockHeight,
@@ -59,10 +62,23 @@ impl InBlock for ReceiptProofId {
     }
 }
 
+impl InBlock for SpiceChunkId {
+    fn block_hash(&self) -> &CryptoHash {
+        &self.block_hash
+    }
+}
+
 impl<Id: InBlock> AtHeight<Id> {
     /// `id` at the height of the block `header` heads; `None` if `id` belongs to another block.
     pub(crate) fn new(header: &BlockHeader, id: Id) -> Option<Self> {
         (id.block_hash() == header.hash()).then(|| Self { id, height: header.height() })
+    }
+}
+
+impl AtHeight<SpiceChunkId> {
+    /// The chunk of shard `shard_id` in the block `header` heads.
+    pub(crate) fn of_chunk(header: &BlockHeader, shard_id: ShardId) -> Self {
+        Self { id: SpiceChunkId { block_hash: *header.hash(), shard_id }, height: header.height() }
     }
 }
 
@@ -98,6 +114,7 @@ impl From<AtHeight<ReceiptProofId>> for AtHeight<CodedId> {
 pub(crate) enum Decoded {
     ReceiptProof(ReceiptProofId, ReceiptProof),
     Witness(Box<SpiceChunkStateWitness>),
+    ContractCode(CodeBlob),
 }
 
 impl ReceiptProofId {
@@ -106,16 +123,7 @@ impl ReceiptProofId {
     }
 }
 
-impl DataId {
-    /// The kind of data, as a metric label.
-    pub(crate) fn kind(&self) -> &'static str {
-        match self {
-            DataId::Coded(CodedId::ReceiptProof(_)) => "receipt_proof",
-            DataId::Coded(CodedId::Witness(_)) => "witness",
-        }
-    }
-}
-
+#[cfg(test)]
 impl From<CodedId> for DataId {
     fn from(id: CodedId) -> Self {
         Self::Coded(id)
@@ -134,6 +142,14 @@ impl CodedId {
     /// Hash of the block the data belongs to.
     pub(crate) fn block_hash(&self) -> &CryptoHash {
         &self.producing_chunk().block_hash
+    }
+
+    /// The kind of data, as a metric label.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            CodedId::ReceiptProof(_) => "receipt_proof",
+            CodedId::Witness(_) => "witness",
+        }
     }
 
     /// The shards the id names.
@@ -171,30 +187,9 @@ impl CodedId {
     }
 }
 
-/// What one pull asks one producer for.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum RequestedId {
-    Coded(CodedId),
-}
-
-impl RequestedId {
-    /// The id of an item the request may be for.
-    #[cfg(test)]
-    pub(crate) fn data_id(&self) -> DataId {
-        let Self::Coded(id) = self;
-        DataId::Coded(id.clone())
-    }
-}
-
 /// Identity of one contract code that the chunk `chunk` accessed.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ContractCodeId {
     pub(crate) chunk: SpiceChunkId,
     pub(crate) code_hash: CodeHash,
-}
-
-impl From<CodedId> for RequestedId {
-    fn from(id: CodedId) -> Self {
-        Self::Coded(id)
-    }
 }

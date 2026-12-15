@@ -1,6 +1,6 @@
 use super::received::ContractAccesses;
 use super::{
-    CodedId, ContractAccessesOutcome, DATA_PARTS_RATIO, DataId, MAX_MERKLE_PROOF_ITEMS,
+    AtHeight, CodedId, ContractAccessesOutcome, DATA_PARTS_RATIO, MAX_MERKLE_PROOF_ITEMS,
     ParkedMessage, ParkedOutput, ParkedSenderFault, PartsOutcome, SenderFault, SpiceDataManager,
     witness,
 };
@@ -330,7 +330,7 @@ impl SpiceDataManager {
         let mut handed_over =
             ParkedOutput { decoded: Vec::new(), producer_accesses, sender_faults };
         for id in self.orphans.parked_ids(block.hash()) {
-            if self.items.contains(&DataId::Coded(id.clone())) {
+            if self.items.contains(&id) {
                 handed_over.extend(self.hand_over_parked(&id));
             } else if !self.may_still_be_tracked(&id)? {
                 self.orphans.take(&id);
@@ -370,7 +370,8 @@ impl SpiceDataManager {
     }
 
     /// The contract accesses parked for chunks of the block `header`: those of the chunk's
-    /// producers, and the faults of the other senders.
+    /// producers not yet recorded as holders of its chunk's code, each recorded as one, and the
+    /// faults of the other senders.
     fn hand_over_parked_accesses(
         &mut self,
         header: &BlockHeader,
@@ -378,19 +379,23 @@ impl SpiceDataManager {
         let mut producer_accesses = Vec::new();
         let mut sender_faults = Vec::new();
         for accesses in self.orphans.take_accesses(header.hash()) {
-            let shard_id = accesses.payload().chunk.shard_id;
+            let chunk = &accesses.payload().chunk;
             let sender = accesses.sender();
-            let epoch_id = header.epoch_id();
-            if !produces_shard_in(self.epoch_manager.as_ref(), epoch_id, shard_id, sender)? {
+            if !produces_shard_in(
+                self.epoch_manager.as_ref(),
+                header.epoch_id(),
+                chunk.shard_id,
+                sender,
+            )? {
                 sender_faults.push(ParkedSenderFault {
-                    message: ParkedMessage::ContractAccesses(accesses.payload().chunk.clone()),
+                    message: ParkedMessage::ContractAccesses(chunk.clone()),
                     sender: sender.clone(),
                     fault: SenderFault::NotAProducer,
                 });
                 continue;
             }
-            let chunk = &accesses.payload().chunk;
-            if self.items.add_code_holder(chunk, header.height(), sender.clone()) {
+            let chunk_at_height = AtHeight::of_chunk(header, chunk.shard_id);
+            if self.items.add_code_holder(&self.heights, &chunk_at_height, sender.clone()) {
                 producer_accesses.push(accesses);
             }
         }

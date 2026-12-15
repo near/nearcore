@@ -203,8 +203,8 @@ fn an_empty_message_is_rejected_whether_or_not_the_id_is_tracked() {
     let producer = producers()[0].clone();
     let mut manager = TestManager::new(&chain);
     let tracked = manager.track_needed_proof(&blocks[0]);
-    assert!(manager.manager.items.contains(&tracked));
-    assert!(!manager.manager.items.contains(&untracked));
+    assert!(manager.is_tracking(&tracked));
+    assert!(!manager.is_tracking(&untracked));
 
     let signer = create_test_signer(producer.as_str());
     for id in [&tracked, &untracked] {

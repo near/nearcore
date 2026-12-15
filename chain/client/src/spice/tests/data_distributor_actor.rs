@@ -5,8 +5,8 @@ use crate::spice::chunk_validator_actor::{
     SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived,
 };
 use crate::spice::data_distributor_actor::{
-    NeedChange, ReceiveError, SpiceDataDistributorActor, SpiceDistributorOutgoingReceipts,
-    SpiceDistributorStateWitness, SpiceReceiptProofNeeds,
+    CodeNeedChange, NeedChange, ReceiveError, SpiceContractCodeNeeds, SpiceDataDistributorActor,
+    SpiceDistributorOutgoingReceipts, SpiceDistributorStateWitness, SpiceReceiptProofNeeds,
 };
 use crate::spice::data_distributor_wire::Rejected;
 use crate::spice::data_manager::{
@@ -4193,6 +4193,20 @@ fn signed_request(
     SpiceDataRequest::new(wants, BTreeSet::new(), producer, &signer)
 }
 
+/// The producers the pull requests in `outgoing_rc` go to, draining it.
+fn drain_pulled_producers(outgoing_rc: &mut UnboundedReceiver<OutgoingMessage>) -> Vec<AccountId> {
+    let mut producers = Vec::new();
+    while let Ok(message) = outgoing_rc.try_recv() {
+        if let OutgoingMessage::NetworkRequests {
+            request: NetworkRequests::SpiceDataRequest { producer, .. },
+        } = message
+        {
+            producers.push(producer);
+        }
+    }
+    producers
+}
+
 /// The actor of a validator that produces nothing, with a chunk and one of its producers.
 struct ContractAccessesSetup {
     actor: SpiceDataDistributorActor,
@@ -4220,21 +4234,35 @@ fn contract_accesses_setup() -> ContractAccessesSetup {
     ContractAccessesSetup { actor, outgoing_rc, chunk, producer }
 }
 
+/// The pulls `actor` sends when the chunk validator needs `code_hash` for `chunk`.
+fn pulled_producers_on_need(
+    actor: &mut SpiceDataDistributorActor,
+    outgoing_rc: &mut UnboundedReceiver<OutgoingMessage>,
+    chunk: &SpiceChunkId,
+    code_hash: CodeHash,
+) -> Vec<AccountId> {
+    let change = CodeNeedChange::Missing { hashes: HashSet::from([code_hash]) };
+    actor.handle(SpiceContractCodeNeeds::Changed { chunk: chunk.clone(), change });
+    drain_pulled_producers(outgoing_rc)
+}
+
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_contract_accesses_with_a_bad_signature_do_not_reach_the_validator() {
+fn test_contract_accesses_with_a_bad_signature_reach_neither_the_data_manager_nor_the_validator() {
     let ContractAccessesSetup { mut actor, mut outgoing_rc, chunk, producer } =
         contract_accesses_setup();
+    let code_hash = CodeHash(hash(b"code"));
     let forged_signer = InMemoryValidatorSigner::from_seed(producer, KeyType::ED25519, "forged");
     let forged = SpiceChunkContractAccesses::new(
-        chunk,
-        HashSet::from([CodeHash(hash(b"code"))]),
+        chunk.clone(),
+        HashSet::from([code_hash.clone()]),
         &forged_signer,
     );
 
     actor.handle(SpiceChunkContractAccessesMessage(forged, RecvMessagePermit::none()));
 
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
+    assert!(pulled_producers_on_need(&mut actor, &mut outgoing_rc, &chunk, code_hash).is_empty());
     assert_eq!(
         actor.rejected_count(SpiceMessageKind::ContractAccesses, Rejected::InvalidSignature),
         1
@@ -4262,12 +4290,13 @@ fn test_contract_accesses_from_an_account_without_a_key_are_rejected_as_unknown_
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_verified_contract_accesses_reach_the_validator() {
+fn test_one_verified_contract_accesses_message_reaches_the_data_manager_and_the_validator() {
     let ContractAccessesSetup { mut actor, mut outgoing_rc, chunk, producer } =
         contract_accesses_setup();
+    let code_hash = CodeHash(hash(b"code"));
     let accesses = SpiceChunkContractAccesses::new(
         chunk.clone(),
-        HashSet::from([CodeHash(hash(b"code"))]),
+        HashSet::from([code_hash.clone()]),
         &create_test_signer(producer.as_str()),
     );
 
@@ -4281,6 +4310,96 @@ fn test_verified_contract_accesses_reach_the_validator() {
     assert_eq!(received.sender(), &producer);
     assert_eq!(received.payload().chunk, chunk);
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
+    let pulled = pulled_producers_on_need(&mut actor, &mut outgoing_rc, &chunk, code_hash);
+    assert_eq!(pulled, vec![producer]);
+}
+
+/// The holders' contract accesses for `chunk`, listing `code_hash`, and the pulls they cause.
+fn pulled_producers_on_accesses(
+    actor: &mut SpiceDataDistributorActor,
+    outgoing_rc: &mut UnboundedReceiver<OutgoingMessage>,
+    chunk: &SpiceChunkId,
+    code_hash: &CodeHash,
+    holder: &AccountId,
+) -> Vec<AccountId> {
+    let accesses = SpiceChunkContractAccesses::new(
+        chunk.clone(),
+        HashSet::from([code_hash.clone()]),
+        &create_test_signer(holder.as_str()),
+    );
+    actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
+    drain_pulled_producers(outgoing_rc)
+}
+
+/// A delivery confirmation reaches the data manager, and the pulls it returns go out.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_a_delivery_confirmation_reaches_the_data_manager_and_its_pulls_go_out() {
+    let ContractAccessesSetup { mut actor, mut outgoing_rc, chunk, producer } =
+        contract_accesses_setup();
+    let delivered = CodeHash(hash(b"delivered"));
+    let still_missing = CodeHash(hash(b"still missing"));
+    pulled_producers_on_accesses(&mut actor, &mut outgoing_rc, &chunk, &delivered, &producer);
+    let pulled = pulled_producers_on_need(&mut actor, &mut outgoing_rc, &chunk, delivered.clone());
+    assert_eq!(pulled, vec![producer.clone()]);
+
+    let needs = vec![(chunk.clone(), HashSet::from([still_missing.clone()]))];
+    actor.handle(SpiceContractCodeNeeds::Stored { code_hash: delivered.clone(), needs });
+
+    let code_id = |code_hash| DataId::ContractCode { chunk: chunk.clone(), code_hash };
+    assert!(!actor.is_tracking(&code_id(delivered)));
+    assert!(actor.is_tracking(&code_id(still_missing)));
+    assert_eq!(drain_pulled_producers(&mut outgoing_rc), vec![producer]);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_a_sender_of_bad_code_bytes_is_not_asked_again_after_the_code_item_is_recreated() {
+    let (_genesis, chain) = setup(4, 1);
+    let block = latest_block(&chain);
+    let recipient: AccountId = "test-validator-0".parse().unwrap();
+    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
+    let mut actor = new_actor_for_account(outgoing_sc, &chain, &recipient);
+    actor.handle(ProcessedBlock { block_hash: *block.hash() });
+    drain_all(&mut outgoing_rc);
+    let chunk = SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(0) };
+    let producers = chain
+        .epoch_manager
+        .get_epoch_chunk_producers_for_shard(block.header().epoch_id(), chunk.shard_id)
+        .unwrap();
+    let [liar, honest, ..] = producers.as_slice() else {
+        panic!("the chunk has two producers: {producers:?}");
+    };
+    let (liar, honest) = (liar.clone(), honest.clone());
+    let code_hash = CodeHash(hash(b"code"));
+    pulled_producers_on_accesses(&mut actor, &mut outgoing_rc, &chunk, &code_hash, &liar);
+    let pulled = pulled_producers_on_need(&mut actor, &mut outgoing_rc, &chunk, code_hash.clone());
+    assert_eq!(pulled, vec![liar.clone()]);
+    let id = SpiceCodeId {
+        block_hash: chunk.block_hash,
+        shard_id: chunk.shard_id,
+        code_hash: code_hash.clone(),
+    };
+    let content = SpiceDataContent::ContractCode { id, bytes: b"other bytes".as_slice().into() };
+    let bad = SpicePartialData::new(content, &create_test_signer(liar.as_str()));
+    assert_matches!(
+        actor.receive_data(bad),
+        Err(ReceiveError::SenderFault(SenderFault::CodeHashMismatch))
+    );
+    let change = CodeNeedChange::NoLongerNeeded;
+    actor.handle(SpiceContractCodeNeeds::Changed { chunk: chunk.clone(), change });
+    let code_id = DataId::ContractCode { chunk: chunk.clone(), code_hash: code_hash.clone() };
+    assert!(!actor.is_tracking(&code_id));
+
+    let pulled = pulled_producers_on_need(&mut actor, &mut outgoing_rc, &chunk, code_hash.clone());
+    assert!(pulled.is_empty(), "the recreated item has no holder yet: {pulled:?}");
+    let pulled_on_liar =
+        pulled_producers_on_accesses(&mut actor, &mut outgoing_rc, &chunk, &code_hash, &liar);
+    let pulled_on_honest =
+        pulled_producers_on_accesses(&mut actor, &mut outgoing_rc, &chunk, &code_hash, &honest);
+
+    assert!(pulled_on_liar.is_empty(), "{pulled_on_liar:?}");
+    assert_eq!(pulled_on_honest, vec![honest]);
 }
 
 #[test]
