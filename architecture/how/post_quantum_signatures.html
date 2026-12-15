@@ -195,9 +195,9 @@ responses and the state init of <code>0u</code> accounts (§3):</p>
 to <code>PublicKey::SECP256K1</code>'s encoding.</li>
 <li><code>PublicKeyHandle::MlDsa65(MlDsa65PublicKeyHandle)</code> - borsh tag <code>3</code> (named
 <code>KeyTag::MlDsa65Hash</code> in the code), holding a 32-byte SHA3-256 digest. It
-comes from parsing a trie key (e.g. <code>view_access_key_list</code>), from
-<code>From&lt;&amp;PublicKey&gt;</code> on a known full ML-DSA-65 pubkey, or from decoding a <code>0u</code>
-account's state init. It cannot sign and cannot verify.</li>
+comes from parsing a trie key (e.g. <code>view_access_key_list</code>), from a view
+request, from <code>From&lt;&amp;PublicKey&gt;</code> on a known full ML-DSA-65 pubkey, or from
+decoding a <code>0u</code> account's state init. It cannot sign and cannot verify.</li>
 </ul>
 <p>The tag spaces are deliberately disjoint across the two types: <code>PublicKey</code>
 owns <code>{0, 1, 2}</code>, <code>PublicKeyHandle</code> owns <code>{0, 1, 3}</code>. Tag <code>2</code> (full ML-DSA-65 key)
@@ -247,7 +247,12 @@ counted.</p>
 <p>UX consequence: <code>view_access_key_list</code> returns <code>ml-dsa-65-hash:&lt;bs58&gt;</code> for
 ML-DSA-65 entries. Wallets and indexers must know their own pubkey to match
 chain entries to known keys. This matches the model already in use for
-ETH-style implicit accounts.</p>
+ETH-style implicit accounts. The requests that name a single key
+(<code>view_access_key</code>, <code>view_gas_key_nonces</code>, <code>single_access_key_changes</code>) take
+either form in their <code>public_key</code> field (a <code>PublicKeyOrHandle</code>): the full
+pubkey or the <code>ml-dsa-65-hash:</code> handle. A node that predates handle support
+rejects the handle form as a parse error, so in a sharded RPC pool handles
+work reliably only once every node of the pool is upgraded.</p>
 <h3 id="4-storage-usage-and-fee-plumbing"><a class="header" href="#4-storage-usage-and-fee-plumbing">4. Storage usage and fee plumbing</a></h3>
 <p><code>PublicKey</code> has two lengths:</p>
 <ul>
@@ -442,7 +447,10 @@ fork-network entry point maps ML-DSA-65 keys via <code>map_key_handle</code>.</p
 <li>
 <p><strong>Wallet/SDK support for the hash form.</strong> Add support for the
 <code>ml-dsa-65-hash:&lt;bs58&gt;</code> key format to <code>near-api-js</code> and <code>near-cli-rs</code>
-(external repos). The RPC format is described in §3.</p>
+(external repos). The RPC format is described in §3.
+<code>near-jsonrpc-client-rs</code> reads the key out of the <code>query</code> &quot;access key ...
+does not exist while viewing&quot; message as a <code>PublicKey</code> and has to accept
+the handle there too.</p>
 </li>
 </ol>
 
