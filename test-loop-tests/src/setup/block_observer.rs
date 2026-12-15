@@ -66,6 +66,9 @@ impl BlockObservers {
         data: &TestLoopData,
         node_datas: &[NodeExecutionData],
     ) {
+        if self.entries.is_empty() {
+            return;
+        }
         let nodes: Vec<_> =
             node_datas.iter().map(|node_data| TestLoopNode { data, node_data }).collect();
         self.entries.retain_mut(|entry| {
