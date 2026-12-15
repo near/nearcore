@@ -98,7 +98,7 @@ pub(super) fn pre_validate_boundary_chunk_state_witness(
         }
         let replay_prev_header = store.get_block_header(old_chunk_block.header().prev_hash())?;
         let block_context =
-            Chain::get_apply_chunk_block_context(old_chunk_block, &replay_prev_header, false);
+            Chain::get_apply_chunk_block_context(old_chunk_block, &replay_prev_header);
         let replay_epoch_id = epoch_manager.get_epoch_id(&block_hash)?;
         let shard_uid = shard_id_to_uid(epoch_manager, shard_id, &replay_epoch_id)?;
         boundary_replays.push(BoundaryReplay {
@@ -165,7 +165,6 @@ pub(super) fn pre_validate_boundary_chunk_state_witness(
         block: Chain::get_apply_chunk_block_context(
             &last_new_chunk_block,
             anchor_prev_block.header(),
-            true,
         ),
         storage_context: StorageContext {
             storage_data_source: StorageDataSource::Recorded(PartialStorage {

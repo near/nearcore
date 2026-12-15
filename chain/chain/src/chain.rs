@@ -3142,45 +3142,16 @@ impl Chain {
     /// For a given previous block header and current block, return information
     /// about block necessary for processing shard update.
     /// TODO(#10584): implement the same method for OptimisticBlock.
-    pub fn get_apply_chunk_block_context_from_block_header(
-        block_header: &BlockHeader,
-        chunks: &Chunks,
-        prev_block_header: &BlockHeader,
-        is_new_chunk: bool,
-    ) -> ApplyChunkBlockContext {
-        // For old chunks, gas price is taken from the current block by mistake.
-        // Preserved for backwards compatibility.
-        let gas_price = if is_new_chunk {
-            prev_block_header.next_gas_price()
-        } else {
-            // TODO(#10584): next_gas_price should be Some() if derived from
-            // Block and None if derived from OptimisticBlock. Attempt to take
-            // next_gas_price since OptimisticBlock enabled must fail.
-            block_header.next_gas_price()
-        };
-
-        let congestion_info = chunks.block_congestion_info();
-        let bandwidth_requests = chunks.block_bandwidth_requests();
-
-        ApplyChunkBlockContext::from_header(
-            block_header,
-            prev_block_header,
-            gas_price,
-            congestion_info,
-            bandwidth_requests,
-        )
-    }
-
     pub fn get_apply_chunk_block_context(
         block: &Block,
         prev_block_header: &BlockHeader,
-        is_new_chunk: bool,
     ) -> ApplyChunkBlockContext {
-        Self::get_apply_chunk_block_context_from_block_header(
+        ApplyChunkBlockContext::from_header(
             block.header(),
-            &block.chunks(),
             prev_block_header,
-            is_new_chunk,
+            prev_block_header.next_gas_price(),
+            block.block_congestion_info(),
+            block.block_bandwidth_requests(),
         )
     }
 
@@ -3373,22 +3344,15 @@ impl Chain {
         let mut maybe_jobs = vec![];
         let chunk_headers = &block.chunks();
         let mut update_shard_args = vec![];
-
-        for (shard_index, chunk_header) in chunk_headers.iter().enumerate() {
+        let block_context = Self::get_apply_chunk_block_context(block, prev_block.header());
+        for shard_index in 0..chunk_headers.len() {
             let shard_id = shard_layout.get_shard_id(shard_index)?;
-            let block_context = Self::get_apply_chunk_block_context_from_block_header(
-                block.header(),
-                &chunk_headers,
-                prev_block.header(),
-                chunk_header.is_new_chunk(),
-            );
-
             let cached_shard_update_key = Self::get_cached_shard_update_key(
                 &block_context.to_key_source(),
                 chunk_headers,
                 shard_id,
             );
-            update_shard_args.push((block_context, cached_shard_update_key));
+            update_shard_args.push((block_context.clone(), cached_shard_update_key));
         }
 
         let cached_shard_update_keys = update_shard_args
