@@ -49,29 +49,7 @@ ML-DSA-65 full-access keys already installed (§4).
   any compatible 1.x release. A `Cargo.lock` update alone can therefore change
   the locked version. Rerun the ML-DSA-65 benchmarks whenever the locked version changes.
 
-### 2. Protocol gating (historical)
-
-ML-DSA-65 was gated behind `ProtocolFeature::PostQuantumSignatures` until
-protocol version 85. The first design checked three admission points:
-ML-DSA-65 as a transaction signer, `AddKey` with an ML-DSA-65 key, and a
-`Delegate` action with an ML-DSA-65 inner signer. Later the check moved to
-`Action::post_quantum_signatures_required`. It was called from
-`check_valid_for_config` during transaction admission, and from
-`validate_actions_with_mode` for every action, including actions in receipts
-that contracts create.
-
-The feature and its checks were removed when `MIN_SUPPORTED_PROTOCOL_VERSION`
-reached 85. No admission point checks for ML-DSA-65 anymore. The `AddKey` and
-`Delegate` validation functions (`validate_add_key_action` and
-`validate_delegate_action`) now live in
-`runtime/runtime/src/action_validation.rs`.
-
-Borsh deserialization of `PublicKey::MLDSA65` and `Signature::MLDSA65` was
-never gated, because a value that has entered state must always parse. The
-gates ensured that no ML-DSA-65 value could enter state before activation, so
-every ML-DSA-65 key in state was added under the current rules.
-
-### 3. `PublicKey` enum extension and `PublicKeyHandle` split
+### 2. `PublicKey` enum extension and `PublicKeyHandle` split
 
 `PublicKey` gains exactly one new variant - the full pubkey - and uses borsh
 tag `2`:
@@ -113,7 +91,7 @@ Boxed inner storage (`Box<[u8; 1952]>`, `Box<[u8; 3309]>`, `Box<[u8; 4032]>`)
 is mandatory: an inline-sized variant would inflate every `PublicKey` /
 `Signature` / `SecretKey` to ~2 KiB everywhere it is held.
 
-### 4. Trie-storage hashing
+### 3. Trie-storage hashing
 
 ML-DSA-65 access keys are stored **by hash, not by pubkey**. The trie-key
 encoding for an `AccessKey` entry is:
@@ -157,7 +135,7 @@ ETH-style implicit accounts.
 No migration was needed, because the trie could not contain any ML-DSA-65
 entry before activation. The action-validation gates (§2) prevented it.
 
-### 5. Storage usage and fee plumbing
+### 4. Storage usage and fee plumbing
 
 `PublicKey` has two lengths:
 
@@ -195,7 +173,7 @@ affected. A nightly-only protocol feature, `FixMlDsaCostCharging` (protocol
 version 157), switches those two cases to the expected lengths. It is not
 part of any release.
 
-### 6. Variable-time verify
+### 5. Variable-time verify
 
 ML-DSA verify is variable-time (rejection sampling on signature generation
 sets up patterns that show as small variance on verify). For the initial
@@ -237,7 +215,7 @@ integration:
   protocol feature, `FixMlDsaCostCharging` (protocol version 157), counts the
   compute on the receiver's shard instead. It is not part of any release.
 
-### 7. `ml_dsa_verify` host function
+### 6. `ml_dsa_verify` host function
 
 Contracts verify ML-DSA-65 signatures on-chain through `ml_dsa_verify`:
 
@@ -263,7 +241,7 @@ Gas:
 | `wasm_ml_dsa_verify_base` | `540_000_000_000` (540 Ggas)  |
 | `wasm_ml_dsa_verify_byte` | `11_000_000` (11 Mgas)        |
 
-### 8. Out-of-scope (and why)
+### 7. Out-of-scope (and why)
 
 - **Validator / staking keys** remain ed25519-only. `is_valid_staking_key`
   (`core/crypto/src/key_conversion.rs`) returns false for any ML-DSA-65
