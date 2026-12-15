@@ -1,8 +1,8 @@
 use crate::config::PEERS_RESPONSE_MAX_PEERS;
 use crate::network_protocol::testonly as data;
 use crate::network_protocol::{
-    Encoding, Handshake, HandshakeFailureReason, PartialEdgeInfo, PeerMessage, PeersRequest,
-    PeersResponse, T2MessageBody,
+    Encoding, Handshake, HandshakeFailureReason, PartialEdgeInfo, PeerIdOrHash, PeerMessage,
+    PeerMessageFrames, PeersRequest, PeersResponse, T2MessageBody,
 };
 use crate::peer::peer_actor::ClosingReason;
 use crate::peer::testonly::{PeerConfig, PeerHandle};
@@ -366,4 +366,63 @@ async fn test_handshake_response_with_encoding(encoding: Encoding) {
     // The inbound side responds with a handshake in the negotiated encoding.
     let resp = outbound.read().await.unwrap();
     assert_matches!(resp, PeerMessage::Tier2Handshake(_));
+}
+
+/// Nodes on the previous release send and forward routed state requests and acks, for which
+/// this node has no `T2MessageBody`. Such a message is dropped, and the connection stays open.
+#[tokio::test]
+async fn test_previous_release_routed_state_messages_dropped() {
+    init_test_logger();
+    let mut rng = make_rng(89028037453);
+    let mut clock = time::FakeClock::default();
+
+    let chain = Arc::new(data::Chain::make(&mut clock, &mut rng, 12));
+    let inbound_cfg = PeerConfig { network: chain.make_config(&mut rng), chain: chain.clone() };
+    let outbound_cfg = PeerConfig { network: chain.make_config(&mut rng), chain: chain.clone() };
+    let (outbound_stream, inbound_stream) =
+        tcp::Stream::loopback(inbound_cfg.id(), tcp::Tier::T2).await;
+    let inbound =
+        PeerHandle::start_endpoint(clock.clock(), ActorSystem::new(), inbound_cfg, inbound_stream);
+    let outbound_port = outbound_stream.local_addr.port();
+    let mut outbound = Stream::new_with_encoding(outbound_stream, Encoding::Borsh);
+
+    let handshake = Handshake {
+        protocol_version: PROTOCOL_VERSION,
+        oldest_supported_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        sender_peer_id: outbound_cfg.id(),
+        target_peer_id: inbound.cfg.id(),
+        sender_listen_port: Some(outbound_port),
+        sender_chain_info: chain.get_peer_chain_info(),
+        partial_edge_info: outbound_cfg
+            .partial_edge_info(&inbound.cfg.id(), Edge::create_fresh_nonce(&clock.clock())),
+        owned_account: None,
+    };
+    outbound.write(&PeerMessage::Tier2Handshake(handshake)).await;
+    assert_matches!(outbound.read().await.unwrap(), PeerMessage::Tier2Handshake(_));
+
+    // Discriminants of `T2MessageKind::StatePartRequest`, `StateHeaderRequest` and
+    // `StateRequestAck`, which are the ones their bodies had in `T2MessageBody`.
+    for kind in [8, 10, 11] {
+        // `PeerMessageHeader::V1` with `PeerMessageKind::Routed`, `TieredMessageKind::T2`, the
+        // kind, and no trace context.
+        let header = vec![0, 16, 1, kind, 0];
+        // `PeerMessage::Routed` with a `RoutedMessage::V3`, up to the discriminant of its
+        // `T2MessageBody`. The rest of the message stands in for the body's contents.
+        let mut body = vec![16, 2];
+        body.extend(borsh::to_vec(&PeerIdOrHash::PeerId(inbound.cfg.id())).unwrap());
+        body.extend(borsh::to_vec(&outbound_cfg.id()).unwrap());
+        body.extend([100, 1, kind]);
+        body.extend([0; 100]);
+        let frames = PeerMessageFrames { encoding: Encoding::Borsh, header: Some(header), body };
+        outbound.write_frames(frames).await;
+    }
+
+    // The peer still answers a request sent after these messages.
+    let request = PeersRequest { max_peers: None, max_direct_peers: None };
+    outbound.write(&PeerMessage::PeersRequest(request)).await;
+    loop {
+        if let PeerMessage::PeersResponse(_) = outbound.read().await.unwrap() {
+            break;
+        }
+    }
 }

@@ -58,7 +58,8 @@ impl Stream {
         self.write_frames(msg.serialize_with_encoding(self.encoding)).await;
     }
 
-    async fn write_frames(&mut self, frames: PeerMessageFrames) {
+    /// Writes `frames` as they are, whatever the encoding of the stream.
+    pub(crate) async fn write_frames(&mut self, frames: PeerMessageFrames) {
         if let Some(header) = frames.header {
             self.write_encoded(&header).await;
         }

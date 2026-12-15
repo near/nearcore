@@ -112,7 +112,6 @@ fn is_spice_request(request: &NetworkRequests) -> bool {
         | NetworkRequests::BlockHeadersRequest { .. }
         | NetworkRequests::StateRequestHeader { .. }
         | NetworkRequests::StateRequestPart { .. }
-        | NetworkRequests::StateRequestAck { .. }
         | NetworkRequests::BanPeer { .. }
         | NetworkRequests::SnapshotHostEvent { .. }
         | NetworkRequests::PartialEncodedChunkRequest { .. }

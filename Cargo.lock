@@ -4774,7 +4774,6 @@ dependencies = [
  "bytes",
  "bytesize",
  "criterion",
- "dashmap",
  "enum-map",
  "futures",
  "futures-util",

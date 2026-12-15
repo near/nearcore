@@ -337,9 +337,6 @@ fn get_key_and_token_cost(message: &PeerMessage) -> Option<(RateLimitedPeerMessa
                 T2MessageBody::PartialEncodedContractDeploys(_) => {
                     Some((PartialEncodedContractDeploys, 1))
                 }
-                T2MessageBody::StatePartRequest(_) => Some((StatePartRequest, 1)),
-                T2MessageBody::StateHeaderRequest(_) => Some((StateHeaderRequest, 1)),
-                T2MessageBody::StateRequestAck(_) => Some((StateRequestAck, 1)),
                 T2MessageBody::Ping(_) | T2MessageBody::Pong(_) => None,
             },
         },

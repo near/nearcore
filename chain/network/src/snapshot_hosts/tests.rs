@@ -204,7 +204,7 @@ fn strip_new_fields(info: &SnapshotHostInfoV2) -> SnapshotHostInfo {
 }
 
 #[tokio::test]
-async fn signed_info_replaces_stripped_copy() {
+async fn info_without_addr_is_dropped() {
     init_test_logger();
     let mut rng = make_rng(2947294234);
     let key = data::make_secret_key(&mut rng);
@@ -216,10 +216,11 @@ async fn signed_info_replaces_stripped_copy() {
     let stripped = Arc::new(strip_new_fields(&signed));
     let signed = Arc::new(SnapshotHostInfo::V2(signed));
 
-    // A stripped copy is accepted and relayed while it is all we have.
+    // A stripped copy is dropped without an error, so the sender is not banned.
     let res = cache.insert(vec![stripped.clone()], HashSet::new).await;
-    assert_eq!(unwrap(&res), &vec![stripped.clone()]);
-    // The signed copy replaces it and is relayed once.
+    assert!(unwrap(&res).is_empty());
+    assert_eq!(0, cache.get_hosts().len());
+    // The signed copy is accepted and relayed once.
     let res = cache.insert(vec![signed.clone()], HashSet::new).await;
     assert_eq!(unwrap(&res), &vec![signed.clone()]);
     for info in [&stripped, &signed] {
@@ -230,7 +231,7 @@ async fn signed_info_replaces_stripped_copy() {
 }
 
 #[tokio::test]
-async fn info_without_legacy_signature_is_dropped() {
+async fn info_without_legacy_signature_is_accepted() {
     init_test_logger();
     let mut rng = make_rng(2947294234);
     let key = data::make_secret_key(&mut rng);
@@ -240,10 +241,11 @@ async fn info_without_legacy_signature_is_dropped() {
 
     let info = into_v2(make_snapshot_host_info(&peer, 1, vec![ShardId::new(0)], &key));
     let info = SnapshotHostInfo::V2(SnapshotHostInfoV2 { legacy_signature: None, ..info });
-    // Dropped without an error, so the sender is not banned.
-    let res = cache.insert(vec![Arc::new(info)], HashSet::new).await;
-    assert!(unwrap(&res).is_empty());
-    assert_eq!(0, cache.get_hosts().len());
+    let info = Arc::new(info);
+    // Stored, and returned for relaying.
+    let res = cache.insert(vec![info.clone()], HashSet::new).await;
+    assert_eq!(unwrap(&res), &vec![info.clone()]);
+    assert_eq!(cache.get_host_info(&peer), Some(info));
 }
 
 #[tokio::test]
@@ -262,11 +264,7 @@ async fn all_signatures_are_verified() {
     // Older nodes ban whoever relays an invalid legacy signature, even when `signature` is valid.
     let bad_legacy_signature =
         SnapshotHostInfoV2 { legacy_signature: other.legacy_signature, ..info };
-    for info in [
-        SnapshotHostInfo::V2(bad_signature),
-        strip_new_fields(&bad_legacy_signature),
-        SnapshotHostInfo::V2(bad_legacy_signature),
-    ] {
+    for info in [SnapshotHostInfo::V2(bad_signature), SnapshotHostInfo::V2(bad_legacy_signature)] {
         let res = cache.insert(vec![Arc::new(info)], HashSet::new).await;
         assert_eq!(
             Some(SnapshotHostInfoError::VerificationError(
@@ -666,6 +664,41 @@ async fn test_discard_removes_shard_hosts() {
     cache.set_current_epoch_height(125);
     assert!(cache.get_hosts().is_empty());
     assert!(cache.shard_host_peers().is_empty());
+}
+
+#[tokio::test]
+async fn test_part_selection_follows_validator_to_new_node() {
+    init_test_logger();
+    let mut rng = make_rng(2947294234);
+    let rng = &mut rng;
+
+    let key1 = data::make_secret_key(rng);
+    let key2 = data::make_secret_key(rng);
+    let peer1 = PeerId::new(key1.public_key());
+    let peer2 = PeerId::new(key2.public_key());
+
+    // No unreserved slots, so a node is stored only while its validator lists it.
+    let config = Config { snapshot_hosts_cache_size: 0, part_selection_cache_batch_size: 1 };
+    let cache = SnapshotHostsCache::new(config);
+
+    let sid_vec = |v: &[u64]| v.iter().cloned().map(Into::into).collect_vec();
+    let sync_hash = CryptoHash::hash_borsh(123u64);
+    let select = || cache.select_host_for_part(&sync_hash, ShardId::new(0), 0);
+
+    // A part is requested from a validator's node, the only host of the snapshot.
+    let info1 = Arc::new(make_snapshot_host_info(&peer1, 123, sid_vec(&[0]), &key1));
+    cache.insert(vec![info1], || [peer1.clone()].into_iter().collect()).await;
+    assert_eq!(Some(peer1.clone()), select());
+
+    // The validator moves to another node which hosts the same snapshot, and the first node
+    // is removed from the cache.
+    let info2 = Arc::new(make_snapshot_host_info(&peer2, 123, sid_vec(&[0]), &key2));
+    cache.insert(vec![info2], || [peer2.clone()].into_iter().collect()).await;
+    assert!(cache.get_host_info(&peer1).is_none());
+
+    // From then on the part is requested from the new node.
+    assert_eq!(Some(peer2.clone()), select());
+    assert_eq!(Some(peer2), select());
 }
 
 // In each test, we will have a list of these, where they will indicate the function we

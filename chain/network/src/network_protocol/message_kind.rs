@@ -84,6 +84,11 @@ pub enum T1MessageKind {
 }
 
 /// Kind of a `T2MessageBody`. Discriminants match the ones of `T2MessageBody`.
+///
+/// `StatePartRequest`, `StateHeaderRequest` and `StateRequestAck` have no `T2MessageBody`. Nodes
+/// on the previous release send and forward such messages. Their header is accepted, and the
+/// message is dropped when its body fails to decode.
+// TODO(network-overhaul): Remove these kinds in the next release.
 #[derive(
     BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, ProtocolSchema,
 )]
@@ -277,12 +282,9 @@ impl T2MessageBody {
             T2MessageBody::Ping(_) => T2MessageKind::Ping,
             T2MessageBody::Pong(_) => T2MessageKind::Pong,
             T2MessageBody::ChunkStateWitnessAck(_) => T2MessageKind::ChunkStateWitnessAck,
-            T2MessageBody::StatePartRequest(_) => T2MessageKind::StatePartRequest,
             T2MessageBody::PartialEncodedContractDeploys(_) => {
                 T2MessageKind::PartialEncodedContractDeploys
             }
-            T2MessageBody::StateHeaderRequest(_) => T2MessageKind::StateHeaderRequest,
-            T2MessageBody::StateRequestAck(_) => T2MessageKind::StateRequestAck,
         }
     }
 }
