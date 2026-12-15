@@ -1,4 +1,4 @@
-use crate::spice::data_manager::DataId;
+use crate::spice::data_manager::CodedId;
 use near_chain::spice::all_stake_fallback::{fallback_eligible, is_fallback_only_chunk};
 use near_chain::spice::chunk_application::shards_applied_itself;
 use near_chain::spice::core::{get_last_certified_block_header, get_uncertified_chunks};
@@ -14,10 +14,6 @@ use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::{DBCol, Store};
 use std::sync::Arc;
 
-/// Blocks before a chunk becomes fallback-eligible from which the epoch's other validators track
-/// its witness, so a fallback push that arrives before this node sees the fallback open is kept.
-pub(crate) const FALLBACK_TRACKING_LOOKAHEAD: BlockHeight = 2;
-
 /// The witnesses of `block` that `me` validates without applying the chunk itself: as a
 /// designated validator, or as any validator of the epoch for a chunk only the all-stake fallback
 /// certifies. None without an account.
@@ -26,7 +22,7 @@ pub(crate) fn needed_items(
     shard_tracker: &ShardTracker,
     me: Option<&AccountId>,
     block: &BlockHeader,
-) -> Result<Vec<DataId>, Error> {
+) -> Result<Vec<CodedId>, Error> {
     let Some(me) = me else {
         return Ok(Vec::new());
     };
@@ -44,51 +40,46 @@ pub(crate) fn needed_items(
             .get_chunk_validator_assignments(block.epoch_id(), shard_id, block.height())?
             .contains(me);
         if designated || is_fallback_only_chunk(epoch_manager, block, shard_id)? {
-            ids.push(DataId::Witness(SpiceChunkId { block_hash: *block.hash(), shard_id }));
+            ids.push(CodedId::Witness(SpiceChunkId { block_hash: *block.hash(), shard_id }));
         }
     }
     Ok(ids)
 }
 
-/// The witnesses `me` starts tracking at `block` as a validator of their epoch: each chunk
-/// uncertified as of `block`'s parent that is fallback-eligible within
-/// `FALLBACK_TRACKING_LOOKAHEAD` blocks of the block after `block`, with its block's header. Skips
-/// the chunks `me` applies itself and those with a stored execution result. None without an
-/// account.
-pub(crate) fn nearing_fallback(
+/// Whether `me` may start tracking the witness of `chunk_id`: the chunk's shard is in its epoch's
+/// layout, `me` is a validator of that epoch that does not apply the shard, and neither the chunk's
+/// execution result nor `me`'s endorsement of it is stored. False without an account or the
+/// chunk's block header.
+pub(crate) fn may_still_be_tracked(
     chain_store: &ChainStoreAdapter,
     epoch_manager: &dyn EpochManagerAdapter,
     shard_tracker: &ShardTracker,
     me: Option<&AccountId>,
-    block: &Block,
-) -> Result<Vec<(Arc<BlockHeader>, DataId)>, Error> {
+    chunk_id: &SpiceChunkId,
+) -> Result<bool, Error> {
     let Some(me) = me else {
-        return Ok(Vec::new());
+        return Ok(false);
     };
-    let carrying_height = block.header().height() + 1 + FALLBACK_TRACKING_LOOKAHEAD;
-    let mut items = Vec::new();
-    for chunk_info in get_uncertified_chunks(chain_store, block.header().prev_hash())? {
-        let chunk_id = &chunk_info.chunk_id;
-        // A missing header means a store fault; skip the chunk and log it.
-        let Some(header) = chain_store.get_block_header_if_exists(&chunk_id.block_hash) else {
-            tracing::error!(target: "spice_data_distribution", ?chunk_id, "uncertified chunk's block header is missing");
-            continue;
-        };
-        let certified = chain_store.store().exists(
-            DBCol::execution_results(),
-            &get_execution_results_key(&chunk_id.block_hash, chunk_id.shard_id),
-        );
-        if certified
-            || !fallback_eligible(epoch_manager, &header, &chunk_info, carrying_height)?
-            || !is_epoch_validator(epoch_manager, me, &header)?
-            || shards_applied_itself(shard_tracker, epoch_manager, &header)?
-                .contains(&chunk_id.shard_id)
-        {
-            continue;
-        }
-        items.push((header, DataId::Witness(chunk_info.chunk_id)));
+    let Some(header) = chain_store.get_block_header_if_exists(&chunk_id.block_hash) else {
+        return Ok(false);
+    };
+    // The epoch checks read cached epoch data, so they run before the store reads.
+    if !epoch_manager
+        .get_shard_layout(header.epoch_id())?
+        .shard_ids()
+        .any(|shard_id| shard_id == chunk_id.shard_id)
+        || !is_epoch_validator(epoch_manager, me, &header)?
+        || shards_applied_itself(shard_tracker, epoch_manager, &header)?
+            .contains(&chunk_id.shard_id)
+    {
+        return Ok(false);
     }
-    Ok(items)
+    let store = chain_store.store();
+    let certified = store.exists(
+        DBCol::execution_results(),
+        &get_execution_results_key(&chunk_id.block_hash, chunk_id.shard_id),
+    );
+    Ok(!certified && !is_done(&store, Some(me), chunk_id))
 }
 
 /// Whether `me` is a validator of `block`'s epoch.
@@ -143,7 +134,7 @@ pub(crate) fn made_pullable_by(
     epoch_manager: &dyn EpochManagerAdapter,
     me: &AccountId,
     block: &Block,
-) -> Result<Vec<DataId>, Error> {
+) -> Result<Vec<CodedId>, Error> {
     let parent = chain_store.get_block_header(block.header().prev_hash())?;
     let mut ids = Vec::new();
     for chunk_info in get_uncertified_chunks(chain_store, parent.hash())? {
@@ -162,17 +153,17 @@ pub(crate) fn made_pullable_by(
         if designated
             || fallback_eligible(epoch_manager, &header, &chunk_info, parent.height() + 1)?
         {
-            ids.push(DataId::Witness(chunk_info.chunk_id));
+            ids.push(CodedId::Witness(chunk_info.chunk_id));
         }
     }
     Ok(ids)
 }
 
 /// The witnesses whose chunks `block` certifies.
-pub(crate) fn certified_by(block: &Block) -> Vec<DataId> {
+pub(crate) fn certified_by(block: &Block) -> Vec<CodedId> {
     block
         .spice_core_statements()
         .iter_execution_results()
-        .map(|(chunk_id, _)| DataId::Witness(chunk_id.clone()))
+        .map(|(chunk_id, _)| CodedId::Witness(chunk_id.clone()))
         .collect()
 }

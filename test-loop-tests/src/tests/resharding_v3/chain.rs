@@ -2,7 +2,6 @@ use super::{
     INCREASED_EPOCH_LENGTH, TWO_RESHARDINGS_EPOCH_LENGTH, TestReshardingParametersBuilder,
     test_resharding_v3_base,
 };
-#[cfg(feature = "test_features")]
 use crate::utils::resharding::fork_before_resharding_block;
 use std::collections::HashMap;
 
@@ -80,7 +79,6 @@ fn slow_test_resharding_v3_drop_chunks_all() {
 }
 
 #[test]
-#[cfg(feature = "test_features")]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_resharding_block_in_fork() {
@@ -100,7 +98,6 @@ fn slow_test_resharding_v3_resharding_block_in_fork() {
 // Scenario:
 // Two double signed blocks B(height=15) and B'(height=15) processed in the order B -> B'.
 // In this scenario the chain discards the resharding at B' and performs resharding at B.
-#[cfg(feature = "test_features")]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
@@ -121,7 +118,6 @@ fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
 // Two double signed blocks B(height=15) and B'(height=15) and a third block C(height=19)
 // processed in the order B -> B' -> C.
 // In this scenario the chain discards the reshardings at B and B' and performs resharding at C.
-#[cfg(feature = "test_features")]
 // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_double_sign_resharding_block_last_fork() {

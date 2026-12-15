@@ -111,6 +111,36 @@ ignore = [
     # preparation step guarantees that the `memory` export is a memory. Covered
     # by `test_panic_re_export` and `test_trampoline_only_*`.
     "RUSTSEC-2026-0569",
+    # RUSTSEC-2026-0646, RUSTSEC-2026-0633, RUSTSEC-2026-0648: component-model
+    # bugs. Nearcore builds Wasmtime without the component model.
+    "RUSTSEC-2026-0646",
+    "RUSTSEC-2026-0633",
+    "RUSTSEC-2026-0648",
+    # RUSTSEC-2026-0640: wrong roots from struct/array downcasts in the host GC
+    # API. Nearcore builds Wasmtime without the `gc` feature and does not use
+    # this API. Guest code cannot trigger it.
+    "RUSTSEC-2026-0640",
+    # RUSTSEC-2026-0638: Nearcore doesn't use fuel limits, this doesn't affect us.
+    "RUSTSEC-2026-0638",
+    # RUSTSEC-2026-0642: needs a host function that calls back into wasm on a
+    # different native stack. Nearcore host functions never call into wasm.
+    "RUSTSEC-2026-0642",
+    # RUSTSEC-2026-0639: Spectre leak through `memory.copy` / `memory.fill`. It
+    # needs a high-precision timer in the guest. Contracts have no clock and no
+    # threads.
+    "RUSTSEC-2026-0639",
+    # RUSTSEC-2026-0634: Cranelift register allocation wraps the spill slot
+    # index in a function with more than 2^24 spill slots. On x86_64, Winch
+    # compiles contract code with its own register allocation. Cranelift
+    # compiles only trampolines there, and a function signature has at most
+    # 1000 params and 1000 returns. Cranelift compiles contract code only on
+    # other targets, which we use for development, never on real nodes.
+    "RUSTSEC-2026-0634",
+    # RUSTSEC-2026-0637: jump offsets wrap when a function or module text is
+    # close to 2 GiB. Contracts are limited to 4 MiB of wasm
+    # (`max_contract_size`). A contract that expands to that much machine code
+    # is unknown to us at this time.
+    "RUSTSEC-2026-0637",
 
     # RUSTSEC-2024-0449: unsafe-libyaml is unmaintained. Reached only through
     # serde_yaml (itself marked deprecated upstream; latest is 0.9.34+deprecated),

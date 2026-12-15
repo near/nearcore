@@ -3676,16 +3676,6 @@
             "minimum": 0,
             "type": "integer"
           },
-          "num_expected_endorsements_per_shard": {
-            "default": [],
-            "description": "Number of chunks this validator was expected to validate and endorse in each shard.\nEach entry in the array corresponds to the shard in the `shards_endorsed` array.",
-            "items": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
-          },
           "num_produced_blocks": {
             "format": "uint64",
             "minimum": 0,
@@ -3712,28 +3702,11 @@
             "minimum": 0,
             "type": "integer"
           },
-          "num_produced_endorsements_per_shard": {
-            "default": [],
-            "items": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
-          },
           "public_key": {
             "$ref": "#/components/schemas/PublicKey"
           },
           "shards": {
             "description": "Shards this validator is assigned to as chunk producer in the current epoch.",
-            "items": {
-              "$ref": "#/components/schemas/ShardId"
-            },
-            "type": "array"
-          },
-          "shards_endorsed": {
-            "default": [],
-            "description": "Shards this validator is assigned to as chunk validator in the current epoch.",
             "items": {
               "$ref": "#/components/schemas/ShardId"
             },
@@ -9688,7 +9661,7 @@
             "type": "array"
           },
           "state_requests_per_throttle_period": {
-            "description": "Maximum number of state requests served per throttle period",
+            "description": "Maximum number of state requests admitted per throttle period, per state request server\nthread. All the threads share one window, which admits this value times\n`state_request_server_threads` requests.",
             "format": "uint",
             "minimum": 0,
             "type": "integer"
@@ -11080,6 +11053,14 @@
       "RpcValidatorResponse": {
         "description": "Information about this epoch validators and next epoch validators",
         "properties": {
+          "chunk_endorsements_per_shard": {
+            "default": [],
+            "description": "Chunk endorsements of each shard so far in the current epoch, summed over the shard's\nchunk validators, in shard id order. Empty for a finished epoch.",
+            "items": {
+              "$ref": "#/components/schemas/ShardChunkEndorsementsView"
+            },
+            "type": "array"
+          },
           "current_fishermen": {
             "description": "Fishermen for the current epoch",
             "items": {
@@ -12015,6 +11996,33 @@
           }
         },
         "title": "RuntimeFeesConfigView",
+        "type": "object"
+      },
+      "ShardChunkEndorsementsView": {
+        "description": "Chunk endorsements of one shard, summed over its chunk validators.",
+        "properties": {
+          "num_expected_endorsements": {
+            "description": "Number of chunk endorsements expected for this shard: one per chunk validator per block,\nincluding blocks that miss the shard's chunk.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "num_produced_endorsements": {
+            "description": "Number of chunk endorsements the blocks recorded for this shard.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "shard_id": {
+            "$ref": "#/components/schemas/ShardId"
+          }
+        },
+        "required": [
+          "shard_id",
+          "num_produced_endorsements",
+          "num_expected_endorsements"
+        ],
+        "title": "ShardChunkEndorsementsView",
         "type": "object"
       },
       "ShardId": {
@@ -13299,6 +13307,13 @@
             "default": 1,
             "description": "Zstd compression level for state parts.",
             "format": "int32",
+            "type": "integer"
+          },
+          "stale_sync_hash_threshold": {
+            "default": 100,
+            "description": "A syncing node restarts from epoch sync when a verified height is more than\n`epoch_length + stale_sync_hash_threshold` blocks above its sync hash.\nDuring state sync the node can verify blocks only up to the end of the\nepoch after its sync hash's epoch, so networks with short epochs must set\na lower value. Mainnet and testnet do not need to change it.",
+            "format": "uint64",
+            "minimum": 0,
             "type": "integer"
           },
           "sync": {

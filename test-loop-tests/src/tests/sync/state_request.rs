@@ -1,0 +1,113 @@
+// Tests that call the state request handler directly, without running state sync.
+
+use crate::setup::builder::TestLoopBuilder;
+use crate::setup::env::TestLoopEnv;
+use crate::tests::sync::util::await_sync_hash;
+use crate::utils::account::create_account_id;
+use near_async::messaging::Handler;
+use near_async::time::Duration;
+use near_chain_configs::TrackedShardsConfig;
+use near_network::client::{
+    StatePartOrHeader, StateRequestHeader, StateRequestPart, StateRequestResponse,
+};
+use near_o11y::testonly::init_test_logger;
+use near_primitives::hash::CryptoHash;
+use near_primitives::state_sync::ShardStateSyncResponseHeader;
+use near_primitives::types::{BlockHeightDelta, ShardId};
+
+const EPOCH_LENGTH: BlockHeightDelta = 10;
+
+/// Waits until node 0 can build the state sync header and returns it. Under SPICE the header
+/// needs the sync block's chunk to be certified.
+fn await_state_response_header(
+    env: &mut TestLoopEnv,
+    shard_id: ShardId,
+    sync_hash: CryptoHash,
+) -> ShardStateSyncResponseHeader {
+    let mut header = None;
+    env.node_runner(0).run_until(
+        |node| {
+            header = node
+                .client()
+                .chain
+                .state_sync_adapter
+                .get_state_response_header(shard_id, sync_hash)
+                .ok();
+            header.is_some()
+        },
+        Duration::seconds(10),
+    );
+    header.unwrap()
+}
+
+#[test]
+fn test_state_request_returns_header_and_part() {
+    init_test_logger();
+    let mut env = TestLoopBuilder::new().epoch_length(EPOCH_LENGTH).build();
+    let sync_hash = await_sync_hash(&mut env);
+    let shard_id = ShardId::new(0);
+    let expected_header = await_state_response_header(&mut env, shard_id, sync_hash);
+    let expected_part = env
+        .node_mut(0)
+        .client_actor()
+        .client
+        .chain
+        .state_sync_adapter
+        .get_state_response_part(shard_id, 0, sync_hash)
+        .unwrap();
+
+    let state_request_handle = env.node_datas[0].state_request_sender.actor_handle();
+    let state_request = env.test_loop.data.get_mut(&state_request_handle);
+
+    let StateRequestResponse::Respond(StatePartOrHeader(info)) =
+        state_request.handle(StateRequestHeader { shard_id, sync_hash })
+    else {
+        panic!("the node tracks the shard, so it must return the header");
+    };
+    let response = info.take_state_response();
+    assert!(response.clone().take_part().is_none());
+    assert_eq!(response.take_header(), Some(expected_header));
+
+    let StateRequestResponse::Respond(StatePartOrHeader(info)) =
+        state_request.handle(StateRequestPart { shard_id, sync_hash, part_idx: 0 })
+    else {
+        panic!("the node tracks the shard, so it must return the part");
+    };
+    let response = info.take_state_response();
+    assert!(response.clone().take_header().is_none());
+    assert_eq!(response.take_part(), Some((0, expected_part)));
+}
+
+#[test]
+fn test_state_request_errors_on_node_without_tracked_shards() {
+    init_test_logger();
+    let no_shards_node = create_account_id("no_shards_node");
+    let mut env = TestLoopBuilder::new()
+        .epoch_length(EPOCH_LENGTH)
+        .add_non_validator_client(&no_shards_node)
+        .config_modifier(|config, idx| {
+            // The non-validator is the client after the validator.
+            if idx == 1 {
+                config.tracked_shards_config = TrackedShardsConfig::NoShards;
+            }
+        })
+        .build();
+    let sync_hash = await_sync_hash(&mut env);
+    let shard_id = ShardId::new(0);
+    // The validator tracks the shard and can build the header.
+    await_state_response_header(&mut env, shard_id, sync_hash);
+    // Catch the node without shards up to the validator, so it has the sync block and, under
+    // SPICE, the block certifying its chunk. Then tracking no shards is the only reason to fail.
+    let idx = env.account_data_idx(&no_shards_node);
+    assert_eq!(env.node(idx).client().config.tracked_shards_config, TrackedShardsConfig::NoShards);
+    let validator_head = env.node(0).head().height;
+    env.node_runner(idx).run_until_head_height(validator_head);
+
+    let state_request_handle = env.node_datas[idx].state_request_sender.actor_handle();
+    let state_request = env.test_loop.data.get_mut(&state_request_handle);
+
+    let header = state_request.handle(StateRequestHeader { shard_id, sync_hash });
+    assert_eq!(header, StateRequestResponse::Error);
+    let part = state_request.handle(StateRequestPart { shard_id, sync_hash, part_idx: 0 });
+    assert_eq!(part, StateRequestResponse::Error);
+}

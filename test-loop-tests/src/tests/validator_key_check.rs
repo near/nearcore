@@ -91,3 +91,30 @@ fn test_validator_key_mismatch_after_on_chain_rotation() {
     env.node_runner(2).run_until_new_epoch();
     env.node_runner(2).run_until_new_epoch();
 }
+
+#[test]
+fn test_validator_key_hot_removal_and_reload() {
+    init_test_logger();
+
+    // Setup: a single validator, so the chain stops when it has no key, and an RPC node to watch.
+    let epoch_length = 10;
+    let mut env =
+        TestLoopBuilder::new().validators(1, 0).enable_rpc().epoch_length(epoch_length).build();
+    env.rpc_runner().run_until_head_height(epoch_length);
+
+    // Apply: remove the validator key while the node runs, through the signer its actors share.
+    let validator_signer = env.validator().client().validator_signer.clone();
+    let validator_key = validator_signer.get();
+    validator_signer.update(None);
+    // Let blocks made before the removal reach the RPC node.
+    env.test_loop.run_for(Duration::seconds(1));
+
+    // Check: no new block is produced.
+    let stalled_height = env.rpc_node().head().height;
+    env.test_loop.run_for(Duration::seconds(10));
+    assert_eq!(env.rpc_node().head().height, stalled_height, "blocks produced without a key");
+
+    // Reloading the key restarts block production.
+    validator_signer.update(validator_key);
+    env.rpc_runner().run_until_head_height(stalled_height + 2 * epoch_length);
+}

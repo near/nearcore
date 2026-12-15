@@ -1,9 +1,10 @@
 use super::ChunkProductionKey;
+use crate::borsh_bounded;
 #[cfg(feature = "solomon")]
 use crate::reed_solomon::{ReedSolomonEncoderDeserialize, ReedSolomonEncoderSerialize};
 use crate::types::{SignatureDifferentiator, SpiceChunkId};
 use crate::{utils::compression::CompressedData, validator_signer::ValidatorSigner};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use bytesize::ByteSize;
 use near_crypto::{PublicKey, Signature};
 use near_primitives_core::code::ContractCode;
@@ -36,7 +37,16 @@ pub fn has_repeated_contracts(contracts: &[CodeHash]) -> bool {
 /// Contains contracts (as code-hashes) accessed during the application of a chunk.
 /// This is used by the chunk producer to let the chunk validators know about which contracts
 /// are needed for validating a witness, so that the chunk validators can request missing code.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum ChunkContractAccesses {
@@ -51,7 +61,16 @@ pub enum ChunkContractAccesses {
 }
 
 /// Contains information necessary to identify StateTransitionData in the storage.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct MainTransitionKey {
     pub block_hash: CryptoHash,
     pub shard_id: ShardId,
@@ -126,7 +145,16 @@ impl ChunkContractAccesses {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ChunkContractAccessesV1 {
     inner: ChunkContractAccessesInner,
     /// Signature of the inner, signed by the chunk producer of the next chunk.
@@ -151,7 +179,16 @@ impl ChunkContractAccessesV1 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ChunkContractAccessesInner {
     /// Production metadata of the chunk created after the chunk the accesses belong to.
     /// We associate this message with the next-chunk info because this message is generated
@@ -182,7 +219,16 @@ impl ChunkContractAccessesInner {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ChunkContractAccessesV2 {
     inner: ChunkContractAccessesV2Inner,
     /// Signature of the inner, signed by the chunk producer of the next chunk.
@@ -225,7 +271,16 @@ impl ChunkContractAccessesV2 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ChunkContractAccessesV2Inner {
     /// Production metadata of the chunk created after the chunk the accesses belong to.
     /// We associate this message with the next-chunk info because this message is generated
@@ -272,7 +327,16 @@ impl ChunkContractAccessesV2Inner {
 
 /// Message to request missing code for a set of contracts.
 /// The contracts are identified by the hash of their code.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum ContractCodeRequest {
@@ -341,7 +405,16 @@ impl ContractCodeRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ContractCodeRequestV1 {
     inner: ContractCodeRequestInner,
     /// Signature of the inner.
@@ -385,10 +458,20 @@ impl ContractCodeRequestV1 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ContractCodeRequestInner {
     /// Account of the node requesting the contracts. Used for signature verification and
     /// to identify the node to send the response to.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     requester: AccountId,
     /// Production metadata of the chunk created after the chunk the accesses belong to.
     /// We associate this message with the next-chunk info because this message is generated
@@ -428,7 +511,16 @@ impl ContractCodeRequestInner {
 
 // Data structures for chunk producers to send contract code to chunk validators as response to ContractCodeRequest.
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum ContractCodeResponse {
@@ -478,7 +570,16 @@ impl ContractCodeResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ContractCodeResponseV1 {
     // The same as `next_chunk` in `ContractCodeRequest`
     next_chunk: ChunkProductionKey,
@@ -496,7 +597,16 @@ impl ContractCodeResponseV1 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ContractCodeResponseV2 {
     inner: ContractCodeResponseV2Inner,
     /// Signature of the inner, signed by the responder.
@@ -521,12 +631,22 @@ impl ContractCodeResponseV2 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct ContractCodeResponseV2Inner {
     // The same as `next_chunk` in `ContractCodeRequest`
     next_chunk: ChunkProductionKey,
     /// Account that produced this response. Used for signature verification.
     /// Must be a chunk producer for `next_chunk.shard_id` in `next_chunk.epoch_id`.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     responder: AccountId,
     /// Code for the contracts.
     compressed_contracts: CompressedContractCode,
@@ -553,8 +673,7 @@ impl ContractCodeResponseV2Inner {
 
 /// Represents max allowed size of the raw (not compressed) contract code response,
 /// corresponds to the size of borsh-serialized ContractCodeResponse.
-pub const MAX_UNCOMPRESSED_CONTRACT_CODE_RESPONSE_SIZE: u64 =
-    ByteSize::mib(if cfg!(feature = "test_features") { 512 } else { 64 }).0;
+pub const MAX_UNCOMPRESSED_CONTRACT_CODE_RESPONSE_SIZE: u64 = ByteSize::mib(64).0;
 /// Maximum total uncompressed contract code one request may cover, across all the responses that
 /// answer it. Bounds the memory a requester commits to assembling an answer and the traffic a
 /// producer sends for one request: a producer does not serve a set past this, and a requester that
@@ -646,6 +765,7 @@ pub fn split_contracts_for_response(contracts: Vec<CodeBytes>) -> Vec<Vec<CodeBy
     Eq,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     ProtocolSchema,
     derive_more::From,
     derive_more::AsRef,
@@ -672,6 +792,7 @@ impl
     PartialOrd,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     ProtocolSchema,
@@ -760,7 +881,16 @@ impl ReedSolomonEncoderSerialize for ChunkContractDeploys {}
 #[cfg(feature = "solomon")]
 impl ReedSolomonEncoderDeserialize for ChunkContractDeploys {}
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum PartialEncodedContractDeploys {
@@ -847,7 +977,16 @@ impl Into<(ChunkProductionKey, PartialEncodedContractDeploysPart)>
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct PartialEncodedContractDeploysV1 {
     inner: PartialEncodedContractDeploysInner,
     signature: Signature,
@@ -870,7 +1009,9 @@ impl PartialEncodedContractDeploysV1 {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshDeserializeBounded, ProtocolSchema,
+)]
 pub struct PartialEncodedContractDeploysPart {
     pub part_ord: usize,
     pub data: Box<[u8]>,
@@ -887,7 +1028,16 @@ impl std::fmt::Debug for PartialEncodedContractDeploysPart {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct PartialEncodedContractDeploysInner {
     next_chunk: ChunkProductionKey,
     part: PartialEncodedContractDeploysPart,
@@ -902,7 +1052,16 @@ impl PartialEncodedContractDeploysInner {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct PartialEncodedContractDeploysV2 {
     inner: PartialEncodedContractDeploysV2Inner,
     signature: Signature,
@@ -942,7 +1101,16 @@ impl PartialEncodedContractDeploysV2 {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct PartialEncodedContractDeploysV2Inner {
     next_chunk: ChunkProductionKey,
     part: PartialEncodedContractDeploysPart,
@@ -981,7 +1149,16 @@ impl PartialEncodedContractDeploysV2Inner {
 
 /// Contains contracts (as code-hashes) accessed during the application of a SPICE chunk.
 /// Sent by the chunk producer to chunk validators so they can request missing code.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct SpiceChunkContractAccesses {
     inner: SpiceChunkContractAccessesInner,
     signature: Signature,
@@ -993,13 +1170,22 @@ impl SpiceChunkContractAccesses {
         contracts: HashSet<CodeHash>,
         signer: &ValidatorSigner,
     ) -> Self {
-        let inner = SpiceChunkContractAccessesInner::new(chunk_id, contracts.into_iter().collect());
+        let inner = SpiceChunkContractAccessesInner::new(
+            chunk_id,
+            contracts.into_iter().collect(),
+            signer.validator_id().clone(),
+        );
         let signature = signer.sign_bytes(&borsh::to_vec(&inner).unwrap());
         Self { inner, signature }
     }
 
     pub fn chunk_id(&self) -> &SpiceChunkId {
         &self.inner.chunk_id
+    }
+
+    /// The account that claims to have signed the message.
+    pub fn sender(&self) -> &AccountId {
+        &self.inner.sender
     }
 
     pub fn contracts(&self) -> &BTreeSet<CodeHash> {
@@ -1012,23 +1198,48 @@ impl SpiceChunkContractAccesses {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 struct SpiceChunkContractAccessesInner {
     chunk_id: SpiceChunkId,
     contracts: BTreeSet<CodeHash>,
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
+    sender: AccountId,
     signature_differentiator: SignatureDifferentiator,
 }
 
 impl SpiceChunkContractAccessesInner {
     const DIFFERENTIATOR: &'static str = "SpiceChunkContractAccessesInner";
 
-    fn new(chunk_id: SpiceChunkId, contracts: BTreeSet<CodeHash>) -> Self {
-        Self { chunk_id, contracts, signature_differentiator: Self::DIFFERENTIATOR.to_owned() }
+    fn new(chunk_id: SpiceChunkId, contracts: BTreeSet<CodeHash>, sender: AccountId) -> Self {
+        Self {
+            chunk_id,
+            contracts,
+            sender,
+            signature_differentiator: Self::DIFFERENTIATOR.to_owned(),
+        }
     }
 }
 
 /// Message from a SPICE chunk validator to a chunk producer requesting missing contract code.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct SpiceContractCodeRequest {
     inner: SpiceContractCodeRequestInner,
     signature: Signature,
@@ -1093,8 +1304,18 @@ impl SpiceContractCodeRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 struct SpiceContractCodeRequestInner {
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     requester: AccountId,
     chunk_id: SpiceChunkId,
     contracts: Vec<CodeHash>,
@@ -1115,7 +1336,16 @@ impl SpiceContractCodeRequestInner {
 }
 
 /// Response from a chunk producer to a SPICE chunk validator with the requested contract code.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum SpiceContractCodeResponse {
@@ -1141,7 +1371,16 @@ impl SpiceContractCodeResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct SpiceContractCodeResponseV1 {
     chunk_id: SpiceChunkId,
     compressed_contracts: CompressedContractCode,

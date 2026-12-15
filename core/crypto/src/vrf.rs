@@ -124,12 +124,14 @@ traits!(SecretKey, 32, |s| s.0.as_bytes(), "secret key");
 #[cfg(test)]
 mod tests {
     use super::*;
-    use secp256k1::rand::rngs::OsRng;
+    use secp256k1::rand::{RngCore, rngs::OsRng};
     use serde::{Deserialize, Serialize};
     use serde_json::{from_str, to_string};
 
     fn random_secret_key() -> SecretKey {
-        SecretKey::from_scalar(Scalar::random(&mut OsRng))
+        let mut bytes = [0u8; 64];
+        OsRng.fill_bytes(&mut bytes);
+        SecretKey::from_scalar(Scalar::from_bytes_mod_order_wide(&bytes))
     }
 
     #[test]

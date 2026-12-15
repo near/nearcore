@@ -6,7 +6,6 @@ use near_o11y::testonly::init_test_logger;
 use near_primitives::types::BlockHeight;
 
 /// This test demonstrates how to trigger missing chunk at a certain height.
-/// Requires "test_features" feature to be enabled.
 #[test]
 fn missing_chunk_example_test() {
     init_test_logger();

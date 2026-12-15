@@ -459,6 +459,23 @@ macro_rules! unwrap_or_return {
     };
 }
 
+/// Adds the `init_bounded` that the bounded borsh derive calls in place of `init`. It charges
+/// nothing. Charges count only the memory the decoded value keeps, not peak memory, and the
+/// buffers `init` allocates are dropped before it returns.
+macro_rules! impl_init_bounded {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl $ty {
+                fn init_bounded(&mut self, _budget: &mut ::borsh::Budget) -> ::borsh::io::Result<()> {
+                    self.init();
+                    Ok(())
+                }
+            }
+        )+
+    };
+}
+pub(crate) use impl_init_bounded;
+
 /// Converts timestamp in ns into DateTime UTC time.
 pub fn from_timestamp(timestamp: u64) -> DateTime<chrono::Utc> {
     // cspell:ignore nsecs

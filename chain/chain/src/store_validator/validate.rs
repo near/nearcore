@@ -1,4 +1,5 @@
 use crate::StoreValidator;
+use crate::store::utils::get_block_header_on_chain_by_height;
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_primitives::block::{Block, BlockHeader, Tip};
 use near_primitives::epoch_block_info::BlockInfo;
@@ -12,6 +13,7 @@ use near_primitives::transaction::{ExecutionOutcomeWithProof, TransactionEnvelop
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{BlockHeight, EpochId, ShardId};
 use near_primitives::utils::{get_block_shard_id, get_outcome_id_block_hash, index_to_bytes};
+use near_store::adapter::StoreAdapter;
 use near_store::{
     CHUNK_TAIL_KEY, DBCol, FORK_TAIL_KEY, HEAD_KEY, HEADER_HEAD_KEY, TAIL_KEY, TrieChanges,
 };
@@ -394,6 +396,7 @@ pub(crate) fn block_chunks_exist(
         // for single-shard, no-missing-chunks state sync or epoch sync tests.
         return Ok(());
     }
+    let must_have_chunk_extra = !block.header().is_spice() || is_on_execution_chain(sv, block);
     for chunk_header in block.chunks().iter_new() {
         let prev_hash = block.header().prev_hash();
         let shard_id = chunk_header.shard_id();
@@ -407,7 +410,7 @@ pub(crate) fn block_chunks_exist(
             "Can't get Chunk {:?} from storage",
             chunk_header
         );
-        if cares_about_shard {
+        if cares_about_shard && must_have_chunk_extra {
             let maybe_shard_uid =
                 shard_id_to_uid(sv.epoch_manager.as_ref(), shard_id, block.header().epoch_id());
             let shard_uid = maybe_shard_uid.map_err(|err| StoreValidatorError::DBNotFound {
@@ -423,6 +426,17 @@ pub(crate) fn block_chunks_exist(
         }
     }
     Ok(())
+}
+
+/// With SPICE, only the execution head and its ancestors are surely executed.
+fn is_on_execution_chain(sv: &StoreValidator, block: &Block) -> bool {
+    let chain_store = sv.store.chain_store();
+    let Ok(execution_head) = chain_store.spice_execution_head() else {
+        return false;
+    };
+    let height = block.header().height();
+    get_block_header_on_chain_by_height(&chain_store, &execution_head.last_block_hash, height)
+        .is_ok_and(|header| header.hash() == block.hash())
 }
 
 pub(crate) fn block_chunks_height_validity(
@@ -626,8 +640,10 @@ pub(crate) fn trie_changes_chunk_extra_exists(
             chunk_hash
         );
 
-        // 7. Prev State Roots should be equal
-        if chunk_header.height_included() == block.header().height() {
+        // 7. Prev State Roots should be equal. A SPICE chunk header has no state root.
+        if chunk_header.height_included() == block.header().height()
+            && !chunk_header.is_spice_chunk()
+        {
             check_discrepancy!(
                 chunk_header.prev_state_root(),
                 trie_changes.old_root,

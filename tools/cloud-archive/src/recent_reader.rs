@@ -1,8 +1,9 @@
-use crate::utils::{ReaderHandles, serve_store_while};
+use crate::utils::{ReaderHandles, serve_store_while, spawn_status_reporter};
 use anyhow::Context;
 use near_async::time::Clock;
 use near_chain_configs::GenesisValidationMode;
 use near_client::archive::cloud_recent_reader::CloudArchivalRecentReader;
+use near_primitives::version::Version;
 use std::path::Path;
 use tokio::signal::ctrl_c;
 
@@ -19,8 +20,10 @@ impl FollowCmd {
         self,
         home_dir: &Path,
         genesis_validation: GenesisValidationMode,
+        version: Version,
     ) -> anyhow::Result<()> {
-        let handles = ReaderHandles::open(home_dir, genesis_validation)?;
+        let mut handles = ReaderHandles::open(home_dir, genesis_validation)?;
+        handles.near_config.client_config.version = version;
         let reader_config = handles
             .near_config
             .config
@@ -35,6 +38,13 @@ impl FollowCmd {
             handles.shard_tracker.epoch_manager().clone(),
             handles.shard_tracker.clone(),
             reader_config.polling_interval,
+        );
+
+        spawn_status_reporter(
+            &handles.runtime,
+            &handles.near_config,
+            handles.store.clone(),
+            Some(handles.cloud_storage.clone()),
         );
 
         // The loop checks between polls, so a retrieval in flight still finishes.

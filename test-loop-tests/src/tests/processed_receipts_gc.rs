@@ -122,8 +122,7 @@ fn test_processed_receipt_ids_gc() {
         "ReceiptToTx entry should exist for instant receipt"
     );
 
-    #[cfg(feature = "test_features")]
-    env.validator_mut().validate_store();
+    env.validator_runner().validate_store();
 
     // Run enough epochs for GC to clean up the receipts.
     let num_blocks = EPOCH_LENGTH * GC_NUM_EPOCHS_TO_KEEP + 1;
@@ -243,8 +242,7 @@ fn test_receipt_to_tx_saved_and_gced() {
         }
     }
 
-    #[cfg(feature = "test_features")]
-    env.validator_mut().validate_store();
+    env.validator_runner().validate_store();
 
     // Run enough epochs for GC to clean up.
     let num_blocks = EPOCH_LENGTH * GC_NUM_EPOCHS_TO_KEEP + 1;
@@ -327,8 +325,7 @@ fn test_receipt_to_tx_gc_with_outcomes_disabled() {
 
     // Store validator now understands index-only mode (save_tx_outcomes=false),
     // so it skips the TransactionResultForBlock check for OutcomeIds entries.
-    #[cfg(feature = "test_features")]
-    env.validator_mut().validate_store();
+    env.validator_runner().validate_store();
 
     // Run enough epochs for GC to clean up.
     let num_blocks = EPOCH_LENGTH * GC_NUM_EPOCHS_TO_KEEP + 1;
@@ -437,8 +434,7 @@ fn test_data_receipt_receipt_to_tx_gc() {
         );
     }
 
-    #[cfg(feature = "test_features")]
-    env.validator_mut().validate_store();
+    env.validator_runner().validate_store();
 
     // Run enough epochs for GC.
     let num_blocks = EPOCH_LENGTH * GC_NUM_EPOCHS_TO_KEEP + 1;
@@ -544,8 +540,7 @@ fn test_promise_resume_receipt_to_tx_gc() {
         "PromiseResume receipt ID should NOT appear in OutcomeIds"
     );
 
-    #[cfg(feature = "test_features")]
-    env.validator_mut().validate_store();
+    env.validator_runner().validate_store();
 
     // Run enough epochs for GC.
     let num_blocks = EPOCH_LENGTH * GC_NUM_EPOCHS_TO_KEEP + 1;

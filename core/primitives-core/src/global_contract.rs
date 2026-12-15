@@ -1,6 +1,7 @@
 use crate::account::AccountContract;
+use crate::borsh_bounded;
 use crate::hash::CryptoHash;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_account_id::AccountId;
 use near_schema_checker_lib::ProtocolSchema;
 use serde_with::serde_as;
@@ -10,6 +11,7 @@ use std::fmt;
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     Hash,
@@ -26,7 +28,7 @@ pub enum GlobalContractIdentifier {
     #[serde(rename = "hash")]
     CodeHash(CryptoHash) = 0,
     #[serde(rename = "account_id")]
-    AccountId(AccountId) = 1,
+    AccountId(#[borsh(deserialize_with_bounded = "borsh_bounded::account_id")] AccountId) = 1,
 }
 
 impl GlobalContractIdentifier {

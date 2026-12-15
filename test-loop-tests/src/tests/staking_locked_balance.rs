@@ -204,7 +204,7 @@ fn setup_env(execution_delay: u64) -> (TestLoopEnv, Vec<AccountId>) {
             amount: TESTING_INIT_STAKE,
         })
         .collect();
-    let mut env = TestLoopBuilder::new()
+    let env = TestLoopBuilder::new()
         .epoch_length(EPOCH_LENGTH)
         .validators_spec(ValidatorsSpec::raw(validators, 3, 3, 0))
         .add_non_validator_client(&accounts[2])

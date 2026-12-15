@@ -565,7 +565,7 @@ mod tests {
                     Arc::new(vec![proof]),
                 );
             }
-            store_update.commit().unwrap();
+            store_update.commit();
         }
 
         fn record_pre_spice_state_transitions(&mut self, replay_post_state_root: CryptoHash) {
@@ -599,7 +599,7 @@ mod tests {
                 ContractUpdates::default(),
             );
             store_update.save_chunk_extra(&boundary_hash, &shard_uid, replay_chunk_extra.into());
-            store_update.commit().unwrap();
+            store_update.commit();
         }
 
         /// The witness a chunk producer of the target shard assembles from what it
@@ -914,7 +914,7 @@ mod tests {
             CryptoHash::hash_bytes(b"forged receipts hash"),
             ContractUpdates::default(),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let err = boundary_chain.producer_witness().unwrap_err();
         assert!(err.to_string().contains("source receipt proofs hash to"), "{err}");

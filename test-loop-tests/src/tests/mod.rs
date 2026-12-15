@@ -3,7 +3,6 @@ mod backfill_receipt_to_tx;
 mod ban_universal_account_transfer;
 mod bandwidth_scheduler;
 mod block_challenges;
-#[cfg(feature = "test_features")]
 mod block_chunk_signature;
 mod block_header_v7_before_spice;
 mod bug_repro;
@@ -21,7 +20,6 @@ mod congestion_control_genesis_bootstrap;
 mod congestion_control_limits;
 mod consensus;
 mod contract_distribution_cross_shard;
-#[cfg(feature = "test_features")]
 mod contract_distribution_security;
 mod contract_distribution_simple;
 mod contract_distribution_vm_upgrade;
@@ -31,18 +29,17 @@ mod debug_block_status;
 mod debug_epoch_info;
 mod deploy_compute_cost;
 mod deterministic_account_id;
-#[cfg(feature = "test_features")]
 mod doomslug;
 mod earliest_available;
 mod early_kickout_boundary;
-#[cfg(feature = "test_features")]
 mod early_kickout_e2e;
-#[cfg(feature = "test_features")]
 mod early_kickout_probe;
 mod early_kickout_withheld_block;
 mod early_prepare_transactions;
 mod ecc_reserved_method;
 mod ecc_submission;
+mod ecc_wallet;
+mod epoch_info_aggregator_migration;
 mod eth_implicit_missing_global_contract;
 mod eth_implicit_wallet_upgrade;
 mod fix_chunk_producer_stake_threshold;
@@ -55,7 +52,6 @@ mod genesis_chunk_request;
 mod global_contracts;
 mod global_contracts_distribution;
 mod in_memory_tries;
-#[cfg(feature = "test_features")]
 mod indexer;
 mod jsonrpc;
 mod light_client;
@@ -67,7 +63,6 @@ mod ml_dsa_access_key;
 mod ml_dsa_verification_cost;
 mod ml_dsa_verify;
 mod multinode_stateless_validators;
-#[cfg(feature = "test_features")]
 mod network_drop;
 mod optimistic_block;
 mod p256_verify;
@@ -86,7 +81,9 @@ mod replay_chunks;
 mod resharding_cold_storage;
 mod resharding_missing_chunks;
 mod resharding_v3;
+mod resharding_validator_proposals;
 mod sha3;
+mod shadow_validator_tracking;
 mod sharded_rpc;
 mod sharded_rpc_reliability;
 mod sharded_rpc_resharding;

@@ -1,16 +1,14 @@
-//! A withheld block arrives after its canonical sibling and moves the aggregator past the
-//! sibling's last-final block. Every node must still accept the sibling's child, whose basis is
-//! then behind the aggregator sync point. Writing rows for the child must not evict its own
-//! uncommitted `BlockInfo`.
+//! A withheld block arrives after its canonical sibling and moves the final head past the
+//! sibling's last-final block. Every node must still accept the sibling's child, whose
+//! last-final block is then below the final head.
 
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
-use crate::setup::peer_manager_actor::HandlerResult;
+use crate::setup::network_rules::{NetworkRequestsMatcher, NodeSender};
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::node::TestLoopNode;
-use near_async::messaging::CanSend as _;
-use near_client::BlockResponse;
-use near_network::types::{NetworkRequests, NetworkResponses};
-use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
+use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::block::Block;
 use near_primitives::hash::CryptoHash;
@@ -20,46 +18,37 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 
 const EPOCH_LENGTH: u64 = 1100;
-/// Past both the kickout grace period and the `BlockInfo` cache capacity.
+/// Past the start-of-epoch window, so the blacklist is computed.
 const SAME_EPOCH_FORK_OFFSET: u64 = 1040;
 
 /// Deliver the withheld block after its canonical sibling and before the sibling's child.
 /// Every head is then on the sibling, so a node that cannot record the child cannot progress.
-fn deliver_late(env: &mut TestLoopEnv, withheld: BlockHeight) {
-    let late: Arc<Mutex<Option<Arc<Block>>>> = Arc::new(Mutex::new(None));
-    let client_senders: Vec<_> =
-        env.node_datas.iter().map(|data| data.client_sender.clone()).collect();
-    for data in &env.node_datas {
-        let late = late.clone();
-        let client_senders = client_senders.clone();
-        let peer_id = data.peer_id.clone();
-        data.register_override_handler(&mut env.test_loop.data, move |request| {
-            let NetworkRequests::Block { block } = &request else {
-                return HandlerResult::Unhandled(request);
-            };
-            if block.header().height() == withheld {
-                *late.lock() = Some(block.clone());
-                return HandlerResult::Handled(NetworkResponses::NoResponse);
+pub(crate) fn deliver_late(env: &TestLoopEnv, withheld: BlockHeight) {
+    let held: Arc<Mutex<Vec<(NodeSender, NetworkRequests)>>> = Default::default();
+    let withheld_block = || NetworkRequestsMatcher::block_broadcasts(withheld..withheld + 1);
+    let sibling = || NetworkRequestsMatcher::block_broadcasts(withheld + 1..withheld + 2);
+    for index in 0..env.node_datas.len() {
+        let network = env.node_network(index);
+        // The producer keeps its broadcast of the withheld block instead of sending it.
+        let sender = network.sender();
+        let keep = held.clone();
+        network.observe_messages(withheld_block(), move |block| {
+            keep.lock().push((sender.clone(), block.clone()))
+        });
+        network.drop_messages(withheld_block());
+        // The withheld block then goes out from its producer right after the sibling, and a
+        // block interval before the sibling's child.
+        let release = held.clone();
+        network.observe_messages(sibling(), move |_| {
+            for (sender, block) in release.lock().drain(..) {
+                sender.send(block);
             }
-            if block.header().height() > withheld + 1 {
-                if let Some(late) = late.lock().take() {
-                    for sender in &client_senders {
-                        let response = BlockResponse {
-                            block: late.clone(),
-                            peer_id: peer_id.clone(),
-                            was_requested: false,
-                        };
-                        sender.send(response.span_wrap());
-                    }
-                }
-            }
-            HandlerResult::Unhandled(request)
         });
     }
 }
 
 fn withhold_block(mut env: TestLoopEnv, withheld: BlockHeight) -> (TestLoopEnv, CryptoHash) {
-    deliver_late(&mut env, withheld);
+    deliver_late(&env, withheld);
     env.node_runner(0).run_until_head_height(withheld - 1);
     let parent = env.node(0).client().chain.get_block_hash_by_height(withheld - 1).unwrap();
 
@@ -146,8 +135,6 @@ fn build_env() -> TestLoopEnv {
 }
 
 #[test]
-// TODO(spice-test): Check relevance to SPICE and enable if applicable.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_withheld_block_mid_epoch() {
     init_test_logger();
     let env = build_env();
@@ -158,12 +145,12 @@ fn slow_test_withheld_block_mid_epoch() {
         !epoch_manager.is_next_block_epoch_start(&parent).unwrap(),
         "the fork must be mid-epoch"
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }
 
 /// Both siblings open the next epoch, leaving the canonical basis in the previous epoch.
 #[test]
-// TODO(spice-test): Check relevance to SPICE and enable if applicable.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_withheld_block_at_epoch_boundary() {
     init_test_logger();
     let mut env = build_env();
@@ -188,4 +175,6 @@ fn slow_test_withheld_block_at_epoch_boundary() {
         epoch_manager.is_next_block_epoch_start(&parent).unwrap(),
         "the withheld block must be the first of an epoch"
     );
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }

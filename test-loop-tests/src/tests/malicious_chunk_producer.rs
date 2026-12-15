@@ -1,4 +1,3 @@
-#![cfg(feature = "test_features")] // required for adversarial behaviors
 //! Test behaviors of the network when the chunk producer is malicious or misbehaving.
 
 use crate::setup::builder::TestLoopBuilder;

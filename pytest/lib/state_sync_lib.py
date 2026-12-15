@@ -42,7 +42,12 @@ def get_state_sync_config_combined():
             "secs": 0,
             "nanos": 500000000
         },
-        "tracked_shards_config": 'AllShards'
+        "tracked_shards_config": 'AllShards',
+        # With short test epochs, the default of 100 puts the trigger past the
+        # last block a node in state sync can verify.
+        "state_sync": {
+            "stale_sync_hash_threshold": 5
+        },
     }
 
     return config

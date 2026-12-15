@@ -232,6 +232,18 @@ impl NetworkRules {
         handle
     }
 
+    /// Adds a rule that drops what `account_id` sends that `matches`, under `handle`, which it
+    /// shares with the rules added under it before: removing the handle removes them all, and
+    /// its count covers them all. How a feature puts one switch over its rule on many accounts.
+    pub(crate) fn drop_messages_under(
+        &self,
+        handle: &RuleHandle,
+        account_id: &AccountId,
+        matches: NetworkRequestsMatcher,
+    ) {
+        self.add_with_handle(handle, Scope::Sent(account_id.clone()), Some(matches), None);
+    }
+
     fn add_with_handle(
         &self,
         handle: &RuleHandle,

@@ -2,6 +2,7 @@ use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
 use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::execution::assert_execution_kept_up;
+use crate::utils::setups::two_upgrades_voting_schedule;
 use itertools::Itertools;
 use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
@@ -241,4 +242,40 @@ fn slow_test_protocol_upgrade_not_latest() {
 #[test]
 fn slow_test_protocol_upgrade_skip_version() {
     test_protocol_upgrade(PROTOCOL_VERSION - 2, PROTOCOL_VERSION, HashMap::new());
+}
+
+#[test]
+fn test_two_scheduled_upgrades_are_adopted_one_per_epoch() {
+    init_test_logger();
+    let start_protocol = PROTOCOL_VERSION - 2;
+    let mut env = TestLoopBuilder::new()
+        .epoch_length(5)
+        .protocol_version(start_protocol)
+        // Both upgrades are due at once, so nodes must still vote for them one at a time.
+        .protocol_upgrade_schedule(two_upgrades_voting_schedule(PROTOCOL_VERSION))
+        .build();
+
+    let mut epoch_protocol_versions = vec![env.node(0).protocol_version_at_head()];
+    for _ in 0..3 {
+        env.node_runner(0).run_until_new_epoch();
+        epoch_protocol_versions.push(env.node(0).protocol_version_at_head());
+    }
+    // A vote takes effect two epochs later.
+    assert_eq!(
+        epoch_protocol_versions,
+        vec![start_protocol, start_protocol, PROTOCOL_VERSION - 1, PROTOCOL_VERSION]
+    );
+
+    // Each block votes for one version above the next epoch's version.
+    let client = env.node(0).client();
+    let mut header = client.chain.get_block_header(&env.node(0).head().last_block_hash).unwrap();
+    while !header.is_genesis() {
+        let next_epoch_protocol_version =
+            client.epoch_manager.get_epoch_protocol_version(header.next_epoch_id()).unwrap();
+        assert_eq!(
+            header.latest_protocol_version(),
+            (next_epoch_protocol_version + 1).min(PROTOCOL_VERSION),
+        );
+        header = client.chain.get_block_header(header.prev_hash()).unwrap();
+    }
 }

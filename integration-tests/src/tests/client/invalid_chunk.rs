@@ -26,7 +26,7 @@ fn test_invalid_chunk_state() {
         assert_ne!(chunk_extra.state_root(), &Trie::EMPTY_ROOT);
         *chunk_extra.state_root_mut() = Trie::EMPTY_ROOT;
         store_update.save_chunk_extra(&block_hash, &ShardUId::single_shard(), chunk_extra.into());
-        store_update.commit().unwrap();
+        store_update.commit();
     }
 
     let block = env.clients[0].produce_block(2).unwrap().unwrap();

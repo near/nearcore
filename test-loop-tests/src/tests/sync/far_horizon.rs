@@ -782,32 +782,29 @@ fn test_far_horizon_tx_during_sync() {
 }
 
 // Scenario: A fresh node enters StateSync but state part downloads always
-// fail (an override handler drops StateRequestPart messages). The chain
+// fail (a network rule drops StateRequestPart messages). The chain
 // advances to a new epoch, making the sync hash stale. The node should
 // detect this and trigger recovery.
 //
 // Setup:
 //   - 4 validators, epoch_length=10, 4 shards
 //   - Network runs past the epoch sync horizon
-//   - Add a fresh node, install override handler that drops state part requests
+//   - Add a fresh node, add a network rule that drops state part requests
 //   - Node enters StateSync (parts blocked), record the sync hash
 //   - Advance the chain until validators have a different sync hash
 //
 // Assertions:
 //   - The syncing node's sync hash differs from the validators' current one
 //   - Node is denylisted via EpochSyncDataReset
-// Requires test_features because STALE_SYNC_HASH_THRESHOLD is lowered from
-// 100 to 5 under that feature, making it reachable with epoch_length=10.
 #[test]
-#[cfg(feature = "test_features")]
 fn test_far_horizon_stale_sync_hash_detection() {
-    use crate::setup::peer_manager_actor::HandlerResult;
     use near_client::sync::state::sync_hash_stale_above_height;
-    use near_network::types::{NetworkRequests, NetworkResponses};
+    use near_network::types::NetworkRequests;
 
     init_test_logger();
 
     let epoch_length = 10;
+    let stale_sync_hash_threshold = 5;
     let accounts = make_accounts(100);
     let mut env = TestLoopBuilder::new()
         .validators(4, 0)
@@ -826,19 +823,15 @@ fn test_far_horizon_stale_sync_hash_detection() {
         .config_modifier(|config| {
             config.tracked_shards_config = TrackedShardsConfig::AllShards;
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
+            config.state_sync.stale_sync_hash_threshold = stale_sync_hash_threshold;
         })
         .build();
     let new_node_idx = env.add_node("new_node", node_state);
 
     // Drop state part requests so state sync never completes.
-    env.node_datas[new_node_idx].register_override_handler(&mut env.test_loop.data, |request| {
-        match &request {
-            NetworkRequests::StateRequestPart { .. } => {
-                HandlerResult::Handled(NetworkResponses::NoResponse)
-            }
-            _ => HandlerResult::Unhandled(request),
-        }
-    });
+    env.node_network(new_node_idx).drop_messages(NetworkRequestsMatcher::new(|request| {
+        matches!(request, NetworkRequests::StateRequestPart { .. })
+    }));
 
     // Run until new node enters StateSync and record its sync hash.
     let mut node_sync_hash = None;
@@ -865,7 +858,7 @@ fn test_far_horizon_stale_sync_hash_detection() {
 
     // Advance the chain past the detection threshold. The stale sync hash check
     // fires on each run_sync_step when in StateSync, and once the verified height
-    // passes sync_hash_stale_above_height(sync_hash_height, epoch_length) the node
+    // passes sync_hash_stale_above_height the node
     // triggers EpochSyncDataReset.
     env.node_runner(0).run_for_number_of_blocks(epoch_length as usize);
 
@@ -876,7 +869,8 @@ fn test_far_horizon_stale_sync_hash_detection() {
     let sync_hash_height =
         env.node(0).client().chain.get_block_header(&node_sync_hash).unwrap().height();
     let validator_height = env.node(0).head().height;
-    let expected_threshold = sync_hash_stale_above_height(sync_hash_height, epoch_length);
+    let expected_threshold =
+        sync_hash_stale_above_height(sync_hash_height, epoch_length, stale_sync_hash_threshold);
     assert!(
         validator_height > expected_threshold,
         "validator height {validator_height} should exceed threshold {expected_threshold}",
