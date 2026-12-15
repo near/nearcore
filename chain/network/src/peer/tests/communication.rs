@@ -342,8 +342,6 @@ async fn test_handshake_response() {
     }
 }
 
-/// Starts a peer with `decode_memory_limits` and completes a handshake with it over a raw stream
-/// which speaks `encoding`.
 async fn connect_raw_stream(
     encoding: Encoding,
     decode_memory_limits: DecodeMemoryLimits,
@@ -355,8 +353,6 @@ async fn connect_raw_stream(
     (inbound, outbound)
 }
 
-/// Starts a peer with `decode_memory_limits` and opens a raw stream to it which speaks
-/// `encoding`. Returns the handshake that the stream has to send.
 async fn open_raw_stream(
     encoding: Encoding,
     decode_memory_limits: DecodeMemoryLimits,
@@ -392,7 +388,6 @@ async fn open_raw_stream(
     (inbound, outbound, handshake)
 }
 
-/// Waits until the handshake written to `outbound` completes.
 async fn complete_raw_handshake(inbound: &mut PeerHandle, outbound: &mut Stream) {
     // The inbound side responds with a handshake in the negotiated encoding.
     let resp = outbound.read().await.unwrap();
@@ -404,12 +399,10 @@ fn peers_request() -> PeerMessage {
     PeerMessage::PeersRequest(PeersRequest { max_peers: None, max_direct_peers: None })
 }
 
-/// A message of a small kind that is charged much more than the handshake.
 fn big_block_headers_request() -> PeerMessage {
     PeerMessage::BlockHeadersRequest(vec![CryptoHash::default(); 10_000])
 }
 
-/// A message of a medium kind that is charged much more than the handshake.
 fn big_transaction() -> PeerMessage {
     let account_id: AccountId = "test".parse().unwrap();
     let signer = InMemorySigner::test_signer(&account_id);
@@ -423,34 +416,32 @@ fn big_transaction() -> PeerMessage {
     ))
 }
 
-/// Limits under which `msg` is one byte over the limit of small kinds.
-fn limits_below(msg: &PeerMessage) -> DecodeMemoryLimits {
+/// `msg` must be charged more than the handshake, or the handshake is dropped too.
+fn low_limit_just_below(msg: &PeerMessage) -> DecodeMemoryLimits {
     let low_bytes = data::decode_charged_bytes(msg) - 1;
     DecodeMemoryLimits { low_bytes, ..DecodeMemoryLimits::default() }
 }
 
-/// Kinds of the messages dropped for exceeding the decode memory limit before `want` is
-/// processed. Panics if the connection is closed first.
 async fn dropped_before_processed(
     events: &mut broadcast::Receiver<Event>,
     want: &PeerMessage,
 ) -> Vec<PeerMessageKind> {
     let mut dropped = vec![];
-    events
-        .recv_until(|ev| match ev {
-            Event::DecodeMemoryLimitExceeded(kind) => {
-                dropped.push(kind);
-                None
-            }
-            Event::MessageProcessed(_, got) if got == *want => Some(()),
-            Event::ConnectionClosed(ev) => panic!("connection closed: {}", ev.reason),
-            _ => None,
-        })
-        .await;
+    let processed = events.recv_until(|ev| match ev {
+        Event::DecodeMemoryLimitExceeded(kind) => {
+            dropped.push(kind);
+            None
+        }
+        Event::MessageProcessed(_, got) if got == *want => Some(()),
+        Event::ConnectionClosed(ev) => panic!("connection closed: {}", ev.reason),
+        _ => None,
+    });
+    tokio::time::timeout(Duration::from_secs(10), processed)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {want}, drops: {dropped:?}"));
     dropped
 }
 
-/// Panics if a message is processed first or the connection stays open for 10 seconds.
 async fn closing_reason(events: &mut broadcast::Receiver<Event>) -> ClosingReason {
     let closed = events.recv_until(|ev| match ev {
         Event::ConnectionClosed(ev) => Some(ev.reason),
@@ -462,11 +453,12 @@ async fn closing_reason(events: &mut broadcast::Receiver<Event>) -> ClosingReaso
 
 #[tokio::test]
 async fn test_message_over_decode_memory_limit_is_dropped() {
+    let msg = big_block_headers_request();
     let (inbound, mut outbound) =
-        connect_raw_stream(Encoding::Borsh, limits_below(&big_block_headers_request())).await;
+        connect_raw_stream(Encoding::Borsh, low_limit_just_below(&msg)).await;
     let mut events = inbound.events.from_now();
-    outbound.write(&big_block_headers_request()).await;
-    outbound.write(&big_block_headers_request()).await;
+    outbound.write(&msg).await;
+    outbound.write(&msg).await;
     outbound.write(&peers_request()).await;
     assert_eq!(
         dropped_before_processed(&mut events, &peers_request()).await,
@@ -474,35 +466,30 @@ async fn test_message_over_decode_memory_limit_is_dropped() {
     );
 }
 
-/// Before the handshake completes, a message of any kind gets the limit of small kinds.
 #[tokio::test]
 async fn test_message_before_handshake_gets_low_limit() {
+    let tx = big_transaction();
     let (mut inbound, mut outbound, handshake) =
-        open_raw_stream(Encoding::Borsh, limits_below(&big_transaction())).await;
+        open_raw_stream(Encoding::Borsh, low_limit_just_below(&tx)).await;
     let mut events = inbound.events.from_now();
-    outbound.write(&big_transaction()).await;
+    outbound.write(&tx).await;
     outbound.write(&handshake).await;
     complete_raw_handshake(&mut inbound, &mut outbound).await;
-    outbound.write(&big_transaction()).await;
-    outbound.write(&peers_request()).await;
-    assert_eq!(
-        dropped_before_processed(&mut events, &peers_request()).await,
-        [PeerMessageKind::Transaction]
-    );
+    outbound.write(&tx).await;
+    assert_eq!(dropped_before_processed(&mut events, &tx).await, [PeerMessageKind::Transaction]);
 }
 
-/// A message sent right after the handshake can arrive while the peer is registering. It gets the
-/// limit of its kind, because it is decoded once the peer is ready.
 #[tokio::test]
 async fn test_message_during_registration_gets_its_limit() {
+    let tx = big_transaction();
     let (mut inbound, mut outbound, handshake) =
-        open_raw_stream(Encoding::Borsh, limits_below(&big_transaction())).await;
+        open_raw_stream(Encoding::Borsh, low_limit_just_below(&tx)).await;
     let mut events = inbound.events.from_now();
     outbound.write(&handshake).await;
-    outbound.write(&big_transaction()).await;
-    outbound.write(&peers_request()).await;
+    // Send before reading the reply so the transaction can arrive during registration.
+    outbound.write(&tx).await;
     complete_raw_handshake(&mut inbound, &mut outbound).await;
-    assert_eq!(dropped_before_processed(&mut events, &peers_request()).await, []);
+    assert_eq!(dropped_before_processed(&mut events, &tx).await, []);
 }
 
 #[tokio::test]
@@ -515,21 +502,18 @@ async fn test_mismatched_header_kind_closes_connection() {
     assert_eq!(closing_reason(&mut events).await, ClosingReason::StreamError);
 }
 
-/// A body over the limit of its header kind is dropped even if it has a different kind from its
-/// header, and the connection stays open.
 #[tokio::test]
 async fn test_mismatched_over_limit_body_is_dropped() {
+    let msg = big_block_headers_request();
     let (inbound, mut outbound) =
-        connect_raw_stream(Encoding::Borsh, limits_below(&big_block_headers_request())).await;
+        connect_raw_stream(Encoding::Borsh, low_limit_just_below(&msg)).await;
     let mut events = inbound.events.from_now();
     let kind = PeerMessageKind::PeersRequest;
-    outbound.write_frames(data::borsh_frames_with_kind(&big_block_headers_request(), kind)).await;
+    outbound.write_frames(data::borsh_frames_with_kind(&msg, kind)).await;
     outbound.write(&peers_request()).await;
     assert_eq!(dropped_before_processed(&mut events, &peers_request()).await, [kind]);
 }
 
-/// The stream never delivers a borsh message without a header, so the frame is handed to the
-/// actor directly.
 #[tokio::test]
 async fn test_borsh_frame_without_header_closes_connection() {
     let (inbound, _outbound) =
@@ -537,6 +521,7 @@ async fn test_borsh_frame_without_header_closes_connection() {
     let mut events = inbound.events.from_now();
     let mut frames = peers_request().serialize_with_encoding(Encoding::Borsh);
     frames.header = None;
+    // The stream always supplies a header, so inject this frame directly.
     inbound.receive_frames(frames).await;
     assert_eq!(closing_reason(&mut events).await, ClosingReason::StreamError);
 }

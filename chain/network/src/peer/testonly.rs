@@ -55,8 +55,6 @@ impl PeerHandle {
             .unwrap();
     }
 
-    /// Hands `message` to the actor as if its stream had received it, bypassing the checks of
-    /// the stream.
     pub async fn receive_frames(&self, message: PeerMessageFrames) {
         let frame = IncomingFrame { message, recv_permit: RecvMessagePermit::none() };
         self.actor.send_async(frame).await.unwrap();

@@ -481,22 +481,16 @@ and ignores the protobuf copy of the handshake. Both sides use the encoding of
 the handshake for the rest of the connection. The first frame of a connection
 is treated as borsh if it parses as a borsh header, and as a protobuf message
 otherwise; a node which accepts only borsh closes the connection in the latter
-case. We should be careful when making changes to messages. Only messages
-implementing `BorshSerialize`, `BorshDeserialize` can be sent. We also use
-`borsh` for database storage.
+case. Peer messages implement `BorshSerialize`, `BorshDeserialize` and
+`BorshDeserializeBounded`. We also use `borsh` for database storage.
 
-A node decodes the body of a borsh-encoded message with a memory limit. The kind
-in the header picks the limit from `DecodeMemoryLimits`: `low_bytes` for small
-kinds, `medium_bytes` for medium kinds and `high_bytes` for large and huge
-kinds. Until a peer completes the handshake, all its bodies use `low_bytes`,
-since only small kinds are valid before then. The node compares the header kind
-with the body kind only after decoding, so the most one body can be charged is
-`high_bytes`, whatever its kind. A body that decodes within its limit but has a
-different kind from its header closes the connection. A body over its limit is
-dropped and the connection stays open, whatever its kind. Protobuf-encoded
-bodies are not limited, so the limits cover all messages only once the network
-accepts only borsh. Some messages carry encoded payloads in their fields, and
-those payloads are parsed later, outside the limit.
+Before the handshake completes, each borsh body uses `low_bytes`. Afterwards the
+header kind selects the
+[decode limit](../advanced_configuration/networking.md#decode-memory-limits).
+The node checks the kind against the body only after decoding succeeds, so any
+body can cost up to `high_bytes`. A mismatch closes the connection. Exceeding
+the budget drops only that message. Protobuf and payloads decoded later have
+no such budget.
 
 ## 10.3 Messages sent/received through `chain/jsonrpc`
 

@@ -316,11 +316,10 @@ fn trace_context_round_trips_span_context() {
 }
 
 /// Includes messages that reach every hand-written `BorshDeserializeBounded` impl.
-fn make_test_messages(
-    rng: &mut Rng,
-    clock: &time::FakeClock,
-    chain: &data::Chain,
-) -> Vec<PeerMessage> {
+fn make_test_messages() -> Vec<PeerMessage> {
+    let rng = &mut make_rng(89028037453);
+    let clock = time::FakeClock::default();
+    let chain = &data::Chain::make(&clock, rng, 12);
     let a = data::make_secret_key(rng);
     let b = data::make_secret_key(rng);
     let edge = data::make_edge(&a, &b, 1);
@@ -460,21 +459,10 @@ fn make_test_messages(
     ]
 }
 
-fn make_all_test_messages() -> Vec<PeerMessage> {
-    let mut rng = make_rng(89028037453);
-    let mut clock = time::FakeClock::default();
-    let chain = data::Chain::make(&mut clock, &mut rng, 12);
-    make_test_messages(&mut rng, &clock, &chain)
-}
-
 #[test]
 fn serialize_deserialize() -> anyhow::Result<()> {
-    let mut rng = make_rng(89028037453);
-    let mut clock = time::FakeClock::default();
-    let chain = data::Chain::make(&mut clock, &mut rng, 12);
-    let msgs = make_test_messages(&mut rng, &clock, &chain);
+    let msgs = make_test_messages();
 
-    // Check that serialize;deserialize = 1
     for encoding in [Encoding::Proto, Encoding::Borsh] {
         let borsh = encoding == Encoding::Borsh;
         for m in &msgs {
@@ -505,10 +493,7 @@ fn serialize_deserialize() -> anyhow::Result<()> {
 
 #[test]
 fn bounded_decode_matches_plain() {
-    let mut rng = make_rng(89028037453);
-    let mut clock = time::FakeClock::default();
-    let chain = data::Chain::make(&mut clock, &mut rng, 12);
-    let msgs = make_test_messages(&mut rng, &clock, &chain);
+    let msgs = make_test_messages();
     for m in &msgs {
         let bytes = borsh::to_vec(m).unwrap();
         let decoded = assert_bounded_decode_matches_plain::<PeerMessage>(&bytes);
@@ -531,10 +516,9 @@ fn assert_limit_exceeded(
     assert_eq!(exceeded.limit, limit, "{kind:?}");
 }
 
-/// A borsh body decodes with a limit equal to its charge, and fails with any lower limit.
 #[test]
 fn borsh_decode_limit_is_enforced() {
-    for m in &make_all_test_messages() {
+    for m in &make_test_messages() {
         let frames = m.serialize_with_encoding(Encoding::Borsh);
         let used = data::decode_charged_bytes(m);
         let decoded =
@@ -549,8 +533,6 @@ fn borsh_decode_limit_is_enforced() {
     }
 }
 
-/// A body whose declared lengths need more than the limit fails with the limit error, even if
-/// it is cut short.
 #[test]
 fn borsh_decode_limit_counts_declared_lengths() {
     let msg = PeerMessage::BlockHeadersRequest(vec![CryptoHash::default(); 1000]);
@@ -564,8 +546,6 @@ fn borsh_decode_limit_counts_declared_lengths() {
     assert_matches!(result, Err(ParsePeerMessageError::BorshDecode(_)));
 }
 
-/// The root and hash list charges come from type sizes. An ML-DSA transaction must cost exactly
-/// the key and signature lengths more than an ED25519 one.
 #[test]
 fn borsh_decode_charges_match_formula() {
     let root = size_of::<PeerMessage>();
@@ -595,7 +575,6 @@ fn borsh_decode_charges_match_formula() {
     assert_eq!(ml_dsa, ed25519 + ML_DSA_65_PUBLIC_KEY_LENGTH + ML_DSA_65_SIGNATURE_LENGTH);
 }
 
-/// The kind in the header picks the limit, even if the body has a different kind.
 #[test]
 fn borsh_decode_limit_follows_header_kind() {
     let msg = PeerMessage::BlockHeadersRequest(vec![CryptoHash::default(); 10]);
@@ -650,8 +629,8 @@ fn protobuf_decode_is_not_limited() {
 
 #[test]
 fn kind_variant_matches_msg_variant() {
-    for m in &make_all_test_messages() {
-        assert_eq!(m.kind().variant(), m.msg_variant());
+    for m in &make_test_messages() {
+        assert_eq!(m.kind().variant(), m.msg_variant(), "{m}");
     }
 }
 

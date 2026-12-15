@@ -8,7 +8,7 @@ use super::{
     MAX_HUGE_MESSAGE_SIZE, MAX_LARGE_MESSAGE_SIZE, MAX_MEDIUM_MESSAGE_SIZE, MAX_SMALL_MESSAGE_SIZE,
     PeerMessage, T1MessageBody, T2MessageBody, TieredMessageBody,
 };
-use crate::config::DecodeMemoryTier;
+use crate::config::DecodeMemoryLimits;
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_schema_checker_lib::ProtocolSchema;
 
@@ -135,17 +135,17 @@ pub enum T2MessageKind {
     StateRequestAck = 11,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MessageSizeClass {
+enum MessageSizeClass {
     Small,
     Medium,
     Large,
     Huge,
 }
 
-impl MessageSizeClass {
-    pub(crate) fn max_size(self) -> usize {
-        match self {
+impl PeerMessageKind {
+    /// Maximum encoded body size in bytes.
+    pub(crate) fn max_size(&self) -> usize {
+        match self.size_class() {
             MessageSizeClass::Small => MAX_SMALL_MESSAGE_SIZE,
             MessageSizeClass::Medium => MAX_MEDIUM_MESSAGE_SIZE,
             MessageSizeClass::Large => MAX_LARGE_MESSAGE_SIZE,
@@ -153,27 +153,15 @@ impl MessageSizeClass {
         }
     }
 
-    pub(crate) fn decode_memory_tier(self) -> DecodeMemoryTier {
-        match self {
-            MessageSizeClass::Small => DecodeMemoryTier::Low,
-            MessageSizeClass::Medium => DecodeMemoryTier::Medium,
-            MessageSizeClass::Large | MessageSizeClass::Huge => DecodeMemoryTier::High,
+    pub(crate) fn decode_memory_limit(&self, limits: &DecodeMemoryLimits) -> usize {
+        match self.size_class() {
+            MessageSizeClass::Small => limits.low_bytes,
+            MessageSizeClass::Medium => limits.medium_bytes,
+            MessageSizeClass::Large | MessageSizeClass::Huge => limits.high_bytes,
         }
     }
-}
 
-impl PeerMessageKind {
-    /// Maximum allowed size (in bytes) of the encoded form of a message of this kind.
-    pub(crate) fn max_size(&self) -> usize {
-        self.size_class().max_size()
-    }
-
-    pub(crate) fn decode_memory_tier(&self) -> DecodeMemoryTier {
-        self.size_class().decode_memory_tier()
-    }
-
-    /// Name of the message type, the same as `PeerMessage::msg_variant` of a message of this
-    /// kind. A routed kind gives the name of its body.
+    /// Matches `PeerMessage::msg_variant` even when the body cannot be decoded.
     pub(crate) fn variant(&self) -> &'static str {
         match self {
             PeerMessageKind::Routed(TieredMessageKind::T1(kind)) => kind.into(),
@@ -182,7 +170,7 @@ impl PeerMessageKind {
         }
     }
 
-    pub(crate) fn size_class(&self) -> MessageSizeClass {
+    fn size_class(&self) -> MessageSizeClass {
         use T1MessageKind::*;
         use T2MessageKind::*;
         use TieredMessageKind::{T1, T2};
@@ -365,10 +353,8 @@ impl T2MessageBody {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MessageSizeClass, PeerMessageKind, T1MessageKind, T2MessageKind, TieredMessageKind,
-    };
-    use crate::config::DecodeMemoryTier;
+    use super::{PeerMessageKind, T1MessageKind, T2MessageKind, TieredMessageKind};
+    use crate::config::DecodeMemoryLimits;
     use crate::network_protocol::{
         MAX_HUGE_MESSAGE_SIZE, MAX_LARGE_MESSAGE_SIZE, MAX_MEDIUM_MESSAGE_SIZE,
         MAX_SMALL_MESSAGE_SIZE, PeerMessage, T1MessageBody, T2MessageBody,
@@ -376,60 +362,34 @@ mod tests {
     use strum::VariantNames;
 
     #[test]
-    fn size_class_max_size() {
-        assert_eq!(MessageSizeClass::Small.max_size(), MAX_SMALL_MESSAGE_SIZE);
-        assert_eq!(MessageSizeClass::Medium.max_size(), MAX_MEDIUM_MESSAGE_SIZE);
-        assert_eq!(MessageSizeClass::Large.max_size(), MAX_LARGE_MESSAGE_SIZE);
-        assert_eq!(MessageSizeClass::Huge.max_size(), MAX_HUGE_MESSAGE_SIZE);
-    }
+    fn message_size_and_decode_limits() {
+        use PeerMessageKind::{
+            Block, EpochSyncResponse, Routed, Tier2Handshake, VersionedStateResponse,
+        };
+        use TieredMessageKind::{T1, T2};
 
-    #[test]
-    fn size_class_decode_memory_tier() {
-        assert_eq!(MessageSizeClass::Small.decode_memory_tier(), DecodeMemoryTier::Low);
-        assert_eq!(MessageSizeClass::Medium.decode_memory_tier(), DecodeMemoryTier::Medium);
-        assert_eq!(MessageSizeClass::Large.decode_memory_tier(), DecodeMemoryTier::High);
-        assert_eq!(MessageSizeClass::Huge.decode_memory_tier(), DecodeMemoryTier::High);
-    }
-
-    #[test]
-    fn kind_size_class_and_decode_memory_tier() {
-        use MessageSizeClass::{Huge, Large, Medium, Small};
-        let cases = [
-            (PeerMessageKind::Routed(TieredMessageKind::T2(T2MessageKind::Ping)), Small),
-            (PeerMessageKind::Tier2Handshake, Small),
-            (PeerMessageKind::Routed(TieredMessageKind::T1(T1MessageKind::BlockApproval)), Small),
-            (PeerMessageKind::Block, Medium),
-            (
-                PeerMessageKind::Routed(TieredMessageKind::T1(
-                    T1MessageKind::VersionedPartialEncodedChunk,
-                )),
-                Medium,
-            ),
-            (PeerMessageKind::Routed(TieredMessageKind::T2(T2MessageKind::ForwardTx)), Medium),
-            (PeerMessageKind::VersionedStateResponse, Large),
-            (
-                PeerMessageKind::Routed(TieredMessageKind::T1(
-                    T1MessageKind::PartialEncodedStateWitness,
-                )),
-                Large,
-            ),
-            (
-                PeerMessageKind::Routed(TieredMessageKind::T2(
-                    T2MessageKind::PartialEncodedContractDeploys,
-                )),
-                Large,
-            ),
-            (PeerMessageKind::EpochSyncResponse, Huge),
-        ];
-        for (kind, class) in cases {
-            assert_eq!(kind.size_class(), class, "{kind:?}");
-            assert_eq!(kind.max_size(), class.max_size(), "{kind:?}");
-            assert_eq!(kind.decode_memory_tier(), class.decode_memory_tier(), "{kind:?}");
+        let limits = DecodeMemoryLimits { low_bytes: 1, medium_bytes: 2, high_bytes: 3 };
+        let small = (MAX_SMALL_MESSAGE_SIZE, limits.low_bytes);
+        let medium = (MAX_MEDIUM_MESSAGE_SIZE, limits.medium_bytes);
+        let large = (MAX_LARGE_MESSAGE_SIZE, limits.high_bytes);
+        let huge = (MAX_HUGE_MESSAGE_SIZE, limits.high_bytes);
+        for (kind, (encoded, decoded)) in [
+            (Tier2Handshake, small),
+            (Routed(T1(T1MessageKind::BlockApproval)), small),
+            (Routed(T2(T2MessageKind::Ping)), small),
+            (Block, medium),
+            (Routed(T1(T1MessageKind::VersionedPartialEncodedChunk)), medium),
+            (Routed(T2(T2MessageKind::ForwardTx)), medium),
+            (VersionedStateResponse, large),
+            (Routed(T1(T1MessageKind::PartialEncodedStateWitness)), large),
+            (Routed(T2(T2MessageKind::PartialEncodedContractDeploys)), large),
+            (EpochSyncResponse, huge),
+        ] {
+            assert_eq!(kind.max_size(), encoded, "{kind:?}");
+            assert_eq!(kind.decode_memory_limit(&limits), decoded, "{kind:?}");
         }
     }
 
-    /// A body over its decode memory limit is labelled by its header kind, a decoded one by
-    /// `msg_variant`, so the names must match.
     #[test]
     fn kind_variant_names_match_message_variant_names() {
         assert_eq!(PeerMessageKind::VARIANTS, PeerMessage::VARIANTS);

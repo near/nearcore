@@ -809,12 +809,7 @@ impl PeerMessage {
         }
     }
 
-    /// The body of a borsh-encoded message is decoded with the memory limit of the kind in its
-    /// header. The caller compares that kind with the body only after decoding, so any body can
-    /// be charged up to `limits.high_bytes`. A body over the limit of its header kind fails with
-    /// `DecodeMemoryLimitExceeded`, even if it has a different kind from its header. It is dropped
-    /// like any other body over its limit, and the connection stays open. Protobuf-encoded
-    /// messages are not limited.
+    /// The header kind selects the borsh budget. The caller must check it against the decoded body.
     pub(crate) fn deserialize_frames(
         frames: &PeerMessageFrames,
         limits: &DecodeMemoryLimits,
@@ -840,7 +835,7 @@ impl PeerMessage {
                     span.clone().or_current().add_link(span_context.span_context());
                 }
                 let kind = header.kind();
-                let mut budget = Budget::from_bytes(limits.limit_bytes(kind.decode_memory_tier()));
+                let mut budget = Budget::from_bytes(kind.decode_memory_limit(limits));
                 let msg = PeerMessage::try_from_slice_bounded(&frames.body, &mut budget).map_err(
                     |err| match LimitExceeded::from_io_error(&err) {
                         Some(exceeded) => ParsePeerMessageError::DecodeMemoryLimitExceeded {

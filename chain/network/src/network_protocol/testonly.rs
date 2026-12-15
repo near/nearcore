@@ -388,7 +388,6 @@ pub fn uniform_decode_memory(limit: usize) -> DecodeMemoryLimits {
     DecodeMemoryLimits { low_bytes: limit, medium_bytes: limit, high_bytes: limit }
 }
 
-/// Bytes charged by the bounded decode of the borsh encoding of `msg`.
 pub fn decode_charged_bytes(msg: &PeerMessage) -> usize {
     let frames = msg.serialize_with_encoding(Encoding::Borsh);
     let decoded =
@@ -396,7 +395,6 @@ pub fn decode_charged_bytes(msg: &PeerMessage) -> usize {
     decoded.charged_bytes.unwrap()
 }
 
-/// Borsh frames of `msg` with a header of `kind`, which may differ from the kind of `msg`.
 pub fn borsh_frames_with_kind(msg: &PeerMessage, kind: PeerMessageKind) -> PeerMessageFrames {
     PeerMessageFrames {
         encoding: Encoding::Borsh,

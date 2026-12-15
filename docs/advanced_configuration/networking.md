@@ -60,24 +60,16 @@ validator, you can enable TIER1 connections by setting the following fields in t
 
 ### Decode memory limits
 
-A node decodes the body of each borsh-encoded message with a memory limit. The
-kind of the message, sent in a header before the body, picks one of three
-limits:
+Set `network.decode_memory_limits` in `config.json` to limit the bytes charged
+for each borsh message body. Omitted fields use these defaults.
 
-* `low_bytes` (4 MiB by default) for small kinds, such as handshakes, pings,
-  block approvals, chunk endorsements and requests for blocks, headers or state.
-* `medium_bytes` (256 MiB by default) for medium kinds, such as blocks, block
-  headers, transactions, chunk parts and routing table updates.
-* `high_bytes` (1 GiB by default) for large and huge kinds, such as state
-  responses, state witnesses, contract code responses and epoch sync responses.
+| Field | Default | Message kinds |
+| --- | --- | --- |
+| `low_bytes` | 4 MiB | Small, including handshakes and pings |
+| `medium_bytes` | 256 MiB | Medium, including blocks and transactions |
+| `high_bytes` | 1 GiB | Large and huge, including state witnesses, state responses and epoch sync responses |
 
-Until a peer completes the handshake, all its messages use `low_bytes`, since
-only small kinds are valid before then.
-
-Set them in the "network" section of "config.json". A limit that is not set
-uses its default, and the defaults are not written to the file:
-
-```
+```json
 {
   "network": {
     "decode_memory_limits": {
@@ -89,29 +81,20 @@ uses its default, and the defaults are not written to the file:
 }
 ```
 
-The node fails to start if the limits are not in order,
-`low_bytes <= medium_bytes <= high_bytes`, or if `low_bytes` is less than the
-in-memory size of the `PeerMessage` type. The error for a too small `low_bytes`
-prints that size. Below that size, every message of a small kind would be over
-its limit. A `low_bytes` just above it can still reject handshakes, and then the
-node can't connect to peers.
+Startup requires `low_bytes <= medium_bytes <= high_bytes` and enough
+`low_bytes` for the in-memory size of `PeerMessage`. Handshakes need extra
+space for fields such as the chain ID. Setting `low_bytes` to the minimum
+can prevent connections.
 
-The decoder charges the size of the decoded message and of the allocations it
-keeps. Temporary allocations made while decoding are not charged, so peak memory
-can be higher than the charges.
+Before the handshake completes, all borsh messages use `low_bytes`. After
+that, the header selects the limit. The header is checked against the body
+only after decoding, so a message can be charged up to `high_bytes` whatever
+its kind. Each decode charges the decoded value and its retained allocations.
+Concurrent decodes and temporary allocations can raise peak memory above a
+single limit. Protobuf is unaffected.
 
-Each limit applies to one decode. Messages from different peers can be decoded at
-the same time, and each decode has its own limit. The kind in the header is
-compared with the decoded body only after decoding, so any message from a peer
-that completed the handshake can be charged up to `high_bytes`.
-
-A message over its limit is dropped, and the connection stays open. Dropped
-messages are counted in `near_dropped_message_by_type_and_reason_count` with the
-reason `DecodeMemoryLimitExceeded`. A body whose declared lengths need more than
-the limit is counted too, even if the body is cut short. The histogram
-`near_peer_message_decode_charged_bytes` shows the bytes charged for each
-decoded borsh-encoded message, by message type, which helps to pick the limits.
-Messages over their limit are not in the histogram.
-
-Only borsh-encoded messages are limited. Messages on connections that use
-protobuf are decoded without a limit.
+The node drops over-budget messages and keeps the connection open.
+`near_dropped_message_by_type_and_reason_count` reports these drops by header
+kind with reason `DecodeMemoryLimitExceeded`, even for a truncated body whose
+declared lengths exceed the budget. Use `near_peer_message_decode_charged_bytes`
+to see charges for successfully decoded messages.

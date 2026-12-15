@@ -244,16 +244,7 @@ impl Default for NetworkTransitionConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecodeMemoryTier {
-    Low,
-    Medium,
-    High,
-}
-
-/// Per-decode limits on what bounded borsh charges: the decoded value's size and its allocations.
-/// `low`, `medium` and `high` apply to small, medium, and large or huge message kinds.
-/// Only borsh-encoded message bodies are limited.
+/// Maximum charge for one borsh message body, including the decoded value and its allocations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeMemoryLimits {
     pub low_bytes: usize,
@@ -280,14 +271,6 @@ impl DecodeMemoryLimits {
             low_bytes: low_bytes.unwrap_or(default.low_bytes),
             medium_bytes: medium_bytes.unwrap_or(default.medium_bytes),
             high_bytes: high_bytes.unwrap_or(default.high_bytes),
-        }
-    }
-
-    pub fn limit_bytes(&self, tier: DecodeMemoryTier) -> usize {
-        match tier {
-            DecodeMemoryTier::Low => self.low_bytes,
-            DecodeMemoryTier::Medium => self.medium_bytes,
-            DecodeMemoryTier::High => self.high_bytes,
         }
     }
 
@@ -873,9 +856,7 @@ impl std::ops::Deref for VerifiedConfig {
 mod test {
     use super::UPDATE_INTERVAL_LAST_TIME_RECEIVED_MESSAGE;
     use crate::config;
-    use crate::config::{
-        ConnectionEncoding, DecodeMemoryLimits, DecodeMemoryTier, SignedStructFormat,
-    };
+    use crate::config::{ConnectionEncoding, DecodeMemoryLimits, SignedStructFormat};
     use crate::config_json;
     use crate::config_json::{DecodeMemoryLimitsConfig, NetworkConfigOverrides};
     use crate::network_protocol;
@@ -1209,14 +1190,6 @@ mod test {
     }
 
     #[test]
-    fn decode_memory_limits_limit_bytes() {
-        let limits = decode_memory_limits(1, 2, 3);
-        assert_eq!(limits.limit_bytes(DecodeMemoryTier::Low), 1);
-        assert_eq!(limits.limit_bytes(DecodeMemoryTier::Medium), 2);
-        assert_eq!(limits.limit_bytes(DecodeMemoryTier::High), 3);
-    }
-
-    #[test]
     fn decode_memory_limits_low_only() {
         assert_eq!(decode_memory_limits(1, 2, 3).low_only(), decode_memory_limits(1, 1, 1));
     }
@@ -1232,7 +1205,6 @@ mod test {
         );
     }
 
-    /// The smallest valid `low_bytes`, because every bounded decode charges the decoded value.
     const FLOOR: usize = size_of::<PeerMessage>();
 
     fn below_floor_error() -> String {

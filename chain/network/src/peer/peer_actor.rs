@@ -1949,7 +1949,6 @@ mod tests {
         assert_eq!(decoded.msg, msg);
         check_header_matches_body(&decoded.header.unwrap(), &decoded.msg).unwrap();
 
-        // A header and body of different kinds decode fine, but the check rejects them.
         let mismatched_frames = borsh_frames_with_kind(&msg, PeerMessageKind::Disconnect);
         let decoded = PeerMessage::deserialize_frames(&mismatched_frames, &limits).unwrap();
         assert_eq!(decoded.msg, msg);
