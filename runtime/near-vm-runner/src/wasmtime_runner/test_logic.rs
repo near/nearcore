@@ -1,17 +1,21 @@
-use super::Ctx;
-use super::logic;
+use super::implementation::{Ctx, Export};
+use super::wasmtime;
 use crate::logic::errors::VMLogicError;
 use crate::logic::gas_counter::GasCounter;
+use crate::logic::host as logic;
 use crate::logic::mocks::mock_external::MockedExternal;
 use crate::logic::vmstate::Registers;
 use crate::logic::{Config, ExecutionResultState, HostCtx, MemSlice, VMContext, VMOutcome};
 use near_parameters::RuntimeFeesConfig;
 use std::marker::PhantomData;
 use std::sync::{Arc, LazyLock};
-use wasmtime::{Engine, Memory, Module, Store};
+use wasmtime::{Config as EngineConfig, Engine, Memory, Module, Store};
 
 static CACHED_ENGINE_MODULE: LazyLock<(Engine, Module)> = LazyLock::new(|| {
-    let engine = Engine::default();
+    let mut config = EngineConfig::default();
+    // Wasmtime requires a consistent trap handler per process.
+    config.macos_use_mach_ports(false);
+    let engine = Engine::new(&config).unwrap();
     let wasm = wat::parse_str("(module (memory (export \"memory\") 1))").unwrap();
     let module = Module::new(&engine, &wasm).unwrap();
     (engine, module)
@@ -69,7 +73,7 @@ impl WasmtimeTestLogic<'_> {
         store.limiter(|ctx| &mut ctx.limits);
 
         let memory = Memory::new(&mut store, wasmtime::MemoryType::new(1, Some(1))).unwrap();
-        store.data_mut().memory = super::Export::Resolved(memory);
+        store.data_mut().memory = Export::Resolved(memory);
 
         WasmtimeTestLogic { store, memory, mem_write_offset: 0, _lifetime: PhantomData }
     }

@@ -265,6 +265,8 @@ pub enum Parameter {
     // Contract runtime features
     FixContractLoadingCost,
     FixContractLoadingError,
+    #[strum(serialize = "wasmtime_48_0_11")]
+    Wasmtime48_0_11,
     VmKind,
     // TODO(universal-accounts): delete this once MIN_SUPPORTED_PROTOCOL_VERSION is
     // past protocol version 88, where the feature is enabled.
