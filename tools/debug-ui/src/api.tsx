@@ -612,6 +612,23 @@ export function fetchClientConfig(addr: string): Promise<ClientConfig> {
     return fetchJson(`http://${addr}/debug/client_config`);
 }
 
+export interface SplitStorageInfoView {
+    head_height: number | null;
+    final_head_height: number | null;
+    cold_head_height: number | null;
+    hot_db_kind: string | null;
+}
+
+export interface SplitStoreStatusResponse {
+    status_response: {
+        SplitStoreStatus: SplitStorageInfoView;
+    };
+}
+
+export function fetchSplitStoreInfo(addr: string): Promise<SplitStoreStatusResponse> {
+    return fetchJson(`http://${addr}/debug/api/split_store_info`);
+}
+
 export type ApiEntityDataEntryValue = string | ApiEntityData;
 export type ApiEntityData = { entries: ApiEntityDataEntry[] };
 export type ApiEntityDataEntry = { name: string; value: ApiEntityDataEntryValue };

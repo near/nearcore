@@ -9,6 +9,7 @@ import { HeaderBar } from './HeaderBar';
 import { LatestBlocksView } from './LatestBlocksView';
 import { NetworkInfoView } from './NetworkInfoView';
 import { EntityDebugView } from './entity_debug/EntityDebugView';
+import { SplitStoreView } from './SplitStoreView';
 import { SyncInfoView } from './SyncInfoView';
 import { ValidatorInfoView } from './ValidatorInfoView';
 
@@ -45,6 +46,9 @@ export const App = () => {
                 <NavLink to="../client_config" className={navLinkClassName}>
                     Client Config
                 </NavLink>
+                <NavLink to="../split_store" className={navLinkClassName}>
+                    Split Store
+                </NavLink>
                 <NavLink to="../cluster" className={navLinkClassName}>
                     Cluster View
                 </NavLink>
@@ -72,6 +76,7 @@ export const App = () => {
                 <Route path="sync_info" element={<SyncInfoView addr={addr}></SyncInfoView>} />
                 <Route path="validator_info" element={<ValidatorInfoView addr={addr} />} />
                 <Route path="client_config" element={<ClientConfigView addr={addr} />} />
+                <Route path="split_store" element={<SplitStoreView addr={addr} />} />
                 <Route path="cluster" element={<ClusterView initialAddr={addr} />} />
                 <Route path="entity_debug" element={<EntityDebugView addr={addr} />} />
                 <Route path="actors" element={<ActorsView addr={addr} />} />
