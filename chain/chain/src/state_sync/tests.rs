@@ -1,6 +1,6 @@
 use super::{derive_epoch_sync_hash, update_sync_hashes};
 use crate::test_utils::{get_chain_with_genesis, setup};
-use crate::{Chain, ChainStore, ChainStoreAccess};
+use crate::{Chain, ChainStore};
 use near_async::time::{Clock, FakeClock};
 use near_chain_configs::test_genesis::TestGenesisBuilder;
 use near_epoch_manager::EpochManagerAdapter;
