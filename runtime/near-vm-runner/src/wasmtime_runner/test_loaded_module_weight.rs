@@ -7,7 +7,7 @@ use super::load::{SectionLens, loaded_module_weight};
 use crate::prepare::prepare_contract;
 use crate::test_allocator::live_bytes;
 use near_parameters::RuntimeConfigStore;
-use near_parameters::vm::{LimitConfig, VMKind};
+use near_parameters::vm::{Config, LimitConfig, VMKind};
 use near_primitives_core::version::PROTOCOL_VERSION;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -208,9 +208,7 @@ impl Shape {
     }
 }
 
-#[test]
-fn loaded_module_weight_covers_the_retained_heap() {
-    let config = Arc::clone(&RuntimeConfigStore::new().get_config(PROTOCOL_VERSION).wasm_config);
+pub(crate) fn check_loaded_module_weight(config: Arc<Config>) {
     let vm = WasmtimeVM::new(Arc::clone(&config));
     let compile = |wasm: &[u8]| {
         let prepared = prepare_contract(wasm, &config, VMKind::Wasmtime).unwrap();
