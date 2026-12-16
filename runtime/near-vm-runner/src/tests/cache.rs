@@ -356,6 +356,7 @@ fn test_wasmtime_48_sparse_contract_stability() {
     );
 }
 
+#[cfg(feature = "wasmtime_vm")]
 macro_rules! impl_cached_artifact_unwrap {
     ($cached_artifact:path) => {
         impl $cached_artifact {
