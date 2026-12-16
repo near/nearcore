@@ -1,11 +1,12 @@
 use super::item::{CodedItem, CodedTracker, CommitmentState, PartInsertResult};
 use super::request::Requester;
+use super::serve_budget::BudgetConfig;
 use super::*;
 use crate::spice::chunk_executor_actor::{save_receipt_proof, save_witness_and_contract_accesses};
 use crate::spice::data_distributor_wire::{Authenticated, Rejected, WireError, WireVerifier};
 use crate::spice::tests::coded_wire_id;
 use assert_matches::assert_matches;
-use near_async::time::Clock;
+use near_async::time::{Clock, FakeClock, Instant};
 use near_chain::test_utils::{get_chain_with_genesis, process_block_sync};
 use near_chain::{BlockProcessingArtifact, Chain, Provenance};
 use near_chain_configs::test_genesis::{TestGenesisBuilder, ValidatorsSpec};
@@ -44,6 +45,7 @@ mod manager;
 mod orphans;
 mod request;
 mod serve;
+mod serve_budget;
 mod serve_cap;
 mod serve_code;
 
@@ -410,12 +412,32 @@ fn set_final_execution_head(store: &Store, block: &Block) {
 }
 
 /// A server on `chain`.
+/// The instant serving tests run at, where the background budget's refill does not matter.
+fn test_now() -> Instant {
+    FakeClock::default().now()
+}
+
 fn test_server(chain: &Chain) -> SpiceDataServer {
+    test_server_with(chain, ServeConfig::default())
+}
+
+fn test_server_with(chain: &Chain, config: ServeConfig) -> SpiceDataServer {
     SpiceDataServer::new(
         chain.chain_store.store().chain_store(),
         chain.epoch_manager.clone(),
         ServePolicies::new(chain.chain_store.store().chain_store(), chain.epoch_manager.clone()),
+        config,
     )
+}
+
+/// A server whose background budgets each hold `burst_bytes` and refill at `bytes_per_second`.
+fn server_with_background_budget(
+    chain: &Chain,
+    bytes_per_second: u64,
+    burst_bytes: u64,
+) -> SpiceDataServer {
+    let budget = BudgetConfig { bytes_per_second, burst_bytes };
+    test_server_with(chain, ServeConfig { unverified: budget.clone(), demoted: budget })
 }
 
 /// The item of a request for `ordinals` of `id`.

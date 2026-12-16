@@ -1,3 +1,4 @@
+use crate::metrics;
 use crate::spice::chunk_executor_actor::get_contract_accesses;
 use bytesize::ByteSize;
 use near_chain::Error;
@@ -86,7 +87,8 @@ impl ContractCodeServePolicy {
         match storage.retrieve_raw_bytes(&code_hash.0) {
             Ok(bytes) => Ok(Some(Box::from(&*bytes))),
             Err(MissingTrieValue(err)) => {
-                tracing::warn!(target: "spice_data_distribution", ?err, ?chunk, ?code_hash, "accessed contract code is missing from the trie");
+                tracing::debug!(target: "spice_data_distribution", ?err, ?chunk, ?code_hash, "accessed contract code is missing from the trie");
+                metrics::SPICE_DATA_SERVE_CODE_MISSING_FROM_TRIE.inc();
                 Ok(None)
             }
             Err(err) => Err(err.into()),

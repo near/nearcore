@@ -14,6 +14,7 @@ mod pull;
 mod received;
 mod request;
 mod serve;
+mod serve_budget;
 mod serve_cap;
 
 use crate::spice::data_distributor_wire::Authenticated;
@@ -54,7 +55,10 @@ pub(crate) use pull::{Config as PullConfig, PullRequest};
 pub(crate) use received::{ContractAccesses, ReceivedData};
 pub use request::RequesterFault;
 pub(crate) use request::{NonEmptyOrdinals, RequestedItem, Requester};
-pub(crate) use serve::{Push, PushError, ServeError, ServeOutcome, SpiceDataServer};
+pub(crate) use serve::{
+    Push, PushError, ServeError, ServeOutcome, ServedCodedItem, ServedData, SpiceDataServer,
+};
+pub(crate) use serve_budget::Config as ServeConfig;
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;

@@ -1,7 +1,8 @@
-use crate::spice::chunk_executor_actor::get_witness;
+use crate::spice::chunk_executor_actor::{get_contract_accesses, get_witness};
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{AccountId, SpiceChunkId};
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
@@ -42,5 +43,14 @@ impl WitnessServePolicy {
         chunk_id: &SpiceChunkId,
     ) -> Option<SpiceChunkStateWitness> {
         get_witness(self.chain_store.store_ref(), &chunk_id.block_hash, chunk_id.shard_id)
+    }
+
+    /// The contract code the chunk accessed, if this node has it in the store. Stored and
+    /// collected together with the witness.
+    pub(in crate::spice::data_manager::policy) fn stored_accesses(
+        &self,
+        chunk_id: &SpiceChunkId,
+    ) -> Option<HashSet<CodeHash>> {
+        get_contract_accesses(self.chain_store.store_ref(), &chunk_id.block_hash, chunk_id.shard_id)
     }
 }
