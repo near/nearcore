@@ -39,7 +39,6 @@ fn test_config_duration_all_std() {
         max_gas_burnt_view: Some(Default::default()),
         produce_chunk_add_transactions_time_limit: Some(Default::default()),
         rpc: Some(RpcConfig {
-            experimental_debug_pages_src_path: Some(Default::default()),
             prometheus_addr: Some(Default::default()),
             ..Default::default()
         }),
