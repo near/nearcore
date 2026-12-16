@@ -15604,20 +15604,41 @@ public key: ed25519:93zQfXQsfWEkDG2n5qKfbTQUxLZdMrvGpBtwpezWpWTJ
 <p>This chapter holds various assorted bits of docs. If you want to document
 something, but don't know where to put it, put it here!</p>
 <h2 id="crate-versioning-and-publishing"><a class="header" href="#crate-versioning-and-publishing">Crate Versioning and Publishing</a></h2>
-<p>While all the crates in the workspace are directly unversioned (<code>v0.0.0</code>), they
-all share a unified variable version in the <a href="misc/../../Cargo.toml">workspace manifest</a>.
-This keeps versions consistent across the workspace and informs their versions
-at the moment of publishing.</p>
-<p>We also have CI infrastructure set up to automate the publishing process to
-crates.io. So, on every merge to master, if there's a version change, it is
-automatically applied to all the crates in the workspace and it attempts to
-publish the new versions of all non-private crates. All crates that should be
-exempt from this process should be marked <code>private</code>. That is, they should have
-the <code>publish = false</code> specification in their package manifest.</p>
-<p>This process is managed by
-<a href="https://github.com/pksunkara/cargo-workspaces">cargo-workspaces</a>, with a
-<a href="https://github.com/pksunkara/cargo-workspaces/compare/master...miraclx:grouping-and-exclusion#files_bucket">bit of magic</a>
-sprinkled on top.</p>
+<p>Public crates in the workspace share a single version set in
+<code>[workspace.package].version</code> in the <a href="misc/../../Cargo.toml">workspace manifest</a>,
+inherited by each crate via <code>version.workspace = true</code>. The <code>neard</code> binary
+has its own, independent version in <code>neard/Cargo.toml</code> since its release
+cadence differs from the public crates. On <code>master</code> both are set to <code>0.0.0</code>
+as a placeholder; a published release will refuse to run (see below) until
+release prep bumps them.</p>
+<p>Internal path-based entries in <code>[workspace.dependencies]</code> that reference
+publishable crates (and any direct path dep on a publishable crate in a
+member manifest, such as <code>near-store</code> in <code>runtime/runtime/Cargo.toml</code>)
+carry an explicit <code>version = &quot;0.0.0&quot;</code>. Native <code>cargo publish --workspace</code>
+requires each published dependency to declare a version, and it must match
+<code>[workspace.package].version</code>. Entries pointing at <code>publish = false</code> crates
+stay version-less so that any <code>[dev-dependencies]</code> inheriting them via
+<code>.workspace = true</code> are dropped from the published manifest.</p>
+<h3 id="release-prep-version-bump"><a class="header" href="#release-prep-version-bump">Release prep version bump</a></h3>
+<p>Use <a href="https://github.com/killercup/cargo-edit"><code>cargo set-version</code></a> from
+<code>cargo-edit</code> to bump the shared crates version in a single command -- it
+updates <code>[workspace.package].version</code> and every matching <code>version = &quot;...&quot;</code>
+field in <code>[workspace.dependencies]</code> and in member path deps (such as the
+direct <code>near-store</code> entry in <code>runtime/runtime/Cargo.toml</code>) together:</p>
+<pre><code>cargo install cargo-edit  # one-time
+cargo set-version --workspace --exclude neard &lt;CRATES_VERSION&gt;
+</code></pre>
+<p>Then bump <code>version</code> in <code>neard/Cargo.toml</code> by hand to the neard binary
+version, which is independent of the crates version. <code>cargo publish</code>
+requires the version fields to match, which <code>cargo set-version</code> enforces
+for the shared crates but not for <code>neard</code>.</p>
+<h3 id="publish-workflow"><a class="header" href="#publish-workflow">Publish workflow</a></h3>
+<p><a href="misc/../../.github/workflows/near_crates_publish.yml"><code>.github/workflows/near_crates_publish.yml</code></a>
+runs on <code>release: published</code> and on manual <code>workflow_dispatch</code>. It reads
+the shared version from <code>near-primitives</code>, refuses to proceed if that
+version is still <code>0.0.0</code> or already on crates.io, then runs
+<code>cargo publish --workspace</code>. <code>publish = false</code> crates (e.g. <code>neard</code>) are
+skipped automatically.</p>
 <h2 id="issue-labels"><a class="header" href="#issue-labels">Issue Labels</a></h2>
 <p>Issue labels are of the following format <code>&lt;type&gt;-&lt;content&gt;</code> where <code>&lt;type&gt;</code> is a
 capital letter indicating the type of the label and <code>&lt;content&gt;</code> is a hyphened
