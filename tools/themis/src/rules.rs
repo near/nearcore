@@ -133,7 +133,10 @@ pub fn is_unversioned(workspace: &Workspace) -> anyhow::Result<()> {
     if !outliers.is_empty() {
         bail!(ComplianceError {
             msg: "These packages should inherit their version from the workspace".to_string(),
-            expected: Some(Expected { value: "version.workspace = true".to_string(), reason: None }),
+            expected: Some(Expected {
+                value: "version.workspace = true".to_string(),
+                reason: None
+            }),
             outliers,
         });
     }
