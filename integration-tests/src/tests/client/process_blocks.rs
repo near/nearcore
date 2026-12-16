@@ -1072,9 +1072,8 @@ fn test_gc_execution_outcome() {
     assert!(env.get_final_transaction_result(&tx_hash).is_err());
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_process_block_after_state_sync() {
     let epoch_length = 1024;
     // test with shard_version > 0
@@ -1223,8 +1222,6 @@ fn test_tx_forwarding_no_double_forwarding() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_tx_forward_around_epoch_boundary() {
     let epoch_length = 4;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
@@ -1333,9 +1330,8 @@ fn test_reject_block_headers_during_epoch_sync() {
     );
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_gc_tail_update() {
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     let epoch_length = 5;
@@ -1645,6 +1641,9 @@ fn test_block_height_processed_orphan() {
     assert!(env.clients[0].chain.mut_chain_store().is_height_processed(block_height));
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps these fields in the certified execution result. A spice version should tamper them in one node's execution result and check that the result is not certified."
+)]
 #[test]
 #[cfg(feature = "test_features")]
 fn test_validate_chunk_extra() {
@@ -1654,13 +1653,7 @@ fn test_validate_chunk_extra() {
     use near_primitives::stateless_validation::chunk_endorsement::ChunkEndorsement;
     use near_primitives::stateless_validation::chunk_endorsements_bitmap::ChunkEndorsementsBitmap;
     use near_primitives::transaction::DeployContractAction;
-    use near_primitives::version::ProtocolFeature;
 
-    // With spice there is no need to test validate_chunk_with_chunk_extra since chunks no longer
-    // contain data from chunk extra.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        return;
-    }
     let epoch_length = 5;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     genesis.config.epoch_length = epoch_length;
@@ -1812,9 +1805,8 @@ fn test_validate_chunk_extra() {
     );
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_catchup_gas_price_change() {
     init_test_logger();
     let epoch_length = 8;
@@ -2498,9 +2490,8 @@ fn test_query_final_state() {
 
 // Check that if the same receipt is executed twice in forked chain, both outcomes are recorded
 // but child receipt ids are different.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_fork_receipt_ids() {
     let (mut env, tx_hash) = prepare_env_with_transaction();
 
@@ -2546,9 +2537,8 @@ fn test_fork_receipt_ids() {
 // Check that in if receipt is executed twice in different forks, two execution
 // outcomes are recorded, canonical chain outcome is correct and GC cleanups
 // all outcomes.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_fork_execution_outcome() {
     init_test_logger();
 
@@ -2639,7 +2629,6 @@ fn prepare_env_with_transaction() -> (TestEnv, CryptoHash) {
 /// carries in its chunk. The old-branch transaction must still be in the
 /// pool once the reorg completes.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_reorg_reintroduces_old_branch_tx_when_pool_is_full() {
     init_test_logger();
 
@@ -2787,7 +2776,6 @@ fn pool_tx_hashes(env: &TestEnv, shard_uid: ShardUId) -> HashSet<CryptoHash> {
 /// A tx that appears in chunks of both branches must not be reintroduced into
 /// the pool during reorg — it's already in the canonical chain.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_reorg_skips_overlap_txs_during_reintroduction() {
     init_test_logger();
 
@@ -3187,9 +3175,8 @@ mod contract_precompilation_tests {
             .unwrap();
     }
 
+    #[ignore_spice("TODO(spice-test)")]
     #[test]
-    // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-    #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     fn slow_test_sync_and_call_cached_contract() {
         init_integration_logger();
         let num_clients = 2;
@@ -3284,9 +3271,8 @@ mod contract_precompilation_tests {
             .unwrap();
     }
 
+    #[ignore_spice("TODO(spice-test)")]
     #[test]
-    // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-    #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     fn slow_test_two_deployments() {
         init_integration_logger();
         let num_clients = 2;
@@ -3361,9 +3347,8 @@ mod contract_precompilation_tests {
         assert!(near_vm_runner::contract_cached(config, &caches[1], test_contract_hash).unwrap());
     }
 
+    #[ignore_spice("TODO(spice-test)")]
     #[test]
-    // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-    #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     fn slow_test_sync_after_delete_account() {
         init_test_logger();
         let num_clients = 3;

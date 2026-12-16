@@ -95,8 +95,7 @@ fn endorsements_and_execution_result(
     statements
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_fallback_eligible_false_when_parent_not_certified() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -111,8 +110,7 @@ fn test_fallback_eligible_false_when_parent_not_certified() {
     assert!(!eligible);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_fallback_eligible_respects_delay_after_parent_certified() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -135,8 +133,7 @@ fn test_fallback_eligible_respects_delay_after_parent_certified() {
     assert!(eligible_at(cert_height + delay + 50));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_fallback_eligible_false_when_height_below_delay() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -204,8 +201,7 @@ fn find_non_designated(
     panic!("no non-designated validator found; increase validator count");
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_admits_non_designated_endorsement_only_when_eligible() {
     let validators = many_validators();
     let (mut chain, core_reader) = setup_with_validators(&validators);
@@ -276,8 +272,7 @@ pub(super) fn split_designated(
     (designated, non_designated)
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_all_stake_certification_when_designated_insufficient() {
     let validators = many_validators();
     let (mut chain, core_reader) = setup_with_validators(&validators);
@@ -342,8 +337,7 @@ fn test_validate_all_stake_certification_when_designated_insufficient() {
 // The designated endorsements on chain hold less than 2/3 of the designated stake but more than
 // 1/3 of all stake. Once the chunk is fallback-eligible, they certify it with no new endorsement:
 // the producer adds the execution result alone, and validation accepts it.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_execution_result_certified_by_on_chain_endorsements_once_eligible() {
     let validators = many_validators();
     let (mut chain, core_reader) = setup_with_validators(&validators);
@@ -425,8 +419,7 @@ fn test_execution_result_certified_by_on_chain_endorsements_once_eligible() {
     core_reader.validate_core_statements_in_block(&skipped_height_block).unwrap();
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_producer_counts_endorsements_of_different_results_separately() {
     let validators = many_validators();
     let (mut chain, core_reader) = setup_with_validators(&validators);
@@ -486,8 +479,7 @@ fn test_producer_counts_endorsements_of_different_results_separately() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_producer_leaves_out_chunk_certified_by_endorsements_without_result() {
     let validators = many_validators();
     let (mut chain, core_reader) = setup_with_validators(&validators);
@@ -539,8 +531,7 @@ fn test_producer_leaves_out_chunk_certified_by_endorsements_without_result() {
 // Like the designated path, once on-chain endorsements reach the all-stake threshold (more than
 // 1/3 of total epoch stake) the block must include the execution result; the certifying endorser
 // set is rejected when the result is omitted.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_all_stake_certification_requires_execution_result() {
     let validators = many_validators();
     let (mut chain, core_reader) = setup_with_validators(&validators);
@@ -578,8 +569,7 @@ fn test_validate_all_stake_certification_requires_execution_result() {
 
 // A designated endorsement already carried in the ancestry cannot be re-included, even once the
 // chunk is fallback-eligible (when the wider non-designated admissibility opens up).
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_rejects_reincluded_designated_endorsement_when_eligible() {
     let validators = many_validators();
     let (mut chain, core_reader) = setup_with_validators(&validators);
@@ -619,8 +609,7 @@ fn test_validate_rejects_reincluded_designated_endorsement_when_eligible() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_fallback_eligible_when_one_block_certifies_several_blocks() {
     let (mut chain, core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -792,8 +781,7 @@ fn setup_with_minority_designated_stake() -> (Vec<String>, Chain, SpiceCoreReade
     (validators, chain, core_reader)
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_rejects_designated_only_certification_of_fallback_only_chunk() {
     let (validators, mut chain, core_reader) = setup_with_minority_designated_stake();
     let (fallback_only_block, shard_id) = grow_chain_to_fallback_only_block(&mut chain, 40);
@@ -872,8 +860,7 @@ fn test_validate_rejects_designated_only_certification_of_fallback_only_chunk() 
     core_reader.validate_core_statements_in_block(&all_stake_block).unwrap();
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_rejects_exactly_one_third_of_stake_and_accepts_one_yocto_above() {
     // test0 and test1 differ from 100 NEAR by one yocto, so a set can hold exactly 1/3 of the
     // 1500 NEAR total or one yocto more.
@@ -941,8 +928,7 @@ fn test_validate_rejects_exactly_one_third_of_stake_and_accepts_one_yocto_above(
     core_reader.validate_core_statements_in_block(&one_yocto_above_block).unwrap();
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_validate_rejects_skipping_an_uncertified_fallback_only_chunk() {
     let (validators, mut chain, core_reader) = setup_with_minority_designated_stake();
     let (fallback_only_block, shard_id) = grow_chain_to_fallback_only_block(&mut chain, 40);
@@ -986,8 +972,7 @@ fn test_validate_rejects_skipping_an_uncertified_fallback_only_chunk() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_schedule_fires_at_a_slot_boundary_on_a_real_chain() {
     let (mut chain, _core_reader) = setup();
     let epoch_id = chain.epoch_manager.get_epoch_id(chain.genesis_block().hash()).unwrap();
@@ -999,8 +984,7 @@ fn test_schedule_fires_at_a_slot_boundary_on_a_real_chain() {
     assert_eq!(fallback_only_block.header().height() % blocks_between, 0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn chunk_recipients_hold_only_the_designated_validators_until_the_fallback_opens_then_the_epoch() {
     let validators = many_validators();
     let (mut chain, core_reader) = setup_with_validators(&validators);
@@ -1034,8 +1018,7 @@ fn chunk_recipients_hold_only_the_designated_validators_until_the_fallback_opens
     assert!(after.contains(&non_designated));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn chunk_recipients_at_production_hold_every_epoch_validator_only_for_a_fallback_only_chunk() {
     let (validators, mut chain) = chain_with_minority_designated_stake();
     let (fallback_only_block, fallback_only_shard) =
@@ -1070,8 +1053,7 @@ fn chunk_recipients_at_production_hold_every_epoch_validator_only_for_a_fallback
     assert!(non_designated.iter().all(|account| !other.contains(account)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn chunk_recipients_never_hold_an_account_outside_the_chunks_epoch() {
     let (_validators, mut chain) = chain_with_minority_designated_stake();
     let (fallback_only_block, fallback_only_shard) =

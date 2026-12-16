@@ -32,9 +32,8 @@ fn get_builder(num_shards: usize) -> TestLoopBuilder {
         .add_user_accounts(&accounts, Balance::from_near(1_000_000))
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_optimistic_block() {
     let num_shards = 3;
     let mut env: TestLoopEnv = get_builder(num_shards).build();
@@ -142,10 +141,9 @@ fn test_invalid_optimistic_block() {
     );
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
 /// Test that the optimistic block production does not break after a missing block.
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_optimistic_block_after_missing_block() {
     let num_shards = 3;
     let mut env: TestLoopEnv = get_builder(num_shards).build();
@@ -219,9 +217,8 @@ fn get_hit_count_and_height(env: &TestLoopEnv, producer: &AccountId) -> (usize, 
     (chain.apply_chunk_results_cache.hits(), chain.head().unwrap().height)
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 /// Test that the optimistic block outcome is dropped on other nodes when
 /// the optimistic block content is different than the block.
 /// In this test we change the block timestamp of the optimistic block that
@@ -284,8 +281,7 @@ fn test_optimistic_block_with_invalidated_outcome() {
 /// chain finalizes enough blocks that without the pin in `get_update_shard_job`,
 /// `delete_memtrie_roots_up_to_height` would evict the prev-state root the
 /// delayed apply needs and `NUM_FAILED_OPTIMISTIC_BLOCK_APPLIES` would rise.
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[ignore_spice("TODO(spice-test)")]
 #[test]
 fn test_optimistic_apply_memtrie_gc_race() {
     let num_shards = 3;

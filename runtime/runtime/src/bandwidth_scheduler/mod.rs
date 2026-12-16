@@ -48,7 +48,7 @@ pub fn run_bandwidth_scheduler(
     stats: &mut BandwidthSchedulerStats,
 ) -> Result<BandwidthSchedulerOutput, RuntimeError> {
     let start_time = std::time::Instant::now();
-    let _span = tracing::debug_span!(
+    let _span = tracing::trace_span!(
         target: "runtime",
         "run_bandwidth_scheduler",
         height = apply_state.block_height,

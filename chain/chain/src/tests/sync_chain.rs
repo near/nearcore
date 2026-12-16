@@ -177,8 +177,7 @@ fn chain_sync_headers_skips_old_headers_while_syncing() {
     assert_skips_copies_at_or_below_final(&mut chain, epoch_manager.as_ref(), &bls_signer, &blocks);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn chain_sync_headers_records_spice_block_info() {
     init_test_logger();
     let (mut chain, epoch_manager, _, bls_signer) = setup(Clock::real());

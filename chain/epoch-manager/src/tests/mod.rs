@@ -1668,9 +1668,8 @@ fn test_chunk_producer_kickout() {
 
 /// Test when all blocks are produced and all chunks are skipped, chunk
 /// validator is not kicked out.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_chunk_validator_kickout_using_production_stats() {
     let stake_amount = Balance::from_yoctonear(1_000_000);
     let num_validators = 3;
@@ -1758,9 +1757,8 @@ fn test_chunk_validator_kickout_using_production_stats() {
 
 /// Similar to test_chunk_validator_kickout_using_production_stats, however all chunks are produced but
 /// but some validators miss chunks and got kicked out.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_chunk_validator_kickout_using_endorsement_stats() {
     let stake_amount = Balance::from_yoctonear(1_000_000);
     let validators: Vec<(AccountId, Balance)> = (0..3)
@@ -1870,9 +1868,8 @@ fn test_chunk_validator_kickout_using_endorsement_stats() {
     );
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_chunk_endorsement_stats_by_shard() {
     let num_validators = 3;
     let num_blocks = 5;

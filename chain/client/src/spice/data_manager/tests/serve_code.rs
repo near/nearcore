@@ -73,8 +73,7 @@ fn non_designated(chain: &Chain, chunk: &SpiceChunkId) -> AccountId {
         .expect("every validator is designated for the chunk")
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_designated_validator_gets_accessed_code_twice_and_then_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let chunk = chunk_of(&blocks[0]);
@@ -108,8 +107,7 @@ fn certify_past(chain: &mut Chain, tip: &Arc<Block>, height: BlockHeight) -> Arc
     block
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_requester_claiming_the_same_code_at_several_heights_is_served_at_most_twice_its_size() {
     let (chain, blocks) = chain_with_shards_and_blocks(1, 3);
     let chunks: Vec<_> = blocks.iter().map(|block| chunk_of(block)).collect();
@@ -128,8 +126,7 @@ fn a_requester_claiming_the_same_code_at_several_heights_is_served_at_most_twice
     assert_matches!(third, Ok(ServeOutcome::Refused(Refusal::OverCap { requested_bytes })) if requested_bytes == CODE.len() as u64);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_code_record_is_kept_until_certification_passes_the_highest_claimed_chunk() {
     let (mut chain, blocks) = chain_with_shards_and_blocks(1, 1);
     let first = chunk_of(&blocks[0]);
@@ -157,8 +154,7 @@ fn a_code_record_is_kept_until_certification_passes_the_highest_claimed_chunk() 
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_refused_code_request_does_not_extend_its_requesters_record() {
     let (mut chain, blocks) = chain_with_shards_and_blocks(1, 1);
     let first = chunk_of(&blocks[0]);
@@ -190,8 +186,7 @@ fn a_refused_code_request_does_not_extend_its_requesters_record() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_honest_refetch_after_certification_passes_the_highest_claimed_chunk_is_served() {
     let (mut chain, blocks) = chain_with_shards_and_blocks(1, 1);
     let first = chunk_of(&blocks[0]);
@@ -216,8 +211,7 @@ fn an_honest_refetch_after_certification_passes_the_highest_claimed_chunk_is_ser
     assert_eq!(server.served_code().copies(&code_hash(CODE), &validator), Some(1));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_code_request_claiming_a_certified_chunk_is_refused_and_leaves_no_record() {
     let (mut chain, blocks) = chain_with_shards_and_blocks(1, 1);
     let chunk = chunk_of(&blocks[0]);
@@ -232,8 +226,7 @@ fn a_code_request_claiming_a_certified_chunk_is_refused_and_leaves_no_record() {
     assert_eq!(server.served_code().len(), 0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_unverified_requester_gets_no_code() {
     let (chain, blocks) = chain_with_blocks(1);
     let chunk = chunk_of(&blocks[0]);
@@ -247,8 +240,7 @@ fn an_unverified_requester_gets_no_code() {
     assert_eq!(server.served_code().len(), 0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_unverified_code_request_is_refused_before_any_chain_read() {
     let (chain, _blocks) = chain_with_blocks(1);
     let unknown = SpiceChunkId { block_hash: hash(b"unknown block"), shard_id: ShardId::new(0) };
@@ -260,8 +252,7 @@ fn an_unverified_code_request_is_refused_before_any_chain_read() {
     assert_matches!(served, Ok(ServeOutcome::Refused(Refusal::Unverified)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn code_missing_from_the_claimed_chunks_accesses_is_not_stored_and_charges_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let chunk = chunk_of(&blocks[0]);
@@ -276,8 +267,7 @@ fn code_missing_from_the_claimed_chunks_accesses_is_not_stored_and_charges_nothi
     assert_eq!(server.served_code().len(), 0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn accessed_code_missing_from_the_trie_is_not_stored_and_charges_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let chunk = chunk_of(&blocks[0]);
@@ -291,8 +281,7 @@ fn accessed_code_missing_from_the_trie_is_not_stored_and_charges_nothing() {
     assert_eq!(server.served_code().len(), 0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn code_of_a_chunk_without_stored_accesses_is_not_stored_and_charges_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let chunk = chunk_of(&blocks[0]);
@@ -305,8 +294,7 @@ fn code_of_a_chunk_without_stored_accesses_is_not_stored_and_charges_nothing() {
     assert_eq!(server.served_code().len(), 0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_code_request_to_a_node_not_producing_the_claimed_chunk_is_a_fault() {
     let (chain, blocks) = chain_with_blocks(1);
     let chunk = chunk_of(&blocks[0]);
@@ -325,8 +313,7 @@ fn a_code_request_to_a_node_not_producing_the_claimed_chunk_is_a_fault() {
 /// 1.
 const BLOCKS_OPENING_THE_FALLBACK: usize = SPICE_FALLBACK_CERTIFICATION_DELAY as usize;
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_validator_not_designated_for_the_chunk_is_refused_until_its_fallback_opens_then_served() {
     let (mut chain, blocks) = chain_with_fallback_validators(BLOCKS_OPENING_THE_FALLBACK - 1);
     let chunk = chunk_of(&blocks[0]);
@@ -356,8 +343,7 @@ fn fallback_only_chunk() -> (Chain, SpiceChunkId) {
     (chain, SpiceChunkId { block_hash: *block.hash(), shard_id })
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_fallback_only_chunks_code_is_served_to_a_validator_of_its_epoch_not_designated_for_it() {
     let (chain, chunk) = fallback_only_chunk();
     store_code(&chain, &chunk, &[CODE], &[CODE]);
@@ -369,8 +355,7 @@ fn a_fallback_only_chunks_code_is_served_to_a_validator_of_its_epoch_not_designa
     assert_matches!(served, Ok(ServeOutcome::ServedCode { .. }));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_account_outside_the_chunks_epoch_is_refused_even_while_its_fallback_is_open() {
     let (chain, chunk) = fallback_only_chunk();
     store_code(&chain, &chunk, &[CODE], &[CODE]);
@@ -385,8 +370,7 @@ fn an_account_outside_the_chunks_epoch_is_refused_even_while_its_fallback_is_ope
 
 /// A validator pulls the witnesses its pull gate makes pullable at its newest block, as of the
 /// block's parent; a producer whose head is that parent serves the code of those chunks.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_holder_at_the_requesters_parent_serves_every_code_its_pull_gate_made_needed() {
     let (chain, blocks) = chain_with_fallback_validators(BLOCKS_OPENING_THE_FALLBACK);
     let parent = blocks.last().unwrap();

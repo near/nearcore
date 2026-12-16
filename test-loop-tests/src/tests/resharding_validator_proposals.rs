@@ -26,9 +26,8 @@ use std::sync::Arc;
 const NUM_CHUNK_PRODUCERS: usize = 5;
 const NUM_CHUNK_VALIDATORS_ONLY: usize = 4;
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_late_child_chunk_keeps_newer_stake() {
     init_test_logger();
     if !ProtocolFeature::SplitValidatorProposalsByChild.enabled(PROTOCOL_VERSION) {

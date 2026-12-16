@@ -66,6 +66,7 @@ members = [
     "runtime/runtime-params-estimator/estimator-warehouse",
     "test-loop-tests",
     "test-utils/store-validator",
+    "test-utils/test-macros",
     "test-utils/testlib",
     "tools/cloud-archive",
     "tools/database",
@@ -100,6 +101,10 @@ perf = { level = "deny", priority = -50 }
 single_char_pattern = "allow"
 
 assigning_clones = "deny"
+# "warn", not "deny": CI runs clippy with `-D warnings`, so this is still an error there. A
+# local run without `protocol_feature_spice` only warns, on the `not(feature =
+# "protocol_feature_spice")` ignores, which have no reason.
+ignore_without_reason = "warn"
 clone_on_copy = "deny"
 derivable_impls = "deny"
 disallowed_types = "deny"
@@ -257,6 +262,7 @@ near-rpc-probe = { path = "benchmarks/rpc-probe" }
 near-transactions-generator = { path = "benchmarks/transactions-generator" }
 near-telemetry = { path = "chain/telemetry" }
 near-test-contracts = { path = "runtime/near-test-contracts" }
+near-test-macros = { path = "test-utils/test-macros" }
 near-time = { path = "core/time" }
 near-undo-block = { path = "tools/undo-block" }
 near-dump-test-contract = { path = "tools/dump-test-contract" }
@@ -362,7 +368,11 @@ wasm-encoder = "0.236"
 wasmparser-236 = { package = "wasmparser", version = "0.236" } # Exact version must not change without protocol change.
 wasmprinter = "0.236"
 wasm-smith = "0.236"
-wasmtime = { version = "45.0.0", default-features = false, features = [
+wasmtime-45 = { package = "wasmtime", version = "=45.0.0", default-features = false, features = [
+    "cranelift",
+    "winch",
+] }
+wasmtime-48 = { package = "wasmtime", version = "=48.0.11", default-features = false, features = [
     "cranelift",
     "winch",
 ] }

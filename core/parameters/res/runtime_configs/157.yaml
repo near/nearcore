@@ -14,5 +14,7 @@ max_receipt_total_input_size: {old: 4_294_967_295, new: 4_194_944}
 #   the receiver shard instead of the signer shard.
 fix_ml_dsa_cost_charging: { old: false, new: true }
 
+# Switch the contract runtime from Wasmtime 45 to Wasmtime 48.0.11.
+wasmtime_48_0_11: { old: false, new: true }
 max_element_segment_entries_per_contract: { new: 10_000 }
 max_element_segments_per_contract: { new: 1_000 }

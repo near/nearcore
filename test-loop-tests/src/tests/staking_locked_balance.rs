@@ -54,14 +54,12 @@ fn test_staking_stake_in_last_block_of_epoch() {
     test_staking_late_stake_impl(0, 1);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_staking_stake_in_last_block_of_epoch_delayed_execution() {
     test_staking_late_stake_impl(EXECUTION_DELAY, 1);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_staking_stake_in_second_to_last_block_of_epoch_delayed_execution() {
     test_staking_late_stake_impl(EXECUTION_DELAY, 2);
 }

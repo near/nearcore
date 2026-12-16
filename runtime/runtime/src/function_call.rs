@@ -363,7 +363,7 @@ pub(crate) fn execute_function_call(
     config: &RuntimeConfig,
 ) -> Result<VMOutcome, RuntimeError> {
     let account_id = runtime_ext.account_id().clone();
-    tracing::debug!(target: "runtime", %account_id, "calling the contract");
+    tracing::trace!(target: "runtime", %account_id, "calling the contract");
     near_vm_runner::reset_metrics();
     let result = near_vm_runner::run(contract, runtime_ext, context, Arc::clone(&config.fees));
     near_vm_runner::report_metrics(apply_state.shard_id, &apply_state.apply_reason.to_string());
@@ -560,7 +560,7 @@ fn apply_recorded_storage_garbage(function_call: &FunctionCallAction, state_upda
         .and_then(|suf| suf.parse::<usize>().ok())
     {
         if state_update.trie.record_storage_garbage(garbage_size_mbs) {
-            tracing::warn!(target: "runtime", %garbage_size_mbs, "generated storage proof garbage");
+            tracing::debug!(target: "runtime", %garbage_size_mbs, "generated storage proof garbage");
         }
     }
 }

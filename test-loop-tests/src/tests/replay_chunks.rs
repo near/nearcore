@@ -16,8 +16,10 @@ use near_replay::{ChunkReplayResult, MemtrieShardReplayController};
 /// functions, then initialize a controller per shard from the RPC node's
 /// store and advance backwards to the block containing the calls,
 /// verifying chunk extras and execution outcomes match.
+#[ignore_spice(
+    "TODO(spice-test): the replay controller fails under spice on a missing ChunkExtra."
+)]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_replay_chunks_controller() {
     init_test_logger();
 

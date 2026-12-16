@@ -1673,13 +1673,13 @@
         "type": "object"
       },
       "AccountWithPublicKey": {
-        "description": "Account ID with its public key.",
+        "description": "Account ID with one of its keys, named by public key or by handle.",
         "properties": {
           "account_id": {
             "$ref": "#/components/schemas/AccountId"
           },
           "public_key": {
-            "$ref": "#/components/schemas/PublicKey"
+            "$ref": "#/components/schemas/PublicKeyOrHandle"
           }
         },
         "required": [
@@ -13504,6 +13504,10 @@
       "PublicKeyHandle": {
         "type": "string"
       },
+      "PublicKeyOrHandle": {
+        "description": "A public key, or its handle as listed by `view_access_key_list`, e.g. `ml-dsa-65-hash:...`.",
+        "type": "string"
+      },
       "Range_of_uint64": {
         "properties": {
           "end": {
@@ -16983,7 +16987,7 @@
                     "type": "integer"
                   },
                   "public_key": {
-                    "$ref": "#/components/schemas/PublicKey"
+                    "$ref": "#/components/schemas/PublicKeyOrHandle"
                   }
                 },
                 "required": [
@@ -17019,7 +17023,7 @@
                     "type": "integer"
                   },
                   "public_key": {
-                    "$ref": "#/components/schemas/PublicKey"
+                    "$ref": "#/components/schemas/PublicKeyOrHandle"
                   }
                 },
                 "required": [
@@ -17381,7 +17385,7 @@
                     "$ref": "#/components/schemas/AccountId"
                   },
                   "public_key": {
-                    "$ref": "#/components/schemas/PublicKey"
+                    "$ref": "#/components/schemas/PublicKeyOrHandle"
                   },
                   "request_type": {
                     "enum": [
@@ -17472,7 +17476,7 @@
                     "$ref": "#/components/schemas/AccountId"
                   },
                   "public_key": {
-                    "$ref": "#/components/schemas/PublicKey"
+                    "$ref": "#/components/schemas/PublicKeyOrHandle"
                   },
                   "request_type": {
                     "enum": [
@@ -17762,7 +17766,7 @@
                     "$ref": "#/components/schemas/AccountId"
                   },
                   "public_key": {
-                    "$ref": "#/components/schemas/PublicKey"
+                    "$ref": "#/components/schemas/PublicKeyOrHandle"
                   },
                   "request_type": {
                     "enum": [
@@ -17853,7 +17857,7 @@
                     "$ref": "#/components/schemas/AccountId"
                   },
                   "public_key": {
-                    "$ref": "#/components/schemas/PublicKey"
+                    "$ref": "#/components/schemas/PublicKeyOrHandle"
                   },
                   "request_type": {
                     "enum": [
@@ -18143,7 +18147,7 @@
                     "$ref": "#/components/schemas/AccountId"
                   },
                   "public_key": {
-                    "$ref": "#/components/schemas/PublicKey"
+                    "$ref": "#/components/schemas/PublicKeyOrHandle"
                   },
                   "request_type": {
                     "enum": [
@@ -18234,7 +18238,7 @@
                     "$ref": "#/components/schemas/AccountId"
                   },
                   "public_key": {
-                    "$ref": "#/components/schemas/PublicKey"
+                    "$ref": "#/components/schemas/PublicKeyOrHandle"
                   },
                   "request_type": {
                     "enum": [
@@ -20499,7 +20503,7 @@
                     "type": "integer"
                   },
                   "public_key": {
-                    "$ref": "#/components/schemas/PublicKey"
+                    "$ref": "#/components/schemas/PublicKeyOrHandle"
                   }
                 },
                 "required": [
@@ -20904,7 +20908,7 @@
             "$ref": "#/components/schemas/AccountId"
           },
           "public_key": {
-            "$ref": "#/components/schemas/PublicKey"
+            "$ref": "#/components/schemas/PublicKeyOrHandle"
           }
         },
         "required": [
