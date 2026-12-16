@@ -612,7 +612,8 @@ impl ChunkExecutorActor {
     }
 
     /// Local-path fanout: the receipts `block_hash` sends in `outgoing_proofs` are already on disk,
-    /// so retry the parked children of `block_hash` in each locally tracked receiving shard.
+    /// so retry the parked children of `block_hash` in each locally tracked receiving shard, and in
+    /// its split children, which read the receipts naming a split parent.
     fn try_progress_receiving_shards(
         &mut self,
         block_hash: &CryptoHash,
@@ -621,9 +622,18 @@ impl ChunkExecutorActor {
         let destinations: HashSet<ShardId> =
             outgoing_proofs.iter().map(|proof| proof.1.to_shard_id).collect();
         for to_shard_id in destinations {
-            if let Some(executor) = self.executor_for_shard_id(to_shard_id) {
-                let missing = executor.try_apply_children(block_hash);
-                send_missing_receipt_proofs(&self.data_distributor_adapter, missing);
+            let children = match self.split_children_with_executors(to_shard_id, block_hash) {
+                Ok(children) => children,
+                Err(err) => {
+                    tracing::error!(target: "chunk_executor", ?err, %block_hash, ?to_shard_id, "failed to look up the split children of a receiving shard");
+                    Vec::new()
+                }
+            };
+            for shard_id in iter::once(to_shard_id).chain(children) {
+                if let Some(executor) = self.executor_for_shard_id(shard_id) {
+                    let missing = executor.try_apply_children(block_hash);
+                    send_missing_receipt_proofs(&self.data_distributor_adapter, missing);
+                }
             }
         }
     }
