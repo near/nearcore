@@ -1090,7 +1090,8 @@ fn assert_single_hop_resolves_across_reshard(
 /// Single-hop across a STATIC V2 reshard — the version the fix is most often
 /// exercised against.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Passed under spice even before resharding worked there: nothing it checks needs a chunk applied
+// after the split.
 fn test_hint_resolves_across_resharding() {
     init_test_logger();
     let boundary_account: AccountId = "boundary".parse().unwrap();
@@ -1104,7 +1105,6 @@ fn test_hint_resolves_across_resharding() {
 /// dynamic mode (the rest drive static V2). Split point is trie-derived, so
 /// `setup_reshard_boundary` seeds splittable state + reads the child id at runtime.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_hint_resolves_across_dynamic_resharding() {
     init_test_logger();
     let boundary_account: AccountId = "boundary".parse().unwrap();
@@ -1135,7 +1135,8 @@ fn slow_test_hint_resolves_across_dynamic_resharding() {
 /// `derive_new_epoch_config_from_boundary` derives a STATIC (V2) layout → proves
 /// the static half; V3 rides the same code, not asserted here.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Passed under spice even before resharding worked there: nothing it checks needs a chunk applied
+// after the split.
 fn test_hint_multi_hop_resolves_across_resharding() {
     init_test_logger();
 
@@ -1276,7 +1277,8 @@ fn test_hint_multi_hop_resolves_across_resharding() {
 /// Regression guard: revert the `parent == id` break → this test hangs (the
 /// test-loop has no wall-clock escape from a synchronous CPU loop).
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Passed under spice even before resharding worked there: nothing it checks needs a chunk applied
+// after the split.
 fn test_hint_self_parenting_shard_does_not_loop() {
     init_test_logger();
 

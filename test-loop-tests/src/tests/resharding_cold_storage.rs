@@ -1,4 +1,5 @@
 use crate::setup::builder::{ArchivalKind, TestLoopBuilder};
+use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::setups::derive_new_epoch_config_from_boundary;
 use itertools::Itertools;
 use near_async::time::Duration;
@@ -35,8 +36,9 @@ const GC_NUM_EPOCHS_TO_KEEP: u64 = 3;
 /// 2. Waits for the cold store loop to process past the resharding boundary.
 /// 3. Verifies the cold store's State column contains all resharding trie nodes.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Under spice the resharding block had no trie changes for the child shards, while block
+// postprocessing split the parent shard before the chunk executor applied its last block. The
+// executor now splits it.
 fn test_resharding_trie_nodes_copied_to_cold_store() {
     init_test_logger();
 
@@ -130,4 +132,5 @@ fn test_resharding_trie_nodes_copied_to_cold_store() {
         let value = cold_db.get_raw_bytes(DBCol::State, &state_key);
         assert!(value.is_some());
     }
+    assert_certification_kept_up(&env);
 }

@@ -14,8 +14,6 @@ use near_primitives::types::{AccountId, Nonce};
 /// resharding. Caught a bug with invalid storage costs computed during flat
 /// storage resharding.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_storage_operations() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -52,8 +50,6 @@ fn slow_test_resharding_v3_storage_operations() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_gas_key() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -125,8 +121,6 @@ fn slow_test_resharding_v3_gas_key() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_load_memtrie() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -156,8 +150,6 @@ fn slow_test_resharding_v3_load_memtrie() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_slower_post_processing_tasks() {
     // When there's a resharding task delay and single-shard tracking, the delay might be pushed out
     // even further because the resharding task might have to wait for the state snapshot to be made
@@ -191,8 +183,6 @@ fn slow_test_resharding_v3_slower_post_processing_tasks() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_shard_shuffling_slower_post_processing_tasks() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();

@@ -367,7 +367,9 @@ fn check_outcome_proofs(
 /// splits. An outcome in that shard's last chunk before the change is confirmed by a block in the
 /// new layout, so the outer merkle path must be taken at the new position.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// N/A under spice: this proof goes through the next new chunk's `prev_outcome_root`, which a spice
+// chunk header does not commit to. `test_spice_light_client_execution_outcome_proof_across_resharding`
+// checks the spice proof across a split.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_light_client_execution_outcome_proof_across_resharding() {
     init_test_logger();

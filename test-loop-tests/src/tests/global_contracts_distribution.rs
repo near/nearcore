@@ -3,11 +3,13 @@ use crate::setup::env::TestLoopEnv;
 use crate::utils::account::{
     create_account_id, create_account_ids, create_validators_spec, validators_spec_clients,
 };
+use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::node::TestLoopNode;
 use crate::utils::setups::derive_new_epoch_config_from_boundary;
 use crate::utils::transactions::check_txs;
 use itertools::Itertools;
 use near_async::time::Duration;
+use near_chain::ChainStoreAccess as _;
 use near_chain_configs::test_genesis::TestEpochConfigBuilder;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::action::{GlobalContractDeployMode, GlobalContractIdentifier};
@@ -28,7 +30,6 @@ use std::sync::Arc;
 const EPOCH_LENGTH: BlockHeightDelta = 5;
 
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_stale_global_contract_distribution_after_double_resharding() {
     init_test_logger();
 
@@ -174,8 +175,8 @@ fn test_stale_global_contract_distribution_after_double_resharding() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Under spice it looked for the distribution receipt among a chunk's outgoing receipts, which a
+// spice chunk does not carry. It now reads the ones the chunk executor stored.
 fn test_global_receipt_distribution_at_resharding_boundary() {
     init_test_logger();
     let mut env = GlobalContractsReshardingTestEnv::setup();
@@ -219,12 +220,32 @@ fn test_global_receipt_distribution_at_resharding_boundary() {
         let block_shard_layout =
             client.epoch_manager.get_shard_layout(block.header().epoch_id()).unwrap();
         assert_eq!(block_shard_layout, env.new_shard_layout);
-        let chunks = block.chunks();
-        // Expect new chunk
-        assert!(chunks[0].is_new_chunk(block.header().height()));
-        let chunk = client.chain.get_chunk(&chunks[0].compute_hash()).unwrap();
-        let [distribution_receipt] = chunk
-            .prev_outgoing_receipts()
+        // The receipts the old layout's last block sent. A spice chunk carries none: the chunk
+        // executor stores those of each chunk it applies.
+        let prev_outgoing_receipts = if cfg!(feature = "protocol_feature_spice") {
+            env.base_shard_layout
+                .shard_ids()
+                .filter_map(|shard_id| {
+                    client
+                        .chain
+                        .chain_store()
+                        .get_outgoing_receipts(block.header().prev_hash(), shard_id)
+                        .ok()
+                })
+                .flat_map(|receipts| receipts.to_vec())
+                .collect_vec()
+        } else {
+            let chunks = block.chunks();
+            // Expect new chunk
+            assert!(chunks[0].is_new_chunk(block.header().height()));
+            client
+                .chain
+                .get_chunk(&chunks[0].compute_hash())
+                .unwrap()
+                .prev_outgoing_receipts()
+                .to_vec()
+        };
+        let [distribution_receipt] = prev_outgoing_receipts
             .iter()
             .filter_map(|r| match r.receipt() {
                 ReceiptEnum::GlobalContractDistribution(r) => Some(r),
@@ -251,6 +272,7 @@ fn test_global_receipt_distribution_at_resharding_boundary() {
     }
     env.env.test_loop.run_for(Duration::seconds(2));
     check_txs(&mut env.env.test_loop.data, &env.env.node_datas, &env.chunk_producer, &use_txs);
+    assert_certification_kept_up(&env.env);
 }
 
 /// Test that nonce-based idempotency prevents stale overwrites during global contract updates.
@@ -393,9 +415,8 @@ impl GlobalContractsReshardingTestEnv {
 /// Tests that GlobalContractDistribution receipts have ReceiptToTx entries, including
 /// forwarded distribution receipts that hop across shards.
 #[test]
-// Spice + resharding triggers a refcount bug in GC (testdb "Inserting value
-// with non-positive refcount"). Re-enable once that is resolved.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Under spice it collected the distribution receipts from chunks, which carry none. It now reads
+// the ones the chunk executor stored.
 fn test_global_distribution_receipt_has_receipt_to_tx() {
     init_test_logger();
     let mut env = GlobalContractsReshardingTestEnv::setup();
@@ -432,18 +453,34 @@ fn test_global_distribution_receipt_has_receipt_to_tx() {
             Ok(block) => block,
             Err(_) => continue,
         };
-        for chunk_header in block.chunks().iter() {
-            if !chunk_header.is_new_chunk() {
-                continue;
-            }
-            let chunk = match client.chain.get_chunk(&chunk_header.compute_hash()) {
-                Ok(chunk) => chunk,
-                Err(_) => continue,
-            };
-            for receipt in chunk.prev_outgoing_receipts() {
-                if let ReceiptEnum::GlobalContractDistribution(_) = receipt.receipt() {
-                    distribution_receipt_ids.push(*receipt.receipt_id());
+        // A spice chunk carries no outgoing receipts: the chunk executor stores those of each chunk
+        // it applies, under the block it applied.
+        let mut receipts = Vec::new();
+        if cfg!(feature = "protocol_feature_spice") {
+            let shard_layout =
+                client.epoch_manager.get_shard_layout(block.header().epoch_id()).unwrap();
+            for shard_id in shard_layout.shard_ids() {
+                if let Ok(outgoing) =
+                    client.chain.chain_store().get_outgoing_receipts(block.hash(), shard_id)
+                {
+                    receipts.extend(outgoing.iter().cloned());
                 }
+            }
+        } else {
+            for chunk_header in block.chunks().iter() {
+                if !chunk_header.is_new_chunk() {
+                    continue;
+                }
+                let chunk = match client.chain.get_chunk(&chunk_header.compute_hash()) {
+                    Ok(chunk) => chunk,
+                    Err(_) => continue,
+                };
+                receipts.extend(chunk.prev_outgoing_receipts().iter().cloned());
+            }
+        }
+        for receipt in receipts {
+            if let ReceiptEnum::GlobalContractDistribution(_) = receipt.receipt() {
+                distribution_receipt_ids.push(*receipt.receipt_id());
             }
         }
     }
@@ -473,6 +510,7 @@ fn test_global_distribution_receipt_has_receipt_to_tx() {
             }
         }
     }
+    assert_certification_kept_up(&env.env);
 }
 
 /// Tests that ReceiptToTx entries for GlobalContractDistribution receipts are garbage collected.

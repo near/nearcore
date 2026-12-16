@@ -15,6 +15,8 @@ use near_primitives::version::ProtocolFeature;
 use near_vm_runner::logic::ProtocolVersion;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+#[cfg(feature = "test_features")]
+use std::sync::Arc;
 
 const CHUNK_HEADERS_FOR_INCLUSION_CACHE_SIZE: usize = 2048;
 const NUM_EPOCH_CHUNK_PRODUCERS_TO_KEEP_IN_BLOCKLIST: usize = 1000;
@@ -45,6 +47,11 @@ pub struct ChunkInclusionTracker {
 
     // Track banned chunk producers for a given epoch. We filter out chunks produced by them.
     banned_chunk_producers: LruCache<(EpochId, AccountId), ()>,
+
+    /// Chunks block production leaves out, for tests that need a chunk to go missing where its
+    /// endorsements do not decide that, as under spice.
+    #[cfg(feature = "test_features")]
+    pub adv_skip_chunks: Option<Arc<dyn Fn(&ShardChunkHeader) -> bool + Send + Sync>>,
 }
 
 enum ChunkExclusionReason {
@@ -74,6 +81,8 @@ impl ChunkInclusionTracker {
             banned_chunk_producers: LruCache::new(
                 NonZeroUsize::new(NUM_EPOCH_CHUNK_PRODUCERS_TO_KEEP_IN_BLOCKLIST).unwrap(),
             ),
+            #[cfg(feature = "test_features")]
+            adv_skip_chunks: None,
         }
     }
 
@@ -171,6 +180,10 @@ impl ChunkInclusionTracker {
         let mut chunk_headers_ready_for_inclusion = HashMap::new();
         for (shard_id, chunk_hash) in entry {
             let chunk_info = self.chunk_hash_to_chunk_info.get(chunk_hash).unwrap();
+            #[cfg(feature = "test_features")]
+            if self.adv_skip_chunks.as_ref().is_some_and(|skip| skip(&chunk_info.chunk_header)) {
+                continue;
+            }
             let banned = self.is_banned(epoch_id, &chunk_info);
             let is_endorsed = chunk_info.endorsements.is_endorsed;
             if !is_endorsed {

@@ -505,7 +505,11 @@ pub fn setup_client(
         Some(spice_data_distributor_adapter),
     );
 
-    test_loop.data.register_actor(identifier, chunk_executor_actor, Some(chunk_executor_adapter));
+    let chunk_executor_actor_sender = test_loop.data.register_actor(
+        identifier,
+        chunk_executor_actor,
+        Some(chunk_executor_adapter),
+    );
 
     let spice_chunk_validator_actor = SpiceChunkValidatorActor::new(
         runtime_adapter.store().clone(),
@@ -625,6 +629,7 @@ pub fn setup_client(
         spice_data_distributor_sender,
         spice_chunk_validator_sender,
         spice_core_writer_sender,
+        chunk_executor_sender: chunk_executor_actor_sender,
         cold_store_sender,
         cloud_storage_sender,
         cloud_archival_writer_handle,
@@ -647,7 +652,7 @@ pub fn setup_client(
     // of the conditions added before, so it only gets the ones added since.
     let network_rules = network_shared_state.rules();
     for added in drop_conditions {
-        added.register(&node_data, &test_loop.data, chunks_storage.clone(), &network_rules);
+        added.register(&node_data, &mut test_loop.data, chunks_storage.clone(), &network_rules);
     }
 
     test_loop.data.get_mut(&shared_state.node_datas).push(node_data.clone());

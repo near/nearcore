@@ -70,10 +70,14 @@ impl AddedDropCondition {
     pub fn register(
         &self,
         node: &NodeExecutionData,
-        test_loop_data: &TestLoopData,
+        test_loop_data: &mut TestLoopData,
         chunks_storage: Arc<Mutex<TestLoopChunksStorage>>,
         network_rules: &NetworkRules,
     ) {
+        // Every entry of the account: the hook lives on the node's client, which a restart
+        // replaces.
+        #[cfg(feature = "test_features")]
+        node.skip_dropped_chunks_in_blocks(test_loop_data, &self.condition);
         if !self.accounts.lock().insert(node.account_id.clone()) {
             return;
         }
@@ -168,46 +172,17 @@ impl NodeExecutionData {
             DropCondition::EndorsementsFrom(account_id) => {
                 Box::new(endorsements_from_matcher(account_id.clone()))
             }
-            DropCondition::ProtocolUpgradeChunkRange(protocol_version, chunk_ranges) => {
-                let inner_epoch_manager = epoch_manager.clone();
-                let protocol_version = *protocol_version;
-                let chunk_ranges = chunk_ranges.clone();
+            DropCondition::ProtocolUpgradeChunkRange(..)
+            | DropCondition::ChunksProducedByHeight(_)
+            | DropCondition::ChunksForShardsInEpochs { .. } => {
+                let dropped = dropped_chunks(&epoch_manager, drop_condition)
+                    .expect("the condition drops chunks");
                 Box::new(chunk_endorsements_matcher(chunks_storage, epoch_manager, move |chunk| {
-                    should_drop_chunk_for_protocol_upgrade(
-                        inner_epoch_manager.as_ref(),
-                        chunk,
-                        protocol_version,
-                        chunk_ranges.clone(),
-                    )
-                }))
-            }
-            DropCondition::ChunksProducedByHeight(chunks_produced) => {
-                let inner_epoch_manager = epoch_manager.clone();
-                let chunks_produced = chunks_produced.clone();
-                Box::new(chunk_endorsements_matcher(chunks_storage, epoch_manager, move |chunk| {
-                    should_drop_chunk_by_height(
-                        inner_epoch_manager.as_ref(),
-                        chunk,
-                        chunks_produced.clone(),
-                    )
+                    dropped(chunk)
                 }))
             }
             DropCondition::BlocksByHeight(heights) => {
                 Box::new(blocks_at_heights_matcher(heights.clone()))
-            }
-            DropCondition::ChunksForShardsInEpochs { shards, epoch_heights } => {
-                let inner_epoch_manager = epoch_manager.clone();
-                let shards = shards.clone();
-                let epoch_heights = epoch_heights.clone();
-                Box::new(chunk_endorsements_matcher(chunks_storage, epoch_manager, move |chunk| {
-                    if !shards.contains(&chunk.shard_id()) {
-                        return false;
-                    }
-                    let epoch_height = inner_epoch_manager
-                        .get_epoch_height_from_prev_block(chunk.prev_block_hash())
-                        .unwrap();
-                    epoch_heights.contains(&epoch_height)
-                }))
             }
             DropCondition::DesignatedSpiceEndorsements => {
                 Box::new(designated_spice_endorsement_matcher(epoch_manager))
@@ -219,6 +194,68 @@ impl NodeExecutionData {
             &self.account_id,
             NetworkRequestsMatcher::new(matches),
         );
+    }
+
+    /// Under spice a block includes a chunk whatever its endorsements say, so block production
+    /// leaves out the chunks `drop_condition` drops as well.
+    #[cfg(feature = "test_features")]
+    fn skip_dropped_chunks_in_blocks(
+        &self,
+        test_loop_data: &mut TestLoopData,
+        drop_condition: &DropCondition,
+    ) {
+        if !cfg!(feature = "protocol_feature_spice") {
+            return;
+        }
+        let client_actor = test_loop_data.get_mut(&self.client_sender.actor_handle());
+        let epoch_manager = client_actor.client.chain.epoch_manager.clone();
+        let Some(dropped) = dropped_chunks(&epoch_manager, drop_condition) else {
+            return;
+        };
+        client_actor.client.chunk_inclusion_tracker.adv_skip_chunks =
+            Some(Arc::new(move |chunk: &ShardChunkHeader| dropped(chunk.clone())));
+    }
+}
+
+/// The chunks `drop_condition` drops, for the conditions that drop chunks.
+fn dropped_chunks(
+    epoch_manager: &Arc<dyn EpochManagerAdapter>,
+    drop_condition: &DropCondition,
+) -> Option<Arc<dyn Fn(ShardChunkHeader) -> bool + Send + Sync>> {
+    let epoch_manager = epoch_manager.clone();
+    match drop_condition {
+        DropCondition::ProtocolUpgradeChunkRange(protocol_version, chunk_ranges) => {
+            let protocol_version = *protocol_version;
+            let chunk_ranges = chunk_ranges.clone();
+            Some(Arc::new(move |chunk| {
+                should_drop_chunk_for_protocol_upgrade(
+                    epoch_manager.as_ref(),
+                    chunk,
+                    protocol_version,
+                    chunk_ranges.clone(),
+                )
+            }))
+        }
+        DropCondition::ChunksProducedByHeight(chunks_produced) => {
+            let chunks_produced = chunks_produced.clone();
+            Some(Arc::new(move |chunk| {
+                should_drop_chunk_by_height(epoch_manager.as_ref(), chunk, chunks_produced.clone())
+            }))
+        }
+        DropCondition::ChunksForShardsInEpochs { shards, epoch_heights } => {
+            let shards = shards.clone();
+            let epoch_heights = epoch_heights.clone();
+            Some(Arc::new(move |chunk| {
+                if !shards.contains(&chunk.shard_id()) {
+                    return false;
+                }
+                let epoch_height = epoch_manager
+                    .get_epoch_height_from_prev_block(chunk.prev_block_hash())
+                    .unwrap();
+                epoch_heights.contains(&epoch_height)
+            }))
+        }
+        _ => None,
     }
 }
 

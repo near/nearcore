@@ -47,7 +47,7 @@ impl TestLoopEnv {
         for data in self.node_datas.iter().rev() {
             added.register(
                 data,
-                &self.test_loop.data,
+                &mut self.test_loop.data,
                 self.shared_state.chunks_storage.clone(),
                 &network_rules,
             );

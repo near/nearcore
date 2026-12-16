@@ -1,6 +1,7 @@
 use crate::setup;
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
+use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::setups::derive_new_epoch_config_from_boundary;
 use near_async::time::Duration;
 use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
@@ -22,8 +23,6 @@ use std::sync::Arc;
 const GC_STEP_PERIOD: Duration = Duration::milliseconds(setup::builder::MIN_BLOCK_PROD_TIME as i64);
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_state_transition_data_gc_simple() {
     init_test_logger();
 
@@ -51,11 +50,10 @@ fn test_state_transition_data_gc_simple() {
         &env.node_for_account(&client).client().chain.chain_store,
         &shard_layout.shard_ids().collect(),
     );
+    assert_certification_kept_up(&env);
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_state_transition_data_gc_when_resharding() {
     init_test_logger();
 
@@ -114,6 +112,10 @@ fn test_state_transition_data_gc_when_resharding() {
     );
 
     assert_state_transition_data_is_cleared(&chain_store, &new_shard_layout.shard_ids().collect());
+
+    // Certification moves past the split.
+    env.node_runner(0).run_for_number_of_blocks(epoch_length as usize);
+    assert_certification_kept_up(&env);
 }
 
 fn assert_state_transition_data_is_cleared(
@@ -138,6 +140,11 @@ fn assert_state_transition_data_is_cleared(
         );
     }
 
+    // Spice saves no StateTransitionData for the chunks it applies: their witnesses come from the
+    // apply's own recorded storage. Only a split saves some, for the children's first chunk.
+    if cfg!(feature = "protocol_feature_spice") {
+        return;
+    }
     let head_height = chain_store.head().unwrap().height;
     for height in final_block_height..head_height {
         let block_hash = chain_store.get_block_hash_by_height(height).unwrap();

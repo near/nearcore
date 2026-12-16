@@ -2,6 +2,7 @@ use crate::setup::builder::{ArchivalKind, TestLoopBuilder};
 use crate::setup::drop_condition::DropCondition;
 use crate::setup::env::TestLoopEnv;
 use crate::utils::account::archival_account_id;
+use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::cloud_archival::{
     ReshardingInfo, WriterConfig, add_writer_node, apply_writer_settings,
     assert_blob_stats_are_archived, assert_resharding_epoch_snapshot_forced, assert_store_parity,
@@ -2124,8 +2125,9 @@ fn test_cloud_archival_reader_intermediate_state_through_missing_chunk() {
 /// new child shard starts the next, while the shards and blocks that survive the
 /// resharding span it in one batch, so a `BatchId` never names two batches.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Under spice the writer archived no child shard data (a shard batch file was missing), while block
+// postprocessing split the parent shard before the chunk executor applied its last block. The
+// executor now splits it.
 fn test_cloud_archival_writer_resharding_batch_boundary() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().build();
 
@@ -2170,6 +2172,7 @@ fn test_cloud_archival_writer_resharding_batch_boundary() {
         parent_local_head, r.resharding_block_height,
         "removed parent's local shard head must stop at the resharding block"
     );
+    assert_certification_kept_up(&h.env);
 
     // TODO(cloud_archival): once state reconstruction crosses a resharding, bootstrap from
     // the height below the resharding block to the height above it and compare against the
@@ -2182,7 +2185,9 @@ fn test_cloud_archival_writer_resharding_batch_boundary() {
 /// in the old epoch, so the writer archives every shard for the whole batch under
 /// the old layout and the new child shards begin in the next batch.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Under spice the writer archived no child shard data (a shard batch file was missing), while block
+// postprocessing split the parent shard before the chunk executor applied its last block. The
+// executor now splits it.
 fn test_cloud_archival_writer_resharding_on_batch_boundary() {
     // batch_size 1 puts every block in its own batch, so the resharding block is
     // always the end of its batch.
@@ -2205,6 +2210,7 @@ fn test_cloud_archival_writer_resharding_on_batch_boundary() {
         r.resharding_block_height + 1,
         "new child shard batch must start in the next batch, after the boundary"
     );
+    assert_certification_kept_up(&h.env);
 
     // TODO(cloud_archival): once state reconstruction crosses a resharding, bootstrap over
     // the resharding block and the height above it, where both readers must leave the child
@@ -2217,7 +2223,9 @@ fn test_cloud_archival_writer_resharding_on_batch_boundary() {
 /// resharding gap window. At the default batch size the gap sits in the batch
 /// that straddles the resharding boundary.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Under spice the writer archived no child shard data (a shard batch file was missing), while block
+// postprocessing split the parent shard before the chunk executor applied its last block. The
+// executor now splits it.
 fn test_cloud_archival_writer_resharding_inverse_deltas() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().build();
 
@@ -2232,6 +2240,7 @@ fn test_cloud_archival_writer_resharding_inverse_deltas() {
     );
 
     h.assert_writer_inverse_deltas(&r);
+    assert_certification_kept_up(&h.env);
 
     h.shutdown();
 }
@@ -2240,6 +2249,8 @@ fn test_cloud_archival_writer_resharding_inverse_deltas() {
 /// resharding boundary and the first gap block fall in separate batches, and a gap block
 /// archives the same bytes whether or not the epoch has recorded its sync hash.
 #[test]
+// TODO(spice-test): under spice an epoch's sync block is its first block, so the block below it,
+// which this test archives again, is the parent's last block, where the child shard has no data.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_writer_resharding_inverse_deltas_batch_size_1() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().batch_size(1).build();
@@ -2288,7 +2299,6 @@ fn test_cloud_archival_writer_resharding_inverse_deltas_batch_size_1() {
 /// A resharding epoch's state snapshot is uploaded even when the snapshot cadence
 /// would otherwise skip that epoch.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_resharding_snapshot_forced_off_cadence() {
     // A cadence past every epoch this test reaches skips all snapshots except the
     // forced resharding one.
@@ -2305,8 +2315,8 @@ fn test_cloud_archival_resharding_snapshot_forced_off_cadence() {
 /// a dynamic split and keeps archiving the shard. The shard is the writer's only component, so
 /// failing to resolve it aborts initialization.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Under spice archiving stalled across the restart, while block postprocessing split the parent
+// shard before the chunk executor applied its last block. The executor now splits it.
 fn test_cloud_archival_writer_restart_after_resharding() {
     let base_shard_layout = CloudArchiveHarness::default_shard_layout();
     let boundary: AccountId = CloudArchiveHarness::RESHARDING_BOUNDARY_ACCOUNT.parse().unwrap();
@@ -2336,14 +2346,16 @@ fn test_cloud_archival_writer_restart_after_resharding() {
         h.local_min_head() > min_head_before_restart,
         "archivization stalled at {min_head_before_restart} across the restart"
     );
+    assert_certification_kept_up(&h.env);
     h.shutdown();
 }
 
 /// A writer whose config names the shard that gets split keeps archiving across a restart after
 /// the split, now resolving the children of that shard.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Under spice the restarted writer could not load a child's memtrie, whose flat storage was never
+// created, while block postprocessing split the parent shard before the chunk executor applied its
+// last block. The executor now splits it.
 fn test_cloud_archival_writer_restart_after_resharding_tracking_split_shard() {
     let boundary: AccountId = CloudArchiveHarness::RESHARDING_BOUNDARY_ACCOUNT.parse().unwrap();
     let split_shard_uid =
@@ -2370,6 +2382,7 @@ fn test_cloud_archival_writer_restart_after_resharding_tracking_split_shard() {
         h.local_min_head() > min_head_before_restart,
         "archivization stalled at {min_head_before_restart} across the restart"
     );
+    assert_certification_kept_up(&h.env);
     h.shutdown();
 }
 
@@ -2392,7 +2405,8 @@ fn test_cloud_archival_writer_resharding_known_shard_layout_versions() {
 /// layout-agnostic and round-trips the rows the row writer wrote (the anchor's own
 /// pre-split layout) without consulting any layout.
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Passed under spice even before resharding worked there: nothing it checks needs a chunk applied
+// after the split.
 fn test_cloud_archival_reader_reconstructs_chunk_producers() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().disable_gc().build();
     let r = h.run_until_one_epoch_after_resharding();
@@ -2450,6 +2464,7 @@ fn test_cloud_archival_reader_reconstructs_chunk_producers() {
         .map(|(k, v)| (k.into_vec(), v.into_vec()))
         .collect();
     assert_eq!(fresh_rows, writer_rows, "reconstructed rows must match the writer byte-for-byte");
+    assert_certification_kept_up(&h.env);
 
     h.shutdown();
 }
@@ -2499,7 +2514,8 @@ fn test_cloud_archival_resharding_gap_inverse_walk() {
 /// An epoch whose blocks are the newest the chain has cannot say where its sync block is yet,
 /// because that block has not been produced. Asking has to come back empty rather than fail.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
+// TODO(spice-test): does not apply under spice: an epoch's sync block is its first block, so an
+// epoch at the chain tip already knows it.
 #[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_cloud_archival_resharding_ceiling_at_the_chain_tip() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().disable_gc().build();
@@ -2525,8 +2541,9 @@ fn test_cloud_archival_resharding_ceiling_at_the_chain_tip() {
 /// works it out from the chain. A store that received the epoch's headers out of order never
 /// records it, and it decides which blocks carry inverse state changes.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Under spice the writer archived no child shard data (a shard batch file was missing), while block
+// postprocessing split the parent shard before the chunk executor applied its last block. The
+// executor now splits it.
 fn test_cloud_archival_resharding_gap_without_the_sync_hash_row() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().disable_gc().build();
     let r = h.run_until_one_epoch_after_resharding();
@@ -2565,6 +2582,7 @@ fn test_cloud_archival_resharding_gap_without_the_sync_hash_row() {
         with_sync_hash, without_sync_hash,
         "shard {shard_id} just above the sync block archives differently once it is gone"
     );
+    assert_certification_kept_up(&h.env);
 
     h.shutdown();
 }

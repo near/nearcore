@@ -1,12 +1,17 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
-use crate::utils::account::{create_account_id, create_account_ids};
+use crate::utils::account::{
+    create_account_id, create_account_ids, create_validators_spec, validators_spec_clients,
+};
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::setups::derive_new_epoch_config_from_boundary;
 use assert_matches::assert_matches;
 use borsh::BorshDeserialize as _;
 use near_async::messaging::Handler as _;
 use near_async::time::Duration;
 use near_chain::ChainStoreAccess as _;
 use near_chain_configs::TrackedShardsConfig;
+use near_chain_configs::test_genesis::TestEpochConfigBuilder;
 use near_client::{
     GetLightClientChunkExecutionProof, GetLightClientExecutionOutcomeProof,
     GetLightClientStateProof,
@@ -16,12 +21,15 @@ use near_epoch_manager::shard_assignment::account_id_to_shard_id;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::account::{AccessKey, Account};
 use near_primitives::block::BlockHeader;
+use near_primitives::epoch_manager::EpochConfigStore;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::test_utils::create_user_test_signer;
+use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{
     Balance, ChunkExecutionRoots, ChunkExecutionRootsV1, Gas, SpiceChunkId, TransactionOrReceiptId,
 };
+use near_primitives::version::PROTOCOL_VERSION;
 use near_primitives::views::{
     ChunkExecutionProofView, ExecutionStatusView, LightClientBlockLiteView, StateProofTarget,
     StateProofView,
@@ -31,6 +39,8 @@ use near_store::spice_proof_verifier::{
     verify_execution_outcome_proof, verify_state_proof,
 };
 use near_test_contracts::rs_contract;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Certifies the chain, then returns a final head strictly newer than the certifying block.
 fn run_until_certified_light_client_head(env: &mut TestLoopEnv) -> CryptoHash {
@@ -641,4 +651,130 @@ fn test_spice_light_client_block_lite_view_hash() {
         LightClientBlockLiteView::from(BlockHeader::clone(block.header())).hash(),
         *block.header().hash(),
     );
+}
+
+/// Outcomes of the chunks on both sides of a split prove through the blocks certifying them: the
+/// parent's last chunk, its child's first chunk, and the chunks of a shard the split leaves alone.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_spice_light_client_execution_outcome_proof_across_resharding() {
+    init_test_logger();
+
+    // The split cuts the shard of `boundary` there, which goes to the right child, and leaves the
+    // shard of `user` alone.
+    let [split_user, user] = create_account_ids(["boundary", "user"]);
+    let base_shard_layout = ShardLayout::multi_shard(3, 3);
+    let epoch_length = 5;
+    let validators_spec = create_validators_spec(1, 0);
+    let clients = validators_spec_clients(&validators_spec);
+    let genesis = TestLoopBuilder::new_genesis_builder()
+        .protocol_version(PROTOCOL_VERSION - 1)
+        .validators_spec(validators_spec)
+        .shard_layout(base_shard_layout.clone())
+        .epoch_length(epoch_length)
+        .add_user_accounts_simple(&[split_user.clone(), user.clone()], Balance::from_near(10))
+        .build();
+    let base_epoch_config = TestEpochConfigBuilder::from_genesis(&genesis).build();
+    let (new_epoch_config, new_shard_layout) =
+        derive_new_epoch_config_from_boundary(&base_epoch_config, &split_user);
+    let epoch_config_store = EpochConfigStore::test(BTreeMap::from([
+        (genesis.config.protocol_version, Arc::new(base_epoch_config)),
+        (genesis.config.protocol_version + 1, Arc::new(new_epoch_config)),
+    ]));
+    let mut env = TestLoopBuilder::new()
+        .genesis(genesis)
+        .clients(clients)
+        .epoch_config_store(epoch_config_store)
+        .build();
+
+    // Every block until a few blocks into the new layout, a transfer from `user` to `split_user`,
+    // whose receipt the split shard applies in its next chunk, and one from `split_user` to itself.
+    let epoch_manager = env.validator().client().epoch_manager.clone();
+    let mut tx_hashes = Vec::new();
+    let mut first_new_layout_height = None;
+    for nonce in 1.. {
+        let head = env.validator().head();
+        if epoch_manager.get_shard_layout(&head.epoch_id).unwrap() == new_shard_layout {
+            let first_height = *first_new_layout_height.get_or_insert_with(|| {
+                epoch_manager.get_epoch_start_height(&head.last_block_hash).unwrap()
+            });
+            if head.height >= first_height + 2 {
+                break;
+            }
+        }
+        assert!(nonce < 20 * epoch_length, "the shard layout never changed");
+        for sender in [&user, &split_user] {
+            let tx = SignedTransaction::send_money(
+                nonce,
+                sender.clone(),
+                split_user.clone(),
+                &create_user_test_signer(sender),
+                Balance::from_millinear(1),
+                head.last_block_hash,
+            );
+            tx_hashes.push((sender.clone(), env.validator().submit_tx(tx)));
+        }
+        env.validator_runner().run_for_number_of_blocks(1);
+    }
+    for (_, tx_hash) in &tx_hashes {
+        env.validator_runner().run_until_outcome_available(*tx_hash, Duration::seconds(5));
+    }
+    // The receipts of the last transfers apply in the next chunks.
+    env.validator_runner().run_for_number_of_blocks(2);
+
+    let light_client_head = run_until_certified_light_client_head(&mut env);
+    let mut ids = Vec::new();
+    for (sender_id, transaction_hash) in tx_hashes {
+        let outcome =
+            env.validator().client().chain.chain_store().get_execution_outcome(&transaction_hash);
+        for receipt_id in outcome.unwrap().outcome_with_id.outcome.receipt_ids {
+            let receiver_id = split_user.clone();
+            ids.push((receipt_id, TransactionOrReceiptId::Receipt { receipt_id, receiver_id }));
+        }
+        ids.push((
+            transaction_hash,
+            TransactionOrReceiptId::Transaction { transaction_hash, sender_id },
+        ));
+    }
+    let head_header = env.validator().client().chain.get_block_header(&light_client_head).unwrap();
+    let trusted_block_merkle_root = *head_header.block_merkle_root();
+    let mut proven_chunks = BTreeSet::new();
+    for (id, request) in ids {
+        let response = env
+            .validator_mut()
+            .view_client_actor()
+            .handle(GetLightClientExecutionOutcomeProof { id: request, light_client_head })
+            .unwrap();
+        let chunk_id = response.chunk_execution_proof.roots.chunk_id().clone();
+        verify_chunk_execution_proof(
+            &response.chunk_execution_proof,
+            &chunk_id,
+            &trusted_block_merkle_root,
+        )
+        .unwrap();
+        verify_execution_outcome_proof(
+            &response.outcome_proof,
+            &id,
+            &response.chunk_execution_proof.roots,
+        )
+        .unwrap();
+        proven_chunks.insert(chunk_id);
+    }
+
+    let chain = &env.validator().client().chain;
+    let first_block = chain.get_block_hash_by_height(first_new_layout_height.unwrap()).unwrap();
+    let last_before_split = *chain.get_block_header(&first_block).unwrap().prev_hash();
+    let unsplit = base_shard_layout.account_id_to_shard_id(&user);
+    assert_eq!(new_shard_layout.account_id_to_shard_id(&user), unsplit);
+    for chunk_id in [
+        (last_before_split, base_shard_layout.account_id_to_shard_id(&split_user)),
+        (last_before_split, unsplit),
+        (first_block, new_shard_layout.account_id_to_shard_id(&split_user)),
+        (first_block, unsplit),
+    ]
+    .map(|(block_hash, shard_id)| SpiceChunkId { block_hash, shard_id })
+    {
+        assert!(proven_chunks.contains(&chunk_id), "no outcome proven in {chunk_id:?}");
+    }
+    assert_certification_kept_up(&env);
 }

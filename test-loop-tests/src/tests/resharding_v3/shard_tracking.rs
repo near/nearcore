@@ -55,8 +55,6 @@ fn shard_sequence_to_schedule(
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_two_splits_one_after_another_at_single_node() {
     init_test_logger();
     let first_resharding_boundary_account: AccountId = NEW_BOUNDARY_ACCOUNT.parse().unwrap();
@@ -132,8 +130,6 @@ fn slow_test_resharding_v3_two_splits_one_after_another_at_single_node() {
 // Track parent shard before resharding, child shard after resharding, and then an unrelated shard forever.
 // Eventually, the State column should only contain entries belonging to the last tracked shard.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_state_cleanup() {
     init_test_logger();
     let account_in_stable_shard: AccountId = "account0".parse().unwrap();
@@ -187,8 +183,6 @@ fn slow_test_resharding_v3_state_cleanup() {
 
 // Track parent shard before resharding, but do not track any child shard after resharding.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_do_not_track_children_after_resharding() {
     init_test_logger();
     let account_in_stable_shard: AccountId = "account0".parse().unwrap();
@@ -244,8 +238,6 @@ fn slow_test_resharding_v3_do_not_track_children_after_resharding() {
 // We expect all parent state and mapping have been removed,
 // then child shard was state synced without mapping.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_stop_track_child_for_5_epochs() {
     init_test_logger();
     let account_in_stable_shard: AccountId = "account0".parse().unwrap();
@@ -312,8 +304,6 @@ fn slow_test_resharding_v3_stop_track_child_for_5_epochs() {
 // We expect the mapping to parent to be preserved, because there were not enough
 // epochs where we did not track any child for mapping to be removed.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_stop_track_child_for_5_epochs_with_sibling_in_between() {
     init_test_logger();
     let account_in_stable_shard: AccountId = "account0".parse().unwrap();
@@ -377,8 +367,6 @@ fn slow_test_resharding_v3_stop_track_child_for_5_epochs_with_sibling_in_between
 // Sets up an extra node that doesn't track the parent, doesn't track the child in the first post-resharding
 // epoch, and then tracks a child in the epoch after that. This checks that state sync works in that case.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_sync_child() {
     init_test_logger();
     let account_in_stable_shard: AccountId = "account0".parse().unwrap();
@@ -431,8 +419,6 @@ fn slow_test_resharding_v3_sync_child() {
 // Track parent shard before resharding, but do not track any child shard after resharding.
 // This test verifies that resharding is completely skipped when no children are tracked.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_skip_when_no_children_tracked() {
     init_test_logger();
     let account_in_stable_shard: AccountId = "account0".parse().unwrap();
@@ -490,8 +476,6 @@ fn slow_test_resharding_v3_skip_when_no_children_tracked() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_track_all_shards() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -522,8 +506,6 @@ fn slow_test_resharding_v3_track_all_shards() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_shard_shuffling() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -557,8 +539,6 @@ fn slow_test_resharding_v3_shard_shuffling() {
 /// in the next epoch after that. In that case we don't want to state sync because we can just perform
 /// the resharding and continue applying chunks for the child in the first epoch post-resharding.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_shard_shuffling_untrack_then_track() {
     init_test_logger();
     let account_in_stable_shard: AccountId = "account0".parse().unwrap();
@@ -612,8 +592,6 @@ fn slow_test_resharding_v3_shard_shuffling_untrack_then_track() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_shard_shuffling_intense() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();

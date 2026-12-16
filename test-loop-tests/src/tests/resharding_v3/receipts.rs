@@ -39,11 +39,41 @@ enum ReceiptKind {
 }
 
 /// Asserts that the shards of `accounts` have a non empty set of receipts of type `kind` at the
-/// node's head.
-fn assert_receipts_present(node: &TestLoopNode<'_>, accounts: &[&AccountId], kind: ReceiptKind) {
-    let tip = node.head();
+/// block of `tip`.
+fn assert_receipts_present(
+    node: &TestLoopNode<'_>,
+    tip: &Tip,
+    accounts: &[&AccountId],
+    kind: ReceiptKind,
+) {
     for account in accounts {
-        check_receipts_at_block(node.client(), account, &kind, &tip);
+        check_receipts_at_block(node.client(), account, &kind, tip);
+    }
+}
+
+/// Whether the shards of `accounts` have executed the block of `tip`.
+fn is_executed_for_accounts(client: &Client, accounts: &[&AccountId], tip: &Tip) -> bool {
+    let shard_layout = client.epoch_manager.get_shard_layout(&tip.epoch_id).unwrap();
+    accounts.iter().all(|account| {
+        let shard_id =
+            account_id_to_shard_id(client.epoch_manager.as_ref(), account, &tip.epoch_id).unwrap();
+        let shard_uid = ShardUId::from_shard_id_and_layout(shard_id, &shard_layout);
+        client.chain.chain_store().get_chunk_extra(&tip.last_block_hash, &shard_uid).is_ok()
+    })
+}
+
+impl ReshardingTest {
+    /// Asserts receipts of `kind` in the shards of `accounts` at the request node's head block,
+    /// once that block is executed for them: under spice a block is executed after it becomes the
+    /// head.
+    fn assert_receipts_present_at_head(&mut self, accounts: &[&AccountId], kind: ReceiptKind) {
+        let tip = self.request_node().head();
+        let timeout = self.timeout();
+        let request_node_index = self.request_node_index;
+        self.env
+            .node_runner(request_node_index)
+            .run_until(|node| is_executed_for_accounts(node.client(), accounts, &tip), timeout);
+        assert_receipts_present(&self.request_node(), &tip, accounts, kind);
     }
 }
 
@@ -117,8 +147,6 @@ fn check_promise_yield_receipts_exist_in_memtrie(
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_delayed_receipts_left_child() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -144,7 +172,7 @@ fn slow_test_resharding_v3_delayed_receipts_left_child() {
     test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let resharding_height = test.run_until_resharding_block();
-    assert_receipts_present(&test.request_node(), &[&account], ReceiptKind::Delayed);
+    test.assert_receipts_present_at_head(&[&account], ReceiptKind::Delayed);
 
     // Wait long enough for the transactions from the past epoch to be settled.
     let tx_check_height = resharding_height + DEFAULT_EPOCH_LENGTH;
@@ -158,8 +186,6 @@ fn slow_test_resharding_v3_delayed_receipts_left_child() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_global_contract_by_hash() {
     let code_hash =
         CryptoHash::hash_bytes(&near_test_contracts::backwards_compatible_rs_contract());
@@ -170,8 +196,6 @@ fn slow_test_resharding_v3_global_contract_by_hash() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_global_contract_by_account_id() {
     test_resharding_v3_global_contract_base(
         GlobalContractIdentifier::AccountId("account4".parse().unwrap()),
@@ -223,7 +247,7 @@ fn test_resharding_v3_global_contract_base(
     test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let resharding_height = test.run_until_resharding_block();
-    assert_receipts_present(&test.request_node(), &[&global_contract_user], ReceiptKind::Delayed);
+    test.assert_receipts_present_at_head(&[&global_contract_user], ReceiptKind::Delayed);
 
     let tx_check_height = resharding_height + INCREASED_EPOCH_LENGTH;
     test.run_until_node_height(test.request_node_index(), tx_check_height);
@@ -236,8 +260,6 @@ fn test_resharding_v3_global_contract_base(
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_delayed_receipts_right_child() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -265,7 +287,7 @@ fn slow_test_resharding_v3_delayed_receipts_right_child() {
     test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let resharding_height = test.run_until_resharding_block();
-    assert_receipts_present(&test.request_node(), &[&account], ReceiptKind::Delayed);
+    test.assert_receipts_present_at_head(&[&account], ReceiptKind::Delayed);
 
     // Wait long enough for the transactions from the past epoch to be settled.
     let tx_check_height = resharding_height + INCREASED_EPOCH_LENGTH;
@@ -279,8 +301,6 @@ fn slow_test_resharding_v3_delayed_receipts_right_child() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_split_parent_buffered_receipts() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -315,9 +335,9 @@ fn slow_test_resharding_v3_split_parent_buffered_receipts() {
     test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let resharding_height = test.run_until_resharding_block();
-    assert_receipts_present(&test.request_node(), &[&account_in_parent], ReceiptKind::Buffered);
+    test.assert_receipts_present_at_head(&[&account_in_parent], ReceiptKind::Buffered);
     test.run_until_first_block_after_resharding();
-    assert_receipts_present(&test.request_node(), &[&account_in_left_child], ReceiptKind::Buffered);
+    test.assert_receipts_present_at_head(&[&account_in_left_child], ReceiptKind::Buffered);
 
     let tx_check_height = resharding_height + INCREASED_EPOCH_LENGTH;
     test.run_until_node_height(test.request_node_index(), tx_check_height);
@@ -330,8 +350,6 @@ fn slow_test_resharding_v3_split_parent_buffered_receipts() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_buffered_receipts_towards_splitted_shard() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -363,17 +381,9 @@ fn slow_test_resharding_v3_buffered_receipts_towards_splitted_shard() {
     test.on_each_slowest_node_block(test.parent_mapping_check());
 
     let resharding_height = test.run_until_resharding_block();
-    assert_receipts_present(
-        &test.request_node(),
-        &[&account_in_stable_shard],
-        ReceiptKind::Buffered,
-    );
+    test.assert_receipts_present_at_head(&[&account_in_stable_shard], ReceiptKind::Buffered);
     test.run_until_first_block_after_resharding();
-    assert_receipts_present(
-        &test.request_node(),
-        &[&account_in_stable_shard],
-        ReceiptKind::Buffered,
-    );
+    test.assert_receipts_present_at_head(&[&account_in_stable_shard], ReceiptKind::Buffered);
 
     let tx_check_height = resharding_height + DEFAULT_EPOCH_LENGTH;
     test.run_until_node_height(test.request_node_index(), tx_check_height);
@@ -391,8 +401,6 @@ fn slow_test_resharding_v3_buffered_receipts_towards_splitted_shard() {
 /// receipts will be sent must include the receipts stored in outgoing buffer to the parent shard,
 /// otherwise there will be no bandwidth grants to send them.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -444,18 +452,10 @@ fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
     }
 
     let resharding_height = test.run_until_resharding_block();
-    assert_receipts_present(
-        &test.request_node(),
-        &[&contract_in_stable_shard],
-        ReceiptKind::Buffered,
-    );
+    test.assert_receipts_present_at_head(&[&contract_in_stable_shard], ReceiptKind::Buffered);
 
     test.run_until_first_block_after_resharding();
-    assert_receipts_present(
-        &test.request_node(),
-        &[&contract_in_stable_shard],
-        ReceiptKind::Buffered,
-    );
+    test.assert_receipts_present_at_head(&[&contract_in_stable_shard], ReceiptKind::Buffered);
 
     test.run_until_node_height(request_node_index, resharding_height + 3);
     test.run_until_final_outcomes_succeeded(&txs);
@@ -467,8 +467,6 @@ fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_outgoing_receipts_towards_splitted_shard() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -510,8 +508,6 @@ fn slow_test_resharding_v3_outgoing_receipts_towards_splitted_shard() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_outgoing_receipts_from_splitted_shard() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -764,8 +760,6 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_yield_resume() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -798,10 +792,10 @@ fn slow_test_resharding_v3_yield_resume() {
     ];
 
     let resharding_height = test.run_until_resharding_block();
-    assert_receipts_present(&test.request_node(), &contracts, ReceiptKind::PromiseYield);
+    test.assert_receipts_present_at_head(&contracts, ReceiptKind::PromiseYield);
 
     test.run_until_first_block_after_resharding();
-    assert_receipts_present(&test.request_node(), &contracts, ReceiptKind::PromiseYield);
+    test.assert_receipts_present_at_head(&contracts, ReceiptKind::PromiseYield);
 
     // The first block of the new epoch is skipped, because the request node may see it before the
     // chunk producers do, which makes them reject the forwarded transaction as expired.
@@ -821,8 +815,6 @@ fn slow_test_resharding_v3_yield_resume() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_yield_resume_with_id() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -865,10 +857,10 @@ fn slow_test_resharding_v3_yield_resume_with_id() {
     ];
 
     let resharding_height = test.run_until_resharding_block();
-    assert_receipts_present(&test.request_node(), &contracts, ReceiptKind::PromiseYield);
+    test.assert_receipts_present_at_head(&contracts, ReceiptKind::PromiseYield);
 
     test.run_until_first_block_after_resharding();
-    assert_receipts_present(&test.request_node(), &contracts, ReceiptKind::PromiseYield);
+    test.assert_receipts_present_at_head(&contracts, ReceiptKind::PromiseYield);
 
     test.run_until_node_height_exactly(test.request_node_index(), resharding_height + 2);
     txs.extend([
@@ -896,8 +888,6 @@ fn slow_test_resharding_v3_yield_resume_with_id() {
 }
 
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_yield_timeout() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -931,10 +921,10 @@ fn slow_test_resharding_v3_yield_timeout() {
     ];
 
     let resharding_height = test.run_until_resharding_block();
-    assert_receipts_present(&test.request_node(), &contracts, ReceiptKind::PromiseYield);
+    test.assert_receipts_present_at_head(&contracts, ReceiptKind::PromiseYield);
 
     test.run_until_first_block_after_resharding();
-    assert_receipts_present(&test.request_node(), &contracts, ReceiptKind::PromiseYield);
+    test.assert_receipts_present_at_head(&contracts, ReceiptKind::PromiseYield);
 
     test.run_until_node_height(test.request_node_index(), resharding_height + 4);
     test.run_until_txs_succeeded(&txs);
@@ -948,8 +938,6 @@ fn slow_test_resharding_v3_yield_timeout() {
 /// Check that adding a new promise yield after resharding in one child doesn't
 /// leave the other child's promise yield indices with a dangling trie value.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_promise_yield_indices_gc_correctness() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -1021,8 +1009,6 @@ fn slow_test_resharding_v3_promise_yield_indices_gc_correctness() {
 /// Check that accumulating new delayed receipts after resharding in one child doesn't
 /// leave the other child's delayed receipts indices with a dangling trie value.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_delayed_receipts_gc_correctness() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();

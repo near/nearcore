@@ -1,5 +1,6 @@
 use crate::setup;
 use crate::setup::builder::TestLoopBuilder;
+use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::setups::derive_new_epoch_config_from_boundary;
 use itertools::Itertools;
 use near_async::time::Duration;
@@ -75,8 +76,9 @@ fn test_rpc_single_shard_tracking() {
 /// Tests that an archival node tracking a parent shard correctly tracks its children after resharding.
 /// Verifies that GC works as expected and only relevant chunk data is kept.
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Under spice the chunk extras of long final blocks were never garbage collected, while block
+// postprocessing split the parent shard before the chunk executor applied its last block. The
+// executor now splits it.
 fn test_archival_single_shard_tracking_when_resharding() {
     init_test_logger();
 
@@ -148,6 +150,14 @@ fn test_archival_single_shard_tracking_when_resharding() {
         },
         Duration::seconds(num_blocks_to_wait as i64),
     );
+    // With spice, GC counts the epochs to keep from the final execution head, which trails the
+    // final head, so it collects the first epoch later.
+    if cfg!(feature = "protocol_feature_spice") {
+        env.test_loop.run_until(
+            |_| chain_store.tail() >= EPOCH_LENGTH,
+            Duration::seconds(EPOCH_LENGTH as i64),
+        );
+    }
 
     let prev_hash = chain_store.final_head().unwrap().prev_block_hash;
     let prev_block = chain_store.get_block(&prev_hash).unwrap();
@@ -162,6 +172,7 @@ fn test_archival_single_shard_tracking_when_resharding() {
     assert_old_chunks_are_cleared(&chain_store, &expected_stored_shard_uids);
     // New chunks should no longer be produced for the parent shard.
     assert_new_chunks_exist(&chain_store, &shards_tracked_after_resharding);
+    assert_certification_kept_up(&env);
 }
 
 fn assert_old_chunks_are_cleared(

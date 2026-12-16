@@ -11,6 +11,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::state::FlatStateValue;
 use near_primitives::types::{AccountId, EpochId, NumShards};
+use near_primitives::version::ProtocolFeature;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::trie_store::get_shard_uid_mapping;
 use near_store::db::refcount::decode_value_with_rc;
@@ -140,7 +141,14 @@ impl TrieSanityCheck {
             if head.epoch_id == EpochId::default() {
                 continue;
             }
-            let final_head = client.chain.final_head().unwrap();
+            // Under spice flat heads and memtrie roots follow the final execution head.
+            let protocol_version =
+                client.epoch_manager.get_epoch_protocol_version(&head.epoch_id).unwrap();
+            let final_head = if ProtocolFeature::Spice.enabled(protocol_version) {
+                client.chain.chain_store().spice_final_execution_head().unwrap()
+            } else {
+                client.chain.final_head().unwrap()
+            };
             // At the end of an epoch, we unload memtries for shards we'll no longer track. Also,
             // the key/value equality comparison in assert_state_equal() is only guaranteed for
             // final blocks. So these two together mean that we should only check this when the head

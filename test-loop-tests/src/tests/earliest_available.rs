@@ -20,6 +20,7 @@ use super::sync::util::{
 };
 use crate::setup::builder::{MIN_BLOCK_PROD_TIME, TestLoopBuilder};
 use crate::utils::account::create_account_id;
+use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::setups::derive_new_epoch_config_from_boundary;
 use crate::utils::transactions::{execute_money_transfers, make_accounts};
 use near_async::messaging::Handler;
@@ -52,8 +53,9 @@ const GC_NUM_EPOCHS_TO_KEEP: u64 = 3;
 // block the node still serves state for (the child-layout block), not fail with
 // `MissingTrieValue`.
 #[test]
-// Spice uses a separate view/query path; resharding under spice is not covered here.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Under spice garbage collection never reached the resharding block, while block postprocessing
+// split the parent shard before the chunk executor applied its last block. The executor now splits
+// it.
 fn slow_test_earliest_available_after_resharding() {
     init_test_logger();
 
@@ -190,6 +192,7 @@ fn slow_test_earliest_available_after_resharding() {
         matches!(boundary_result, Err(QueryError::GarbageCollectedBlock { .. })),
         "query pinned to the wiped boundary block should be GarbageCollectedBlock, got: {boundary_result:?}"
     );
+    assert_certification_kept_up(&env);
 }
 
 // After a state sync `gc_stop_height` can fall below `tail` (the sync point), so

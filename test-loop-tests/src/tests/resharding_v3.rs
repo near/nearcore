@@ -1110,8 +1110,8 @@ impl ReshardingTest {
     }
 
     /// Runs until every transaction succeeded, reading the partial outcome from the request node
-    /// on each stop condition call. Panics if there are no transactions, a transaction failed or
-    /// its outcome is missing.
+    /// on each stop condition call. Panics if there are no transactions, a transaction failed or,
+    /// without spice, its outcome is missing.
     fn run_until_txs_succeeded(&mut self, txs: &[CryptoHash]) {
         assert!(!txs.is_empty(), "no transactions to wait for");
         let timeout = self.timeout();
@@ -1123,6 +1123,13 @@ impl ReshardingTest {
                     let outcome =
                         node.client().chain.chain_store().get_partial_transaction_result(tx_hash);
                     let status = match outcome {
+                        // Under spice an outcome is saved once the executor applies its chunk,
+                        // which can be after the wait starts.
+                        Err(Error::DBNotFoundErr(_))
+                            if cfg!(feature = "protocol_feature_spice") =>
+                        {
+                            return true;
+                        }
                         Err(err) => panic!("transaction {tx_hash} not found: {err}"),
                         Ok(outcome) => outcome.status,
                     };

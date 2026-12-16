@@ -87,6 +87,10 @@ pub struct ChunkExecutorActor {
     /// The blocks postprocessed since this actor started, in order.
     #[cfg(test)]
     pub(crate) postprocessed_blocks: Vec<CryptoHash>,
+    /// TEST ONLY. Leaves the parents applied at their last block unsplit, as a crash between the
+    /// apply's commit and the split's does.
+    #[cfg(feature = "test_features")]
+    pub adv_skip_split: bool,
 }
 
 /// Message with incoming unverified receipts corresponding to the block.
@@ -181,6 +185,8 @@ impl ChunkExecutorActor {
             resharding_manager,
             #[cfg(test)]
             postprocessed_blocks: Vec::new(),
+            #[cfg(feature = "test_features")]
+            adv_skip_split: false,
         }
     }
 
@@ -588,6 +594,10 @@ impl ChunkExecutorActor {
             return Ok(());
         };
         if children == [shard_uid] {
+            return Ok(());
+        }
+        #[cfg(feature = "test_features")]
+        if self.adv_skip_split {
             return Ok(());
         }
         let block = self.chain_store.get_block(block_hash)?;

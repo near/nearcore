@@ -25,6 +25,7 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
 use crate::utils::account::{create_validators_spec, validators_spec_clients};
+use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::setups::{derive_new_epoch_config_from_boundary, two_upgrades_voting_schedule};
 use itertools::Itertools;
 use near_async::time::Duration;
@@ -51,9 +52,8 @@ struct BlockRecord {
 /// must still be able to reshard and let its children produce chunks. Before the
 /// fix the children halt permanently.
 #[test]
-// Spice uses a separate chunk-validation path (`spice_validate_chunk_state_witness`)
-// that this fix and scenario don't cover; resharding under spice is not supported yet.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+// Under spice the parent's chunks stayed in blocks, as dropping their chunk endorsements does not
+// keep a chunk out of a spice block. The chunk drops now keep them out of block production.
 fn slow_test_resharding_parent_missing_full_epoch_before_split() {
     init_test_logger();
 
@@ -225,4 +225,5 @@ fn slow_test_resharding_parent_missing_full_epoch_before_split() {
          (parent's last chunk was in epoch {last_parent_chunk_epoch}, before the split epoch E={epoch_e}); \
          the resharded shard halted permanently",
     );
+    assert_certification_kept_up(&env);
 }
