@@ -103,7 +103,7 @@ const ProductionSection = ({ status }: { status: ValidatorStatus }) => {
                 <br />
                 Green field means that the validator endorses the PREVIOUS block.
                 <br />
-                Grey means that we didn&apos;t get any info from the validator.
+                Grey means that we have no info from the validator.
                 <br />
                 Other colors mean different amounts of skips.
             </p>
@@ -434,7 +434,7 @@ const ChunkCell = ({
                 );
             }
         } else {
-            contents.push(<div key="nochunk">No chunk collected</div>);
+            contents.push(<div key="no-chunk">No chunk collected</div>);
         }
         if (!collection.chunk_included) {
             classes.push('chunk-missing');
