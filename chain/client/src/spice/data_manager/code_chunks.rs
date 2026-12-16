@@ -1,11 +1,12 @@
+use super::by_height::ByHeight;
 use near_primitives::types::{AccountId, BlockHeight, SpiceChunkId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Per chunk whose block is known: the producers that sent its contract accesses.
 #[derive(Default)]
 pub(super) struct CodeChunks {
     /// Chunks whose block is known, by the block's height.
-    known: BTreeMap<BlockHeight, HashMap<SpiceChunkId, CodeChunk>>,
+    known: ByHeight<SpiceChunkId, CodeChunk>,
     /// Chunks below this height were pruned and are not recorded again.
     lowest_kept: BlockHeight,
 }
@@ -27,12 +28,12 @@ impl CodeChunks {
         if height < self.lowest_kept {
             return None;
         }
-        Some(self.known.entry(height).or_default().entry(chunk.clone()).or_default())
+        Some(self.known.get_or_insert_with(height, chunk.clone(), CodeChunk::default))
     }
 
     /// Forgets the chunks below `height` and keeps them from being recorded again.
     pub(super) fn prune_below(&mut self, height: BlockHeight) {
         self.lowest_kept = self.lowest_kept.max(height);
-        self.known = self.known.split_off(&self.lowest_kept);
+        self.known.prune_below(self.lowest_kept);
     }
 }

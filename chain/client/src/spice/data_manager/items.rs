@@ -1,9 +1,10 @@
+use super::by_height::ByHeight;
 use super::code_chunks::CodeChunks;
 use super::heights::ChainHeights;
 use super::item::CodedItem;
-use super::{AtHeight, CodedId, DataId, ReceiptProofId, remove_indexed};
+use super::{AtHeight, CodedId, DataId, ReceiptProofId};
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::ops::RangeBounds;
 
@@ -11,59 +12,60 @@ use std::ops::RangeBounds;
 #[derive(Default)]
 struct ItemMap {
     items: HashMap<DataId, CodedItem>,
-    by_height: BTreeMap<BlockHeight, HashSet<DataId>>,
+    /// The ids of every item, by height.
+    by_height: ByHeight<DataId>,
     /// The ids of the items that may be pulled, by height.
-    pullable: BTreeMap<BlockHeight, HashSet<DataId>>,
+    pullable: ByHeight<DataId>,
 }
 
 impl ItemMap {
     /// Tracks `item` under its own id.
     fn insert(&mut self, item: CodedItem) {
         let id = DataId::Coded(item.id.clone());
-        self.by_height.entry(item.height).or_default().insert(id.clone());
+        self.by_height.insert(item.height, id.clone(), ());
         self.items.insert(id, item);
     }
 
     fn remove(&mut self, id: &DataId) -> Option<CodedItem> {
         let item = self.items.remove(id)?;
-        remove_indexed(&mut self.by_height, item.height, id);
-        remove_indexed(&mut self.pullable, item.height, id);
+        self.by_height.remove(item.height, id);
+        self.pullable.remove(item.height, id);
         Some(item)
     }
 
     fn mark_pullable(&mut self, id: &DataId) {
         if let Some(item) = self.items.get(id) {
-            self.pullable.entry(item.height).or_default().insert(id.clone());
+            self.pullable.insert(item.height, id.clone(), ());
         }
     }
 
     fn stop_pulling(&mut self, id: &DataId) {
         if let Some(item) = self.items.get(id) {
-            remove_indexed(&mut self.pullable, item.height, id);
+            self.pullable.remove(item.height, id);
         }
     }
 
     /// The pullable ids at the `heights` lowest heights holding any.
     fn lowest_pullable(&self, heights: NonZeroUsize) -> impl Iterator<Item = &DataId> {
-        self.pullable.values().take(heights.get()).flatten()
+        self.pullable.by_height().take(heights.get()).flat_map(|(_, ids)| ids.keys())
     }
 
     fn ids_in(&self, heights: impl RangeBounds<BlockHeight>) -> impl Iterator<Item = &DataId> {
-        self.by_height.range(heights).flat_map(|(_, ids)| ids)
+        self.by_height.range(heights).map(|(_, id, ())| id)
     }
 
     fn heights_in(
         &self,
         heights: impl RangeBounds<BlockHeight>,
     ) -> impl Iterator<Item = BlockHeight> + '_ {
-        self.by_height.range(heights).map(|(height, _)| *height)
+        self.by_height.heights_in(heights)
     }
 
     fn heights_and_ids_in(
         &self,
         heights: impl RangeBounds<BlockHeight>,
     ) -> impl Iterator<Item = (BlockHeight, &DataId)> {
-        self.by_height.range(heights).flat_map(|(height, ids)| ids.iter().map(|id| (*height, id)))
+        self.by_height.range(heights).map(|(height, id, ())| (height, id))
     }
 }
 
@@ -89,7 +91,7 @@ pub(super) struct Items {
     // TODO(spice-data-distribution): consider a fallback for a shard whose release never arrives.
     pull_only: HashMap<ShardId, ItemMap>,
     /// The done receipt proofs of every map, by height.
-    done_receipt_proofs: BTreeMap<BlockHeight, HashSet<ReceiptProofId>>,
+    done_receipt_proofs: ByHeight<ReceiptProofId>,
     /// The senders of each chunk's contract accesses. Pruned below the witness kind's lowest
     /// needed height.
     code_chunks: CodeChunks,
@@ -193,7 +195,7 @@ impl Items {
             }
         };
         if let DataId::Coded(CodedId::ReceiptProof(proof)) = id {
-            remove_indexed(&mut self.done_receipt_proofs, item.height, proof);
+            self.done_receipt_proofs.remove(item.height, proof);
         }
         Some(item)
     }
@@ -221,7 +223,7 @@ impl Items {
         item.mark_done();
         let height = item.height;
         if let CodedId::ReceiptProof(proof) = id {
-            self.done_receipt_proofs.entry(height).or_default().insert(proof.clone());
+            self.done_receipt_proofs.insert(height, proof.clone(), ());
         }
     }
 
@@ -234,7 +236,7 @@ impl Items {
         &self,
         heights: impl RangeBounds<BlockHeight>,
     ) -> impl Iterator<Item = &ReceiptProofId> {
-        self.done_receipt_proofs.range(heights).flat_map(|(_, ids)| ids)
+        self.done_receipt_proofs.range(heights).map(|(_, id, ())| id)
     }
 
     /// The pullable pushed items at the `heights` lowest heights holding any.
@@ -296,7 +298,9 @@ impl Items {
 
     #[cfg(test)]
     pub(super) fn is_pullable(&self, id: &DataId) -> bool {
-        self.map_of(id).is_some_and(|map| map.pullable.values().any(|ids| ids.contains(id)))
+        self.map_of(id).is_some_and(|map| {
+            map.items.get(id).is_some_and(|item| map.pullable.contains(item.height, id))
+        })
     }
 
     #[cfg(test)]

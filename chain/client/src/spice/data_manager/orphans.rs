@@ -1,3 +1,4 @@
+use super::by_height::ByHeight;
 use super::received::ContractAccesses;
 use super::{
     CodedId, ContractAccessesOutcome, DATA_PARTS_RATIO, DataId, MAX_MERKLE_PROOF_ITEMS,
@@ -17,7 +18,7 @@ use near_primitives::reed_solomon::{reed_solomon_num_data_parts, reed_solomon_pa
 use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{AccountId, BlockHeight, EpochId, ShardId, SpiceChunkId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::mem;
 
 /// Bytes of parked messages a producer of a shard with `producers` producers may be charged for
@@ -103,7 +104,7 @@ pub(super) enum ParkOutcome {
 pub(super) struct OrphanPool {
     blocks: HashMap<CryptoHash, ParkedBlock>,
     /// The parked blocks by the final head height at which their first message was parked.
-    by_parked_at: BTreeMap<BlockHeight, HashSet<CryptoHash>>,
+    by_parked_at: ByHeight<CryptoHash>,
     /// What each sender's parked messages for each shard are charged.
     charged: HashMap<(AccountId, ShardId), u64>,
 }
@@ -245,8 +246,7 @@ impl OrphanPool {
         else {
             return;
         };
-        let kept = self.by_parked_at.split_off(&oldest_kept);
-        for block_hash in mem::replace(&mut self.by_parked_at, kept).into_values().flatten() {
+        for (block_hash, ()) in self.by_parked_at.take_below(oldest_kept) {
             let block = self.blocks.remove(&block_hash).expect("indexed blocks should be parked");
             for item in block.items.into_values() {
                 for (charge, _) in item.messages {
@@ -292,7 +292,7 @@ impl OrphanPool {
         node_final_height: BlockHeight,
     ) -> &mut ParkedBlock {
         self.blocks.entry(block_hash).or_insert_with(|| {
-            self.by_parked_at.entry(node_final_height).or_default().insert(block_hash);
+            self.by_parked_at.insert(node_final_height, block_hash, ());
             ParkedBlock {
                 parked_at: node_final_height,
                 items: HashMap::new(),
@@ -311,12 +311,7 @@ impl OrphanPool {
         }
         let parked_at = block.parked_at;
         self.blocks.remove(block_hash);
-        if let Some(hashes) = self.by_parked_at.get_mut(&parked_at) {
-            hashes.remove(block_hash);
-            if hashes.is_empty() {
-                self.by_parked_at.remove(&parked_at);
-            }
-        }
+        self.by_parked_at.remove(parked_at, block_hash);
     }
 }
 

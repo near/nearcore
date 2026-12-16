@@ -37,6 +37,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod by_height;
 mod item;
 mod manager;
 mod orphans;

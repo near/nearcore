@@ -1,5 +1,6 @@
 //! Fetch engine and serve side for SPICE data distribution.
 
+mod by_height;
 mod certification;
 mod code_chunks;
 mod data_id;
@@ -52,8 +53,7 @@ pub(crate) use received::{ContractAccesses, ReceivedData};
 pub use request::RequesterFault;
 pub(crate) use request::{NonEmptyOrdinals, RequestedItem, Requester};
 pub(crate) use serve::{Push, PushError, ServeError, ServeOutcome, SpiceDataServer};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::Hash;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -794,19 +794,5 @@ impl SpiceDataManager {
         }
         self.pulls.forget_requests(id);
         self.delivered_items.remove(id);
-    }
-}
-
-/// Removes `id` from `index` under `height`, dropping the height once it holds no id.
-fn remove_indexed<Id: Eq + Hash>(
-    index: &mut BTreeMap<BlockHeight, HashSet<Id>>,
-    height: BlockHeight,
-    id: &Id,
-) {
-    if let Some(ids) = index.get_mut(&height) {
-        ids.remove(id);
-        if ids.is_empty() {
-            index.remove(&height);
-        }
     }
 }
