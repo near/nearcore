@@ -61,6 +61,7 @@ impl<T: DomainSeparatedSignableMessage> SignedMessage<T> {
     /// caller can inspect the signature or the unverified payload for
     /// diagnostics. This is the API callers should reach for by default: it
     /// makes "I used the payload without verifying" unrepresentable.
+    #[must_use = "ignoring the result discards the payload and skips the signature check"]
     pub fn verify(self, public_key: &PublicKey) -> Result<T, Self> {
         if self.check_signature(public_key) { Ok(self.inner) } else { Err(self) }
     }
@@ -69,6 +70,7 @@ impl<T: DomainSeparatedSignableMessage> SignedMessage<T> {
     /// [`verify`](Self::verify) when the payload will be used afterwards; use
     /// this only when the signature result alone matters (e.g. metrics)
     /// and the wrapper must stay available.
+    #[must_use = "ignoring the result means treating the payload as verified without checking"]
     pub fn check_signature(&self, public_key: &PublicKey) -> bool {
         self.signature.verify(signing_hash(&self.inner).as_bytes(), public_key)
     }
