@@ -116,7 +116,7 @@ pub fn is_unversioned(workspace: &Workspace) -> anyhow::Result<()> {
         .members
         .iter()
         .filter(|pkg| {
-            pkg.parsed.publish.as_ref().is_none_or(|v| !v.is_empty())
+            utils::is_publishable(pkg)
                 && pkg.parsed.version != semver::Version::new(0, 0, 0)
         })
         .map(|pkg| Outlier {
