@@ -1,14 +1,16 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::utils::account::create_validator_ids;
+use crate::utils::node::TestLoopNode;
 use near_async::time::Duration;
 use near_chain_configs::test_genesis::ValidatorsSpec;
 use near_chain_configs::test_utils::{TESTING_INIT_BALANCE, TESTING_INIT_STAKE};
-use near_crypto::KeyType;
+use near_crypto::{InMemorySigner, KeyType, MlDsa65PublicKeyHandle, PublicKey, StakingKey};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::action::Action;
 use near_primitives::test_utils::create_test_signer;
-use near_primitives::types::AccountInfo;
-use near_primitives::validator_signer::InMemoryValidatorSigner;
+use near_primitives::types::{AccountId, AccountInfo};
+use near_primitives::validator_signer::{InMemoryValidatorSigner, PqSigner};
+use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use std::sync::Arc;
 
 #[test]
@@ -87,6 +89,92 @@ fn test_validator_key_mismatch_after_on_chain_rotation() {
     // is when check_validator_key_on_new_head fires and detects the mismatch.
     env.node_runner(2).run_until_new_epoch();
     env.node_runner(2).run_until_new_epoch();
+}
+
+/// Whether the head epoch of `node` has `account_id` as a validator with this ML-DSA key hash.
+fn is_validator_with_pq_key_hash(
+    node: &TestLoopNode<'_>,
+    account_id: &AccountId,
+    pq_key_hash: &MlDsa65PublicKeyHandle,
+) -> bool {
+    let epoch_id = node.head().epoch_id;
+    let validators = node.client().epoch_manager.get_epoch_all_validators(&epoch_id).unwrap();
+    validators.iter().any(|v| v.account_id() == account_id && v.pq_key_hash() == Some(pq_key_hash))
+}
+
+/// A validator staked with a hybrid staking key keeps running whatever ML-DSA key the node
+/// holds: the right one, another one, or none. The check only warns about a mismatch.
+#[test]
+fn test_validator_pq_key_mismatch_does_not_stop_node() {
+    init_test_logger();
+    if !ProtocolFeature::PostQuantumCheckpoints.enabled(PROTOCOL_VERSION) {
+        tracing::info!("skipping the test, PostQuantumCheckpoints is not enabled in this build");
+        return;
+    }
+
+    let epoch_length = 10;
+    let accounts = create_validator_ids(3);
+    let staker = &accounts[2];
+    let ed25519_signer =
+        || InMemorySigner::from_seed(staker.clone(), KeyType::ED25519, staker.as_str());
+    let pq_signer = |seed: &str| {
+        PqSigner::try_from(InMemorySigner::from_seed(staker.clone(), KeyType::MLDSA65, seed))
+            .unwrap()
+    };
+    let signer_with_pq = |seed: &str| {
+        InMemoryValidatorSigner::from_signer_with_pq(ed25519_signer(), pq_signer(seed))
+    };
+
+    let PublicKey::ED25519(ed25519) = ed25519_signer().public_key() else { panic!("not Ed25519") };
+    let pq_key_hash = pq_signer("registered").key_hash();
+    let hybrid_key = StakingKey::Hybrid { ed25519, pq_hash: pq_key_hash };
+
+    let validators: Vec<AccountInfo> = accounts[..2]
+        .iter()
+        .map(|account| AccountInfo {
+            account_id: account.clone(),
+            public_key: create_test_signer(account.as_str()).public_key(),
+            amount: TESTING_INIT_STAKE,
+        })
+        .collect();
+    let mut env = TestLoopBuilder::new()
+        .validators_spec(ValidatorsSpec::raw(validators, 2, 2, 2))
+        .add_non_validator_client(staker)
+        .add_user_account(staker, TESTING_INIT_BALANCE)
+        .epoch_length(epoch_length)
+        .build();
+
+    let stake_tx = env.node(0).tx_from_actions(
+        staker,
+        staker,
+        vec![Action::stake(TESTING_INIT_STAKE, hybrid_key)],
+    );
+    env.node_runner(0).run_tx(stake_tx, Duration::seconds(10));
+
+    // The new validator is the node 2, with the hash registered in the epoch.
+    let validator_signer = env.node(2).client().validator_signer.clone();
+    validator_signer.update(Some(Arc::new(signer_with_pq("registered"))));
+    env.node_runner(2).run_until(
+        |node| is_validator_with_pq_key_hash(node, staker, &pq_key_hash),
+        Duration::seconds(60),
+    );
+
+    // The check runs on the first head block of each epoch. The epoch in progress may have been
+    // checked already with the previous signer, so wait for two new epochs per signer: the second
+    // one is certain to be checked with the new signer.
+    let signers = [
+        signer_with_pq("registered"),
+        signer_with_pq("another"),
+        InMemoryValidatorSigner::from_signer(ed25519_signer()),
+    ];
+    for signer in signers {
+        validator_signer.update(Some(Arc::new(signer)));
+        for _ in 0..2 {
+            env.node_runner(2).run_until_new_epoch();
+            // Otherwise the check would return early and the test would prove nothing.
+            assert!(is_validator_with_pq_key_hash(&env.node(2), staker, &pq_key_hash));
+        }
+    }
 }
 
 #[test]

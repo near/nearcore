@@ -23,6 +23,7 @@
 * The `view_access_key`, `view_gas_key_nonces` and `single_access_key_changes` requests also accept a key handle (`ml-dsa-65-hash:...`) as `public_key`. In the Rust API these `public_key` fields, and the ones in the unknown access key and gas key errors, are now a `PublicKeyOrHandle` instead of a `PublicKey`.
 * Nodes now enforce [`network.decode_memory_limits`](docs/advanced_configuration/networking.md#decode-memory-limits) on borsh message bodies. They drop a message that takes up more memory than its limit and keep the connection open. ([#16925](https://github.com/near/nearcore/pull/16925))
 * The new histogram `near_peer_message_decode_charged_bytes` shows how much memory decoded borsh messages take up, by message size class. `near_dropped_message_by_type_and_reason_count` reports messages over their limit as `DecodeMemoryLimitExceeded`. ([#16925](https://github.com/near/nearcore/pull/16925))
+* A validator node can hold an optional ML-DSA-65 key in `validator_pq_key.json`, beside `validator_key.json`. The file name is the new `validator_pq_key_file` option of `config.json`. The key is loaded at start and at each config reload. A missing file is normal, and an undecodable file or one with another kind of key is skipped with a warning, so it never stops the node or cancels a reload. Once per epoch the node warns if the hash of this key differs from the key hash registered on chain for its validator account. Nothing signs with the key yet.
 
 ## [2.15.0]
 

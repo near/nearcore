@@ -49,6 +49,7 @@ use near_chunks::adapter::ShardsManagerRequestFromClient;
 use near_chunks::client::DecodedChunk;
 use near_chunks::logic::{create_partial_chunk, persist_chunk};
 use near_client_primitives::types::{BlockNotificationMessage, Error, StateSyncStatus, SyncStatus};
+use near_crypto::MlDsa65PublicKeyHandle;
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_epoch_manager::shard_tracker::ShardTracker;
@@ -237,7 +238,9 @@ impl Client {
     /// Skips if currently syncing (to avoid false positives when the key was
     /// rotated after the node's stale local head), and skips if the current
     /// epoch was already checked. Should be called on every new head block.
-    /// Panics if the local key does not match the key registered in the epoch.
+    /// Panics if the local key does not match the key registered in the epoch. The ML-DSA key is
+    /// checked against the key hash registered in the epoch too, but a mismatch (or a key on
+    /// only one side) is just a warning.
     pub(crate) fn check_validator_key_on_new_head(&mut self, block: &Block) {
         if self.sync_handler.sync_status.is_syncing() {
             return;
@@ -265,7 +268,24 @@ impl Client {
                 validator_id, local_key, on_chain_key,
             );
         }
+        let local_pq_key_hash = signer.pq_key_hash();
+        let registered_pq_key_hash = validator_stake.pq_key_hash().copied();
+        if local_pq_key_hash != registered_pq_key_hash {
+            tracing::warn!(
+                target: "client",
+                %validator_id,
+                ?epoch_id,
+                local_pq_key_hash = %display_pq_key_hash(local_pq_key_hash),
+                registered_pq_key_hash = %display_pq_key_hash(registered_pq_key_hash),
+                "the ML-DSA key of this node does not match the key hash registered on chain for \
+                 the validator. Update the ML-DSA key file or the staking key"
+            );
+        }
     }
+}
+
+fn display_pq_key_hash(hash: Option<MlDsa65PublicKeyHandle>) -> String {
+    hash.map_or_else(|| "none".to_string(), |hash| hash.to_string())
 }
 
 /// A collection of async computation spawners which will be used for various

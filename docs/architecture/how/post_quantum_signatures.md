@@ -22,11 +22,13 @@ Contracts can also verify ML-DSA-65 signatures on-chain through the
 `ml_dsa_verify` host function (§6).
 
 Scope of the integration: transaction signing, access keys, and the
-`ml_dsa_verify` host function. Validator keys and block/chunk signatures remain
-unchanged and are out of scope. NEAR-style and ETH-style implicit accounts are
-also unchanged. `0u` universal accounts (see
+`ml_dsa_verify` host function. Block/chunk signatures remain unchanged and are
+out of scope. NEAR-style and ETH-style implicit accounts are also unchanged.
+`0u` universal accounts (see
 [#16096](https://github.com/near/nearcore/issues/16096)) can be created with
-ML-DSA-65 full-access keys already installed (§3).
+ML-DSA-65 full-access keys already installed (§3). Validator keys are unchanged
+too, apart from the nightly hybrid staking key (§9) and the ML-DSA key on the
+validator node (§10), which nothing signs with yet.
 
 ## Key design decisions
 
@@ -277,6 +279,35 @@ staking key: the 32 bytes of the Ed25519 key, then the 32-byte hash
   covers the hashes. That makes them part of the epoch sync proof.
   `ValidatorStakeView::V2` carries the hash, so a light client can still
   recompute the hash of `next_bps`.
+
+### 10. ML-DSA key on the validator node
+
+The validator node can hold the ML-DSA-65 key whose hash its hybrid staking key
+carries. Nothing signs with it yet. Only registering the hash is nightly
+(`PostQuantumCheckpoints`). Loading the key and the check below do not depend on
+it, so on a build without it, a node with a key file warns once per epoch that
+no hash is registered.
+
+- `ValidatorSigner` holds the key, a `PqSigner` that only accepts an ML-DSA-65
+  key, next to the Ed25519 one (`pq_public_key`, `pq_key_hash`, `sign_pq`). The
+  Ed25519 key keeps every role, including the VRF. The debug output, which goes
+  to logs and to a label of a config metric, shows the ML-DSA key by its hash
+  (`ml-dsa-65-hash:<base58>`).
+- The key is read from `validator_pq_key.json` (`validator_pq_key_file` in
+  `config.json`), a key file like `validator_key.json`, at start and at each
+  config reload. A missing file is normal. An undecodable file, or one with a
+  key of another kind, is skipped with a warning, and never stops the node or
+  cancels a reload. The file is ignored without a validator key file.
+- Once per epoch, together with the Ed25519 key check
+  (`Client::check_validator_key_on_new_head`), the node compares the hash of its
+  ML-DSA key with `ValidatorStake::pq_key_hash` in its entry in the head's
+  epoch. If they differ, or only one side has a hash, it logs a warning with
+  both hashes (`current_validators` and `next_validators` of the `validators`
+  RPC response do not show the registered one) and runs on. Unlike an Ed25519
+  mismatch, this never panics.
+- Not covered: a command that generates the file, holding the old and the new
+  key while a validator changes its key, and a warning that the registered hash
+  changes in the next epoch.
 
 ## Caveats
 
