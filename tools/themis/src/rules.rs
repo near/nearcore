@@ -108,14 +108,20 @@ pub fn rust_version_matches_toolchain(workspace: &Workspace) -> anyhow::Result<(
     Ok(())
 }
 
-/// Ensure all crates are versioned to v0.0.0
+/// Ensure publishable crates inherit their version from the workspace via
+/// `version.workspace = true` rather than hardcoding one. Works on both
+/// master (version is 0.0.0) and release branches (version is bumped) since
+/// the check is on inheritance, not on the literal value. `publish = false`
+/// crates are exempt (notably `neard`, which hardcodes its own binary
+/// version independent of the shared crates.io version).
 pub fn is_unversioned(workspace: &Workspace) -> anyhow::Result<()> {
     let outliers = workspace
         .members
         .iter()
         .filter(|pkg| {
-            !pkg.parsed.metadata["workspaces"]["independent"].as_bool().unwrap_or(false)
-                && pkg.parsed.version != semver::Version::new(0, 0, 0)
+            utils::is_publishable(pkg)
+                && pkg.manifest.read(&["package", "version", "workspace"])
+                    != Some(&toml::Value::Boolean(true))
         })
         .map(|pkg| Outlier {
             path: pkg.parsed.manifest_path.clone(),
@@ -126,8 +132,11 @@ pub fn is_unversioned(workspace: &Workspace) -> anyhow::Result<()> {
 
     if !outliers.is_empty() {
         bail!(ComplianceError {
-            msg: "These packages shouldn't be versioned".to_string(),
-            expected: Some(Expected { value: "0.0.0".to_string(), reason: None }),
+            msg: "These packages should inherit their version from the workspace".to_string(),
+            expected: Some(Expected {
+                value: "version.workspace = true".to_string(),
+                reason: None
+            }),
             outliers,
         });
     }
@@ -396,6 +405,34 @@ pub fn recursively_publishable(workspace: &Workspace) -> anyhow::Result<()> {
                     )),
                 })
                 .collect(),
+        });
+    }
+    Ok(())
+}
+
+/// Ensure publishable crates give a version on every normal and build path
+/// dependency. `cargo publish` rejects a path dependency without a version.
+pub fn publishable_path_deps_have_version(workspace: &Workspace) -> anyhow::Result<()> {
+    let mut outliers = Vec::new();
+    for pkg in workspace.members.iter().filter(|pkg| utils::is_publishable(pkg)) {
+        for dep in &pkg.parsed.dependencies {
+            if !matches!(dep.kind, DependencyKind::Normal | DependencyKind::Build) {
+                continue;
+            }
+            if dep.path.is_some() && dep.req == semver::VersionReq::STAR {
+                outliers.push(Outlier {
+                    path: pkg.parsed.manifest_path.clone(),
+                    found: Some(dep.name.clone()),
+                    extra: None,
+                });
+            }
+        }
+    }
+    if !outliers.is_empty() {
+        bail!(ComplianceError {
+            msg: "These publishable crates have a path dependency without a version; add `version` to the entry in [workspace.dependencies] or in the crate manifest".to_string(),
+            expected: None,
+            outliers,
         });
     }
     Ok(())
