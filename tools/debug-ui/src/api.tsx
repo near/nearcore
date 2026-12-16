@@ -606,6 +606,12 @@ export function fetchValidatorStatus(addr: string): Promise<ValidatorStatusRespo
     return fetchJson(`http://${addr}/debug/api/validator_status`);
 }
 
+export type ClientConfig = Record<string, unknown>;
+
+export function fetchClientConfig(addr: string): Promise<ClientConfig> {
+    return fetchJson(`http://${addr}/debug/client_config`);
+}
+
 export type ApiEntityDataEntryValue = string | ApiEntityData;
 export type ApiEntityData = { entries: ApiEntityDataEntry[] };
 export type ApiEntityDataEntry = { name: string; value: ApiEntityDataEntryValue };

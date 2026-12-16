@@ -2,6 +2,7 @@ import './App.scss';
 import { NavLink, Navigate, Route, Routes, useParams } from 'react-router-dom';
 import { ActorsView } from './ActorsView';
 import { ChainAndChunkInfoView } from './ChainAndChunkInfoView';
+import { ClientConfigView } from './ClientConfigView';
 import { ClusterView } from './ClusterView';
 import { EpochInfoView } from './EpochInfoView';
 import { HeaderBar } from './HeaderBar';
@@ -41,6 +42,9 @@ export const App = () => {
                 <NavLink to="../validator_info" className={navLinkClassName}>
                     Validator Info
                 </NavLink>
+                <NavLink to="../client_config" className={navLinkClassName}>
+                    Client Config
+                </NavLink>
                 <NavLink to="../cluster" className={navLinkClassName}>
                     Cluster View
                 </NavLink>
@@ -67,6 +71,7 @@ export const App = () => {
                 </Route>
                 <Route path="sync_info" element={<SyncInfoView addr={addr}></SyncInfoView>} />
                 <Route path="validator_info" element={<ValidatorInfoView addr={addr} />} />
+                <Route path="client_config" element={<ClientConfigView addr={addr} />} />
                 <Route path="cluster" element={<ClusterView initialAddr={addr} />} />
                 <Route path="entity_debug" element={<EntityDebugView addr={addr} />} />
                 <Route path="actors" element={<ActorsView addr={addr} />} />
