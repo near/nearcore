@@ -1044,6 +1044,7 @@ fn test_execution_result_for_chunk(chunk_header: &ShardChunkHeader) -> ChunkExec
         // Using chunk_hash makes sure that each chunk has a different execution result.
         chunk_extra: ChunkExtra::new_with_only_state_root(&chunk_header.chunk_hash().0),
         outgoing_receipts_root: CryptoHash::default(),
+        split_children_congestion_info: None,
     }
 }
 

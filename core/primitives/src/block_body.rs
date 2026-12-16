@@ -100,6 +100,7 @@ pub struct SpiceBlockBodyV3 {
     PartialEq,
     ProtocolSchema,
 )]
+#[allow(clippy::large_enum_variant)]
 pub enum SpiceCoreStatement {
     Endorsement(SpiceEndorsementCoreStatement),
     ChunkExecutionResult { chunk_id: SpiceChunkId, execution_result: ChunkExecutionResult },

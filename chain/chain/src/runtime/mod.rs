@@ -7,6 +7,7 @@ use crate::runtime::metrics::{
     DYNAMIC_RESHARDING_SHARD_MEMORY_USAGE, set_proposed_split_metrics,
 };
 use crate::runtime::signer_overlay::SignerOverlay;
+use crate::spice::chunk_application::read_receipt_groups;
 use crate::types::{
     ApplyChunkBlockContext, ApplyChunkResult, ApplyChunkShardContext, ParentPostStateNodes,
     PendingTxCheckResult, PrepareTransactionsBlockContext, PrepareTransactionsLimit,
@@ -1812,6 +1813,17 @@ impl RuntimeAdapter for NightshadeRuntime {
 
         let proof_limit = config.witness_config.main_storage_proof_size_soft_limit;
         trie = trie.recording_reads_with_proof_size_limit(proof_limit);
+        // Under SPICE, `split_children_congestion_info` reads the parent's receipt groups from what
+        // the apply of its last chunk before a split records. The apply knows only the prev block,
+        // so every apply in the epoch before the split reads them.
+        if ProtocolFeature::Spice.enabled(protocol_version) {
+            let next_epoch_id =
+                self.epoch_manager.get_next_epoch_id_from_prev_block(&block.prev_block_hash)?;
+            let next_shard_layout = self.epoch_manager.get_shard_layout(&next_epoch_id)?;
+            if let Some([_, _]) = next_shard_layout.get_children_shards_uids(shard_id).as_deref() {
+                read_receipt_groups(&trie, &self.epoch_manager.get_shard_layout(&epoch_id)?)?;
+            }
+        }
 
         match self.process_state_update(
             trie,

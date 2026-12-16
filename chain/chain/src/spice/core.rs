@@ -141,6 +141,7 @@ impl SpiceCoreReader {
             Ok(Some(Arc::new(ChunkExecutionResult {
                 chunk_extra,
                 outgoing_receipts_root: CryptoHash::default(),
+                split_children_congestion_info: None,
             })))
         } else {
             Ok(get_execution_result_from_store(&self.chain_store, block_header.hash(), shard_id))

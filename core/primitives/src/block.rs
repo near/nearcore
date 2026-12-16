@@ -1067,8 +1067,11 @@ mod tests {
             BandwidthRequests::empty(),
             None,
         );
-        let execution_result =
-            ChunkExecutionResult { chunk_extra, outgoing_receipts_root: CryptoHash::default() };
+        let execution_result = ChunkExecutionResult {
+            chunk_extra,
+            outgoing_receipts_root: CryptoHash::default(),
+            split_children_congestion_info: None,
+        };
         let certified_results = vec![BlockExecutionResults(HashMap::from([(
             ShardId::new(0),
             Arc::new(execution_result),

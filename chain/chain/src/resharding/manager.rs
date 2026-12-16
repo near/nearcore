@@ -380,17 +380,26 @@ impl ReshardingManager {
             let bytes = receipt_groups.total_size();
             let gas = receipt_groups.total_gas();
 
-            congestion_info
-                .remove_buffered_receipt_gas(gas)
-                .expect("Buffered gas must not exceed congestion info buffered gas");
-            congestion_info
-                .remove_receipt_bytes(bytes)
-                .expect("Buffered size must not exceed congestion info buffered size");
+            congestion_info.remove_buffered_receipt_gas(gas).map_err(|_| {
+                Error::ReshardingError(format!(
+                    "gas buffered to shard {shard_id} exceeds congestion info buffered gas"
+                ))
+            })?;
+            congestion_info.remove_receipt_bytes(bytes).map_err(|_| {
+                Error::ReshardingError(format!(
+                    "size buffered to shard {shard_id} exceeds congestion info receipt bytes"
+                ))
+            })?;
         }
 
         // The right child does not inherit any buffered receipts. The
         // congestion info must match this invariant.
-        assert_eq!(congestion_info.buffered_receipts_gas(), 0);
+        if congestion_info.buffered_receipts_gas() != 0 {
+            return Err(Error::ReshardingError(format!(
+                "congestion info buffered gas exceeds the receipt groups by {}",
+                congestion_info.buffered_receipts_gas()
+            )));
+        }
 
         Ok(congestion_info)
     }

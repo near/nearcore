@@ -292,6 +292,7 @@ fn store_execution_result(store: &Store, chunk_id: &SpiceChunkId) {
     let execution_result = ChunkExecutionResult {
         chunk_extra: ChunkExtra::new_with_only_state_root(&chunk_id.block_hash),
         outgoing_receipts_root: CryptoHash::default(),
+        split_children_congestion_info: None,
     };
     store_update.insert_ser(DBCol::execution_results(), &key, &execution_result);
     store_update.commit();

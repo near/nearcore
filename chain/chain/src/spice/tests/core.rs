@@ -221,6 +221,7 @@ fn test_last_certified_state_root_when_execution_results_column_is_partially_wri
     let column_result = ChunkExecutionResult {
         chunk_extra: ChunkExtra::new_with_only_state_root(&column_state_root),
         outgoing_receipts_root: CryptoHash::default(),
+        split_children_congestion_info: None,
     };
     save_execution_result_for_block(&chain, &b1, column_shard, column_result);
 
@@ -2087,6 +2088,7 @@ pub(super) fn test_execution_result_for_chunk(
         // Using chunk_hash makes sure that each chunk has a different execution result.
         chunk_extra: ChunkExtra::new_with_only_state_root(&chunk_header.chunk_hash().0),
         outgoing_receipts_root: CryptoHash::default(),
+        split_children_congestion_info: None,
     }
 }
 
@@ -2209,6 +2211,7 @@ fn execution_result_core_statement(
         execution_result: ChunkExecutionResult {
             chunk_extra: ChunkExtra::new_with_only_state_root(&CryptoHash::default()),
             outgoing_receipts_root: CryptoHash::default(),
+            split_children_congestion_info: None,
         },
     }
 }
@@ -2344,6 +2347,7 @@ fn test_uncertified_validator_proposals_execution_results_fallback() {
     let execution_result = ChunkExecutionResult {
         chunk_extra: make_chunk_extra_with_proposals(proposals),
         outgoing_receipts_root: CryptoHash::default(),
+        split_children_congestion_info: None,
     };
     save_execution_result_for_block(&chain, &block, shard_id, execution_result);
 

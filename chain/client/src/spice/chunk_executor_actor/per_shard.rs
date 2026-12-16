@@ -16,6 +16,7 @@ use near_chain::chain::{NewChunkData, NewChunkResult, ShardContext, StorageConte
 use near_chain::sharding::{get_receipts_shuffle_salt, shuffle_receipt_proofs};
 use near_chain::spice::chunk_application::{
     ChunkPersistenceConfig, apply_chunk_postprocessing, build_spice_apply_chunk_block_context,
+    split_children_congestion_info,
 };
 use near_chain::spice::core::SpiceCoreReader;
 use near_chain::types::ApplyChunkResult;
@@ -42,7 +43,8 @@ use near_primitives::stateless_validation::contract_distribution::{CodeHash, Con
 use near_primitives::stateless_validation::stored_chunk_state_transition_data::StoredChunkStateTransitionData;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{
-    BlockExecutionResults, BlockHeight, ChunkExecutionResult, Gas, NumBlocks, ShardId, SpiceChunkId,
+    BlockExecutionResults, BlockHeight, ChildrenCongestionInfo, ChunkExecutionResult, Gas,
+    NumBlocks, ShardId, SpiceChunkId,
 };
 use near_primitives::utils::get_block_shard_id;
 use near_primitives::validator_signer::ValidatorSigner;
@@ -656,6 +658,9 @@ impl PerShardChunkExecutor {
             )?;
         self.save_produced_receipts(&block_hash, &receipt_proofs);
 
+        // Endorsing and distributing come before saving the result, so a node that crashes in
+        // between applies the chunk and sends them again. Failing them must not keep it from
+        // saving the result.
         if let Some(my_signer) = self.validator_signer.get() {
             // Endorse if we are a chunk validator (regardless of producer status).
             let validators_at_height = self.epoch_manager.get_chunk_validator_assignments(
@@ -663,13 +668,13 @@ impl PerShardChunkExecutor {
                 shard_id,
                 block.header().height(),
             )?;
-            if validators_at_height.contains(my_signer.validator_id()) {
+            let endorsed = if validators_at_height.contains(my_signer.validator_id()) {
                 self.send_chunk_endorsement(
                     &block,
                     &my_signer,
                     &new_chunk_result,
                     outgoing_receipts_root,
-                );
+                )
             } else if self
                 .epoch_manager
                 .get_validator_by_account_id(&epoch_id, my_signer.validator_id())
@@ -681,7 +686,12 @@ impl PerShardChunkExecutor {
                     &my_signer,
                     &new_chunk_result,
                     outgoing_receipts_root,
-                );
+                )
+            } else {
+                Ok(())
+            };
+            if let Err(err) = endorsed {
+                tracing::error!(target: "chunk_executor", ?err, %block_hash, %shard_id, "failed to endorse chunk");
             }
 
             // Distribute witness and receipts if we are the chunk producer for the shard.
@@ -689,7 +699,9 @@ impl PerShardChunkExecutor {
                 self.epoch_manager.get_epoch_chunk_producers_for_shard(&epoch_id, shard_id)?;
             if epoch_producers.contains(my_signer.validator_id()) {
                 self.send_outgoing_receipts(&block, receipt_proofs.clone());
-                self.distribute_witness(&block, &new_chunk_result)?;
+                if let Err(err) = self.distribute_witness(&block, &new_chunk_result) {
+                    tracing::error!(target: "chunk_executor", ?err, %block_hash, %shard_id, "failed to distribute witness");
+                }
             }
         }
         // RPC nodes skip endorsement/distribution above; persistence below still runs.
@@ -716,15 +728,29 @@ impl PerShardChunkExecutor {
         my_signer: &ValidatorSigner,
         new_chunk_result: &NewChunkResult,
         outgoing_receipts_root: CryptoHash,
-    ) -> SpiceChunkEndorsement {
+    ) -> Result<SpiceChunkEndorsement, Error> {
         let NewChunkResult { shard_uid, gas_limit, apply_result } = new_chunk_result;
-        let execution_result =
-            new_execution_result(*gas_limit, apply_result, outgoing_receipts_root);
-        SpiceChunkEndorsement::new(
+        let Some(proof) = &apply_result.proof else {
+            return Err(Error::Other("chunk apply recorded no reads".to_string()));
+        };
+        let split_children_congestion_info = split_children_congestion_info(
+            self.epoch_manager.as_ref(),
+            block.hash(),
+            shard_uid.shard_id(),
+            &proof.nodes,
+            apply_result,
+        )?;
+        let execution_result = new_execution_result(
+            *gas_limit,
+            apply_result,
+            outgoing_receipts_root,
+            split_children_congestion_info,
+        );
+        Ok(SpiceChunkEndorsement::new(
             SpiceChunkId { block_hash: *block.hash(), shard_id: shard_uid.shard_id() },
             execution_result,
             my_signer,
-        )
+        ))
     }
 
     fn send_chunk_endorsement(
@@ -733,13 +759,13 @@ impl PerShardChunkExecutor {
         my_signer: &ValidatorSigner,
         new_chunk_result: &NewChunkResult,
         outgoing_receipts_root: CryptoHash,
-    ) {
+    ) -> Result<(), Error> {
         let endorsement = self.build_chunk_endorsement(
             block,
             my_signer,
             new_chunk_result,
             outgoing_receipts_root,
-        );
+        )?;
         send_spice_chunk_endorsement(
             endorsement.clone(),
             self.epoch_manager.as_ref(),
@@ -748,6 +774,7 @@ impl PerShardChunkExecutor {
         );
         self.core_writer_sender
             .send(SpiceChunkEndorsementMessage(endorsement, RecvMessagePermit::none()));
+        Ok(())
     }
 
     // Record our endorsement locally without broadcasting: the chunk isn't fallback-eligible yet so
@@ -758,15 +785,16 @@ impl PerShardChunkExecutor {
         my_signer: &ValidatorSigner,
         new_chunk_result: &NewChunkResult,
         outgoing_receipts_root: CryptoHash,
-    ) {
+    ) -> Result<(), Error> {
         let endorsement = self.build_chunk_endorsement(
             block,
             my_signer,
             new_chunk_result,
             outgoing_receipts_root,
-        );
+        )?;
         self.core_writer_sender
             .send(SpiceChunkEndorsementMessage(endorsement, RecvMessagePermit::none()));
+        Ok(())
     }
 
     fn distribute_witness(
@@ -1007,9 +1035,10 @@ fn new_execution_result(
     gas_limit: Gas,
     apply_result: &ApplyChunkResult,
     outgoing_receipts_root: CryptoHash,
+    split_children_congestion_info: Option<ChildrenCongestionInfo>,
 ) -> ChunkExecutionResult {
     let chunk_extra = apply_result.to_chunk_extra(gas_limit);
-    ChunkExecutionResult { chunk_extra, outgoing_receipts_root }
+    ChunkExecutionResult { chunk_extra, outgoing_receipts_root, split_children_congestion_info }
 }
 
 /// Whether the block `hash` at `height` is on the canonical chain.

@@ -1,6 +1,7 @@
 use self::chunk_extra::ChunkExtra;
 use crate::account::{AccessKey, Account};
 use crate::borsh_bounded;
+use crate::congestion_info::CongestionInfo;
 use crate::errors::EpochError;
 use crate::hash::CryptoHash;
 use crate::merkle::merklize;
@@ -1471,6 +1472,25 @@ pub struct SpiceChunkId {
 pub struct ChunkExecutionResult {
     pub chunk_extra: ChunkExtra,
     pub outgoing_receipts_root: CryptoHash,
+    /// When the next block splits the chunk's shard, each child's congestion info after the
+    /// split, which the children's first chunks take.
+    pub split_children_congestion_info: Option<ChildrenCongestionInfo>,
+}
+
+/// The shard id and congestion info of each child of a split.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
+pub struct ChildrenCongestionInfo {
+    pub left: (ShardId, CongestionInfo),
+    pub right: (ShardId, CongestionInfo),
 }
 
 /// Merkle leaf committing to a single chunk's certified execution result: its roots, and the
@@ -1650,13 +1670,16 @@ mod tests {
     use super::chunk_extra::ChunkExtra;
     use super::validator_stake::ValidatorStake;
     use super::{
-        ChunkExecutionResult, ChunkExecutionRoots, ChunkExecutionRootsV1, SpiceChunkId,
-        compute_chunk_execution_root,
+        ChildrenCongestionInfo, ChunkExecutionResult, ChunkExecutionRoots, ChunkExecutionRootsV1,
+        SpiceChunkId, compute_chunk_execution_root,
     };
     use crate::bandwidth_scheduler::BandwidthRequests;
     use crate::congestion_info::CongestionInfo;
     use crate::hash::CryptoHash;
     use crate::merkle::merklize;
+    use crate::test_utils::{
+        assert_bounded_decode_matches_plain, assert_bounded_decode_matches_plain_on_truncations,
+    };
     use near_crypto::{KeyType, PublicKey};
     use near_primitives_core::types::{Balance, Gas, ShardId};
 
@@ -1676,7 +1699,11 @@ mod tests {
             BandwidthRequests::empty(),
             None,
         );
-        ChunkExecutionResult { chunk_extra, outgoing_receipts_root }
+        ChunkExecutionResult {
+            chunk_extra,
+            outgoing_receipts_root,
+            split_children_congestion_info: None,
+        }
     }
 
     #[test]
@@ -1719,6 +1746,42 @@ mod tests {
         ];
         let expected = merklize(&expected_leaves).0;
         assert_eq!(got, expected);
+    }
+
+    /// The children's congestion info at a split changes the chunk execution root, and a result
+    /// carrying it decodes the same with the bounded decoder as with the plain one.
+    #[test]
+    fn test_split_children_congestion_info_in_root_and_bounded_decode() {
+        const LEFT_CHILD_BUFFERED_GAS: Gas = Gas::from_gas(700);
+
+        let chunk_id = SpiceChunkId {
+            block_hash: CryptoHash::hash_bytes(b"block"),
+            shard_id: ShardId::new(0),
+        };
+        let without_split = execution_result(
+            CryptoHash::hash_bytes(b"state"),
+            CryptoHash::hash_bytes(b"outcome"),
+            CryptoHash::hash_bytes(b"receipts"),
+        );
+        let mut left_congestion_info = CongestionInfo::default();
+        left_congestion_info.add_buffered_receipt_gas(LEFT_CHILD_BUFFERED_GAS).unwrap();
+        let with_split = ChunkExecutionResult {
+            split_children_congestion_info: Some(ChildrenCongestionInfo {
+                left: (ShardId::new(1), left_congestion_info),
+                right: (ShardId::new(2), CongestionInfo::default()),
+            }),
+            ..without_split.clone()
+        };
+
+        assert_ne!(
+            compute_chunk_execution_root([(&chunk_id, &with_split)].into_iter()),
+            compute_chunk_execution_root([(&chunk_id, &without_split)].into_iter())
+        );
+        let bytes = borsh::to_vec(&with_split).unwrap();
+        let decoded = assert_bounded_decode_matches_plain::<ChunkExecutionResult>(&bytes)
+            .expect("a result with the children's congestion info should decode");
+        assert_eq!(decoded, with_split);
+        assert_bounded_decode_matches_plain_on_truncations::<ChunkExecutionResult>(&bytes);
     }
 
     fn new_validator_stake(stake: Balance) -> ValidatorStake {

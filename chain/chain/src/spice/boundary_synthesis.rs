@@ -83,7 +83,11 @@ pub fn execution_result_and_receipt_proofs_from_pre_spice_apply(
             outgoing_receipts,
         )?;
     Ok((
-        ChunkExecutionResult { chunk_extra: chunk_extra.as_ref().clone(), outgoing_receipts_root },
+        ChunkExecutionResult {
+            chunk_extra: chunk_extra.as_ref().clone(),
+            outgoing_receipts_root,
+            split_children_congestion_info: None,
+        },
         receipt_proofs,
     ))
 }
@@ -299,6 +303,7 @@ pub fn execution_result_from_pre_spice_child(
     Ok(Some(ChunkExecutionResult {
         chunk_extra,
         outgoing_receipts_root: *chunk_header.prev_outgoing_receipts_root(),
+        split_children_congestion_info: None,
     }))
 }
 
@@ -826,6 +831,7 @@ mod tests {
         let execution_result = ChunkExecutionResult {
             chunk_extra: ChunkExtra::new_with_only_state_root(&CryptoHash::hash_bytes(b"a")),
             outgoing_receipts_root: CryptoHash::default(),
+            split_children_congestion_info: None,
         };
         assert_eq!(
             check_pre_spice_execution_result(

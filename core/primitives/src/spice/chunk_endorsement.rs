@@ -325,6 +325,7 @@ mod tests {
             ChunkExecutionResult {
                 chunk_extra: ChunkExtra::new_with_only_state_root(&CryptoHash::default()),
                 outgoing_receipts_root: CryptoHash::default(),
+                split_children_congestion_info: None,
             },
             signer,
         )

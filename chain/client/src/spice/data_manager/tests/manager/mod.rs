@@ -36,6 +36,7 @@ fn certifying_block(prev: &Block, chunk_ids: &[SpiceChunkId]) -> Arc<Block> {
             execution_result: ChunkExecutionResult {
                 chunk_extra: ChunkExtra::new_with_only_state_root(&chunk_id.block_hash),
                 outgoing_receipts_root: CryptoHash::default(),
+                split_children_congestion_info: None,
             },
         })
         .collect();
@@ -272,6 +273,7 @@ impl TestManager {
         let execution_result = ChunkExecutionResult {
             chunk_extra: ChunkExtra::new_with_only_state_root(block.hash()),
             outgoing_receipts_root: CryptoHash::default(),
+            split_children_congestion_info: None,
         };
         let mut store_update = self.store.store_update();
         store_update.insert_ser(

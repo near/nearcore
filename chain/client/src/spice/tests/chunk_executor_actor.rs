@@ -521,6 +521,7 @@ fn find_chunk_execution_result(
             return ChunkExecutionResult {
                 chunk_extra: Arc::unwrap_or_clone(chunk_extra),
                 outgoing_receipts_root,
+                split_children_congestion_info: None,
             };
         }
     }

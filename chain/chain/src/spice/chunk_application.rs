@@ -1,4 +1,5 @@
 use crate::Block;
+use crate::resharding::manager::ReshardingManager;
 use crate::spice::core::get_execution_result_from_store;
 use crate::types::{ApplyChunkBlockContext, ApplyChunkResult, RuntimeAdapter};
 use crate::update_shard::NewChunkResult;
@@ -8,19 +9,26 @@ use near_epoch_manager::shard_tracker::ShardTracker;
 use near_primitives::bandwidth_scheduler::BlockBandwidthRequests;
 use near_primitives::block::BlockHeader;
 use near_primitives::chunk_apply_stats::ChunkApplyStats;
-use near_primitives::congestion_info::{BlockCongestionInfo, ExtendedCongestionInfo};
+use near_primitives::congestion_info::{
+    BlockCongestionInfo, CongestionInfo, ExtendedCongestionInfo,
+};
+use near_primitives::errors::StorageError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{
     ProcessedReceipt, ProcessedReceiptMetadata, ReceiptSource, ReceiptToTxInfo,
 };
 use near_primitives::shard_layout::{ShardLayout, ShardUId};
+use near_primitives::state::PartialState;
 use near_primitives::transaction::ExecutionOutcomeWithProof;
-use near_primitives::types::{BlockExecutionResults, BlockHeight, ShardId};
+use near_primitives::types::{BlockExecutionResults, BlockHeight, ChildrenCongestionInfo, ShardId};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::trie_store::TrieStoreUpdateAdapter;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
-use near_store::{StoreUpdate, WrappedTrieChanges};
+use near_store::trie::ops::resharding::RetainMode;
+use near_store::trie::outgoing_metadata::ReceiptGroupsQueue;
+use near_store::{PartialStorage, StoreUpdate, Trie, TrieAccess, TrieChanges, WrappedTrieChanges};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 /// Column-gating flags read by `apply_chunk_postprocessing`. Lives in the
 /// chain crate so both the spice executor and the chain-side apply path
@@ -303,6 +311,93 @@ pub fn spice_shard_congestion_info(
     Some(ExtendedCongestionInfo::new(congestion_info, 0))
 }
 
+/// When the block after `block_hash` splits `shard_id`, each child's congestion info after the
+/// split, from the parent's state after its chunk at `block_hash` applies. `None` otherwise.
+///
+/// Reads that state from the apply's recorded reads (`pre_state`) and new trie nodes, so chunk
+/// validators compute it from the state witness. The apply reads what this needs, see
+/// `read_receipt_groups`.
+pub fn split_children_congestion_info(
+    epoch_manager: &dyn EpochManagerAdapter,
+    block_hash: &CryptoHash,
+    shard_id: ShardId,
+    pre_state: &PartialState,
+    apply_result: &ApplyChunkResult,
+) -> Result<Option<ChildrenCongestionInfo>, Error> {
+    if !epoch_manager.is_next_block_epoch_start(block_hash)? {
+        return Ok(None);
+    }
+    let parent_shard_layout =
+        epoch_manager.get_shard_layout(&epoch_manager.get_epoch_id(block_hash)?)?;
+    let child_shard_layout = epoch_manager.get_shard_layout_from_prev_block(block_hash)?;
+    let parent_congestion_info = apply_result
+        .congestion_info
+        .ok_or_else(|| Error::Other("apply result lacks congestion info".to_string()))?;
+    children_congestion_info(
+        &parent_shard_layout,
+        &child_shard_layout,
+        shard_id,
+        parent_congestion_info,
+        pre_state,
+        apply_result.trie_changes.trie_changes(),
+    )
+}
+
+fn children_congestion_info(
+    parent_shard_layout: &ShardLayout,
+    child_shard_layout: &ShardLayout,
+    shard_id: ShardId,
+    parent_congestion_info: CongestionInfo,
+    PartialState::TrieValues(pre_state_nodes): &PartialState,
+    trie_changes: &TrieChanges,
+) -> Result<Option<ChildrenCongestionInfo>, Error> {
+    let Some(&[left_child, right_child]) =
+        child_shard_layout.get_children_shards_uids(shard_id).as_deref()
+    else {
+        return Ok(None);
+    };
+    let new_nodes =
+        trie_changes.insertions().iter().map(|insertion| Arc::from(insertion.payload()));
+    let all_nodes = pre_state_nodes.iter().cloned().chain(new_nodes).collect();
+    let parent_trie = Trie::from_recorded_storage(
+        PartialStorage { nodes: PartialState::TrieValues(all_nodes) },
+        trie_changes.new_root,
+    );
+    let left_child_congestion_info = ReshardingManager::get_child_congestion_info(
+        &parent_trie,
+        parent_shard_layout,
+        parent_congestion_info,
+        child_shard_layout,
+        &left_child,
+        RetainMode::Left,
+    )?;
+    let right_child_congestion_info = ReshardingManager::get_child_congestion_info(
+        &parent_trie,
+        parent_shard_layout,
+        parent_congestion_info,
+        child_shard_layout,
+        &right_child,
+        RetainMode::Right,
+    )?;
+    Ok(Some(ChildrenCongestionInfo {
+        left: (left_child.shard_id(), left_child_congestion_info),
+        right: (right_child.shard_id(), right_child_congestion_info),
+    }))
+}
+
+/// Reads the receipt groups `split_children_congestion_info` reads, so that the parent's apply
+/// records them. Reading them before the apply suffices: the path to a key after the apply holds
+/// only the apply's new nodes and nodes on the path to that key before it.
+pub fn read_receipt_groups(
+    trie: &dyn TrieAccess,
+    parent_shard_layout: &ShardLayout,
+) -> Result<(), StorageError> {
+    for shard_id in parent_shard_layout.shard_ids() {
+        ReceiptGroupsQueue::load(trie, shard_id)?;
+    }
+    Ok(())
+}
+
 fn build_block_bandwidth_requests(
     block_header: &BlockHeader,
     prev_block_execution_results: &BlockExecutionResults,
@@ -343,8 +438,6 @@ fn build_block_congestion_info(
     // Keyed by this block's shards (consumed when applying its chunks); the
     // prev-block mapping only locates the source execution result, keyed by the
     // prev block's shard layout.
-    // TODO(spice-resharding): across a resharding boundary both children map to the
-    // same parent and inherit its congestion info unsplit. See dynamic_resharding.md.
     for shard_id in shard_layout.shard_ids() {
         let (_, prev_block_shard_id, _) =
             epoch_manager.get_prev_shard_id_from_prev_hash(prev_block_hash, shard_id)?;
@@ -352,7 +445,22 @@ fn build_block_congestion_info(
             .0
             .get(&prev_block_shard_id)
             .expect("block execution result should contain execution results for all shards");
-        let congestion_info = prev_shard_execution_result.chunk_extra.congestion_info();
+        // The children of a split take their part of the parent's congestion info.
+        let congestion_info = if prev_block_shard_id == shard_id {
+            prev_shard_execution_result.chunk_extra.congestion_info()
+        } else {
+            let (_, congestion_info) = prev_shard_execution_result
+                .split_children_congestion_info
+                .iter()
+                .flat_map(|children| [children.left, children.right])
+                .find(|(child_shard_id, _)| *child_shard_id == shard_id)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "execution result of split parent {prev_block_shard_id} lacks congestion info of child {shard_id}"
+                    ))
+                })?;
+            congestion_info
+        };
         // Always 0: missing chunks apply as empty new chunks, so shards never
         // stall (see chunk_executor_actor.rs); no missed-chunk backpressure.
         let missed_chunks_count = 0;
@@ -398,4 +506,104 @@ pub fn shards_applied_itself(
         .shard_ids()
         .filter(|shard_id| applies_chunk_itself(shard_tracker, block, *shard_id))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{children_congestion_info, read_receipt_groups};
+    use crate::resharding::manager::ReshardingManager;
+    use bytesize::ByteSize;
+    use near_primitives::congestion_info::CongestionInfo;
+    use near_primitives::shard_layout::{ShardLayout, ShardUId};
+    use near_primitives::types::{Gas, ShardId, StateChangeCause};
+    use near_store::test_utils::TestTriesBuilder;
+    use near_store::trie::ops::resharding::RetainMode;
+    use near_store::trie::outgoing_metadata::{OutgoingMetadatas, ReceiptGroupsConfig};
+    use near_store::{Trie, TrieUpdate};
+
+    /// The children's congestion info from an apply's recorded reads and new nodes matches the one
+    /// from the parent's full state, though the apply itself reads one receipt group only.
+    #[test]
+    fn test_children_congestion_info_from_recorded_reads() {
+        let parent_shard_layout = ShardLayout::multi_shard(3, 3);
+        let boundary_account = "test1.5".parse().unwrap();
+        let parent_shard_uid = parent_shard_layout.account_id_to_shard_uid(&boundary_account);
+        let child_shard_layout =
+            ShardLayout::derive_shard_layout(&parent_shard_layout, boundary_account);
+        let receiving_shards: Vec<ShardId> = parent_shard_layout
+            .shard_ids()
+            .filter(|shard_id| *shard_id != parent_shard_uid.shard_id())
+            .collect();
+        let tries = TestTriesBuilder::new().with_shard_layout(parent_shard_layout.clone()).build();
+        let groups_config = ReceiptGroupsConfig::default_config();
+
+        let mut update =
+            TrieUpdate::new(tries.get_trie_for_shard(parent_shard_uid, Trie::EMPTY_ROOT));
+        let mut metadatas = OutgoingMetadatas::new(groups_config);
+        for (shard_id, kb) in [(receiving_shards[0], 10), (receiving_shards[1], 40)] {
+            metadatas
+                .update_on_receipt_pushed(
+                    shard_id,
+                    ByteSize::kb(kb),
+                    Gas::from_gas(10 * kb),
+                    &mut update,
+                )
+                .unwrap();
+        }
+        update.commit(StateChangeCause::InitialState);
+        let trie_changes = update.finalize().unwrap().trie_changes;
+        let mut store_update = tries.store_update();
+        let state_root = tries.apply_all(&trie_changes, parent_shard_uid, &mut store_update);
+        store_update.commit();
+
+        let trie =
+            tries.get_trie_for_shard(parent_shard_uid, state_root).recording_reads_new_recorder();
+        read_receipt_groups(&trie, &parent_shard_layout).unwrap();
+        let mut update = TrieUpdate::new(trie);
+        let mut metadatas =
+            OutgoingMetadatas::load(&update, [receiving_shards[0]], groups_config).unwrap();
+        metadatas
+            .update_on_receipt_pushed(
+                receiving_shards[0],
+                ByteSize::kb(20),
+                Gas::from_gas(200),
+                &mut update,
+            )
+            .unwrap();
+        update.commit(StateChangeCause::InitialState);
+        let result = update.finalize().unwrap();
+        let mut store_update = tries.store_update();
+        let new_root = tries.apply_all(&result.trie_changes, parent_shard_uid, &mut store_update);
+        store_update.commit();
+
+        let mut parent_congestion_info = CongestionInfo::default();
+        parent_congestion_info.add_buffered_receipt_gas(Gas::from_gas(700)).unwrap();
+        parent_congestion_info.add_receipt_bytes(ByteSize::kb(70).as_u64()).unwrap();
+        let children = children_congestion_info(
+            &parent_shard_layout,
+            &child_shard_layout,
+            parent_shard_uid.shard_id(),
+            parent_congestion_info,
+            &result.trie.recorded_storage().unwrap().nodes,
+            &result.trie_changes,
+        )
+        .unwrap()
+        .unwrap();
+        let parent_trie = tries.get_trie_for_shard(parent_shard_uid, new_root);
+        for ((child, congestion_info), retain_mode) in
+            [(children.left, RetainMode::Left), (children.right, RetainMode::Right)]
+        {
+            let child_shard_uid = ShardUId::from_shard_id_and_layout(child, &child_shard_layout);
+            let expected = ReshardingManager::get_child_congestion_info(
+                &parent_trie,
+                &parent_shard_layout,
+                parent_congestion_info,
+                &child_shard_layout,
+                &child_shard_uid,
+                retain_mode,
+            )
+            .unwrap();
+            assert_eq!(congestion_info, expected);
+        }
+    }
 }

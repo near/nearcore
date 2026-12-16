@@ -565,6 +565,7 @@ fn spice_core_statements_certifying_block(
                 None,
             ),
             outgoing_receipts_root: CryptoHash::default(),
+            split_children_congestion_info: None,
         };
         let validators = epoch_manager
             .get_chunk_validator_assignments(

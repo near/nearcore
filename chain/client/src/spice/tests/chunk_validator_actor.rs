@@ -465,6 +465,7 @@ fn test_chunk_endorsement(
                 None,
             ),
             outgoing_receipts_root,
+            split_children_congestion_info: None,
         },
         &create_test_signer(&validator),
     )

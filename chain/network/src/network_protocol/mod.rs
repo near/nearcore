@@ -1027,6 +1027,7 @@ impl From<T2MessageBody> for TieredMessageBody {
 )]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
+#[allow(clippy::large_enum_variant)]
 pub enum T1MessageBody {
     BlockApproval(Approval) = 0,
     VersionedPartialEncodedChunk(Box<PartialEncodedChunk>) = 1,

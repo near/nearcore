@@ -3,7 +3,9 @@ use crate::sharding::{get_receipts_shuffle_salt, shuffle_receipt_proofs};
 use crate::spice::boundary_chunk_validation::{
     BoundaryReplay, pre_validate_boundary_chunk_state_witness, replay_boundary_implicit_transitions,
 };
-use crate::spice::chunk_application::build_spice_apply_chunk_block_context;
+use crate::spice::chunk_application::{
+    build_spice_apply_chunk_block_context, split_children_congestion_info,
+};
 use crate::stateless_validation::chunk_validation::get_resharding_transition;
 use crate::store::filter_incoming_receipts_for_shard;
 use crate::types::MaybePinnedMemtrieRoot;
@@ -239,7 +241,7 @@ pub fn spice_validate_chunk_state_witness(
     // the same witnesses.
     let SpicePreValidationOutput { new_chunk_data, boundary_replays, undelivered_receipts } =
         pre_validation_output;
-    let (chunk_extra, mut outgoing_receipts) = {
+    let (chunk_extra, split_children_congestion_info, mut outgoing_receipts) = {
         let gas_limit = new_chunk_data.gas_limit;
         let NewChunkResult { apply_result: mut main_apply_result, .. } = apply_new_chunk(
             ApplyChunkReason::ValidateChunkStateWitness,
@@ -251,10 +253,21 @@ pub fn spice_validate_chunk_state_witness(
             MaybePinnedMemtrieRoot::no_memtries(),
             None,
         )?;
+        // A boundary result is synthesized from a pre-spice apply, which leaves it `None`.
+        let split_children_congestion_info = match &state_witness {
+            SpiceChunkStateWitness::V1(_) => split_children_congestion_info(
+                epoch_manager,
+                block_hash,
+                shard_id,
+                state_witness.pre_state(),
+                &main_apply_result,
+            )?,
+            SpiceChunkStateWitness::Boundary(_) => None,
+        };
         let outgoing_receipts = std::mem::take(&mut main_apply_result.outgoing_receipts);
         let chunk_extra = main_apply_result.to_chunk_extra(gas_limit);
 
-        (chunk_extra, outgoing_receipts)
+        (chunk_extra, split_children_congestion_info, outgoing_receipts)
     };
 
     let chunk_extra = match &state_witness {
@@ -274,7 +287,11 @@ pub fn spice_validate_chunk_state_witness(
     let outgoing_receipts_hashes = Chain::build_receipts_hashes(&outgoing_receipts, &shard_layout)?;
     let (outgoing_receipts_root, _) = merklize(&outgoing_receipts_hashes);
 
-    let execution_result = ChunkExecutionResult { chunk_extra, outgoing_receipts_root };
+    let execution_result = ChunkExecutionResult {
+        chunk_extra,
+        outgoing_receipts_root,
+        split_children_congestion_info,
+    };
     Ok(execution_result)
 }
 
@@ -1317,6 +1334,7 @@ pub(super) mod tests {
                     Arc::new(ChunkExecutionResult {
                         chunk_extra: ChunkExtra::new_with_only_state_root(&genesis_state_root),
                         outgoing_receipts_root: root,
+                        split_children_congestion_info: None,
                     }),
                 );
             }
@@ -1513,7 +1531,11 @@ pub(super) mod tests {
                 apply_result.outgoing_receipts,
             )
             .unwrap();
-            let execution_result = ChunkExecutionResult { chunk_extra, outgoing_receipts_root };
+            let execution_result = ChunkExecutionResult {
+                chunk_extra,
+                outgoing_receipts_root,
+                split_children_congestion_info: None,
+            };
 
             (apply_result.proof.unwrap().nodes, execution_result)
         }
