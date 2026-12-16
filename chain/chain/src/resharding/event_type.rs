@@ -10,7 +10,10 @@ use near_primitives::types::{AccountId, BlockHeight, EpochId};
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::trie_store::get_shard_uid_mapping;
-use near_store::db::{SCHEDULED_RESHARDING_EVENT_PREFIX, scheduled_resharding_event_key};
+use near_store::db::{
+    SCHEDULED_RESHARDING_EVENT_PREFIX, scheduled_resharding_event_key,
+    scheduled_resharding_event_parent_prefix,
+};
 use near_store::flat::{BlockInfo, FlatStorageReshardingStatus, FlatStorageStatus};
 use near_store::{DBCol, ShardUId, Store, StoreUpdate};
 use std::collections::{BTreeMap, BTreeSet};
@@ -130,11 +133,11 @@ impl ReshardingEventType {
     /// Loads all scheduled `ReshardingSplitShardParams` persisted under `SCHEDULED_RESHARDING_EVENT_PREFIX`.
     pub fn load_scheduled_split_events(store: &Store) -> Vec<ReshardingSplitShardParams> {
         store
-            .iter_prefix_ser::<Vec<ReshardingSplitShardParams>>(
+            .iter_prefix_ser::<ReshardingSplitShardParams>(
                 DBCol::Misc,
                 SCHEDULED_RESHARDING_EVENT_PREFIX,
             )
-            .flat_map(|(_, events)| events)
+            .map(|(_, event)| event)
             .collect()
     }
 
@@ -143,32 +146,23 @@ impl ReshardingEventType {
         store: &Store,
         parent_shard: ShardUId,
     ) -> Vec<ReshardingSplitShardParams> {
+        let prefix = scheduled_resharding_event_parent_prefix(parent_shard);
         store
-            .get_ser::<Vec<ReshardingSplitShardParams>>(
-                DBCol::Misc,
-                &scheduled_resharding_event_key(parent_shard),
-            )
-            .unwrap_or_default()
+            .iter_prefix_ser::<ReshardingSplitShardParams>(DBCol::Misc, &prefix)
+            .map(|(_, event)| event)
+            .collect()
     }
 
-    /// Appends `event` to the per-parent scheduled resharding events list in `store_update`
-    /// if not already present (preserving fork candidates at the resharding boundary while
-    /// avoiding cross-parent read-modify-write contention).
+    /// Persists `event` under its own `(parent_shard, resharding_block.hash)` key so concurrent
+    /// fork commits and obsolete-candidate pruning never overwrite each other.
     pub fn save_scheduled_split_event(
-        store: &Store,
         store_update: &mut StoreUpdate,
         event: &ReshardingSplitShardParams,
     ) {
-        let chain_store = store.chain_store();
-        let mut events = Self::load_scheduled_split_events_for_parent(store, event.parent_shard);
-        events.retain(|existing| !Self::is_finalized_out(&chain_store, existing));
-        if !events.contains(event) {
-            events.push(event.clone());
-        }
         store_update.set(
             DBCol::Misc,
-            &scheduled_resharding_event_key(event.parent_shard),
-            &borsh::to_vec(&events).unwrap(),
+            &scheduled_resharding_event_key(event.parent_shard, &event.resharding_block.hash),
+            &borsh::to_vec(event).unwrap(),
         );
     }
 
@@ -210,34 +204,34 @@ impl ReshardingEventType {
                 != Some(params.resharding_block.hash)
     }
 
-    /// Deletes the per-parent scheduled resharding events key for `parent_shard`.
+    /// Deletes all per-candidate scheduled resharding event keys for `parent_shard`.
     pub fn remove_scheduled_split_events_for_parent(
+        store: &Store,
         store_update: &mut StoreUpdate,
         parent_shard: ShardUId,
     ) {
-        store_update.delete(DBCol::Misc, &scheduled_resharding_event_key(parent_shard));
+        let prefix = scheduled_resharding_event_parent_prefix(parent_shard);
+        for (key, _) in store.iter_prefix(DBCol::Misc, &prefix) {
+            store_update.delete(DBCol::Misc, &key);
+        }
     }
 
-    /// Prunes inactive or finalized-out scheduled events for `parent_shard`, deleting the key
-    /// only if no active non-finalized candidates remain on disk.
+    /// Prunes inactive or finalized-out scheduled event keys for `parent_shard` without touching
+    /// other candidate keys.
     pub fn prune_scheduled_split_events_for_parent(
         store: &Store,
         chain_store: &ChainStoreAdapter,
         store_update: &mut StoreUpdate,
         parent_shard: ShardUId,
     ) {
-        let mut persisted = Self::load_scheduled_split_events_for_parent(store, parent_shard);
-        persisted.retain(|event| {
-            Self::is_split_active(store, event) && !Self::is_finalized_out(chain_store, event)
-        });
-        if persisted.is_empty() {
-            Self::remove_scheduled_split_events_for_parent(store_update, parent_shard);
-        } else {
-            store_update.set(
-                DBCol::Misc,
-                &scheduled_resharding_event_key(parent_shard),
-                &borsh::to_vec(&persisted).unwrap(),
-            );
+        let prefix = scheduled_resharding_event_parent_prefix(parent_shard);
+        for (key, event) in
+            store.iter_prefix_ser::<ReshardingSplitShardParams>(DBCol::Misc, &prefix)
+        {
+            if !Self::is_split_active(store, &event) || Self::is_finalized_out(chain_store, &event)
+            {
+                store_update.delete(DBCol::Misc, &key);
+            }
         }
     }
 
@@ -505,21 +499,12 @@ mod tests {
                 next_epoch_id: EpochId::default(),
             },
         );
-        ReshardingEventType::save_scheduled_split_event(&store, &mut store_update, &stale_fork);
+        ReshardingEventType::save_scheduled_split_event(&mut store_update, &stale_fork);
         store_update.commit();
 
-        let mut store_update = store.store_update();
-        ReshardingEventType::save_scheduled_split_event(
-            &store,
-            &mut store_update,
-            &canonical_pending,
-        );
-        store_update.commit();
-        assert_eq!(
-            ReshardingEventType::load_scheduled_split_events_for_parent(&store, parent_shard),
-            vec![stale_fork.clone(), canonical_pending.clone()]
-        );
-
+        // Prepare an uncommitted prune update after `stale_fork` is finalized out, then commit a
+        // concurrent save of `canonical_pending` before committing the prune. Pruning must only
+        // delete `stale_fork` and leave `canonical_pending` intact.
         let mut store_update = store.store_update();
         store_update.set_ser(
             DBCol::BlockMisc,
@@ -535,14 +520,19 @@ mod tests {
         store_update.set_ser(DBCol::BlockHeight, &index_to_bytes(10), &canonical_hash_10);
         store_update.commit();
 
-        let mut store_update = store.store_update();
+        let mut prune_update = store.store_update();
         ReshardingEventType::prune_scheduled_split_events_for_parent(
             &store,
             &chain_store,
-            &mut store_update,
+            &mut prune_update,
             parent_shard,
         );
-        store_update.commit();
+
+        let mut save_update = store.store_update();
+        ReshardingEventType::save_scheduled_split_event(&mut save_update, &canonical_pending);
+        save_update.commit();
+
+        prune_update.commit();
 
         assert!(ReshardingEventType::is_finalized_out(&chain_store, &stale_fork));
         assert!(!ReshardingEventType::is_finalized_out(&chain_store, &canonical_pending));

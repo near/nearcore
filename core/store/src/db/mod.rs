@@ -1,5 +1,6 @@
 use crate::{DBCol, deserialized_column};
 use near_fmt::{AbbrBytes, StorageKey};
+use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::types::ShardId;
 use std::collections::HashSet;
@@ -82,9 +83,18 @@ pub const SCHEDULED_RESHARDING_EVENT_PREFIX: &[u8] = b"SCHEDULED_RESHARDING_EVEN
 pub const LATEST_WITNESSES_INFO: &[u8] = b"LATEST_WITNESSES_INFO";
 pub const INVALID_WITNESSES_INFO: &[u8] = b"INVALID_WITNESSES_INFO";
 
-pub fn scheduled_resharding_event_key(parent_shard: ShardUId) -> Vec<u8> {
+pub fn scheduled_resharding_event_parent_prefix(parent_shard: ShardUId) -> Vec<u8> {
     let mut key = SCHEDULED_RESHARDING_EVENT_PREFIX.to_vec();
     key.extend_from_slice(&parent_shard.to_bytes());
+    key
+}
+
+pub fn scheduled_resharding_event_key(
+    parent_shard: ShardUId,
+    resharding_block_hash: &CryptoHash,
+) -> Vec<u8> {
+    let mut key = scheduled_resharding_event_parent_prefix(parent_shard);
+    key.extend_from_slice(resharding_block_hash.as_ref());
     key
 }
 

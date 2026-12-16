@@ -549,6 +549,7 @@ impl TrieStateResharder {
         }
         store_update.delete(DBCol::Misc, TRIE_STATE_RESHARDING_STATUS_KEY);
         ReshardingEventType::remove_scheduled_split_events_for_parent(
+            &store,
             &mut store_update,
             parent_shard_uid,
         );
@@ -848,11 +849,7 @@ mod tests {
             boundary_account: test.boundary_account.clone(),
             resharding_block,
         };
-        ReshardingEventType::save_scheduled_split_event(
-            &store,
-            &mut store_update,
-            &scheduled_event,
-        );
+        ReshardingEventType::save_scheduled_split_event(&mut store_update, &scheduled_event);
         let terminal_status = TrieStateReshardingStatus::new(
             test.parent_shard,
             None,

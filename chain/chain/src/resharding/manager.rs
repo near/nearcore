@@ -298,11 +298,7 @@ impl ReshardingManager {
         // and child ChunkExtra so a restart before ReshardingActor starts splitting
         // can re-schedule resharding without chain-history heuristics.
         let mut misc_update = self.store.store_update();
-        ReshardingEventType::save_scheduled_split_event(
-            &self.store,
-            &mut misc_update,
-            split_shard_event,
-        );
+        ReshardingEventType::save_scheduled_split_event(&mut misc_update, split_shard_event);
         chain_store_update.merge(misc_update);
         chain_store_update.merge(store_update.into());
         chain_store_update.commit();
