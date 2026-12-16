@@ -326,3 +326,38 @@ pub enum DebugStatusResponse {
     // The state parts already requested.
     RequestedStateParts(Vec<RequestedStatePartsView>),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ApprovalAtHeightStatus, ApprovalInner};
+    use near_primitives::hash::CryptoHash;
+    use near_time::Utc;
+
+    // Locks in the on-the-wire shape of `ApprovalAtHeightStatus.approvals`: a map
+    // keyed by account id whose values are `[ApprovalInner, <iso-8601 string>]`.
+    // The debug UI depends on this exact encoding, and the tuple's `Utc` is
+    // serialized through a custom helper that nothing else exercises.
+    #[test]
+    fn approval_at_height_status_serializes_utc_as_iso() {
+        let time = Utc::from_unix_timestamp_nanos(1_709_582_343_123_456_789i128).unwrap();
+        let mut status = ApprovalAtHeightStatus::default();
+        status.approvals.insert(
+            "alice.near".parse().unwrap(),
+            (ApprovalInner::Endorsement(CryptoHash::default()), time),
+        );
+        status.approvals.insert("bob.near".parse().unwrap(), (ApprovalInner::Skip(123), time));
+        status.ready_at = Some(time);
+
+        let value: serde_json::Value = serde_json::to_value(&status).unwrap();
+        let iso = "2024-03-04T19:59:03.123456789Z";
+        assert_eq!(value["ready_at"], iso);
+
+        let alice = &value["approvals"]["alice.near"];
+        assert_eq!(alice[0]["Endorsement"], CryptoHash::default().to_string());
+        assert_eq!(alice[1], iso);
+
+        let bob = &value["approvals"]["bob.near"];
+        assert_eq!(bob[0]["Skip"], 123);
+        assert_eq!(bob[1], iso);
+    }
+}

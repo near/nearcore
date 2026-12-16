@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Fragment, ReactNode } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { DebugBlockStatus, DebugChunkStatus, fetchBlockStatus } from './api';
 import './CongestionControlView.scss';
 
@@ -8,11 +9,16 @@ type CongestionControlViewProps = {
 };
 
 export const CongestionControlView = ({ addr }: CongestionControlViewProps) => {
+    const [searchParams] = useSearchParams();
+    const heightParam = searchParams.get('height');
+    const startingHeight = heightParam != null ? Number(heightParam) : null;
     const {
         data: response,
         error,
         isLoading,
-    } = useQuery(['congestionBlockStatus', addr], () => fetchBlockStatus(addr, null, null, null));
+    } = useQuery(['congestionBlockStatus', addr, startingHeight], () =>
+        fetchBlockStatus(addr, startingHeight, null, null)
+    );
 
     if (isLoading) {
         return <div>Loading...</div>;
@@ -22,9 +28,10 @@ export const CongestionControlView = ({ addr }: CongestionControlViewProps) => {
     }
 
     const blocks = response ? sortBlocks(response.status_response.BlockStatus.blocks) : [];
+    const title = startingHeight != null ? `Blocks from ${startingHeight}` : 'Congestion control';
     return (
         <div className="congestion-control-view">
-            <h1>Congestion control</h1>
+            <h1>{title}</h1>
             <p className="explanation">
                 <b>delayed</b>: sum of gas in currently delayed receipts
                 <br />
@@ -41,9 +48,8 @@ export const CongestionControlView = ({ addr }: CongestionControlViewProps) => {
     );
 };
 
-// Mirrors the legacy page's sort: primarily by block_height, with block_timestamp
-// used only as a secondary tie-breaker (reduced to a sub-1 fractional part so it
-// can't dominate height).
+// Sort descending by block_height; block_timestamp is only a tie-breaker and
+// is reduced to a sub-1 fractional part so it can't dominate height.
 function sortBlocks(blocks: DebugBlockStatus[]): DebugBlockStatus[] {
     const key = (b: DebugBlockStatus) => b.block_height + ((b.block_timestamp / 1e12) % 1);
     return [...blocks].sort((a, b) => key(b) - key(a));
@@ -137,7 +143,7 @@ const CongestionLevelCell = ({ level }: { level: number | null | undefined }): R
 
 const NotAvailable = () => <td className="not-available">N/A</td>;
 
-const TGAS = 1024 ** 4;
+const TGAS = 1e12;
 const MIB = 1024 ** 2;
 
 function toTgas(gas: number): string {

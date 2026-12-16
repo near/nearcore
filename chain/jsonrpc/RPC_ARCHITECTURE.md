@@ -90,7 +90,7 @@ The socket is bound eagerly (before spawning), so callers can be sure the server
 | `/metrics` | GET | Prometheus metrics |
 | `/openapi.json` | GET | OpenAPI specification |
 
-When `enable_debug_rpc` is true, additional routes under `/debug` and `/debug/api/` are registered.
+When `enable_debug_rpc` is true, additional routes under `/debug/api/` and `/debug/client_config` are registered. The React UI in `tools/debug-ui/` consumes these endpoints.
 
 Middleware: CORS (configurable via `cors_allowed_origins`) and request body size limit (default 10MB).
 

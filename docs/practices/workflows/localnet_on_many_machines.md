@@ -54,7 +54,7 @@ And if everything goes well, the nodes should communicate and start producing bl
 
 ## Troubleshooting
 
-The debug mode is enabled by default, so you should be able to see what's going on by going to ``http://machine1:RPC_ADDR_PORT/debug``
+The debug mode is enabled by default. To inspect a node, point the debug UI (`tools/debug-ui/`) at `machine1:RPC_ADDR_PORT`.
 
 ### If node keeps saying "waiting for peers"
 

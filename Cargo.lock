@@ -4186,6 +4186,7 @@ dependencies = [
  "near-primitives",
  "near-time",
  "serde",
+ "serde_json",
  "strum",
  "thiserror 2.0.21",
  "tracing",
