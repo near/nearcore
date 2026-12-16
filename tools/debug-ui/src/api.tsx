@@ -112,39 +112,39 @@ export type SyncStatusView =
     | 'AwaitingPeers'
     | 'NoSync'
     | {
-        EpochSync:
-        | 'NotStarted'
-        | {
-            InProgress: {
-                source_peer_height: number;
-                source_peer_id: string;
-                attempt_time: string;
-            };
-        }
-        | 'Done';
-    }
+          EpochSync:
+              | 'NotStarted'
+              | {
+                    InProgress: {
+                        source_peer_height: number;
+                        source_peer_id: string;
+                        attempt_time: string;
+                    };
+                }
+              | 'Done';
+      }
     | {
-        HeaderSync: {
-            start_height: number;
-            current_height: number;
-            highest_height: number;
-        };
-    }
+          HeaderSync: {
+              start_height: number;
+              current_height: number;
+              highest_height: number;
+          };
+      }
     | {
-        StateSync: {
-            sync_hash: string;
-            sync_status: { [shard_id: number]: string };
-            download_tasks: string[];
-            computation_tasks: string[];
-        };
-    }
+          StateSync: {
+              sync_hash: string;
+              sync_status: { [shard_id: number]: string };
+              download_tasks: string[];
+              computation_tasks: string[];
+          };
+      }
     | {
-        BlockSync: {
-            start_height: number;
-            current_height: number;
-            highest_height: number;
-        };
-    };
+          BlockSync: {
+              start_height: number;
+              current_height: number;
+              highest_height: number;
+          };
+      };
 
 export interface DebugBlockStatusData {
     blocks: DebugBlockStatus[];
@@ -226,15 +226,13 @@ export function normalizeShardsSizeAndParts(
 ): NormalizedShardSizes {
     if (isLegacyShardsSizeAndParts(value)) {
         return {
-            entries: value.map(
-                ([shardSize, statePartsCount, stateHeaderExists], shardIndex) => ({
-                    shard_id: -1,
-                    shard_index: shardIndex,
-                    shard_size: shardSize,
-                    state_parts_count: statePartsCount,
-                    state_header_exists: stateHeaderExists,
-                })
-            ),
+            entries: value.map(([shardSize, statePartsCount, stateHeaderExists], shardIndex) => ({
+                shard_id: -1,
+                shard_index: shardIndex,
+                shard_size: shardSize,
+                state_parts_count: statePartsCount,
+                state_header_exists: stateHeaderExists,
+            })),
             keyedByShardId: false,
         };
     }
@@ -440,6 +438,79 @@ export interface ChainProcessingStatusResponse {
     };
 }
 
+export type ApprovalInner = { Endorsement: string } | { Skip: number };
+
+// The server used to emit `near_time::Utc` as the `time` crate's default 9-tuple
+// `[year, ordinal_day, h, m, s, ns, off_h, off_m, off_s]`; it now serializes
+// Utc fields as ISO-8601 strings. Debug-UI accepts both so a frontend deployed
+// ahead of the node binary still renders correctly.
+export type OffsetDateTimeTuple = [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number
+];
+export type TimeValue = string | OffsetDateTimeTuple;
+
+export interface ApprovalHistoryEntry {
+    parent_height: number;
+    target_height: number;
+    approval_creation_time: TimeValue;
+    timer_started_ago_millis: number;
+    expected_delay_millis: number;
+}
+
+export interface ChunkCollection {
+    shard_id: number;
+    chunk_producer: string;
+    received_time: TimeValue | null;
+    chunk_included: boolean;
+}
+
+export interface ApprovalAtHeightStatus {
+    approvals: { [account_id: string]: [ApprovalInner, TimeValue] };
+    ready_at: TimeValue | null;
+}
+
+export interface BlockProduction {
+    approvals: ApprovalAtHeightStatus;
+    chunks_collection_time: ChunkCollection[];
+    block_production_time: TimeValue | null;
+    block_included: boolean;
+}
+
+export interface ChunkProduction {
+    chunk_production_time: TimeValue | null;
+    chunk_production_duration_millis: number | null;
+}
+
+export interface ProductionAtHeight {
+    block_production: BlockProduction | null;
+    // Keyed by shard id (serialized as a string by serde).
+    chunk_production: { [shard_id: string]: ChunkProduction };
+}
+
+export interface ValidatorStatus {
+    validator_name: string | null;
+    shards: number;
+    head_height: number;
+    validators: [string, number][] | null;
+    approval_history: ApprovalHistoryEntry[];
+    production: [number, ProductionAtHeight][];
+    banned_chunk_producers: [string, string[]][];
+}
+
+export interface ValidatorStatusResponse {
+    status_response: {
+        ValidatorStatus: ValidatorStatus;
+    };
+}
+
 export class HttpError extends Error {
     status: number;
     constructor(status: number, message: string) {
@@ -497,10 +568,7 @@ export function fetchBlockStatus(
     return fetchJson(`http://${addr}/debug/api/block_status${query}`);
 }
 
-export function fetchEpochInfo(
-    addr: string,
-    epochId: string | null
-): Promise<EpochInfoResponse> {
+export function fetchEpochInfo(addr: string, epochId: string | null): Promise<EpochInfoResponse> {
     const trailing = epochId ? `/${epochId}` : '';
     return fetchJson(`http://${addr}/debug/api/epoch_info${trailing}`);
 }
@@ -530,10 +598,12 @@ export function fetchSnapshotHosts(addr: string): Promise<SnapshotHostsResponse>
     return fetchJson(`http://${addr}/debug/api/snapshot_hosts`);
 }
 
-export function fetchChainProcessingStatus(
-    addr: string
-): Promise<ChainProcessingStatusResponse> {
+export function fetchChainProcessingStatus(addr: string): Promise<ChainProcessingStatusResponse> {
     return fetchJson(`http://${addr}/debug/api/chain_processing_status`);
+}
+
+export function fetchValidatorStatus(addr: string): Promise<ValidatorStatusResponse> {
+    return fetchJson(`http://${addr}/debug/api/validator_status`);
 }
 
 export type ApiEntityDataEntryValue = string | ApiEntityData;
@@ -564,7 +634,7 @@ export function fetchInstrumentedThreadsView(
 export interface InstrumentedThreadsViewResponse {
     status_response: {
         InstrumentedThreads: InstrumentedThreads;
-    }
+    };
 }
 
 export interface InstrumentedThreads {

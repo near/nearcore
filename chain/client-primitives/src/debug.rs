@@ -103,6 +103,7 @@ pub struct ApprovalHistoryEntry {
     pub parent_height: BlockHeight,
     pub target_height: BlockHeight,
     // Time when we actually created the approval and sent it out.
+    #[serde(with = "near_time::serde_utc_as_iso")]
     pub approval_creation_time: Utc,
     // The moment when we were ready to send this approval (or skip)
     pub timer_started_ago_millis: u64,
@@ -115,6 +116,7 @@ pub struct ApprovalHistoryEntry {
 #[derive(serde::Serialize, Debug, Default, Clone)]
 pub struct ChunkProduction {
     // Time when we produced the chunk.
+    #[serde(with = "near_time::serde_opt_utc_as_iso")]
     pub chunk_production_time: Option<Utc>,
     // How long did the chunk production take (reed solomon encoding, preparing fragments etc.)
     // Doesn't include network latency.
@@ -130,6 +132,7 @@ pub struct BlockProduction {
     // set if we didn't produce the block.
     pub chunks_collection_time: Vec<ChunkCollection>,
     // Time when we produced the block, None if we didn't produce the block.
+    #[serde(with = "near_time::serde_opt_utc_as_iso")]
     pub block_production_time: Option<Utc>,
     // Whether this block is included on the canonical chain.
     pub block_included: bool,
@@ -137,10 +140,12 @@ pub struct BlockProduction {
 
 #[derive(serde::Serialize, Debug, Clone)]
 pub struct ChunkCollection {
+    pub shard_id: ShardId,
     // Chunk producer of the chunk
     pub chunk_producer: AccountId,
     // Time when the chunk was received. Note that this field can be filled even if the block doesn't
     // include a chunk for the shard, if a chunk at this height was received after the block was produced.
+    #[serde(with = "near_time::serde_opt_utc_as_iso")]
     pub received_time: Option<Utc>,
     // Whether the block included a chunk for this shard
     pub chunk_included: bool,
@@ -162,9 +167,33 @@ pub struct ProductionAtHeight {
 #[derive(serde::Serialize, Debug, Default, Clone)]
 pub struct ApprovalAtHeightStatus {
     // Map from validator id to the type of approval that they sent and timestamp.
+    #[serde(serialize_with = "serde_approvals_map::serialize")]
     pub approvals: HashMap<AccountId, (ApprovalInner, Utc)>,
     // Time at which we received 2/3 approvals (doomslug threshold).
+    #[serde(with = "near_time::serde_opt_utc_as_iso")]
     pub ready_at: Option<Utc>,
+}
+
+// Serializes the per-validator approval timestamp (the `Utc` tucked inside the
+// tuple value) as an ISO-8601 string instead of the `time` crate's default
+// 9-tuple shape, which is what the debug UI expects.
+mod serde_approvals_map {
+    use super::{AccountId, ApprovalInner, HashMap, Utc};
+    use serde::ser::SerializeMap;
+
+    #[derive(serde::Serialize)]
+    struct IsoUtc(#[serde(with = "near_time::serde_utc_as_iso")] Utc);
+
+    pub fn serialize<S: serde::Serializer>(
+        map: &HashMap<AccountId, (ApprovalInner, Utc)>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut m = serializer.serialize_map(Some(map.len()))?;
+        for (account, (inner, time)) in map {
+            m.serialize_entry(account, &(inner, IsoUtc(*time)))?;
+        }
+        m.end()
+    }
 }
 
 #[derive(serde::Serialize, Debug)]

@@ -9,6 +9,7 @@ import { LatestBlocksView } from './LatestBlocksView';
 import { NetworkInfoView } from './NetworkInfoView';
 import { EntityDebugView } from './entity_debug/EntityDebugView';
 import { SyncInfoView } from './SyncInfoView';
+import { ValidatorInfoView } from './ValidatorInfoView';
 
 function useNodeAddr(): string {
     const params = useParams<{ addr: string }>();
@@ -65,7 +66,7 @@ export const App = () => {
                     <Route path="*" element={<ChainAndChunkInfoView addr={addr} />} />
                 </Route>
                 <Route path="sync_info" element={<SyncInfoView addr={addr}></SyncInfoView>} />
-                <Route path="validator_info" element={<div>TODO</div>} />
+                <Route path="validator_info" element={<ValidatorInfoView addr={addr} />} />
                 <Route path="cluster" element={<ClusterView initialAddr={addr} />} />
                 <Route path="entity_debug" element={<EntityDebugView addr={addr} />} />
                 <Route path="actors" element={<ActorsView addr={addr} />} />
