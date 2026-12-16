@@ -550,7 +550,7 @@ impl TxTracker {
                 let txs_left =
                     txs.split_off(&TxId { hash: CryptoHash::default(), nonce: tx.nonce + 1 });
                 if !txs.is_empty() {
-                    tracing::debug!(
+                    tracing::trace!(
                         target: "mirror",
                         tx_signer_id = %tx.signer_id,
                         tx_public_key = ?tx.public_key,
@@ -657,7 +657,7 @@ impl TxTracker {
                 write!(log_message, "    ...    \n").unwrap();
             }
         }
-        tracing::debug!(target: "mirror", height = %msg.block.header.height, %log_message, "received target block");
+        tracing::trace!(target: "mirror", height = %msg.block.header.height, %log_message, "received target block");
     }
 
     fn tx_to_receipt(
@@ -751,7 +751,7 @@ impl TxTracker {
                                 tx.try_set_nonce(nonce);
                                 match tx {
                                     TargetChainTx::Ready(t) => {
-                                        tracing::debug!(target: "mirror", ?nonce_key, tx_ref = %r, nonce = %t.target_tx.nonce().nonce(), "set nonce for key");
+                                        tracing::trace!(target: "mirror", ?nonce_key, tx_ref = %r, nonce = %t.target_tx.nonce().nonce(), "set nonce for key");
                                     }
                                     _ => {
                                         tracing::warn!(target: "mirror", ?nonce_key, tx_ref = %r, "couldn't set nonce for key");
@@ -1102,7 +1102,7 @@ impl TxTracker {
                                         target_tx.try_set_nonce(None);
                                         match target_tx {
                                             TargetChainTx::Ready(t) => {
-                                                tracing::debug!(target: "mirror", %tx_ref, ?nonce_key, tx_awaiting_nonce = %r, nonce = %t.target_tx.nonce().nonce(), "after skipping setting nonce for key");
+                                                tracing::trace!(target: "mirror", %tx_ref, ?nonce_key, tx_awaiting_nonce = %r, nonce = %t.target_tx.nonce().nonce(), "after skipping setting nonce for key");
                                             }
                                             _ => {
                                                 tracing::warn!(target: "mirror", %tx_ref, ?nonce_key, tx_awaiting_nonce = %r, "after skipping could not set nonce for key");
@@ -1212,7 +1212,7 @@ impl TxTracker {
         for nonce_key in keys_to_remove {
             assert!(self.nonces.remove(&nonce_key).is_some());
         }
-        tracing::info!(
+        tracing::trace!(
             target: "mirror",
             tx_count = total_sent,
             %provenance,
