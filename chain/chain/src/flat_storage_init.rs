@@ -22,7 +22,9 @@ pub(crate) fn tip_for_shards_on_startup(
         Err(Error::DBNotFoundErr(_)) => return Ok(head),
         Err(err) => return Err(err),
     };
-    if execution_head.epoch_id == head.epoch_id {
+    // An execution head above the head does not trail it: `undo-block` rewinds only the head,
+    // leaving the execution head on the block it removed.
+    if execution_head.epoch_id == head.epoch_id || execution_head.height > head.height {
         return Ok(head);
     }
     let Some(parent_shard_uid) = epoch_manager.get_resharding_parent_shard_uid(
