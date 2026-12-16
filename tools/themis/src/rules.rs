@@ -108,13 +108,15 @@ pub fn rust_version_matches_toolchain(workspace: &Workspace) -> anyhow::Result<(
     Ok(())
 }
 
-/// Ensure all crates are versioned to v0.0.0
+/// Ensure publishable crates are versioned to v0.0.0 on dev branches.
+/// `publish = false` crates are exempt (notably `neard`, which carries its
+/// own binary version independent of the shared crates.io version).
 pub fn is_unversioned(workspace: &Workspace) -> anyhow::Result<()> {
     let outliers = workspace
         .members
         .iter()
         .filter(|pkg| {
-            !pkg.parsed.metadata["workspaces"]["independent"].as_bool().unwrap_or(false)
+            pkg.parsed.publish.as_ref().is_none_or(|v| !v.is_empty())
                 && pkg.parsed.version != semver::Version::new(0, 0, 0)
         })
         .map(|pkg| Outlier {
