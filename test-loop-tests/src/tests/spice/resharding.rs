@@ -129,7 +129,7 @@ fn test_spice_receipt_proof_request_names_destination_in_the_source_blocks_layou
 
     let mut env = TestLoopBuilder::new()
         .genesis(genesis)
-        .clients(clients)
+        .clients(clients.clone())
         .epoch_config_store(epoch_config_store)
         .track_all_shards()
         .build();
@@ -162,6 +162,8 @@ fn test_spice_receipt_proof_request_names_destination_in_the_source_blocks_layou
         .unwrap()
         .spice_data_distributor_sender
         .clone();
+    // A node of the network, which the producer can send the proof it serves to.
+    let requester = clients.iter().find(|account| **account != producer).unwrap().clone();
     let request = |to_shard: ShardId| SpiceDataRequestMessage {
         request: SpiceDataRequest::new(
             BTreeMap::from([(
@@ -173,7 +175,7 @@ fn test_spice_receipt_proof_request_names_destination_in_the_source_blocks_layou
                 BTreeSet::from([0]),
             )]),
             &producer,
-            &create_test_signer("requester.near"),
+            &create_test_signer(requester.as_str()),
         ),
         recv_permit: RecvMessagePermit::none(),
     };
