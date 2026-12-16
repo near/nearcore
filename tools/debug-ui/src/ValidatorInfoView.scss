@@ -1,0 +1,131 @@
+.validator-info-view {
+    padding: 10px;
+
+    .explanation {
+        color: gray;
+    }
+
+    .banned-chunk-producers {
+        margin-bottom: 10px;
+    }
+
+    h2 {
+        margin-top: 20px;
+        margin-bottom: 10px;
+    }
+
+    table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 10px;
+    }
+
+    table,
+    th,
+    td {
+        border: 1px solid black;
+    }
+
+    th {
+        text-align: center;
+        vertical-align: middle;
+        padding: 8px;
+        background-color: lightgrey;
+    }
+
+    td {
+        text-align: left;
+        vertical-align: top;
+        padding: 8px;
+    }
+
+    .approval-bar-cell {
+        min-width: 200px;
+        vertical-align: middle;
+    }
+
+    .approval-bar {
+        display: flex;
+        width: 100%;
+        height: 24px;
+        border: 1px solid #888;
+    }
+
+    .approval-bar .segment {
+        height: 100%;
+    }
+
+    .approval-bar .segment.missing {
+        background-color: rgba(128, 128, 128, 0.4);
+    }
+
+    .approval-cell {
+        text-align: center;
+        font-size: 11px;
+    }
+
+    .validator-missing {
+        background-color: grey;
+    }
+
+    .validator-endorse {
+        background-color: lightgreen;
+    }
+
+    .validator-skip-0 {
+        background-color: #75f09e33;
+    }
+
+    .validator-skip-1 {
+        background-color: #ffce5633;
+    }
+
+    .validator-skip-2 {
+        background-color: #36a2eb33;
+    }
+
+    .validator-skip-3 {
+        background-color: #4bc0c033;
+    }
+
+    .validator-skip-4 {
+        background-color: #ff641e33;
+    }
+
+    .chunk-cell {
+        font-size: 12px;
+    }
+
+    .chunk-missing {
+        background-color: grey;
+    }
+
+    .block-missing {
+        background-color: grey;
+    }
+
+    .chunk-delay-orange {
+        color: orange;
+    }
+
+    .chunk-delay-red {
+        color: red;
+    }
+
+    .approval-skip {
+        background-color: yellow;
+    }
+
+    .approval-target-rollback {
+        background-color: red;
+    }
+
+    .approval-ok {
+        background-color: lightgreen;
+    }
+
+    .client-actor-delayed {
+        font-size: x-large;
+        font-weight: bold;
+    }
+}
