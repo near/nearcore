@@ -3,7 +3,8 @@ use crate::spice::chunk_executor_actor::ExecutorIncomingUnverifiedReceipts;
 use crate::spice::chunk_executor_actor::get_contract_accesses;
 use crate::spice::chunk_executor_actor::get_witness;
 use crate::spice::chunk_validator_actor::{
-    SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived, send_spice_chunk_endorsement,
+    SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived, SpiceContractCodeDelivered,
+    send_spice_chunk_endorsement,
 };
 use crate::spice::data_distributor_wire::{
     Rejected, WireError, WireVerifier, wire_code_content, wire_content,
@@ -152,7 +153,7 @@ pub struct SpiceDataDistributorActor {
     /// Forwarding senders for messages that are routed through the distributor
     /// (via SpiceDataDistributorSenderForNetwork) but ultimately handled by the validator actor.
     contract_accesses_validator_sender: Sender<SpiceContractAccessesReceived>,
-    contract_code_response_validator_sender: Sender<SpiceContractCodeResponseMessage>,
+    contract_code_validator_sender: Sender<SpiceContractCodeDelivered>,
 
     /// Deduplication cache for contract code requests. Keyed by (chunk, requester)
     /// to avoid redundant storage lookups and network responses for repeated requests.
@@ -416,11 +417,21 @@ impl Handler<SpiceContractCodeNeeds> for SpiceDataDistributorActor {
     }
 }
 
-// Routed through the distributor (via SpiceDataDistributorSenderForNetwork) but handled by the
-// SpiceChunkValidatorActor. Forward it.
+// The chunk validator no longer requests code this way; a response that still arrives is dropped.
 impl Handler<SpiceContractCodeResponseMessage> for SpiceDataDistributorActor {
-    fn handle(&mut self, msg: SpiceContractCodeResponseMessage) {
-        self.contract_code_response_validator_sender.send(msg);
+    fn handle(
+        &mut self,
+        SpiceContractCodeResponseMessage(response, _recv_permit): SpiceContractCodeResponseMessage,
+    ) {
+        if !self.spice_gate.should_process(
+            &self.chain_store,
+            self.epoch_manager.as_ref(),
+            SpiceMessageKind::ContractCodeResponse,
+            &response.chunk_id().block_hash,
+        ) {
+            return;
+        }
+        tracing::debug!(target: "spice_data_distribution", chunk_id = ?response.chunk_id(), "dropping a contract code response");
     }
 }
 
@@ -468,7 +479,7 @@ impl SpiceDataDistributorActor {
         executor_sender: Sender<ExecutorIncomingUnverifiedReceipts>,
         witness_validator_sender: Sender<SpanWrapped<SpiceChunkStateWitnessMessage>>,
         contract_accesses_validator_sender: Sender<SpiceContractAccessesReceived>,
-        contract_code_response_validator_sender: Sender<SpiceContractCodeResponseMessage>,
+        contract_code_validator_sender: Sender<SpiceContractCodeDelivered>,
     ) -> Self {
         const PROCESSED_CONTRACT_CODE_REQUESTS_CACHE_SIZE: NonZeroUsize =
             NonZeroUsize::new(30).unwrap();
@@ -501,7 +512,7 @@ impl SpiceDataDistributorActor {
             executor_sender,
             witness_validator_sender,
             contract_accesses_validator_sender,
-            contract_code_response_validator_sender,
+            contract_code_validator_sender,
             processed_contract_code_requests: LruCache::new(
                 PROCESSED_CONTRACT_CODE_REQUESTS_CACHE_SIZE,
             ),
@@ -665,7 +676,8 @@ impl SpiceDataDistributorActor {
                     .send(SpiceChunkStateWitnessMessage { witness: *witness }.span_wrap());
             }
             Decoded::ContractCode(code) => {
-                tracing::debug!(target: "spice_data_distribution", code_hash = ?code.code_hash(), "contract code decoded with no consumer yet");
+                tracing::trace!(target: "spice_data_distribution", code_hash = ?code.code_hash(), "delivering contract code");
+                self.contract_code_validator_sender.send(SpiceContractCodeDelivered { code });
             }
         }
     }
@@ -956,10 +968,8 @@ impl SpiceDataDistributorActor {
         // data they require.
         // TODO(spice-data-distribution): Answer requesters without validator keys by route-back.
         if let RequestedItem::Coded { id: CodedId::Witness(chunk_id), .. } = item {
-            // The requester then asks this node for missing contract code rather than the shard's
-            // first producer, which it asks when only the witness's own accesses are known.
-            // TODO(spice-data-distribution): drop this (once a validator spreads code requests over
-            // the producers or with striped pulls).
+            // Sending accesses proves this node executed the chunk, so the requester can pull the
+            // code the chunk accessed from this node.
             // Witness GC deletes the accesses together with the witness, possibly after we read it.
             let Some(accesses) = get_contract_accesses(
                 self.chain_store.store_ref(),
