@@ -44,7 +44,7 @@ mod load;
 #[cfg(test)]
 mod test_instance_limits;
 #[cfg(test)]
-mod test_loaded_module_weight;
+pub(crate) mod test_loaded_module_weight;
 mod trap_classification;
 
 /// The maximum amount of concurrent calls this engine can handle.

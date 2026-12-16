@@ -7,7 +7,7 @@ use super::load::{SectionLens, loaded_module_weight};
 use crate::prepare::prepare_contract;
 use crate::test_allocator::live_bytes;
 use near_parameters::RuntimeConfigStore;
-use near_parameters::vm::VMKind;
+use near_parameters::vm::{Config, LimitConfig, VMKind};
 use near_primitives_core::version::PROTOCOL_VERSION;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -17,11 +17,8 @@ use wasm_encoder::{
     Instruction, Module as WasmModule, RefType, TableSection, TableType, TypeSection, ValType,
 };
 
-/// Element segments a contract may declare, `max_element_segments_per_contract` (#16556).
-const MAX_ELEMENT_SEGMENTS: u32 = 1_000;
-/// Entries across all element segments a contract may declare,
-/// `max_element_segment_entries_per_contract` (#16556).
-const MAX_ELEMENT_ENTRIES: u32 = 10_000;
+// Wasmparser has the same limit for element and data segments.
+const WASMPARSER_SEGMENT_LIMIT: u64 = 100_000;
 
 #[derive(Debug, Clone, Copy)]
 enum Shape {
@@ -64,7 +61,9 @@ impl Shape {
         Shape::FallbackElementInitialization,
     ];
 
-    fn module(self) -> Vec<u8> {
+    fn module(self, limits: &LimitConfig) -> Vec<u8> {
+        let max_segments = limits.max_element_segments_per_contract;
+        let max_entries = limits.max_element_segment_entries_per_contract;
         let mut module = WasmModule::new();
         let mut types = TypeSection::new();
         types.ty().function([], []);
@@ -83,16 +82,23 @@ impl Shape {
             }
         }
         module.section(&types);
-        if let Shape::ImportedFunctions = self {
+        let total_functions = match self {
+            Shape::ImportedFunctions | Shape::DefinedFunctions => {
+                limits.max_functions_number_per_contract.expect("configured function limit")
+            }
+            _ => 1,
+        };
+        let defined_functions = if let Shape::ImportedFunctions = self {
             let mut imports = ImportSection::new();
-            for _ in 0..9_999 {
+            // Reserve one slot for the function defined below.
+            let imported_functions = total_functions.checked_sub(1).expect("room for one function");
+            for _ in 0..imported_functions {
                 imports.import("env", "read_register", EntityType::Function(1));
             }
             module.section(&imports);
-        }
-        let defined_functions = match self {
-            Shape::DefinedFunctions => 10_000,
-            _ => 1,
+            1
+        } else {
+            total_functions
         };
         let mut functions = FunctionSection::new();
         for _ in 0..defined_functions {
@@ -100,7 +106,10 @@ impl Shape {
         }
         module.section(&functions);
         let table_size = match self {
-            Shape::DenseTableInitializer | Shape::FallbackElementInitialization => 10_000,
+            Shape::DenseTableInitializer | Shape::FallbackElementInitialization => {
+                limits.max_elements_per_contract_table.expect("configured table element limit")
+                    as u64
+            }
             _ => 1,
         };
         let mut tables = TableSection::new();
@@ -114,7 +123,8 @@ impl Shape {
         module.section(&tables);
         if let Shape::Globals = self {
             let mut globals = GlobalSection::new();
-            for _ in 0..65_536 {
+            let max_globals = limits.max_globals_per_contract.expect("configured global limit");
+            for _ in 0..max_globals {
                 globals.global(
                     GlobalType { val_type: ValType::I32, mutable: true, shared: false },
                     &ConstExpr::i32_const(0),
@@ -144,14 +154,25 @@ impl Shape {
                 );
             }
             Shape::ManyPassiveElementSegments => {
-                for _ in 0..MAX_ELEMENT_SEGMENTS {
+                let segments = max_segments
+                    .unwrap_or(WASMPARSER_SEGMENT_LIMIT)
+                    .min(max_entries.unwrap_or(WASMPARSER_SEGMENT_LIMIT));
+                for _ in 0..segments {
                     elements.passive(Elements::Functions(Cow::Borrowed(&[0])));
                 }
             }
             Shape::FallbackElementInitialization => {
-                let entries_per_segment = MAX_ELEMENT_ENTRIES / MAX_ELEMENT_SEGMENTS;
+                // `ref.func 0` encodes as an opcode, a one-byte function index, and `end`.
+                const REF_FUNC_ZERO_EXPR_BYTES: u64 = 3;
+                // This estimate excludes segment headers and other sections.
+                // The final size is checked below.
+                let full_table_segments =
+                    limits.max_contract_size / (table_size * REF_FUNC_ZERO_EXPR_BYTES);
+                let segments = max_segments.unwrap_or(full_table_segments);
+                let entries = max_entries.unwrap_or(full_table_segments * table_size);
+                let entries_per_segment = (entries / segments).min(table_size);
                 let expressions = vec![ConstExpr::ref_func(0); entries_per_segment as usize];
-                for _ in 0..MAX_ELEMENT_SEGMENTS {
+                for _ in 0..segments {
                     elements.active(
                         Some(0),
                         &ConstExpr::i32_const(0),
@@ -173,18 +194,21 @@ impl Shape {
         module.section(&code);
         if let Shape::EmptyDataSegments = self {
             let mut data = DataSection::new();
-            for _ in 0..99_999 {
+            for _ in 0..WASMPARSER_SEGMENT_LIMIT {
                 data.passive([]);
             }
             module.section(&data);
         }
-        module.finish()
+        let wasm = module.finish();
+        // If headers and other sections exceeded the limit, add more headroom above.
+        if let Shape::FallbackElementInitialization = self {
+            assert!(wasm.len() as u64 <= limits.max_contract_size);
+        }
+        wasm
     }
 }
 
-#[test]
-fn loaded_module_weight_covers_the_retained_heap() {
-    let config = Arc::clone(&RuntimeConfigStore::new().get_config(PROTOCOL_VERSION).wasm_config);
+pub(crate) fn check_loaded_module_weight(config: Arc<Config>) {
     let vm = WasmtimeVM::new(Arc::clone(&config));
     let compile = |wasm: &[u8]| {
         let prepared = prepare_contract(wasm, &config, VMKind::Wasmtime).unwrap();
@@ -199,7 +223,7 @@ fn loaded_module_weight_covers_the_retained_heap() {
         ("ft_contract".to_string(), near_test_contracts::ft_contract().to_vec()),
         ("estimator_contract".to_string(), near_test_contracts::estimator_contract().to_vec()),
     ];
-    let shapes = Shape::ALL.map(|shape| (format!("{shape:?}"), shape.module()));
+    let shapes = Shape::ALL.map(|shape| (format!("{shape:?}"), shape.module(&config.limit_config)));
     for (name, wasm) in contracts.into_iter().chain(shapes) {
         let serialized = compile(&wasm);
         let before = live_bytes();
