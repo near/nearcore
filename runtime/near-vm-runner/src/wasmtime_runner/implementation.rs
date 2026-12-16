@@ -218,6 +218,9 @@ fn apply_compiler_config(config: &mut wasmtime::Config, max_memory_size: usize) 
         .cranelift_nan_canonicalization(true)
         // Enable signals-based traps. This is required to elide explicit bounds-checking.
         .signals_based_traps(true)
+        // Use Unix signals on macOS: the two Wasmtime versions would otherwise
+        // overwrite each other's Mach exception port on threads that use both.
+        .macos_use_mach_ports(false)
         // Configure linear memories such that explicit bounds-checking can be elided.
         .force_memory_init_memfd(true)
         .memory_guaranteed_dense_image_size(0)
@@ -458,7 +461,7 @@ impl IntoVMError for wasmtime::Error {
                     C::UnreachableCodeReached => WasmTrap::Unreachable,
                     C::Interrupt => break 'nondet "interrupt",
                     C::HeapMisaligned => break 'nondet "heap misaligned",
-                    C::Unreachable { trap } => {
+                    C::DisabledFeature { trap } => {
                         panic!(
                             "contract produced a trap that should be unreachable \
                                 under NEAR's engine configuration: {trap:?}"

@@ -10,6 +10,6 @@ const WASMTIME_VERSION: WasmtimeVersion = WasmtimeVersion::V45;
 
 fn apply_version_specific_config(_config: &mut wasmtime::Config) {}
 
-fn is_version_specific_unreachable_trap(_trap: wasmtime::Trap) -> bool {
+fn is_disabled_feature_trap(_trap: wasmtime::Trap) -> bool {
     false
 }

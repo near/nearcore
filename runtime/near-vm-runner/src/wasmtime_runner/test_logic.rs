@@ -9,10 +9,13 @@ use crate::logic::{Config, ExecutionResultState, HostCtx, MemSlice, VMContext, V
 use near_parameters::RuntimeFeesConfig;
 use std::marker::PhantomData;
 use std::sync::{Arc, LazyLock};
-use wasmtime::{Engine, Memory, Module, Store};
+use wasmtime::{Config as EngineConfig, Engine, Memory, Module, Store};
 
 static CACHED_ENGINE_MODULE: LazyLock<(Engine, Module)> = LazyLock::new(|| {
-    let engine = Engine::default();
+    let mut config = EngineConfig::default();
+    // Wasmtime requires a consistent trap handler per process.
+    config.macos_use_mach_ports(false);
+    let engine = Engine::new(&config).unwrap();
     let wasm = wat::parse_str("(module (memory (export \"memory\") 1))").unwrap();
     let module = Module::new(&engine, &wasm).unwrap();
     (engine, module)

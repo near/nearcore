@@ -273,7 +273,22 @@ fn sparse_wasm_contract() -> Vec<u8> {
 
 #[test]
 #[cfg(feature = "wasmtime_vm")]
-fn test_wasmtime_sparse_contract_compiled_size() {
+fn test_wasmtime_45_sparse_contract_compiled_size() {
+    use crate::wasmtime_45_runner::WasmtimeVM;
+    let contract = ContractCode::new(sparse_wasm_contract(), None);
+    let config = test_vm_config(Some(VMKind::Wasmtime));
+    let vm = WasmtimeVM::new_for_target(Arc::new(config), None).unwrap();
+    let serialized = vm.compile_uncached(&contract).unwrap().unwrap();
+    assert!(
+        serialized.len() < 500_000,
+        "sparse contract compiled to {} bytes; check memory_guaranteed_dense_image_size",
+        serialized.len(),
+    );
+}
+
+#[test]
+#[cfg(feature = "wasmtime_vm")]
+fn test_wasmtime_48_sparse_contract_compiled_size() {
     use crate::wasmtime_48_runner::WasmtimeVM;
     let contract = ContractCode::new(sparse_wasm_contract(), None);
     let config = test_vm_config(Some(VMKind::Wasmtime));
