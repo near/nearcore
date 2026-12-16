@@ -4,6 +4,7 @@ use crate::spice::boundary_chunk_validation::{
     BoundaryReplay, pre_validate_boundary_chunk_state_witness, replay_boundary_implicit_transitions,
 };
 use crate::spice::chunk_application::build_spice_apply_chunk_block_context;
+use crate::stateless_validation::chunk_validation::get_resharding_transition;
 use crate::store::filter_incoming_receipts_for_shard;
 use crate::types::MaybePinnedMemtrieRoot;
 use crate::types::{RuntimeAdapter, StorageDataSource};
@@ -18,7 +19,7 @@ use near_primitives::block::Block;
 use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::merkle::merklize;
 use near_primitives::receipt::Receipt;
-use near_primitives::shard_layout::ShardLayout;
+use near_primitives::shard_layout::{ShardLayout, ShardUId};
 use near_primitives::sharding::{
     EncodedShardChunk, EncodedShardChunkBody, EncodedShardChunkV2, ReceiptProof, ShardChunkHeader,
 };
@@ -27,7 +28,7 @@ use near_primitives::transaction::TransactionEnvelope;
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{BlockExecutionResults, ChunkExecutionResult, ShardId};
 use near_runtime::SignedValidPeriodTransactions;
-use near_store::PartialStorage;
+use near_store::{PartialStorage, Trie};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::Span;
@@ -95,10 +96,6 @@ pub fn spice_pre_validate_chunk_state_witness(
     }
 
     let prev_block_header = prev_block.header();
-
-    // TODO(spice-resharding): Handle resharding, same as part of implicit_transition_params in
-    // non-spice validation. See
-    // get_resharding_transition in c/c/s/stateless_validation/chunk_validation.rs
 
     let receipts_to_apply = validate_source_receipts_proofs(
         &witness.source_receipt_proofs,
@@ -172,9 +169,25 @@ pub fn spice_pre_validate_chunk_state_witness(
             prev_execution_results,
             epoch_manager,
         )?;
+        // A split's first chunk applies on the child's part of the parent's state after the
+        // parent's last block. The witness carries the parent's nodes the split reads.
+        let shard_uid = ShardUId::from_shard_id_and_layout(shard_id, &shard_layout);
+        let prev_state_root =
+            match get_resharding_transition(epoch_manager, prev_block_header, shard_uid)? {
+                Some(transition) => {
+                    let parent_trie = Trie::from_recorded_storage(
+                        PartialStorage { nodes: state_witness.pre_state().clone() },
+                        *prev_chunk_chunk_extra.state_root(),
+                    );
+                    parent_trie
+                        .retain_split_shard(&transition.boundary_account, transition.retain_mode)?
+                        .new_root
+                }
+                None => *prev_chunk_chunk_extra.state_root(),
+            };
         NewChunkData {
             gas_limit: prev_chunk_chunk_extra.gas_limit(),
-            prev_state_root: *prev_chunk_chunk_extra.state_root(),
+            prev_state_root,
             prev_validator_proposals,
             chunk_hash: if chunk_header.is_new_chunk(block.header().height()) {
                 Some(chunk_header.chunk_hash().clone())
@@ -250,8 +263,6 @@ pub fn spice_validate_chunk_state_witness(
             replay_boundary_implicit_transitions(boundary_replays, chunk_extra, runtime_adapter)?
         }
     };
-
-    // TODO(spice-resharding): Handle possible resharding transitions.
 
     outgoing_receipts.extend(undelivered_receipts);
     let shard_layout = match &state_witness {
