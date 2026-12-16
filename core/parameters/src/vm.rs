@@ -195,6 +195,15 @@ pub struct LimitConfig {
     /// section) a contract may declare.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_globals_per_contract: Option<u64>,
+    /// If present, stores the maximum sum of entries across all element
+    /// segments in a contract. Repeated and overlapping entries are counted
+    /// individually.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_element_segment_entries_per_contract: Option<u64>,
+    /// If present, stores max number of element segments in a contract,
+    /// including empty segments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_element_segments_per_contract: Option<u64>,
     /// Number of blocks after which a yielded promise times out.
     pub yield_timeout_length_in_blocks: u64,
     /// Maximum number of bytes for payload passed over a yield resume.

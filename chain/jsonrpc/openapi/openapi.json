@@ -12587,6 +12587,20 @@
             "minimum": 0,
             "type": "integer"
           },
+          "max_element_segment_entries_per_contract": {
+            "description": "If present, stores the maximum sum of entries across all element\nsegments in a contract. Repeated and overlapping entries are counted\nindividually.",
+            "format": "uint64",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "max_element_segments_per_contract": {
+            "description": "If present, stores max number of element segments in a contract,\nincluding empty segments.",
+            "format": "uint64",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
           "max_elements_per_contract_table": {
             "description": "If present, stores max number of elements in a single contract's table",
             "format": "uint",
@@ -13457,6 +13471,20 @@
             "description": "Contract declares too many entries in the wasm global section.",
             "enum": [
               "TooManyGlobals"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Contract declares too many entries across all wasm element segments.",
+            "enum": [
+              "TooManyElementSegmentEntries"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Contract declares too many wasm element segments.",
+            "enum": [
+              "TooManyElementSegments"
             ],
             "type": "string"
           }

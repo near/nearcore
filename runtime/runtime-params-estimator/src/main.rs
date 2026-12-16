@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 use anyhow::Context;
+use clap::ValueEnum;
 use genesis_populate::GenesisBuilder;
 use near_chain_configs::GenesisValidationMode;
 use near_parameters::RuntimeConfigView;
@@ -70,9 +71,12 @@ struct CliArgs {
     /// Compare baseline `costs-file` with a different costs file.
     #[clap(long, requires("costs_file"))]
     compare_to: Option<PathBuf>,
-    /// Coma-separated lists of a subset of costs to estimate.
+    /// Comma-separated list of costs to estimate.
     #[clap(long, use_value_delimiter = true)]
     costs: Option<Vec<Cost>>,
+    /// Select a predefined set of costs instead of listing them with --costs.
+    #[clap(long, value_enum, conflicts_with = "costs")]
+    preset: Option<Preset>,
     /// Build and run the estimator inside a docker container via QEMU.
     #[clap(long)]
     containerize: bool,
@@ -109,6 +113,47 @@ struct CliArgs {
     /// If true, uses memtrie to access the state.
     #[clap(long)]
     pub memtrie: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Preset {
+    /// Compare Wasmtime compilation, cached loading, execution, and gas metering.
+    Wasmtime,
+}
+
+impl Preset {
+    fn costs(self) -> Vec<Cost> {
+        match self {
+            Self::Wasmtime => vec![
+                Cost::ContractCompileEmpty,
+                Cost::ContractCompileMinimal,
+                Cost::ContractCompileBase,
+                Cost::ContractCompileBytes,
+                Cost::ContractCompileBaseV2,
+                Cost::ContractCompileBytesV2,
+                Cost::ContractLoadingBase,
+                Cost::ContractLoadingPerByte,
+                Cost::AdversarialCompileMaxBlocks,
+                Cost::AdversarialCompileManyGlobals,
+                Cost::AdversarialLoadManyGlobals,
+                Cost::AdversarialLoadManyDataSegments,
+                Cost::AdversarialCompileManyElementSegments,
+                Cost::AdversarialLoadManyElementSegments,
+                Cost::AdversarialCompileSparseFallbackElements,
+                Cost::AdversarialLoadSparseFallbackElements,
+                Cost::AdversarialCompileFullTableFallbackElements,
+                Cost::AdversarialLoadFullTableFallbackElements,
+                Cost::AdversarialCompileFallbackElements,
+                Cost::AdversarialLoadFallbackElements,
+                Cost::WasmInstruction,
+                Cost::OpFloat,
+                Cost::OpInt,
+                Cost::OpWideArithmetic,
+                Cost::GasMeteringBase,
+                Cost::GasMeteringOp,
+            ],
+        }
+    }
 }
 
 #[derive(clap::Subcommand)]
@@ -299,7 +344,7 @@ fn run_estimation(cli_args: CliArgs) -> anyhow::Result<Option<CostTable>> {
         state_dump_path: state_dump_path,
         metric,
         vm_kind: cli_args.vm_kind,
-        costs_to_measure: cli_args.costs,
+        costs_to_measure: cli_args.costs.or_else(|| cli_args.preset.map(Preset::costs)),
         rocksdb_test_config,
         debug: cli_args.debug,
         json_output: cli_args.json_output,
@@ -544,6 +589,7 @@ mod tests {
             costs_file: None,
             compare_to: None,
             costs: Some(costs),
+            preset: None,
             containerize: false,
             container_shell: false,
             drop_os_cache: false,

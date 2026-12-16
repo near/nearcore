@@ -333,9 +333,28 @@ static ALL_COSTS: &[(Cost, fn(&mut EstimatorContext) -> GasCost)] = &[
     (Cost::AdversarialCompileMaxBlocks, adversarial_compile_max_blocks),
     (Cost::ContractLoadingBase, contract_loading_base),
     (Cost::ContractLoadingPerByte, contract_loading_per_byte),
+    (Cost::ContractCompileEmpty, contract_compile_empty),
+    (Cost::ContractCompileMinimal, contract_compile_minimal),
+    (Cost::AdversarialCompileManyGlobals, adversarial_compile_many_globals),
     (Cost::AdversarialLoadManyGlobals, adversarial_load_many_globals),
     (Cost::AdversarialLoadManyDataSegments, adversarial_load_many_data_segments),
+    (Cost::AdversarialCompileManyElementSegments, adversarial_compile_many_element_segments),
     (Cost::AdversarialLoadManyElementSegments, adversarial_load_many_element_segments),
+    (
+        Cost::AdversarialCompileSparseFallbackElements,
+        adversarial_compile_fallback_elements::<1_000, 1>,
+    ),
+    (Cost::AdversarialLoadSparseFallbackElements, adversarial_load_fallback_elements::<1_000, 1>),
+    (
+        Cost::AdversarialCompileFullTableFallbackElements,
+        adversarial_compile_fallback_elements::<1, 10_000>,
+    ),
+    (
+        Cost::AdversarialLoadFullTableFallbackElements,
+        adversarial_load_fallback_elements::<1, 10_000>,
+    ),
+    (Cost::AdversarialCompileFallbackElements, adversarial_compile_fallback_elements::<1_000, 10>),
+    (Cost::AdversarialLoadFallbackElements, adversarial_load_fallback_elements::<1_000, 10>),
     (Cost::FunctionCallPerStorageByte, function_call_per_storage_byte),
     (Cost::GasMeteringBase, gas_metering_base),
     (Cost::GasMeteringOp, gas_metering_op),
@@ -762,16 +781,118 @@ fn adversarial_compile_max_blocks(ctx: &mut EstimatorContext) -> GasCost {
     vm_estimator::adversarial_compile_max_blocks(ctx.config.metric, ctx.config.vm_kind)
 }
 
+/// Average fresh-cache pre-compilations, excluding the requested warmup samples.
+fn repeated_compile_cost(ctx: &EstimatorContext, code: &[u8]) -> GasCost {
+    let iters = ctx.config.iter_per_block;
+    assert!(iters > 0, "compilation measurements require --iters > 0");
+    let measure = || compile_single_contract_cost(ctx.config.metric, ctx.config.vm_kind, code);
+    for _ in 0..ctx.config.warmup_iters_per_block {
+        measure();
+    }
+    let mut total = GasCost::zero();
+    for _ in 0..iters {
+        total = total + measure();
+    }
+    total / iters as u64
+}
+
+fn contract_compile_empty(ctx: &mut EstimatorContext) -> GasCost {
+    // The Wasm header alone is a valid empty module.
+    repeated_compile_cost(ctx, b"\0asm\x01\0\0\0")
+}
+
+fn contract_compile_minimal(ctx: &mut EstimatorContext) -> GasCost {
+    let code = near_test_contracts::contract_with_num_globals(0);
+    repeated_compile_cost(ctx, &code)
+}
+
+fn adversarial_compile_many_globals(ctx: &mut EstimatorContext) -> GasCost {
+    measure_globals(ctx, Cost::AdversarialCompileManyGlobals, repeated_compile_cost)
+}
+
 fn adversarial_load_many_globals(ctx: &mut EstimatorContext) -> GasCost {
-    vm_estimator::adversarial_load_many_globals(ctx.config.metric, ctx.config.vm_kind)
+    measure_globals(ctx, Cost::AdversarialLoadManyGlobals, measure_cached_load)
+}
+
+fn measure_globals(
+    ctx: &EstimatorContext,
+    cost: Cost,
+    measure: fn(&EstimatorContext, &[u8]) -> GasCost,
+) -> GasCost {
+    let store = RuntimeConfigStore::new();
+    let limits = &store.get_config(PROTOCOL_VERSION).wasm_config.limit_config;
+    let limit = u32::try_from(limits.max_globals_per_contract.expect("missing globals limit"))
+        .expect("globals limit exceeds u32");
+    let measure_count = |count| {
+        let code = near_test_contracts::contract_with_num_globals(count);
+        let average = measure(ctx, &code);
+        if ctx.config.debug {
+            eprintln!("{cost} with {count} globals: {} gas ({average:?})", average.to_gas());
+        }
+        average
+    };
+
+    // Keep the historical 50k workload for comparisons, and always include the limit once.
+    [0, 1, 100, 1_000, 10_000, 50_000]
+        .into_iter()
+        .filter(|&count| count < limit)
+        .chain(iter::once(limit))
+        .map(measure_count)
+        .max()
+        .unwrap()
 }
 
 fn adversarial_load_many_data_segments(ctx: &mut EstimatorContext) -> GasCost {
-    vm_estimator::adversarial_load_many_data_segments(ctx.config.metric, ctx.config.vm_kind)
+    vm_estimator::adversarial_load_many_data_segments(
+        ctx.config.metric,
+        ctx.config.vm_kind,
+        ctx.config.warmup_iters_per_block,
+        ctx.config.iter_per_block,
+    )
+}
+
+fn many_element_segments_benchmark_contract() -> Vec<u8> {
+    let store = RuntimeConfigStore::new();
+    let limits = &store.get_config(PROTOCOL_VERSION).wasm_config.limit_config;
+    // Each segment contains one entry, so both limits can cap the segment count.
+    let segments = 10_000_u64
+        .min(limits.max_element_segments_per_contract.unwrap_or(u64::MAX))
+        .min(limits.max_element_segment_entries_per_contract.unwrap_or(u64::MAX));
+    near_test_contracts::many_element_segments_contract(segments as u32)
+}
+
+fn adversarial_compile_many_element_segments(ctx: &mut EstimatorContext) -> GasCost {
+    let code = many_element_segments_benchmark_contract();
+    repeated_compile_cost(ctx, &code)
 }
 
 fn adversarial_load_many_element_segments(ctx: &mut EstimatorContext) -> GasCost {
-    vm_estimator::adversarial_load_many_element_segments(ctx.config.metric, ctx.config.vm_kind)
+    let code = many_element_segments_benchmark_contract();
+    measure_cached_load(ctx, &code)
+}
+
+fn adversarial_compile_fallback_elements<const SEGMENTS: u32, const ENTRIES_PER_SEGMENT: u32>(
+    ctx: &mut EstimatorContext,
+) -> GasCost {
+    let code = near_test_contracts::fallback_elements_contract(SEGMENTS, ENTRIES_PER_SEGMENT);
+    repeated_compile_cost(ctx, &code)
+}
+
+fn adversarial_load_fallback_elements<const SEGMENTS: u32, const ENTRIES_PER_SEGMENT: u32>(
+    ctx: &mut EstimatorContext,
+) -> GasCost {
+    let code = near_test_contracts::fallback_elements_contract(SEGMENTS, ENTRIES_PER_SEGMENT);
+    measure_cached_load(ctx, &code)
+}
+
+fn measure_cached_load(ctx: &EstimatorContext, code: &[u8]) -> GasCost {
+    vm_estimator::measure_instantiation_overhead(
+        ctx.config.metric,
+        ctx.config.vm_kind,
+        code,
+        ctx.config.warmup_iters_per_block,
+        ctx.config.iter_per_block,
+    )
 }
 
 fn adversarial_float_nan_canonicalization(ctx: &mut EstimatorContext) -> GasCost {
@@ -809,23 +930,51 @@ fn contract_compile_base_per_byte_v2(ctx: &mut EstimatorContext) -> (GasCost, Ga
     }
 
     let smallest_contract = near_test_contracts::smallest_rs_contract();
-    let smallest_cost =
-        compile_single_contract_cost(ctx.config.metric, ctx.config.vm_kind, smallest_contract);
+    let smallest_cost = repeated_compile_cost(ctx, smallest_contract);
     let smallest_size = smallest_contract.len() as u64;
 
+    let mut samples = vec![json!({
+        "contract": "smallest_rs_contract",
+        "size_bytes": smallest_size,
+        "cost": smallest_cost.to_json(),
+    })];
+    let mut selected_contract = None;
     let mut max_bytes_cost = GasCost::zero();
     for (contract, _) in REAL_CONTRACTS_SAMPLE {
         let binary = read_resource(contract);
-        let cost = compile_single_contract_cost(ctx.config.metric, ctx.config.vm_kind, &binary);
+        let cost = repeated_compile_cost(ctx, &binary);
         let bytes_cost = cost.saturating_sub(&smallest_cost, &NonNegativeTolerance::PER_MILLE)
             / (binary.len() as u64 - smallest_size);
-        max_bytes_cost = std::cmp::max(bytes_cost, max_bytes_cost);
+        samples.push(json!({
+            "contract": contract,
+            "size_bytes": binary.len(),
+            "cost": cost.to_json(),
+            "candidate_per_byte": bytes_cost.to_json(),
+        }));
+        if bytes_cost >= max_bytes_cost {
+            selected_contract = Some(contract);
+            max_bytes_cost = bytes_cost;
+        }
     }
 
     let base_cost = smallest_cost.saturating_sub(
         &(max_bytes_cost.clone() * smallest_size),
         &NonNegativeTolerance::PER_MILLE,
     );
+    if ctx.config.debug {
+        eprintln!(
+            "{}",
+            json!({
+                "diagnostic": "compile_v2",
+                "iters": ctx.config.iter_per_block,
+                "warmup_iters": ctx.config.warmup_iters_per_block,
+                "samples": samples,
+                "selected_contract": selected_contract,
+                "per_byte": max_bytes_cost.to_json(),
+                "base": base_cost.to_json(),
+            })
+        );
+    }
     let costs = (base_cost, max_bytes_cost);
 
     ctx.cached.compile_cost_base_per_byte_v2 = Some(costs.clone());

@@ -52,8 +52,8 @@ fn measure_contract(
     let config_store = RuntimeConfigStore::new();
     let runtime_config = config_store.get_config(PROTOCOL_VERSION).as_ref();
     let vm_config = runtime_config.wasm_config.clone();
-    let start = GasCost::measure(gas_metric);
     let vm = vm_kind.runtime(vm_config).unwrap();
+    let start = GasCost::measure(gas_metric);
     let result = vm.precompile(contract, cache).unwrap();
     let end = start.elapsed();
     result.unwrap_or_else(|err| panic!("compilation failed, {err}"));
@@ -165,31 +165,26 @@ pub(crate) fn adversarial_compile_max_blocks(metric: GasMetric, vm_kind: VMKind)
     compile_single_contract_cost(metric, vm_kind, &code)
 }
 
-pub(crate) fn adversarial_load_many_globals(metric: GasMetric, vm_kind: VMKind) -> GasCost {
-    let code = near_test_contracts::contract_with_num_globals(50_000);
-    measure_instantiation_overhead(metric, vm_kind, &code)
-}
-
-pub(crate) fn adversarial_load_many_data_segments(metric: GasMetric, vm_kind: VMKind) -> GasCost {
-    let code = near_test_contracts::many_data_segments_contract(50_000);
-    measure_instantiation_overhead(metric, vm_kind, &code)
-}
-
-pub(crate) fn adversarial_load_many_element_segments(
+pub(crate) fn adversarial_load_many_data_segments(
     metric: GasMetric,
     vm_kind: VMKind,
+    warmup_iters: usize,
+    iters: usize,
 ) -> GasCost {
-    let code = near_test_contracts::many_element_segments_contract(10_000);
-    measure_instantiation_overhead(metric, vm_kind, &code)
+    let code = near_test_contracts::many_data_segments_contract(50_000);
+    measure_instantiation_overhead(metric, vm_kind, &code, warmup_iters, iters)
 }
 
 /// Warm the compile cache, then measure N invocations (instantiation + trivial execution).
 /// The function body is a bare `end`, so execution cost is negligible.
-fn measure_instantiation_overhead(
+pub(crate) fn measure_instantiation_overhead(
     metric: GasMetric,
     vm_kind: VMKind,
     contract_bytes: &[u8],
+    warmup_iters: usize,
+    iters: usize,
 ) -> GasCost {
+    assert!(iters > 0, "instantiation measurements require --iters > 0");
     let config_store = RuntimeConfigStore::new();
     let mut config = config_store.get_config(PROTOCOL_VERSION).wasm_config.as_ref().clone();
     config.vm_kind = vm_kind;
@@ -207,23 +202,26 @@ fn measure_instantiation_overhead(
             .make_gas_counter(&config)
             .prepare_for_contract(&config, "main", fake_external.code_len())
             .expect("contract loading charge failed");
-        vm_kind
+        let outcome = vm_kind
             .runtime(config.clone())
             .unwrap()
             .prepare(&fake_external, Some(&cache), gas_counter, "main")
             .run(&mut fake_external, &context, Arc::clone(&fees))
-            .expect("fatal_error")
+            .expect("fatal_error");
+        assert!(outcome.aborted.is_none(), "contract aborted: {:?}", outcome.aborted);
     };
 
     // Warm: compiles and caches the module; subsequent calls only instantiate + execute.
     run_once();
 
-    let n = 10_usize;
-    let start = GasCost::measure(metric);
-    for _ in 0..n {
+    for _ in 0..warmup_iters {
         run_once();
     }
-    start.elapsed() / n as u64
+    let start = GasCost::measure(metric);
+    for _ in 0..iters {
+        run_once();
+    }
+    start.elapsed() / iters as u64
 }
 
 pub(crate) fn op_float_nan_canonicalization(metric: GasMetric, vm_kind: VMKind) -> GasCost {
