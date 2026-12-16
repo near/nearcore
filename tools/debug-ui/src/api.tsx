@@ -178,7 +178,18 @@ export interface DebugChunkStatus {
     gas_used: number;
     processing_time_ms?: number;
     endorsement_ratio?: number;
+    congestion_level?: number | null;
+    congestion_info?: ChunkCongestionInfo | null;
 }
+
+export type ChunkCongestionInfo = {
+    V1: {
+        delayed_receipts_gas: number;
+        buffered_receipts_gas: number;
+        receipt_bytes: number;
+        allowed_shard: number;
+    };
+};
 
 export interface ShardSizeAndParts {
     shard_id: number;
