@@ -595,7 +595,7 @@ impl TxTracker {
     fn log_target_block(&self, msg: &StreamerMessage) {
         // don't do any work here if we're definitely not gonna log it
         if tracing::level_filters::LevelFilter::current()
-            > tracing::level_filters::LevelFilter::DEBUG
+            < tracing::level_filters::LevelFilter::TRACE
         {
             return;
         }
