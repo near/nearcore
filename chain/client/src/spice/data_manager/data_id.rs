@@ -7,8 +7,8 @@ use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{BlockHeight, ShardId, SpiceChunkId};
 use std::iter;
 
-/// Identity of one piece of distributed data the engine serves or tracks.
-/// Methods depend only on the id and the data it names, never on the chain.
+/// Identity of a tracked item of any kind, as tests name it.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataId {
     /// Data erasure coded by the producers of the chunk that produces it.
@@ -106,16 +106,7 @@ impl ReceiptProofId {
     }
 }
 
-impl DataId {
-    /// The kind of data, as a metric label.
-    pub(crate) fn kind(&self) -> &'static str {
-        match self {
-            DataId::Coded(CodedId::ReceiptProof(_)) => "receipt_proof",
-            DataId::Coded(CodedId::Witness(_)) => "witness",
-        }
-    }
-}
-
+#[cfg(test)]
 impl From<CodedId> for DataId {
     fn from(id: CodedId) -> Self {
         Self::Coded(id)
@@ -134,6 +125,14 @@ impl CodedId {
     /// Hash of the block the data belongs to.
     pub(crate) fn block_hash(&self) -> &CryptoHash {
         &self.producing_chunk().block_hash
+    }
+
+    /// The kind of data, as a metric label.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            CodedId::ReceiptProof(_) => "receipt_proof",
+            CodedId::Witness(_) => "witness",
+        }
     }
 
     /// The shards the id names.
@@ -171,30 +170,9 @@ impl CodedId {
     }
 }
 
-/// What one pull asks one producer for.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum RequestedId {
-    Coded(CodedId),
-}
-
-impl RequestedId {
-    /// The id of an item the request may be for.
-    #[cfg(test)]
-    pub(crate) fn data_id(&self) -> DataId {
-        let Self::Coded(id) = self;
-        DataId::Coded(id.clone())
-    }
-}
-
 /// Identity of one contract code that the chunk `chunk` accessed.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ContractCodeId {
     pub(crate) chunk: SpiceChunkId,
     pub(crate) code_hash: CodeHash,
-}
-
-impl From<CodedId> for RequestedId {
-    fn from(id: CodedId) -> Self {
-        Self::Coded(id)
-    }
 }

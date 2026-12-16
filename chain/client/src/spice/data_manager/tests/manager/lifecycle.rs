@@ -34,11 +34,8 @@ fn track_block_tracks_exactly_the_needed_items_once() {
     assert!(!manager.is_tracking(&receipt_id(block, 1, 1)));
     assert!(!manager.is_tracking(&receipt_id(block, 0, 0)));
     // The second call did not duplicate the height index entry.
-    let proofs = manager
-        .manager
-        .items
-        .ids_in(..)
-        .filter(|(_, id)| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))));
+    let proofs =
+        manager.manager.items.ids_in(..).filter(|(_, id)| matches!(id, CodedId::ReceiptProof(_)));
     assert_eq!(proofs.count(), 1);
 }
 
@@ -66,11 +63,7 @@ fn track_block_skips_items_already_on_disk() {
 
     assert!(!manager.is_tracking(&receipt_id(block, 0, 1)));
     assert!(
-        !manager
-            .manager
-            .items
-            .ids_in(..)
-            .any(|(_, id)| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))))
+        !manager.manager.items.ids_in(..).any(|(_, id)| matches!(id, CodedId::ReceiptProof(_)))
     );
 }
 
@@ -316,7 +309,7 @@ fn expiry_drops_the_expired_items_from_every_index() {
 
     manager.assert_forgotten(&expired);
     assert!(manager.is_pullable(&live));
-    assert!(manager.manager.delivered_items.contains_key(&live));
+    assert!(manager.manager.delivered_items.contains_key(coded(&live)));
 }
 
 #[spice_only_test]

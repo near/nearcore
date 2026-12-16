@@ -152,7 +152,7 @@ fn a_witness_is_settled_at_the_block_certifying_its_chunk_on_any_fork() {
 
     assert!(manager.is_done(&id));
     assert!(!manager.is_pullable(&id));
-    assert!(!manager.manager.pulls.holds_state_for(&id));
+    assert!(!manager.manager.pulls.holds_state_for(coded(&id)));
     let (commitment, parts) = encode_to_wire(&encoder(), &witness_data(&blocks[0], 0));
     let result = manager.manager.receive_from(&producers()[0], &id, &commitment, parts);
     assert_matches!(result, Ok(PartsOutcome::AlreadySettled));

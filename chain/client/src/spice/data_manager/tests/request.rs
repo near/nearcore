@@ -1,5 +1,5 @@
 use super::*;
-use crate::spice::data_distributor_wire::{CheckedDataRequest, wire_id};
+use crate::spice::data_distributor_wire::CheckedDataRequest;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{SpiceCodeId, SpiceCodedDataIdentifier};
 use near_store::{DBCol, HEAD_KEY};
@@ -411,9 +411,8 @@ fn a_coded_entry_is_accepted_as_the_coded_id_the_puller_asked_for() {
     let chunk =
         SpiceChunkId { block_hash: CryptoHash::hash_bytes(b"block"), shard_id: ShardId::new(1) };
     let receipt_proof = DataId::receipt_proof(chunk.block_hash, chunk.shard_id, ShardId::new(2));
-    let DataId::Coded(receipt_proof) = receipt_proof;
-    for id in [receipt_proof, CodedId::Witness(chunk)] {
-        let wants = [(wire_id(&RequestedId::Coded(id.clone())), ordinals(&[0]))].into();
+    for id in [coded(&receipt_proof).clone(), CodedId::Witness(chunk)] {
+        let wants = [(SpiceCodedDataIdentifier::from(&id), ordinals(&[0]))].into();
 
         let (_requester, items) = check(wants, BTreeSet::new()).unwrap().into_parts();
 

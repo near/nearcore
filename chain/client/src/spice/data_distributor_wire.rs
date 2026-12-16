@@ -4,8 +4,7 @@
 use crate::spice::data_manager::{
     CodedId, ContractAccesses, ContractCodeId, MAX_CONTRACT_SIZE, MAX_MERKLE_PROOF_ITEMS,
     MAX_REQUESTED_CODES, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES,
-    NonEmptyOrdinals, ReceiptProofId, ReceivedData, RequestedId, RequestedItem, Requester,
-    max_coded_length,
+    NonEmptyOrdinals, ReceiptProofId, ReceivedData, RequestedItem, Requester, max_coded_length,
 };
 use near_chain::Error;
 use near_crypto::PublicKey;
@@ -310,11 +309,6 @@ fn check_limits(
         return Err(Rejected::TooManyOrdinals);
     }
     Ok(())
-}
-
-pub(crate) fn wire_id(id: &RequestedId) -> SpiceCodedDataIdentifier {
-    let RequestedId::Coded(id) = id;
-    id.into()
 }
 
 /// The wire content of the parts of `id` served under `commitment`.

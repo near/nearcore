@@ -6,8 +6,10 @@ use crate::spice::chunk_validator_actor::{
     SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived, send_spice_chunk_endorsement,
 };
 use crate::spice::data_distributor_wire::{
-    Rejected, WireError, WireVerifier, wire_code_content, wire_content, wire_id,
+    Rejected, WireError, WireVerifier, wire_code_content, wire_content,
 };
+#[cfg(test)]
+use crate::spice::data_manager::DataId;
 use crate::spice::data_manager::{
     CodedId, ContractAccessesOutcome, DATA_PARTS_RATIO, Decoded, EncodedData,
     EncodedLengthTooLarge, ParkedMessage, ParkedOutput, ParkedSenderFault, PartsOutcome,
@@ -15,7 +17,7 @@ use crate::spice::data_manager::{
     Requester, SenderFault, ServeError, ServeOutcome, ServePolicies, SpiceData, SpiceDataManager,
     SpiceDataServer, encode,
 };
-pub use crate::spice::data_manager::{DataId, NeedChange, RequesterFault};
+pub use crate::spice::data_manager::{NeedChange, RequesterFault};
 use lru::LruCache;
 use near_async::MultiSend;
 use near_async::MultiSenderFrom;
@@ -537,7 +539,7 @@ impl SpiceDataDistributorActor {
         };
         for request in requests {
             let PullRequest { producer, wants } = request;
-            let wants = wants.into_iter().map(|(id, ordinals)| (wire_id(&id), ordinals)).collect();
+            let wants = wants.into_iter().map(|(id, ordinals)| ((&id).into(), ordinals)).collect();
             let request = SpiceDataRequest::new(wants, BTreeSet::new(), &producer, signer.as_ref());
             self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
                 NetworkRequests::SpiceDataRequest { request, producer },

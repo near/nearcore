@@ -18,8 +18,10 @@ mod serve_cap;
 
 use crate::spice::data_distributor_wire::Authenticated;
 use crate::spice::produces_shard_in;
-pub(crate) use data_id::{AtHeight, ContractCodeId, Decoded, RequestedId};
-pub use data_id::{CodedId, DataId, ReceiptProofId};
+#[cfg(test)]
+pub use data_id::DataId;
+pub(crate) use data_id::{AtHeight, ContractCodeId, Decoded};
+pub use data_id::{CodedId, ReceiptProofId};
 pub(crate) use encode::{EncodedData, EncodedLengthTooLarge, encode};
 use heights::{ChainHeights, ExpiredHeights, LowestNeededHeights};
 use item::PartInsertResult;
@@ -316,7 +318,7 @@ impl SpiceDataManager {
     /// Whether an item for `id` exists, in any state.
     #[cfg(test)]
     pub(crate) fn is_tracking(&self, id: &DataId) -> bool {
-        self.items.contains(id)
+        self.items.tracks(id)
     }
 
     /// Tracks the items a processed block needs or makes pullable, marks done the witnesses of
@@ -339,7 +341,7 @@ impl SpiceDataManager {
     fn apply_core_statements(&mut self, block: &Block) -> Result<Vec<CodedId>, Error> {
         let opened = self.mark_pullable_by(block)?;
         for id in witness::certified_by(block) {
-            self.mark_done(&DataId::Coded(id.clone()));
+            self.mark_done(&id);
             self.orphans.take(&id);
         }
         Ok(opened)
@@ -460,8 +462,7 @@ impl SpiceDataManager {
     /// node is skipped below the kind's lowest needed height, where it expires.
     fn track_missing_receipt_proof(&mut self, id: &ReceiptProofId) -> Result<(), Error> {
         let coded_id = CodedId::ReceiptProof(id.clone());
-        let data_id = DataId::Coded(coded_id.clone());
-        if self.items.contains(&data_id) || self.is_done(&coded_id) {
+        if self.items.contains(&coded_id) || self.is_done(&coded_id) {
             return Ok(());
         }
         let Some((block, proof)) = self.block_header_of(id.clone()) else {
@@ -493,7 +494,7 @@ impl SpiceDataManager {
             Some(admission) => self.items.insert_push(admission, producers),
             None => self.items.insert_pull_only(proof, producers),
         }
-        self.items.mark_pullable(&data_id);
+        self.items.mark_pullable(&coded_id);
         Ok(())
     }
 
@@ -506,11 +507,10 @@ impl SpiceDataManager {
         if let Some(me) = &self.me() {
             let witnesses = witness::made_pullable_by(&self.chain_store, epoch_manager, me, block)?;
             for id in &witnesses {
-                let data_id = DataId::Coded(id.clone());
-                if !self.items.contains(&data_id) && self.may_still_be_tracked(id)? {
+                if !self.items.contains(id) && self.may_still_be_tracked(id)? {
                     let header = self.chain_store.get_block_header(id.block_hash())?;
                     self.track_pushed(&header, vec![id.clone()])?;
-                    if self.items.contains(&data_id) {
+                    if self.items.contains(id) {
                         opened.push(id.clone());
                     }
                 }
@@ -518,7 +518,6 @@ impl SpiceDataManager {
             ids.extend(witnesses);
         }
         for id in ids {
-            let id = DataId::Coded(id);
             if !self.items.is_done(&id) {
                 self.items.mark_pullable(&id);
             }
@@ -643,7 +642,6 @@ impl SpiceDataManager {
         commitment: &SpiceDataCommitment,
         parts: Vec<SpiceDataPart>,
     ) -> Result<PartsOutcome, SenderFault> {
-        let id = &DataId::Coded(coded_id.clone());
         let item = self.items.coded_mut(coded_id);
         let item = item.expect("parts are added only to a tracked coded item");
         let total_parts = item.producers.len();
@@ -664,12 +662,12 @@ impl SpiceDataManager {
                     .ok_or(SenderFault::InvalidMerkleProof)?;
             verified.push(part);
         }
-        self.pulls.record_answer(id, &item.producers[producer_index].account_id);
+        self.pulls.record_answer(coded_id, &item.producers[producer_index].account_id);
         let encoder = self.encoders.entry(total_parts);
         for part in verified {
             match item.insert_part(&encoder, producer_index, part) {
                 PartInsertResult::Decoded(data) => {
-                    self.delivered_items.insert(id.clone(), None);
+                    self.delivered_items.insert(coded_id.clone(), None);
                     return Ok(PartsOutcome::Decoded(data));
                 }
                 PartInsertResult::Garbage(error) => {
@@ -694,16 +692,12 @@ impl SpiceDataManager {
             return;
         }
         let expired_receipt_proofs = receipt_proofs.into_iter().flat_map(|heights| {
-            self.items
-                .push_ids_in(heights)
-                .filter(|id| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))))
+            self.items.push_ids_in(heights).filter(|id| matches!(id, CodedId::ReceiptProof(_)))
         });
         let expired_witnesses = witnesses.clone().into_iter().flat_map(|heights| {
-            self.items
-                .push_ids_in(heights)
-                .filter(|id| matches!(id, DataId::Coded(CodedId::Witness(_))))
+            self.items.push_ids_in(heights).filter(|id| matches!(id, CodedId::Witness(_)))
         });
-        let expired: Vec<DataId> =
+        let expired: Vec<CodedId> =
             expired_receipt_proofs.chain(expired_witnesses).cloned().collect();
         if let Some(heights) = witnesses {
             self.items.prune_code_below(heights.end);
@@ -725,10 +719,10 @@ impl SpiceDataManager {
         let Some(from) = self.heights.update_final_head(final_height) else {
             return;
         };
-        let mut removed: Vec<DataId> = self
+        let mut removed: Vec<CodedId> = self
             .items
             .done_receipt_proofs_in(..=final_height)
-            .map(|id| DataId::Coded(CodedId::ReceiptProof(id.clone())))
+            .map(|id| CodedId::ReceiptProof(id.clone()))
             .inspect(|id| debug_assert!(self.items.is_done(id), "a scheduled proof is done"))
             .collect();
         for height in self.items.heights_in((from, Bound::Included(final_height))) {
@@ -742,10 +736,7 @@ impl SpiceDataManager {
             removed.extend(
                 self.items
                     .ids_in(height..=height)
-                    .filter(|(_, id)| {
-                        let DataId::Coded(id) = id;
-                        Some(*id.block_hash()) != canonical
-                    })
+                    .filter(|(_, id)| Some(*id.block_hash()) != canonical)
                     .map(|(_, id)| id.clone()),
             );
         }
@@ -765,12 +756,8 @@ impl SpiceDataManager {
 
     /// Marks the delivered items that are done, and stops pulling them.
     fn handle_done_items(&mut self) {
-        let done: Vec<DataId> = self
-            .delivered_items
-            .keys()
-            .filter(|id| matches!(id, DataId::Coded(id) if self.is_done(id)))
-            .cloned()
-            .collect();
+        let done: Vec<CodedId> =
+            self.delivered_items.keys().filter(|id| self.is_done(id)).cloned().collect();
         for id in done {
             self.mark_done(&id);
         }
@@ -778,7 +765,7 @@ impl SpiceDataManager {
 
     /// Stops pulling the tracked item `id` and settles its later parts; does nothing for an
     /// untracked one.
-    fn mark_done(&mut self, id: &DataId) {
+    fn mark_done(&mut self, id: &CodedId) {
         if !self.items.contains(id) {
             return;
         }
@@ -788,7 +775,7 @@ impl SpiceDataManager {
         self.items.mark_done(id);
     }
 
-    fn remove_item(&mut self, id: &DataId) {
+    fn remove_item(&mut self, id: &CodedId) {
         if self.items.remove(id).is_none() {
             return;
         }

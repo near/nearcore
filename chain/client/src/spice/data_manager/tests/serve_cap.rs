@@ -8,8 +8,12 @@ const PRODUCERS: u64 = 4;
 /// Every part twice.
 const CAP: u64 = 2 * PRODUCERS * PART_LENGTH;
 
-fn id() -> DataId {
-    DataId::receipt_proof(CryptoHash::default(), ShardId::new(0), ShardId::new(1))
+fn id() -> CodedId {
+    CodedId::ReceiptProof(ReceiptProofId::new(
+        CryptoHash::default(),
+        ShardId::new(0),
+        ShardId::new(1),
+    ))
 }
 
 /// Charges a request if it is not over the cap, as the server does after serving it. Returns

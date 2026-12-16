@@ -1,9 +1,6 @@
 use super::item::CodedItem;
 use super::items::Items;
-use super::{
-    CodedId, DataId, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES,
-    RequestedId,
-};
+use super::{CodedId, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES};
 use near_async::time::{Duration, Instant};
 use near_primitives::types::AccountId;
 use rand::seq::SliceRandom;
@@ -19,7 +16,7 @@ use time::ext::InstantExt as _;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PullRequest {
     pub(crate) producer: AccountId,
-    pub(crate) wants: BTreeMap<RequestedId, BTreeSet<u64>>,
+    pub(crate) wants: BTreeMap<CodedId, BTreeSet<u64>>,
 }
 
 /// Pacing and size limits of pulling.
@@ -60,13 +57,13 @@ impl Default for Config {
 pub(super) struct Pulls {
     config: Config,
     /// The last request made to each producer for each item.
-    requests: HashMap<DataId, HashMap<AccountId, Request>>,
+    requests: HashMap<CodedId, HashMap<AccountId, Request>>,
 }
 
 /// Items handed to the consumer, with the first trigger after the handover; `None` until that
 /// trigger. Their unbound producers are not asked while a request made at that trigger would be
 /// outstanding.
-pub(super) type Deliveries = HashMap<DataId, Option<Instant>>;
+pub(super) type Deliveries = HashMap<CodedId, Option<Instant>>;
 
 /// A request made to one producer for one item.
 struct Request {
@@ -82,7 +79,7 @@ impl Pulls {
     }
 
     /// Records a verified answer from `producer` for `id`.
-    pub(super) fn record_answer(&mut self, id: &DataId, producer: &AccountId) {
+    pub(super) fn record_answer(&mut self, id: &CodedId, producer: &AccountId) {
         let request = self.requests.get_mut(id).and_then(|requests| requests.get_mut(producer));
         if let Some(request) = request {
             request.answered = true;
@@ -90,7 +87,7 @@ impl Pulls {
     }
 
     /// Forgets the requests recorded for `id`.
-    pub(super) fn forget_requests(&mut self, id: &DataId) {
+    pub(super) fn forget_requests(&mut self, id: &CodedId) {
         self.requests.remove(id);
     }
 
@@ -115,9 +112,7 @@ impl Pulls {
         items: &Items,
         deliveries: &mut Deliveries,
     ) -> Vec<PullRequest> {
-        self.issue(now, items, deliveries, |id| {
-            matches!(id, DataId::Coded(CodedId::ReceiptProof(_)))
-        })
+        self.issue(now, items, deliveries, |id| matches!(id, CodedId::ReceiptProof(_)))
     }
 
     fn issue(
@@ -125,7 +120,7 @@ impl Pulls {
         now: Instant,
         items: &Items,
         deliveries: &mut Deliveries,
-        included: fn(&DataId) -> bool,
+        included: fn(&CodedId) -> bool,
     ) -> Vec<PullRequest> {
         let trigger = Trigger::new(now, self.config.request_timeout);
         for delivered_at in deliveries.values_mut() {
@@ -163,7 +158,7 @@ impl Pulls {
         let mut current_parts = 0;
         let mut current_witnesses = 0;
         for (id, ordinals) in wants {
-            let is_witness = matches!(id, RequestedId::Coded(CodedId::Witness(_)));
+            let is_witness = matches!(id, CodedId::Witness(_));
             for ordinal in ordinals {
                 let new_id = !current.contains_key(&id);
                 let full = current_parts == max_parts_per_request
@@ -192,7 +187,7 @@ impl Pulls {
 
     /// The producers with an outstanding request for `id` at `now`.
     #[cfg(test)]
-    pub(super) fn pulling_from(&self, id: &DataId, now: Instant) -> HashSet<AccountId> {
+    pub(super) fn pulling_from(&self, id: &CodedId, now: Instant) -> HashSet<AccountId> {
         let Some(requests) = self.requests.get(id) else {
             return HashSet::new();
         };
@@ -206,26 +201,25 @@ impl Pulls {
 
     /// Whether any request is remembered for `id`.
     #[cfg(test)]
-    pub(super) fn holds_state_for(&self, id: &DataId) -> bool {
+    pub(super) fn holds_state_for(&self, id: &CodedId) -> bool {
         self.requests.contains_key(id)
     }
 }
 
 /// The ordinals wanted from one producer for each item.
-type ProducerWants = BTreeMap<RequestedId, BTreeSet<u64>>;
+type ProducerWants = BTreeMap<CodedId, BTreeSet<u64>>;
 
 /// The ordinals to request for `ids`, looked up in `items`, grouped by producer.
 fn wants_by_producer<'a>(
-    ids: impl Iterator<Item = &'a DataId>,
+    ids: impl Iterator<Item = &'a CodedId>,
     items: &Items,
-    requests: &mut HashMap<DataId, HashMap<AccountId, Request>>,
+    requests: &mut HashMap<CodedId, HashMap<AccountId, Request>>,
     deliveries: &Deliveries,
     trigger: &Trigger,
 ) -> BTreeMap<AccountId, ProducerWants> {
     let mut wants_by_producer: BTreeMap<AccountId, ProducerWants> = BTreeMap::new();
     for id in ids {
-        let DataId::Coded(coded_id) = id;
-        let item = items.get(id).expect("pullable id names a tracked item");
+        let item = items.coded(id).expect("pullable id names a tracked item");
         let recently_delivered = deliveries
             .get(id)
             .copied()
@@ -233,8 +227,7 @@ fn wants_by_producer<'a>(
             .is_some_and(|delivered_at| delivered_at > trigger.stale_cutoff);
         let item_requests = ItemRequests { id, requests, trigger, recently_delivered };
         for (producer, ordinals) in item_requests.ordinals_to_request(item) {
-            let requested_id = RequestedId::Coded(coded_id.clone());
-            wants_by_producer.entry(producer).or_default().insert(requested_id, ordinals);
+            wants_by_producer.entry(producer).or_default().insert(id.clone(), ordinals);
         }
     }
     wants_by_producer
@@ -266,9 +259,9 @@ impl Trigger {
 
 /// One item's requests, judged at one trigger.
 struct ItemRequests<'a> {
-    id: &'a DataId,
+    id: &'a CodedId,
     /// The last request made to each producer, by item.
-    requests: &'a mut HashMap<DataId, HashMap<AccountId, Request>>,
+    requests: &'a mut HashMap<CodedId, HashMap<AccountId, Request>>,
     trigger: &'a Trigger,
     /// The item was handed to the consumer within `request_timeout` before this trigger.
     recently_delivered: bool,

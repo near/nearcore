@@ -3,7 +3,7 @@ use super::encode::{EncodedData, EncodedLengthTooLarge, encode};
 use super::request::{NonEmptyOrdinals, PartsInRange, RequestedItem, Requester, RequesterFault};
 use super::serve_cap::{ServedBytes, ServedCode};
 use super::{
-    CodedId, ContractCodeId, DATA_PARTS_RATIO, DataId, ServePolicies, SpiceData, producers_in_epoch,
+    CodedId, ContractCodeId, DATA_PARTS_RATIO, ServePolicies, SpiceData, producers_in_epoch,
 };
 use crate::metrics;
 use itertools::Itertools as _;
@@ -167,20 +167,19 @@ impl SpiceDataServer {
         coded_id: &CodedId,
         ordinals: &NonEmptyOrdinals,
     ) -> Result<ServeOutcome, ServeError> {
-        let id = &DataId::Coded(coded_id.clone());
         let chunk = self.serving_chunk(me, coded_id.producing_chunk(), coded_id.shard_ids())?;
         let requested = PartsInRange::coded(ordinals, chunk.producers as u64)?;
         let height = chunk.header.height();
         let over_cap = match requester {
             Requester::Verified(account) => {
-                self.served_bytes.over_cap(height, id, account, requested)
+                self.served_bytes.over_cap(height, coded_id, account, requested)
             }
             Requester::Unverified(_) => None,
         };
         if let Some(cost) = over_cap {
-            tracing::debug!(target: "spice_data_distribution", ?id, ?requester, cost, "request over the serve cap");
+            tracing::debug!(target: "spice_data_distribution", id = ?coded_id, ?requester, cost, "request over the serve cap");
             metrics::SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES
-                .with_label_values(&[id.kind()])
+                .with_label_values(&[coded_id.kind()])
                 .inc_by(cost);
             #[cfg(test)]
             {
@@ -199,7 +198,7 @@ impl SpiceDataServer {
             let lowest_uncertified = certification::lowest_uncertified_height(&self.chain_store)?;
             self.served_bytes.charge(
                 height,
-                id,
+                coded_id,
                 account,
                 requested,
                 part_length,

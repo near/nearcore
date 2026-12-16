@@ -1,9 +1,8 @@
 use super::by_height::ByHeight;
 use super::received::ContractAccesses;
 use super::{
-    CodedId, ContractAccessesOutcome, DATA_PARTS_RATIO, DataId, MAX_MERKLE_PROOF_ITEMS,
-    ParkedMessage, ParkedOutput, ParkedSenderFault, PartsOutcome, SenderFault, SpiceDataManager,
-    witness,
+    CodedId, ContractAccessesOutcome, DATA_PARTS_RATIO, MAX_MERKLE_PROOF_ITEMS, ParkedMessage,
+    ParkedOutput, ParkedSenderFault, PartsOutcome, SenderFault, SpiceDataManager, witness,
 };
 use crate::spice::data_distributor_wire::Authenticated;
 use crate::spice::produces_shard_in;
@@ -325,7 +324,7 @@ impl SpiceDataManager {
         let mut handed_over =
             ParkedOutput { decoded: Vec::new(), producer_accesses, sender_faults };
         for id in self.orphans.parked_ids(block.hash()) {
-            if self.items.contains(&DataId::Coded(id.clone())) {
+            if self.items.contains(&id) {
                 handed_over.extend(self.hand_over_parked(&id));
             } else if !self.may_still_be_tracked(&id)? {
                 self.orphans.take(&id);

@@ -75,7 +75,7 @@ fn answer_requests(
 ) -> bool {
     let mut honest_decoded = false;
     for PullRequest { producer, wants } in requests {
-        let ordinals = &wants[&RequestedId::Coded(coded(id).clone())];
+        let ordinals = &wants[coded(id)];
         let (commitment, parts) = liars.serve(&producer, ordinals).unwrap_or_else(|| {
             assert_eq!(producer, honest.producer);
             let ordinals: Vec<u64> = ordinals.iter().copied().collect();

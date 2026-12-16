@@ -1,8 +1,10 @@
+#[cfg(test)]
+use super::DataId;
 use super::by_height::ByHeight;
 use super::code_chunks::CodeChunks;
 use super::heights::ChainHeights;
 use super::item::CodedItem;
-use super::{AtHeight, CodedId, DataId, ReceiptProofId};
+use super::{AtHeight, CodedId, ReceiptProofId};
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
@@ -11,46 +13,46 @@ use std::ops::RangeBounds;
 /// Tracked items, indexed by their block's height.
 #[derive(Default)]
 struct ItemMap {
-    items: HashMap<DataId, CodedItem>,
+    items: HashMap<CodedId, CodedItem>,
     /// The ids of every item, by height.
-    by_height: ByHeight<DataId>,
+    by_height: ByHeight<CodedId>,
     /// The ids of the items that may be pulled, by height.
-    pullable: ByHeight<DataId>,
+    pullable: ByHeight<CodedId>,
 }
 
 impl ItemMap {
     /// Tracks `item` under its own id.
     fn insert(&mut self, item: CodedItem) {
-        let id = DataId::Coded(item.id.clone());
+        let id = item.id.clone();
         self.by_height.insert(item.height, id.clone(), ());
         self.items.insert(id, item);
     }
 
-    fn remove(&mut self, id: &DataId) -> Option<CodedItem> {
+    fn remove(&mut self, id: &CodedId) -> Option<CodedItem> {
         let item = self.items.remove(id)?;
         self.by_height.remove(item.height, id);
         self.pullable.remove(item.height, id);
         Some(item)
     }
 
-    fn mark_pullable(&mut self, id: &DataId) {
+    fn mark_pullable(&mut self, id: &CodedId) {
         if let Some(item) = self.items.get(id) {
             self.pullable.insert(item.height, id.clone(), ());
         }
     }
 
-    fn stop_pulling(&mut self, id: &DataId) {
+    fn stop_pulling(&mut self, id: &CodedId) {
         if let Some(item) = self.items.get(id) {
             self.pullable.remove(item.height, id);
         }
     }
 
     /// The pullable ids at the `heights` lowest heights holding any.
-    fn lowest_pullable(&self, heights: NonZeroUsize) -> impl Iterator<Item = &DataId> {
+    fn lowest_pullable(&self, heights: NonZeroUsize) -> impl Iterator<Item = &CodedId> {
         self.pullable.by_height().take(heights.get()).flat_map(|(_, ids)| ids.keys())
     }
 
-    fn ids_in(&self, heights: impl RangeBounds<BlockHeight>) -> impl Iterator<Item = &DataId> {
+    fn ids_in(&self, heights: impl RangeBounds<BlockHeight>) -> impl Iterator<Item = &CodedId> {
         self.by_height.range(heights).map(|(_, id, ())| id)
     }
 
@@ -64,7 +66,7 @@ impl ItemMap {
     fn heights_and_ids_in(
         &self,
         heights: impl RangeBounds<BlockHeight>,
-    ) -> impl Iterator<Item = (BlockHeight, &DataId)> {
+    ) -> impl Iterator<Item = (BlockHeight, &CodedId)> {
         self.by_height.range(heights).map(|(height, id, ())| (height, id))
     }
 }
@@ -116,34 +118,29 @@ impl Items {
         self.code_chunks.prune_below(height);
     }
 
-    fn map_of(&self, id: &DataId) -> Option<&ItemMap> {
+    fn map_of(&self, id: &CodedId) -> Option<&ItemMap> {
         if self.push.items.contains_key(id) {
             return Some(&self.push);
         }
         self.pull_only.get(&to_shard(id)?).filter(|map| map.items.contains_key(id))
     }
 
-    fn map_of_mut(&mut self, id: &DataId) -> Option<&mut ItemMap> {
+    fn map_of_mut(&mut self, id: &CodedId) -> Option<&mut ItemMap> {
         if self.push.items.contains_key(id) {
             return Some(&mut self.push);
         }
         self.pull_only.get_mut(&to_shard(id)?).filter(|map| map.items.contains_key(id))
     }
 
-    pub(super) fn get(&self, id: &DataId) -> Option<&CodedItem> {
+    pub(super) fn coded(&self, id: &CodedId) -> Option<&CodedItem> {
         self.map_of(id)?.items.get(id)
     }
 
-    pub(super) fn coded(&self, id: &CodedId) -> Option<&CodedItem> {
-        self.get(&DataId::Coded(id.clone()))
-    }
-
     pub(super) fn coded_mut(&mut self, id: &CodedId) -> Option<&mut CodedItem> {
-        let id = DataId::Coded(id.clone());
-        self.map_of_mut(&id)?.items.get_mut(&id)
+        self.map_of_mut(id)?.items.get_mut(id)
     }
 
-    pub(super) fn contains(&self, id: &DataId) -> bool {
+    pub(super) fn contains(&self, id: &CodedId) -> bool {
         self.map_of(id).is_some()
     }
 
@@ -153,7 +150,7 @@ impl Items {
         heights: &ChainHeights,
         id: AtHeight<CodedId>,
     ) -> Option<PushAdmission> {
-        if heights.expired(&id) || self.contains(&DataId::Coded(id.id().clone())) {
+        if heights.expired(&id) || self.contains(id.id()) {
             return None;
         }
         Some(PushAdmission { id })
@@ -161,10 +158,7 @@ impl Items {
 
     /// Tracks the pushed item `admission` admitted, produced by `producers`.
     pub(super) fn insert_push(&mut self, admission: PushAdmission, producers: Vec<AccountId>) {
-        debug_assert!(
-            !self.contains(&DataId::Coded(admission.id().clone())),
-            "an item is tracked once"
-        );
+        debug_assert!(!self.contains(admission.id()), "an item is tracked once");
         self.push.insert(CodedItem::new(admission.id, producers));
     }
 
@@ -176,12 +170,12 @@ impl Items {
     ) {
         let to_shard = proof.id().to_shard;
         let id: AtHeight<CodedId> = proof.into();
-        debug_assert!(!self.contains(&DataId::Coded(id.id().clone())), "an item is tracked once");
+        debug_assert!(!self.contains(id.id()), "an item is tracked once");
         let item = CodedItem::new(id, producers);
         self.pull_only.entry(to_shard).or_default().insert(item);
     }
 
-    pub(super) fn remove(&mut self, id: &DataId) -> Option<CodedItem> {
+    pub(super) fn remove(&mut self, id: &CodedId) -> Option<CodedItem> {
         let item = match self.push.remove(id) {
             Some(item) => item,
             None => {
@@ -194,20 +188,20 @@ impl Items {
                 item?
             }
         };
-        if let DataId::Coded(CodedId::ReceiptProof(proof)) = id {
+        if let CodedId::ReceiptProof(proof) = id {
             self.done_receipt_proofs.remove(item.height, proof);
         }
         Some(item)
     }
 
     /// Makes the tracked item `id` open to pulling; does nothing for an untracked one.
-    pub(super) fn mark_pullable(&mut self, id: &DataId) {
+    pub(super) fn mark_pullable(&mut self, id: &CodedId) {
         if let Some(map) = self.map_of_mut(id) {
             map.mark_pullable(id);
         }
     }
 
-    pub(super) fn stop_pulling(&mut self, id: &DataId) {
+    pub(super) fn stop_pulling(&mut self, id: &CodedId) {
         if let Some(map) = self.map_of_mut(id) {
             map.stop_pulling(id);
         }
@@ -215,8 +209,7 @@ impl Items {
 
     /// Marks the tracked item `id` done and drops the parts it holds; does nothing for an untracked
     /// one.
-    pub(super) fn mark_done(&mut self, id: &DataId) {
-        let DataId::Coded(id) = id;
+    pub(super) fn mark_done(&mut self, id: &CodedId) {
         let Some(item) = self.coded_mut(id) else {
             return;
         };
@@ -227,8 +220,8 @@ impl Items {
         }
     }
 
-    pub(super) fn is_done(&self, id: &DataId) -> bool {
-        self.get(id).is_some_and(CodedItem::is_done)
+    pub(super) fn is_done(&self, id: &CodedId) -> bool {
+        self.coded(id).is_some_and(CodedItem::is_done)
     }
 
     /// The done receipt proofs at `heights`.
@@ -243,7 +236,7 @@ impl Items {
     pub(super) fn lowest_pullable_pushed(
         &self,
         heights: NonZeroUsize,
-    ) -> impl Iterator<Item = &DataId> {
+    ) -> impl Iterator<Item = &CodedId> {
         self.push.lowest_pullable(heights)
     }
 
@@ -252,7 +245,7 @@ impl Items {
     pub(super) fn lowest_pullable_pull_only(
         &self,
         heights: NonZeroUsize,
-    ) -> impl Iterator<Item = &DataId> {
+    ) -> impl Iterator<Item = &CodedId> {
         self.pull_only.values().flat_map(move |map| map.lowest_pullable(heights))
     }
 
@@ -260,7 +253,7 @@ impl Items {
     pub(super) fn push_ids_in(
         &self,
         heights: impl RangeBounds<BlockHeight>,
-    ) -> impl Iterator<Item = &DataId> {
+    ) -> impl Iterator<Item = &CodedId> {
         self.push.ids_in(heights)
     }
 
@@ -279,7 +272,7 @@ impl Items {
     pub(super) fn ids_in(
         &self,
         heights: impl RangeBounds<BlockHeight> + Clone,
-    ) -> impl Iterator<Item = (BlockHeight, &DataId)> {
+    ) -> impl Iterator<Item = (BlockHeight, &CodedId)> {
         self.push.heights_and_ids_in(heights.clone()).chain(
             self.pull_only.values().flat_map(move |map| map.heights_and_ids_in(heights.clone())),
         )
@@ -290,14 +283,22 @@ impl Items {
         &self,
         to_shard: ShardId,
         heights: impl RangeBounds<BlockHeight>,
-    ) -> Vec<DataId> {
+    ) -> Vec<CodedId> {
         self.pull_only
             .get(&to_shard)
             .map_or_else(Vec::new, |map| map.ids_in(heights).cloned().collect())
     }
 
+    /// Whether an item for `id` exists, in any state.
+    #[cfg(test)]
+    pub(super) fn tracks(&self, id: &DataId) -> bool {
+        let DataId::Coded(id) = id;
+        self.contains(id)
+    }
+
     #[cfg(test)]
     pub(super) fn is_pullable(&self, id: &DataId) -> bool {
+        let DataId::Coded(id) = id;
         self.map_of(id).is_some_and(|map| {
             map.items.get(id).is_some_and(|item| map.pullable.contains(item.height, id))
         })
@@ -305,14 +306,15 @@ impl Items {
 
     #[cfg(test)]
     pub(super) fn is_pull_only(&self, id: &DataId) -> bool {
+        let DataId::Coded(id) = id;
         self.contains(id) && !self.push.items.contains_key(id)
     }
 }
 
 /// The destination shard of a receipt proof; `None` for other kinds.
-fn to_shard(id: &DataId) -> Option<ShardId> {
+fn to_shard(id: &CodedId) -> Option<ShardId> {
     match id {
-        DataId::Coded(CodedId::ReceiptProof(id)) => Some(id.to_shard),
-        DataId::Coded(CodedId::Witness(_)) => None,
+        CodedId::ReceiptProof(id) => Some(id.to_shard),
+        CodedId::Witness(_) => None,
     }
 }
