@@ -27,6 +27,7 @@ use near_primitives::sharding::{ShardChunkHeader, ShardChunkHeaderV3};
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::test_utils::{TestBlockBuilder, create_test_signer};
+use near_primitives::trie_split::TrieSplit;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{
@@ -387,6 +388,7 @@ pub fn setup_spice_key_rotation() -> SpiceKeyRotationSetup {
             epoch_manager.as_ref(),
             &head,
             mem::take(&mut proposals),
+            None,
             &signers,
         );
         let block = build_spice_test_block(&chain, &head, statements, &signers);
@@ -426,6 +428,7 @@ pub fn produce_spice_block_certifying_parent(chain: &mut Chain, prev_block: &Blo
             chain.epoch_manager.as_ref(),
             prev_block,
             vec![],
+            None,
             &[],
         )
     };
@@ -472,7 +475,7 @@ fn test_signer_with_key(
 /// starts a new epoch. The block and its chunks are signed by the producers the epoch manager
 /// picks, each with the signer from `signers` holding its key in the block's epoch, or with
 /// `create_test_signer` if there is none, so a test can rotate a producer's key.
-fn build_spice_test_block(
+pub fn build_spice_test_block(
     chain: &Chain,
     prev_block: &Block,
     spice_core_statements: Vec<SpiceCoreStatement>,
@@ -540,11 +543,13 @@ fn build_spice_test_block(
 /// Returns spice core statements certifying every chunk of `block`: an endorsement from each of
 /// the chunk's validators and an execution result. The chunk extra of the first chunk carries
 /// `validator_proposals`, so including the statements in a block feeds each proposal to the epoch
-/// manager. Validators sign as in `build_spice_test_block`.
-fn spice_core_statements_certifying_block(
+/// manager, and the chunk extra of `proposed_split`'s shard carries that split. Validators sign as
+/// in `build_spice_test_block`.
+pub fn spice_core_statements_certifying_block(
     epoch_manager: &dyn EpochManagerAdapter,
     block: &Block,
     mut validator_proposals: Vec<ValidatorStake>,
+    proposed_split: Option<&(ShardId, TrieSplit)>,
     signers: &[Arc<ValidatorSigner>],
 ) -> Vec<SpiceCoreStatement> {
     let epoch_id = block.header().epoch_id();
@@ -562,7 +567,9 @@ fn spice_core_statements_certifying_block(
                 Balance::ZERO,
                 Some(CongestionInfo::default()),
                 BandwidthRequests::empty(),
-                None,
+                proposed_split
+                    .filter(|(shard_id, _)| *shard_id == chunk_header.shard_id())
+                    .map(|(_, split)| split.clone()),
             ),
             outgoing_receipts_root: CryptoHash::default(),
             split_children_congestion_info: None,

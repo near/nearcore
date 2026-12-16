@@ -5,15 +5,19 @@ use crate::spice::core::{
 };
 use crate::spice::core_writer_actor::{ProcessedBlock, SpiceCoreWriterActor};
 use crate::test_utils::{
-    get_chain_with_genesis, get_fake_next_block_chunk_headers, process_block_sync,
+    build_spice_test_block, get_chain_with_genesis, get_chain_with_genesis_and_epoch_config_store,
+    get_fake_next_block_chunk_headers, process_block_sync, produce_spice_block_certifying_parent,
+    spice_core_statements_certifying_block,
 };
 use crate::{BlockProcessingArtifact, Chain, Error, Provenance};
 use assert_matches::assert_matches;
 use itertools::Itertools as _;
 use near_async::messaging::{Handler as _, IntoSender as _, noop};
 use near_async::time::Clock;
-use near_chain_configs::MutableConfigValue;
-use near_chain_configs::test_genesis::{TestGenesisBuilder, ValidatorsSpec};
+use near_chain_configs::test_genesis::{
+    TestEpochConfigBuilder, TestGenesisBuilder, ValidatorsSpec,
+};
+use near_chain_configs::{DEFAULT_GC_NUM_EPOCHS_TO_KEEP, MutableConfigValue};
 use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
 use near_o11y::testonly::init_test_logger;
@@ -21,7 +25,9 @@ use near_primitives::bandwidth_scheduler::BandwidthRequests;
 use near_primitives::block::{Approval, Block};
 use near_primitives::block_body::{SpiceCoreStatement, SpiceCoreStatements};
 use near_primitives::congestion_info::CongestionInfo;
-use near_primitives::epoch_manager::EpochConfigStore;
+use near_primitives::epoch_manager::{
+    DynamicReshardingConfig, EpochConfigStore, ShardLayoutConfig,
+};
 use near_primitives::errors::InvalidSpiceCoreStatementsError;
 use near_primitives::gas::Gas;
 use near_primitives::hash::CryptoHash;
@@ -34,11 +40,13 @@ use near_primitives::spice::chunk_endorsement::{
     SpiceChunkEndorsement, SpiceEndorsementSignedData, SpiceVerifiedEndorsement,
 };
 use near_primitives::test_utils::{TestBlockBuilder, create_test_signer};
+use near_primitives::trie_split::TrieSplit;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{
-    AccountId, Balance, BlockExecutionResults, ChunkExecutionResult, ChunkExecutionResultHash,
-    ShardId, SpiceChunkEndorsementStats, SpiceChunkId, SpiceUncertifiedChunkInfo,
+    AccountId, Balance, BlockExecutionResults, BlockHeightDelta, ChunkExecutionResult,
+    ChunkExecutionResultHash, ShardId, SpiceChunkEndorsementStats, SpiceChunkId,
+    SpiceUncertifiedChunkInfo,
 };
 use near_primitives::utils::get_execution_results_key;
 use near_primitives::version::PROTOCOL_VERSION;
@@ -2378,4 +2386,89 @@ fn test_find_newly_certified_full_certification() {
     ]);
     let result = find_newly_certified_block_hashes(&uncertified, &statements);
     assert_eq!(result, vec![block_a]);
+}
+
+/// The last block of an epoch takes the split from the certified results of the epoch's first
+/// block, the only block whose chunks propose one under spice.
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn test_shard_split_for_next_block_takes_first_block_proposal() {
+    const EPOCH_LENGTH: BlockHeightDelta = 5;
+    init_test_logger();
+    let genesis = TestGenesisBuilder::new()
+        .genesis_time_from_clock(&Clock::real())
+        .epoch_length(EPOCH_LENGTH)
+        .shard_layout(ShardLayout::multi_shard(3, 0))
+        .validators_spec(ValidatorsSpec::desired_roles(
+            &test_validators().iter().map(String::as_str).collect_vec(),
+            &[],
+        ))
+        .build();
+    let mut epoch_config = TestEpochConfigBuilder::from_genesis(&genesis).build();
+    epoch_config.shard_layout_config = ShardLayoutConfig::Dynamic {
+        dynamic_resharding_config: DynamicReshardingConfig::default(),
+    };
+    let mut chain = get_chain_with_genesis_and_epoch_config_store(
+        Clock::real(),
+        genesis,
+        EpochConfigStore::test_single_version(PROTOCOL_VERSION, epoch_config),
+        DEFAULT_GC_NUM_EPOCHS_TO_KEEP,
+    );
+    let genesis_block = chain.genesis_block();
+    let shard_ids = chain
+        .epoch_manager
+        .get_shard_layout(genesis_block.header().epoch_id())
+        .unwrap()
+        .shard_ids()
+        .collect_vec();
+    let first_block_split = (shard_ids[0], TrieSplit::new("test05".parse().unwrap(), 100, 100));
+    let second_block_split = (shard_ids[1], TrieSplit::new("test15".parse().unwrap(), 1000, 1000));
+
+    let first_block = produce_spice_block_certifying_parent(&mut chain, &genesis_block);
+    let second_block = build_spice_test_block(
+        &chain,
+        &first_block,
+        spice_core_statements_certifying_block(
+            chain.epoch_manager.as_ref(),
+            &first_block,
+            vec![],
+            Some(&first_block_split),
+            &[],
+        ),
+        &[],
+    );
+    process_block(&mut chain, second_block.clone());
+    let mut prev_block = build_spice_test_block(
+        &chain,
+        &second_block,
+        spice_core_statements_certifying_block(
+            chain.epoch_manager.as_ref(),
+            &second_block,
+            vec![],
+            Some(&second_block_split),
+            &[],
+        ),
+        &[],
+    );
+    process_block(&mut chain, prev_block.clone());
+    let shard_split = loop {
+        let height = prev_block.header().height() + 1;
+        assert!(height <= 2 * EPOCH_LENGTH, "the first epoch should end");
+        if let Some(shard_split) = chain
+            .spice_core_reader
+            .shard_split_for_next_block(prev_block.header(), height)
+            .expect("the split for the next block should be computed")
+        {
+            break shard_split;
+        }
+        prev_block = produce_spice_block_certifying_parent(&mut chain, &prev_block);
+    };
+    assert_eq!(prev_block.header().epoch_id(), first_block.header().epoch_id());
+    assert_eq!(shard_split, (first_block_split.0, first_block_split.1.boundary_account));
+    assert_matches!(
+        chain.spice_core_reader.validate_shard_split(
+            build_spice_test_block(&chain, &prev_block, vec![], &[]).header()
+        ),
+        Err(Error::InvalidBlockHeaderShardSplit(_))
+    );
 }

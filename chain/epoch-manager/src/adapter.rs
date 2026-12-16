@@ -14,6 +14,7 @@ use near_primitives::shard_layout::{ShardInfo, ShardLayout};
 use near_primitives::sharding::ShardChunkHeader;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::validator_assignment::ChunkValidatorAssignments;
+use near_primitives::trie_split::TrieSplit;
 #[cfg(feature = "test_features")]
 use near_primitives::types::ValidatorId;
 use near_primitives::types::validator_stake::ValidatorStake;
@@ -28,8 +29,9 @@ use near_store::adapter::StoreAdapter;
 use near_store::adapter::epoch_store::EpochStoreUpdateAdapter;
 use near_store::{DBCol, ShardUId};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 #[cfg(feature = "test_features")]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Height distance from a chunk's grandparent anchor to the chunk, absent
@@ -1042,6 +1044,15 @@ pub trait EpochManagerAdapter: Send + Sync {
         parent_hash: &CryptoHash,
         chunk_headers: &[ShardChunkHeader],
     ) -> Result<Option<(ShardId, AccountId)>, EpochError>;
+
+    /// Like `get_upcoming_shard_split`, with the proposed splits by shard given directly. Under
+    /// spice chunk headers carry none: they come from certified execution results.
+    fn get_upcoming_shard_split_from_proposals(
+        &self,
+        protocol_version: ProtocolVersion,
+        parent_hash: &CryptoHash,
+        proposed_splits: &HashMap<ShardId, TrieSplit>,
+    ) -> Result<Option<(ShardId, AccountId)>, EpochError>;
 }
 
 /// AccountIds of the chunk producers assigned to `shard_id` in the epoch of `epoch_info` and
@@ -1381,5 +1392,19 @@ impl EpochManagerAdapter for EpochManagerHandle {
     ) -> Result<Option<(ShardId, AccountId)>, EpochError> {
         let epoch_manager = self.read();
         epoch_manager.get_upcoming_shard_split(protocol_version, parent_hash, chunk_headers)
+    }
+
+    fn get_upcoming_shard_split_from_proposals(
+        &self,
+        protocol_version: ProtocolVersion,
+        parent_hash: &CryptoHash,
+        proposed_splits: &HashMap<ShardId, TrieSplit>,
+    ) -> Result<Option<(ShardId, AccountId)>, EpochError> {
+        let epoch_manager = self.read();
+        epoch_manager.get_upcoming_shard_split_from_proposals(
+            protocol_version,
+            parent_hash,
+            proposed_splits,
+        )
     }
 }

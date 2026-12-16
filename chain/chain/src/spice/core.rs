@@ -311,33 +311,7 @@ impl SpiceCoreReader {
     ) -> Result<Option<CryptoHash>, Error> {
         let last_certified = get_last_certified_block_header(&self.chain_store, block_hash)?;
         let shard_layout = self.epoch_manager.get_shard_layout(last_certified.epoch_id())?;
-
-        // Fast path: `DBCol::execution_results`, written asynchronously by
-        // `SpiceCoreWriterActor`. By the time a block is fully certified the writer has
-        // almost always recorded its results, so this usually returns everything.
-        let mut results = self.get_execution_results_by_shard_id(&last_certified)?;
-
-        // Slow path: when the writer has not caught up yet some shards are missing. Recover
-        // them from the ancestry's block bodies, which is also the only source for shards
-        // this node does not track. Genesis carries no certifying statements, so its results
-        // only ever come from the fast path above.
-        let all_present = shard_layout.shard_ids().all(|shard_id| results.contains_key(&shard_id));
-        if !all_present && !last_certified.is_genesis() {
-            let relevant_blocks = HashSet::from([*last_certified.hash()]);
-            let mut results_by_block = HashMap::new();
-            self.collect_certified_execution_results_from_ancestry(
-                block_hash,
-                &last_certified,
-                &relevant_blocks,
-                &mut results_by_block,
-            )?;
-            for (shard_id, result) in
-                results_by_block.remove(last_certified.hash()).unwrap_or_default()
-            {
-                results.entry(shard_id).or_insert(result);
-            }
-        }
-
+        let results = self.certified_execution_results(block_hash, &last_certified)?;
         let mut state_roots = Vec::with_capacity(shard_layout.num_shards() as usize);
         for shard_id in shard_layout.shard_ids() {
             let Some(result) = results.get(&shard_id) else {
@@ -346,6 +320,42 @@ impl SpiceCoreReader {
             state_roots.push(*result.chunk_extra.state_root());
         }
         Ok(Some(merklize(&state_roots).0))
+    }
+
+    /// Execution results by shard of `certified`, a block fully certified as of `block_hash`. A
+    /// shard is missing while its result is not available yet.
+    fn certified_execution_results(
+        &self,
+        block_hash: &CryptoHash,
+        certified: &BlockHeader,
+    ) -> Result<HashMap<ShardId, Arc<ChunkExecutionResult>>, Error> {
+        let shard_layout = self.epoch_manager.get_shard_layout(certified.epoch_id())?;
+
+        // Fast path: `DBCol::execution_results`, written asynchronously by
+        // `SpiceCoreWriterActor`. By the time a block is fully certified the writer has
+        // almost always recorded its results, so this usually returns everything.
+        let mut results = self.get_execution_results_by_shard_id(certified)?;
+
+        // Slow path: when the writer has not caught up yet some shards are missing. Recover
+        // them from the ancestry's block bodies, which is also the only source for shards
+        // this node does not track. Genesis carries no certifying statements, so its results
+        // only ever come from the fast path above.
+        let all_present = shard_layout.shard_ids().all(|shard_id| results.contains_key(&shard_id));
+        if !all_present && !certified.is_genesis() {
+            let relevant_blocks = HashSet::from([*certified.hash()]);
+            let mut results_by_block = HashMap::new();
+            self.collect_certified_execution_results_from_ancestry(
+                block_hash,
+                certified,
+                &relevant_blocks,
+                &mut results_by_block,
+            )?;
+            for (shard_id, result) in results_by_block.remove(certified.hash()).unwrap_or_default()
+            {
+                results.entry(shard_id).or_insert(result);
+            }
+        }
+        Ok(results)
     }
 
     /// Walks the canonical ancestry backwards from `from_hash` down to (but excluding)
@@ -664,6 +674,70 @@ impl SpiceCoreReader {
         if actual != expected.as_slice() {
             return Err(Error::InvalidSpiceChunkEndorsementStats(format!(
                 "expected {expected:?}, got {actual:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Value for the block header's `shard_split` field, for a block at `height` built on
+    /// `prev_header`. Spice chunk headers carry no proposed splits, so they come from the
+    /// certified results of the epoch's first block, the only block whose chunks propose under
+    /// spice. Fails if one of those results is missing: choosing from the others could give a
+    /// different split than on other nodes.
+    pub fn shard_split_for_next_block(
+        &self,
+        prev_header: &BlockHeader,
+        height: BlockHeight,
+    ) -> Result<Option<(ShardId, AccountId)>, Error> {
+        let last_final_block = prev_header.last_final_block_for_height(height);
+        let is_last_block_in_epoch = self.epoch_manager.is_produced_block_last_in_epoch(
+            height,
+            prev_header.hash(),
+            &last_final_block,
+        )?;
+        if !is_last_block_in_epoch {
+            return Ok(None);
+        }
+        let epoch_id = self.epoch_manager.get_epoch_id_from_prev_block(prev_header.hash())?;
+        let last_certified =
+            get_last_certified_block_header(&self.chain_store, prev_header.hash())?;
+        // Genesis shares the first epoch's id without being its first block, and proposes nothing.
+        if last_certified.epoch_id() != &epoch_id || last_certified.is_genesis() {
+            return Ok(None);
+        }
+        // Blocks are certified in chain order, so the epoch's first block is certified too.
+        let first_block = self.chain_store.get_block_header(
+            self.epoch_manager.get_block_info(last_certified.hash())?.epoch_first_block(),
+        )?;
+        let shard_layout = self.epoch_manager.get_shard_layout(last_certified.epoch_id())?;
+        let results = self.certified_execution_results(prev_header.hash(), &first_block)?;
+        let mut proposed_splits = HashMap::new();
+        for shard_id in shard_layout.shard_ids() {
+            let result = results.get(&shard_id).ok_or_else(|| {
+                Error::DBNotFoundErr(format!(
+                    "certified execution result of block {} shard {shard_id}",
+                    first_block.hash()
+                ))
+            })?;
+            if let Some(split) = result.chunk_extra.proposed_split() {
+                proposed_splits.insert(shard_id, split.clone());
+            }
+        }
+        let protocol_version = self.epoch_manager.get_epoch_protocol_version(&epoch_id)?;
+        Ok(self.epoch_manager.get_upcoming_shard_split_from_proposals(
+            protocol_version,
+            prev_header.hash(),
+            &proposed_splits,
+        )?)
+    }
+
+    pub fn validate_shard_split(&self, header: &BlockHeader) -> Result<(), Error> {
+        let prev_header = self.chain_store.get_block_header(header.prev_hash())?;
+        let expected = self.shard_split_for_next_block(&prev_header, header.height())?;
+        if header.shard_split() != expected.as_ref() {
+            return Err(Error::InvalidBlockHeaderShardSplit(format!(
+                "header has {:?}, expected {expected:?}",
+                header.shard_split()
             )));
         }
         Ok(())

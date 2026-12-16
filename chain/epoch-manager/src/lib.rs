@@ -2350,6 +2350,27 @@ impl EpochManager {
         parent_hash: &CryptoHash,
         chunk_headers: &[ShardChunkHeader],
     ) -> Result<Option<(ShardId, AccountId)>, EpochError> {
+        let proposed_splits = chunk_headers
+            .iter()
+            .filter_map(|chunk_header| {
+                Some((chunk_header.shard_id(), chunk_header.proposed_split()?.clone()))
+            })
+            .collect();
+        self.get_upcoming_shard_split_from_proposals(
+            protocol_version,
+            parent_hash,
+            &proposed_splits,
+        )
+    }
+
+    /// Like `get_upcoming_shard_split`, with the proposed splits by shard given directly. Under
+    /// spice chunk headers carry none: they come from certified execution results.
+    pub fn get_upcoming_shard_split_from_proposals(
+        &self,
+        protocol_version: ProtocolVersion,
+        parent_hash: &CryptoHash,
+        proposed_splits: &HashMap<ShardId, TrieSplit>,
+    ) -> Result<Option<(ShardId, AccountId)>, EpochError> {
         // Check if dynamic resharding is enabled
         let epoch_config = self.get_epoch_config(protocol_version);
         let dynamic_resharding_config = match &epoch_config.shard_layout_config {
@@ -2364,17 +2385,9 @@ impl EpochManager {
             return Ok(None);
         }
 
-        // Collect proposed splits from chunk headers
-        let mut proposed_splits = HashMap::new();
-        for chunk_header in chunk_headers {
-            if let Some(split) = chunk_header.proposed_split() {
-                proposed_splits.insert(chunk_header.shard_id(), split.clone());
-            }
-        }
-
         // Pick the shard to split
         let Some((shard_id, split)) =
-            pick_shard_to_split(&proposed_splits, dynamic_resharding_config)
+            pick_shard_to_split(proposed_splits, dynamic_resharding_config)
         else {
             return Ok(None);
         };

@@ -88,6 +88,8 @@ Near the end of each epoch, during chunk application, the runtime checks whether
 
 The result (`Option<TrieSplit>`) is stored in `ChunkExtra` and embedded in the chunk header (`ShardChunkHeaderInnerV5.proposed_split`).
 
+Under SPICE, only the chunks of the epoch's first block run the check, and the result stays in `ChunkExtra`: SPICE chunk headers carry no proposed split. The epoch's last block chooses from the first block's certified execution results (`SpiceCoreReader::shard_split_for_next_block`) and checks the cooldown there. The first block is certified by then, since SPICE ends an epoch only at a block whose last certified block is in the same epoch.
+
 ### 2.3 Selecting the Split at Epoch Boundary
 
 At the last block of each epoch, the block producer:
@@ -172,7 +174,7 @@ Limitations:
 
 ### Runtime (`chain/chain/src/runtime/mod.rs`)
 
-- **`NightshadeRuntime::compute_proposed_split`** -- Called during `apply_transactions`. Checks if the next block could be the last of the epoch (`is_next_block_possibly_last_in_epoch`), checks the resharding cooldown (`can_reshard`), then delegates to `check_dynamic_resharding`.
+- **`NightshadeRuntime::compute_proposed_split`** -- Called during `apply_transactions`. Checks if the next block could be the last of the epoch (`is_next_block_possibly_last_in_epoch`), checks the resharding cooldown (`can_reshard`), then delegates to `check_dynamic_resharding`. Under SPICE, both checks are replaced by checking that the block is the epoch's first (`is_next_block_epoch_start`).
 - **`check_dynamic_resharding`** -- Module-level function implementing the threshold-based decision logic (max shards, force/block lists, memory threshold, min child size).
 
 ### Epoch Manager (`chain/epoch-manager/src/lib.rs`)

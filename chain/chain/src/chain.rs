@@ -8,6 +8,7 @@ use crate::block_processing_utils::{
 use crate::blocks_delay_tracker::BlocksDelayTracker;
 use crate::chain_update::ChainUpdate;
 use crate::crypto_hash_timer::CryptoHashTimer;
+use crate::flat_storage_init::tip_for_shards_on_startup;
 use crate::lightclient::get_epoch_block_producers_view;
 use crate::missing_chunks::{MissingChunksPool, OptimisticBlockChunksPool};
 use crate::orphan::{Orphan, OrphanBlockPool};
@@ -571,7 +572,7 @@ impl Chain {
         // require flat storage in order to load in-memory tries.
         // TODO(#9511): The calculation of shard UIDs is not precise in the case
         // of resharding. We need to revisit this.
-        let tip = chain_store.head()?;
+        let tip = tip_for_shards_on_startup(&chain_store, epoch_manager.as_ref())?;
         let shard_layout = epoch_manager.get_shard_layout(&tip.epoch_id)?;
         let shard_uids = shard_layout.shard_uids().collect_vec();
         let tracked_shards: Vec<_> = shard_uids
@@ -2617,14 +2618,17 @@ impl Chain {
             return Err(e);
         }
 
-        crate::validate::validate_block_shard_split(
-            self.epoch_manager.as_ref(),
-            header,
-            &block.chunks(),
-        )?;
-
         let protocol_version =
             self.epoch_manager.get_epoch_protocol_version(block.header().epoch_id())?;
+        // Spice chunk headers carry no proposed splits, so the spice branch below validates the
+        // shard split against certified execution results instead.
+        if !ProtocolFeature::Spice.enabled(protocol_version) {
+            crate::validate::validate_block_shard_split(
+                self.epoch_manager.as_ref(),
+                header,
+                &block.chunks(),
+            )?;
+        }
         // Core statements are validated before being used to compute newly certified execution
         // results for the gas price and total supply checks below.
         // TODO(spice): Consider enforcing this order in the type system.
@@ -2643,6 +2647,7 @@ impl Chain {
             self.spice_core_reader.validate_core_statements_in_block(&block).map_err(Box::new)?;
             self.spice_core_reader.validate_prev_last_certified_block_epoch_id(header)?;
             self.spice_core_reader.validate_spice_chunk_endorsement_stats(header)?;
+            self.spice_core_reader.validate_shard_split(header)?;
             Some(
                 self.spice_core_reader.get_newly_certified_block_execution_results_for_next_block(
                     &prev,

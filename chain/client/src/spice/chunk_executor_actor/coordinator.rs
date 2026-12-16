@@ -638,6 +638,49 @@ impl ChunkExecutorActor {
         }
     }
 
+    /// Splits each parent applied at its last block before a resharding whose children have no
+    /// chunk extra there: a crash between the apply's commit and the split's leaves it so, and the
+    /// parent's executor does not apply that block again.
+    fn resume_interrupted_splits(&mut self) -> Result<(), Error> {
+        let final_execution_head = self.chain_store.spice_final_execution_head()?;
+        let blocks = std::iter::once(final_execution_head.last_block_hash)
+            .chain(self.chain_store.get_processed_descendants(&final_execution_head)?);
+        for block_hash in blocks {
+            if !self.epoch_manager.is_next_block_epoch_start(&block_hash)? {
+                continue;
+            }
+            let epoch_id = self.epoch_manager.get_epoch_id(&block_hash)?;
+            let next_shard_layout =
+                self.epoch_manager.get_shard_layout_from_prev_block(&block_hash)?;
+            for shard_uid in self.epoch_manager.get_shard_layout(&epoch_id)?.shard_uids() {
+                let Some(children) =
+                    next_shard_layout.get_children_shards_uids(shard_uid.shard_id())
+                else {
+                    continue;
+                };
+                let chunk_store = self.chain_store.chunk_store();
+                let applied = |shard_uid: &ShardUId| match chunk_store
+                    .get_chunk_extra(&block_hash, shard_uid)
+                {
+                    Ok(_) => Ok(true),
+                    Err(Error::DBNotFoundErr(_)) => Ok(false),
+                    Err(err) => Err(err),
+                };
+                if children == [shard_uid] || !applied(&shard_uid)? {
+                    continue;
+                }
+                let mut children_applied = false;
+                for child in &children {
+                    children_applied |= applied(child)?;
+                }
+                if !children_applied {
+                    self.split_after_resharding_block(&block_hash, shard_uid)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Disk-driven head recovery: walk canonical-next from `spice_execution_head`
     /// and postprocess each block whose tracked shards all have `ChunkExtra` on
     /// disk. Used on startup to recover from a crash between apply-commit and
@@ -873,6 +916,13 @@ impl near_async::messaging::Actor for ChunkExecutorActor {
                 target: "chunk_executor",
                 ?err,
                 "failed to advance execution head on startup",
+            );
+        }
+        if let Err(err) = self.resume_interrupted_splits() {
+            tracing::error!(
+                target: "chunk_executor",
+                ?err,
+                "failed to resume interrupted splits on startup",
             );
         }
         if let Err(err) = self.process_all_ready_blocks() {

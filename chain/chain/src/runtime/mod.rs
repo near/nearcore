@@ -1126,12 +1126,24 @@ impl NightshadeRuntime {
             return Ok(None);
         };
 
-        if !self.epoch_manager.is_next_block_possibly_last_in_epoch(height, prev_block_hash)? {
-            return Ok(None);
-        }
-
-        if !self.epoch_manager.can_reshard(prev_block_hash, config.min_epochs_between_resharding)? {
-            return Ok(None);
+        // Under spice the epoch's last block takes the proposals from the certified results of the
+        // epoch's first block, so only that block's chunks propose. The cooldown is left to the last
+        // block: `can_reshard` on the first block's prev would answer for the epoch before.
+        let protocol_version = self.epoch_manager.get_epoch_protocol_version(epoch_id)?;
+        if ProtocolFeature::Spice.enabled(protocol_version) {
+            if !self.epoch_manager.is_next_block_epoch_start(prev_block_hash)? {
+                return Ok(None);
+            }
+        } else {
+            if !self.epoch_manager.is_next_block_possibly_last_in_epoch(height, prev_block_hash)? {
+                return Ok(None);
+            }
+            if !self
+                .epoch_manager
+                .can_reshard(prev_block_hash, config.min_epochs_between_resharding)?
+            {
+                return Ok(None);
+            }
         }
 
         let shard_layout = self.epoch_manager.get_shard_layout(epoch_id)?;

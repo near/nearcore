@@ -1133,8 +1133,11 @@ impl Client {
             &last_final_block,
         )?;
 
-        // Compute shard_split if this is the last block of the epoch
-        let shard_split = if is_produced_block_last_in_epoch {
+        // Compute shard_split if this is the last block of the epoch. Spice chunk headers carry no
+        // proposed splits: they come from certified execution results.
+        let shard_split = if ProtocolFeature::Spice.enabled(protocol_version) {
+            self.chain.spice_core_reader.shard_split_for_next_block(prev_header, height)?
+        } else if is_produced_block_last_in_epoch {
             self.epoch_manager.get_upcoming_shard_split(
                 protocol_version,
                 &prev_hash,
