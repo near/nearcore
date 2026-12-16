@@ -25,6 +25,10 @@ fn apply_version_specific_config(config: &mut wasmtime::Config) {
     );
 }
 
+fn compilation_strategy() -> wasmtime::Strategy {
+    wasmtime::Strategy::Winch
+}
+
 // TODO: Move these cases into the shared trap match once Wasmtime 45 is dropped.
 fn is_disabled_feature_trap(trap: wasmtime::Trap) -> bool {
     // These require component-model async or exception-handling features, which NEAR disables.
