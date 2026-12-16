@@ -34,8 +34,11 @@ fn track_block_tracks_exactly_the_needed_items_once() {
     assert!(!manager.is_tracking(&receipt_id(block, 1, 1)));
     assert!(!manager.is_tracking(&receipt_id(block, 0, 0)));
     // The second call did not duplicate the height index entry.
-    let proofs =
-        manager.manager.items.ids_in(..).filter(|(_, id)| matches!(id, CodedId::ReceiptProof(_)));
+    let proofs = manager
+        .manager
+        .items
+        .ids_in(..)
+        .filter(|(_, id)| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))));
     assert_eq!(proofs.count(), 1);
 }
 
@@ -44,7 +47,7 @@ fn a_block_listing_an_id_twice_tracks_it_once() {
     let (chain, blocks) = chain_with_blocks(5);
     let block = &blocks[4];
     let mut manager = TestManager::new(&chain);
-    let DataId::Coded(id) = receipt_id(block, 0, 1);
+    let DataId::Coded(id) = receipt_id(block, 0, 1) else { panic!("a receipt proof is coded") };
 
     manager.manager.track_pushed(block.header(), vec![id.clone(), id]).unwrap();
 
@@ -63,7 +66,11 @@ fn track_block_skips_items_already_on_disk() {
 
     assert!(!manager.is_tracking(&receipt_id(block, 0, 1)));
     assert!(
-        !manager.manager.items.ids_in(..).any(|(_, id)| matches!(id, CodedId::ReceiptProof(_)))
+        !manager
+            .manager
+            .items
+            .ids_in(..)
+            .any(|(_, id)| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))))
     );
 }
 

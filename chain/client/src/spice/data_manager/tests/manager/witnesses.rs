@@ -25,7 +25,7 @@ fn designated_witness_validator(chain: &Chain, block: &Block, shard: u64) -> Acc
 }
 
 /// A manager for a validator of shard 0's chunks of `block` that applies shard 1 only.
-fn validator_manager(chain: &Chain, block: &Block) -> TestManager {
+pub(super) fn validator_manager(chain: &Chain, block: &Block) -> TestManager {
     TestManager::as_validator(chain, 1, designated_witness_validator(chain, block, 0))
 }
 

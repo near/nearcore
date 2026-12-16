@@ -38,6 +38,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 mod by_height;
+mod heights;
 mod item;
 mod manager;
 mod orphans;
@@ -69,9 +70,9 @@ fn item_id() -> CodedId {
     ))
 }
 
-/// The coded id `id` names.
+/// The coded id `id` names; panics for contract code.
 fn coded(id: &DataId) -> &CodedId {
-    let DataId::Coded(id) = id;
+    let DataId::Coded(id) = id else { panic!("expected a coded id, got {id:?}") };
     id
 }
 
@@ -312,7 +313,7 @@ fn signed_by(
     commitment: &SpiceDataCommitment,
     parts: Vec<SpiceDataPart>,
 ) -> SpicePartialData {
-    let DataId::Coded(id) = id;
+    let DataId::Coded(id) = id else { panic!("contract code is not sent as parts") };
     let content = SpiceDataContent::Coded { id: id.into(), commitment: commitment.clone(), parts };
     SpicePartialData::new(content, signer)
 }
@@ -429,7 +430,7 @@ fn test_server(chain: &Chain) -> SpiceDataServer {
 
 /// The item of a request for `ordinals` of `id`.
 fn requested_item(id: &DataId, ordinals: BTreeSet<u64>) -> RequestedItem {
-    let DataId::Coded(id) = id;
+    let DataId::Coded(id) = id else { panic!("a contract code request names a chunk") };
     RequestedItem::Coded { id: id.clone(), ordinals: NonEmptyOrdinals::new(ordinals).unwrap() }
 }
 

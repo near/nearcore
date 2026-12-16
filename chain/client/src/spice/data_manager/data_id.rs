@@ -2,6 +2,7 @@ use super::item::{AssembledDataError, SpiceData};
 use near_primitives::block_header::BlockHeader;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
+use near_primitives::spice::partial_data::CodeBlob;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{BlockHeight, ShardId, SpiceChunkId};
@@ -13,6 +14,8 @@ use std::iter;
 pub enum DataId {
     /// Data erasure coded by the producers of the chunk that produces it.
     Coded(CodedId),
+    /// Contract code one chunk misses. Served by the producers of any chunk that accessed it.
+    ContractCode { chunk: SpiceChunkId, code_hash: CodeHash },
 }
 
 /// Identity of data produced by one chunk's producers and erasure coded among them.
@@ -35,7 +38,7 @@ pub struct ReceiptProofId {
 }
 
 /// An id of data that belongs to one block, with that block's height read from the block's header.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct AtHeight<Id> {
     id: Id,
     height: BlockHeight,
@@ -59,10 +62,23 @@ impl InBlock for ReceiptProofId {
     }
 }
 
+impl InBlock for SpiceChunkId {
+    fn block_hash(&self) -> &CryptoHash {
+        &self.block_hash
+    }
+}
+
 impl<Id: InBlock> AtHeight<Id> {
     /// `id` at the height of the block `header` heads; `None` if `id` belongs to another block.
     pub(crate) fn new(header: &BlockHeader, id: Id) -> Option<Self> {
         (id.block_hash() == header.hash()).then(|| Self { id, height: header.height() })
+    }
+}
+
+impl AtHeight<SpiceChunkId> {
+    /// The chunk of shard `shard_id` in the block `header` heads.
+    pub(crate) fn of_chunk(header: &BlockHeader, shard_id: ShardId) -> Self {
+        Self { id: SpiceChunkId { block_hash: *header.hash(), shard_id }, height: header.height() }
     }
 }
 
@@ -98,6 +114,7 @@ impl From<AtHeight<ReceiptProofId>> for AtHeight<CodedId> {
 pub(crate) enum Decoded {
     ReceiptProof(ReceiptProofId, ReceiptProof),
     Witness(Box<SpiceChunkStateWitness>),
+    ContractCode(CodeBlob),
 }
 
 impl ReceiptProofId {

@@ -84,8 +84,16 @@ type WantsByProducer = BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>>;
 
 fn by_producer(requests: Vec<PullRequest>) -> WantsByProducer {
     let mut by_producer = WantsByProducer::new();
-    for PullRequest { producer, wants } in requests {
-        let wants = wants.into_iter().map(|(id, ordinals)| (DataId::Coded(id), ordinals)).collect();
+    for request in requests {
+        let PullRequest { producer, wants, codes } = request;
+        let codes = codes.into_iter().map(|ContractCodeId { chunk, code_hash }| {
+            (DataId::ContractCode { chunk, code_hash }, BTreeSet::from([0]))
+        });
+        let wants = wants
+            .into_iter()
+            .map(|(id, ordinals)| (DataId::Coded(id), ordinals))
+            .chain(codes)
+            .collect();
         assert!(by_producer.insert(producer, wants).is_none(), "two requests to one producer");
     }
     by_producer
@@ -288,7 +296,7 @@ impl TestManager {
         self.manager
             .items
             .ids_in(..)
-            .filter(|(_, id)| matches!(id, CodedId::ReceiptProof(_)))
+            .filter(|(_, id)| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))))
             .map(|(height, _)| height)
             .sorted()
             .dedup()
@@ -308,16 +316,19 @@ impl TestManager {
     }
 
     fn is_done(&self, id: &DataId) -> bool {
-        self.manager.items.is_done(coded(id))
+        let DataId::Coded(id) = id else { panic!("{id:?} is not a coded id") };
+        self.manager.items.is_done(id)
     }
 
     /// Asserts no item and no index entry is left for `id`.
     fn assert_forgotten(&self, id: &DataId) {
         assert!(!self.is_tracking(id));
-        assert!(!self.manager.items.ids_in(..).any(|(_, indexed)| indexed == coded(id)));
+        assert!(!self.manager.items.ids_in(..).any(|(_, indexed)| indexed == *id));
         assert!(!self.is_pullable(id));
-        assert!(!self.manager.pulls.holds_state_for(coded(id)));
-        assert!(!self.manager.delivered_items.contains_key(coded(id)));
+        if let DataId::Coded(id) = id {
+            assert!(!self.manager.pulls.holds_state_for(id));
+            assert!(!self.manager.delivered_items.contains_key(id));
+        }
         assert!(
             !self
                 .manager
@@ -366,7 +377,7 @@ impl TestManager {
     }
 
     fn coded_item(&self, id: &DataId) -> &CodedItem {
-        let DataId::Coded(coded_id) = id;
+        let DataId::Coded(coded_id) = id else { panic!("{id:?} is not a coded id") };
         self.manager.items.coded(coded_id).unwrap_or_else(|| panic!("no item for {id:?}"))
     }
 

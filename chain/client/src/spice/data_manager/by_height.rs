@@ -36,6 +36,10 @@ impl<K: Eq + Hash, V> ByHeight<K, V> {
         self.heights.get(&height)?.get(key)
     }
 
+    pub(super) fn get_mut(&mut self, height: BlockHeight, key: &K) -> Option<&mut V> {
+        self.heights.get_mut(&height)?.get_mut(key)
+    }
+
     #[cfg(test)]
     pub(super) fn contains(&self, height: BlockHeight, key: &K) -> bool {
         self.get(height, key).is_some()
@@ -48,6 +52,17 @@ impl<K: Eq + Hash, V> ByHeight<K, V> {
             self.heights.remove(&height);
         }
         value
+    }
+
+    /// Keeps at `height` only the entries `keep` accepts.
+    pub(super) fn retain_at(&mut self, height: BlockHeight, keep: impl FnMut(&K, &mut V) -> bool) {
+        let Some(at_height) = self.heights.get_mut(&height) else {
+            return;
+        };
+        at_height.retain(keep);
+        if at_height.is_empty() {
+            self.heights.remove(&height);
+        }
     }
 
     /// Removes the entries below `height`.
@@ -80,6 +95,11 @@ impl<K: Eq + Hash, V> ByHeight<K, V> {
         self.heights
             .range(heights)
             .flat_map(|(height, entries)| entries.iter().map(|(key, value)| (*height, key, value)))
+    }
+
+    /// The entries at `height`.
+    pub(super) fn at(&self, height: BlockHeight) -> impl Iterator<Item = (&K, &V)> {
+        self.heights.get(&height).into_iter().flatten()
     }
 
     /// The entries of each height holding any, lowest first.

@@ -1,73 +1,134 @@
 #[cfg(test)]
 use super::DataId;
 use super::by_height::ByHeight;
-use super::code_chunks::CodeChunks;
+use super::chunk_codes::{ChunkCode, ChunkCodes};
 use super::heights::ChainHeights;
 use super::item::CodedItem;
+use super::pull::CodePullHistory;
 use super::{AtHeight, CodedId, ReceiptProofId};
+use map::ItemMap;
+use near_primitives::hash::CryptoHash;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::RangeBounds;
 
-/// Tracked items, indexed by their block's height.
-#[derive(Default)]
-struct ItemMap {
-    items: HashMap<CodedId, CodedItem>,
-    /// The ids of every item, by height.
-    by_height: ByHeight<CodedId>,
-    /// The ids of the items that may be pulled, by height.
-    pullable: ByHeight<CodedId>,
-}
+mod map {
+    use super::super::CodedId;
+    use super::super::by_height::ByHeight;
+    use super::super::item::CodedItem;
+    use near_primitives::hash::CryptoHash;
+    use near_primitives::types::BlockHeight;
+    use std::collections::HashMap;
+    use std::num::NonZeroUsize;
+    use std::ops::RangeBounds;
 
-impl ItemMap {
-    /// Tracks `item` under its own id.
-    fn insert(&mut self, item: CodedItem) {
-        let id = item.id.clone();
-        self.by_height.insert(item.height, id.clone(), ());
-        self.items.insert(id, item);
+    /// Tracked coded items, keyed by their own id and indexed by their block's height. An item is
+    /// pulled only once opened to pulling.
+    #[derive(Default)]
+    pub(super) struct ItemMap {
+        items: HashMap<CodedId, CodedItem>,
+        /// The ids of every item, by height.
+        by_height: ByHeight<CodedId>,
+        /// The ids of the items that may be pulled, by height.
+        pullable: ByHeight<CodedId>,
     }
 
-    fn remove(&mut self, id: &CodedId) -> Option<CodedItem> {
-        let item = self.items.remove(id)?;
-        self.by_height.remove(item.height, id);
-        self.pullable.remove(item.height, id);
-        Some(item)
-    }
-
-    fn mark_pullable(&mut self, id: &CodedId) {
-        if let Some(item) = self.items.get(id) {
-            self.pullable.insert(item.height, id.clone(), ());
+    impl ItemMap {
+        /// Tracks `item` under its own id, not open to pulling.
+        pub(super) fn insert(&mut self, item: CodedItem) {
+            let id = item.id.clone();
+            self.by_height.insert(item.height, id.clone(), ());
+            self.items.insert(id, item);
         }
-    }
 
-    fn stop_pulling(&mut self, id: &CodedId) {
-        if let Some(item) = self.items.get(id) {
+        pub(super) fn remove(&mut self, id: &CodedId) -> Option<CodedItem> {
+            let item = self.items.remove(id)?;
+            self.by_height.remove(item.height, id);
             self.pullable.remove(item.height, id);
+            Some(item)
         }
-    }
 
-    /// The pullable ids at the `heights` lowest heights holding any.
-    fn lowest_pullable(&self, heights: NonZeroUsize) -> impl Iterator<Item = &CodedId> {
-        self.pullable.by_height().take(heights.get()).flat_map(|(_, ids)| ids.keys())
-    }
+        pub(super) fn get(&self, id: &CodedId) -> Option<&CodedItem> {
+            self.items.get(id)
+        }
 
-    fn ids_in(&self, heights: impl RangeBounds<BlockHeight>) -> impl Iterator<Item = &CodedId> {
-        self.by_height.range(heights).map(|(_, id, ())| id)
-    }
+        pub(super) fn get_mut(&mut self, id: &CodedId) -> Option<&mut CodedItem> {
+            self.items.get_mut(id)
+        }
 
-    fn heights_in(
-        &self,
-        heights: impl RangeBounds<BlockHeight>,
-    ) -> impl Iterator<Item = BlockHeight> + '_ {
-        self.by_height.heights_in(heights)
-    }
+        pub(super) fn contains(&self, id: &CodedId) -> bool {
+            self.items.contains_key(id)
+        }
 
-    fn heights_and_ids_in(
-        &self,
-        heights: impl RangeBounds<BlockHeight>,
-    ) -> impl Iterator<Item = (BlockHeight, &CodedId)> {
-        self.by_height.range(heights).map(|(height, id, ())| (height, id))
+        pub(super) fn is_empty(&self) -> bool {
+            self.items.is_empty()
+        }
+
+        pub(super) fn ids_in(
+            &self,
+            heights: impl RangeBounds<BlockHeight>,
+        ) -> impl Iterator<Item = &CodedId> {
+            self.by_height.range(heights).map(|(_, id, ())| id)
+        }
+
+        /// The ids of the items at `height` whose block is not `canonical`, the canonical block
+        /// there, if any.
+        pub(super) fn ids_off_canonical(
+            &self,
+            height: BlockHeight,
+            canonical: Option<CryptoHash>,
+        ) -> impl Iterator<Item = &CodedId> {
+            self.by_height
+                .at(height)
+                .map(|(id, ())| id)
+                .filter(move |id| Some(*id.block_hash()) != canonical)
+        }
+
+        pub(super) fn heights_in(
+            &self,
+            heights: impl RangeBounds<BlockHeight>,
+        ) -> impl Iterator<Item = BlockHeight> + '_ {
+            self.by_height.heights_in(heights)
+        }
+
+        pub(super) fn mark_pullable(&mut self, id: &CodedId) {
+            if let Some(item) = self.items.get(id) {
+                self.pullable.insert(item.height, id.clone(), ());
+            }
+        }
+
+        pub(super) fn stop_pulling(&mut self, id: &CodedId) {
+            if let Some(item) = self.items.get(id) {
+                self.pullable.remove(item.height, id);
+            }
+        }
+
+        /// The pullable items at the `heights` lowest heights holding any.
+        pub(super) fn lowest_pullable(
+            &self,
+            heights: NonZeroUsize,
+        ) -> impl Iterator<Item = &CodedItem> {
+            self.pullable
+                .by_height()
+                .take(heights.get())
+                .flat_map(|(_, ids)| ids.keys())
+                .map(|id| &self.items[id])
+        }
+
+        #[cfg(test)]
+        pub(super) fn heights_and_ids_in(
+            &self,
+            heights: impl RangeBounds<BlockHeight>,
+        ) -> impl Iterator<Item = (BlockHeight, &CodedId)> {
+            self.by_height.range(heights).map(|(height, id, ())| (height, id))
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_pullable(&self, id: &CodedId) -> bool {
+            self.items.get(id).is_some_and(|item| self.pullable.contains(item.height, id))
+        }
     }
 }
 
@@ -83,61 +144,58 @@ impl PushAdmission {
     }
 }
 
-/// Every tracked item. An id is in one map, decided when it is first tracked by whether it is
-/// pushed to this node, and never moves.
+/// Every tracked item, and the contract code each chunk misses. A coded id is in one map, decided
+/// when it is first tracked: pushed items by whether they are pushed to this node, pull-only
+/// receipt proofs by their destination shard. It never moves.
 #[derive(Default)]
 pub(super) struct Items {
     /// Items pushed to this node. They expire below their kind's lowest needed height.
     push: ItemMap,
-    /// Items only pulled, by destination shard. The chunk executor declares and releases them.
+    /// Receipt proofs only pulled, by destination shard. Their consumer, the chunk executor,
+    /// declares and releases them.
     // TODO(spice-data-distribution): consider a fallback for a shard whose release never arrives.
     pull_only: HashMap<ShardId, ItemMap>,
     /// The done receipt proofs of every map, by height.
     done_receipt_proofs: ByHeight<ReceiptProofId>,
-    /// The senders of each chunk's contract accesses. Pruned below the witness kind's lowest
-    /// needed height.
-    code_chunks: CodeChunks,
+    /// The contract code each chunk misses, only pulled, and pullable while missed, with the
+    /// chunk's holders. The chunk validator declares and releases the missing code. Pruned below
+    /// the witness kind's lowest needed height.
+    code: ChunkCodes,
 }
 
 impl Items {
-    /// Records `holder`, a verified sender of contract accesses for `chunk` at `height`. Returns
-    /// `true` if it is newly recorded.
-    pub(super) fn add_code_holder(
-        &mut self,
-        chunk: &SpiceChunkId,
-        height: BlockHeight,
-        holder: AccountId,
-    ) -> bool {
-        self.code_chunks
-            .get_or_default(height, chunk)
-            .is_some_and(|chunk| chunk.holders.insert(holder))
-    }
-
-    /// Forgets the senders of contract accesses for chunks below `height`.
-    pub(super) fn prune_code_below(&mut self, height: BlockHeight) {
-        self.code_chunks.prune_below(height);
+    /// The pull-only map a receipt proof `id` would be in; `None` for a witness, which is always
+    /// pushed.
+    fn pull_only_map(&self, id: &CodedId) -> Option<&ItemMap> {
+        let CodedId::ReceiptProof(proof) = id else {
+            return None;
+        };
+        self.pull_only.get(&proof.to_shard)
     }
 
     fn map_of(&self, id: &CodedId) -> Option<&ItemMap> {
-        if self.push.items.contains_key(id) {
+        if self.push.contains(id) {
             return Some(&self.push);
         }
-        self.pull_only.get(&to_shard(id)?).filter(|map| map.items.contains_key(id))
+        self.pull_only_map(id).filter(|map| map.contains(id))
     }
 
     fn map_of_mut(&mut self, id: &CodedId) -> Option<&mut ItemMap> {
-        if self.push.items.contains_key(id) {
+        if self.push.contains(id) {
             return Some(&mut self.push);
         }
-        self.pull_only.get_mut(&to_shard(id)?).filter(|map| map.items.contains_key(id))
+        let CodedId::ReceiptProof(proof) = id else {
+            return None;
+        };
+        self.pull_only.get_mut(&proof.to_shard).filter(|map| map.contains(id))
     }
 
     pub(super) fn coded(&self, id: &CodedId) -> Option<&CodedItem> {
-        self.map_of(id)?.items.get(id)
+        self.map_of(id)?.get(id)
     }
 
     pub(super) fn coded_mut(&mut self, id: &CodedId) -> Option<&mut CodedItem> {
-        self.map_of_mut(id)?.items.get_mut(id)
+        self.map_of_mut(id)?.get_mut(id)
     }
 
     pub(super) fn contains(&self, id: &CodedId) -> bool {
@@ -175,23 +233,87 @@ impl Items {
         self.pull_only.entry(to_shard).or_default().insert(item);
     }
 
-    pub(super) fn remove(&mut self, id: &CodedId) -> Option<CodedItem> {
+    /// Stops tracking the coded item `id`. Returns whether it was tracked.
+    pub(super) fn remove(&mut self, id: &CodedId) -> bool {
         let item = match self.push.remove(id) {
             Some(item) => item,
             None => {
-                let to_shard = to_shard(id)?;
-                let map = self.pull_only.get_mut(&to_shard)?;
+                let CodedId::ReceiptProof(proof) = id else {
+                    return false;
+                };
+                let Some(map) = self.pull_only.get_mut(&proof.to_shard) else {
+                    return false;
+                };
                 let item = map.remove(id);
-                if map.items.is_empty() {
-                    self.pull_only.remove(&to_shard);
+                if map.is_empty() {
+                    self.pull_only.remove(&proof.to_shard);
                 }
-                item?
+                let Some(item) = item else {
+                    return false;
+                };
+                item
             }
         };
         if let CodedId::ReceiptProof(proof) = id {
             self.done_receipt_proofs.remove(item.height, proof);
         }
-        Some(item)
+        true
+    }
+
+    /// Records that `chunk` misses exactly the contract code `hashes`, keeping its holders. Nothing
+    /// for a chunk below the witness kind's lowest needed height.
+    pub(super) fn track_code_need(
+        &mut self,
+        heights: &ChainHeights,
+        chunk: &AtHeight<SpiceChunkId>,
+        hashes: HashSet<CodeHash>,
+    ) {
+        self.code.set_missing(heights, chunk, hashes);
+    }
+
+    /// Records `holder`, a verified sender of contract accesses for `chunk`. Returns `true` if it
+    /// is newly recorded; `false` for a known holder or a chunk below the witness kind's lowest needed height.
+    pub(super) fn add_code_holder(
+        &mut self,
+        heights: &ChainHeights,
+        chunk: &AtHeight<SpiceChunkId>,
+        holder: AccountId,
+    ) -> bool {
+        self.code.insert_holder(heights, chunk, holder)
+    }
+
+    /// Forgets `chunk`: the code it misses and its holders.
+    pub(super) fn release_code(&mut self, chunk: &AtHeight<SpiceChunkId>) {
+        self.code.remove(chunk);
+    }
+
+    /// Forgets the missing code and holders of the chunks below `height`.
+    pub(super) fn prune_code_below(&mut self, height: BlockHeight) {
+        self.code.prune_below(height);
+    }
+
+    /// The coded items at `height` whose block is off `canonical`, the canonical block there, if
+    /// any.
+    pub(super) fn coded_off_canonical(
+        &self,
+        height: BlockHeight,
+        canonical: Option<CryptoHash>,
+    ) -> Vec<CodedId> {
+        self.push
+            .ids_off_canonical(height, canonical)
+            .chain(self.pull_only.values().flat_map(|map| map.ids_off_canonical(height, canonical)))
+            .cloned()
+            .collect()
+    }
+
+    /// Forgets the missing code and holders of the chunks at `height` that are off `canonical`, the
+    /// canonical block there, if any.
+    pub(super) fn prune_code_off_canonical(
+        &mut self,
+        height: BlockHeight,
+        canonical: Option<CryptoHash>,
+    ) {
+        self.code.remove_off_canonical(height, canonical);
     }
 
     /// Makes the tracked item `id` open to pulling; does nothing for an untracked one.
@@ -236,17 +358,96 @@ impl Items {
     pub(super) fn lowest_pullable_pushed(
         &self,
         heights: NonZeroUsize,
-    ) -> impl Iterator<Item = &CodedId> {
+    ) -> impl Iterator<Item = &CodedItem> {
         self.push.lowest_pullable(heights)
     }
 
-    /// The pullable pull-only items at the `heights` lowest heights holding any, for each
+    /// The pullable receipt proofs at the `heights` lowest heights holding any, for each
     /// destination shard.
-    pub(super) fn lowest_pullable_pull_only(
+    pub(super) fn lowest_pullable_receipt_proofs(
         &self,
         heights: NonZeroUsize,
-    ) -> impl Iterator<Item = &CodedId> {
+    ) -> impl Iterator<Item = &CodedItem> {
         self.pull_only.values().flat_map(move |map| map.lowest_pullable(heights))
+    }
+
+    /// The contract code to pull, lowest first, each with its sources. Walks the `heights` lowest
+    /// heights holding a chunk missing code that has a source and is not delivered, as each code's
+    /// `history` says. A code's sources are the holders and decoded witness producers of each
+    /// chunk in those heights missing it, less the senders its `history` excludes, each account
+    /// once at its highest such chunk.
+    pub(super) fn code_pools<'p>(
+        &self,
+        heights: NonZeroUsize,
+        history: impl Fn(&CodeHash) -> CodePullHistory<'p>,
+    ) -> Vec<CodePool<'_>> {
+        let mut chunk_sources: HashMap<&AtHeight<SpiceChunkId>, Vec<&AccountId>> = HashMap::new();
+        let mut codes: HashMap<&CodeHash, CodeWalk<'_, 'p>> = HashMap::new();
+        let mut counted = 0;
+        for (height, chunks) in self.code.by_height() {
+            if counted == heights.get() {
+                break;
+            }
+            let mut has_source = false;
+            for (chunk, chunk_code) in chunks {
+                for code_hash in &chunk_code.missing {
+                    let code = codes.entry(code_hash).or_insert_with(|| CodeWalk {
+                        history: history(code_hash),
+                        lowest: height,
+                        chunks: Vec::new(),
+                    });
+                    if code.history.delivered {
+                        continue;
+                    }
+                    let sources = chunk_sources
+                        .entry(chunk)
+                        .or_insert_with(|| self.code_sources_of(chunk, chunk_code));
+                    if sources.iter().any(|account| !code.history.is_excluded(account)) {
+                        has_source = true;
+                        code.chunks.push(chunk);
+                    }
+                }
+            }
+            counted += usize::from(has_source);
+        }
+        let mut pools: Vec<CodePool<'_>> = codes
+            .into_iter()
+            .filter(|(_, code)| !code.chunks.is_empty())
+            .map(|(code_hash, code)| {
+                let mut highest: HashMap<&AccountId, &AtHeight<SpiceChunkId>> = HashMap::new();
+                for &chunk in &code.chunks {
+                    for account in chunk_sources[chunk]
+                        .iter()
+                        .filter(|account| !code.history.is_excluded(account))
+                    {
+                        let source = highest.entry(account).or_insert(chunk);
+                        if chunk.height() > source.height() {
+                            *source = chunk;
+                        }
+                    }
+                }
+                let sources =
+                    highest.into_iter().map(|(account, chunk)| Source { account, chunk }).collect();
+                CodePool { code_hash, lowest: code.lowest, sources }
+            })
+            .collect();
+        pools.sort_by(|a, b| (a.lowest, a.code_hash).cmp(&(b.lowest, b.code_hash)));
+        pools
+    }
+
+    /// The accounts known to have executed `chunk`: the holders in its `code` record and the
+    /// producers bound to any commitment that decoded its witness.
+    fn code_sources_of<'a>(
+        &'a self,
+        chunk: &AtHeight<SpiceChunkId>,
+        code: &'a ChunkCode,
+    ) -> Vec<&'a AccountId> {
+        let witness_producers = self
+            .coded(&CodedId::Witness(chunk.id().clone()))
+            .map(CodedItem::decoded_contributors)
+            .unwrap_or_default();
+        let sources: HashSet<&AccountId> = code.holders.iter().chain(witness_producers).collect();
+        sources.into_iter().collect()
     }
 
     /// The pushed items at `heights`.
@@ -257,28 +458,20 @@ impl Items {
         self.push.ids_in(heights)
     }
 
-    /// The heights in `heights` at which any map holds an item.
+    /// The heights in `heights` at which any map holds an item or a chunk misses code or has
+    /// code holders.
     pub(super) fn heights_in(
         &self,
         heights: impl RangeBounds<BlockHeight> + Clone,
     ) -> BTreeSet<BlockHeight> {
         self.push
             .heights_in(heights.clone())
-            .chain(self.pull_only.values().flat_map(move |map| map.heights_in(heights.clone())))
+            .chain(self.pull_only.values().flat_map(|map| map.heights_in(heights.clone())))
+            .chain(self.code.heights_in(heights.clone()))
             .collect()
     }
 
-    /// The items of every map at `heights`, with their heights.
-    pub(super) fn ids_in(
-        &self,
-        heights: impl RangeBounds<BlockHeight> + Clone,
-    ) -> impl Iterator<Item = (BlockHeight, &CodedId)> {
-        self.push.heights_and_ids_in(heights.clone()).chain(
-            self.pull_only.values().flat_map(move |map| map.heights_and_ids_in(heights.clone())),
-        )
-    }
-
-    /// The pulled-only items into `to_shard` at `heights`.
+    /// The pull-only receipt proofs into `to_shard` at `heights`.
     pub(super) fn pull_only_ids_in(
         &self,
         to_shard: ShardId,
@@ -292,29 +485,76 @@ impl Items {
     /// Whether an item for `id` exists, in any state.
     #[cfg(test)]
     pub(super) fn tracks(&self, id: &DataId) -> bool {
-        let DataId::Coded(id) = id;
-        self.contains(id)
+        match id {
+            DataId::Coded(id) => self.contains(id),
+            DataId::ContractCode { chunk, code_hash } => {
+                self.code.missing_in(..).any(|(missing_chunk, missing)| {
+                    missing_chunk.id() == chunk && missing == code_hash
+                })
+            }
+        }
+    }
+
+    /// The ids of the items of every map at `heights`, with their heights.
+    #[cfg(test)]
+    pub(super) fn ids_in(
+        &self,
+        heights: impl RangeBounds<BlockHeight> + Clone,
+    ) -> impl Iterator<Item = (BlockHeight, DataId)> {
+        let coded = self
+            .push
+            .heights_and_ids_in(heights.clone())
+            .chain(self.pull_only.values().flat_map({
+                let heights = heights.clone();
+                move |map| map.heights_and_ids_in(heights.clone())
+            }))
+            .map(|(height, id)| (height, DataId::Coded(id.clone())));
+        let code = self.code.missing_in(heights).map(|(chunk, code_hash)| {
+            let id =
+                DataId::ContractCode { chunk: chunk.id().clone(), code_hash: code_hash.clone() };
+            (chunk.height(), id)
+        });
+        coded.chain(code)
     }
 
     #[cfg(test)]
     pub(super) fn is_pullable(&self, id: &DataId) -> bool {
-        let DataId::Coded(id) = id;
-        self.map_of(id).is_some_and(|map| {
-            map.items.get(id).is_some_and(|item| map.pullable.contains(item.height, id))
-        })
+        match id {
+            DataId::Coded(id) => self.map_of(id).is_some_and(|map| map.is_pullable(id)),
+            DataId::ContractCode { .. } => self.tracks(id),
+        }
     }
 
     #[cfg(test)]
     pub(super) fn is_pull_only(&self, id: &DataId) -> bool {
-        let DataId::Coded(id) = id;
-        self.contains(id) && !self.push.items.contains_key(id)
+        match id {
+            DataId::Coded(id) => self.pull_only_map(id).is_some_and(|map| map.contains(id)),
+            DataId::ContractCode { .. } => self.tracks(id),
+        }
     }
 }
 
-/// The destination shard of a receipt proof; `None` for other kinds.
-fn to_shard(id: &CodedId) -> Option<ShardId> {
-    match id {
-        CodedId::ReceiptProof(id) => Some(id.to_shard),
-        CodedId::Witness(_) => None,
-    }
+/// One contract code to pull and where from.
+pub(super) struct CodePool<'a> {
+    pub(super) code_hash: &'a CodeHash,
+    /// Height of the lowest chunk in the walked heights missing the code.
+    pub(super) lowest: BlockHeight,
+    /// Each source once, at its highest chunk missing the code.
+    pub(super) sources: Vec<Source<'a>>,
+}
+
+/// An account known to have executed `chunk`, a chunk missing the code, so it can serve the code
+/// for that chunk.
+pub(super) struct Source<'a> {
+    pub(super) account: &'a AccountId,
+    pub(super) chunk: &'a AtHeight<SpiceChunkId>,
+}
+
+/// What a walk over the chunks missing code learned about one code.
+struct CodeWalk<'a, 'p> {
+    history: CodePullHistory<'p>,
+    /// Height of the first chunk walked that misses the code.
+    lowest: BlockHeight,
+    /// The walked chunks missing the code that have a source of it.
+    chunks: Vec<&'a AtHeight<SpiceChunkId>>,
 }

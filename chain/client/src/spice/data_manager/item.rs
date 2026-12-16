@@ -31,12 +31,11 @@ pub(super) struct ItemProducer {
     pub(super) commitment: Option<SpiceDataCommitment>,
 }
 
-/// A witness or a receipt proof produced by others and fetched by us, collected from
-/// erasure-coded parts, one ordinal per producer.
+/// A witness or a receipt proof, collected from erasure-coded parts, one ordinal per producer.
 pub(crate) struct CodedItem {
     pub(super) id: CodedId,
     /// Height of the item's block.
-    pub(crate) height: BlockHeight,
+    pub(super) height: BlockHeight,
     /// The item's producers, in the parts' encoding order.
     pub(super) producers: Vec<ItemProducer>,
     state: FetchState,
@@ -47,6 +46,19 @@ enum FetchState {
     Fetching(HashMap<SpiceDataCommitment, CommitmentState>),
     /// The consumer has the item; parts are no longer taken.
     Done,
+}
+
+impl FetchState {
+    /// The commitments that decoded; none once done.
+    fn decoded_commitments(&self) -> impl Iterator<Item = &SpiceDataCommitment> {
+        let commitments = match self {
+            FetchState::Fetching(commitments) => Some(commitments),
+            FetchState::Done => None,
+        };
+        commitments.into_iter().flatten().filter_map(|(commitment, state)| {
+            matches!(state, CommitmentState::Decoded).then_some(commitment)
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -76,6 +88,14 @@ impl CodedItem {
 
     pub(super) fn is_done(&self) -> bool {
         matches!(self.state, FetchState::Done)
+    }
+
+    /// The producers bound to any commitment that decoded.
+    pub(super) fn decoded_contributors(&self) -> HashSet<&AccountId> {
+        self.state
+            .decoded_commitments()
+            .flat_map(|commitment| self.contributors(commitment))
+            .collect()
     }
 
     /// Each commitment seen, with its state; `None` once the item is done.

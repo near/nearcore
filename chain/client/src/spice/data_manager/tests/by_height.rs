@@ -18,6 +18,19 @@ fn removing_a_heights_last_entry_drops_the_height() {
 }
 
 #[test]
+fn retaining_no_entry_at_a_height_drops_the_height() {
+    let mut map = ByHeight::default();
+    map.insert(5, "a", 1);
+    map.insert(5, "b", 2);
+    map.insert(6, "a", 3);
+
+    map.retain_at(5, |key, _| *key == "a");
+    assert_eq!(map.at(5).collect::<Vec<_>>(), [(&"a", &1)]);
+    map.retain_at(5, |_, _| false);
+    assert_eq!(heights(&map), [6]);
+}
+
+#[test]
 fn pruning_below_a_height_keeps_the_entries_at_and_above_it() {
     let mut map = ByHeight::default();
     for height in 4..=6 {
