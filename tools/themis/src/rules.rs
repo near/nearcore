@@ -116,8 +116,7 @@ pub fn is_unversioned(workspace: &Workspace) -> anyhow::Result<()> {
         .members
         .iter()
         .filter(|pkg| {
-            utils::is_publishable(pkg)
-                && pkg.parsed.version != semver::Version::new(0, 0, 0)
+            utils::is_publishable(pkg) && pkg.parsed.version != semver::Version::new(0, 0, 0)
         })
         .map(|pkg| Outlier {
             path: pkg.parsed.manifest_path.clone(),
