@@ -77,8 +77,6 @@ pub enum T1MessageKind {
     SpiceChunkEndorsement = 10,
     SpiceDataRequest = 11,
     SpiceChunkContractAccesses = 12,
-    SpiceContractCodeRequest = 13,
-    SpiceContractCodeResponse = 14,
     VersionedPartialEncodedStateWitness = 15,
     VersionedPartialEncodedStateWitnessForward = 16,
 }
@@ -150,7 +148,6 @@ impl PeerMessageKind {
                     | ContractCodeRequest
                     | SpiceDataRequest
                     | SpiceChunkContractAccesses
-                    | SpiceContractCodeRequest
                     | VersionedPartialEncodedChunk => MAX_MEDIUM_MESSAGE_SIZE,
 
                     PartialEncodedStateWitness
@@ -158,8 +155,7 @@ impl PeerMessageKind {
                     | VersionedPartialEncodedStateWitness
                     | VersionedPartialEncodedStateWitnessForward
                     | ContractCodeResponse
-                    | SpicePartialData
-                    | SpiceContractCodeResponse => MAX_LARGE_MESSAGE_SIZE,
+                    | SpicePartialData => MAX_LARGE_MESSAGE_SIZE,
                 },
                 T2(kind) => match kind {
                     TxStatusRequest
@@ -250,8 +246,6 @@ impl T1MessageBody {
             T1MessageBody::SpiceChunkContractAccesses(_) => {
                 T1MessageKind::SpiceChunkContractAccesses
             }
-            T1MessageBody::SpiceContractCodeRequest(_) => T1MessageKind::SpiceContractCodeRequest,
-            T1MessageBody::SpiceContractCodeResponse(_) => T1MessageKind::SpiceContractCodeResponse,
             T1MessageBody::VersionedPartialEncodedStateWitness(_) => {
                 T1MessageKind::VersionedPartialEncodedStateWitness
             }

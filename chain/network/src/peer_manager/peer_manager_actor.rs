@@ -1514,24 +1514,6 @@ impl PeerManagerActor {
                 }
                 NetworkResponses::NoResponse
             }
-            NetworkRequests::SpiceContractCodeRequest(target, request) => {
-                self.state.send_message_to_account(
-                    &self.clock,
-                    &target,
-                    T1MessageBody::SpiceContractCodeRequest(request).into(),
-                    &*self.transport,
-                );
-                NetworkResponses::NoResponse
-            }
-            NetworkRequests::SpiceContractCodeResponse(target, response) => {
-                self.state.send_message_to_account(
-                    &self.clock,
-                    &target,
-                    T1MessageBody::SpiceContractCodeResponse(response).into(),
-                    &*self.transport,
-                );
-                NetworkResponses::NoResponse
-            }
         }
     }
 

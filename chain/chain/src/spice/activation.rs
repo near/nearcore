@@ -18,8 +18,6 @@ pub enum SpiceMessageKind {
     PartialData,
     DataRequest,
     ContractAccesses,
-    ContractCodeRequest,
-    ContractCodeResponse,
     StateWitness,
 }
 
