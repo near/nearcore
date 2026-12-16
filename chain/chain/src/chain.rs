@@ -2062,7 +2062,7 @@ impl Chain {
         }
 
         let epoch_id = block.header().epoch_id();
-        let mut shards_cares_this_or_next_epoch = vec![];
+        let mut shards_cares_this_or_next_epoch = HashSet::new();
         for shard_id in self.epoch_manager.shard_ids(epoch_id)? {
             let cares_about_shard =
                 self.shard_tracker.cares_about_shard(block.header().prev_hash(), shard_id);
@@ -2071,7 +2071,7 @@ impl Chain {
             let cares_about_shard_this_or_next_epoch = cares_about_shard || will_care_about_shard;
             let shard_uid = shard_id_to_uid(self.epoch_manager.as_ref(), shard_id, epoch_id)?;
             if cares_about_shard_this_or_next_epoch {
-                shards_cares_this_or_next_epoch.push(shard_uid);
+                shards_cares_this_or_next_epoch.insert(shard_uid);
             }
 
             let need_storage_update = if is_caught_up {
@@ -2086,12 +2086,16 @@ impl Chain {
             tracing::trace!(target: "chain", %shard_id, need_storage_update);
 
             if need_storage_update {
-                self.resharding_manager.start_resharding(
-                    self.chain_store.store_update(),
-                    &block,
-                    shard_uid,
-                    self.runtime_adapter.get_tries(),
-                )?;
+                // Under spice the chunk executor splits a shard once it applies the shard's last
+                // block: the parent's state after that block does not exist yet here.
+                if !block.is_spice_block() {
+                    self.resharding_manager.start_resharding(
+                        self.chain_store.store_update(),
+                        &block,
+                        shard_uid,
+                        self.runtime_adapter.get_tries(),
+                    )?;
+                }
 
                 // Update flat storage head to be the last final block. Note that this update happens
                 // in a separate db transaction from the update from block processing. This is intentional
@@ -2106,6 +2110,25 @@ impl Chain {
 
         if self.epoch_manager.is_next_block_epoch_start(block.header().prev_hash())? {
             self.maybe_start_memtrie_preload_for_resharding(&block)?;
+            if block.is_spice_block() {
+                // The chunk executor may still have to apply a split parent's last block and
+                // split it, so keep the parent of every child kept below.
+                let mut split_parents = vec![];
+                for shard_uid in &shards_cares_this_or_next_epoch {
+                    let (prev_shard_layout, prev_shard_id, _) =
+                        self.epoch_manager.get_prev_shard_id_from_prev_hash(
+                            block.header().prev_hash(),
+                            shard_uid.shard_id(),
+                        )?;
+                    if prev_shard_id != shard_uid.shard_id() {
+                        split_parents.push(ShardUId::from_shard_id_and_layout(
+                            prev_shard_id,
+                            &prev_shard_layout,
+                        ));
+                    }
+                }
+                shards_cares_this_or_next_epoch.extend(split_parents);
+            }
             // Keep in memory only these tries that we care about this or next epoch.
             self.runtime_adapter.get_tries().retain_memtries(&shards_cares_this_or_next_epoch);
         }
@@ -3211,12 +3234,15 @@ impl Chain {
                 && self.shard_tracker.will_care_about_shard(block.header().prev_hash(), shard_id)
             {
                 let shard_uid = shard_id_to_uid(self.epoch_manager.as_ref(), shard_id, epoch_id)?;
-                self.resharding_manager.start_resharding(
-                    self.chain_store.store_update(),
-                    &block,
-                    shard_uid,
-                    self.runtime_adapter.get_tries(),
-                )?;
+                // Under spice the chunk executor splits a shard, see `postprocess_ready_block`.
+                if !block.is_spice_block() {
+                    self.resharding_manager.start_resharding(
+                        self.chain_store.store_update(),
+                        &block,
+                        shard_uid,
+                        self.runtime_adapter.get_tries(),
+                    )?;
+                }
                 self.update_flat_storage_and_memtrie(&block, shard_id)?;
             }
         }

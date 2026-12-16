@@ -496,6 +496,7 @@ pub fn setup_client(
             save_state_changes: client_config.save_state_changes,
         },
         Some(snapshot_callbacks),
+        resharding_sender.as_multi_sender(),
     );
 
     let spice_data_distributor_sender = test_loop.data.register_actor(

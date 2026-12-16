@@ -250,6 +250,7 @@ pub fn create_test_setup_with_accounts_and_validity(
             spice_data_distributor_adapter.as_multi_sender(),
             ChunkPersistenceConfig::default(),
             None,
+            noop().into_multi_sender(),
         );
         let chunk_executor_addr = actor_system.spawn_tokio_actor(chunk_executor_actor);
         chunk_executor_adapter.bind(chunk_executor_addr);

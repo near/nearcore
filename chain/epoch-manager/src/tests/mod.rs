@@ -2372,6 +2372,63 @@ fn test_protocol_version_switch_with_shard_layout_change() {
     assert_eq!(epoch_manager.will_shard_layout_change(&h[6]).unwrap(), false);
 }
 
+/// No layout change takes effect in the epoch that activates spice: a static layout due then and a
+/// dynamic split chosen for it both wait.
+#[test]
+fn test_next_next_shard_layout_at_spice_activation() {
+    const SPLIT_SHARD_ID: ShardId = ShardId::new(0);
+    let validators = vec![("test1".parse().unwrap(), Balance::from_yoctonear(1_000_000))];
+    let epoch_manager = setup_default_epoch_manager(validators, 5, 1, 2, 90, 60);
+    let spice_version = ProtocolFeature::Spice.protocol_version();
+    let before_spice_version = spice_version - 1;
+    let next_shard_layout = ShardLayout::single_shard();
+    let static_config = epoch_config(5, 2, 2, 100, 90, 60, 0, Rational32::new(1, 40))
+        .for_protocol_version(PROTOCOL_VERSION);
+    let mut dynamic_config = static_config.clone();
+    dynamic_config.shard_layout_config = ShardLayoutConfig::Dynamic {
+        dynamic_resharding_config: DynamicReshardingConfig::default(),
+    };
+    let boundary_account: AccountId = "test5".parse().unwrap();
+    let block_info = BlockInfo::new(
+        CryptoHash::default(),
+        5,
+        4,
+        CryptoHash::default(),
+        CryptoHash::default(),
+        vec![],
+        vec![true],
+        DEFAULT_TOTAL_SUPPLY,
+        PROTOCOL_VERSION,
+        0,
+        ChunkEndorsementsBitmap::new(1),
+        Some((SPLIT_SHARD_ID, boundary_account.clone())),
+    );
+    let next_next_shard_layout = |config: &EpochConfig, next_protocol_version| {
+        epoch_manager
+            .next_next_shard_layout(
+                config,
+                before_spice_version,
+                next_protocol_version,
+                spice_version,
+                config,
+                &next_shard_layout,
+                &block_info,
+            )
+            .expect("the layout of the epoch after the next one should be computed")
+    };
+
+    assert_eq!(next_next_shard_layout(&static_config, before_spice_version), next_shard_layout);
+    assert_eq!(next_next_shard_layout(&dynamic_config, before_spice_version), next_shard_layout);
+    assert_eq!(
+        next_next_shard_layout(&static_config, spice_version),
+        static_config.static_shard_layout().unwrap()
+    );
+    assert_eq!(
+        next_next_shard_layout(&dynamic_config, spice_version),
+        next_shard_layout.derive_v3(boundary_account, Vec::new).unwrap()
+    );
+}
+
 #[test]
 fn test_protocol_version_switch_with_many_seats() {
     let store = create_test_store().epoch_store();

@@ -520,10 +520,19 @@ impl ChunkProducer {
                     // been executed, so its state root is available).
                     let certified_header =
                         get_last_certified_block_header(&self.chain, &prev_block.hash())?;
-                    let certified_chunk_extra = self
-                        .chain
-                        .chunk_store()
-                        .get_chunk_extra(certified_header.hash(), &shard_uid)?;
+                    let chunk_store = self.chain.chunk_store();
+                    let certified_chunk_extra =
+                        chunk_store.get_chunk_extra(certified_header.hash(), &shard_uid);
+                    // A split's child has no chunk extra at a certified block before the
+                    // split. Its transactions wait in the pool until certification gets there.
+                    let certified_shard_layout =
+                        self.epoch_manager.get_shard_layout(certified_header.epoch_id())?;
+                    if certified_chunk_extra.is_err()
+                        && !certified_shard_layout.shard_ids().any(|id| id == shard_id)
+                    {
+                        return Ok(PreparedTransactions::new());
+                    }
+                    let certified_chunk_extra = certified_chunk_extra?;
                     let trie = self.runtime_adapter.get_trie_for_shard(
                         shard_id,
                         certified_header.hash(),

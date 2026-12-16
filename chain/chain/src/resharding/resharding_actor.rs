@@ -11,6 +11,7 @@ use near_async::futures::{DelayedActionRunner, DelayedActionRunnerExt};
 use near_async::messaging::{self, HandlerWithContext};
 use near_chain_configs::{MutableConfigValue, ReshardingConfig, ReshardingHandle};
 use near_epoch_manager::EpochManagerAdapter;
+use near_primitives::block_header::BlockHeader;
 use near_primitives::shard_layout::ShardUId;
 #[cfg(feature = "test_features")]
 use near_primitives::types::BlockHeightDelta;
@@ -119,6 +120,20 @@ impl ReshardingActor {
             return;
         }
 
+        // Under spice the split starts only once execution reaches the resharding block, which
+        // can be after the snapshot of the next epoch's first block is requested.
+        if self
+            .chain_store
+            .get_block_header(&split_shard_event.resharding_block.hash)
+            .as_deref()
+            .is_ok_and(BlockHeader::is_spice)
+        {
+            self.flat_storage_resharder.set_child_shard_statuses_to_creating(
+                split_shard_event.left_child_shard,
+                split_shard_event.right_child_shard,
+            );
+        }
+
         let events = self.resharding_events.entry(split_shard_event.parent_shard).or_default();
 
         if !events.is_empty() {
@@ -224,6 +239,21 @@ impl ReshardingActor {
 
             if resharding_hash != event.resharding_block.hash {
                 // The resharding block is not part of the canonical chain.
+                continue;
+            }
+
+            // Under spice the children's flat storage catches up to the final execution head,
+            // which has to reach the resharding block first.
+            if self
+                .chain_store
+                .get_block_header(&event.resharding_block.hash)
+                .as_deref()
+                .is_ok_and(BlockHeader::is_spice)
+                && self
+                    .chain_store
+                    .spice_final_execution_head()
+                    .map_or(true, |head| head.height < event.resharding_block.height)
+            {
                 continue;
             }
 

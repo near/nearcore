@@ -14,6 +14,8 @@ use near_async::futures::AsyncComputationSpawner;
 use near_async::messaging::IntoSender as _;
 use near_async::messaging::{CanSend, Handler, Sender};
 use near_async::{MultiSend, MultiSenderFrom};
+use near_chain::resharding::manager::ReshardingManager;
+use near_chain::resharding::types::ReshardingSender;
 use near_chain::spice::activation::{spice_enabled_at_head_on_startup, spice_enabled_for_block};
 use near_chain::spice::block_application::{
     apply_block_postprocessing, apply_shard_postprocessing,
@@ -24,7 +26,7 @@ use near_chain::spice::core_writer_actor::{ExecutionResultEndorsed, ProcessedBlo
 use near_chain::state_snapshot_actor::{SnapshotCallbacks, request_state_snapshot};
 use near_chain::types::{RuntimeAdapter, Tip};
 use near_chain::update_shard::ShardUpdateResult;
-use near_chain::{ChainGenesis, Error};
+use near_chain::{ChainGenesis, ChainStore, Error};
 use near_chain_configs::MutableValidatorSigner;
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
@@ -34,14 +36,15 @@ use near_network::types::{
 };
 use near_primitives::block::Block;
 use near_primitives::block_header::BlockHeader;
+use near_primitives::errors::EpochError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
-use near_primitives::types::{BlockHeight, NumBlocks, ShardId};
+use near_primitives::types::{BlockHeight, NumBlocks, ShardId, SpiceChunkId};
 use near_store::ShardUId;
 use near_store::Store;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::iter;
 use std::sync::Arc;
 use tracing::instrument;
@@ -67,6 +70,8 @@ pub struct ChunkExecutorActor {
     /// The last snapshot announced since this actor started. It is not persisted, so after a
     /// restart the current snapshot is announced again once its chunks are certified.
     advertised_snapshot: Option<CryptoHash>,
+    /// Splits a shard once its executor applied the shard's last block before a resharding.
+    resharding_manager: ReshardingManager,
 
     /// One executor per tracked shard, reconciled on every block. Keyed by
     /// `ShardUId` so per-shard state can't be conflated across shard layouts.
@@ -138,6 +143,7 @@ impl ChunkExecutorActor {
         data_distributor_adapter: SpiceDataDistributorAdapter,
         config: ChunkPersistenceConfig,
         snapshot_callbacks: Option<SnapshotCallbacks>,
+        resharding_sender: ReshardingSender,
     ) -> Self {
         let core_reader =
             SpiceCoreReader::new(store.chain_store(), epoch_manager.clone(), genesis.gas_limit);
@@ -148,6 +154,12 @@ impl ChunkExecutorActor {
         let last_eviction_height = chain_store
             .final_head()
             .map_or_else(|_| chain_store.get_genesis_height(), |final_head| final_head.height);
+        let resharding_manager = ReshardingManager::new(
+            store,
+            epoch_manager.clone(),
+            shard_tracker.clone(),
+            resharding_sender,
+        );
         Self {
             chain_store,
             transaction_validity_period: genesis.transaction_validity_period,
@@ -166,6 +178,7 @@ impl ChunkExecutorActor {
             config,
             snapshot_callbacks,
             advertised_snapshot: None,
+            resharding_manager,
             #[cfg(test)]
             postprocessed_blocks: Vec::new(),
         }
@@ -289,12 +302,19 @@ impl ChunkExecutorActor {
                 self.chain_store.get_block_header(&block_hash)?.prev_hash(),
             )?);
         }
+        let shard_layout = self.epoch_manager.get_shard_layout_from_prev_block(prev_hash)?;
 
         let evicted: Vec<ShardUId> = self
             .per_shard_executors
-            .keys()
-            .filter(|shard_uid| !applied.contains(shard_uid))
-            .copied()
+            .iter()
+            .filter(|(shard_uid, executor)| {
+                let is_applied = applied.contains(shard_uid);
+                // A split parent's executor stays until it applies its last block, after which
+                // the coordinator splits it.
+                let split_parent = !shard_layout.shard_uids().any(|uid| uid == **shard_uid);
+                !is_applied && !(split_parent && executor.has_pending_work())
+            })
+            .map(|(shard_uid, _)| *shard_uid)
             .collect();
         for shard_uid in evicted {
             self.per_shard_executors.remove(&shard_uid);
@@ -491,6 +511,9 @@ impl ChunkExecutorActor {
         shard_uid: ShardUId,
         outgoing_proofs: &[ReceiptProof],
     ) -> Result<(), Error> {
+        // Before the tracking check: a node also splits a parent it applied as a shard caught up
+        // for the next epoch.
+        self.split_after_resharding_block(block_hash, shard_uid)?;
         self.try_progress_receiving_shards(block_hash, outgoing_proofs);
         // Block postprocessing follows the shards tracked this epoch: a shard caught up for the
         // next epoch also applies blocks they have postprocessed already, and postprocessing one
@@ -517,6 +540,73 @@ impl ChunkExecutorActor {
         // repeatedly is harmless.
         if self.all_tracked_shards_applied(block_hash)? {
             self.postprocess_block(block_hash)?;
+        }
+        Ok(())
+    }
+
+    /// The children with an executor here of `shard_id`, if the block after `block_hash` starts
+    /// a shard layout that splits it.
+    fn split_children_with_executors(
+        &mut self,
+        shard_id: ShardId,
+        block_hash: &CryptoHash,
+    ) -> Result<Vec<ShardId>, Error> {
+        let next_shard_layout = self.epoch_manager.get_shard_layout_from_prev_block(block_hash)?;
+        let Some(children) = next_shard_layout.get_children_shards_ids(shard_id) else {
+            return Ok(Vec::new());
+        };
+        if children == [shard_id] {
+            return Ok(Vec::new());
+        }
+        Ok(children
+            .into_iter()
+            .filter(|child| self.executor_for_shard_id(*child).is_some())
+            .collect())
+    }
+
+    /// Splits `shard_uid` if `block_hash` is its last block before a resharding that splits it,
+    /// then retries the children's first blocks. Under spice this happens here, not in block
+    /// postprocessing: the split works on the parent's state after `block_hash`, which exists only
+    /// once that block is applied. It writes the children's chunk extras at `block_hash`, which
+    /// their first applies read.
+    fn split_after_resharding_block(
+        &mut self,
+        block_hash: &CryptoHash,
+        shard_uid: ShardUId,
+    ) -> Result<(), Error> {
+        // A block the epoch manager never recorded, like a fork block a test only stores, ends no
+        // epoch.
+        match self.epoch_manager.is_next_block_epoch_start(block_hash) {
+            Ok(true) => {}
+            Ok(false) | Err(EpochError::MissingBlock(_)) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+        let next_epoch_id = self.epoch_manager.get_next_epoch_id_from_prev_block(block_hash)?;
+        let next_shard_layout = self.epoch_manager.get_shard_layout(&next_epoch_id)?;
+        let Some(children) = next_shard_layout.get_children_shards_uids(shard_uid.shard_id())
+        else {
+            return Ok(());
+        };
+        if children == [shard_uid] {
+            return Ok(());
+        }
+        let block = self.chain_store.get_block(block_hash)?;
+        let mut chain_store = ChainStore::new(
+            self.chain_store.store(),
+            self.config.save_trie_changes,
+            self.transaction_validity_period,
+        );
+        self.resharding_manager.start_resharding(
+            chain_store.store_update(),
+            &block,
+            shard_uid,
+            self.runtime_adapter.get_tries(),
+        )?;
+        for child in children {
+            if let Some(executor) = self.per_shard_executors.get_mut(&child) {
+                let missing = executor.try_apply_children(block_hash);
+                send_missing_receipt_proofs(&self.data_distributor_adapter, missing);
+            }
         }
         Ok(())
     }
@@ -804,9 +894,22 @@ impl Handler<ExecutorIncomingUnverifiedReceipts> for ChunkExecutorActor {
         if let Err(err) = self.create_executor_if_shard_tracked(to_shard_id, &block_hash) {
             tracing::error!(target: "chunk_executor", ?err, %block_hash, ?to_shard_id, "failed to look up tracking for an incoming receipt");
         }
+        // A proof from a split parent's last block names the parent. Without the parent's
+        // executor, a child's executor stores it where both children read it.
+        let children = match self.split_children_with_executors(to_shard_id, &block_hash) {
+            Ok(children) => children,
+            Err(err) => {
+                tracing::error!(target: "chunk_executor", ?err, %block_hash, ?to_shard_id, "failed to look up the split children of an incoming receipt's shard");
+                Vec::new()
+            }
+        };
+        let receiving_shard_id = match children.first() {
+            Some(child) if self.executor_for_shard_id(to_shard_id).is_none() => *child,
+            _ => to_shard_id,
+        };
         // TODO(spice-data-distribution): a dropped delivery is lost: the data manager
         // settled its commitment and does not re-deliver (#16275).
-        let Some(executor) = self.executor_for_shard_id(to_shard_id) else {
+        let Some(executor) = self.executor_for_shard_id(receiving_shard_id) else {
             tracing::debug!(target: "chunk_executor", %block_hash, ?to_shard_id, "receipt for untracked shard; dropping");
             return;
         };
@@ -814,6 +917,12 @@ impl Handler<ExecutorIncomingUnverifiedReceipts> for ChunkExecutorActor {
             Ok(missing) => send_missing_receipt_proofs(&self.data_distributor_adapter, missing),
             Err(err) => {
                 tracing::error!(target: "chunk_executor", ?err, ?block_hash, "failed while handling incoming receipt");
+            }
+        }
+        for child in children {
+            if let Some(executor) = self.executor_for_shard_id(child) {
+                let missing = executor.try_apply_children(&block_hash);
+                send_missing_receipt_proofs(&self.data_distributor_adapter, missing);
             }
         }
     }
@@ -866,8 +975,11 @@ fn send_missing_receipt_proofs(
     data_distributor_adapter: &SpiceDataDistributorAdapter,
     missing: MissingReceiptProofs,
 ) {
-    let MissingReceiptProofs { to_shard, sources } = missing;
-    if !sources.is_empty() {
+    let mut sources_by_destination: BTreeMap<ShardId, Vec<SpiceChunkId>> = BTreeMap::new();
+    for ReceiptProofId { source, to_shard } in missing.ids {
+        sources_by_destination.entry(to_shard).or_default().push(source);
+    }
+    for (to_shard, sources) in sources_by_destination {
         data_distributor_adapter
             .send(SpiceReceiptProofNeeds { to_shard, change: NeedChange::Needed(sources) });
     }

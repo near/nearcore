@@ -7,7 +7,7 @@ use crate::spice::data_distributor_actor::{
 };
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use near_async::futures::AsyncComputationSpawner;
-use near_async::messaging::{Handler, IntoSender, Sender, noop};
+use near_async::messaging::{Handler, IntoMultiSender, IntoSender, Sender, noop};
 use near_chain::ChainGenesis;
 use near_chain::spice::chunk_application::ChunkPersistenceConfig;
 use near_chain::spice::core::SpiceCoreReader;
@@ -113,6 +113,7 @@ impl TestonlySyncChunkExecutorActor {
                 data_distributor_adapter,
                 chunk_persistence_config,
                 snapshot_callbacks,
+                noop().into_multi_sender(),
             ),
             actor_rc,
             tasks_rc,

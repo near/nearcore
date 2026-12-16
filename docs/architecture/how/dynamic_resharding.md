@@ -104,7 +104,8 @@ At the last block of each epoch, the block producer:
 During `EpochManager::finalize_epoch()`, when finalizing epoch N:
 
 1. Read `block_info.shard_split()` from the last block of epoch N.
-2. Call `next_next_shard_layout()` which has three phases:
+2. Call `next_next_shard_layout()` which has four phases:
+   - **SPICE activation**: If epoch N+2 activates SPICE, carry forward the existing layout: no split takes effect at the activation, because the execution results of the last block before it are synthesized without SPICE, with no congestion info for the children and receipt proofs that name them. A static layout due then takes effect an epoch later, and a dynamic split is chosen again.
    - **Static fallback**: If the next-next epoch config has a static layout, use it (backward compat).
    - **Transitional**: If the current epoch doesn't have dynamic resharding enabled, carry forward the existing layout.
    - **Dynamic**: If a split is present, call `ShardLayout::derive_v3()` to create a new `ShardLayoutV3`.
@@ -177,7 +178,7 @@ Limitations:
 ### Epoch Manager (`chain/epoch-manager/src/lib.rs`)
 
 - **`get_upcoming_shard_split`** -- Called during block production and block validation. Collects `proposed_split` values from chunk headers, checks resharding cooldown, calls `pick_shard_to_split` to select the winner.
-- **`next_next_shard_layout`** -- Called during `finalize_epoch`. Three-phase logic: static fallback, transitional (dynamic not yet active), and dynamic (derive new V3 layout from `block_info.shard_split()`).
+- **`next_next_shard_layout`** -- Called during `finalize_epoch`. Four-phase logic: SPICE activation (no split), static fallback, transitional (dynamic not yet active), and dynamic (derive new V3 layout from `block_info.shard_split()`).
 - **`can_reshard`** -- O(1) check using `EpochInfoV5::last_resharding`. Returns whether enough epochs have passed since the last resharding.
 - **`pick_shard_to_split`** -- Pure function: picks from `force_split_shards` first, then falls back to highest `total_memory()`.
 - **`get_shard_layout`** -- Single source of truth for shard layouts. Checks `EpochInfo::shard_layout()` first (V5+), falls back to `EpochConfig::static_shard_layout()` for older versions.

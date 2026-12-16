@@ -229,28 +229,39 @@ impl RpcHandlerActor {
 
         if self.shard_tracker.cares_about_shard_this_or_next_epoch(&head.last_block_hash, shard_id)
         {
+            // Under spice the transaction is checked against the last certified block's state.
+            // That block can precede a split of the account's shard, whose state then is the
+            // parent's.
+            let certified_shard_layout = spice_certified_header
+                .as_ref()
+                .map(|header| self.epoch_manager.get_shard_layout(header.epoch_id()))
+                .transpose()?;
+            let state_shard_layout = certified_shard_layout.as_ref().unwrap_or(&shard_layout);
+            let state_shard_uid =
+                state_shard_layout.account_id_to_shard_uid(tx.routing_account_id());
             let chunk_store = self.chain_store.chunk_store();
             let state_root_block_hash =
                 spice_certified_header.as_deref().map_or(&head.last_block_hash, |h| h.hash());
-            let state_root = match chunk_store.get_chunk_extra(state_root_block_hash, &shard_uid) {
-                Ok(chunk_extra) => *chunk_extra.state_root(),
-                Err(err) => {
-                    if is_forwarded {
-                        tracing::debug!(
-                            target: "client",
-                            ?me,
-                            %shard_id,
-                            tx_hash = ?tx.get_hash(),
-                            ?err,
-                            "node has not caught up yet, dropping forwarded tx"
-                        );
-                        return Ok(ProcessTxResponse::Dropped);
-                    } else {
-                        self.forward_tx(&epoch_id, tx)?;
-                        return Ok(ProcessTxResponse::RequestRouted);
+            let state_root =
+                match chunk_store.get_chunk_extra(state_root_block_hash, &state_shard_uid) {
+                    Ok(chunk_extra) => *chunk_extra.state_root(),
+                    Err(err) => {
+                        if is_forwarded {
+                            tracing::debug!(
+                                target: "client",
+                                ?me,
+                                %shard_id,
+                                tx_hash = ?tx.get_hash(),
+                                ?err,
+                                "node has not caught up yet, dropping forwarded tx"
+                            );
+                            return Ok(ProcessTxResponse::Dropped);
+                        } else {
+                            self.forward_tx(&epoch_id, tx)?;
+                            return Ok(ProcessTxResponse::RequestRouted);
+                        }
                     }
-                }
-            };
+                };
             let constraints = if spice_certified_header.is_some() {
                 // TODO(spice): hold ECCs to these constraints as well, once the producer packs
                 // them under Spice
@@ -269,7 +280,7 @@ impl RpcHandlerActor {
             let state_check = match &validated_tx {
                 ValidatedTransactionEnvelope::Signed(validated_tx) => {
                     self.runtime.can_verify_and_charge_tx(
-                        &shard_layout,
+                        state_shard_layout,
                         gas_price,
                         state_root,
                         validated_tx,
@@ -278,7 +289,7 @@ impl RpcHandlerActor {
                     )
                 }
                 ValidatedTransactionEnvelope::Unsigned(ecc) => self.runtime.can_accept_ecc(
-                    &shard_layout,
+                    state_shard_layout,
                     gas_price,
                     state_root,
                     ecc,

@@ -12,6 +12,7 @@ use near_async::thread_pool::{
 };
 use near_async::time::Clock;
 use near_chain::resharding::resharding_actor::ReshardingActor;
+use near_chain::resharding::types::ReshardingSender;
 pub use near_chain::runtime::NightshadeRuntime;
 use near_chain::spice::chunk_application::ChunkPersistenceConfig;
 use near_chain::spice::core::SpiceCoreReader;
@@ -276,6 +277,7 @@ fn spawn_spice_actors(
         LateBoundSender<TokioRuntimeHandle<SpiceDataDistributorActor>>,
     >,
     spice_core_writer_adapter: &Arc<LateBoundSender<TokioRuntimeHandle<SpiceCoreWriterActor>>>,
+    resharding_sender: ReshardingSender,
 ) {
     let spice_core_reader = SpiceCoreReader::new(
         runtime.store().chain_store(),
@@ -327,6 +329,7 @@ fn spawn_spice_actors(
         spice_data_distributor_adapter.as_multi_sender(),
         chunk_persistence_config,
         snapshot_callbacks,
+        resharding_sender,
     );
     let chunk_executor_addr = actor_system.spawn_tokio_actor(chunk_executor_actor);
     chunk_executor_adapter.bind(chunk_executor_addr);
@@ -686,7 +689,7 @@ pub async fn start_with_config_and_synchronization_impl(
         partial_witness_actor.clone().into_multi_sender(),
         true,
         None,
-        resharding_sender.into_multi_sender(),
+        resharding_sender.clone().into_multi_sender(),
         block_notification_watch_sender,
         spice_client_config,
     );
@@ -748,6 +751,7 @@ pub async fn start_with_config_and_synchronization_impl(
             &spice_chunk_validator_adapter,
             &spice_data_distributor_adapter,
             &spice_core_writer_adapter,
+            resharding_sender.into_multi_sender(),
         );
     }
 

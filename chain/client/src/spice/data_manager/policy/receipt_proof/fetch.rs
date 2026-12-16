@@ -53,7 +53,6 @@ pub(crate) fn needed_items(
 ) -> Result<Vec<CodedId>, Error> {
     let NeededShards { sources, destinations } =
         needed_shards(epoch_manager, shard_tracker, me, block)?;
-    // TODO(spice-resharding): Handle resharding
     let mut ids = Vec::with_capacity(sources.len() * destinations.len());
     for from_shard in sources {
         for to_shard in &destinations {

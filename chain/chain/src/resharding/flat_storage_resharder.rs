@@ -19,6 +19,7 @@ use near_primitives::trie_key::trie_key_parsers::{
     parse_account_id_from_received_data_key, parse_account_id_from_trie_key_with_separator,
 };
 use near_primitives::types::{AccountId, BlockHeight};
+use near_primitives::version::ProtocolFeature;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::flat_store::{FlatStoreAdapter, FlatStoreUpdateAdapter};
 use near_store::flat::{
@@ -74,12 +75,9 @@ impl FlatStorageResharder {
         Self { epoch_manager, runtime, handle: controller, resharding_config }
     }
 
-    /// TEST ONLY. Sets child shard flat storage statuses to `CreatingChild` without
-    /// starting the heavy resharding work. This is used when `adv_task_delay_by_blocks`
-    /// artificially delays resharding: it ensures the `StateSnapshotActor` can detect
-    /// pending resharding via `should_wait_for_resharding_split` even before the actual
-    /// resharding begins.
-    #[cfg(feature = "test_features")]
+    /// Sets the flat storage status of the children that have none yet to `CreatingChild`
+    /// without starting the heavy resharding work, so that the `StateSnapshotActor` detects the
+    /// pending resharding via `should_wait_for_resharding_split` before it begins.
     pub fn set_child_shard_statuses_to_creating(
         &self,
         left_child_shard: ShardUId,
@@ -87,14 +85,14 @@ impl FlatStorageResharder {
     ) {
         let flat_store = self.runtime.store().flat_store();
         let mut store_update = flat_store.store_update();
-        store_update.set_flat_storage_status(
-            left_child_shard,
-            FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild),
-        );
-        store_update.set_flat_storage_status(
-            right_child_shard,
-            FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild),
-        );
+        for child_shard in [left_child_shard, right_child_shard] {
+            if flat_store.get_flat_storage_status(child_shard) == FlatStorageStatus::Empty {
+                store_update.set_flat_storage_status(
+                    child_shard,
+                    FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CreatingChild),
+                );
+            }
+        }
         store_update.commit();
     }
 
@@ -672,6 +670,13 @@ impl FlatStorageResharder {
 
         let chain_store = self.runtime.store().chain_store();
         let chain_final_head = chain_store.final_head()?;
+        // Under spice a child's deltas exist only for the blocks its executor applied, which are
+        // all the blocks up to the final execution head. Flat heads follow that head instead.
+        let protocol_version =
+            self.epoch_manager.get_epoch_protocol_version(&chain_final_head.epoch_id)?;
+        let is_spice = ProtocolFeature::Spice.enabled(protocol_version);
+        let chain_final_head =
+            if is_spice { chain_store.spice_final_execution_head()? } else { chain_final_head };
 
         // If we reached the desired new flat head, we're done with deltas.
         if is_flat_head_on_par_with_chain(&flat_head.hash, &chain_final_head) {
@@ -683,6 +688,7 @@ impl FlatStorageResharder {
         let mut store_update = store.store_update();
 
         // Merge deltas from the next blocks until we reach the batch limit.
+        let mut paused_for_snapshot = false;
         for _ in 0..catch_up_blocks {
             let _span = tracing::debug_span!(
                 target: "resharding",
@@ -703,6 +709,7 @@ impl FlatStorageResharder {
             }
             if self.coordinate_snapshot(flat_head.height) {
                 tracing::debug!(target: "resharding", ?shard_uid, "shard catchup on pause because of snapshot coordination");
+                paused_for_snapshot = true;
                 break;
             }
 
@@ -731,8 +738,12 @@ impl FlatStorageResharder {
         // Update metrics with current head height progress.
         metrics.set_head_height(flat_head.height);
 
-        // Check if we've reached the chain head after this batch.
-        if is_flat_head_on_par_with_chain(&flat_head.hash, &chain_final_head) {
+        // Check if we've reached the chain head after this batch. Under spice a snapshot moves the
+        // flat head of a shard to its sync block, so the catchup ends where it would wait for the
+        // snapshot, and the flat head follows the chain from there.
+        if is_flat_head_on_par_with_chain(&flat_head.hash, &chain_final_head)
+            || (is_spice && paused_for_snapshot)
+        {
             Ok(Some(flat_head))
         } else {
             Ok(None)

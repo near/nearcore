@@ -834,6 +834,7 @@ impl EpochManager {
     }
 
     /// Compute the shard layout for the epoch after the next one.
+    /// If that epoch activates spice, it keeps `next_shard_layout`.
     /// If static layout is defined in `next_next_epoch_config`, that will be used.
     /// If dynamic resharding is enabled it will either:
     ///   a) derive a new layout based on the split defined in `block_info`, or
@@ -842,6 +843,8 @@ impl EpochManager {
     /// Parameters:
     ///   - `current_epoch_config`: config for the current epoch (N)
     ///   - `current_protocol_version`: protocol version for epoch N
+    ///   - `next_protocol_version`: protocol version for epoch N+1
+    ///   - `next_next_protocol_version`: protocol version for epoch N+2
     ///   - `next_next_epoch_config`: config for epoch N+2
     ///   - `next_shard_layout`: shard layout for epoch N+1
     ///   - `block_info`: block info for the last block of epoch N
@@ -849,10 +852,22 @@ impl EpochManager {
         &self,
         current_epoch_config: &EpochConfig,
         current_protocol_version: ProtocolVersion,
+        next_protocol_version: ProtocolVersion,
+        next_next_protocol_version: ProtocolVersion,
         next_next_epoch_config: &EpochConfig,
         next_shard_layout: &ShardLayout,
         block_info: &BlockInfo,
     ) -> Result<ShardLayout, EpochError> {
+        // No resharding at the spice activation: the execution results of the last block before
+        // it are synthesized from applies without spice, with no congestion info for the children
+        // and receipt proofs that name them. A static layout then takes effect an epoch later, and
+        // a dynamic split is chosen again.
+        if !ProtocolFeature::Spice.enabled(next_protocol_version)
+            && ProtocolFeature::Spice.enabled(next_next_protocol_version)
+        {
+            return Ok(next_shard_layout.clone());
+        }
+
         // We are checking `next_next_epoch_config` for the sake of compatibility: static
         // resharding operated under the assumption that shard layout for epoch X is stored
         // in epoch config for epoch X. This is different from dynamic resharding approach,
@@ -1028,6 +1043,8 @@ impl EpochManager {
         let next_next_shard_layout = self.next_next_shard_layout(
             &epoch_config,
             epoch_protocol_version,
+            next_epoch_info.protocol_version(),
+            next_next_epoch_version,
             &next_next_epoch_config,
             &next_shard_layout,
             block_info,

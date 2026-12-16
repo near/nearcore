@@ -371,6 +371,9 @@ fn validate_source_receipts_proofs(
         )));
     }
 
+    // The receipts from a split parent's last block name the parent, in that block's layout.
+    let (_, target_shard_id, _) =
+        epoch_manager.get_prev_shard_id_from_prev_hash(prev_block.hash(), shard_id)?;
     let mut receipt_proofs = Vec::new();
     for prev_block_shard_id in prev_block_shard_layout.shard_ids() {
         let prev_execution_result = prev_execution_results
@@ -385,7 +388,6 @@ fn validate_source_receipts_proofs(
         };
 
         let from_shard_id = prev_block_shard_id;
-        let target_shard_id = shard_id;
         validate_receipt_proof(
             receipt_proof,
             from_shard_id,

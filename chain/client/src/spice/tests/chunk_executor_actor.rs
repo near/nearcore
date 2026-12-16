@@ -19,7 +19,7 @@ use futures::channel::mpsc::{TryRecvError, UnboundedReceiver, UnboundedSender, u
 use itertools::Itertools as _;
 use near_async::futures::AsyncComputationSpawner;
 use near_async::messaging::Actor;
-use near_async::messaging::{Handler, IntoAsyncSender, IntoSender, Sender, noop};
+use near_async::messaging::{Handler, IntoAsyncSender, IntoMultiSender, IntoSender, Sender, noop};
 use near_async::test_utils::FakeDelayedActionRunner;
 use near_async::time::Clock;
 use near_chain::ChainStoreAccess;
@@ -274,6 +274,7 @@ impl TestActor {
             data_distributor_adapter,
             ChunkPersistenceConfig::default(),
             None,
+            noop().into_multi_sender(),
         );
         TestActor { chain, actor, actor_rc, tasks_rc }
     }

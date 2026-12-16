@@ -253,11 +253,14 @@ impl SpiceCoreReader {
         prev_block_hash: &CryptoHash,
         shard_id: ShardId,
     ) -> Result<Vec<ValidatorStake>, Error> {
-        if self.epoch_manager.is_next_block_epoch_start(prev_block_hash)? {
-            self.get_uncertified_validator_proposals(prev_block_hash, shard_id)
-        } else {
-            Ok(vec![])
+        if !self.epoch_manager.is_next_block_epoch_start(prev_block_hash)? {
+            return Ok(vec![]);
         }
+        // A split's child takes its parent's proposals, as its chunk extra does without spice. The
+        // runtime keeps those of the child's accounts.
+        let (_, prev_shard_id, _) =
+            self.epoch_manager.get_prev_shard_id_from_prev_hash(prev_block_hash, shard_id)?;
+        self.get_uncertified_validator_proposals(prev_block_hash, prev_shard_id)
     }
 
     pub fn get_execution_results_by_shard_id(

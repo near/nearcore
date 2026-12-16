@@ -8,6 +8,7 @@ use crate::spice::chunk_validator_actor::send_spice_chunk_endorsement;
 use crate::spice::data_distributor_actor::{
     SpiceDataDistributorAdapter, SpiceDistributorOutgoingReceipts, SpiceDistributorStateWitness,
 };
+use crate::spice::data_manager::ReceiptProofId;
 use itertools::Itertools;
 use near_async::futures::AsyncComputationSpawner;
 use near_async::messaging::{CanSend, IntoSender, Sender};
@@ -24,7 +25,7 @@ use near_chain::types::{ApplyChunkBlockContext, RuntimeAdapter, StorageDataSourc
 use near_chain::update_shard::{ShardUpdateReason, ShardUpdateResult, process_shard_update};
 use near_chain::{
     Block, Chain, Error, collect_receipts, compute_transaction_validity,
-    get_chunk_clone_from_header,
+    filter_incoming_receipts_for_shard, get_chunk_clone_from_header,
 };
 use near_chain_configs::MutableValidatorSigner;
 use near_epoch_manager::EpochManagerAdapter;
@@ -126,17 +127,17 @@ enum ApplyOutcome {
     /// extra), or the shard's catchup not finished. Re-driven by a later
     /// processed block / receipt / endorsement / sibling apply.
     NotReady,
-    /// Cannot be applied yet: the receipt proofs from these chunks of the parent block are missing,
+    /// Cannot be applied yet: these receipt proofs from chunks of the parent block are missing,
     /// and this node does not save them by applying the chunks itself. The parent's execution
     /// results are stored, so the chunks are certified.
-    MissingReceiptProofs { sources: Vec<SpiceChunkId> },
+    MissingReceiptProofs { ids: Vec<ReceiptProofId> },
 }
 
-/// The receipt proofs `to_shard`'s executor misses to apply its parked blocks.
+/// The receipt proofs an executor misses to apply its parked blocks. Each names its destination as
+/// its source block's layout does: a split's parent, for the first block of a child.
 #[must_use]
 pub(crate) struct MissingReceiptProofs {
-    pub(crate) to_shard: ShardId,
-    pub(crate) sources: Vec<SpiceChunkId>,
+    pub(crate) ids: Vec<ReceiptProofId>,
 }
 
 /// What postprocessing an applied chunk produced.
@@ -212,8 +213,8 @@ impl PerShardChunkExecutor {
     pub(crate) fn handle_processed_block(&mut self, block: &Block) -> MissingReceiptProofs {
         let header = block.header();
         self.park_block(header);
-        let sources = self.try_apply_parked((header.height(), *header.hash()));
-        MissingReceiptProofs { to_shard: self.shard_uid.shard_id(), sources }
+        let ids = self.try_apply_parked((header.height(), *header.hash()));
+        MissingReceiptProofs { ids }
     }
 
     /// Park the block of `header` without draining, so that a run of blocks can be parked before
@@ -257,6 +258,12 @@ impl PerShardChunkExecutor {
         Ok(self.try_apply_children(source_block))
     }
 
+    /// Whether blocks are still parked or being applied here, such as a split parent's last block
+    /// after the node stopped tracking the parent.
+    pub(crate) fn has_pending_work(&self) -> bool {
+        !self.parked_blocks.is_empty() || !self.blocks_in_execution.is_empty()
+    }
+
     /// Hashes of the parked blocks (test accessor).
     #[cfg(test)]
     pub(crate) fn parked_block_hashes(&self) -> Vec<CryptoHash> {
@@ -277,11 +284,11 @@ impl PerShardChunkExecutor {
     /// blocks miss.
     pub(crate) fn try_apply_all_parked(&mut self) -> MissingReceiptProofs {
         let parked: Vec<(BlockHeight, CryptoHash)> = self.parked_blocks.iter().copied().collect();
-        let mut sources = Vec::new();
+        let mut ids = Vec::new();
         for entry in parked {
-            sources.extend(self.try_apply_parked(entry));
+            ids.extend(self.try_apply_parked(entry));
         }
-        MissingReceiptProofs { to_shard: self.shard_uid.shard_id(), sources }
+        MissingReceiptProofs { ids }
     }
 
     /// Drops the parked blocks off the canonical chain at or below `final_execution_head_height`,
@@ -310,7 +317,7 @@ impl PerShardChunkExecutor {
     /// the sources of the receipt proofs the tried blocks miss.
     pub(crate) fn try_apply_children(&mut self, block_hash: &CryptoHash) -> MissingReceiptProofs {
         let mut children = Vec::new();
-        let mut sources = Vec::new();
+        let mut ids = Vec::new();
         for child_hash in self.chain_store.get_all_next_block_hashes(block_hash) {
             match self.chain_store.get_block_header(&child_hash) {
                 Ok(child) => children.push((child.height(), child_hash)),
@@ -320,14 +327,14 @@ impl PerShardChunkExecutor {
             }
         }
         for child in children {
-            sources.extend(self.try_apply_parked(child));
+            ids.extend(self.try_apply_parked(child));
         }
-        MissingReceiptProofs { to_shard: self.shard_uid.shard_id(), sources }
+        MissingReceiptProofs { ids }
     }
 
     /// Try to apply the parked block `entry`, and remove it once it is scheduled or dropped.
     /// Returns the sources of the receipt proofs it misses.
-    fn try_apply_parked(&mut self, entry: (BlockHeight, CryptoHash)) -> Vec<SpiceChunkId> {
+    fn try_apply_parked(&mut self, entry: (BlockHeight, CryptoHash)) -> Vec<ReceiptProofId> {
         if !self.parked_blocks.contains(&entry) {
             return Vec::new();
         }
@@ -335,7 +342,7 @@ impl PerShardChunkExecutor {
             Ok(ApplyOutcome::NotReady) => {}
             // TODO(spice-data-distribution): consider declaring the proofs the next parked blocks
             // need too.
-            Ok(ApplyOutcome::MissingReceiptProofs { sources }) => return sources,
+            Ok(ApplyOutcome::MissingReceiptProofs { ids }) => return ids,
             Ok(ApplyOutcome::Scheduled | ApplyOutcome::Dropped) => {
                 self.parked_blocks.remove(&entry);
             }
@@ -396,18 +403,17 @@ impl PerShardChunkExecutor {
             return Ok(ApplyOutcome::NotReady);
         };
 
-        // TODO(spice-resharding): convert `prev_block_shard_uid` into the current
-        // shard layout's `ShardUId`.
-        let prev_block_shard_uid = shard_uid;
-        let Some(prev_chunk_chunk_extra) =
-            self.get_chunk_extra(&prev_block_hash, &prev_block_shard_uid)?
+        // A split's child reads its chunk extra at the parent's last block, which the coordinator
+        // writes when it splits the parent after applying that block.
+        let Some(prev_chunk_chunk_extra) = self.get_chunk_extra(&prev_block_hash, &shard_uid)?
         else {
             tracing::debug!(target: "chunk_executor", %block_hash, %prev_block_hash, ?shard_uid, "not ready: prev block not executed for this shard");
             return Ok(ApplyOutcome::NotReady);
         };
 
-        let prev_block_epoch_id = self.epoch_manager.get_epoch_id(&prev_block_hash)?;
-        let prev_block_shard_layout = self.epoch_manager.get_shard_layout(&prev_block_epoch_id)?;
+        // The receipts from the parent's last block name the parent, in that block's layout.
+        let (prev_block_shard_layout, prev_block_shard_id, _) =
+            self.epoch_manager.get_prev_shard_id_from_prev_hash(&prev_block_hash, shard_id)?;
         let incoming_receipts = if prev_block.header().is_genesis() {
             // Genesis block has no outgoing receipts.
             vec![]
@@ -415,28 +421,40 @@ impl PerShardChunkExecutor {
             let proofs = self.get_receipt_proofs_for_shard(
                 &prev_block_hash,
                 &prev_block_shard_layout,
-                prev_block_shard_uid.shard_id(),
+                prev_block_shard_id,
             );
             if proofs.len() != prev_block_shard_layout.num_shards() as usize {
                 tracing::debug!(target: "chunk_executor", %block_hash, %prev_block_hash, ?shard_uid, have=proofs.len(), want=prev_block_shard_layout.num_shards(), "not ready: missing incoming receipts");
-                let mut sources = Vec::new();
+                let mut ids = Vec::new();
                 for from_shard_id in prev_block_shard_layout.shard_ids() {
                     if proofs.iter().any(|proof| proof.1.from_shard_id == from_shard_id)
                         || self.saves_receipt_proofs_from(prev_block.header(), from_shard_id)?
                     {
                         continue;
                     }
-                    sources.push(SpiceChunkId {
-                        block_hash: prev_block_hash,
-                        shard_id: from_shard_id,
+                    ids.push(ReceiptProofId {
+                        source: SpiceChunkId {
+                            block_hash: prev_block_hash,
+                            shard_id: from_shard_id,
+                        },
+                        to_shard: prev_block_shard_id,
                     });
                 }
-                if sources.is_empty() {
+                if ids.is_empty() {
                     return Ok(ApplyOutcome::NotReady);
                 }
-                return Ok(ApplyOutcome::MissingReceiptProofs { sources });
+                return Ok(ApplyOutcome::MissingReceiptProofs { ids });
             }
-            proofs
+            if prev_block_shard_id == shard_id {
+                proofs
+            } else {
+                // A split's child applies only its own accounts' receipts, as validators check.
+                filter_incoming_receipts_for_shard(
+                    &current_block_shard_layout,
+                    shard_id,
+                    Arc::new(proofs),
+                )?
+            }
         };
 
         let block_chunk_headers = block.chunks();

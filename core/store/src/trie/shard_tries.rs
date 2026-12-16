@@ -29,7 +29,7 @@ use near_primitives::types::{
 };
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::instrument;
@@ -456,10 +456,10 @@ impl ShardTries {
     }
 
     /// Retains in-memory tries for given shards, i.e. unload tries from memory for shards that are
-    /// NOT in the given list. Should be called to unload obsolete tries from memory.
+    /// NOT in the given set. Should be called to unload obsolete tries from memory.
     /// Cancels memtrie background loading as well — dropping the entries releases the
     /// FlatHeadHold guards for cancelled shards.
-    pub fn retain_memtries(&self, shard_uids: &[ShardUId]) {
+    pub fn retain_memtries(&self, shard_uids: &HashSet<ShardUId>) {
         tracing::info!(target: "memtrie", current_memtries = ?self.0.memtries.read().keys(), ?shard_uids, "keeping memtries for shards");
         self.0
             .memtries
