@@ -2134,8 +2134,18 @@ impl ClientActor {
             // The block before the sync hash block.
             StateSyncBlockDestination::Storage
         } else {
-            let extra_block_hashes =
-                self.client.chain.get_extra_sync_block_hashes(&header.prev_hash());
+            let extra_block_hashes = match self
+                .client
+                .chain
+                .get_extra_sync_block_hashes(&header.prev_hash())
+            {
+                Ok(extra_block_hashes) => extra_block_hashes,
+                Err(err) => {
+                    // State sync requests the block again once the error is gone.
+                    tracing::error!(target: "sync", ?err, ?block_hash, "cannot get extra sync block hashes, dropping block");
+                    return true;
+                }
+            };
             tracing::trace!(target: "sync", ?extra_block_hashes, "maybe_receive_state_sync_blocks: extra block hashes for state sync");
             if !extra_block_hashes.contains(&block_hash) {
                 return true;

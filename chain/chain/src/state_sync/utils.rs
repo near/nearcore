@@ -451,11 +451,22 @@ impl Chain {
     ///  - collect_incoming_receipts_from_chunks when processing blocks after state sync
     ///
     /// Under spice it returns the certification window instead.
-    pub fn get_extra_sync_block_hashes(&self, sync_prev_hash: &CryptoHash) -> Vec<CryptoHash> {
+    ///
+    /// Gaps that are expected while the sync blocks are still downloading give
+    /// a short list: an empty list while the sync prev block is missing, and a
+    /// window that ends at the first missing block body under spice. The node
+    /// downloads the missing block and calls this method again. Any other
+    /// error, such as a missing header or a store error, is returned.
+    pub fn get_extra_sync_block_hashes(
+        &self,
+        sync_prev_hash: &CryptoHash,
+    ) -> Result<Vec<CryptoHash>, Error> {
         // Get the sync prev block. It's possible that the block is not yet available.
         // It's ok because we will retry this method later.
-        let Ok(sync_prev_block) = self.get_block(&sync_prev_hash) else {
-            return vec![];
+        let sync_prev_block = match self.get_block(&sync_prev_hash) {
+            Ok(block) => block,
+            Err(Error::DBNotFoundErr(_)) => return Ok(vec![]),
+            Err(err) => return Err(err),
         };
 
         if sync_prev_block.header().is_spice() {
@@ -464,44 +475,45 @@ impl Chain {
 
         let Some(min_height_included) = sync_prev_block.chunks().min_height_included() else {
             tracing::debug!(target: "sync", ?sync_prev_hash, "cannot find the min block height to sync from");
-            return vec![];
+            return Ok(vec![]);
         };
 
         let mut extra_block_hashes = vec![];
         let mut next_hash = *sync_prev_block.header().prev_hash();
         loop {
-            let next_header = self.get_block_header(&next_hash);
-            let Ok(next_header) = next_header else {
-                tracing::error!(target: "sync", hash=?next_hash, "cannot get block header to sync");
-                break;
-            };
+            // The node has the headers of all blocks before the sync block, so
+            // a missing header here is an error, not a block still to download.
+            let next_header = self.get_block_header(&next_hash)?;
 
             if next_header.height() < min_height_included {
                 break;
             }
             extra_block_hashes.push(next_hash);
+            // Genesis has no prev block, so the walk ends here.
+            if next_header.is_genesis() {
+                break;
+            }
 
             next_hash = *next_header.prev_hash();
         }
-        extra_block_hashes
+        Ok(extra_block_hashes)
     }
 
-    fn get_spice_certification_window_hashes(&self, sync_prev_block: &Block) -> Vec<CryptoHash> {
+    fn get_spice_certification_window_hashes(
+        &self,
+        sync_prev_block: &Block,
+    ) -> Result<Vec<CryptoHash>, Error> {
         let window = certification_window(
             &self.chain_store.store().chain_store(),
             self.epoch_manager.as_ref(),
             sync_prev_block.header().prev_hash(),
-        );
+        )?;
         match window {
-            Ok(CertificationWindow::Complete(window)) => window,
+            CertificationWindow::Complete(window) => Ok(window),
             // The missing body is downloaded next, and the next walk goes on past it.
-            Ok(CertificationWindow::MissingBody { mut known, missing }) => {
+            CertificationWindow::MissingBody { mut known, missing } => {
                 known.push(missing);
-                known
-            }
-            Err(err) => {
-                tracing::debug!(target: "sync", ?err, "cannot walk the spice certification window");
-                vec![]
+                Ok(known)
             }
         }
     }
