@@ -43,7 +43,7 @@ jobs:
       - name: Check if version is already published
         run: |
           PACKAGE_NAME="near-primitives"
-          VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.metadata.workspaces.version')
+          VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r --arg name "$PACKAGE_NAME" '.packages[] | select(.name == $name) | .version')
           RESPONSE=$(curl -sS -A "nearcore-ci (https://github.com/near/nearcore)" https://crates.io/api/v1/crates/$PACKAGE_NAME/versions)
           echo "$RESPONSE" | head -c 1000
           PUBLISHED=$(echo "$RESPONSE" | jq -r '.versions[] | select(.num=="'"$VERSION"'") | .num')
@@ -52,19 +52,21 @@ jobs:
             exit 1
           fi
 
-      - name: Publish near-workspaces on crates.io
+      - name: Publish workspace crates on crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
-          set -x
-          cargo +stable install --git https://github.com/miraclx/cargo-workspaces --tag v0.3.0 cargo-workspaces
+          set -eux
+          VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "near-primitives") | .version')
           # Each crate is packaged against the workspace crates published
           # moments earlier in the same run, which the minimum publish age set
           # in .cargo/config.toml would reject as too new.
+          # `cargo publish --workspace` (stabilized in cargo 1.90) handles
+          # inter-workspace dependency ordering and skips `publish = false`
+          # crates (e.g. neard) automatically.
           CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow \
-          cargo ws publish --yes --allow-dirty --force '*' \
-              --no-git-commit --no-git-push --no-individual-tags --tag-prefix 'crates-' \
-              --tag-msg $$'crates.io snapshot\n---%{\n- %n - https://crates.io/crates/%n/%v}'
+          cargo publish --workspace
+          git tag -a "crates-$VERSION" -m "crates.io snapshot at $VERSION"
 
       - name: Create tag on https://github.com/near/nearcore
         env:

@@ -1,21 +1,17 @@
 [workspace.package]
-version = "0.0.0"                               # managed by cargo-workspaces, see below
+# Shared version of all public crates in the workspace. Set to 0.0.0 on
+# master; release prep bumps it to the real publish version (and bumps
+# neard/Cargo.toml's version independently). Most crates are not stable on
+# purpose, as maintaining API compatibility is a significant developer time
+# expense. Only bump 0.x.* to 0.(x+1).0 on any nearcore release as nearcore
+# does not guarantee semver compatibility -- api can change without a
+# protocol upgrade.
+version = "0.0.0"
 authors = ["Near Inc <hello@nearprotocol.com>"]
 edition = "2024"
 rust-version = "1.100.0"
 repository = "https://github.com/near/nearcore"
 license = "MIT OR Apache-2.0"
-
-[workspace.metadata.workspaces]
-# Shared version of all public crates in the workspace.
-# This is only used for crates that are not stable.
-# Most crates are not stable on purpose, as maintaining API compatibility is a
-# significant developer time expense. Please think thoroughly before adding
-# anything to the list of stable crates.
-# Only bump  0.x.* to 0.(x+1).0 on any nearcore release as nearcore does not guarantee
-# semver compatibility. i.e. api can change without a protocol upgrade.
-version = "0.20.1"
-exclude = ["neard"]
 
 [workspace]
 resolver = "2"

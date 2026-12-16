@@ -5,22 +5,17 @@ something, but don't know where to put it, put it here!
 
 ## Crate Versioning and Publishing
 
-While all the crates in the workspace are directly unversioned (`v0.0.0`), they
-all share a unified variable version in the [workspace manifest](../../Cargo.toml).
-This keeps versions consistent across the workspace and informs their versions
-at the moment of publishing.
+Public crates in the workspace share a single version set in
+`[workspace.package].version` in the [workspace manifest](../../Cargo.toml),
+inherited by each crate via `version.workspace = true`. The `neard` binary
+has its own, independent version in `neard/Cargo.toml` since its release
+cadence differs from the public crates.
 
-We also have CI infrastructure set up to automate the publishing process to
-crates.io. So, on every merge to master, if there's a version change, it is
-automatically applied to all the crates in the workspace and it attempts to
-publish the new versions of all non-private crates. All crates that should be
-exempt from this process should be marked `private`. That is, they should have
-the `publish = false` specification in their package manifest.
-
-This process is managed by
-[cargo-workspaces](https://github.com/pksunkara/cargo-workspaces), with a
-[bit of magic](https://github.com/pksunkara/cargo-workspaces/compare/master...miraclx:grouping-and-exclusion#files_bucket)
-sprinkled on top.
+On every merge to master, CI attempts to publish the public crates to
+crates.io via `cargo publish --workspace` (see
+[`.github/workflows/near_crates_publish.yml`](../../.github/workflows/near_crates_publish.yml)).
+Crates that should be exempt from publishing must set `publish = false` in
+their package manifest -- `cargo publish --workspace` skips them automatically.
 
 ## Issue Labels
 
