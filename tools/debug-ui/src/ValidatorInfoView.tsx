@@ -159,8 +159,8 @@ const ProductionSection = ({ status }: { status: ValidatorStatus }) => {
 // shard id that actually appears in the data (chunk_production keys and
 // chunks_collection_time entries), and falls back to the contiguous
 // [0, status.shards) range when no data has shown up yet. Older nodes don't
-// include shard_id in ChunkCollection, so we filter out non-numeric values to
-// avoid rendering an empty header column.
+// include shard_id in ChunkCollection, so we filter out non-numeric values here
+// and instead map those entries by array index when rendering a row.
 function collectShardIds(status: ValidatorStatus): number[] {
     const ids = new Set<number>();
     for (const [, entry] of status.production) {
@@ -178,6 +178,31 @@ function collectShardIds(status: ValidatorStatus): number[] {
         }
     }
     return Array.from(ids).sort((a, b) => a - b);
+}
+
+type ResolvedCollection = {
+    collection: ChunkCollection;
+    shardIdInferred: boolean;
+};
+
+// Associates every chunks_collection_time entry with a shard id. Modern nodes
+// provide shard_id directly; legacy nodes omit it and rely on the array index
+// matching the sorted shard-id order, so we fall back to shardIds[index] and
+// mark the association as inferred for the UI.
+function resolveCollectionsByShard(
+    chunks: ChunkCollection[],
+    shardIds: number[]
+): Map<number, ResolvedCollection> {
+    const out = new Map<number, ResolvedCollection>();
+    for (let i = 0; i < chunks.length; i++) {
+        const c = chunks[i];
+        if (typeof c.shard_id === 'number') {
+            out.set(c.shard_id, { collection: c, shardIdInferred: false });
+        } else if (i < shardIds.length) {
+            out.set(shardIds[i], { collection: c, shardIdInferred: true });
+        }
+    }
+    return out;
 }
 
 type ProductionRowProps = {
@@ -200,12 +225,10 @@ const ProductionRow = ({
         entry.block_production?.approvals.ready_at != null
             ? parseTime(entry.block_production.approvals.ready_at)
             : null;
-    const collectionByShard = new Map<number, ChunkCollection>();
-    for (const c of entry.block_production?.chunks_collection_time ?? []) {
-        if (typeof c.shard_id === 'number') {
-            collectionByShard.set(c.shard_id, c);
-        }
-    }
+    const collectionByShard = resolveCollectionsByShard(
+        entry.block_production?.chunks_collection_time ?? [],
+        shardIds
+    );
 
     return (
         <tr>
@@ -215,16 +238,20 @@ const ProductionRow = ({
                 fastest={approvalInfo.fastestValidator}
                 thresholdTime={thresholdTime}
             />
-            {shardIds.map((shardId) => (
-                <ChunkCell
-                    key={`shard-${shardId}`}
-                    collection={collectionByShard.get(shardId)}
-                    chunkProduction={entry.chunk_production[String(shardId)]}
-                    thresholdTime={thresholdTime}
-                    fastest={approvalInfo.fastestValidator}
-                    validatorName={validatorName}
-                />
-            ))}
+            {shardIds.map((shardId) => {
+                const resolved = collectionByShard.get(shardId);
+                return (
+                    <ChunkCell
+                        key={`shard-${shardId}`}
+                        collection={resolved?.collection}
+                        shardIdInferred={resolved?.shardIdInferred ?? false}
+                        chunkProduction={entry.chunk_production[String(shardId)]}
+                        thresholdTime={thresholdTime}
+                        fastest={approvalInfo.fastestValidator}
+                        validatorName={validatorName}
+                    />
+                );
+            })}
             <ApprovalBarCell summary={approvalInfo} />
             {validators.map(([name]) => (
                 <ApprovalCell
@@ -387,6 +414,7 @@ const BlockProductionCell = ({
 
 type ChunkCellProps = {
     collection: ChunkCollection | undefined;
+    shardIdInferred: boolean;
     chunkProduction: ChunkProduction | undefined;
     thresholdTime: number | null;
     fastest: number | null;
@@ -395,6 +423,7 @@ type ChunkCellProps = {
 
 const ChunkCell = ({
     collection,
+    shardIdInferred,
     chunkProduction,
     thresholdTime,
     fastest,
@@ -441,6 +470,10 @@ const ChunkCell = ({
         }
     }
 
+    const titleAttr = shardIdInferred
+        ? 'Shard id inferred from array position (legacy debug payload).'
+        : undefined;
+
     if (chunkProduction != null) {
         if (chunkProduction.chunk_production_time != null) {
             contents.push(
@@ -458,7 +491,11 @@ const ChunkCell = ({
         }
     }
 
-    return <td className={classes.join(' ')}>{contents}</td>;
+    return (
+        <td className={classes.join(' ')} title={titleAttr}>
+            {contents}
+        </td>
+    );
 };
 
 const ApprovalCell = ({

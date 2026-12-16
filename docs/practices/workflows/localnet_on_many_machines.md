@@ -58,7 +58,7 @@ The debug mode is enabled by default. To inspect a node, point the debug UI (`to
 
 ### If node keeps saying "waiting for peers"
 
-See if you can see the machine1's debug page from machine2. (if not - there might be a firewall blocking the connection).
+See if you can reach machine1's `/status` endpoint from machine2 (if not - there might be a firewall blocking the connection).
 
 Make sure that you set the right ports (it should use node0's NETWORK port) and that you set the ip add there to 0.0.0.0
 
