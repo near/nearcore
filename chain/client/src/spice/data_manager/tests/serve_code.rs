@@ -1,12 +1,16 @@
 use super::*;
+use crate::spice::data_manager::certification;
 use crate::spice::data_manager::policy::witness;
 use crate::spice::data_manager::serve::Refusal;
+use crate::spice::data_manager::serve_cap::CODE_RECORD_FINAL_HEIGHTS;
 use crate::spice::tests::store_code;
 use itertools::Itertools as _;
 use near_chain::spice::all_stake_fallback::{
     SPICE_FALLBACK_CERTIFICATION_DELAY, fallback_only_shard,
 };
-use near_chain::test_utils::produce_spice_block_certifying_parent;
+use near_chain::test_utils::{
+    produce_spice_block_certifying_nothing, produce_spice_block_certifying_parent,
+};
 use near_parameters::RuntimeConfigStore;
 use near_primitives::hash::hash;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
@@ -108,6 +112,50 @@ fn certify_past(chain: &mut Chain, tip: &Arc<Block>, height: BlockHeight) -> Arc
     block
 }
 
+fn final_height(chain: &Chain) -> BlockHeight {
+    chain.chain_store.final_head().unwrap().height
+}
+
+/// Asserts that a code record whose first copy was served at final height `first_final_height`
+/// still counts by the final head.
+fn assert_within_the_final_height_window(chain: &Chain, first_final_height: BlockHeight) {
+    assert!(final_height(chain) < first_final_height + CODE_RECORD_FINAL_HEIGHTS);
+}
+
+#[test]
+#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+fn a_requester_over_the_code_cap_is_served_again_once_the_final_head_advances() {
+    let (mut chain, blocks) = chain_with_blocks(1);
+    let chunk = chunk_of(&blocks[0]);
+    store_code(&chain, &chunk, &[CODE], &[CODE]);
+    let mut server = test_server(&chain);
+    let validator = designated_for_all(&chain, &[&chunk]);
+    let requester = Requester::Verified(validator.clone());
+    let first_final_height = final_height(&chain);
+    for _ in 0..2 {
+        let served = serve_code(&mut server, &requester, &chunk, CODE);
+        assert_matches!(served, Ok(ServeOutcome::ServedCode { .. }));
+    }
+
+    let mut tip = blocks[0].clone();
+    while final_height(&chain) < first_final_height + CODE_RECORD_FINAL_HEIGHTS {
+        assert_matches!(
+            serve_code(&mut server, &requester, &chunk, CODE),
+            Ok(ServeOutcome::Refused(Refusal::OverCap { .. }))
+        );
+        assert!(tip.header().height() < blocks[0].header().height() + 10, "never final");
+        tip = produce_spice_block_certifying_nothing(&mut chain, &tip);
+    }
+    let lowest_uncertified = certification::lowest_uncertified_height(&chain.chain_store).unwrap();
+    assert!(lowest_uncertified <= blocks[0].header().height(), "the chunk is uncertified");
+
+    assert_matches!(
+        serve_code(&mut server, &requester, &chunk, CODE),
+        Ok(ServeOutcome::ServedCode { .. })
+    );
+    assert_eq!(server.served_code().copies(&code_hash(CODE), &validator), Some(1));
+}
+
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
 fn a_requester_claiming_the_same_code_at_several_heights_is_served_at_most_twice_its_size() {
@@ -140,12 +188,14 @@ fn a_code_record_is_kept_until_certification_passes_the_highest_claimed_chunk() 
     let mut server = test_server(&chain);
     let validator = designated_for_all(&chain, &[&first, &second]);
     let requester = Requester::Verified(validator.clone());
+    let first_final_height = final_height(&chain);
     for chunk in [&first, &second] {
         let served = serve_code(&mut server, &requester, chunk, CODE);
         assert_matches!(served, Ok(ServeOutcome::ServedCode { .. }));
     }
 
     let tip = certify_past(&mut chain, &later, blocks[0].header().height());
+    assert_within_the_final_height_window(&chain, first_final_height);
     assert!(witness::lowest_needed_height(&chain.chain_store).unwrap() <= later.header().height());
     let third = chunk_of(&tip);
     store_code(&chain, &third, &[CODE], &[CODE]);
@@ -169,6 +219,7 @@ fn a_refused_code_request_does_not_extend_its_requesters_record() {
     let mut server = test_server(&chain);
     let validator = designated_for_all(&chain, &[&first, &second]);
     let requester = Requester::Verified(validator.clone());
+    let first_final_height = final_height(&chain);
     for _ in 0..2 {
         let served = serve_code(&mut server, &requester, &first, CODE);
         assert_matches!(served, Ok(ServeOutcome::ServedCode { .. }));
@@ -179,6 +230,7 @@ fn a_refused_code_request_does_not_extend_its_requesters_record() {
     );
 
     let tip = certify_past(&mut chain, &later, blocks[0].header().height());
+    assert_within_the_final_height_window(&chain, first_final_height);
     assert!(witness::lowest_needed_height(&chain.chain_store).unwrap() <= later.header().height());
     let third = chunk_of(&tip);
     store_code(&chain, &third, &[CODE], &[CODE]);
@@ -199,12 +251,14 @@ fn an_honest_refetch_after_certification_passes_the_highest_claimed_chunk_is_ser
     let mut server = test_server(&chain);
     let validator = designated_for_all(&chain, &[&first]);
     let requester = Requester::Verified(validator.clone());
+    let first_final_height = final_height(&chain);
     for _ in 0..2 {
         let served = serve_code(&mut server, &requester, &first, CODE);
         assert_matches!(served, Ok(ServeOutcome::ServedCode { .. }));
     }
 
     let tip = certify_past(&mut chain, &blocks[0], blocks[0].header().height());
+    assert_within_the_final_height_window(&chain, first_final_height);
     let later = chunk_of(&tip);
     store_code(&chain, &later, &[CODE], &[CODE]);
     assert!(designated(&chain, &later).contains(&validator));
