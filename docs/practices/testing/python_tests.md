@@ -234,10 +234,6 @@ if want_async:
     finished = 'result' in resp and 'receipts_outcome' in resp['result'] and len(resp['result']['receipts_outcome']) > 0
 ```
 
-See
-[catchup_flat_storage_deletions.py](https://github.com/near/nearcore/blob/master/pytest/tests/sanity/catchup_flat_storage_deletions.py)
-for an example of signing and submitting a transaction.
-
 ## Adversarial behavior
 
 Some tests need certain nodes in the cluster to exercise behavior that is
