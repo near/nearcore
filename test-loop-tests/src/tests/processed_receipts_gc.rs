@@ -16,6 +16,8 @@ use near_primitives::receipt::{
     VersionedReceiptEnum,
 };
 use near_primitives::shard_layout::ShardLayout;
+use near_primitives::test_utils::create_user_test_signer;
+use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, ShardId};
 use near_primitives::utils::get_block_shard_id;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
@@ -729,4 +731,66 @@ fn test_incoming_receipt_body_gc_on_receiver_only_node() {
         assert!(observer_store.get(DBCol::Receipts, receipt_id.as_ref()).is_none());
     }
     env.runner_for_account(&observer).validate_store();
+}
+
+#[test]
+fn test_delayed_incoming_receipt_body_saved_before_it_executes() {
+    init_test_logger();
+
+    // Setup: two shards, with the sender and a contract on different ones. Each call below burns
+    // more than half a chunk's gas, so the contract's shard runs two of them per chunk.
+    let sender = create_account_id("account0");
+    let contract = create_account_id("account9");
+    let shard_layout = ShardLayout::multi_shard_custom(vec![create_account_id("account5")], 1);
+    assert_ne!(
+        shard_layout.account_id_to_shard_id(&sender),
+        shard_layout.account_id_to_shard_id(&contract)
+    );
+    let gas_limit = Gas::from_teragas(300);
+    let mut env = TestLoopBuilder::new()
+        .shard_layout(shard_layout)
+        .epoch_length(EPOCH_LENGTH)
+        .gas_limit(gas_limit)
+        .add_user_account(&sender, Balance::from_near(10))
+        .add_user_account(&contract, Balance::from_near(10))
+        .build();
+    let deploy_tx = env.validator().tx_deploy_test_contract(&contract);
+    env.validator_runner().run_tx(deploy_tx, Duration::seconds(10));
+
+    // Apply: send three calls in one chunk, so the third incoming receipt is delayed.
+    let gas_to_burn = Gas::from_gas(gas_limit.as_gas() / 2 + 1);
+    let nonce = env.validator().get_next_nonce(&sender);
+    let block_hash = env.validator().head().last_block_hash;
+    let tx_hashes: Vec<CryptoHash> = (0..3)
+        .map(|i| {
+            let tx = SignedTransaction::call(
+                nonce + i,
+                sender.clone(),
+                contract.clone(),
+                &create_user_test_signer(&sender),
+                Balance::ZERO,
+                "burn_gas_raw".to_owned(),
+                gas_to_burn.as_gas().to_le_bytes().to_vec(),
+                gas_limit,
+                block_hash,
+            );
+            env.validator().submit_tx(tx)
+        })
+        .collect();
+    for tx_hash in &tx_hashes {
+        env.validator_runner().run_until_outcome_available(*tx_hash, Duration::seconds(10));
+    }
+    let receipt_ids: Vec<CryptoHash> =
+        tx_hashes.iter().map(|tx_hash| env.validator().tx_receipt_id(*tx_hash)).collect();
+    env.validator_runner().run_until_outcome_available(receipt_ids[0], Duration::seconds(10));
+
+    // Check: the third receipt has not executed yet, but its body is already saved, as when a
+    // partial chunk carries it.
+    let validator = env.validator();
+    assert!(validator.get_execution_outcome(&receipt_ids[2]).is_err());
+    assert!(validator.store().get(DBCol::Receipts, receipt_ids[2].as_ref()).is_some());
+
+    // Check: once it executes, the receipt refcounts still match what the store references.
+    env.validator_runner().run_until_outcome_available(receipt_ids[2], Duration::seconds(10));
+    env.validator_runner().validate_store();
 }

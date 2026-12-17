@@ -3012,6 +3012,16 @@ impl Runtime {
                 ValidateReceiptMode::ExistingReceipt,
             )
             .map_err(RuntimeError::ReceiptValidationError)?;
+            // Spice chunks carry no receipts, so no partial chunk stores the body. Record every
+            // incoming receipt, whether it is processed, delayed or postponed, as a partial chunk
+            // stores it without spice.
+            if ProtocolFeature::Spice.enabled(processing_state.apply_state.current_protocol_version)
+            {
+                processing_state.processed_receipts.push(ProcessedReceipt {
+                    receipt: receipt.clone(),
+                    source: ReceiptSource::Incoming,
+                });
+            }
             if processing_state.total.compute >= compute_limit
                 || processing_state.state_update.trie.check_proof_size_limit_exceed()
                 || processing_state.state_update.contract_compilation_limit_reached()
@@ -3036,31 +3046,20 @@ impl Runtime {
                     }
                 }
 
-                match self.process_receipt_and_instant_receipts(
-                    receipt,
-                    &mut processing_state,
-                    receipt_sink,
-                    validator_proposals,
-                )? {
-                    ProcessingResult::Processed(()) => {
-                        // Spice chunks carry no receipts, so no partial chunk stores the body.
-                        // A receipt delayed here is recorded as `Delayed` once processed.
-                        if ProtocolFeature::Spice
-                            .enabled(processing_state.apply_state.current_protocol_version)
-                        {
-                            processing_state.processed_receipts.push(ProcessedReceipt {
-                                receipt: receipt.clone(),
-                                source: ReceiptSource::Incoming,
-                            });
-                        }
-                    }
-                    ProcessingResult::Deferred => {
-                        processing_state.delayed_receipts.push(
-                            &mut processing_state.state_update,
-                            receipt,
-                            &processing_state.apply_state,
-                        )?;
-                    }
+                if matches!(
+                    self.process_receipt_and_instant_receipts(
+                        receipt,
+                        &mut processing_state,
+                        receipt_sink,
+                        validator_proposals,
+                    )?,
+                    ProcessingResult::Deferred
+                ) {
+                    processing_state.delayed_receipts.push(
+                        &mut processing_state.state_update,
+                        receipt,
+                        &processing_state.apply_state,
+                    )?;
                 }
             }
         }

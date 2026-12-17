@@ -1606,8 +1606,9 @@ pub enum ReceiptSource {
     /// receipts, PromiseResume, cross-shard receipts on a source-only node,
     /// GlobalContractDistribution receipts).
     ReceiptToTxGc = 3,
-    /// A receipt from the chunk's incoming receipts. Recorded only under spice, where chunks carry
-    /// no receipts; otherwise the partial chunk that carries it stores its body.
+    /// A receipt from the chunk's incoming receipts, whether the chunk processed, delayed or
+    /// postponed it. Recorded only under spice, where chunks carry no receipts; otherwise the
+    /// partial chunk that carries it stores its body.
     Incoming = 4,
 }
 
