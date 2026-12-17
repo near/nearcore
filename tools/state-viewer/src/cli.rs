@@ -1,11 +1,10 @@
 use crate::commands::*;
 use crate::congestion_control::CongestionControlCmd;
 use crate::contract_accounts::ContractAccountFilter;
+use crate::latest_witnesses::StateWitnessCmd;
 use crate::replay_headers::replay_headers;
 use crate::rocksdb_stats::get_rocksdb_stats;
 use crate::trie_iteration_benchmark::TrieIterationBenchmarkCmd;
-
-use crate::latest_witnesses::StateWitnessCmd;
 use near_chain::types::RuntimeStorageConfig;
 use near_chain_configs::{GenesisChangeConfig, GenesisValidationMode};
 use near_epoch_manager::EpochManager;
@@ -76,7 +75,7 @@ pub enum StateViewerSubCommand {
     /// Writes state to a remote redis server.
     #[clap(alias = "dump_state_redis")]
     DumpStateRedis(DumpStateRedisCmd),
-    /// Generate a file that contains all transactions from a block.
+    /// Generate a file that contains all transactions and ECCs from a block range.
     #[clap(alias = "dump_tx")]
     DumpTx(DumpTxCmd),
     /// Print `EpochInfo` of an epoch given by `--epoch_id` or by `--epoch_height`.
@@ -209,10 +208,8 @@ impl StateViewerSubCommand {
 #[derive(clap::ValueEnum, Debug, Clone, Copy)]
 #[clap(rename_all = "kebab_case")]
 pub enum StorageSource {
+    /// Use the data stored in trie, without flat storage.
     Trie,
-    /// Use the data stored in trie, but without paying extra gas costs.
-    /// This could be used to simulate flat storage when the latter is not present.
-    TrieFree,
     #[value(alias("flat"))]
     FlatStorage,
     /// Implies flat storage and loads the memtries as well.
@@ -225,12 +222,11 @@ pub enum StorageSource {
 impl StorageSource {
     pub fn create_runtime_storage(&self, state_root: StateRoot) -> RuntimeStorageConfig {
         match self {
-            StorageSource::Trie => RuntimeStorageConfig::new(state_root, false),
-            StorageSource::TrieFree => RuntimeStorageConfig::new_with_db_trie_only(state_root),
-            StorageSource::FlatStorage => RuntimeStorageConfig::new(state_root, true),
+            StorageSource::Trie => RuntimeStorageConfig::new_with_db_trie_only(state_root),
+            StorageSource::FlatStorage => RuntimeStorageConfig::new(state_root),
             // This is the same as FlatStorage handling. That's because memtrie initialization
             // happens as part of `ShardTries::load_memtrie` function call.
-            StorageSource::Memtrie => RuntimeStorageConfig::new(state_root, true),
+            StorageSource::Memtrie => RuntimeStorageConfig::new(state_root),
             StorageSource::Recorded => {
                 panic!(
                     "For recorded storage the RuntimeStorageConfig has to be created from storage proof"
@@ -329,6 +325,7 @@ pub struct ApplyRangeCmd {
     verbose_output: bool,
     #[clap(long, value_parser)]
     csv_file: Option<PathBuf>,
+    /// Skip chunks with no transaction that calls or deploys a contract. An ECC counts as one.
     #[clap(long)]
     only_contracts: bool,
     #[clap(long, default_value = "trie")]
@@ -385,6 +382,8 @@ impl ApplyReceiptCmd {
 
 #[derive(clap::Parser)]
 pub struct ApplyTxCmd {
+    /// Hash of the transaction. For an ECC included in a block, the id of its outcome instead,
+    /// which depends on the block.
     #[clap(long)]
     hash: String,
     #[clap(long, default_value = "trie")]
@@ -610,8 +609,8 @@ pub struct DumpTxCmd {
     /// Specify the end block by height to stop dumping transactions at, inclusive.
     #[clap(long)]
     end_height: BlockHeight,
-    /// List of account IDs to dump.
-    /// If not set, all account IDs will be dumped.
+    /// List of receiver account IDs to dump. The receiver of an ECC is its contract.
+    /// If not set, all transactions will be dumped.
     #[clap(long)]
     account_ids: Option<Vec<AccountId>>,
     /// Optionally, can specify the path of the output.
@@ -937,6 +936,7 @@ pub enum RecordType {
     DelayedReceiptOrIndices = col::DELAYED_RECEIPT_OR_INDICES,
     ContractData = col::CONTRACT_DATA,
     PromiseYieldReceipt = col::PROMISE_YIELD_RECEIPT,
+    PromiseYieldStatus = col::PROMISE_YIELD_STATUS,
 }
 
 impl clap::ValueEnum for RecordType {
@@ -952,6 +952,7 @@ impl clap::ValueEnum for RecordType {
             Self::DelayedReceiptOrIndices,
             Self::ContractData,
             Self::PromiseYieldReceipt,
+            Self::PromiseYieldStatus,
         ]
     }
 
@@ -972,6 +973,9 @@ impl clap::ValueEnum for RecordType {
             Self::ContractData => Some(clap::builder::PossibleValue::new("contract-data")),
             Self::PromiseYieldReceipt => {
                 Some(clap::builder::PossibleValue::new("promise-yield-receipt"))
+            }
+            Self::PromiseYieldStatus => {
+                Some(clap::builder::PossibleValue::new("promise-yield-status"))
             }
         }
     }
@@ -1036,8 +1040,7 @@ impl ViewTrieCmd {
                     record_type,
                     self.from,
                     self.to,
-                )
-                .unwrap();
+                );
             }
             ViewTrieFormat::Pretty => {
                 view_trie_leaves(
@@ -1050,8 +1053,7 @@ impl ViewTrieCmd {
                     record_type,
                     self.from,
                     self.to,
-                )
-                .unwrap();
+                );
             }
         }
     }

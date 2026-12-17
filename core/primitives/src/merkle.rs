@@ -1,6 +1,6 @@
 use crate::hash::CryptoHash;
 use crate::types::MerkleHash;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_schema_checker_lib::ProtocolSchema;
 
 #[derive(
@@ -10,6 +10,7 @@ use near_schema_checker_lib::ProtocolSchema;
     Eq,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     ProtocolSchema,
@@ -29,6 +30,7 @@ pub type MerklePath = Vec<MerklePathItem>;
     Eq,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     ProtocolSchema,
@@ -58,7 +60,7 @@ pub fn merklize<T: BorshSerialize>(arr: &[T]) -> (MerkleHash, Vec<MerklePath>) {
     let mut arr_len = arr.len();
     let mut paths: Vec<MerklePath> = (0..arr_len)
         .map(|i| {
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 if i + 1 < arr_len {
                     vec![MerklePathItem {
                         hash: hashes[(i + 1) as usize],
@@ -87,7 +89,7 @@ pub fn merklize<T: BorshSerialize>(arr: &[T]) -> (MerkleHash, Vec<MerklePath>) {
             };
             hashes[i] = hash;
             if len > 1 {
-                if i % 2 == 0 {
+                if i.is_multiple_of(2) {
                     for j in 0..counter {
                         let index = ((i + 1) * counter + j) as usize;
                         if index < arr.len() {
@@ -263,10 +265,9 @@ fn verify_path_matches_index(path: &MerklePath, part_idx: u64, num_merklized_par
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
-
-    use super::*;
 
     fn test_with_len(n: u32, rng: &mut StdRng) {
         let mut arr: Vec<u32> = vec![];

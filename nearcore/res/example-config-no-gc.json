@@ -50,10 +50,6 @@
             "nanos": 0
         },
         "blacklist": [],
-        "ttl_account_id_router": {
-            "secs": 3600,
-            "nanos": 0
-        },
         "peer_stats_period": {
             "secs": 5,
             "nanos": 0
@@ -78,7 +74,6 @@
             "nanos": 0
         },
         "produce_empty_blocks": true,
-        "block_fetch_horizon": 50,
         "block_header_fetch_horizon": 50,
         "catchup_step_period": {
             "secs": 0,

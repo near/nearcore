@@ -1,5 +1,6 @@
 use super::*;
 use crate::blacklist::Blacklist;
+use anyhow::anyhow;
 use near_async::time;
 use near_crypto::{KeyType, SecretKey};
 use std::collections::HashSet;
@@ -51,8 +52,40 @@ fn ban_store() {
         PeerStore::new(&clock.clock(), make_config(&boot_nodes, Blacklist::default(), false))
             .unwrap();
     assert_eq!(peer_store.healthy_peers(3).len(), 2);
-    peer_store.peer_ban(&clock.clock(), &peer_info_to_ban.id, ReasonForBan::Abusive).unwrap();
+    peer_store.peer_ban(&clock.clock(), &peer_info_to_ban.id, ReasonForBan::Abusive);
     assert_eq!(peer_store.healthy_peers(3).len(), 1);
+}
+
+#[test]
+fn ban_unknown_peer() {
+    let clock = time::FakeClock::default();
+    let peer_store =
+        PeerStore::new(&clock.clock(), make_config(&[], Blacklist::default(), false)).unwrap();
+    let peer_id = gen_peer_info(0).id;
+    peer_store.peer_ban(&clock.clock(), &peer_id, ReasonForBan::Abusive);
+    assert!(peer_store.is_banned(&peer_id));
+}
+
+#[test]
+fn ban_survives_connection_updates() {
+    let clock = time::FakeClock::default();
+    let peer_info = gen_peer_info(0);
+    let peer_store =
+        PeerStore::new(&clock.clock(), make_config(&[], Blacklist::default(), false)).unwrap();
+    peer_store.peer_ban(&clock.clock(), &peer_info.id, ReasonForBan::Abusive);
+
+    // A connection to the peer finishes registering after the ban, then closes.
+    peer_store.peer_connected(&clock.clock(), &peer_info);
+    assert!(peer_store.is_banned(&peer_info.id));
+    peer_store.peer_disconnected(&clock.clock(), &peer_info.id).unwrap();
+    assert!(peer_store.is_banned(&peer_info.id));
+
+    peer_store.peer_connection_attempt(
+        &clock.clock(),
+        &peer_info.id,
+        Err(anyhow!("connection refused")),
+    );
+    assert!(peer_store.is_banned(&peer_info.id));
 }
 
 #[test]
@@ -136,13 +169,11 @@ fn test_unknown_vs_not_connected() {
     );
 
     // And fail when trying to reconnect to b.
-    peer_store
-        .peer_connection_attempt(
-            &clock.clock(),
-            &peer_info_b.id,
-            Err(anyhow::anyhow!("b failed to connect error")),
-        )
-        .unwrap();
+    peer_store.peer_connection_attempt(
+        &clock.clock(),
+        &peer_info_b.id,
+        Err(anyhow::anyhow!("b failed to connect error")),
+    );
 
     // It should move 'back' into Unknown state.
     assert_eq!(get_in_memory_status(&peer_store), [Some(Connected), Some(Unknown), Some(Unknown)]);

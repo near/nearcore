@@ -1,3 +1,5 @@
+use crate::metrics;
+use crate::stateless_validation::chunk_endorsement::ChunkEndorsementTracker;
 use itertools::Itertools;
 use lru::LruCache;
 use near_async::time::{Instant, Utc};
@@ -13,9 +15,6 @@ use near_primitives::version::ProtocolFeature;
 use near_vm_runner::logic::ProtocolVersion;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-
-use crate::metrics;
-use crate::stateless_validation::chunk_endorsement::ChunkEndorsementTracker;
 
 const CHUNK_HEADERS_FOR_INCLUSION_CACHE_SIZE: usize = 2048;
 const NUM_EPOCH_CHUNK_PRODUCERS_TO_KEEP_IN_BLOCKLIST: usize = 1000;
@@ -145,7 +144,7 @@ impl ChunkInclusionTracker {
         let banned =
             self.banned_chunk_producers.contains(&(*epoch_id, chunk_info.chunk_producer.clone()));
         if banned {
-            tracing::warn!(
+            tracing::debug!(
                 target: "client",
                 chunk_hash = ?chunk_info.chunk_header.chunk_hash(),
                 chunk_producer = ?chunk_info.chunk_producer,
@@ -175,7 +174,7 @@ impl ChunkInclusionTracker {
             let banned = self.is_banned(epoch_id, &chunk_info);
             let is_endorsed = chunk_info.endorsements.is_endorsed;
             if !is_endorsed {
-                tracing::debug!(
+                tracing::trace!(
                     target: "client",
                     chunk_hash = ?chunk_info.chunk_header.chunk_hash(),
                     chunk_producer = ?chunk_info.chunk_producer,
@@ -264,7 +263,7 @@ impl ChunkInclusionTracker {
                 continue;
             }
             let shard_label = shard_id.to_string();
-            let label_values = &[shard_label.as_ref()];
+            let label_values = &[shard_label.as_str()];
             metrics::BLOCK_PRODUCER_ENDORSED_STAKE_RATIO.with_label_values(label_values).observe(
                 stats.endorsed_stake.as_yoctonear() as f64
                     / stats.total_stake.as_yoctonear() as f64,
@@ -287,6 +286,6 @@ impl ChunkInclusionTracker {
 
 fn record_chunk_excluded_metric(reason: ChunkExclusionReason, shard_id: ShardId) {
     metrics::BLOCK_PRODUCER_EXCLUDED_CHUNKS_COUNT
-        .with_label_values(&[&shard_id.to_string(), reason.prometheus_label_value()])
+        .with_label_values(&[shard_id.to_string().as_str(), reason.prometheus_label_value()])
         .inc();
 }

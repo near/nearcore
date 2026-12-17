@@ -11,6 +11,11 @@ use std::collections::HashSet;
 use std::mem::size_of;
 use testlib::runtime_utils::{add_test_contract, alice_account, bob_account};
 
+// AccountCostIncrease adds a refund for the purchase/burn price difference.
+const fn extra_refund_outcomes() -> usize {
+    1
+}
+
 /// Initial balance used in tests.
 const TESTING_INIT_BALANCE: Balance = Balance::from_near(1_000_000_000);
 
@@ -38,7 +43,7 @@ fn setup_runtime_node_with_contract(wasm_binary: &[u8]) -> RuntimeNode {
         Genesis::test(vec![alice_account(), bob_account(), "carol.near".parse().unwrap()], 3);
     add_test_contract(&mut genesis, &alice_account());
     add_test_contract(&mut genesis, &bob_account());
-    let runtime_config_store = RuntimeConfigStore::new(None);
+    let runtime_config_store = RuntimeConfigStore::new();
     let runtime_config = runtime_config_store.get_config(PROTOCOL_VERSION);
     let node = RuntimeNode::new_from_genesis_and_config(
         &alice_account(),
@@ -57,12 +62,12 @@ fn setup_runtime_node_with_contract(wasm_binary: &[u8]) -> RuntimeNode {
         )
         .unwrap();
     assert_eq!(tx_result.status, FinalExecutionStatus::SuccessValue(Vec::new()));
-    assert_eq!(tx_result.receipts_outcome.len(), 1);
+    assert_eq!(tx_result.receipts_outcome.len(), 1 + extra_refund_outcomes());
 
     let tx_result =
         node_user.deploy_contract(test_contract_account(), wasm_binary.to_vec()).unwrap();
     assert_eq!(tx_result.status, FinalExecutionStatus::SuccessValue(Vec::new()));
-    assert_eq!(tx_result.receipts_outcome.len(), 1);
+    assert_eq!(tx_result.receipts_outcome.len(), 1 + extra_refund_outcomes());
 
     node
 }

@@ -97,7 +97,7 @@ fn request_missing_chunk<C>(
     C::Error: fmt::Debug,
 {
     let shard_id = header.shard_id();
-    tracing::debug!(target: "client", %shard_id, chunk_hash=?header.chunk_hash(), "request_missing_chunk");
+    tracing::trace!(target: "client", %shard_id, chunk_hash=?header.chunk_hash(), "request_missing_chunk");
     // TODO(#14005): Use a TokioRuntimeHandle to spawn this future.
     tokio::spawn(async move {
         match client.lookup_chunk(prev_hash, shard_id).await {
@@ -115,7 +115,7 @@ fn request_missing_chunk<C>(
                 });
             }
             Err(err) => {
-                tracing::error!(target: "client", ?err, "failed to find chunk via chunk distribution network");
+                tracing::warn!(target: "client", ?err, "failed to find chunk via chunk distribution network");
                 adapter.send(ShardsManagerRequestFromClient::RequestChunks {
                     chunks_to_request: vec![header],
                     prev_hash,
@@ -160,7 +160,7 @@ fn request_orphan_chunk<C>(
                 );
             }
             Err(err) => {
-                tracing::error!(target: "client", ?err, "failed to find chunk via chunk distribution network");
+                tracing::warn!(target: "client", ?err, "failed to find chunk via chunk distribution network");
                 thread_local_shards_manager_adapter.send(
                     ShardsManagerRequestFromClient::RequestChunksForOrphan {
                         chunks_to_request: vec![header],
@@ -197,7 +197,7 @@ impl ChunkDistributionClient for ChunkDistributionNetwork {
         chunk: &PartialEncodedChunk,
     ) -> Result<Self::Response, Self::Error> {
         let prev_hash = chunk.prev_block();
-        let bytes = borsh::to_vec(chunk)?;
+        let bytes = borsh::to_vec(chunk).unwrap();
         let url = &self.config.uris.set;
         let request = self
             .client
@@ -240,7 +240,7 @@ mod tests {
         let (mock_sender, mut message_receiver) = mpsc::unbounded_channel();
         let mut client = MockClient::default();
         let missing_chunk = mock_shard_chunk(0, 0u64.into());
-        let mut blocks_delay_tracker = BlocksDelayTracker::new(Clock::real());
+        let mut blocks_delay_tracker = BlocksDelayTracker::new(Clock::real(), 0);
         let shards_manager = MockSender::new(mock_sender);
         let shards_manager_adapter = shards_manager.into_sender();
 

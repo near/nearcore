@@ -1,5 +1,6 @@
+use crate::ApplyState;
 use near_crypto::Signer;
-use near_parameters::{ExtCosts, ParameterCost, RuntimeConfig};
+use near_parameters::{ExtCosts, ParameterCost, RuntimeConfig, RuntimeConfigStore};
 use near_primitives::account::AccessKey;
 use near_primitives::action::{Action, AddKeyAction, CreateAccountAction, TransferAction};
 use near_primitives::hash::{CryptoHash, hash};
@@ -8,12 +9,13 @@ use near_primitives::test_utils::account_new;
 use near_primitives::types::{AccountId, Balance, Compute, Gas, MerkleHash, StateChangeCause};
 use near_store::test_utils::TestTriesBuilder;
 use near_store::{ShardUId, get_account, set_account};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use testlib::runtime_utils::bob_account;
 
-use crate::ApplyState;
-
 mod apply;
+mod contract_preparation;
+mod pipelining;
 
 const GAS_PRICE: Balance = Balance::from_yoctonear(5000);
 const MAX_ATTACHED_GAS: Gas = Gas::from_teragas(300);
@@ -73,6 +75,15 @@ fn create_receipt_for_create_account(
     })
 }
 
+/// Makes `config` the runtime config of every protocol version: the current config of
+/// `apply_state` and the only config of its config store, so that receipts created at any
+/// version are also priced with it.
+pub(crate) fn set_config(apply_state: &mut ApplyState, config: Arc<RuntimeConfig>) {
+    let configs = BTreeMap::from([(0, Arc::clone(&config))]);
+    apply_state.config_store = Arc::new(RuntimeConfigStore::new_custom(configs));
+    apply_state.config = config;
+}
+
 /// Sets the given gas and compute costs for sha256 in the runtime config.
 /// Sets the rest of the costs to free. Returns the sha256 cost.
 fn set_sha256_cost(
@@ -84,8 +95,8 @@ fn set_sha256_cost(
     let sha256_cost =
         ParameterCost { gas: Gas::from_gas(gas_cost), compute: Compute::from(compute_cost) };
     let wasm_config = Arc::make_mut(&mut free_config.wasm_config);
-    wasm_config.ext_costs.costs[ExtCosts::sha256_base] = sha256_cost.clone();
-    apply_state.config = Arc::new(free_config);
+    wasm_config.ext_costs.costs[ExtCosts::sha256_base] = sha256_cost;
+    set_config(apply_state, Arc::new(free_config));
     sha256_cost
 }
 
@@ -112,7 +123,7 @@ fn test_get_account_from_trie() {
     let trie_changes = state_update.finalize().unwrap().trie_changes;
     let mut store_update = tries.store_update();
     let new_root = tries.apply_all(&trie_changes, ShardUId::single_shard(), &mut store_update);
-    store_update.commit().unwrap();
+    store_update.commit();
     let new_state_update = tries.new_trie_update(ShardUId::single_shard(), new_root);
     let get_res = get_account(&new_state_update, &account_id).unwrap().unwrap();
     assert_eq!(test_account, get_res);

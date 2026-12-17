@@ -1,23 +1,23 @@
-use std::collections::{HashMap, HashSet};
-use std::ops::Range;
-use std::sync::Arc;
-
+use super::network_rules::{NetworkRequestsMatcher, NetworkRules, RuleHandle};
+use super::state::NodeExecutionData;
+use crate::utils::network::{
+    blocks_at_heights_matcher, chunk_endorsements_matcher, designated_spice_endorsement_matcher,
+    endorsements_from_matcher, spice_data_request_matcher,
+};
 use near_async::messaging::{CanSend, LateBoundSender};
 use near_async::test_loop::data::TestLoopData;
 use near_async::test_loop::sender::TestLoopSender;
 use near_chunks::adapter::ShardsManagerRequestFromClient;
 use near_chunks::shards_manager_actor::ShardsManagerActor;
 use near_epoch_manager::EpochManagerAdapter;
+use near_network::types::NetworkRequests;
 use near_primitives::sharding::{ChunkHash, ShardChunkHeader};
 use near_primitives::types::{AccountId, BlockHeight, ShardId, ShardIndex};
 use near_vm_runner::logic::ProtocolVersion;
 use parking_lot::Mutex;
-
-use crate::utils::network::{
-    block_dropper_by_height, chunk_endorsement_dropper, chunk_endorsement_dropper_by_hash,
-};
-
-use super::state::NodeExecutionData;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
 
 pub enum DropCondition {
     /// Whether test loop should drop all chunks validated by the given account.
@@ -34,8 +34,57 @@ pub enum DropCondition {
     /// self.0[`shard_id`][`height_created` - `epoch_start`] is true, or if
     /// `height_created` - `epoch_start` > self.0[`shard_id`].len()
     ChunksProducedByHeight(HashMap<ShardId, Vec<bool>>),
-    // Drops Block broadcast messages with height in `self.0`
+    /// Drops the broadcast of every block at a height in the set, through a network rule
+    /// on every node. Peers can still fetch a dropped block by hash, as with
+    /// `TestLoopNodeNetwork::drop_messages`.
     BlocksByHeight(HashSet<BlockHeight>),
+    /// Drop every chunk of the given shards produced in any of the listed epoch
+    /// heights. Unlike `ChunksProducedByHeight` (keyed on height-within-epoch),
+    /// this is keyed on the absolute epoch height, so it silences a shard for
+    /// whole specific epochs, including the first block of each such epoch.
+    ChunksForShardsInEpochs { shards: HashSet<ShardId>, epoch_heights: HashSet<u64> },
+    /// Drops every SPICE chunk endorsement whose sender is designated for the endorsed chunk,
+    /// disabling the designated certification path so chunks can certify only via the all-stake
+    /// fallback.
+    DesignatedSpiceEndorsements,
+    /// Drops every request for spice data, so a node can only get data that was pushed to
+    /// it.
+    SpiceDataRequests,
+}
+
+/// A drop condition added to the environment, with the handle over its rule on every account.
+pub struct AddedDropCondition {
+    pub condition: DropCondition,
+    pub handle: RuleHandle,
+    /// The accounts that have the condition's rule. Rules are keyed by account, so a
+    /// restarted node keeps the rule and must not get it again.
+    pub accounts: Mutex<HashSet<AccountId>>,
+}
+
+impl AddedDropCondition {
+    pub fn new(condition: DropCondition) -> Self {
+        Self { condition, handle: RuleHandle::default(), accounts: Default::default() }
+    }
+
+    /// Adds the condition's rule on `node`'s account, unless the account has it already.
+    pub fn register(
+        &self,
+        node: &NodeExecutionData,
+        test_loop_data: &TestLoopData,
+        chunks_storage: Arc<Mutex<TestLoopChunksStorage>>,
+        network_rules: &NetworkRules,
+    ) {
+        if !self.accounts.lock().insert(node.account_id.clone()) {
+            return;
+        }
+        node.register_drop_condition(
+            test_loop_data,
+            chunks_storage,
+            network_rules,
+            &self.condition,
+            &self.handle,
+        );
+    }
 }
 
 /// Stores all chunks ever observed on chain. Determines if a chunk can be
@@ -97,133 +146,79 @@ impl CanSend<ShardsManagerRequestFromClient> for ClientToShardsManagerSender {
 }
 
 impl NodeExecutionData {
+    /// Adds the rule of `drop_condition` on this node's account under `handle`. A restarted node keeps it.
     pub fn register_drop_condition(
         &self,
-        test_loop_data: &mut TestLoopData,
+        test_loop_data: &TestLoopData,
         chunks_storage: Arc<Mutex<TestLoopChunksStorage>>,
+        network_rules: &NetworkRules,
         drop_condition: &DropCondition,
+        handle: &RuleHandle,
     ) {
-        match drop_condition {
+        let client_actor = test_loop_data.get(&self.client_sender.actor_handle());
+        let epoch_manager = client_actor.client.chain.epoch_manager.clone();
+        let matches: Box<dyn Fn(&NetworkRequests) -> bool + Send + Sync> = match drop_condition {
             DropCondition::ChunksValidatedBy(account_id) => {
-                self.register_drop_chunks_validated_by(test_loop_data, chunks_storage, account_id)
+                let inner_epoch_manager = epoch_manager.clone();
+                let account_id = account_id.clone();
+                Box::new(chunk_endorsements_matcher(chunks_storage, epoch_manager, move |chunk| {
+                    is_chunk_validated_by(inner_epoch_manager.as_ref(), chunk, account_id.clone())
+                }))
             }
             DropCondition::EndorsementsFrom(account_id) => {
-                self.register_drop_endorsements_from(test_loop_data, account_id);
+                Box::new(endorsements_from_matcher(account_id.clone()))
             }
             DropCondition::ProtocolUpgradeChunkRange(protocol_version, chunk_ranges) => {
-                self.register_drop_protocol_upgrade_chunks(
-                    test_loop_data,
-                    chunks_storage,
-                    *protocol_version,
-                    chunk_ranges.clone(),
-                );
+                let inner_epoch_manager = epoch_manager.clone();
+                let protocol_version = *protocol_version;
+                let chunk_ranges = chunk_ranges.clone();
+                Box::new(chunk_endorsements_matcher(chunks_storage, epoch_manager, move |chunk| {
+                    should_drop_chunk_for_protocol_upgrade(
+                        inner_epoch_manager.as_ref(),
+                        chunk,
+                        protocol_version,
+                        chunk_ranges.clone(),
+                    )
+                }))
             }
             DropCondition::ChunksProducedByHeight(chunks_produced) => {
-                self.register_drop_chunks_by_height(
-                    test_loop_data,
-                    chunks_storage,
-                    chunks_produced.clone(),
-                );
+                let inner_epoch_manager = epoch_manager.clone();
+                let chunks_produced = chunks_produced.clone();
+                Box::new(chunk_endorsements_matcher(chunks_storage, epoch_manager, move |chunk| {
+                    should_drop_chunk_by_height(
+                        inner_epoch_manager.as_ref(),
+                        chunk,
+                        chunks_produced.clone(),
+                    )
+                }))
             }
             DropCondition::BlocksByHeight(heights) => {
-                self.register_drop_blocks_by_height(test_loop_data, heights);
+                Box::new(blocks_at_heights_matcher(heights.clone()))
             }
-        }
-    }
-
-    fn register_drop_chunks_validated_by(
-        &self,
-        test_loop_data: &mut TestLoopData,
-        chunks_storage: Arc<Mutex<TestLoopChunksStorage>>,
-        account_id: &AccountId,
-    ) {
-        let client_actor = test_loop_data.get(&self.client_sender.actor_handle());
-        let epoch_manager = client_actor.client.chain.epoch_manager.clone();
-
-        let inner_epoch_manager = epoch_manager.clone();
-        let account_id = account_id.clone();
-        let drop_chunks_condition = Box::new(move |chunk: ShardChunkHeader| -> bool {
-            is_chunk_validated_by(inner_epoch_manager.as_ref(), chunk, account_id.clone())
-        });
-
-        let peer_actor = test_loop_data.get_mut(&self.peer_manager_sender.actor_handle());
-        peer_actor.register_override_handler(chunk_endorsement_dropper_by_hash(
-            chunks_storage,
-            epoch_manager,
-            drop_chunks_condition,
-        ));
-    }
-
-    fn register_drop_endorsements_from(
-        &self,
-        test_loop_data: &mut TestLoopData,
-        account_id: &AccountId,
-    ) {
-        let peer_actor = test_loop_data.get_mut(&self.peer_manager_sender.actor_handle());
-        peer_actor.register_override_handler(chunk_endorsement_dropper(account_id.clone()));
-    }
-
-    fn register_drop_protocol_upgrade_chunks(
-        &self,
-        test_loop_data: &mut TestLoopData,
-        chunks_storage: Arc<Mutex<TestLoopChunksStorage>>,
-        protocol_version: ProtocolVersion,
-        chunk_ranges: HashMap<ShardIndex, Range<i64>>,
-    ) {
-        let client_actor = test_loop_data.get(&self.client_sender.actor_handle());
-        let epoch_manager = client_actor.client.chain.epoch_manager.clone();
-
-        let inner_epoch_manager = epoch_manager.clone();
-        let drop_chunks_condition = Box::new(move |chunk: ShardChunkHeader| -> bool {
-            should_drop_chunk_for_protocol_upgrade(
-                inner_epoch_manager.as_ref(),
-                chunk,
-                protocol_version,
-                chunk_ranges.clone(),
-            )
-        });
-
-        let peer_actor = test_loop_data.get_mut(&self.peer_manager_sender.actor_handle());
-        peer_actor.register_override_handler(chunk_endorsement_dropper_by_hash(
-            chunks_storage,
-            epoch_manager,
-            drop_chunks_condition,
-        ));
-    }
-
-    fn register_drop_chunks_by_height(
-        &self,
-        test_loop_data: &mut TestLoopData,
-        chunks_storage: Arc<Mutex<TestLoopChunksStorage>>,
-        chunks_produced: HashMap<ShardId, Vec<bool>>,
-    ) {
-        let client_actor = test_loop_data.get(&self.client_sender.actor_handle());
-        let epoch_manager = client_actor.client.chain.epoch_manager.clone();
-
-        let inner_epoch_manager = epoch_manager.clone();
-        let drop_chunks_condition = Box::new(move |chunk: ShardChunkHeader| -> bool {
-            should_drop_chunk_by_height(
-                inner_epoch_manager.as_ref(),
-                chunk,
-                chunks_produced.clone(),
-            )
-        });
-
-        let peer_actor = test_loop_data.get_mut(&self.peer_manager_sender.actor_handle());
-        peer_actor.register_override_handler(chunk_endorsement_dropper_by_hash(
-            chunks_storage,
-            epoch_manager.clone(),
-            drop_chunks_condition.clone(),
-        ));
-    }
-
-    fn register_drop_blocks_by_height(
-        &self,
-        test_loop_data: &mut TestLoopData,
-        heights: &HashSet<BlockHeight>,
-    ) {
-        let peer_actor = test_loop_data.get_mut(&self.peer_manager_sender.actor_handle());
-        peer_actor.register_override_handler(block_dropper_by_height(heights.clone()));
+            DropCondition::ChunksForShardsInEpochs { shards, epoch_heights } => {
+                let inner_epoch_manager = epoch_manager.clone();
+                let shards = shards.clone();
+                let epoch_heights = epoch_heights.clone();
+                Box::new(chunk_endorsements_matcher(chunks_storage, epoch_manager, move |chunk| {
+                    if !shards.contains(&chunk.shard_id()) {
+                        return false;
+                    }
+                    let epoch_height = inner_epoch_manager
+                        .get_epoch_height_from_prev_block(chunk.prev_block_hash())
+                        .unwrap();
+                    epoch_heights.contains(&epoch_height)
+                }))
+            }
+            DropCondition::DesignatedSpiceEndorsements => {
+                Box::new(designated_spice_endorsement_matcher(epoch_manager))
+            }
+            DropCondition::SpiceDataRequests => Box::new(spice_data_request_matcher()),
+        };
+        network_rules.drop_messages_under(
+            handle,
+            &self.account_id,
+            NetworkRequestsMatcher::new(matches),
+        );
     }
 }
 

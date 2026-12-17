@@ -10,6 +10,7 @@ use near_chunks::metrics::PARTIAL_ENCODED_CHUNK_FORWARD_CACHED_WITHOUT_HEADER;
 use near_client::test_utils::create_chunk;
 use near_client::{ProcessTxResponse, ProduceChunkResult};
 use near_crypto::{InMemorySigner, KeyType, SecretKey, Signer};
+use near_network::recv_permit::RecvMessagePermit;
 use near_network::shards_manager::ShardsManagerRequestFromNetwork;
 use near_network::types::{NetworkRequests, PeerManagerMessageRequest};
 use near_o11y::testonly::init_test_logger;
@@ -38,19 +39,18 @@ fn check_tx_processing(
     let tx_hash = tx.get_hash();
     assert_eq!(env.rpc_handlers[0].process_tx(tx, false, false), ProcessTxResponse::ValidTx);
     let next_height = produce_blocks_from_height(env, blocks_number, height);
-    let final_outcome = env.clients[0].chain.get_final_transaction_result(&tx_hash).unwrap();
+    let final_outcome = env.get_final_transaction_result(&tx_hash).unwrap();
     assert_matches!(final_outcome.status, FinalExecutionStatus::SuccessValue(_));
     next_height
 }
 
 /// Test that duplicate transactions are properly rejected.
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_transaction_hash_collision() {
     let epoch_length = 5;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     genesis.config.epoch_length = epoch_length;
+    genesis.config.transaction_validity_period = epoch_length * 2;
     let mut env = TestEnv::builder(&genesis.config).nightshade_runtimes(&genesis).build();
     let genesis_block = env.clients[0].chain.get_block_by_height(0).unwrap();
 
@@ -120,6 +120,7 @@ fn get_status_of_tx_hash_collision_for_near_implicit_account(
     let epoch_length = 100;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     genesis.config.epoch_length = epoch_length;
+    genesis.config.transaction_validity_period = epoch_length * 2;
     genesis.config.protocol_version = protocol_version;
     let mut env = TestEnv::builder(&genesis.config).nightshade_runtimes(&genesis).build();
     let genesis_block = env.clients[0].chain.get_block_by_height(0).unwrap();
@@ -143,7 +144,7 @@ fn get_status_of_tx_hash_collision_for_near_implicit_account(
 
     // Delete NEAR-implicit account.
     let delete_account_tx = SignedTransaction::delete_account(
-        // Because AccessKeyNonceRange is enabled, correctness of this nonce is guaranteed.
+        // The key was created below `height`, so its nonce is below this one.
         (height - 1) * near_primitives::account::AccessKey::ACCESS_KEY_NONCE_RANGE_MULTIPLIER,
         near_implicit_account_id.clone(),
         near_implicit_account_id.clone(),
@@ -194,8 +195,6 @@ fn get_status_of_tx_hash_collision_for_near_implicit_account(
 
 /// Test that duplicate transactions from NEAR-implicit accounts are properly rejected.
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_transaction_hash_collision_for_near_implicit_account_fail() {
     let secret_key = SecretKey::from_seed(KeyType::ED25519, "test");
     let public_key = secret_key.public_key();
@@ -217,6 +216,7 @@ fn test_chunk_transaction_validity() {
     let epoch_length = 5;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     genesis.config.epoch_length = epoch_length;
+    genesis.config.transaction_validity_period = epoch_length * 2;
     genesis.config.min_gas_price = Balance::ZERO;
     let mut env = TestEnv::builder(&genesis.config).nightshade_runtimes(&genesis).build();
     let genesis_block = env.clients[0].chain.get_block_by_height(0).unwrap();
@@ -258,12 +258,11 @@ fn test_chunk_transaction_validity() {
 }
 
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_transaction_nonce_too_large() {
     let epoch_length = 5;
     let mut genesis = Genesis::test(vec!["test0".parse().unwrap(), "test1".parse().unwrap()], 1);
     genesis.config.epoch_length = epoch_length;
+    genesis.config.transaction_validity_period = epoch_length * 2;
     let env = TestEnv::builder(&genesis.config).nightshade_runtimes(&genesis).build();
     let genesis_block = env.clients[0].chain.get_block_by_height(0).unwrap();
     let signer = InMemorySigner::test_signer(&"test0".parse().unwrap());
@@ -322,10 +321,9 @@ fn test_request_chunks_for_orphan() {
         (0..num_clients).map(|i| format!("test{}", i).parse().unwrap()).collect();
     let mut genesis = Genesis::test(accounts, num_validators);
     genesis.config.epoch_length = epoch_length;
+    genesis.config.transaction_validity_period = epoch_length * 2;
     // make the blockchain to 4 shards
     genesis.config.shard_layout = ShardLayout::multi_shard(4, 3);
-    genesis.config.num_block_producer_seats_per_shard =
-        vec![num_validators, num_validators, num_validators, num_validators];
     let mut env = TestEnv::builder(&genesis.config)
         .clients_count(num_clients)
         .validator_seats(num_validators as usize)
@@ -461,10 +459,9 @@ fn test_processing_chunks_sanity() {
         (0..num_clients).map(|i| format!("test{}", i).parse().unwrap()).collect();
     let mut genesis = Genesis::test(accounts, num_validators);
     genesis.config.epoch_length = epoch_length;
+    genesis.config.transaction_validity_period = epoch_length * 2;
     // make the blockchain to 4 shards
     genesis.config.shard_layout = ShardLayout::multi_shard(4, 3);
-    genesis.config.num_block_producer_seats_per_shard =
-        vec![num_validators, num_validators, num_validators, num_validators];
     let mut env = TestEnv::builder(&genesis.config)
         .clients_count(num_clients)
         .validator_seats(num_validators as usize)
@@ -496,11 +493,8 @@ fn test_processing_chunks_sanity() {
         let mut next_blocks: Vec<_> = (3 * i..3 * i + 3).collect();
         next_blocks.shuffle(&mut rng);
         for ind in next_blocks {
-            let _ = env.clients[1].start_process_block(
-                blocks[ind].clone().into(),
-                Provenance::NONE,
-                None,
-            );
+            let _ =
+                env.clients[1].start_process_block(blocks[ind].clone().into(), Provenance::NONE);
             if rng.gen_bool(0.5) {
                 env.process_shards_manager_responses_and_finish_processing_blocks(1);
             }
@@ -554,13 +548,8 @@ impl ChunkForwardingOptimizationTestData {
         {
             let config = &mut genesis.config;
             config.epoch_length = epoch_length;
+            config.transaction_validity_period = epoch_length * 2;
             config.shard_layout = ShardLayout::multi_shard(4, 3);
-            config.num_block_producer_seats_per_shard = vec![
-                num_block_producers as u64,
-                num_block_producers as u64,
-                num_block_producers as u64,
-                num_block_producers as u64,
-            ];
             config.num_block_producer_seats = num_block_producers as u64;
         }
         let env = TestEnv::builder(&genesis.config)
@@ -639,6 +628,7 @@ impl ChunkForwardingOptimizationTestData {
                 self.env.shards_manager(&account_id).send(
                     ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunk(
                         partial_encoded_chunk.into(),
+                        RecvMessagePermit::none(),
                     ),
                 );
                 None
@@ -661,7 +651,10 @@ impl ChunkForwardingOptimizationTestData {
                 }
                 self.num_part_ords_forwarded += forward.parts.len();
                 self.env.shards_manager(&account_id).send(
-                    ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkForward(forward),
+                    ShardsManagerRequestFromNetwork::ProcessPartialEncodedChunkForward(
+                        forward,
+                        RecvMessagePermit::none(),
+                    ),
                 );
                 None
             }
@@ -723,7 +716,6 @@ fn test_chunk_forwarding_optimization() {
             let _ = test.env.clients[i].start_process_block(
                 block.clone().into(),
                 if i == 0 { Provenance::PRODUCED } else { Provenance::NONE },
-                None,
             );
             let mut accepted_blocks =
                 test.env.clients[i].finish_block_in_processing(block.header().hash());
@@ -774,10 +766,9 @@ fn test_processing_blocks_async() {
         (0..num_clients).map(|i| format!("test{}", i).parse().unwrap()).collect();
     let mut genesis = Genesis::test(accounts, num_validators);
     genesis.config.epoch_length = epoch_length;
+    genesis.config.transaction_validity_period = epoch_length * 2;
     // make the blockchain to 4 shards
     genesis.config.shard_layout = ShardLayout::multi_shard(4, 3);
-    genesis.config.num_block_producer_seats_per_shard =
-        vec![num_validators, num_validators, num_validators, num_validators];
     let mut env = TestEnv::builder(&genesis.config)
         .clients_count(num_clients)
         .validator_seats(num_validators as usize)
@@ -796,8 +787,7 @@ fn test_processing_blocks_async() {
     let mut rng = thread_rng();
     blocks.shuffle(&mut rng);
     for ind in 0..blocks.len() {
-        let _ =
-            env.clients[1].start_process_block(blocks[ind].clone().into(), Provenance::NONE, None);
+        let _ = env.clients[1].start_process_block(blocks[ind].clone().into(), Provenance::NONE);
     }
 
     env.process_shards_manager_responses_and_finish_processing_blocks(1);

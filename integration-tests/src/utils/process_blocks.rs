@@ -5,14 +5,14 @@ use near_chain_configs::Genesis;
 use near_client::ProcessTxResponse;
 use near_crypto::InMemorySigner;
 use near_o11y::testonly::init_test_logger;
-use near_primitives::action::{Action, DeployContractAction, FunctionCallAction};
+use near_primitives::action::{Action, DeployContractAction};
 use near_primitives::hash::CryptoHash;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{AccountId, Balance, BlockHeight, Gas};
 use near_primitives::version::PROTOCOL_VERSION;
+use near_runtime::config::Rational32;
 use near_vm_runner::logic::ProtocolVersion;
-use node_runtime::config::Rational32;
 use std::sync::Arc;
 
 pub fn set_block_protocol_version(
@@ -98,7 +98,6 @@ pub fn deploy_test_contract_with_protocol_version(
         &signer,
         vec![Action::DeployContract(DeployContractAction { code: wasm_code.to_vec() })],
         *block.hash(),
-        0,
     );
     assert_eq!(env.rpc_handlers[0].process_tx(tx, false, false), ProcessTxResponse::ValidTx);
     produce_blocks_from_height_with_protocol_version(env, epoch_length, height, protocol_version)
@@ -150,7 +149,6 @@ pub fn prepare_env_with_congestion(
             code: near_test_contracts::backwards_compatible_rs_contract().to_vec(),
         })],
         *genesis_block.hash(),
-        0,
     );
     assert_eq!(env.rpc_handlers[0].process_tx(tx, false, false), ProcessTxResponse::ValidTx);
     for i in 1..3 {
@@ -178,14 +176,12 @@ pub fn prepare_env_with_congestion(
             "test0".parse().unwrap(),
             "test0".parse().unwrap(),
             &signer,
-            vec![Action::FunctionCall(Box::new(FunctionCallAction {
-                method_name: "call_promise".to_string(),
-                args: serde_json::to_vec(&data).unwrap(),
-                gas: Gas::from_gas(gas_1),
-                deposit: Balance::ZERO,
-            }))],
+            vec![Action::function_call(
+                "call_promise",
+                serde_json::to_vec(&data).unwrap(),
+                Gas::from_gas(gas_1),
+            )],
             *genesis_block.hash(),
-            0,
         );
         tx_hashes.push(signed_transaction.get_hash());
         assert_eq!(

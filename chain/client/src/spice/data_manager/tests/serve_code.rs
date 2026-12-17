@@ -1,0 +1,413 @@
+use super::*;
+use crate::spice::data_manager::policy::witness;
+use crate::spice::data_manager::serve::Refusal;
+use crate::spice::tests::store_code;
+use itertools::Itertools as _;
+use near_chain::spice::all_stake_fallback::{
+    SPICE_FALLBACK_CERTIFICATION_DELAY, fallback_only_shard,
+};
+use near_chain::test_utils::produce_spice_block_certifying_parent;
+use near_parameters::RuntimeConfigStore;
+use near_primitives::hash::hash;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
+use near_primitives::stateless_validation::validator_assignment::ChunkValidatorAssignments;
+use near_primitives::types::BlockHeight;
+use near_primitives::version::PROTOCOL_VERSION;
+
+const CODE: &[u8] = b"contract code";
+
+fn code_hash(code: &[u8]) -> CodeHash {
+    CodeHash(hash(code))
+}
+
+/// The chunk of shard 0 in `block`.
+fn chunk_of(block: &Block) -> SpiceChunkId {
+    SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(0) }
+}
+
+/// The item asking for `code` at `chunk`.
+fn code_item(chunk: &SpiceChunkId, code: &[u8]) -> RequestedItem {
+    RequestedItem::ContractCode(ContractCodeId { chunk: chunk.clone(), code_hash: code_hash(code) })
+}
+
+/// What `server`, as the first producer of `chunk`'s shard, sends `requester` for `code` at
+/// `chunk`.
+fn serve_code(
+    server: &mut SpiceDataServer,
+    requester: &Requester,
+    chunk: &SpiceChunkId,
+    code: &[u8],
+) -> Result<ServeOutcome, ServeError> {
+    let me = shard_producer(chunk.shard_id.into(), 0);
+    server.requested_parts(&me, requester, &code_item(chunk, code))
+}
+
+/// The designated validators of `chunk`.
+fn designated(chain: &Chain, chunk: &SpiceChunkId) -> Arc<ChunkValidatorAssignments> {
+    let header = chain.chain_store.get_block_header(&chunk.block_hash).unwrap();
+    chain
+        .epoch_manager
+        .get_chunk_validator_assignments(header.epoch_id(), chunk.shard_id, header.height())
+        .unwrap()
+}
+
+/// A validator designated for every one of `chunks`, other than their shard's first producer.
+fn designated_for_all(chain: &Chain, chunks: &[&SpiceChunkId]) -> AccountId {
+    let candidates = designated(chain, chunks[0]).ordered_chunk_validators();
+    candidates
+        .into_iter()
+        .filter(|account| *account != shard_producer(chunks[0].shard_id.into(), 0))
+        .find(|account| chunks.iter().all(|chunk| designated(chain, chunk).contains(account)))
+        .expect("a validator is designated for every chunk")
+}
+
+/// A validator of `chunk`'s epoch not designated for it.
+fn non_designated(chain: &Chain, chunk: &SpiceChunkId) -> AccountId {
+    let designated = designated(chain, chunk);
+    let header = chain.chain_store.get_block_header(&chunk.block_hash).unwrap();
+    let epoch_info = chain.epoch_manager.get_epoch_info(header.epoch_id()).unwrap();
+    epoch_info
+        .validators_iter()
+        .map(|validator| validator.take_account_id())
+        .find(|validator| !designated.contains(validator))
+        .expect("every validator is designated for the chunk")
+}
+
+#[spice_only_test]
+fn a_designated_validator_gets_accessed_code_twice_and_then_nothing() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let chunk = chunk_of(&blocks[0]);
+    store_code(&chain, &chunk, &[CODE], &[CODE]);
+    let mut server = test_server(&chain);
+    let validator = designated_for_all(&chain, &[&chunk]);
+    let requester = Requester::Verified(validator.clone());
+
+    for copies in 1..=2 {
+        assert_matches!(
+            serve_code(&mut server, &requester, &chunk, CODE),
+            Ok(ServeOutcome::ServedCode { id, bytes })
+                if id.code_hash == code_hash(CODE) && id.chunk == chunk && &*bytes == CODE
+        );
+        let charged = server.served_code().copies(&code_hash(CODE), &validator);
+        assert_eq!(charged, Some(copies), "the cap is the code twice");
+    }
+    assert_matches!(
+        serve_code(&mut server, &requester, &chunk, CODE),
+        Ok(ServeOutcome::Refused(Refusal::OverCap { requested_bytes })) if requested_bytes == CODE.len() as u64
+    );
+}
+
+/// Produces blocks on `tip` until certification passes `height`, and returns the new tip.
+fn certify_past(chain: &mut Chain, tip: &Arc<Block>, height: BlockHeight) -> Arc<Block> {
+    let mut block = tip.clone();
+    while witness::lowest_needed_height(&chain.chain_store).unwrap() <= height {
+        assert!(block.header().height() < height + 10, "never certified");
+        block = produce_spice_block_certifying_parent(chain, &block);
+    }
+    block
+}
+
+#[spice_only_test]
+fn a_requester_claiming_the_same_code_at_several_heights_is_served_at_most_twice_its_size() {
+    let (chain, blocks) = chain_with_shards_and_blocks(1, 3);
+    let chunks: Vec<_> = blocks.iter().map(|block| chunk_of(block)).collect();
+    for chunk in &chunks {
+        store_code(&chain, chunk, &[CODE], &[CODE]);
+    }
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(designated_for_all(&chain, &chunks.iter().collect_vec()));
+
+    for chunk in &chunks[..2] {
+        let served = serve_code(&mut server, &requester, chunk, CODE);
+        assert_matches!(served, Ok(ServeOutcome::ServedCode { .. }));
+    }
+    let third = serve_code(&mut server, &requester, &chunks[2], CODE);
+
+    assert_matches!(third, Ok(ServeOutcome::Refused(Refusal::OverCap { requested_bytes })) if requested_bytes == CODE.len() as u64);
+}
+
+#[spice_only_test]
+fn a_code_record_is_kept_until_certification_passes_the_highest_claimed_chunk() {
+    let (mut chain, blocks) = chain_with_shards_and_blocks(1, 1);
+    let first = chunk_of(&blocks[0]);
+    store_code(&chain, &first, &[CODE], &[CODE]);
+    let later = produce_spice_block_certifying_parent(&mut chain, &blocks[0]);
+    let second = chunk_of(&later);
+    store_code(&chain, &second, &[CODE], &[CODE]);
+    let mut server = test_server(&chain);
+    let validator = designated_for_all(&chain, &[&first, &second]);
+    let requester = Requester::Verified(validator.clone());
+    for chunk in [&first, &second] {
+        let served = serve_code(&mut server, &requester, chunk, CODE);
+        assert_matches!(served, Ok(ServeOutcome::ServedCode { .. }));
+    }
+
+    let tip = certify_past(&mut chain, &later, blocks[0].header().height());
+    assert!(witness::lowest_needed_height(&chain.chain_store).unwrap() <= later.header().height());
+    let third = chunk_of(&tip);
+    store_code(&chain, &third, &[CODE], &[CODE]);
+    assert!(designated(&chain, &third).contains(&validator));
+
+    assert_matches!(
+        serve_code(&mut server, &requester, &third, CODE),
+        Ok(ServeOutcome::Refused(Refusal::OverCap { .. }))
+    );
+}
+
+#[spice_only_test]
+fn a_refused_code_request_does_not_extend_its_requesters_record() {
+    let (mut chain, blocks) = chain_with_shards_and_blocks(1, 1);
+    let first = chunk_of(&blocks[0]);
+    store_code(&chain, &first, &[CODE], &[CODE]);
+    let later = produce_spice_block_certifying_parent(&mut chain, &blocks[0]);
+    let second = chunk_of(&later);
+    store_code(&chain, &second, &[CODE], &[CODE]);
+    let mut server = test_server(&chain);
+    let validator = designated_for_all(&chain, &[&first, &second]);
+    let requester = Requester::Verified(validator.clone());
+    for _ in 0..2 {
+        let served = serve_code(&mut server, &requester, &first, CODE);
+        assert_matches!(served, Ok(ServeOutcome::ServedCode { .. }));
+    }
+    assert_matches!(
+        serve_code(&mut server, &requester, &second, CODE),
+        Ok(ServeOutcome::Refused(Refusal::OverCap { .. }))
+    );
+
+    let tip = certify_past(&mut chain, &later, blocks[0].header().height());
+    assert!(witness::lowest_needed_height(&chain.chain_store).unwrap() <= later.header().height());
+    let third = chunk_of(&tip);
+    store_code(&chain, &third, &[CODE], &[CODE]);
+    assert!(designated(&chain, &third).contains(&validator));
+
+    assert_matches!(
+        serve_code(&mut server, &requester, &third, CODE),
+        Ok(ServeOutcome::ServedCode { .. })
+    );
+}
+
+#[spice_only_test]
+fn an_honest_refetch_after_certification_passes_the_highest_claimed_chunk_is_served() {
+    let (mut chain, blocks) = chain_with_shards_and_blocks(1, 1);
+    let first = chunk_of(&blocks[0]);
+    store_code(&chain, &first, &[CODE], &[CODE]);
+    let mut server = test_server(&chain);
+    let validator = designated_for_all(&chain, &[&first]);
+    let requester = Requester::Verified(validator.clone());
+    for _ in 0..2 {
+        let served = serve_code(&mut server, &requester, &first, CODE);
+        assert_matches!(served, Ok(ServeOutcome::ServedCode { .. }));
+    }
+
+    let tip = certify_past(&mut chain, &blocks[0], blocks[0].header().height());
+    let later = chunk_of(&tip);
+    store_code(&chain, &later, &[CODE], &[CODE]);
+    assert!(designated(&chain, &later).contains(&validator));
+
+    assert_matches!(
+        serve_code(&mut server, &requester, &later, CODE),
+        Ok(ServeOutcome::ServedCode { .. })
+    );
+    assert_eq!(server.served_code().copies(&code_hash(CODE), &validator), Some(1));
+}
+
+#[spice_only_test]
+fn a_code_request_claiming_a_certified_chunk_is_refused_and_leaves_no_record() {
+    let (mut chain, blocks) = chain_with_shards_and_blocks(1, 1);
+    let chunk = chunk_of(&blocks[0]);
+    store_code(&chain, &chunk, &[CODE], &[CODE]);
+    certify_past(&mut chain, &blocks[0], blocks[0].header().height());
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(designated_for_all(&chain, &[&chunk]));
+
+    let served = serve_code(&mut server, &requester, &chunk, CODE);
+
+    assert_matches!(served, Ok(ServeOutcome::Refused(Refusal::BelowCutoff)));
+    assert_eq!(server.served_code().len(), 0);
+}
+
+#[spice_only_test]
+fn an_unverified_requester_gets_no_code() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let chunk = chunk_of(&blocks[0]);
+    store_code(&chain, &chunk, &[CODE], &[CODE]);
+    let mut server = test_server(&chain);
+    let requester = Requester::Unverified(designated_for_all(&chain, &[&chunk]));
+
+    let served = serve_code(&mut server, &requester, &chunk, CODE);
+
+    assert_matches!(served, Ok(ServeOutcome::Refused(Refusal::Unverified)));
+    assert_eq!(server.served_code().len(), 0);
+}
+
+#[spice_only_test]
+fn an_unverified_code_request_is_refused_before_any_chain_read() {
+    let (chain, _blocks) = chain_with_blocks(1);
+    let unknown = SpiceChunkId { block_hash: hash(b"unknown block"), shard_id: ShardId::new(0) };
+    let mut server = test_server(&chain);
+
+    let served =
+        serve_code(&mut server, &Requester::Unverified(producers()[1].clone()), &unknown, CODE);
+
+    assert_matches!(served, Ok(ServeOutcome::Refused(Refusal::Unverified)));
+}
+
+#[spice_only_test]
+fn code_missing_from_the_claimed_chunks_accesses_is_not_stored_and_charges_nothing() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let chunk = chunk_of(&blocks[0]);
+    let other: &[u8] = b"other code";
+    store_code(&chain, &chunk, &[other], &[CODE, other]);
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(designated_for_all(&chain, &[&chunk]));
+
+    let served = serve_code(&mut server, &requester, &chunk, CODE);
+
+    assert_matches!(served, Ok(ServeOutcome::NotStored));
+    assert_eq!(server.served_code().len(), 0);
+}
+
+#[spice_only_test]
+fn accessed_code_missing_from_the_trie_is_not_stored_and_charges_nothing() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let chunk = chunk_of(&blocks[0]);
+    store_code(&chain, &chunk, &[CODE], &[]);
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(designated_for_all(&chain, &[&chunk]));
+
+    let served = serve_code(&mut server, &requester, &chunk, CODE);
+
+    assert_matches!(served, Ok(ServeOutcome::NotStored));
+    assert_eq!(server.served_code().len(), 0);
+}
+
+#[spice_only_test]
+fn code_of_a_chunk_without_stored_accesses_is_not_stored_and_charges_nothing() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let chunk = chunk_of(&blocks[0]);
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(designated_for_all(&chain, &[&chunk]));
+
+    let served = serve_code(&mut server, &requester, &chunk, CODE);
+
+    assert_matches!(served, Ok(ServeOutcome::NotStored));
+    assert_eq!(server.served_code().len(), 0);
+}
+
+#[spice_only_test]
+fn a_code_request_to_a_node_not_producing_the_claimed_chunk_is_a_fault() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let chunk = chunk_of(&blocks[0]);
+    store_code(&chain, &chunk, &[CODE], &[CODE]);
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(designated_for_all(&chain, &[&chunk]));
+
+    let served =
+        server.requested_parts(&shard_producer(1, 0), &requester, &code_item(&chunk, CODE));
+
+    assert_matches!(served, Err(ServeError::Requester(RequesterFault::NotAProducer)));
+}
+
+/// The number of blocks after which the fallback of the first block's chunks is open at the
+/// head's next height: nothing else is certified, so they are certifiable since their own height,
+/// 1.
+const BLOCKS_OPENING_THE_FALLBACK: usize = SPICE_FALLBACK_CERTIFICATION_DELAY as usize;
+
+#[spice_only_test]
+fn a_validator_not_designated_for_the_chunk_is_refused_until_its_fallback_opens_then_served() {
+    let (mut chain, blocks) = chain_with_fallback_validators(BLOCKS_OPENING_THE_FALLBACK - 1);
+    let chunk = chunk_of(&blocks[0]);
+    store_code(&chain, &chunk, &[CODE], &[CODE]);
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(non_designated(&chain, &chunk));
+    let refused = serve_code(&mut server, &requester, &chunk, CODE);
+    assert_matches!(refused, Ok(ServeOutcome::Refused(Refusal::NotRecipient)));
+    assert_eq!(server.served_code().len(), 0);
+    let tip = blocks.last().unwrap();
+
+    process_block_at(&mut chain, tip, tip.header().height() + 1);
+
+    let served = serve_code(&mut server, &requester, &chunk, CODE);
+    assert_matches!(served, Ok(ServeOutcome::ServedCode { .. }));
+}
+
+/// The first block taking a fallback-only slot in `chain_with_fallback_validators`, with the
+/// chain processed up to it, and the chunk that slot picks.
+fn fallback_only_chunk() -> (Chain, SpiceChunkId) {
+    // Epochs of 100 blocks over 2 shards open a slot every 50 heights.
+    let (chain, blocks) = chain_with_fallback_validators(50);
+    let block = blocks.last().unwrap();
+    let shard_id = fallback_only_shard(chain.epoch_manager.as_ref(), block.header())
+        .unwrap()
+        .expect("the block takes a fallback-only slot");
+    (chain, SpiceChunkId { block_hash: *block.hash(), shard_id })
+}
+
+#[spice_only_test]
+fn a_fallback_only_chunks_code_is_served_to_a_validator_of_its_epoch_not_designated_for_it() {
+    let (chain, chunk) = fallback_only_chunk();
+    store_code(&chain, &chunk, &[CODE], &[CODE]);
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(non_designated(&chain, &chunk));
+
+    let served = serve_code(&mut server, &requester, &chunk, CODE);
+
+    assert_matches!(served, Ok(ServeOutcome::ServedCode { .. }));
+}
+
+#[spice_only_test]
+fn an_account_outside_the_chunks_epoch_is_refused_even_while_its_fallback_is_open() {
+    let (chain, chunk) = fallback_only_chunk();
+    store_code(&chain, &chunk, &[CODE], &[CODE]);
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(account("outsider.near"));
+
+    let served = serve_code(&mut server, &requester, &chunk, CODE);
+
+    assert_matches!(served, Ok(ServeOutcome::Refused(Refusal::NotRecipient)));
+    assert_eq!(server.served_code().len(), 0);
+}
+
+/// A validator pulls the witnesses its pull gate makes pullable at its newest block, as of the
+/// block's parent; a producer whose head is that parent serves the code of those chunks.
+#[spice_only_test]
+fn a_holder_at_the_requesters_parent_serves_every_code_its_pull_gate_made_needed() {
+    let (chain, blocks) = chain_with_fallback_validators(BLOCKS_OPENING_THE_FALLBACK);
+    let parent = blocks.last().unwrap();
+    assert_eq!(chain.head().unwrap().last_block_hash, *parent.hash());
+    let newest = build_block_at(&chain, parent, parent.header().height() + 1);
+    let validator = non_designated(&chain, &chunk_of(&blocks[0]));
+    let pullable = witness::made_pullable_by(
+        &chain.chain_store.store().chain_store(),
+        chain.epoch_manager.as_ref(),
+        &validator,
+        &newest,
+    )
+    .unwrap();
+    let chunks: Vec<SpiceChunkId> = pullable
+        .into_iter()
+        .map(|id| match id {
+            CodedId::Witness(chunk) => chunk,
+            CodedId::ReceiptProof(_) => unreachable!("the pull gate returns witnesses"),
+        })
+        .collect();
+    assert!(chunks.contains(&chunk_of(&blocks[0])), "the fallback opens at the newest block");
+    let mut server = test_server(&chain);
+    let requester = Requester::Verified(validator);
+
+    for chunk in &chunks {
+        let code = format!("code of {chunk:?}").into_bytes();
+        store_code(&chain, chunk, &[&code], &[&code]);
+        let served = serve_code(&mut server, &requester, chunk, &code);
+        assert_matches!(served, Ok(ServeOutcome::ServedCode { .. }), "{chunk:?}");
+    }
+}
+
+#[test]
+fn the_code_length_cap_is_the_runtime_contract_size_limit() {
+    let config = RuntimeConfigStore::new().get_config(PROTOCOL_VERSION).clone();
+    assert_eq!(
+        policy::contract_code::MAX_CONTRACT_SIZE,
+        config.wasm_config.limit_config.max_contract_size
+    );
+}

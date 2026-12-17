@@ -5,7 +5,6 @@ use std::rc::Rc;
 pub type PublicKey = Vec<u8>;
 pub type PromiseIndex = u64;
 pub type ReceiptIndex = u64;
-pub type IteratorIndex = u64;
 pub type ActionIndex = u64;
 
 #[derive(Debug, PartialEq, Clone)]
@@ -41,13 +40,13 @@ pub enum PromiseResult {
     Failed,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum GlobalContractDeployMode {
     CodeHash,
     AccountId,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum GlobalContractIdentifier {
     CodeHash(CryptoHash),
     AccountId(AccountId),

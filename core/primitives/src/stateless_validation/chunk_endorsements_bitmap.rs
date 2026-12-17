@@ -1,5 +1,5 @@
 use bitvec::prelude::*;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_schema_checker_lib::ProtocolSchema;
 
 /// Represents a collection of bitmaps, one per shard, to store whether the endorsements from the chunk validators has been received.
@@ -12,6 +12,7 @@ use near_schema_checker_lib::ProtocolSchema;
 #[derive(
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     Debug,
@@ -47,7 +48,7 @@ impl ChunkEndorsementsBitmap {
     }
 
     /// Returns the endorsements bits as a vector of bytes.
-    /// The struct can be reconstructed by providing the output of this function to `new_from_bits`.
+    /// The struct can be reconstructed by providing the output of this function to `from_bytes`.
     pub fn bytes(&self) -> Vec<Vec<u8>> {
         self.inner.clone()
     }

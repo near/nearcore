@@ -9,6 +9,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::{ShardChunk, ShardChunkHeader};
 use near_primitives::state_sync::ReceiptProofResponse;
+use near_primitives::transaction::TransactionEnvelope;
 use near_primitives::types::{BlockHeight, BlockHeightDelta, ShardId};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::chunk_store::ChunkStoreAdapter;
@@ -51,14 +52,18 @@ pub fn get_block_header_on_chain_by_height(
     chain_store.get_block_header(&hash)
 }
 
-/// For a given transaction, it expires if the block that the chunk points to is more than `validity_period`
-/// ahead of the block that has `base_block_hash`.
+/// For a given transaction, it expires if the block that the chunk points to is more than `transaction_validity_period`
+/// ahead of the block that has `base_block_hash`. A transaction without a `base_block_hash` (an
+/// ECC) never expires.
 pub fn check_transaction_validity_period(
     chain_store: &ChainStoreAdapter,
     prev_block_header: &BlockHeader,
-    base_block_hash: &CryptoHash,
+    base_block_hash: Option<&CryptoHash>,
     transaction_validity_period: BlockHeightDelta,
 ) -> Result<(), InvalidTxError> {
+    let Some(base_block_hash) = base_block_hash else {
+        return Ok(());
+    };
     let base_header =
         chain_store.get_block_header(base_block_hash).map_err(|_| InvalidTxError::Expired)?;
 
@@ -72,6 +77,28 @@ pub fn check_transaction_validity_period(
 
     // Then check if there is a path between the blocks (`base` is an ancestor of `prev`)
     validity_period_validate_is_ancestor(&base_header, prev_block_header, chain_store)
+}
+
+/// Computes, for each of `transactions`, whether it is still within its validity period
+/// relative to `prev_block_header`. Transactions without `block_hash` (ECC) count as valid.
+pub fn compute_transaction_validity(
+    chain_store: &ChainStoreAdapter,
+    transaction_validity_period: BlockHeightDelta,
+    prev_block_header: &BlockHeader,
+    transactions: &[TransactionEnvelope],
+) -> Vec<bool> {
+    transactions
+        .iter()
+        .map(|tx| {
+            check_transaction_validity_period(
+                chain_store,
+                prev_block_header,
+                tx.block_hash(),
+                transaction_validity_period,
+            )
+            .is_ok()
+        })
+        .collect()
 }
 
 /// Transaction validity period check used in early prepare transactions. It's different from the
@@ -160,6 +187,12 @@ fn validity_period_validate_is_ancestor(
 /// `receipts_filter`.
 /// This is needed because for every empty chunk for the blocks in between,
 /// receipts from other shards from these blocks still must be propagated.
+#[tracing::instrument(
+    level = "trace",
+    target = "chain",
+    skip_all,
+    fields(?target_shard_id, ?block_hash, last_chunk_height_included = last_chunk_height_included),
+)]
 pub fn get_incoming_receipts_for_shard(
     chain_store: &ChainStoreAdapter,
     epoch_manager: &dyn EpochManagerAdapter,
@@ -169,9 +202,6 @@ pub fn get_incoming_receipts_for_shard(
     last_chunk_height_included: BlockHeight,
     receipts_filter: ReceiptFilter,
 ) -> Result<Vec<ReceiptProofResponse>, Error> {
-    let _span =
-            tracing::debug_span!(target: "chain", "get_incoming_receipts_for_shard", ?target_shard_id, ?block_hash, last_chunk_height_included).entered();
-
     let mut ret = vec![];
 
     let mut current_shard_id = target_shard_id;
@@ -194,7 +224,7 @@ pub fn get_incoming_receipts_for_shard(
 
         if prev_shard_layout != current_shard_layout {
             let parent_shard_id = current_shard_layout.get_parent_shard_id(current_shard_id)?;
-            tracing::info!(
+            tracing::debug!(
                 target: "chain",
                 version = current_shard_layout.version(),
                 prev_version = prev_shard_layout.version(),
@@ -210,14 +240,14 @@ pub fn get_incoming_receipts_for_shard(
             chain_store.get_incoming_receipts(&current_block_hash, current_shard_id);
         let receipts_proofs = match maybe_receipts_proofs {
             Ok(receipts_proofs) => {
-                tracing::debug!(
+                tracing::trace!(
                     target: "chain",
                     "found receipts from block with missing chunks",
                 );
                 receipts_proofs
             }
             Err(err) => {
-                tracing::debug!(
+                tracing::trace!(
                     target: "chain",
                     ?err,
                     "could not find receipts from block with missing chunks"
@@ -255,10 +285,8 @@ fn find_common_header(
 ) -> Option<Arc<BlockHeader>> {
     for hash in hashes {
         if let Ok(header) = chain_store.get_block_header(hash) {
-            if let Ok(header_at_height) = chain_store.get_block_header_by_height(header.height()) {
-                if header.hash() == header_at_height.hash() {
-                    return Some(header);
-                }
+            if chain_store.is_on_current_chain(&header).unwrap_or(false) {
+                return Some(header);
             }
         }
     }

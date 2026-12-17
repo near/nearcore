@@ -7,13 +7,14 @@ pub mod messaging;
 pub mod multithread;
 pub mod test_loop;
 pub mod test_utils;
+pub mod thread_pool;
 pub mod tokio;
 
 use crate::futures::FutureSpawner;
 use crate::messaging::Actor;
 use crate::multithread::runtime_handle::{MultithreadRuntimeHandle, spawn_multithread_actor};
-use crate::tokio::TokioRuntimeHandle;
 use crate::tokio::runtime_handle::{TokioRuntimeBuilder, spawn_tokio_actor};
+use crate::tokio::{CancellableFutureSpawner, TokioRuntimeHandle};
 pub use near_time as time;
 use parking_lot::Mutex;
 use std::any::type_name;
@@ -55,18 +56,15 @@ pub struct ActorSystem {
 
 impl ActorSystem {
     pub fn new() -> Self {
-        let mut systems = ACTOR_SYSTEMS.lock();
         let (multithread_cancellation_sender, multithread_cancellation_receiver) =
             crossbeam_channel::bounded(0);
-        let ret = Self {
+        Self {
             tokio_cancellation_signal: CancellationToken::new(),
             multithread_cancellation_signal: Arc::new(Mutex::new(Some(
                 multithread_cancellation_sender,
             ))),
             multithread_cancellation_receiver,
-        };
-        systems.push(ret.clone());
-        ret
+        }
     }
 
     pub fn stop(&self) {
@@ -150,6 +148,17 @@ impl ActorSystem {
         );
         handle.future_spawner()
     }
+
+    /// Returns a future spawner for the actor system on an independent multi-threaded Tokio
+    /// runtime.
+    /// Multi-threaded future spawner does not support instrumentation.
+    pub fn new_multi_threaded_future_spawner(&self, description: &str) -> Box<dyn FutureSpawner> {
+        let handle = CancellableFutureSpawner::new(
+            self.tokio_cancellation_signal.clone(),
+            description.to_string(),
+        );
+        handle.future_spawner()
+    }
 }
 
 /// Spawns a future spawner that is NOT owned by any ActorSystem.
@@ -158,21 +167,6 @@ pub fn new_owned_future_spawner(description: &str) -> Box<dyn FutureSpawner> {
     Box::new(OwnedFutureSpawner {
         handle: spawn_tokio_actor(EmptyActor, description.to_string(), CancellationToken::new()),
     })
-}
-
-/// Spawns a multithreaded actor which is NOT owned by any ActorSystem.
-/// Rather, the returned handle, when dropped, will stop the actor and its runtime.
-pub fn new_owned_multithread_actor<A: Actor + Send + 'static>(
-    num_threads: usize,
-    make_actor_fn: impl Fn() -> A + Sync + Send + 'static,
-) -> MultithreadRuntimeHandle<A> {
-    let (cancellation_signal, cancellation_receiver) = crossbeam_channel::bounded::<()>(0);
-    spawn_multithread_actor(
-        num_threads,
-        make_actor_fn,
-        cancellation_receiver,
-        Some(cancellation_signal), // never cancelled
-    )
 }
 
 struct OwnedFutureSpawner {
@@ -188,24 +182,5 @@ impl FutureSpawner for OwnedFutureSpawner {
 impl Drop for OwnedFutureSpawner {
     fn drop(&mut self) {
         self.handle.stop();
-    }
-}
-
-/// Used to determine whether shutdown_all_actors is being used properly. If there are multiple
-/// ActorSystems, shutdown_all_actors shall not be used, but instead the test needs to manage
-/// the shutdown of each ActorSystem individually.
-static ACTOR_SYSTEMS: Mutex<Vec<ActorSystem>> = Mutex::new(Vec::new());
-
-/// Shutdown all actors, assuming at most one ActorSystem.
-/// TODO(#14005): Ideally, shutting down actors should not be done by calling a global function.
-pub fn shutdown_all_actors() {
-    {
-        let systems = ACTOR_SYSTEMS.lock();
-        if systems.len() > 1 {
-            panic!("shutdown_all_actors should not be used when there are multiple ActorSystems");
-        }
-        if let Some(system) = systems.first() {
-            system.stop();
-        }
     }
 }

@@ -1,6 +1,6 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-
+use crate::setup::builder::TestLoopBuilder;
+use crate::setup::network_rules::NetworkRequestsMatcher;
+use crate::utils::rotating_validators_runner::RotatingValidatorsRunner;
 use near_async::messaging::Handler as _;
 use near_async::time::Duration;
 use near_chain_configs::test_genesis::TestEpochConfigBuilder;
@@ -15,9 +15,8 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::types::{AccountId, Balance, BlockId, BlockReference, EpochId, NumSeats};
 use parking_lot::RwLock;
-
-use crate::setup::builder::TestLoopBuilder;
-use crate::utils::rotating_validators_runner::RotatingValidatorsRunner;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Configuration for `test4` validator in tests.
 struct Test4Config {
@@ -65,7 +64,7 @@ impl Test {
         let genesis = TestLoopBuilder::new_genesis_builder()
             .epoch_length(epoch_length)
             .validators_spec(runner.genesis_validators_spec(seats, seats, seats))
-            .add_user_accounts_simple(&accounts, stake)
+            .add_user_accounts_simple(&accounts, stake.checked_add(Balance::from_near(1)).unwrap())
             .shard_layout(ShardLayout::multi_shard(4, 3))
             .genesis_height(0)
             .build();
@@ -77,67 +76,57 @@ impl Test {
             .clients(accounts)
             .epoch_config_store(epoch_config_store)
             .config_modifier(move |config, _| {
-                config.min_block_production_delay = self.block_timeout;
-                config.max_block_production_delay = 3 * self.block_timeout;
-                config.max_block_wait_delay = 3 * self.block_timeout;
+                config.min_block_production_delay.update(self.block_timeout);
+                config.max_block_production_delay.update(3 * self.block_timeout);
+                config.max_block_wait_delay.update(3 * self.block_timeout);
                 config.chunk_distribution_network = chunk_distribution_config.clone();
             })
-            .build()
-            .warmup();
+            .build();
 
-        for node_datas in &env.node_datas {
-            let from_whom = node_datas.account_id.clone();
-            let peer_actor_handle = node_datas.peer_manager_sender.actor_handle();
-            let peer_actor = env.test_loop.data.get_mut(&peer_actor_handle);
-            peer_actor.register_override_handler(Box::new(move |request| -> Option<NetworkRequests> {
-                match request {
-                    NetworkRequests::PartialEncodedChunkMessage {
-                        account_id: ref to_whom,
-                        partial_encoded_chunk: _,
-                    } => {
-                        if self.test4_config.drop_messages_from.contains(&from_whom.as_str())
-                            && to_whom == "test4"
-                        {
-                            println!(
-                                "Dropping Partial Encoded Chunk Message from {from_whom} to test4"
-                            );
-                            return None;
-                        }
+        for index in 0..env.node_datas.len() {
+            let from_whom = env.node_datas[index].account_id.clone();
+            env.node_network(index).drop_messages(NetworkRequestsMatcher::new(move |request| match request {
+                NetworkRequests::PartialEncodedChunkMessage { account_id: to_whom, .. } => {
+                    let dropped = self.test4_config.drop_messages_from.contains(&from_whom.as_str())
+                        && to_whom == "test4";
+                    if dropped {
+                        println!("Dropping Partial Encoded Chunk Message from {from_whom} to test4");
                     }
-                    NetworkRequests::PartialEncodedChunkForward { account_id: ref to_whom, .. } => {
-                        if self.drop_all_chunk_forward_msgs {
-                            println!("Dropping Partial Encoded Chunk Forward Message");
-                            return None;
-                        }
-                        if self.test4_config.drop_messages_from.contains(&from_whom.as_str())
-                            && to_whom == "test4"
-                        {
-                            println!(
-                                "Dropping Partial Encoded Chunk Forward Message from {from_whom} to test4"
-                            );
-                            return None;
-                        }
+                    dropped
+                }
+                NetworkRequests::PartialEncodedChunkForward { account_id: to_whom, .. } => {
+                    if self.drop_all_chunk_forward_msgs {
+                        println!("Dropping Partial Encoded Chunk Forward Message");
+                        return true;
                     }
-                    NetworkRequests::PartialEncodedChunkRequest {
-                        target: AccountIdOrPeerTrackingShard { account_id: Some(ref to_whom), .. },
-                        ..
-                    } => {
-                        if self.test4_config.drop_messages_from.contains(&to_whom.as_str())
-                            && from_whom == "test4"
-                        {
-                            tracing::info!(%to_whom, "dropping partial encoded chunk request from test4");
-                            return None;
-                        }
-                        if !self.test4_config.drop_messages_from.is_empty()
-                             && from_whom == "test4"
-                             && to_whom == "test2"
-                        {
-                            tracing::warn!(%from_whom, %to_whom, "observed partial encoded chunk request");
-                        }
+                    let dropped = self.test4_config.drop_messages_from.contains(&from_whom.as_str())
+                        && to_whom == "test4";
+                    if dropped {
+                        println!(
+                            "Dropping Partial Encoded Chunk Forward Message from {from_whom} to test4"
+                        );
                     }
-                    _ => {}
-                };
-                return Some(request);
+                    dropped
+                }
+                NetworkRequests::PartialEncodedChunkRequest {
+                    target: AccountIdOrPeerTrackingShard { account_id: Some(to_whom), .. },
+                    ..
+                } => {
+                    if self.test4_config.drop_messages_from.contains(&to_whom.as_str())
+                        && from_whom == "test4"
+                    {
+                        tracing::info!(%to_whom, "dropping partial encoded chunk request from test4");
+                        return true;
+                    }
+                    if !self.test4_config.drop_messages_from.is_empty()
+                        && from_whom == "test4"
+                        && to_whom == "test2"
+                    {
+                        tracing::warn!(%from_whom, %to_whom, "observed partial encoded chunk request");
+                    }
+                    false
+                }
+                _ => false,
             }));
         }
 
@@ -145,11 +134,9 @@ impl Test {
         // below.
         runner.run_for_an_epoch(&mut env);
 
-        let client_actor_handle = &env.node_datas[0].client_sender.actor_handle();
-        let client = &env.test_loop.data.get(client_actor_handle).client;
         let view_client_actor_handle = &env.node_datas[0].view_client_sender.actor_handle();
 
-        let start_height = client.chain.head().unwrap().height;
+        let start_height = env.node(0).head().height;
         let stop_height = start_height + epoch_length * 3;
 
         let heights = Arc::new(RwLock::new(HashMap::new()));
@@ -267,14 +254,11 @@ impl Test {
         if self.test4_config.assert_missed_chunk && !found_test4_missed_chunk {
             panic!("test4 didn't produce any block");
         };
-
-        env.shutdown_and_drain_remaining_events(Duration::seconds(10));
     }
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunks_produced_and_distributed_all_in_all_shards() {
     Test {
         min_validators: 4,
@@ -285,9 +269,8 @@ fn slow_test_chunks_produced_and_distributed_all_in_all_shards() {
     .run()
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunks_produced_and_distributed_2_vals_per_shard() {
     Test {
         min_validators: 2,
@@ -298,9 +281,8 @@ fn slow_test_chunks_produced_and_distributed_2_vals_per_shard() {
     .run()
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunks_produced_and_distributed_one_val_per_shard() {
     Test {
         min_validators: 1,
@@ -314,9 +296,8 @@ fn slow_test_chunks_produced_and_distributed_one_val_per_shard() {
 // Nothing the chunk distribution config can do should break chunk distribution
 // because we always fallback on the p2p mechanism. This test runs with a config
 // where `enabled: false`.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunks_produced_and_distributed_chunk_distribution_network_disabled() {
     let config = ChunkDistributionNetworkConfig {
         enabled: false,
@@ -334,9 +315,8 @@ fn slow_test_chunks_produced_and_distributed_chunk_distribution_network_disabled
 // Nothing the chunk distribution config can do should break chunk distribution
 // because we always fallback on the p2p mechanism. This test runs with a config
 // where the URIs are not real endpoints.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunks_produced_and_distributed_chunk_distribution_network_wrong_urls() {
     let config = ChunkDistributionNetworkConfig {
         enabled: false,
@@ -358,9 +338,8 @@ fn slow_test_chunks_produced_and_distributed_chunk_distribution_network_wrong_ur
 // because we always fallback on the p2p mechanism. This test runs with a config
 // where the `get` URI points at a random http server (therefore it does not
 // return valid chunks).
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunks_produced_and_distributed_chunk_distribution_network_incorrect_get_return() {
     let config = ChunkDistributionNetworkConfig {
         enabled: false,
@@ -375,9 +354,8 @@ fn slow_test_chunks_produced_and_distributed_chunk_distribution_network_incorrec
     .run_with_chunk_distribution_network(config)
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunks_produced_and_distributed_all_in_all_shards_should_succeed_even_without_forwarding()
  {
     Test {
@@ -389,9 +367,8 @@ fn slow_test_chunks_produced_and_distributed_all_in_all_shards_should_succeed_ev
     .run()
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunks_produced_and_distributed_2_vals_per_shard_should_succeed_even_without_forwarding()
  {
     Test {
@@ -403,9 +380,8 @@ fn slow_test_chunks_produced_and_distributed_2_vals_per_shard_should_succeed_eve
     .run()
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunks_produced_and_distributed_one_val_per_shard_should_succeed_even_without_forwarding()
  {
     Test {
@@ -426,9 +402,8 @@ fn slow_test_chunks_produced_and_distributed_one_val_per_shard_should_succeed_ev
 /// Note that due to #7385 (which sends chunk forwarding messages irrespective of shard assignment),
 /// we disable chunk forwarding messages for the following tests, so we can focus on chunk
 /// requesting behavior.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunks_recovered_from_others() {
     Test {
         min_validators: 2,
@@ -443,9 +418,8 @@ fn slow_test_chunks_recovered_from_others() {
 /// part test4 needs. The only way test4 can recover the part is by reconstructing the whole chunk,
 /// but they won't do it for the first 3 seconds, and 3s block_timeout means that the block producers
 /// only wait for 3000/2 milliseconds until they produce a block with some chunks missing
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunks_recovered_from_full_timeout_too_short() {
     Test {
         min_validators: 1,
@@ -461,9 +435,8 @@ fn slow_test_chunks_recovered_from_full_timeout_too_short() {
 
 /// Same test as above, but the timeout is sufficiently large for test4 now to reconstruct the full
 /// chunk
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunks_recovered_from_full() {
     Test {
         min_validators: 1,

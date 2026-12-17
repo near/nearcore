@@ -101,7 +101,7 @@ impl ValidatorMandates {
             }
         }
 
-        // Not counting partials towards `required_mandates` as the weight of partials and its
+        // Not counting partials towards the mandates per shard as the weight of partials and its
         // distribution across shards may vary widely.
         //
         // Construct vector with capacity as most likely some validators' stake will not be evenly
@@ -281,17 +281,15 @@ impl ShuffledShardIds {
 
 #[cfg(test)]
 mod tests {
-    use near_crypto::PublicKey;
-    use near_primitives_core::types::Balance;
-    use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
-
+    use super::{ChunkValidatorStakeAssignment, ShuffledShardIds, ValidatorMandates};
     use crate::{
         types::ValidatorId, types::validator_stake::ValidatorStake,
         validator_mandates::ValidatorMandatesConfig,
     };
-
-    use super::{ChunkValidatorStakeAssignment, ShuffledShardIds, ValidatorMandates};
+    use near_crypto::PublicKey;
+    use near_primitives_core::types::Balance;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
 
     /// Returns a new, fixed RNG to be used only in tests. Using a fixed RNG facilitates testing as
     /// it makes outcomes based on that RNG deterministic.
@@ -309,7 +307,7 @@ mod tests {
         )
     }
 
-    /// Constructs some `ValidatorStakes` for usage in tests.
+    /// Constructs some validator stakes for usage in tests.
     ///
     /// # Properties of the corresponding `ValidatorMandates`
     ///

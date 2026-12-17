@@ -8,7 +8,7 @@ use near_parameters::config::CongestionControlConfig;
 use near_parameters::{ExtCosts, RuntimeConfigStore};
 use near_primitives::apply::ApplyChunkReason;
 use near_primitives::bandwidth_scheduler::BlockBandwidthRequests;
-use near_primitives::chunk_apply_stats::ChunkApplyStatsV0;
+use near_primitives::chunk_apply_stats::ChunkApplyStatsV1;
 use near_primitives::congestion_info::{BlockCongestionInfo, ExtendedCongestionInfo};
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::Receipt;
@@ -17,6 +17,11 @@ use near_primitives::test_utils::MockEpochInfoProvider;
 use near_primitives::transaction::{ExecutionStatus, SignedTransaction};
 use near_primitives::types::{Balance, Gas, MerkleHash};
 use near_primitives::version::PROTOCOL_VERSION;
+use near_runtime::config::tx_cost;
+use near_runtime::{
+    ApplyState, PendingConstraints, Runtime, SignedValidPeriodTransactions, TxVerdict,
+    get_signer_and_authorization, set_tx_state_changes, verify_and_charge_access_key_tx_ephemeral,
+};
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::flat::{
     BlockInfo, FlatStateChanges, FlatStateDelta, FlatStateDeltaMetadata, FlatStorage,
@@ -26,12 +31,7 @@ use near_store::{ShardTries, ShardUId, StateSnapshotConfig, TrieUpdate};
 use near_store::{TrieCache, TrieCachingStorage, TrieConfig};
 use near_vm_runner::FilesystemContractRuntimeCache;
 use near_vm_runner::logic::LimitConfig;
-use node_runtime::config::tx_cost;
-use node_runtime::{
-    ApplyState, Runtime, SignedValidPeriodTransactions, get_signer_and_access_key,
-    set_tx_state_changes, verify_and_charge_tx_ephemeral,
-};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::iter;
 use std::sync::Arc;
 
@@ -56,9 +56,12 @@ pub(crate) struct CachedCosts {
     pub(crate) apply_block: Option<GasCost>,
     pub(crate) touching_trie_node_write: Option<GasCost>,
     pub(crate) ed25519_verify_base: Option<GasCost>,
+    pub(crate) p256_verify_base: Option<GasCost>,
+    pub(crate) ml_dsa_verify_base: Option<GasCost>,
+    pub(crate) universal_state_init_to_account_id_base: Option<GasCost>,
     pub(crate) function_call_base: Option<GasCost>,
-    #[cfg(feature = "nightly")]
     pub(crate) yield_create_base: Option<GasCost>,
+    pub(crate) yield_create_with_id_base: Option<GasCost>,
     pub(crate) action_deterministic_state_init_base_per_entry_per_byte:
         Option<(GasCost, GasCost, GasCost)>,
 }
@@ -78,7 +81,7 @@ impl<'c> EstimatorContext<'c> {
             self.config.in_memory_db,
         );
         // Ensure decent RocksDB SST file layout.
-        store.compact().expect("compaction failed");
+        store.compact();
 
         assert!(roots.len() <= 1, "Parameter estimation works with one shard only.");
         assert!(!roots.is_empty(), "No state roots found.");
@@ -94,7 +97,7 @@ impl<'c> EstimatorContext<'c> {
                 flat_head: BlockInfo::genesis(CryptoHash::hash_borsh(0usize), 0),
             }),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
         flat_storage_manager.create_flat_storage_for_shard(shard_uid).unwrap();
 
         let flat_storage = flat_storage_manager.get_flat_storage_for_shard(shard_uid).unwrap();
@@ -120,9 +123,15 @@ impl<'c> EstimatorContext<'c> {
                 .context("Failed load memtries for single shard")
                 .unwrap();
         }
-        let cache =
-            FilesystemContractRuntimeCache::new(workdir.path(), None::<&str>, "contract.cache")
-                .expect("create contract cache");
+        // No eviction: estimator measurements must not be perturbed by the
+        // on-disk cache dropping artifacts mid-run.
+        let cache = FilesystemContractRuntimeCache::new(
+            workdir.path(),
+            None::<&str>,
+            "contract.cache",
+            FilesystemContractRuntimeCache::MAX_DISK_CACHE_BYTES,
+        )
+        .expect("create contract cache");
 
         Testbed {
             config: self.config,
@@ -143,7 +152,7 @@ impl<'c> EstimatorContext<'c> {
 
     fn make_apply_state(cache: FilesystemContractRuntimeCache) -> ApplyState {
         let mut runtime_config =
-            RuntimeConfigStore::new(None).get_config(PROTOCOL_VERSION).as_ref().clone();
+            RuntimeConfigStore::new().get_config(PROTOCOL_VERSION).as_ref().clone();
         let wasm_config = Arc::make_mut(&mut runtime_config.wasm_config);
         wasm_config.enable_all_features();
         wasm_config.make_free();
@@ -152,13 +161,20 @@ impl<'c> EstimatorContext<'c> {
             max_total_log_length: u64::MAX,
             max_number_registers: u64::MAX,
             max_gas_burnt: Gas::MAX,
+            max_gas_burnt_external: Gas::MAX,
             max_register_size: u64::MAX,
             max_number_logs: u64::MAX,
 
             max_actions_per_receipt: u64::MAX,
+            max_deploy_actions_per_receipt: u64::MAX,
             max_promises_per_function_call_action: u64::MAX,
             max_number_input_data_dependencies: u64::MAX,
             max_length_storage_key: u64::MAX,
+            // `deterministic_state_init_entry_send` measures a 100_000-entry
+            // payload, which is the point: the per-entry cost is only visible in
+            // bulk. Its transaction goes through `validate_transaction`, which
+            // would otherwise refuse it.
+            max_state_init_entries: u64::MAX,
 
             max_total_prepaid_gas: Gas::MAX,
 
@@ -177,7 +193,6 @@ impl<'c> EstimatorContext<'c> {
             // Put each runtime into a separate shard.
             block_height: 1,
             // Epoch length is long enough to avoid corner cases.
-            prev_block_hash: Default::default(),
             shard_id,
             epoch_id: Default::default(),
             epoch_height: 0,
@@ -185,10 +200,15 @@ impl<'c> EstimatorContext<'c> {
             block_timestamp: 0,
             gas_limit: None,
             random_seed: Default::default(),
+            prev_block: Default::default(),
             current_protocol_version: PROTOCOL_VERSION,
+            config_store: Arc::new(RuntimeConfigStore::with_one_config(runtime_config.clone())),
             config: Arc::new(runtime_config),
+            next_wasm_config: None,
+            vm_generation: Default::default(),
             cache: Some(Box::new(cache)),
             is_new_chunk: true,
+            save_receipt_to_tx: false,
             congestion_info,
             bandwidth_requests: BlockBandwidthRequests::empty(),
             trie_access_tracker_state: Default::default(),
@@ -256,6 +276,39 @@ pub(crate) struct Testbed<'c> {
     transaction_builder: TransactionBuilder,
 }
 
+/// Expected block latency (extra blocks needed to drain all receipts) for the
+/// blocks passed to [`Testbed::measure_blocks`].
+pub(crate) enum BlockLatency {
+    /// Every block drains in the same number of extra blocks.
+    Uniform(usize),
+    /// Setup and measured blocks alternate, as produced by `fn_cost_with_setup`:
+    /// even-indexed blocks run the setup, odd-indexed blocks the measurement.
+    SetupAndMeasured { setup: usize, measured: usize },
+}
+
+impl BlockLatency {
+    fn expected_at(&self, block_index: usize) -> usize {
+        match self {
+            BlockLatency::Uniform(latency) => *latency,
+            BlockLatency::SetupAndMeasured { setup, measured } => {
+                if block_index.is_multiple_of(2) {
+                    *setup
+                } else {
+                    *measured
+                }
+            }
+        }
+    }
+
+    /// Latency of the measured blocks, used to size the per-measurement overhead.
+    pub(crate) fn measured(&self) -> usize {
+        match self {
+            BlockLatency::Uniform(latency) => *latency,
+            BlockLatency::SetupAndMeasured { measured, .. } => *measured,
+        }
+    }
+}
+
 impl Testbed<'_> {
     pub(crate) fn transaction_builder(&mut self) -> &mut TransactionBuilder {
         &mut self.transaction_builder
@@ -272,14 +325,14 @@ impl Testbed<'_> {
     pub(crate) fn measure_blocks(
         &mut self,
         blocks: Vec<Vec<SignedTransaction>>,
-        block_latency: usize,
+        block_latency: BlockLatency,
     ) -> Vec<(GasCost, HashMap<ExtCosts, u64>)> {
         let allow_failures = false;
 
         let mut res = Vec::with_capacity(blocks.len());
 
-        for block in blocks {
-            node_runtime::with_ext_cost_counter(|cc| cc.clear());
+        for (block_index, block) in blocks.into_iter().enumerate() {
+            near_runtime::with_ext_cost_counter(|cc| cc.clear());
             let extra_blocks;
             let gas_cost = {
                 self.clear_caches();
@@ -288,13 +341,14 @@ impl Testbed<'_> {
                 extra_blocks = self.process_blocks_until_no_receipts(allow_failures);
                 start.elapsed()
             };
+            let expected_latency = block_latency.expected_at(block_index);
             assert_eq!(
-                block_latency, extra_blocks,
-                "block latency {block_latency} does not match expected {extra_blocks}"
+                expected_latency, extra_blocks,
+                "block {block_index}: expected block latency {expected_latency} but drained in {extra_blocks}"
             );
 
             let mut ext_costs: HashMap<ExtCosts, u64> = HashMap::new();
-            node_runtime::with_ext_cost_counter(|cc| {
+            near_runtime::with_ext_cost_counter(|cc| {
                 for (c, v) in cc.drain() {
                     ext_costs.insert(c, v);
                 }
@@ -330,7 +384,7 @@ impl Testbed<'_> {
         // Clear trie access tracker state
         self.apply_state.trie_access_tracker_state = Default::default();
         // Flush out writes hanging in memtable
-        self.tries.store().store().flush().unwrap();
+        self.tries.store().store().flush();
 
         // OS caches:
         // - only required in time based measurements, since ICount looks at syscalls directly.
@@ -384,7 +438,7 @@ impl Testbed<'_> {
         }
         near_store::flat::FlatStateChanges::from_state_changes(&apply_result.state_changes)
             .apply_to_flat_state(&mut store_update.flat_store_update(), shard_uid);
-        store_update.commit().unwrap();
+        store_update.commit();
         self.apply_state.block_height += 1;
         if let Some(congestion_info) = apply_result.congestion_info {
             self.apply_state
@@ -399,10 +453,22 @@ impl Testbed<'_> {
 
         let mut total_burnt_gas = Gas::ZERO;
         if !allow_failures {
+            // Gas-refund receipts (predecessor "system") are allowed to fail: e.g. when an
+            // account deletes itself, the gas refund bounces back to the now-missing account.
+            // The protocol just burns the refunded tokens in that case, so such failures are
+            // expected and must not abort the estimation.
+            let refund_receipt_ids: HashSet<CryptoHash> = self
+                .prev_receipts
+                .iter()
+                .filter(|receipt| receipt.predecessor_id().is_system())
+                .map(|receipt| *receipt.receipt_id())
+                .collect();
             for outcome in &apply_result.outcomes {
                 total_burnt_gas = total_burnt_gas.checked_add(outcome.outcome.gas_burnt).unwrap();
                 match &outcome.outcome.status {
-                    ExecutionStatus::Failure(e) => panic!("Execution failed {:#?}", e),
+                    ExecutionStatus::Failure(e) if !refund_receipt_ids.contains(&outcome.id) => {
+                        panic!("execution failed {e:#?}")
+                    }
                     _ => (),
                 }
             }
@@ -453,26 +519,35 @@ impl Testbed<'_> {
         let block_height = None;
 
         let clock = GasCost::measure(metric);
-        let validated_tx = node_runtime::validate_transaction(
+        let validated_tx = near_runtime::validate_transaction(
             &self.apply_state.config,
             signed_tx,
             PROTOCOL_VERSION,
         )
         .expect("expected no validation error");
         let cost = tx_cost(&self.apply_state.config, &validated_tx.to_tx(), gas_price).unwrap();
-        let (mut signer, mut access_key) = get_signer_and_access_key(&state_update, &validated_tx)
-            .expect("getting signer and access key should not fail in estimator");
+        let (mut signer, authorization) =
+            get_signer_and_authorization(&state_update, &validated_tx)
+                .expect("getting signer and access key should not fail in estimator");
 
-        verify_and_charge_tx_ephemeral(
+        // The estimator never measures a self-signed state init, which has no
+        // access key by construction.
+        let mut access_key = authorization
+            .into_access_key()
+            .expect("estimator expects a transaction with an access key");
+        let TxVerdict::Success(result) = verify_and_charge_access_key_tx_ephemeral(
             &self.apply_state.config,
-            &mut signer,
-            &mut access_key,
+            &signer,
+            &access_key,
             validated_tx.to_tx(),
             &cost,
             block_height,
-        )
-        .expect("tx verification should not fail in estimator");
-        set_tx_state_changes(&mut state_update, &validated_tx, &signer, &access_key);
+            &PendingConstraints::default(),
+        ) else {
+            panic!("tx verification should not fail in estimator");
+        };
+        result.apply(&mut signer, Some(&mut access_key)).expect("tx must apply in estimator");
+        set_tx_state_changes(&mut state_update, &validated_tx, &signer, Some(&access_key));
         clock.elapsed()
     }
 
@@ -482,17 +557,19 @@ impl Testbed<'_> {
     pub(crate) fn apply_action_receipt(&self, receipt: &Receipt, metric: GasMetric) -> GasCost {
         let mut state_update = TrieUpdate::new(self.trie());
         let mut outgoing_receipts = vec![];
+        let mut instant_receipts = VecDeque::new();
         let mut validator_proposals = vec![];
         let mut stats =
-            ChunkApplyStatsV0::new(self.apply_state.block_height, self.apply_state.shard_id);
+            ChunkApplyStatsV1::new(self.apply_state.block_height, self.apply_state.shard_id);
         // TODO: mock is not accurate, potential DB requests are skipped in the mock!
         let epoch_info_provider = MockEpochInfoProvider::default();
         let clock = GasCost::measure(metric);
-        let exec_result = node_runtime::estimator::apply_action_receipt(
+        let exec_result = near_runtime::estimator::apply_action_receipt(
             &mut state_update,
             &self.apply_state,
             receipt,
             &mut outgoing_receipts,
+            &mut instant_receipts,
             &mut validator_proposals,
             &mut stats,
             &epoch_info_provider,

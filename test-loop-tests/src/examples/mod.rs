@@ -1,9 +1,10 @@
-#[cfg(feature = "test_features")]
+mod archival;
+mod basic;
 mod delayed_receipts;
-#[cfg(feature = "test_features")]
+mod gas_limit;
 mod missing_chunk;
-mod multinode;
-mod raw_client;
+mod network_rules;
+mod node_lifecycle;
 mod resharding;
-mod restart_node;
+mod setup;
 mod validator_rotation;

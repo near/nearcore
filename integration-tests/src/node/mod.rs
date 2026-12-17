@@ -1,14 +1,15 @@
-use std::sync::Arc;
-
 pub use crate::node::process_node::ProcessNode;
 pub use crate::node::runtime_node::RuntimeNode;
 pub use crate::node::thread_node::ThreadNode;
 use crate::user::User;
+use near_async::time::Duration;
 use near_chain_configs::Genesis;
 use near_chain_configs::MutableConfigValue;
 use near_chain_configs::TrackedShardsConfig;
 use near_crypto::Signer;
 use near_jsonrpc_primitives::errors::ServerError;
+use near_network::concurrency::rate;
+use near_network::config::NetworkConfig;
 use near_primitives::account::AccountContract;
 use near_primitives::num_rational::Ratio;
 use near_primitives::state_record::StateRecord;
@@ -18,16 +19,17 @@ use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::views::AccountView;
 use near_vm_runner::ContractCode;
 use nearcore::NearConfig;
-use nearcore::config::{Config, create_localnet_configs_from_seeds};
+use nearcore::config::{
+    Config, FAST_MAX_BLOCK_PRODUCTION_DELAY, FAST_MIN_BLOCK_PRODUCTION_DELAY,
+    create_localnet_configs_from_seeds,
+};
 use parking_lot::RwLock;
+use std::sync::Arc;
 use testlib::runtime_utils::{alice_account, bob_account};
 
 mod process_node;
 mod runtime_node;
 mod thread_node;
-
-pub const TEST_BLOCK_FETCH_LIMIT: u64 = 5;
-pub const TEST_BLOCK_MAX_SIZE: u32 = 1000;
 
 pub fn configure_chain_spec() -> Genesis {
     Genesis::test(vec![alice_account(), bob_account()], 2)
@@ -127,25 +129,35 @@ fn near_configs_to_node_configs(
 ) -> Vec<NodeConfig> {
     let mut result = vec![];
     for i in 0..configs.len() {
-        result.push(NodeConfig::Thread(
-            NearConfig::new(
-                configs[i].clone(),
-                genesis.clone(),
-                network_signers[i].clone().into(),
-                MutableConfigValue::new(
-                    Some(Arc::new(validator_signers[i].clone())),
-                    "validator_signer",
-                ),
-            )
-            .unwrap(),
-        ))
+        let mut near_config = NearConfig::new(
+            configs[i].clone(),
+            genesis.clone(),
+            network_signers[i].clone().into(),
+            MutableConfigValue::new(
+                Some(Arc::new(validator_signers[i].clone())),
+                "validator_signer",
+            ),
+        )
+        .unwrap();
+        set_test_gossip_rate_limits(&mut near_config.network_config);
+        result.push(NodeConfig::Thread(near_config))
     }
     result
 }
 
+/// Sets the gossip rate limits used by `NetworkConfig::from_seed`. With the
+/// default limits of 0.1 qps, a gossip call that waits for the rate limiter
+/// when the node stops keeps the node's store, and so its database, open for
+/// up to 10 seconds.
+fn set_test_gossip_rate_limits(network_config: &mut NetworkConfig) {
+    network_config.accounts_data_broadcast_rate_limit = rate::Limit { qps: 100., burst: 1000000 };
+    network_config.snapshot_hosts_broadcast_rate_limit = rate::Limit { qps: 100., burst: 1000000 };
+    network_config.routing_table_update_rate_limit = rate::Limit { qps: 10., burst: 1 };
+}
+
 pub fn create_nodes_from_seeds(seeds: Vec<String>) -> Vec<NodeConfig> {
     let code = near_test_contracts::rs_contract();
-    let (configs, validator_signers, network_signers, mut genesis) =
+    let (mut configs, validator_signers, network_signers, mut genesis) =
         create_localnet_configs_from_seeds(
             seeds.clone(),
             1,
@@ -155,6 +167,13 @@ pub fn create_nodes_from_seeds(seeds: Vec<String>) -> Vec<NodeConfig> {
             0,
             TrackedShardsConfig::NoShards,
         );
+    // Same block production delays as in `load_test_config`.
+    for config in &mut configs {
+        config.consensus.min_block_production_delay =
+            Duration::milliseconds(FAST_MIN_BLOCK_PRODUCTION_DELAY);
+        config.consensus.max_block_production_delay =
+            Duration::milliseconds(FAST_MAX_BLOCK_PRODUCTION_DELAY);
+    }
     genesis.config.gas_price_adjustment_rate = Ratio::from_integer(0);
     for seed in seeds {
         let mut found_account_record = false;
@@ -163,9 +182,11 @@ pub fn create_nodes_from_seeds(seeds: Vec<String>) -> Vec<NodeConfig> {
             if let StateRecord::Account { account_id, account } = record {
                 if account_id == &seed {
                     found_account_record = true;
-                    account.set_contract(AccountContract::Local(
-                        *ContractCode::new(code.to_vec(), None).hash(),
-                    ));
+                    account
+                        .set_contract(AccountContract::Local(
+                            *ContractCode::new(code.to_vec(), None).hash(),
+                        ))
+                        .unwrap();
                 }
             }
         }

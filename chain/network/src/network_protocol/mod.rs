@@ -1,21 +1,32 @@
 /// Contains types that belong to the `network protocol.
 mod edge;
+mod message_kind;
 mod peer;
 mod proto_conv;
 mod state_sync;
-use borsh::BorshDeserialize;
-use borsh::BorshSerialize;
+mod trace_context;
+use borsh::error::LimitExceeded;
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
+use bytesize::{KIB, MIB};
 pub use edge::*;
+pub use message_kind::*;
+use near_primitives::borsh_bounded;
 use near_primitives::genesis::GenesisId;
-use near_primitives::spice_partial_data::SpicePartialData;
+use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
+use near_primitives::spice::partial_data::SpicePartialData;
+use near_primitives::state_part::StatePartIndex;
 pub use near_primitives::state_sync::StateRequestAck;
 use near_primitives::stateless_validation::chunk_endorsement::ChunkEndorsement;
 use near_primitives::stateless_validation::contract_distribution::ChunkContractAccesses;
 use near_primitives::stateless_validation::contract_distribution::ContractCodeRequest;
 use near_primitives::stateless_validation::contract_distribution::ContractCodeResponse;
 use near_primitives::stateless_validation::contract_distribution::PartialEncodedContractDeploys;
-use near_primitives::stateless_validation::partial_witness::PartialEncodedStateWitness;
-use near_primitives::stateless_validation::spice_chunk_endorsement::SpiceChunkEndorsement;
+use near_primitives::stateless_validation::contract_distribution::SpiceChunkContractAccesses;
+use near_primitives::stateless_validation::contract_distribution::SpiceContractCodeRequest;
+use near_primitives::stateless_validation::contract_distribution::SpiceContractCodeResponse;
+use near_primitives::stateless_validation::partial_witness::{
+    PartialEncodedStateWitness, VersionedPartialEncodedStateWitness,
+};
 use near_primitives::stateless_validation::state_witness::ChunkStateWitnessAck;
 pub use peer::*;
 pub use state_sync::*;
@@ -33,12 +44,12 @@ mod _proto {
     include!(concat!(env!("OUT_DIR"), "/proto/mod.rs"));
 }
 
-pub use _proto::network as proto;
-
+use crate::config::{DecodeMemoryLimits, NetworkTransitionConfig};
 use crate::network_protocol::proto_conv::trace_context::{
     extract_span_context, inject_trace_context,
 };
-use crate::spice_data_distribution::SpicePartialDataRequest;
+use crate::network_protocol::trace_context::TraceContext;
+pub use _proto::network as proto;
 use near_async::time;
 use near_crypto::PublicKey;
 use near_crypto::Signature;
@@ -48,13 +59,14 @@ use near_primitives::challenge::Challenge;
 use near_primitives::epoch_sync::CompressedEpochSyncProof;
 use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::combine_hash;
-use near_primitives::network::{AnnounceAccount, PeerId};
+use near_primitives::network::PeerId;
 use near_primitives::optimistic_block::OptimisticBlock;
 use near_primitives::sharding::{
     ChunkHash, PartialEncodedChunk, PartialEncodedChunkPart, ReceiptProof, ShardChunkHeader,
 };
+use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::state_sync::{ShardStateSyncResponse, ShardStateSyncResponseV1};
-use near_primitives::transaction::SignedTransaction;
+use near_primitives::transaction::{SignedTransaction, TransactionEnvelope};
 use near_primitives::types::AccountId;
 use near_primitives::types::{BlockHeight, ShardId};
 use near_primitives::validator_signer::ValidatorSigner;
@@ -64,8 +76,7 @@ use protobuf::Message as _;
 use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Debug;
-use std::io::Read;
-use std::io::Write;
+use std::io;
 use std::sync::Arc;
 use tracing::Span;
 
@@ -73,7 +84,90 @@ use tracing::Span;
 /// We send these messages multiple times to reduce the chance that they are lost
 const IMPORTANT_MESSAGE_RESENT_COUNT: usize = 3;
 
-#[derive(PartialEq, Eq, Clone, Debug, Hash)]
+// Per-message-type limits on the size of an incoming message
+const MAX_SMALL_MESSAGE_SIZE: usize = (512 * KIB) as usize;
+const MAX_MEDIUM_MESSAGE_SIZE: usize = (32 * MIB) as usize;
+const MAX_LARGE_MESSAGE_SIZE: usize = (128 * MIB) as usize;
+const MAX_HUGE_MESSAGE_SIZE: usize = (512 * MIB) as usize;
+
+/// Serialization format of network messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr)]
+pub enum Encoding {
+    Proto,
+    Borsh,
+}
+
+/// Frames of a serialized `PeerMessage`. A single frame is sent as its length (`u32`, little endian)
+/// followed by its bytes.
+///
+/// A protobuf-encoded message is sent as a single frame, without a header. Every borsh-encoded
+/// message is sent as two frames: the header (`PeerMessageHeader`) and the body (`PeerMessage`).
+/// The receiver reads the header first and decides what to do with the body (e.g. enforces the
+/// size limit of the message kind) before reading it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeerMessageFrames {
+    pub encoding: Encoding,
+    /// Header of a borsh-encoded message, `None` for a protobuf-encoded message.
+    pub header: Option<Vec<u8>>,
+    /// The protobuf-encoded message, or the borsh-encoded body.
+    pub body: Vec<u8>,
+}
+
+impl PeerMessageFrames {
+    /// Frames of a protobuf-encoded message.
+    pub fn proto(body: Vec<u8>) -> Self {
+        Self { encoding: Encoding::Proto, header: None, body }
+    }
+
+    /// Total size of the frames, without their lengths.
+    pub fn len(&self) -> usize {
+        self.header.as_ref().map_or(0, Vec::len) + self.body.len()
+    }
+}
+
+/// Header of a borsh-encoded message, sent as a separate frame before the body.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, ProtocolSchema)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
+pub(crate) enum PeerMessageHeader {
+    V1(PeerMessageHeaderV1) = 0,
+}
+
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, ProtocolSchema)]
+pub(crate) struct PeerMessageHeaderV1 {
+    kind: PeerMessageKind,
+    trace_context: Option<TraceContext>,
+}
+
+impl PeerMessageHeader {
+    fn new(kind: PeerMessageKind, trace_context: Option<TraceContext>) -> Self {
+        Self::V1(PeerMessageHeaderV1 { kind, trace_context })
+    }
+
+    pub(crate) fn kind(&self) -> PeerMessageKind {
+        match self {
+            Self::V1(header) => header.kind,
+        }
+    }
+
+    pub(crate) fn trace_context(&self) -> Option<&TraceContext> {
+        match self {
+            Self::V1(header) => header.trace_context.as_ref(),
+        }
+    }
+}
+
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct PeerAddr {
     pub addr: std::net::SocketAddr,
     pub peer_id: PeerId,
@@ -124,7 +218,17 @@ impl std::str::FromStr for PeerAddr {
 /// identity is known (and the maximal size of allowed AccountData is bounded)
 /// the global state that is distributed in the form of AccountData is bounded
 /// as well.
-#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+#[derive(
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct AccountData {
     /// ID of the node that handles the account key (aka validator key).
     pub peer_id: PeerId,
@@ -138,7 +242,17 @@ pub struct AccountData {
 /// Wrapper of the AccountData which adds metadata to it.
 /// It allows to decide which AccountData is newer (authoritative)
 /// and discard the older versions.
-#[derive(PartialEq, Eq, Debug, Hash, Clone)]
+#[derive(
+    PartialEq,
+    Eq,
+    Debug,
+    Hash,
+    Clone,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct VersionedAccountData {
     /// The wrapped account data.
     pub data: AccountData,
@@ -154,8 +268,30 @@ pub struct VersionedAccountData {
     /// * timestamp is a version tie breaker, introduced only to minimize
     ///   the risk of version collision (see accounts_data/mod.rs).
     pub version: u64,
-    /// UTC timestamp of when the AccountData has been signed.
-    pub timestamp: time::Utc,
+    /// UTC timestamp of when the AccountData has been signed, in nanoseconds since the unix
+    /// epoch, see `to_unix_nanos`.
+    pub timestamp: u64,
+}
+
+/// Converts `t` to nanoseconds since the unix epoch, which is how the timestamps of
+/// `VersionedAccountData` and `OwnedAccount` are represented. Saturates before 1970 and after 2554.
+pub(crate) fn to_unix_nanos(t: time::Utc) -> u64 {
+    t.unix_timestamp_nanos().clamp(0, u64::MAX.into()) as u64
+}
+
+/// Converts nanoseconds since the unix epoch to UTC time, see `to_unix_nanos`.
+pub(crate) fn from_unix_nanos(nanos: u64) -> time::Utc {
+    time::Utc::from_unix_timestamp_nanos(nanos.into()).expect("u64 nanoseconds are in range")
+}
+
+/// Converts `t` to nanoseconds since the unix epoch. Saturates before 1677 and after 2262.
+pub(crate) fn to_unix_nanos_i64(t: time::Utc) -> i64 {
+    t.unix_timestamp_nanos().clamp(i64::MIN.into(), i64::MAX.into()) as i64
+}
+
+/// Converts nanoseconds since the unix epoch to UTC time.
+pub(crate) fn from_unix_nanos_i64(nanos: i64) -> time::Utc {
+    time::Utc::from_unix_timestamp_nanos(nanos.into()).expect("i64 nanoseconds are in range")
 }
 
 /// Limit on the size of the serialized AccountData message.
@@ -163,21 +299,8 @@ pub struct VersionedAccountData {
 /// because it may contain many unknown fields (which are dropped during parsing).
 pub const MAX_ACCOUNT_DATA_SIZE_BYTES: usize = 10000; // 10kB
 
-/// Limit on the number of shard ids in a single [`SnapshotHostInfo`](state_sync::SnapshotHostInfo) message.
-/// The number of shards has to be limited, otherwise a malicious attack could fill the snapshot host cache
-/// with millions of shards.
-/// The assumption is that no single host is going to track state for more than 512 shards. Keeping state for
-/// a shard requires significant resources, so a single peer shouldn't be able to handle too many of them.
-/// If this assumption changes in the future, this limit will have to be revisited.
-///
-/// Warning: adjusting this constant directly will break upgradeability. A new versioned-node would not interop
-/// correctly with an old-versioned node; it could send an excessively large message to an old node.
-/// If we ever want to change it we will need to introduce separate send and receive limits,
-/// increase the receive limit in one release then increase the send limit in the next.
-pub const MAX_SHARDS_PER_SNAPSHOT_HOST_INFO: usize = 512;
-
 impl VersionedAccountData {
-    /// Serializes AccountData to proto and signs it using `signer`.
+    /// Serializes AccountData using `encoding` and signs it using `signer`.
     /// Panics if AccountData.account_id doesn't match signer.validator_id(),
     /// as this would likely be a bug.
     /// Returns an error if the serialized data is too large to be broadcasted.
@@ -186,25 +309,39 @@ impl VersionedAccountData {
     /// due to account_id mismatch. Then instead of panicking we could return an error
     /// and the caller (who constructs the arguments) would do an unwrap(). This would
     /// constitute a cleaner never-panicking interface.
-    pub fn sign(self, signer: &ValidatorSigner) -> anyhow::Result<SignedAccountData> {
+    pub fn sign(
+        self,
+        signer: &ValidatorSigner,
+        encoding: Encoding,
+    ) -> anyhow::Result<SignedAccountData> {
         assert_eq!(
             self.account_key,
             signer.public_key(),
             "AccountData.account_key doesn't match the signer's account_key"
         );
-        let payload = proto::AccountKeyPayload::from(&self).write_to_bytes().unwrap();
-        if payload.len() > MAX_ACCOUNT_DATA_SIZE_BYTES {
+        let signed_bytes = match encoding {
+            Encoding::Proto => proto::AccountKeyPayload::from(&self).write_to_bytes().unwrap(),
+            Encoding::Borsh => self.borsh_signed_bytes(),
+        };
+        if signed_bytes.len() > MAX_ACCOUNT_DATA_SIZE_BYTES {
             anyhow::bail!(
                 "payload size = {}, max is {}",
-                payload.len(),
+                signed_bytes.len(),
                 MAX_ACCOUNT_DATA_SIZE_BYTES
             );
         }
-        let signature = signer.sign_bytes(&payload);
-        Ok(SignedAccountData {
-            account_data: self,
-            payload: AccountKeySignedPayload { payload, signature },
-        })
+        let signature = AccountKeySignature::new(encoding, signed_bytes, signer);
+        Ok(SignedAccountData { account_data: self, signature })
+    }
+
+    /// Bytes signed in `AccountKeySignature::Borsh`.
+    fn borsh_signed_bytes(&self) -> Vec<u8> {
+        borsh::to_vec(&(ACCOUNT_DATA_SIGNATURE_DIFFERENTIATOR, self)).unwrap()
+    }
+
+    /// `timestamp` as UTC time.
+    pub fn timestamp_utc(&self) -> time::Utc {
+        from_unix_nanos(self.timestamp)
     }
 }
 
@@ -215,23 +352,48 @@ impl std::ops::Deref for VersionedAccountData {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Hash)]
-pub struct AccountKeySignedPayload {
-    payload: Vec<u8>,
-    signature: near_crypto::Signature,
+/// Signature differentiators are prepended to the borsh encoding of the signed structs, which
+/// keeps their signatures from being valid for other data signed with the same account key.
+const ACCOUNT_DATA_SIGNATURE_DIFFERENTIATOR: &str = "AccountData";
+const OWNED_ACCOUNT_SIGNATURE_DIFFERENTIATOR: &str = "OwnedAccount";
+
+/// Signature of a struct, made with an account key.
+#[derive(
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
+enum AccountKeySignature {
+    /// Signature of `payload`, the protobuf encoding of the struct. Protobuf encoding is not
+    /// canonical, so the encoding is kept: it is needed to verify the signature and to relay the
+    /// struct unchanged. The struct itself is kept as well, and it has to match the encoding.
+    Proto { payload: Vec<u8>, signature: Signature } = 0,
+    /// Signature of the borsh encoding of the struct, preceded by its signature differentiator.
+    Borsh(Signature) = 1,
 }
 
-impl AccountKeySignedPayload {
-    pub fn len(&self) -> usize {
-        self.payload.len()
+impl AccountKeySignature {
+    /// Signs `signed_bytes`, the encoding of the struct with `encoding`.
+    fn new(encoding: Encoding, signed_bytes: Vec<u8>, signer: &ValidatorSigner) -> Self {
+        let signature = signer.sign_bytes(&signed_bytes);
+        match encoding {
+            Encoding::Proto => Self::Proto { payload: signed_bytes, signature },
+            Encoding::Borsh => Self::Borsh(signature),
+        }
     }
-    pub fn signature(&self) -> &near_crypto::Signature {
-        &self.signature
-    }
-    pub fn verify(&self, key: &PublicKey) -> Result<(), ()> {
-        match self.signature.verify(&self.payload, key) {
-            true => Ok(()),
-            false => Err(()),
+
+    fn encoding(&self) -> Encoding {
+        match self {
+            Self::Proto { .. } => Encoding::Proto,
+            Self::Borsh(_) => Encoding::Borsh,
         }
     }
 }
@@ -239,11 +401,20 @@ impl AccountKeySignedPayload {
 // TODO(gprusak): this is effectively immutable, and we always pass it around
 // in an Arc, so the Arc can be moved inside (except that constructing malformed
 // SignedAccountData for tests may get a little tricky).
-#[derive(PartialEq, Eq, Debug, Hash, Clone)]
+#[derive(
+    PartialEq,
+    Eq,
+    Debug,
+    Hash,
+    Clone,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct SignedAccountData {
     account_data: VersionedAccountData,
-    // Serialized and signed AccountData.
-    payload: AccountKeySignedPayload,
+    signature: AccountKeySignature,
 }
 
 impl std::ops::Deref for SignedAccountData {
@@ -254,44 +425,98 @@ impl std::ops::Deref for SignedAccountData {
 }
 
 impl SignedAccountData {
-    pub fn payload(&self) -> &AccountKeySignedPayload {
-        &self.payload
+    /// Encoding of the data covered by the signature.
+    pub fn encoding(&self) -> Encoding {
+        self.signature.encoding()
+    }
+
+    /// Size of the data covered by the signature, see `MAX_ACCOUNT_DATA_SIZE_BYTES`.
+    pub fn signed_len(&self) -> usize {
+        match &self.signature {
+            AccountKeySignature::Proto { payload, .. } => payload.len(),
+            AccountKeySignature::Borsh(_) => self.account_data.borsh_signed_bytes().len(),
+        }
+    }
+
+    /// Verifies the signature with the account key, and that it covers the account data.
+    /// Data signed in an encoding which `transition_config` doesn't accept is invalid.
+    pub fn verify(&self, transition_config: &NetworkTransitionConfig) -> Result<(), ()> {
+        if !transition_config.accepts_signed_encoding(self.encoding()) {
+            return Err(());
+        }
+        let valid = match &self.signature {
+            AccountKeySignature::Proto { payload, signature } => {
+                // The signed protobuf bytes have to encode the account data.
+                VersionedAccountData::from_proto_bytes(payload).ok().as_ref()
+                    == Some(&self.account_data)
+                    && signature.verify(payload, &self.account_key)
+            }
+            AccountKeySignature::Borsh(signature) => {
+                signature.verify(&self.account_data.borsh_signed_bytes(), &self.account_key)
+            }
+        };
+        if valid { Ok(()) } else { Err(()) }
     }
 }
 
 /// Proof that a given peer owns the account key.
 /// Included in every handshake sent by a validator node.
-#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+#[derive(
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct OwnedAccount {
     pub(crate) account_key: PublicKey,
     pub(crate) peer_id: PeerId,
-    pub(crate) timestamp: time::Utc,
+    /// UTC timestamp in nanoseconds since the unix epoch, see `to_unix_nanos`.
+    pub(crate) timestamp: u64,
 }
 
 impl OwnedAccount {
-    /// Serializes OwnedAccount to proto and signs it using `signer`.
+    /// Serializes OwnedAccount using `encoding` and signs it using `signer`.
     /// Panics if OwnedAccount.account_key doesn't match signer.public_key(),
     /// as this would likely be a bug.
-    pub fn sign(self, signer: &ValidatorSigner) -> SignedOwnedAccount {
+    pub fn sign(self, signer: &ValidatorSigner, encoding: Encoding) -> SignedOwnedAccount {
         assert_eq!(
             self.account_key,
             signer.public_key(),
             "OwnedAccount.account_key doesn't match the signer's account_key"
         );
-        let payload = proto::AccountKeyPayload::from(&self).write_to_bytes().unwrap();
-        let signature = signer.sign_bytes(&payload);
-        SignedOwnedAccount {
-            owned_account: self,
-            payload: AccountKeySignedPayload { payload, signature },
-        }
+        let signed_bytes = match encoding {
+            Encoding::Proto => proto::AccountKeyPayload::from(&self).write_to_bytes().unwrap(),
+            Encoding::Borsh => self.borsh_signed_bytes(),
+        };
+        let signature = AccountKeySignature::new(encoding, signed_bytes, signer);
+        SignedOwnedAccount { owned_account: self, signature }
+    }
+
+    /// Bytes signed in `AccountKeySignature::Borsh`.
+    fn borsh_signed_bytes(&self) -> Vec<u8> {
+        borsh::to_vec(&(OWNED_ACCOUNT_SIGNATURE_DIFFERENTIATOR, self)).unwrap()
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+#[derive(
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    Hash,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct SignedOwnedAccount {
     owned_account: OwnedAccount,
-    // Serialized and signed OwnedAccount.
-    payload: AccountKeySignedPayload,
+    signature: AccountKeySignature,
 }
 
 impl std::ops::Deref for SignedOwnedAccount {
@@ -302,58 +527,63 @@ impl std::ops::Deref for SignedOwnedAccount {
 }
 
 impl SignedOwnedAccount {
-    pub fn payload(&self) -> &AccountKeySignedPayload {
-        &self.payload
+    /// Encoding of the data covered by the signature.
+    pub fn encoding(&self) -> Encoding {
+        self.signature.encoding()
+    }
+
+    /// Verifies the signature with the account key, and that it covers the owned account.
+    /// An owned account signed in an encoding which `transition_config` doesn't accept is invalid.
+    pub fn verify(&self, transition_config: &NetworkTransitionConfig) -> Result<(), ()> {
+        if !transition_config.accepts_signed_encoding(self.encoding()) {
+            return Err(());
+        }
+        let valid = match &self.signature {
+            AccountKeySignature::Proto { payload, signature } => {
+                // The signed protobuf bytes have to encode the owned account.
+                OwnedAccount::from_proto_bytes(payload).ok().as_ref() == Some(&self.owned_account)
+                    && signature.verify(payload, &self.account_key)
+            }
+            AccountKeySignature::Borsh(signature) => {
+                signature.verify(&self.owned_account.borsh_signed_bytes(), &self.account_key)
+            }
+        };
+        if valid { Ok(()) } else { Err(()) }
     }
 }
 
-#[derive(PartialEq, Eq, Clone, Debug, Default)]
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    Default,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct RoutingTableUpdate {
     pub edges: Vec<Edge>,
-    pub accounts: Vec<AnnounceAccount>,
 }
 
 impl RoutingTableUpdate {
     pub(crate) fn from_edges(edges: Vec<Edge>) -> Self {
-        Self { edges, accounts: Vec::new() }
+        Self { edges }
     }
-
-    pub fn from_accounts(accounts: Vec<AnnounceAccount>) -> Self {
-        Self { edges: Vec::new(), accounts }
-    }
-
-    pub(crate) fn new(edges: Vec<Edge>, accounts: Vec<AnnounceAccount>) -> Self {
-        Self { edges, accounts }
-    }
-}
-
-/// Denotes a network path to `destination` of length `distance`.
-#[derive(PartialEq, Eq, Clone, Debug)]
-pub struct AdvertisedPeerDistance {
-    pub destination: PeerId,
-    pub distance: u32,
-}
-
-/// Struct shared by a peer listing the distances it has to other peers
-/// in the NEAR network.
-///
-/// It includes a collection of signed edges forming a spanning tree
-/// which verifiably achieves the advertised routing distances.
-///
-/// The distances in the tree may be the same or better than the advertised
-/// distances; see routing::graph_v2::tests::inconsistent_peers.
-#[derive(PartialEq, Eq, Clone, Debug)]
-pub struct DistanceVector {
-    /// PeerId of the node sending the message.
-    pub root: PeerId,
-    /// List of distances the root has to other peers in the network.
-    pub distances: Vec<AdvertisedPeerDistance>,
-    /// Spanning tree of signed edges achieving the claimed distances (or better).
-    pub edges: Vec<Edge>,
 }
 
 /// Structure representing handshake between peers.
-#[derive(PartialEq, Eq, Clone, Debug)]
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct Handshake {
     /// Current protocol version.
     pub(crate) protocol_version: u32,
@@ -373,15 +603,36 @@ pub struct Handshake {
     pub(crate) owned_account: Option<SignedOwnedAccount>,
 }
 
-#[derive(PartialEq, Eq, Clone, Debug, strum::IntoStaticStr)]
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    strum::IntoStaticStr,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum HandshakeFailureReason {
-    ProtocolVersionMismatch { version: u32, oldest_supported_version: u32 },
-    GenesisMismatch(GenesisId),
-    InvalidTarget,
+    ProtocolVersionMismatch { version: u32, oldest_supported_version: u32 } = 0,
+    GenesisMismatch(GenesisId) = 1,
+    InvalidTarget = 2,
 }
 
 /// See SyncAccountsData in network_protocol/network.proto.
-#[derive(PartialEq, Eq, Clone, Debug)]
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct SyncAccountsData {
     pub accounts_data: Vec<Arc<SignedAccountData>>,
     pub requesting_full_sync: bool,
@@ -389,7 +640,16 @@ pub struct SyncAccountsData {
 }
 
 /// Message sent to request a PeersResponse
-#[derive(PartialEq, Eq, Clone, Debug)]
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct PeersRequest {
     /// Limits the number of peers to send back
     pub max_peers: Option<u32>,
@@ -398,7 +658,16 @@ pub struct PeersRequest {
 }
 
 /// Message sent as a response to PeersRequest
-#[derive(PartialEq, Eq, Clone, Debug)]
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct PeersResponse {
     /// Peers drawn from the PeerStore of the responding node,
     /// which includes peers learned transitively from other peers
@@ -408,53 +677,78 @@ pub struct PeersResponse {
 }
 
 /// Message sent when gracefully disconnecting from the other peer.
-#[derive(PartialEq, Eq, Clone, Debug)]
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct Disconnect {
     /// Advises the other peer to remove the connection from storage
     /// Used when it is not expected that a reconnect attempt would succeed
     pub remove_from_connection_store: bool,
 }
 
-#[derive(PartialEq, Eq, Clone, Debug, strum::IntoStaticStr, strum::EnumVariantNames)]
+/// Discriminants are part of the borsh encoding, don't reuse them.
+#[derive(
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    strum::IntoStaticStr,
+    strum::EnumVariantNames,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 #[allow(clippy::large_enum_variant)]
 pub enum PeerMessage {
-    Tier1Handshake(Handshake),
-    Tier2Handshake(Handshake),
-    Tier3Handshake(Handshake),
-    HandshakeFailure(PeerInfo, HandshakeFailureReason),
+    Tier1Handshake(Handshake) = 0,
+    Tier2Handshake(Handshake) = 1,
+    Tier3Handshake(Handshake) = 2,
+    HandshakeFailure(PeerInfo, HandshakeFailureReason) = 3,
     /// When a failed nonce is used by some peer, this message is sent back as evidence.
-    LastEdge(Edge),
+    LastEdge(Edge) = 4,
     /// Contains accounts and edge information.
-    SyncRoutingTable(RoutingTableUpdate),
-    DistanceVector(DistanceVector),
-    RequestUpdateNonce(PartialEdgeInfo),
+    SyncRoutingTable(RoutingTableUpdate) = 5,
+    RequestUpdateNonce(PartialEdgeInfo) = 6,
 
-    SyncAccountsData(SyncAccountsData),
+    SyncAccountsData(SyncAccountsData) = 7,
 
-    PeersRequest(PeersRequest),
-    PeersResponse(PeersResponse),
+    PeersRequest(PeersRequest) = 8,
+    PeersResponse(PeersResponse) = 9,
 
-    BlockHeadersRequest(Vec<CryptoHash>),
-    BlockHeaders(Vec<Arc<BlockHeader>>),
+    BlockHeadersRequest(Vec<CryptoHash>) = 10,
+    BlockHeaders(Vec<Arc<BlockHeader>>) = 11,
 
-    BlockRequest(CryptoHash),
-    Block(Arc<Block>),
-    OptimisticBlock(OptimisticBlock),
+    BlockRequest(CryptoHash) = 12,
+    Block(Arc<Block>) = 13,
+    OptimisticBlock(OptimisticBlock) = 14,
 
-    Transaction(SignedTransaction),
-    Routed(Box<RoutedMessage>),
+    Transaction(SignedTransaction) = 15,
+    Routed(Box<RoutedMessage>) = 16,
 
     /// Gracefully disconnect from other peer.
-    Disconnect(Disconnect),
-    Challenge(Box<Challenge>),
+    Disconnect(Disconnect) = 17,
+    Challenge(Box<Challenge>) = 18,
 
-    SyncSnapshotHosts(SyncSnapshotHosts),
-    StateRequestHeader(ShardId, CryptoHash),
-    StateRequestPart(ShardId, CryptoHash, u64),
-    VersionedStateResponse(StateResponseInfo),
+    SyncSnapshotHosts(SyncSnapshotHosts) = 19,
+    // State requests sent over a TIER3 connection opened by the requester.
+    // The host sends the ack and the response over the same connection.
+    StateRequestHeader(ShardId, CryptoHash) = 20,
+    StateRequestPart(ShardId, CryptoHash, StatePartIndex) = 21,
+    StateRequestAck(StateRequestAck) = 22,
+    VersionedStateResponse(StateResponseInfo) = 23,
 
-    EpochSyncRequest,
-    EpochSyncResponse(CompressedEpochSyncProof),
+    EpochSyncRequest = 24,
+    EpochSyncResponse(CompressedEpochSyncProof) = 25,
 }
 
 impl fmt::Display for PeerMessage {
@@ -469,27 +763,95 @@ pub enum ParsePeerMessageError {
     ProtoDecode(#[source] protobuf::Error),
     #[error("ProtoConv")]
     ProtoConv(#[source] proto_conv::ParsePeerMessageError),
+    #[error("BorshDecode")]
+    BorshDecode(#[from] io::Error),
+    #[error("MissingHeader")]
+    MissingHeader,
+    #[error("DecodeMemoryLimitExceeded({kind:?})")]
+    DecodeMemoryLimitExceeded {
+        kind: PeerMessageKind,
+        #[source]
+        exceeded: LimitExceeded,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct DecodedFrames {
+    pub msg: PeerMessage,
+    /// The header of a borsh-encoded message.
+    pub header: Option<PeerMessageHeader>,
+    /// The bytes charged by the bounded decode of a borsh-encoded body.
+    pub charged_bytes: Option<usize>,
 }
 
 impl PeerMessage {
-    /// Serializes a message and attaches current Span's context to the message.
-    pub(crate) fn serialize(&self) -> Vec<u8> {
-        let mut msg = proto::PeerMessage::from(self);
-        let cx = Span::current().context();
-        msg.trace_context = inject_trace_context(&cx);
-        msg.write_to_bytes().unwrap()
+    /// Serializes a message using `encoding`.
+    /// Both encodings carry the current Span's context: protobuf messages in the message itself,
+    /// borsh messages in the header.
+    pub(crate) fn serialize_with_encoding(&self, encoding: Encoding) -> PeerMessageFrames {
+        match encoding {
+            Encoding::Proto => {
+                let mut msg = proto::PeerMessage::from(self);
+                let cx = Span::current().context();
+                msg.trace_context = inject_trace_context(&cx);
+                PeerMessageFrames::proto(msg.write_to_bytes().unwrap())
+            }
+            Encoding::Borsh => {
+                let trace_context = TraceContext::from_context(&Span::current().context());
+                let header =
+                    borsh::to_vec(&PeerMessageHeader::new(self.kind(), trace_context)).unwrap();
+                PeerMessageFrames {
+                    encoding: Encoding::Borsh,
+                    header: Some(header),
+                    body: borsh::to_vec(self).unwrap(),
+                }
+            }
+        }
     }
 
-    pub(crate) fn deserialize(data: &[u8]) -> Result<PeerMessage, ParsePeerMessageError> {
+    /// The header kind selects the borsh budget. The caller must check it against the decoded body.
+    pub(crate) fn deserialize_frames(
+        frames: &PeerMessageFrames,
+        limits: &DecodeMemoryLimits,
+    ) -> Result<DecodedFrames, ParsePeerMessageError> {
         let span = tracing::trace_span!(target: "network", "deserialize").entered();
-        Ok({
-            let proto_msg: proto::PeerMessage = proto::PeerMessage::parse_from_bytes(data)
-                .map_err(ParsePeerMessageError::ProtoDecode)?;
-            if let Ok(extracted_span_context) = extract_span_context(&proto_msg.trace_context) {
-                span.clone().or_current().add_link(extracted_span_context);
+        match frames.encoding {
+            Encoding::Proto => {
+                let proto_msg: proto::PeerMessage =
+                    proto::PeerMessage::parse_from_bytes(&frames.body)
+                        .map_err(ParsePeerMessageError::ProtoDecode)?;
+                if let Ok(extracted_span_context) = extract_span_context(&proto_msg.trace_context) {
+                    span.clone().or_current().add_link(extracted_span_context);
+                }
+                let msg =
+                    (&proto_msg).try_into().map_err(|err| ParsePeerMessageError::ProtoConv(err))?;
+                Ok(DecodedFrames { msg, header: None, charged_bytes: None })
             }
-            (&proto_msg).try_into().map_err(|err| ParsePeerMessageError::ProtoConv(err))?
-        })
+            Encoding::Borsh => {
+                let header =
+                    frames.header.as_deref().ok_or(ParsePeerMessageError::MissingHeader)?;
+                let header = PeerMessageHeader::try_from_slice(header)?;
+                if let Some(span_context) = header.trace_context() {
+                    span.clone().or_current().add_link(span_context.span_context());
+                }
+                let kind = header.kind();
+                let mut budget = Budget::from_bytes(kind.decode_memory_limit(limits));
+                let msg = PeerMessage::try_from_slice_bounded(&frames.body, &mut budget).map_err(
+                    |err| match LimitExceeded::from_io_error(&err) {
+                        Some(exceeded) => ParsePeerMessageError::DecodeMemoryLimitExceeded {
+                            kind,
+                            exceeded: *exceeded,
+                        },
+                        None => ParsePeerMessageError::BorshDecode(err),
+                    },
+                )?;
+                Ok(DecodedFrames {
+                    msg,
+                    header: Some(header),
+                    charged_bytes: Some(budget.used_bytes()),
+                })
+            }
+        }
     }
 
     pub(crate) fn msg_variant(&self) -> &'static str {
@@ -498,15 +860,31 @@ impl PeerMessage {
             _ => self.into(),
         }
     }
+
+    /// Maximum allowed size (in bytes) of the encoded form of a message of this type.
+    /// Incoming messages larger than this are dropped before being processed.
+    pub(crate) fn max_size(&self) -> usize {
+        self.kind().max_size()
+    }
 }
 
 /// `TieredMessageBody` is used to distinguish between T1 and T2 messages.
 /// T1 messages are sent over T1 connections and they are critical for the progress of the network.
 /// T2 messages are sent over T2 connections and they are routed over multiple hops.
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, PartialEq, Eq, Clone, ProtocolSchema)]
+#[derive(
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    ProtocolSchema,
+)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum TieredMessageBody {
-    T1(Box<T1MessageBody>),
-    T2(Box<T2MessageBody>),
+    T1(Box<T1MessageBody>) = 0,
+    T2(Box<T2MessageBody>) = 1,
 }
 
 impl fmt::Debug for TieredMessageBody {
@@ -519,10 +897,6 @@ impl fmt::Debug for TieredMessageBody {
 }
 
 impl TieredMessageBody {
-    pub fn is_t1(&self) -> bool {
-        matches!(self, TieredMessageBody::T1(_))
-    }
-
     pub fn variant(&self) -> &'static str {
         match self {
             TieredMessageBody::T1(body) => (&(**body)).into(),
@@ -545,6 +919,27 @@ impl TieredMessageBody {
         match self {
             TieredMessageBody::T1(body) => body.allow_sending_to_self(),
             TieredMessageBody::T2(body) => body.allow_sending_to_self(),
+        }
+    }
+
+    pub fn must_arrive_on_route_back(&self) -> bool {
+        match self {
+            TieredMessageBody::T1(_) => false,
+            TieredMessageBody::T2(body) => body.must_arrive_on_route_back(),
+        }
+    }
+
+    pub fn requested_response_kind(&self) -> Option<RoutedResponseKind> {
+        match self {
+            TieredMessageBody::T1(_) => None,
+            TieredMessageBody::T2(body) => body.requested_response_kind(),
+        }
+    }
+
+    pub fn response_kind(&self) -> Option<RoutedResponseKind> {
+        match self {
+            TieredMessageBody::T1(_) => None,
+            TieredMessageBody::T2(body) => body.response_kind(),
         }
     }
 
@@ -618,22 +1013,24 @@ impl TieredMessageBody {
             RoutedMessageBody::SpiceChunkEndorsement(chunk_endorsement) => {
                 T1MessageBody::SpiceChunkEndorsement(chunk_endorsement).into()
             }
-            RoutedMessageBody::SpicePartialDataRequest(request) => {
-                T1MessageBody::SpicePartialDataRequest(request).into()
+            RoutedMessageBody::SpiceDataRequest(request) => {
+                T1MessageBody::SpiceDataRequest(request).into()
             }
-            RoutedMessageBody::_UnusedQueryRequest
-            | RoutedMessageBody::_UnusedQueryResponse
-            | RoutedMessageBody::_UnusedReceiptOutcomeRequest(_)
-            | RoutedMessageBody::_UnusedReceiptOutcomeResponse
-            | RoutedMessageBody::_UnusedStateRequestHeader
-            | RoutedMessageBody::_UnusedStateRequestPart
-            | RoutedMessageBody::_UnusedStateResponse
-            | RoutedMessageBody::_UnusedPartialEncodedChunk
-            | RoutedMessageBody::_UnusedVersionedStateResponse
-            | RoutedMessageBody::_UnusedChunkStateWitness
-            | RoutedMessageBody::_UnusedChunkEndorsement
-            | RoutedMessageBody::_UnusedEpochSyncRequest
-            | RoutedMessageBody::_UnusedEpochSyncResponse(_) => unreachable!(),
+            RoutedMessageBody::SpiceChunkContractAccesses(accesses) => {
+                T1MessageBody::SpiceChunkContractAccesses(accesses).into()
+            }
+            RoutedMessageBody::SpiceContractCodeRequest(request) => {
+                T1MessageBody::SpiceContractCodeRequest(request).into()
+            }
+            RoutedMessageBody::SpiceContractCodeResponse(response) => {
+                T1MessageBody::SpiceContractCodeResponse(response).into()
+            }
+            RoutedMessageBody::VersionedPartialEncodedStateWitness(witness) => {
+                T1MessageBody::VersionedPartialEncodedStateWitness(witness).into()
+            }
+            RoutedMessageBody::VersionedPartialEncodedStateWitnessForward(witness) => {
+                T1MessageBody::VersionedPartialEncodedStateWitnessForward(witness).into()
+            }
         }
     }
 }
@@ -654,6 +1051,7 @@ impl From<T2MessageBody> for TieredMessageBody {
 #[derive(
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -661,19 +1059,27 @@ impl From<T2MessageBody> for TieredMessageBody {
     ProtocolSchema,
     Debug,
 )]
+#[cfg_attr(test, derive(strum::EnumVariantNames))]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum T1MessageBody {
-    BlockApproval(Approval),
-    VersionedPartialEncodedChunk(Box<PartialEncodedChunk>),
-    PartialEncodedChunkForward(PartialEncodedChunkForwardMsg),
-    PartialEncodedStateWitness(PartialEncodedStateWitness),
-    PartialEncodedStateWitnessForward(PartialEncodedStateWitness),
-    VersionedChunkEndorsement(ChunkEndorsement),
-    ChunkContractAccesses(ChunkContractAccesses),
-    ContractCodeRequest(ContractCodeRequest),
-    ContractCodeResponse(ContractCodeResponse),
-    SpicePartialData(SpicePartialData),
-    SpiceChunkEndorsement(SpiceChunkEndorsement),
-    SpicePartialDataRequest(SpicePartialDataRequest),
+    BlockApproval(Approval) = 0,
+    VersionedPartialEncodedChunk(Box<PartialEncodedChunk>) = 1,
+    PartialEncodedChunkForward(PartialEncodedChunkForwardMsg) = 2,
+    PartialEncodedStateWitness(PartialEncodedStateWitness) = 3,
+    PartialEncodedStateWitnessForward(PartialEncodedStateWitness) = 4,
+    VersionedChunkEndorsement(ChunkEndorsement) = 5,
+    ChunkContractAccesses(ChunkContractAccesses) = 6,
+    ContractCodeRequest(ContractCodeRequest) = 7,
+    ContractCodeResponse(ContractCodeResponse) = 8,
+    SpicePartialData(SpicePartialData) = 9,
+    SpiceChunkEndorsement(SpiceChunkEndorsement) = 10,
+    SpiceDataRequest(SpiceDataRequest) = 11,
+    SpiceChunkContractAccesses(SpiceChunkContractAccesses) = 12,
+    SpiceContractCodeRequest(SpiceContractCodeRequest) = 13,
+    SpiceContractCodeResponse(SpiceContractCodeResponse) = 14,
+    VersionedPartialEncodedStateWitness(VersionedPartialEncodedStateWitness) = 15,
+    VersionedPartialEncodedStateWitnessForward(VersionedPartialEncodedStateWitness) = 16,
 }
 
 impl T1MessageBody {
@@ -690,6 +1096,8 @@ impl T1MessageBody {
         match self {
             T1MessageBody::PartialEncodedStateWitness(_)
             | T1MessageBody::PartialEncodedStateWitnessForward(_)
+            | T1MessageBody::VersionedPartialEncodedStateWitness(_)
+            | T1MessageBody::VersionedPartialEncodedStateWitnessForward(_)
             | T1MessageBody::VersionedChunkEndorsement(_) => true,
             _ => false,
         }
@@ -701,6 +1109,7 @@ impl T1MessageBody {
 #[derive(
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -708,22 +1117,36 @@ impl T1MessageBody {
     ProtocolSchema,
     Debug,
 )]
+#[cfg_attr(test, derive(strum::EnumVariantNames))]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum T2MessageBody {
-    ForwardTx(SignedTransaction),
-    TxStatusRequest(AccountId, CryptoHash),
-    TxStatusResponse(Box<FinalExecutionOutcomeView>),
-    PartialEncodedChunkRequest(PartialEncodedChunkRequestMsg),
-    PartialEncodedChunkResponse(PartialEncodedChunkResponseMsg),
+    ForwardTx(TransactionEnvelope) = 0,
+    TxStatusRequest(
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")] AccountId,
+        CryptoHash,
+    ) = 1,
+    TxStatusResponse(Box<FinalExecutionOutcomeView>) = 2,
+    PartialEncodedChunkRequest(PartialEncodedChunkRequestMsg) = 3,
+    PartialEncodedChunkResponse(PartialEncodedChunkResponseMsg) = 4,
     /// Ping/Pong used for testing networking and routing.
-    Ping(Ping),
-    Pong(Pong),
-    ChunkStateWitnessAck(ChunkStateWitnessAck),
-    StatePartRequest(StatePartRequest),
-    PartialEncodedContractDeploys(PartialEncodedContractDeploys),
-    StateHeaderRequest(StateHeaderRequest),
-    StateRequestAck(StateRequestAck),
+    Ping(Ping) = 5,
+    Pong(Pong) = 6,
+    ChunkStateWitnessAck(ChunkStateWitnessAck) = 7,
+    StatePartRequest(StatePartRequest) = 8,
+    PartialEncodedContractDeploys(PartialEncodedContractDeploys) = 9,
+    StateHeaderRequest(StateHeaderRequest) = 10,
+    StateRequestAck(StateRequestAck) = 11,
     // Moved to T1
-    // PartialEncodedChunkForward(PartialEncodedChunkForwardMsg),
+    // PartialEncodedChunkForward(PartialEncodedChunkForwardMsg) = 12,
+}
+
+/// The routed reply that answers a routed request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutedResponseKind {
+    Pong,
+    TxStatusResponse,
+    PartialEncodedChunkResponse,
 }
 
 impl T2MessageBody {
@@ -733,6 +1156,40 @@ impl T2MessageBody {
 
     pub fn allow_sending_to_self(&self) -> bool {
         false
+    }
+
+    /// A `TxStatusResponse` is the only routed reply whose payload is itself the answer:
+    /// the receiver has no committed data to check it against, unlike a
+    /// `PartialEncodedChunkResponse`, whose parts and receipts are verified against the
+    /// locally stored chunk header. Its one sender addresses it to the route back hash of
+    /// the `TxStatusRequest` that asked for it, so one addressed to our `PeerId` answers
+    /// no request this node made.
+    pub fn must_arrive_on_route_back(&self) -> bool {
+        matches!(self, T2MessageBody::TxStatusResponse(_))
+    }
+
+    /// The reply this body asks for, when it is a request that expects one.
+    pub fn requested_response_kind(&self) -> Option<RoutedResponseKind> {
+        match self {
+            T2MessageBody::Ping(_) => Some(RoutedResponseKind::Pong),
+            T2MessageBody::TxStatusRequest(_, _) => Some(RoutedResponseKind::TxStatusResponse),
+            T2MessageBody::PartialEncodedChunkRequest(_) => {
+                Some(RoutedResponseKind::PartialEncodedChunkResponse)
+            }
+            _ => None,
+        }
+    }
+
+    /// The reply this body is, when it is a reply.
+    pub fn response_kind(&self) -> Option<RoutedResponseKind> {
+        match self {
+            T2MessageBody::Pong(_) => Some(RoutedResponseKind::Pong),
+            T2MessageBody::TxStatusResponse(_) => Some(RoutedResponseKind::TxStatusResponse),
+            T2MessageBody::PartialEncodedChunkResponse(_) => {
+                Some(RoutedResponseKind::PartialEncodedChunkResponse)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -746,47 +1203,39 @@ impl T2MessageBody {
     strum::IntoStaticStr,
     ProtocolSchema,
 )]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum RoutedMessageBody {
-    BlockApproval(Approval),
-    ForwardTx(SignedTransaction),
-    TxStatusRequest(AccountId, CryptoHash),
-    TxStatusResponse(FinalExecutionOutcomeView),
-    /// Not used, but needed for borsh backward compatibility.
-    _UnusedQueryRequest,
-    _UnusedQueryResponse,
-    _UnusedReceiptOutcomeRequest(CryptoHash),
-    _UnusedReceiptOutcomeResponse,
-    _UnusedStateRequestHeader,
-    _UnusedStateRequestPart,
-    _UnusedStateResponse,
-    PartialEncodedChunkRequest(PartialEncodedChunkRequestMsg),
-    PartialEncodedChunkResponse(PartialEncodedChunkResponseMsg),
-    _UnusedPartialEncodedChunk,
+    BlockApproval(Approval) = 0,
+    ForwardTx(TransactionEnvelope) = 1,
+    TxStatusRequest(AccountId, CryptoHash) = 2,
+    TxStatusResponse(FinalExecutionOutcomeView) = 3,
+    PartialEncodedChunkRequest(PartialEncodedChunkRequestMsg) = 11,
+    PartialEncodedChunkResponse(PartialEncodedChunkResponseMsg) = 12,
     /// Ping/Pong used for testing networking and routing.
-    Ping(Ping),
-    Pong(Pong),
-    VersionedPartialEncodedChunk(PartialEncodedChunk),
-    _UnusedVersionedStateResponse,
-    PartialEncodedChunkForward(PartialEncodedChunkForwardMsg),
-    _UnusedChunkStateWitness,
-    _UnusedChunkEndorsement,
-    ChunkStateWitnessAck(ChunkStateWitnessAck),
-    PartialEncodedStateWitness(PartialEncodedStateWitness),
-    PartialEncodedStateWitnessForward(PartialEncodedStateWitness),
-    VersionedChunkEndorsement(ChunkEndorsement),
-    /// Not used, but needed for borsh backward compatibility.
-    _UnusedEpochSyncRequest,
-    _UnusedEpochSyncResponse(CompressedEpochSyncProof),
-    StatePartRequest(StatePartRequest),
-    ChunkContractAccesses(ChunkContractAccesses),
-    ContractCodeRequest(ContractCodeRequest),
-    ContractCodeResponse(ContractCodeResponse),
-    PartialEncodedContractDeploys(PartialEncodedContractDeploys),
-    StateHeaderRequest(StateHeaderRequest),
-    SpicePartialData(SpicePartialData),
-    StateRequestAck(StateRequestAck),
-    SpiceChunkEndorsement(SpiceChunkEndorsement),
-    SpicePartialDataRequest(SpicePartialDataRequest),
+    Ping(Ping) = 14,
+    Pong(Pong) = 15,
+    VersionedPartialEncodedChunk(PartialEncodedChunk) = 16,
+    PartialEncodedChunkForward(PartialEncodedChunkForwardMsg) = 18,
+    ChunkStateWitnessAck(ChunkStateWitnessAck) = 21,
+    PartialEncodedStateWitness(PartialEncodedStateWitness) = 22,
+    PartialEncodedStateWitnessForward(PartialEncodedStateWitness) = 23,
+    VersionedChunkEndorsement(ChunkEndorsement) = 24,
+    StatePartRequest(StatePartRequest) = 27,
+    ChunkContractAccesses(ChunkContractAccesses) = 28,
+    ContractCodeRequest(ContractCodeRequest) = 29,
+    ContractCodeResponse(ContractCodeResponse) = 30,
+    PartialEncodedContractDeploys(PartialEncodedContractDeploys) = 31,
+    StateHeaderRequest(StateHeaderRequest) = 32,
+    SpicePartialData(SpicePartialData) = 33,
+    StateRequestAck(StateRequestAck) = 34,
+    SpiceChunkEndorsement(SpiceChunkEndorsement) = 35,
+    SpiceDataRequest(SpiceDataRequest) = 36,
+    SpiceChunkContractAccesses(SpiceChunkContractAccesses) = 37,
+    SpiceContractCodeRequest(SpiceContractCodeRequest) = 38,
+    SpiceContractCodeResponse(SpiceContractCodeResponse) = 39,
+    VersionedPartialEncodedStateWitness(VersionedPartialEncodedStateWitness) = 40,
+    VersionedPartialEncodedStateWitnessForward(VersionedPartialEncodedStateWitness) = 41,
 }
 
 impl RoutedMessageBody {
@@ -811,68 +1260,10 @@ impl RoutedMessageBody {
         match self {
             RoutedMessageBody::PartialEncodedStateWitness(_)
             | RoutedMessageBody::PartialEncodedStateWitnessForward(_)
+            | RoutedMessageBody::VersionedPartialEncodedStateWitness(_)
+            | RoutedMessageBody::VersionedPartialEncodedStateWitnessForward(_)
             | RoutedMessageBody::VersionedChunkEndorsement(_) => true,
             _ => false,
-        }
-    }
-
-    pub fn is_t1(&self) -> bool {
-        match self {
-            RoutedMessageBody::BlockApproval(_)
-            | RoutedMessageBody::VersionedPartialEncodedChunk(_)
-            | RoutedMessageBody::PartialEncodedChunkForward(_)
-            | RoutedMessageBody::PartialEncodedStateWitness(_)
-            | RoutedMessageBody::PartialEncodedStateWitnessForward(_)
-            | RoutedMessageBody::VersionedChunkEndorsement(_)
-            | RoutedMessageBody::ChunkContractAccesses(_)
-            | RoutedMessageBody::ContractCodeRequest(_)
-            | RoutedMessageBody::ContractCodeResponse(_)
-            | RoutedMessageBody::SpicePartialData(_)
-            | RoutedMessageBody::SpiceChunkEndorsement(_)
-            | RoutedMessageBody::SpicePartialDataRequest(..) => true,
-            _ => false,
-        }
-    }
-
-    pub fn is_used(&self) -> bool {
-        match self {
-            RoutedMessageBody::_UnusedQueryRequest
-            | RoutedMessageBody::_UnusedQueryResponse
-            | RoutedMessageBody::_UnusedReceiptOutcomeRequest(_)
-            | RoutedMessageBody::_UnusedReceiptOutcomeResponse
-            | RoutedMessageBody::_UnusedStateRequestHeader
-            | RoutedMessageBody::_UnusedStateRequestPart
-            | RoutedMessageBody::_UnusedStateResponse
-            | RoutedMessageBody::_UnusedPartialEncodedChunk
-            | RoutedMessageBody::_UnusedVersionedStateResponse
-            | RoutedMessageBody::_UnusedChunkStateWitness
-            | RoutedMessageBody::_UnusedChunkEndorsement
-            | RoutedMessageBody::_UnusedEpochSyncRequest
-            | RoutedMessageBody::_UnusedEpochSyncResponse(_) => false,
-            RoutedMessageBody::BlockApproval(_)
-            | RoutedMessageBody::ForwardTx(_)
-            | RoutedMessageBody::TxStatusRequest(_, _)
-            | RoutedMessageBody::TxStatusResponse(_)
-            | RoutedMessageBody::PartialEncodedChunkRequest(_)
-            | RoutedMessageBody::PartialEncodedChunkResponse(_)
-            | RoutedMessageBody::Ping(_)
-            | RoutedMessageBody::Pong(_)
-            | RoutedMessageBody::VersionedPartialEncodedChunk(_)
-            | RoutedMessageBody::PartialEncodedChunkForward(_)
-            | RoutedMessageBody::ChunkStateWitnessAck(_)
-            | RoutedMessageBody::PartialEncodedStateWitness(_)
-            | RoutedMessageBody::PartialEncodedStateWitnessForward(_)
-            | RoutedMessageBody::VersionedChunkEndorsement(_)
-            | RoutedMessageBody::StatePartRequest(_)
-            | RoutedMessageBody::ChunkContractAccesses(_)
-            | RoutedMessageBody::ContractCodeRequest(_)
-            | RoutedMessageBody::ContractCodeResponse(_)
-            | RoutedMessageBody::PartialEncodedContractDeploys(_)
-            | RoutedMessageBody::StateHeaderRequest(_)
-            | RoutedMessageBody::SpicePartialData(_)
-            | RoutedMessageBody::StateRequestAck(_)
-            | RoutedMessageBody::SpiceChunkEndorsement(_)
-            | RoutedMessageBody::SpicePartialDataRequest(_) => true,
         }
     }
 }
@@ -890,15 +1281,8 @@ impl fmt::Debug for RoutedMessageBody {
                 write!(f, "TxStatusRequest({}, {})", account_id, hash)
             }
             RoutedMessageBody::TxStatusResponse(response) => {
-                write!(f, "TxStatusResponse({})", response.transaction.hash)
+                write!(f, "TxStatusResponse({})", response.transaction.id())
             }
-            RoutedMessageBody::_UnusedQueryRequest => write!(f, "QueryRequest"),
-            RoutedMessageBody::_UnusedQueryResponse => write!(f, "QueryResponse"),
-            RoutedMessageBody::_UnusedReceiptOutcomeRequest(_) => write!(f, "ReceiptRequest"),
-            RoutedMessageBody::_UnusedReceiptOutcomeResponse => write!(f, "ReceiptResponse"),
-            RoutedMessageBody::_UnusedStateRequestHeader => write!(f, "StateRequestHeader"),
-            RoutedMessageBody::_UnusedStateRequestPart => write!(f, "StateRequestPart"),
-            RoutedMessageBody::_UnusedStateResponse => write!(f, "StateResponse"),
             RoutedMessageBody::PartialEncodedChunkRequest(request) => {
                 write!(f, "PartialChunkRequest({:?}, {:?})", request.chunk_hash, request.part_ords)
             }
@@ -908,7 +1292,6 @@ impl fmt::Debug for RoutedMessageBody {
                 response.chunk_hash,
                 response.parts.iter().map(|p| p.part_ord).collect::<Vec<_>>()
             ),
-            RoutedMessageBody::_UnusedPartialEncodedChunk => write!(f, "PartialEncodedChunk"),
             RoutedMessageBody::VersionedPartialEncodedChunk(_) => {
                 write!(f, "VersionedPartialEncodedChunk(?)")
             }
@@ -920,9 +1303,6 @@ impl fmt::Debug for RoutedMessageBody {
             ),
             RoutedMessageBody::Ping(_) => write!(f, "Ping"),
             RoutedMessageBody::Pong(_) => write!(f, "Pong"),
-            RoutedMessageBody::_UnusedVersionedStateResponse => write!(f, "VersionedStateResponse"),
-            RoutedMessageBody::_UnusedChunkStateWitness => write!(f, "ChunkStateWitness"),
-            RoutedMessageBody::_UnusedChunkEndorsement => write!(f, "ChunkEndorsement"),
             RoutedMessageBody::ChunkStateWitnessAck(ack, ..) => {
                 f.debug_tuple("ChunkStateWitnessAck").field(&ack.chunk_hash).finish()
             }
@@ -935,14 +1315,10 @@ impl fmt::Debug for RoutedMessageBody {
             RoutedMessageBody::VersionedChunkEndorsement(_) => {
                 write!(f, "VersionedChunkEndorsement")
             }
-            RoutedMessageBody::_UnusedEpochSyncRequest => write!(f, "EpochSyncRequest"),
-            RoutedMessageBody::_UnusedEpochSyncResponse(_) => {
-                write!(f, "EpochSyncResponse")
-            }
             RoutedMessageBody::StatePartRequest(request) => write!(
                 f,
-                "StatePartRequest(sync_hash={:?}, shard_id={:?}, part_id={:?})",
-                request.sync_hash, request.shard_id, request.part_id,
+                "StatePartRequest(sync_hash={:?}, shard_id={:?}, part_idx={:?})",
+                request.sync_hash, request.shard_id, request.part_idx,
             ),
             RoutedMessageBody::ChunkContractAccesses(accesses) => {
                 write!(f, "ChunkContractAccesses(code_hashes={:?})", accesses.contracts())
@@ -961,8 +1337,8 @@ impl fmt::Debug for RoutedMessageBody {
             ),
             RoutedMessageBody::StateRequestAck(ack) => write!(
                 f,
-                "StateRequestAck(sync_hash={:?}, shard_id={:?}, header_or_part_id={:?}, body={:?})",
-                ack.sync_hash, ack.shard_id, ack.part_id_or_header, ack.body,
+                "StateRequestAck(sync_hash={:?}, shard_id={:?}, part_or_header={:?}, body={:?})",
+                ack.sync_hash, ack.shard_id, ack.part_or_header, ack.body,
             ),
             RoutedMessageBody::SpicePartialData(spice_partial_data) => write!(
                 f,
@@ -973,8 +1349,23 @@ impl fmt::Debug for RoutedMessageBody {
             RoutedMessageBody::SpiceChunkEndorsement(_) => {
                 write!(f, "SpiceChunkEndorsement")
             }
-            RoutedMessageBody::SpicePartialDataRequest(request) => {
-                write!(f, "SpicePartialDataRequest({:?})", request)
+            RoutedMessageBody::SpiceDataRequest(request) => {
+                write!(f, "SpiceDataRequest({:?})", request)
+            }
+            RoutedMessageBody::SpiceChunkContractAccesses(accesses) => {
+                write!(f, "SpiceChunkContractAccesses(code_hashes={:?})", accesses.contracts())
+            }
+            RoutedMessageBody::SpiceContractCodeRequest(request) => {
+                write!(f, "SpiceContractCodeRequest(code_hashes={:?})", request.contracts())
+            }
+            RoutedMessageBody::SpiceContractCodeResponse(response) => {
+                write!(f, "SpiceContractCodeResponse(chunk_id={:?})", response.chunk_id())
+            }
+            RoutedMessageBody::VersionedPartialEncodedStateWitness(_) => {
+                write!(f, "VersionedPartialEncodedStateWitness")
+            }
+            RoutedMessageBody::VersionedPartialEncodedStateWitnessForward(_) => {
+                write!(f, "VersionedPartialEncodedStateWitnessForward")
             }
         }
     }
@@ -1019,8 +1410,23 @@ impl From<TieredMessageBody> for RoutedMessageBody {
                 T1MessageBody::SpiceChunkEndorsement(chunk_endorsement) => {
                     RoutedMessageBody::SpiceChunkEndorsement(chunk_endorsement)
                 }
-                T1MessageBody::SpicePartialDataRequest(request) => {
-                    RoutedMessageBody::SpicePartialDataRequest(request)
+                T1MessageBody::SpiceDataRequest(request) => {
+                    RoutedMessageBody::SpiceDataRequest(request)
+                }
+                T1MessageBody::SpiceChunkContractAccesses(accesses) => {
+                    RoutedMessageBody::SpiceChunkContractAccesses(accesses)
+                }
+                T1MessageBody::SpiceContractCodeRequest(request) => {
+                    RoutedMessageBody::SpiceContractCodeRequest(request)
+                }
+                T1MessageBody::SpiceContractCodeResponse(response) => {
+                    RoutedMessageBody::SpiceContractCodeResponse(response)
+                }
+                T1MessageBody::VersionedPartialEncodedStateWitness(witness) => {
+                    RoutedMessageBody::VersionedPartialEncodedStateWitness(witness)
+                }
+                T1MessageBody::VersionedPartialEncodedStateWitnessForward(witness) => {
+                    RoutedMessageBody::VersionedPartialEncodedStateWitnessForward(witness)
                 }
             },
             TieredMessageBody::T2(body) => match *body {
@@ -1065,7 +1471,9 @@ impl From<TieredMessageBody> for RoutedMessageBody {
     }
 }
 
-/// TODO(13709): Remove V1 support after forward compatible release.
+/// Routed message as encoded in the protobuf `routed` field, the only wire format for routed
+/// messages. It is deliberately not a variant of `RoutedMessage`, so it cannot be received over
+/// borsh.
 #[derive(
     borsh::BorshSerialize, borsh::BorshDeserialize, PartialEq, Eq, Clone, Debug, ProtocolSchema,
 )]
@@ -1085,39 +1493,18 @@ pub struct RoutedMessageV1 {
     pub body: RoutedMessageBody,
 }
 
-#[derive(PartialEq, Eq, Clone, Debug, ProtocolSchema)]
-pub struct RoutedMessageV2 {
-    /// Message
-    pub msg: RoutedMessageV1,
-    /// The time the Routed message was created by `author`.
-    pub created_at: Option<time::Utc>,
-    /// Number of peers this routed message traveled through.
-    /// Doesn't include the peers that are the source and the destination of the message.
-    pub num_hops: u32,
-}
-
-impl BorshSerialize for RoutedMessageV2 {
-    fn serialize<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        self.msg.serialize(writer)?;
-        self.created_at.map(|t| t.unix_timestamp()).serialize(writer)?;
-        self.num_hops.serialize(writer)
-    }
-}
-
-impl BorshDeserialize for RoutedMessageV2 {
-    fn deserialize_reader<R: Read>(reader: &mut R) -> std::io::Result<Self> {
-        let msg = RoutedMessageV1::deserialize_reader(reader)?;
-        let created_at = Option::<i64>::deserialize_reader(reader)?
-            .map(|t| time::Utc::from_unix_timestamp(t).unwrap());
-        let num_hops = u32::deserialize_reader(reader)?;
-        Ok(Self { msg, created_at, num_hops })
-    }
-}
-
-/// V3 message will remove the signature field for T1.
 /// Contains the body as a `TieredMessageBody` instead of `RoutedMessageBody`.
 /// All other fields are the same as in previous versions.
-#[derive(BorshDeserialize, BorshSerialize, PartialEq, Eq, Clone, Debug, ProtocolSchema)]
+#[derive(
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    BorshSerialize,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    ProtocolSchema,
+)]
 pub struct RoutedMessageV3 {
     /// Peer id to which this message is directed.
     /// If `target` is hash, this message should be routed back.
@@ -1129,9 +1516,9 @@ pub struct RoutedMessageV3 {
     pub ttl: u8,
     /// Message
     pub body: TieredMessageBody,
-    /// Signature only for T2 messages.
-    pub signature: Option<Signature>,
-    /// The time the Routed message was created by `author`.
+    /// Signature from `author` over `target`, `author` and `body`.
+    pub signature: Signature,
+    /// The time the Routed message was created by `author`, in nanoseconds since the unix epoch.
     pub created_at: Option<i64>,
     /// Number of peers this routed message traveled through.
     /// Doesn't include the peers that are the source and the destination of the message.
@@ -1149,27 +1536,11 @@ impl RoutedMessageV3 {
     }
 
     pub fn verify(&self) -> bool {
-        if self.body.is_t1() {
-            true
-        } else {
-            let Some(signature) = &self.signature else {
-                return false;
-            };
-            signature.verify(self.hash_tiered().as_ref(), self.author.public_key())
-        }
+        self.signature.verify(self.hash_tiered().as_ref(), self.author.public_key())
     }
 
     pub fn expect_response(&self) -> bool {
-        if let TieredMessageBody::T2(body) = &self.body {
-            matches!(
-                **body,
-                T2MessageBody::Ping(_)
-                    | T2MessageBody::TxStatusRequest(_, _)
-                    | T2MessageBody::PartialEncodedChunkRequest(_)
-            )
-        } else {
-            false
-        }
+        self.body.requested_response_kind().is_some()
     }
 
     /// Return true if ttl is positive after decreasing ttl by one, false otherwise.
@@ -1192,23 +1563,20 @@ impl From<RoutedMessageV3> for RoutedMessage {
 /// sender of the package should be banned instead.
 /// If target is hash, it is a message that should be routed back using the same path used to route
 /// the request in first place. It is the hash of the request message.
-#[derive(BorshSerialize, BorshDeserialize, PartialEq, Eq, Clone, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    ProtocolSchema,
+)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum RoutedMessage {
-    V1(RoutedMessageV1),
-    V2(RoutedMessageV2),
-    V3(RoutedMessageV3),
-}
-
-impl From<RoutedMessageV1> for RoutedMessage {
-    fn from(msg: RoutedMessageV1) -> Self {
-        RoutedMessage::V1(msg)
-    }
-}
-
-impl From<RoutedMessageV2> for RoutedMessage {
-    fn from(msg: RoutedMessageV2) -> Self {
-        RoutedMessage::V2(msg)
-    }
+    V3(RoutedMessageV3) = 2,
 }
 
 impl RoutedMessage {
@@ -1220,108 +1588,68 @@ impl RoutedMessage {
         CryptoHash::hash_borsh(RoutedMessageNoSignature { target, author: source, body })
     }
 
-    /// Get the V1 message from the current version. Used for serializations (only V1 is sent over the wire).
-    /// TODO(13709): Remove V1 support after forward compatible release.
-    pub fn msg_v1(self) -> RoutedMessageV1 {
-        match self {
-            RoutedMessage::V1(msg) => msg,
-            RoutedMessage::V2(msg) => msg.msg,
-            RoutedMessage::V3(msg) => RoutedMessageV1 {
-                target: msg.target,
-                author: msg.author,
-                ttl: msg.ttl,
-                body: msg.body.into(),
-                signature: msg.signature.unwrap_or_else(|| {
-                    tracing::error!(
-                        target: "network",
-                        "signature is missing, this should not yet happen"
-                    );
-                    Signature::default()
-                }),
-            },
-        }
-    }
-
     pub fn target(&self) -> &PeerIdOrHash {
         match self {
-            RoutedMessage::V1(msg) => &msg.target,
-            RoutedMessage::V2(msg) => &msg.msg.target,
             RoutedMessage::V3(msg) => &msg.target,
         }
     }
 
-    pub fn signature(&self) -> Option<&Signature> {
+    pub fn signature(&self) -> &Signature {
         match self {
-            RoutedMessage::V1(msg) => Some(&msg.signature),
-            RoutedMessage::V2(msg) => Some(&msg.msg.signature),
-            RoutedMessage::V3(msg) => msg.signature.as_ref(),
+            RoutedMessage::V3(msg) => &msg.signature,
         }
     }
 
     pub fn author(&self) -> &PeerId {
         match self {
-            RoutedMessage::V1(msg) => &msg.author,
-            RoutedMessage::V2(msg) => &msg.msg.author,
             RoutedMessage::V3(msg) => &msg.author,
         }
     }
 
     pub fn body(&self) -> &TieredMessageBody {
-        // Old versions should be upgraded to V3.
         match self {
-            RoutedMessage::V1(_) | RoutedMessage::V2(_) => unreachable!(),
             RoutedMessage::V3(msg) => &msg.body,
         }
     }
 
-    pub fn body_owned(mut self) -> TieredMessageBody {
-        self.upgrade_to_v3();
-        let RoutedMessage::V3(msg) = self else { unreachable!() };
-        msg.body
+    pub fn body_owned(self) -> TieredMessageBody {
+        match self {
+            RoutedMessage::V3(msg) => msg.body,
+        }
     }
 
     pub fn created_at(&self) -> Option<i64> {
         match self {
-            RoutedMessage::V1(_) => None,
-            RoutedMessage::V2(msg) => msg.created_at.map(|t| t.unix_timestamp()),
             RoutedMessage::V3(msg) => msg.created_at,
         }
     }
 
     pub fn num_hops(&self) -> u32 {
         match self {
-            RoutedMessage::V1(_) => 0,
-            RoutedMessage::V2(msg) => msg.num_hops,
             RoutedMessage::V3(msg) => msg.num_hops,
         }
     }
 
     pub fn num_hops_mut(&mut self) -> &mut u32 {
-        self.upgrade_to_v3();
-        let RoutedMessage::V3(msg) = self else { unreachable!() };
-        &mut msg.num_hops
+        match self {
+            RoutedMessage::V3(msg) => &mut msg.num_hops,
+        }
     }
 
     pub fn hash(&self) -> CryptoHash {
         match self {
-            RoutedMessage::V1(msg) => msg.hash(),
-            RoutedMessage::V2(msg) => msg.msg.hash(),
             RoutedMessage::V3(msg) => msg.hash_tiered(),
         }
     }
 
     pub fn verify(&self) -> bool {
         match self {
-            RoutedMessage::V1(msg) => msg.verify(),
-            RoutedMessage::V2(msg) => msg.msg.verify(),
             RoutedMessage::V3(msg) => msg.verify(),
         }
     }
 
     pub fn expect_response(&self) -> bool {
         match self {
-            RoutedMessage::V1(msg) => msg.expect_response(),
-            RoutedMessage::V2(msg) => msg.msg.expect_response(),
             RoutedMessage::V3(msg) => msg.expect_response(),
         }
     }
@@ -1329,49 +1657,19 @@ impl RoutedMessage {
     /// Return true if ttl is positive after decreasing ttl by one, false otherwise.
     pub fn decrease_ttl(&mut self) -> bool {
         match self {
-            RoutedMessage::V1(msg) => msg.decrease_ttl(),
-            RoutedMessage::V2(msg) => msg.msg.decrease_ttl(),
             RoutedMessage::V3(msg) => msg.decrease_ttl(),
         }
     }
 
     pub fn body_variant(&self) -> &'static str {
         match self {
-            RoutedMessage::V1(msg) => (&msg.body).into(),
-            RoutedMessage::V2(msg) => (&msg.msg.body).into(),
             RoutedMessage::V3(msg) => msg.body.variant(),
         }
     }
 
     pub fn ttl(&self) -> u8 {
         match self {
-            RoutedMessage::V1(msg) => msg.ttl,
-            RoutedMessage::V2(msg) => msg.msg.ttl,
             RoutedMessage::V3(msg) => msg.ttl,
-        }
-    }
-
-    fn upgrade_to_v3(&mut self) {
-        if let RoutedMessage::V1(msg) = self {
-            *self = RoutedMessage::V3(RoutedMessageV3 {
-                target: msg.target.clone(),
-                author: msg.author.clone(),
-                ttl: msg.ttl,
-                body: TieredMessageBody::from_routed(msg.body.clone()),
-                signature: Some(msg.signature.clone()),
-                created_at: None,
-                num_hops: 0,
-            });
-        } else if let RoutedMessage::V2(msg) = self {
-            *self = RoutedMessage::V3(RoutedMessageV3 {
-                target: msg.msg.target.clone(),
-                author: msg.msg.author.clone(),
-                ttl: msg.msg.ttl,
-                body: TieredMessageBody::from_routed(msg.msg.body.clone()),
-                signature: Some(msg.msg.signature.clone()),
-                created_at: msg.created_at.map(|t| t.unix_timestamp()),
-                num_hops: msg.num_hops,
-            });
         }
     }
 }
@@ -1383,34 +1681,10 @@ struct RoutedMessageNoSignature<'a> {
     body: &'a RoutedMessageBody,
 }
 
-impl RoutedMessageV1 {
-    pub fn hash(&self) -> CryptoHash {
-        RoutedMessage::build_hash(&self.target, &self.author, &self.body)
-    }
-
-    pub fn verify(&self) -> bool {
-        self.signature.verify(self.hash().as_ref(), self.author.public_key())
-    }
-
-    pub fn expect_response(&self) -> bool {
-        matches!(
-            self.body,
-            RoutedMessageBody::Ping(_)
-                | RoutedMessageBody::TxStatusRequest(_, _)
-                | RoutedMessageBody::PartialEncodedChunkRequest(_)
-        )
-    }
-
-    /// Return true if ttl is positive after decreasing ttl by one, false otherwise.
-    pub fn decrease_ttl(&mut self) -> bool {
-        self.ttl = self.ttl.saturating_sub(1);
-        self.ttl > 0
-    }
-}
-
 #[derive(
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -1418,16 +1692,25 @@ impl RoutedMessageV1 {
     Hash,
     ProtocolSchema,
 )]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum PeerIdOrHash {
-    PeerId(PeerId),
-    Hash(CryptoHash),
+    PeerId(PeerId) = 0,
+    Hash(CryptoHash) = 1,
 }
 
 /// Message for chunk part owners to forward their parts to validators tracking that shard.
 /// This reduces the number of requests a node tracking a shard needs to send to obtain enough
 /// parts to reconstruct the message (in the best case no such requests are needed).
 #[derive(
-    Clone, Debug, Eq, PartialEq, borsh::BorshSerialize, borsh::BorshDeserialize, ProtocolSchema,
+    Clone,
+    Debug,
+    Eq,
+    PartialEq,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct PartialEncodedChunkForwardMsg {
     pub chunk_hash: ChunkHash,
@@ -1444,6 +1727,7 @@ pub struct PartialEncodedChunkForwardMsg {
 #[derive(
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -1460,6 +1744,7 @@ pub struct Ping {
 #[derive(
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     PartialEq,
     Eq,
     Clone,
@@ -1496,7 +1781,14 @@ impl PartialEncodedChunkForwardMsg {
 }
 
 #[derive(
-    Clone, Debug, Eq, PartialEq, borsh::BorshSerialize, borsh::BorshDeserialize, ProtocolSchema,
+    Clone,
+    Debug,
+    Eq,
+    PartialEq,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct PartialEncodedChunkRequestMsg {
     pub chunk_hash: ChunkHash,
@@ -1505,7 +1797,14 @@ pub struct PartialEncodedChunkRequestMsg {
 }
 
 #[derive(
-    Clone, Debug, Eq, PartialEq, borsh::BorshSerialize, borsh::BorshDeserialize, ProtocolSchema,
+    Clone,
+    Debug,
+    Eq,
+    PartialEq,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct PartialEncodedChunkResponseMsg {
     pub chunk_hash: ChunkHash,
@@ -1514,7 +1813,14 @@ pub struct PartialEncodedChunkResponseMsg {
 }
 
 #[derive(
-    PartialEq, Eq, Clone, Debug, borsh::BorshSerialize, borsh::BorshDeserialize, ProtocolSchema,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct StateResponseInfoV1 {
     pub shard_id: ShardId,
@@ -1523,7 +1829,14 @@ pub struct StateResponseInfoV1 {
 }
 
 #[derive(
-    PartialEq, Eq, Clone, Debug, borsh::BorshSerialize, borsh::BorshDeserialize, ProtocolSchema,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    ProtocolSchema,
 )]
 pub struct StateResponseInfoV2 {
     pub shard_id: ShardId,
@@ -1532,11 +1845,20 @@ pub struct StateResponseInfoV2 {
 }
 
 #[derive(
-    PartialEq, Eq, Clone, Debug, borsh::BorshSerialize, borsh::BorshDeserialize, ProtocolSchema,
+    PartialEq,
+    Eq,
+    Clone,
+    Debug,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
+    ProtocolSchema,
 )]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum StateResponseInfo {
-    V1(Box<StateResponseInfoV1>),
-    V2(Box<StateResponseInfoV2>),
+    V1(Box<StateResponseInfoV1>) = 0,
+    V2(Box<StateResponseInfoV2>) = 1,
 }
 
 impl StateResponseInfo {
@@ -1554,10 +1876,10 @@ impl StateResponseInfo {
         }
     }
 
-    pub fn part_id(&self) -> Option<u64> {
+    pub fn part_idx(&self) -> Option<StatePartIndex> {
         match self {
-            Self::V1(info) => info.state_response.part_id(),
-            Self::V2(info) => info.state_response.part_id(),
+            Self::V1(info) => info.state_response.part_idx(),
+            Self::V2(info) => info.state_response.part_idx(),
         }
     }
 
@@ -1593,14 +1915,14 @@ impl RawRoutedMessage {
         let author = PeerId::new(node_key.public_key());
         let body = RoutedMessageBody::from(self.body.clone());
         let hash = RoutedMessage::build_hash(&self.target, &author, &body);
-        let signature = Some(node_key.sign(hash.as_ref()));
+        let signature = node_key.sign(hash.as_ref());
         RoutedMessage::V3(RoutedMessageV3 {
             target: self.target,
             author,
             signature,
             ttl: routed_message_ttl,
             body: self.body,
-            created_at: now.map(|t| t.unix_timestamp()),
+            created_at: now.map(to_unix_nanos_i64),
             num_hops: 0,
         })
     }

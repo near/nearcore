@@ -1,14 +1,22 @@
+use super::setup::{
+    TEST_SEED, setup_client_with_runtime, setup_synchronous_shards_manager,
+    setup_tx_request_handler,
+};
+use super::test_env::{AccountIndices, TestEnv};
+use crate::utils::mock_partial_witness_adapter::MockPartialWitnessAdapter;
 use itertools::{Itertools, multizip};
+use near_async::ActorSystem;
 use near_async::messaging::{IntoMultiSender, IntoSender, noop};
 use near_async::time::Clock;
-use near_chain::state_snapshot_actor::SnapshotCallbacks;
+use near_chain::spice::chunk_application::ChunkPersistenceConfig;
+use near_chain::state_snapshot_actor::{SnapshotCallbacks, snapshot_hash_for_block};
 use near_chain::types::RuntimeAdapter;
-use near_chain::{ApplyChunksIterationMode, Block, ChainGenesis};
+use near_chain::{Block, ChainGenesis};
 use near_chain_configs::{
     Genesis, GenesisConfig, MutableConfigValue, ProtocolVersionCheckConfig, TrackedShardsConfig,
 };
 use near_chunks::test_utils::MockClientAdapterForShardsManager;
-use near_client::chunk_executor_actor::testonly::TestonlySyncChunkExecutorActor;
+use near_client::spice::chunk_executor_actor::testonly::TestonlySyncChunkExecutorActor;
 use near_client::{ChunkValidationActor, Client};
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_epoch_manager::{EpochManager, EpochManagerHandle};
@@ -27,16 +35,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::utils::mock_partial_witness_adapter::MockPartialWitnessAdapter;
-
-use super::setup::{
-    TEST_SEED, setup_client_with_runtime, setup_synchronous_shards_manager,
-    setup_tx_request_handler,
-};
-use super::test_env::{AccountIndices, TestEnv};
-use near_async::ActorSystem;
-
-/// A builder for the TestEnv structure.
 pub struct TestEnvBuilder {
     clock: Option<Clock>,
     genesis_config: GenesisConfig,
@@ -56,9 +54,15 @@ pub struct TestEnvBuilder {
     enable_split_store: bool,
     save_trie_changes: bool,
     save_tx_outcomes: bool,
+    save_receipt_to_tx: bool,
     state_snapshot_enabled: bool,
     track_all_shards: bool,
     protocol_version_check: ProtocolVersionCheckConfig,
+    transaction_pool_size_limit: Option<u64>,
+    // Owns the temporary home directories in `home_dirs`. Must stay the last
+    // field: if the builder is dropped without `build()`, the directories are
+    // removed after the stores opened in them are dropped.
+    home_dir_guards: Vec<tempfile::TempDir>,
 }
 
 /// Builder for the [`TestEnv`] structure.
@@ -85,9 +89,12 @@ impl TestEnvBuilder {
             enable_split_store: false,
             save_trie_changes: true,
             save_tx_outcomes: true,
+            save_receipt_to_tx: true,
             state_snapshot_enabled: false,
             track_all_shards: false,
             protocol_version_check: Default::default(),
+            transaction_pool_size_limit: None,
+            home_dir_guards: Vec::new(),
         }
     }
 
@@ -158,13 +165,10 @@ impl TestEnvBuilder {
 
     fn ensure_home_dirs(mut self) -> Self {
         if self.home_dirs.is_none() {
-            let home_dirs = (0..self.clients.len())
-                .map(|_| {
-                    let temp_dir = tempfile::tempdir().unwrap();
-                    temp_dir.into_path()
-                })
-                .collect_vec();
-            self.home_dirs = Some(home_dirs)
+            let temp_dirs =
+                (0..self.clients.len()).map(|_| tempfile::tempdir().unwrap()).collect_vec();
+            self.home_dirs = Some(temp_dirs.iter().map(|d| d.path().to_path_buf()).collect_vec());
+            self.home_dir_guards = temp_dirs;
         }
         self
     }
@@ -362,6 +366,14 @@ impl TestEnvBuilder {
         self
     }
 
+    /// Overrides the per-shard transaction pool size limit (in bytes) on every
+    /// client built by this builder. When `None` the default (unbounded in tests)
+    /// is used.
+    pub fn transaction_pool_size_limit(mut self, limit: Option<u64>) -> Self {
+        self.transaction_pool_size_limit = limit;
+        self
+    }
+
     /// Sets track_all_shards flag to true or false.
     pub fn maybe_track_all_shards(mut self, track_all_shards: bool) -> Self {
         self.track_all_shards = track_all_shards;
@@ -438,6 +450,11 @@ impl TestEnvBuilder {
         self
     }
 
+    pub fn save_receipt_to_tx(mut self, save_receipt_to_tx: bool) -> Self {
+        self.save_receipt_to_tx = save_receipt_to_tx;
+        self
+    }
+
     pub fn protocol_version_check(
         mut self,
         protocol_version_check: ProtocolVersionCheckConfig,
@@ -452,7 +469,7 @@ impl TestEnvBuilder {
     /// client is created.  Similarly, if no validator seats were configured,
     /// one seat is configured.
     ///
-    /// Panics if `runtime_adapters` or `network_adapters` methods were used and
+    /// Panics if `runtimes` or `network_adapters` methods were used and
     /// the length of the vectors passed to them did not equal number of
     /// configured clients.
     pub fn build(self) -> TestEnv {
@@ -520,6 +537,9 @@ impl TestEnvBuilder {
             })
             .collect_vec();
         let actor_system = ActorSystem::new();
+        // A client's spice chunk executor shares its snapshot callbacks: under spice the executor
+        // takes the snapshot.
+        let mut spice_snapshot_callbacks = Vec::new();
         let (clients, chunk_validation_actors): (Vec<Client>, Vec<ChunkValidationActor>) =
             (0..num_clients)
                 .map(|i| {
@@ -541,10 +561,10 @@ impl TestEnvBuilder {
                         shard_uids: Vec<(ShardIndex, ShardUId)>,
                         block: Arc<Block>
                     | {
-                        let prev_block_hash = *block.header().prev_hash();
-                        tracing::info!(target: "state_snapshot", ?prev_block_hash, "make_snapshot_callback");
+                        let snapshot_hash = snapshot_hash_for_block(block.header());
+                        tracing::info!(target: "state_snapshot", ?snapshot_hash, "make_snapshot_callback");
                         tries.delete_state_snapshot();
-                        tries.create_state_snapshot(prev_block_hash, &shard_uids, &block).unwrap();
+                        tries.create_state_snapshot(snapshot_hash, &shard_uids, &block).unwrap();
                     });
                     let tries = runtime.get_tries();
                     let delete_snapshot_callback = Arc::new(move || {
@@ -555,6 +575,7 @@ impl TestEnvBuilder {
                         make_snapshot_callback,
                         delete_snapshot_callback,
                     };
+                    spice_snapshot_callbacks.push(snapshot_callbacks.clone());
                     setup_client_with_runtime(
                         clock.clone(),
                         actor_system.clone(),
@@ -569,7 +590,9 @@ impl TestEnvBuilder {
                         rng_seed,
                         self.enable_split_store,
                         self.save_tx_outcomes,
+                        self.save_receipt_to_tx,
                         self.protocol_version_check,
+                        self.transaction_pool_size_limit,
                         Some(snapshot_callbacks),
                         partial_witness_adapter.into_multi_sender(),
                         validator_signers[i].clone(),
@@ -601,12 +624,19 @@ impl TestEnvBuilder {
                     clients[i].shard_tracker.clone(),
                     network_adapters[i].as_multi_sender(),
                     validator_signers[i].clone(),
-                    ApplyChunksIterationMode::default(),
+                    ChunkPersistenceConfig {
+                        save_trie_changes: self.save_trie_changes,
+                        save_tx_outcomes: self.save_tx_outcomes,
+                        save_receipt_to_tx: self.save_receipt_to_tx,
+                        ..Default::default()
+                    },
+                    Some(spice_snapshot_callbacks[i].clone()),
                 )
             })
             .collect();
 
         TestEnv {
+            _home_dir_guards: self.home_dir_guards,
             clock,
             actor_system,
             chain_genesis,
@@ -626,10 +656,10 @@ impl TestEnvBuilder {
                     .map(|(index, client)| (client, index))
                     .collect(),
             ),
-            paused_blocks: Default::default(),
             seeds,
             enable_split_store: self.enable_split_store,
             save_tx_outcomes: self.save_tx_outcomes,
+            save_receipt_to_tx: self.save_receipt_to_tx,
             protocol_version_check: self.protocol_version_check,
         }
     }
@@ -646,5 +676,41 @@ impl TestEnvBuilder {
 
     pub fn state_snapshot_enabled(&self) -> bool {
         self.state_snapshot_enabled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TestEnv;
+
+    /// The home directories created for `real_stores()` are temporary and
+    /// must be removed when the built `TestEnv` is dropped.
+    #[test]
+    fn test_env_removes_home_dirs_on_drop() {
+        let builder = TestEnv::default_builder().real_stores();
+        let home_dirs = builder.home_dirs.clone().unwrap();
+        assert!(home_dirs.iter().all(|dir| dir.exists()));
+
+        drop(builder.build());
+
+        let leftovers: Vec<_> = home_dirs.iter().filter(|dir| dir.exists()).collect();
+        assert!(leftovers.is_empty(), "test env left home directories behind: {leftovers:?}");
+    }
+
+    /// A builder dropped without `build()` must also remove the home
+    /// directories it created for `real_stores()`.
+    #[test]
+    fn dropped_builder_removes_home_dirs() {
+        let builder = TestEnv::default_builder().real_stores();
+        let home_dirs = builder.home_dirs.clone().unwrap();
+        assert!(home_dirs.iter().all(|dir| dir.exists()));
+
+        drop(builder);
+
+        let leftovers: Vec<_> = home_dirs.iter().filter(|dir| dir.exists()).collect();
+        assert!(
+            leftovers.is_empty(),
+            "builder dropped without build() left home directories behind: {leftovers:?}"
+        );
     }
 }

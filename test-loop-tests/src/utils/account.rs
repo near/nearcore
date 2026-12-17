@@ -21,6 +21,10 @@ pub fn rpc_account_id() -> AccountId {
     "rpc".parse().unwrap()
 }
 
+pub fn archival_account_id() -> AccountId {
+    "archival".parse().unwrap()
+}
+
 pub fn create_validators_spec(
     num_block_and_chunk_producers: usize,
     num_chunk_validators_only: usize,
@@ -45,11 +49,5 @@ pub fn validators_spec_clients(spec: &ValidatorsSpec) -> Vec<AccountId> {
             clients.extend(validators.iter().map(|info| info.account_id.clone()));
         }
     }
-    clients
-}
-
-pub fn validators_spec_clients_with_rpc(spec: &ValidatorsSpec) -> Vec<AccountId> {
-    let mut clients = validators_spec_clients(spec);
-    clients.push(rpc_account_id());
     clients
 }

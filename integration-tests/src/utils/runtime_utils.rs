@@ -1,18 +1,17 @@
 //! This file is mainly used in integration-tests/src/tests/runtime/state_viewer.rs
 //! Additionally used in integration-tests/src/node/runtime_node.rs
 //!
-use std::collections::HashSet;
-
 use near_chain_configs::Genesis;
 use near_parameters::RuntimeConfig;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::state_record::{StateRecord, state_record_to_account_id};
 use near_primitives::types::AccountId;
 use near_primitives::types::StateRoot;
+use near_runtime::{Runtime, state_viewer::TrieViewer};
 use near_store::genesis::GenesisStateApplier;
 use near_store::test_utils::TestTriesBuilder;
 use near_store::{ShardTries, TrieUpdate};
-use node_runtime::{Runtime, state_viewer::TrieViewer};
+use std::collections::HashSet;
 use testlib::runtime_utils::{add_test_contract, alice_account, bob_account};
 
 pub const TEST_SHARD_UID: ShardUId = ShardUId { version: 1, shard_id: 0 };
@@ -21,7 +20,7 @@ pub fn get_runtime_and_trie() -> (Runtime, ShardTries, StateRoot) {
     let mut genesis = Genesis::test_sharded_new_version(
         vec![alice_account(), bob_account(), "carol.near".parse().unwrap()],
         3,
-        vec![3],
+        1,
     );
     add_test_contract(&mut genesis, &"test.contract".parse().unwrap());
     get_runtime_and_trie_from_genesis(&genesis)
@@ -46,7 +45,7 @@ pub fn get_runtime_and_trie_from_genesis(genesis: &Genesis) -> (Runtime, ShardTr
         account_ids.insert(state_record_to_account_id(record).clone());
     });
     let writers = std::sync::atomic::AtomicUsize::new(0);
-    let storage_usage_config = &RuntimeConfig::test().fees.storage_usage_config;
+    let runtime_config = RuntimeConfig::test();
     let genesis_root = GenesisStateApplier::apply(
         &writers,
         tries.clone(),
@@ -63,7 +62,7 @@ pub fn get_runtime_and_trie_from_genesis(genesis: &Genesis) -> (Runtime, ShardTr
                 )
             })
             .collect::<Vec<_>>(),
-        storage_usage_config,
+        &runtime_config,
         genesis,
         account_ids,
     );

@@ -7,6 +7,7 @@ use near_chain::stateless_validation::state_witness::CreateWitnessResult;
 use near_chain_primitives::Error;
 use near_primitives::sharding::{ShardChunk, ShardChunkHeader};
 use near_primitives::types::EpochId;
+use near_primitives::version::ProtocolFeature;
 
 impl Client {
     /// Distributes the chunk state witness to chunk validators that are
@@ -18,10 +19,15 @@ impl Client {
         prev_chunk_header: &ShardChunkHeader,
         chunk: &ShardChunk,
     ) -> Result<(), Error> {
+        let protocol_version = self.epoch_manager.get_epoch_protocol_version(&epoch_id).unwrap();
+        if ProtocolFeature::Spice.enabled(protocol_version) {
+            return Ok(());
+        }
+
         let chunk_header = chunk.cloned_header();
         let shard_id = chunk_header.shard_id();
         let height = chunk_header.height_created();
-        let _span = tracing::debug_span!(
+        let _span = tracing::trace_span!(
             target: "client",
             "send_chunk_state_witness",
             chunk_hash=?chunk_header.chunk_hash(),
@@ -54,14 +60,14 @@ impl Client {
             .contains(my_signer.validator_id())
         {
             // Bypass state witness validation if we created state witness. Endorse the chunk immediately.
-            tracing::debug!(target: "client", chunk_hash=?chunk_header.chunk_hash(), %shard_id, "send_chunk_endorsement_from_chunk_producer");
+            tracing::trace!(target: "client", chunk_hash=?chunk_header.chunk_hash(), %shard_id, "send_chunk_endorsement_from_chunk_producer");
             if let Some(endorsement) = send_chunk_endorsement_to_block_producers(
                 &chunk_header,
                 self.epoch_manager.as_ref(),
                 my_signer.as_ref(),
                 &self.network_adapter.clone().into_sender(),
             ) {
-                self.chunk_endorsement_tracker.process_chunk_endorsement(endorsement)?;
+                self.chunk_endorsement_tracker.process_chunk_endorsement(&endorsement)?;
             }
         }
 

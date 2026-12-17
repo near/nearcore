@@ -1,11 +1,12 @@
-use crate::shard_assignment::assign_chunk_producers_to_shards;
+use crate::shard_assignment::{AssignmentStrategy, assign_chunk_producers_to_shards};
 use near_primitives::epoch_info::{EpochInfo, RngSeed};
 use near_primitives::epoch_manager::EpochConfig;
 use near_primitives::errors::EpochError;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{
-    AccountId, Balance, NumShards, ProtocolVersion, ValidatorId, ValidatorKickoutReason,
+    AccountId, Balance, EpochHeight, NumShards, ProtocolVersion, ValidatorId,
+    ValidatorKickoutReason,
 };
 use near_primitives::validator_mandates::{ValidatorMandates, ValidatorMandatesConfig};
 use num_rational::Ratio;
@@ -100,7 +101,7 @@ fn get_chunk_producers_assignment(
     rng_seed: RngSeed,
     prev_epoch_info: &EpochInfo,
     validator_roles: &ValidatorRoles,
-    use_stable_shard_assignment: bool,
+    strategy: &AssignmentStrategy,
 ) -> Result<ChunkProducersAssignment, EpochError> {
     let ValidatorRoles { chunk_producers, block_producers, chunk_validators, .. } = validator_roles;
 
@@ -145,8 +146,8 @@ fn get_chunk_producers_assignment(
         minimum_validators_per_shard,
         epoch_config.chunk_producer_assignment_changes_limit as usize,
         rng_seed,
+        strategy,
         prev_chunk_producers_assignment,
-        use_stable_shard_assignment,
     )
     .map_err(|_| EpochError::NotEnoughValidators {
         num_validators: num_chunk_producers as u64,
@@ -172,7 +173,8 @@ pub fn proposals_to_epoch_info(
     minted_amount: Balance,
     protocol_version: ProtocolVersion,
     shard_layout: ShardLayout,
-    use_stable_shard_assignment: bool,
+    strategy: &AssignmentStrategy,
+    last_resharding: Option<EpochHeight>,
 ) -> Result<EpochInfo, EpochError> {
     debug_assert!(
         proposals.iter().map(|stake| stake.account_id()).collect::<HashSet<_>>().len()
@@ -228,7 +230,7 @@ pub fn proposals_to_epoch_info(
         rng_seed,
         prev_epoch_info,
         &validator_roles,
-        use_stable_shard_assignment,
+        strategy,
     )?;
 
     if epoch_config.shuffle_shard_assignment_for_chunk_producers {
@@ -271,6 +273,7 @@ pub fn proposals_to_epoch_info(
         rng_seed,
         validator_mandates,
         shard_layout,
+        last_resharding,
     ))
 }
 
@@ -417,11 +420,12 @@ impl Ord for OrderedValidatorStake {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use near_crypto::{KeyType, PublicKey};
+    use near_crypto::{KeyType, MlDsa65PublicKeyHandle, PublicKey};
     use near_primitives::account::id::AccountIdRef;
     use near_primitives::epoch_info::{EpochInfo, EpochInfoV3};
     use near_primitives::shard_layout::ShardLayout;
     use near_primitives::types::NumSeats;
+    use near_primitives::types::ShardId;
     use near_primitives::types::validator_stake::ValidatorStake;
     use near_primitives::version::PROTOCOL_VERSION;
     use num_rational::Ratio;
@@ -450,7 +454,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout,
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
 
@@ -468,6 +473,62 @@ mod tests {
         // Validators are split between shards to balance number of validators.
         // Stakes don't matter for chunk producers.
         assert_eq!(epoch_info.chunk_producers_settlement(), &[vec![0, 2], vec![1]]);
+    }
+
+    #[test]
+    fn test_validator_selection_keeps_pq_key_hashes() {
+        // The hash of the post-quantum key must survive both new proposals and rollover of
+        // validators who did not stake again.
+        let shard_layout = ShardLayout::multi_shard(2, 0);
+        let epoch_config = create_epoch_config(shard_layout.clone(), 100, None, None, None);
+        let hybrid = |account: &str, hash: u8, stake: u128| {
+            ValidatorStake::new_v2(
+                account.parse().unwrap(),
+                PublicKey::empty(KeyType::ED25519),
+                MlDsa65PublicKeyHandle([hash; 32]),
+                Balance::from_yoctonear(stake),
+            )
+        };
+        let plain = |account: &str, stake: u128| {
+            ValidatorStake::new(
+                account.parse().unwrap(),
+                PublicKey::empty(KeyType::ED25519),
+                Balance::from_yoctonear(stake),
+            )
+        };
+
+        let mut prev_epoch_info: EpochInfoV3 = Default::default();
+        prev_epoch_info.validators = vec![hybrid("test1", 1, 1000), plain("test2", 2000)];
+        prev_epoch_info.validator_to_index = to_map(&prev_epoch_info.validators);
+        let proposals = vec![hybrid("test3", 3, 3000), plain("test4", 4000)];
+        let epoch_info = proposals_to_epoch_info(
+            &epoch_config,
+            [0; 32],
+            &EpochInfo::V3(prev_epoch_info),
+            proposals,
+            Default::default(),
+            Default::default(),
+            Balance::ZERO,
+            PROTOCOL_VERSION,
+            shard_layout,
+            &AssignmentStrategy::Fresh,
+            None,
+        )
+        .unwrap();
+
+        let pq_key_hashes: HashMap<_, _> = epoch_info
+            .validators_iter()
+            .map(|v| (v.account_id().to_string(), v.pq_key_hash().copied()))
+            .collect();
+        assert_eq!(
+            pq_key_hashes,
+            HashMap::from([
+                ("test1".to_string(), Some(MlDsa65PublicKeyHandle([1; 32]))),
+                ("test2".to_string(), None),
+                ("test3".to_string(), Some(MlDsa65PublicKeyHandle([3; 32]))),
+                ("test4".to_string(), None),
+            ])
+        );
     }
 
     #[test]
@@ -520,7 +581,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout,
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
 
@@ -608,7 +670,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout.clone(),
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
         let epoch_info_no_shuffling_different_seed = proposals_to_epoch_info(
@@ -621,7 +684,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout.clone(),
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
 
@@ -636,7 +700,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout.clone(),
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
         let epoch_info_with_shuffling_different_seed = proposals_to_epoch_info(
@@ -649,7 +714,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout,
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
 
@@ -706,7 +772,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout,
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
 
@@ -750,7 +817,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout.clone(),
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
 
@@ -785,7 +853,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout.clone(),
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
 
@@ -841,7 +910,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout,
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
 
@@ -926,7 +996,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout.clone(),
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
 
@@ -970,7 +1041,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout.clone(),
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
         assert_eq!(num_validators + 1, epoch_info.validators_iter().len());
@@ -994,7 +1066,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout,
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
         assert_eq!(num_validators, epoch_info.validators_iter().len());
@@ -1028,7 +1101,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout,
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
 
@@ -1065,7 +1139,8 @@ mod tests {
             Balance::ZERO,
             PROTOCOL_VERSION,
             shard_layout,
-            false,
+            &AssignmentStrategy::Fresh,
+            None,
         )
         .unwrap();
 
@@ -1084,28 +1159,26 @@ mod tests {
         num_chunk_validator_seats: Option<NumSeats>,
         minimum_stake_ratio: Option<Ratio<i32>>,
     ) -> EpochConfig {
-        let num_shards = shard_layout.num_shards() as usize;
-        let mut config_builder = EpochConfig::minimal();
-        config_builder
-            .epoch_length(10)
-            .num_block_producer_seats(num_block_producer_seats)
-            .num_block_producer_seats_per_shard(vec![num_block_producer_seats; num_shards])
-            .avg_hidden_validator_seats_per_shard(vec![0; num_shards])
-            .target_validator_mandates_per_shard(68)
-            .validator_max_kickout_stake_perc(100)
-            .shard_layout(shard_layout);
+        let mut config = EpochConfig {
+            epoch_length: 10,
+            num_block_producer_seats,
+            target_validator_mandates_per_shard: 68,
+            validator_max_kickout_stake_perc: 100,
+            ..EpochConfig::minimal()
+        }
+        .with_shard_layout(shard_layout);
 
         if let Some(num_chunk_producer_seats) = num_chunk_producer_seats {
-            config_builder.num_chunk_producer_seats(num_chunk_producer_seats);
+            config.num_chunk_producer_seats = num_chunk_producer_seats;
         }
         if let Some(num_chunk_validator_seats) = num_chunk_validator_seats {
-            config_builder.num_chunk_validator_seats(num_chunk_validator_seats);
+            config.num_chunk_validator_seats = num_chunk_validator_seats;
         }
         if let Some(minimum_stake_ratio) = minimum_stake_ratio {
-            config_builder.minimum_stake_ratio(minimum_stake_ratio);
+            config.minimum_stake_ratio = minimum_stake_ratio;
         }
 
-        config_builder.build().expect("config field missing")
+        config
     }
 
     fn create_prev_epoch_info<T: IntoValidatorStake + Copy>(
@@ -1185,5 +1258,147 @@ mod tests {
         fn into_validator_stake(self) -> ValidatorStake {
             (*self).into_validator_stake()
         }
+    }
+
+    /// Sticky-resharding integration test. Drives the full
+    /// `proposals_to_epoch_info` flow across two epochs (T and T+1), where T+1
+    /// uses a derived shard layout in which one parent shard splits into two
+    /// children. Asserts that `chunk_producers_settlement` survives the split:
+    /// unchanged shards keep their validators by `ShardId`, and each child
+    /// shard inherits at least one of the parent's validators. Also asserts
+    /// the same invariants are *violated* under the `Fresh` strategy, so the
+    /// invariants actually exercise the sticky-by-id behavior rather than
+    /// holding by coincidence.
+    #[test]
+    fn test_validator_assignment_sticky_resharding() {
+        // Two-shard prev layout split on "mid". Resharding will introduce a
+        // new boundary "ttt" inside the right shard, splitting it.
+        let prev_layout = ShardLayout::v2(
+            vec!["mid".parse().unwrap()],
+            vec![ShardId::new(0), ShardId::new(1)],
+            None,
+        );
+        let new_layout = ShardLayout::derive_shard_layout(&prev_layout, "ttt".parse().unwrap());
+        assert_eq!(new_layout.num_shards(), 3);
+
+        let prev_config = create_epoch_config(prev_layout.clone(), 6, Some(6), Some(6), None);
+        let new_config = create_epoch_config(new_layout.clone(), 6, Some(6), Some(6), None);
+
+        // 6 chunk producers — enough that each shard gets at least 2 in the
+        // 3-shard layout without triggering the satisfy-shards path.
+        let proposals = create_proposals(&[
+            ("aaa", Balance::from_yoctonear(1100)),
+            ("bbb", Balance::from_yoctonear(1000)),
+            ("ccc", Balance::from_yoctonear(900)),
+            ("ddd", Balance::from_yoctonear(800)),
+            ("eee", Balance::from_yoctonear(700)),
+            ("fff", Balance::from_yoctonear(600)),
+        ]);
+
+        // Bootstrap epoch T with an empty placeholder so the prev-layout
+        // epoch's `EpochInfo` is generated through the normal selection path.
+        let bootstrap_prev = create_prev_epoch_info::<&str>(7, &[], &[]);
+        let epoch_info_t = proposals_to_epoch_info(
+            &prev_config,
+            [0; 32],
+            &bootstrap_prev,
+            proposals.clone(),
+            Default::default(),
+            Default::default(),
+            Balance::ZERO,
+            PROTOCOL_VERSION,
+            prev_layout.clone(),
+            &AssignmentStrategy::Fresh,
+            None,
+        )
+        .unwrap();
+        assert!(epoch_info_t.shard_layout().is_some(), "epoch info should include shard layout");
+
+        // Capture the per-shard validator-account sets for epoch T.
+        let validators_for_shard_index = |info: &EpochInfo, idx: usize| -> HashSet<AccountId> {
+            info.chunk_producers_settlement()[idx]
+                .iter()
+                .map(|&id| info.get_validator(id).account_id().clone())
+                .collect()
+        };
+        let prev_settlement = [
+            validators_for_shard_index(&epoch_info_t, 0),
+            validators_for_shard_index(&epoch_info_t, 1),
+        ];
+        // Sanity: every chunk producer is placed somewhere.
+        let total_t: HashSet<_> = prev_settlement.iter().flatten().cloned().collect();
+        assert_eq!(total_t.len(), 6);
+
+        // Run epoch T+1 under both strategies and check the sticky invariants
+        // for each. Sticky should satisfy all three; Fresh should violate at
+        // least one (otherwise the invariants don't actually distinguish the
+        // strategies).
+        let run_t1 = |strategy: &AssignmentStrategy| -> EpochInfo {
+            proposals_to_epoch_info(
+                &new_config,
+                [0; 32],
+                &epoch_info_t,
+                proposals.clone(),
+                Default::default(),
+                Default::default(),
+                Balance::ZERO,
+                PROTOCOL_VERSION,
+                new_layout.clone(),
+                strategy,
+                None,
+            )
+            .unwrap()
+        };
+
+        // Returns Ok(()) if all three invariants hold; Err(name) on first
+        // violation. Same proposals across epochs, so any movement is purely
+        // layout-driven.
+        //   1. Every parent validator lands on one of the split children.
+        //   2. Each child inherits >=1 parent validator (warm start for state
+        //      sync).
+        //   3. The unchanged shard keeps at least 2 of its 3 prev validators.
+        let prev_id_set: HashSet<ShardId> = prev_layout.shard_ids().collect();
+        let prev_idx = |id: ShardId| -> usize { prev_layout.get_shard_index(id).unwrap() };
+        let check_sticky_invariants = |epoch_info_t1: &EpochInfo| -> Result<(), &'static str> {
+            let mut total_unwanted_moves = 0usize;
+            let mut split_parent_inheritance: HashMap<ShardId, HashSet<AccountId>> = HashMap::new();
+            for new_shard_id in new_layout.shard_ids() {
+                let new_idx = new_layout.get_shard_index(new_shard_id).unwrap();
+                let new_validators = validators_for_shard_index(epoch_info_t1, new_idx);
+                if prev_id_set.contains(&new_shard_id) {
+                    let prev_validators = &prev_settlement[prev_idx(new_shard_id)];
+                    let lost = prev_validators.difference(&new_validators).count();
+                    total_unwanted_moves += lost;
+                } else {
+                    let parent = new_layout.get_parent_shard_id(new_shard_id).unwrap();
+                    let parent_validators = &prev_settlement[prev_idx(parent)];
+                    let inherited: HashSet<AccountId> =
+                        parent_validators.intersection(&new_validators).cloned().collect();
+                    if inherited.is_empty() {
+                        return Err("invariant 2: child inherited no parent validators");
+                    }
+                    split_parent_inheritance.entry(parent).or_default().extend(inherited);
+                }
+            }
+            for (parent, inherited) in &split_parent_inheritance {
+                let parent_validators = &prev_settlement[prev_idx(*parent)];
+                if inherited != parent_validators {
+                    return Err("invariant 1: not all parent validators landed on its children");
+                }
+            }
+            if total_unwanted_moves > 1 {
+                return Err("invariant 3: too many validators moved away from unchanged shards");
+            }
+            Ok(())
+        };
+
+        let sticky_strategy =
+            AssignmentStrategy::sticky_resharding(&new_layout, &prev_layout).unwrap();
+        check_sticky_invariants(&run_t1(&sticky_strategy)).expect("sticky must satisfy invariants");
+        assert!(
+            check_sticky_invariants(&run_t1(&AssignmentStrategy::Fresh)).is_err(),
+            "fresh should violate at least one sticky invariant — otherwise these \
+             assertions don't actually exercise the sticky-by-id behavior",
+        );
     }
 }

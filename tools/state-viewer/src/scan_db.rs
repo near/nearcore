@@ -1,10 +1,9 @@
 use borsh::BorshDeserialize;
 use near_chain::types::LatestKnown;
-use near_epoch_manager::epoch_info_aggregator::EpochInfoAggregator;
+use near_epoch_manager::aggregated_epoch_stats::AggregatedEpochStats;
 use near_primitives::block::{Block, BlockHeader, Tip};
 use near_primitives::epoch_block_info::BlockInfo;
 use near_primitives::epoch_info::EpochInfo;
-use near_primitives::epoch_manager::AGGREGATOR_KEY;
 use near_primitives::receipt::Receipt;
 use near_primitives::shard_layout::{ShardUId, get_block_shard_uid_rev};
 use near_primitives::sharding::{ChunkHash, ReceiptProof, ShardChunk, StateSyncInfo};
@@ -12,7 +11,7 @@ use near_primitives::state::FlatStateValue;
 use near_primitives::state_sync::{
     ShardStateSyncResponseHeader, StateHeaderKey, StatePartKey, StateSyncDumpProgress,
 };
-use near_primitives::transaction::{ExecutionOutcomeWithProof, SignedTransaction};
+use near_primitives::transaction::{ExecutionOutcomeWithProof, TransactionEnvelope};
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{EpochId, StateRoot};
 use near_primitives::utils::{get_block_shard_id_rev, get_outcome_id_block_hash_rev};
@@ -48,10 +47,9 @@ pub(crate) fn scan_db_column(
 ) {
     let db_col: DBCol = find_db_col(col);
     tracing::info!(target: "scan", ?db_col);
-    for item in
+    for (key, value) in
         store.iter_range(db_col, lower_bound, upper_bound).take(max_keys.unwrap_or(usize::MAX))
     {
-        let (key, value) = item.unwrap();
         let (key_ser, value_ser) =
             format_key_and_value(key.as_ref(), value.as_ref(), db_col, &store);
         if no_value {
@@ -115,26 +113,21 @@ fn format_key_and_value<'a>(
             Box::new(String::from_utf8_lossy(key).to_string()),
             Box::new(String::from_utf8_lossy(value).to_string()),
         ),
-        DBCol::EpochInfo => {
-            if key != AGGREGATOR_KEY {
-                (
-                    Box::new(EpochId::try_from_slice(key).unwrap()),
-                    Box::new(EpochInfo::try_from_slice(value).unwrap()),
-                )
-            } else {
-                (
-                    Box::new(String::from_utf8_lossy(key).to_string()),
-                    Box::new(EpochInfoAggregator::try_from_slice(value).unwrap()),
-                )
-            }
-        }
+        DBCol::EpochInfo => (
+            Box::new(EpochId::try_from_slice(key).unwrap()),
+            Box::new(EpochInfo::try_from_slice(value).unwrap()),
+        ),
+        DBCol::AggregatedEpochStats => (
+            Box::new(CryptoHash::try_from(key).unwrap()),
+            Box::new(AggregatedEpochStats::try_from_slice(value).unwrap()),
+        ),
         DBCol::EpochStart => (
             // TODO: Fix
             Box::new(EpochId::try_from_slice(key).unwrap()),
             Box::new(BlockHeight::try_from_slice(value).unwrap()),
         ),
         DBCol::FlatState => {
-            let (shard_uid, key) = decode_flat_state_db_key(key).unwrap();
+            let (shard_uid, key) = decode_flat_state_db_key(key);
             (Box::new((shard_uid, key)), Box::new(FlatStateValue::try_from_slice(value).unwrap()))
         }
         DBCol::FlatStateChanges => (
@@ -170,7 +163,7 @@ fn format_key_and_value<'a>(
         ),
         DBCol::Receipts => {
             // Handle refcounting by querying the value.
-            let value = store.get(db_col, key).unwrap().unwrap();
+            let value = store.get(db_col, key).unwrap();
             (
                 Box::new(CryptoHash::try_from(key).unwrap()),
                 Box::new(Receipt::try_from_slice(&value).unwrap()),
@@ -181,7 +174,7 @@ fn format_key_and_value<'a>(
             let s: ShardUId = ShardUId::try_from(&key[..8]).unwrap();
             let h: CryptoHash = CryptoHash::try_from_slice(&key[8..]).unwrap();
             // Handle refcounting by querying the value.
-            let value = store.get(db_col, key).unwrap().unwrap();
+            let value = store.get(db_col, key).unwrap();
             let res = if let Ok(node) = RawTrieNodeWithSize::try_from_slice(&value) {
                 format!("Node: {node:?}")
             } else {
@@ -208,10 +201,10 @@ fn format_key_and_value<'a>(
         ),
         DBCol::Transactions => {
             // Handle refcounting by querying the value.
-            let value = store.get(db_col, key).unwrap().unwrap();
+            let value = store.get(db_col, key).unwrap();
             (
                 Box::new(CryptoHash::try_from(key).unwrap()),
-                Box::new(SignedTransaction::try_from_slice(&value).unwrap()),
+                Box::new(TransactionEnvelope::try_from_slice(&value).unwrap()),
             )
         }
         DBCol::TrieChanges => (

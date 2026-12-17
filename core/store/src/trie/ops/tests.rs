@@ -1,13 +1,4 @@
-use near_primitives::hash::CryptoHash;
-use rand::rngs::StdRng;
-use rand::seq::SliceRandom;
-use rand::{Rng, SeedableRng};
-use std::ops::Range;
-use std::sync::Arc;
-
-use itertools::Itertools;
-use near_primitives::{shard_layout::ShardUId, types::StateRoot};
-
+use super::resharding::retain_split_shard_custom_ranges;
 use crate::test_utils::TestTriesBuilder;
 use crate::trie::mem::iter::{MemTrieIteratorInner, STMemTrieIterator};
 use crate::trie::mem::memtrie_update::TrackingMode;
@@ -19,8 +10,14 @@ use crate::trie::trie_recording::TrieRecorder;
 use crate::trie::trie_storage::TrieMemoryPartialStorage;
 use crate::trie::trie_storage_update::TrieStorageUpdate;
 use crate::trie::{AccessOptions, Trie};
-
-use super::resharding::retain_split_shard_custom_ranges;
+use itertools::Itertools;
+use near_primitives::hash::CryptoHash;
+use near_primitives::{shard_layout::ShardUId, types::StateRoot};
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
+use std::ops::Range;
+use std::sync::Arc;
 
 // Given a set of initial entries and a set of ranges, generates the set of retained entries
 fn generate_native_result(
@@ -115,7 +112,7 @@ fn run(initial_entries: Vec<(Vec<u8>, Vec<u8>)>, retain_multi_ranges: Vec<Range<
     let proof = trie_recorder.recorded_storage();
 
     // Use proof to verify split
-    let partial_trie = Trie::from_recorded_storage(proof, initial_state_root, false);
+    let partial_trie = Trie::from_recorded_storage(proof, initial_state_root);
     let expected_proof_based_state_root =
         retain_split_shard_custom_ranges_for_trie(&partial_trie, &retain_multi_ranges);
 
@@ -123,7 +120,6 @@ fn run(initial_entries: Vec<(Vec<u8>, Vec<u8>)>, retain_multi_ranges: Vec<Range<
         let trie =
             Trie::new(Arc::new(TrieMemoryPartialStorage::<false>::default()), mem_state_root, None);
         STMemTrieIterator::new(MemTrieIteratorInner::new(&memtries, &trie), None)
-            .unwrap()
             .map(|e| e.unwrap())
             .collect_vec()
     } else {

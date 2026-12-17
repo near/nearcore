@@ -1,9 +1,7 @@
-use std::sync::Arc;
-
 use crate::runtime_utils::{alice_account, bob_account};
 use borsh;
 use near_crypto::InMemorySigner;
-use near_parameters::RuntimeConfig;
+use near_parameters::{RuntimeConfig, RuntimeConfigStore};
 use near_primitives::apply::ApplyChunkReason;
 use near_primitives::bandwidth_scheduler::BlockBandwidthRequests;
 use near_primitives::congestion_info::{BlockCongestionInfo, ExtendedCongestionInfo};
@@ -14,15 +12,16 @@ use near_primitives::stateless_validation::state_witness::{
     ChunkStateTransition, ChunkStateWitness,
 };
 use near_primitives::test_utils::{MockEpochInfoProvider, account_new};
-use near_primitives::transaction::SignedTransaction;
+use near_primitives::transaction::{SignedTransaction, TransactionEnvelope};
 use near_primitives::types::EpochId;
 use near_primitives::types::{Balance, EpochInfoProvider, Gas, StateChangeCause};
 use near_primitives::version::PROTOCOL_VERSION;
+use near_runtime::{ApplyState, Runtime, SignedValidPeriodTransactions};
 use near_store::test_utils::TestTriesBuilder;
 use near_store::{set_access_key, set_account};
 use near_vm_runner::FilesystemContractRuntimeCache;
-use node_runtime::{ApplyState, Runtime, SignedValidPeriodTransactions};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Generates a realistic ChunkStateWitness from native token transfers.
 pub fn generate_realistic_state_witness(target_size_bytes: usize) -> ChunkStateWitness {
@@ -66,7 +65,7 @@ pub fn generate_realistic_state_witness(target_size_bytes: usize) -> ChunkStateW
     let trie_changes = initial_state.finalize().unwrap().trie_changes;
     let mut store_update = tries.store_update();
     let mut current_root = tries.apply_all(&trie_changes, shard_uid, &mut store_update);
-    store_update.commit().unwrap();
+    store_update.commit();
 
     // Setup runtime and apply state
     let runtime = Runtime::new();
@@ -78,7 +77,6 @@ pub fn generate_realistic_state_witness(target_size_bytes: usize) -> ChunkStateW
     let apply_state = ApplyState {
         apply_reason: ApplyChunkReason::UpdateTrackedShard,
         block_height: 1,
-        prev_block_hash: Default::default(),
         shard_id: shard_uid.shard_id(),
         epoch_id: Default::default(),
         epoch_height: 0,
@@ -86,10 +84,15 @@ pub fn generate_realistic_state_witness(target_size_bytes: usize) -> ChunkStateW
         block_timestamp: 100,
         gas_limit: Some(Gas::from_teragas(1000)),
         random_seed: Default::default(),
+        prev_block: Default::default(),
         current_protocol_version: PROTOCOL_VERSION,
         config: Arc::new(RuntimeConfig::test()),
+        config_store: Arc::new(RuntimeConfigStore::test()),
+        next_wasm_config: None,
+        vm_generation: Default::default(),
         cache: Some(Box::new(FilesystemContractRuntimeCache::test().unwrap())),
         is_new_chunk: true,
+        save_receipt_to_tx: false,
         congestion_info,
         bandwidth_requests: BlockBandwidthRequests::empty(),
         trie_access_tracker_state: Default::default(),
@@ -126,7 +129,7 @@ pub fn generate_realistic_state_witness(target_size_bytes: usize) -> ChunkStateW
                 amount,
                 CryptoHash::hash_bytes(&format!("batch_{}_tx_{}", batch_num, i).as_bytes()),
             );
-            transactions.push(tx);
+            transactions.push(TransactionEnvelope::from(tx));
         }
 
         // Apply transactions with recording enabled to capture state witness
@@ -167,7 +170,7 @@ pub fn generate_realistic_state_witness(target_size_bytes: usize) -> ChunkStateW
                 let mut store_update = tries.store_update();
                 current_root =
                     tries.apply_all(&apply_result.trie_changes, shard_uid, &mut store_update);
-                store_update.commit().unwrap();
+                store_update.commit();
             }
             Err(e) => {
                 println!("Error applying batch {}: {:?}", batch_num, e);
@@ -189,8 +192,12 @@ pub fn generate_realistic_state_witness(target_size_bytes: usize) -> ChunkStateW
     let combined_partial_state = PartialState::TrieValues(all_trie_values);
 
     // Create a chunk header
-    let chunk_header =
-        ShardChunkHeader::new_dummy(100, shard_uid.shard_id(), CryptoHash::default());
+    let chunk_header = ShardChunkHeader::new_dummy(
+        100,
+        shard_uid.shard_id(),
+        CryptoHash::default(),
+        PROTOCOL_VERSION,
+    );
 
     // Create main state transition
     let main_state_transition = ChunkStateTransition {

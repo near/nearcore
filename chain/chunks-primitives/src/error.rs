@@ -1,12 +1,14 @@
-use std::fmt;
-
 use near_primitives::errors::EpochError;
+use std::fmt;
 
 #[derive(Debug)]
 pub enum Error {
     InvalidPartMessage,
     InvalidChunkPartId,
+    InvalidChunkPartSize,
+    TooManyChunkParts,
     InvalidChunkShardId,
+    TooManyBandwidthRequests,
     InvalidMerkleProof,
     InvalidChunkSignature,
     InvalidChunkHeader,

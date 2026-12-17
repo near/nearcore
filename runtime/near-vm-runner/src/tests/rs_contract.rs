@@ -1,22 +1,21 @@
+use super::test_vm_config;
 use crate::ContractCode;
 use crate::logic::Config;
 use crate::logic::errors::{FunctionCallError, HostError, WasmTrap};
 use crate::logic::mocks::mock_external::{MockAction, MockedExternal};
 use crate::logic::types::ReturnData;
 use crate::runner::VMKindExt;
-use near_parameters::RuntimeFeesConfig;
-use near_primitives_core::types::Balance;
-use near_primitives_core::types::Gas;
-use std::mem::size_of;
-use std::sync::Arc;
-
-use super::test_vm_config;
 use crate::runner::VMResult;
 use crate::tests::{
     CURRENT_ACCOUNT_ID, PREDECESSOR_ACCOUNT_ID, SIGNER_ACCOUNT_ID, SIGNER_ACCOUNT_PK,
     create_context, with_vm_variants,
 };
+use near_parameters::RuntimeFeesConfig;
 use near_parameters::vm::VMKind;
+use near_primitives_core::types::Balance;
+use near_primitives_core::types::Gas;
+use std::mem::size_of;
+use std::sync::Arc;
 
 /// Encode array of `u64` to be passed as a smart contract argument.
 fn encode(xs: &[u64]) -> Vec<u8> {
@@ -25,10 +24,9 @@ fn encode(xs: &[u64]) -> Vec<u8> {
 
 fn test_contract(vm_kind: VMKind) -> ContractCode {
     let code = match vm_kind {
-        VMKind::Wasmer0 => unreachable!(),
-        VMKind::Wasmer2 => unreachable!(),
+        VMKind::Wasmer0 | VMKind::Wasmer2 | VMKind::NearVm => unreachable!(),
         // production and developer environment, use a cutting-edge WASM
-        VMKind::Wasmtime | VMKind::NearVm => near_test_contracts::rs_contract(),
+        VMKind::Wasmtime => near_test_contracts::rs_contract(),
     };
     ContractCode::new(code.to_vec(), None)
 }
@@ -57,7 +55,10 @@ pub fn test_read_write() {
         let context = create_context(encode(&[10u64, 20u64]));
 
         let runtime = vm_kind.runtime(config.clone()).expect("runtime has not been compiled");
-        let gas_counter = context.make_gas_counter(&config);
+        let gas_counter = context
+            .make_gas_counter(&config)
+            .prepare_for_contract(&config, "write_key_value", fake_external.code_len())
+            .expect("contract loading charge failed");
         let result = runtime.prepare(&fake_external, None, gas_counter, "write_key_value").run(
             &mut fake_external,
             &context,
@@ -67,7 +68,10 @@ pub fn test_read_write() {
 
         let context = create_context(encode(&[10u64]));
         let runtime = vm_kind.runtime(config.clone()).expect("runtime has not been compiled");
-        let gas_counter = context.make_gas_counter(&config);
+        let gas_counter = context
+            .make_gas_counter(&config)
+            .prepare_for_contract(&config, "read_value", fake_external.code_len())
+            .expect("contract loading charge failed");
         let result = runtime.prepare(&fake_external, None, gas_counter, "read_value").run(
             &mut fake_external,
             &context,
@@ -121,10 +125,13 @@ fn run_test_ext(
         validators.into_iter().map(|(s, b)| (s.parse().unwrap(), b)).collect();
     let fees = Arc::new(RuntimeFeesConfig::test());
     let context = create_context(input.to_vec());
-    let gas_counter = context.make_gas_counter(&config);
+    let gas_counter = context
+        .make_gas_counter(&config)
+        .prepare_for_contract(&config, method, fake_external.code_len())
+        .expect("contract loading charge failed");
     let runtime = vm_kind.runtime(config).expect("runtime has not been compiled");
     let outcome = runtime
-        .prepare(&fake_external, None, gas_counter, &method)
+        .prepare(&fake_external, None, gas_counter, method)
         .run(&mut fake_external, &context, Arc::clone(&fees))
         .unwrap_or_else(|err| panic!("Failed execution: {:?}", err));
 
@@ -225,7 +232,10 @@ pub fn test_out_of_memory() {
         let context = create_context(Vec::new());
         let fees = Arc::new(RuntimeFeesConfig::free());
         let runtime = vm_kind.runtime(config.clone()).expect("runtime has not been compiled");
-        let gas_counter = context.make_gas_counter(&config);
+        let gas_counter = context
+            .make_gas_counter(&config)
+            .prepare_for_contract(&config, "out_of_memory", fake_external.code_len())
+            .expect("contract loading charge failed");
         let result = runtime
             .prepare(&fake_external, None, gas_counter, "out_of_memory")
             .run(&mut fake_external, &context, fees)
@@ -233,9 +243,8 @@ pub fn test_out_of_memory() {
         assert_eq!(
             result.aborted,
             match vm_kind {
-                VMKind::NearVm | VMKind::Wasmtime =>
-                    Some(FunctionCallError::WasmTrap(WasmTrap::Unreachable)),
-                VMKind::Wasmer2 | VMKind::Wasmer0 => unreachable!(),
+                VMKind::Wasmtime => Some(FunctionCallError::WasmTrap(WasmTrap::Unreachable)),
+                VMKind::Wasmer2 | VMKind::Wasmer0 | VMKind::NearVm => unreachable!(),
             }
         );
     })
@@ -259,7 +268,14 @@ fn attach_unspent_gas_but_use_all_gas() {
         let fees = Arc::new(RuntimeFeesConfig::test());
         let runtime = vm_kind.runtime(config.clone()).expect("runtime has not been compiled");
 
-        let gas_counter = context.make_gas_counter(&config);
+        let gas_counter = context
+            .make_gas_counter(&config)
+            .prepare_for_contract(
+                &config,
+                "attach_unspent_gas_but_use_all_gas",
+                external.code_len(),
+            )
+            .expect("contract loading charge failed");
         let outcome = runtime
             .prepare(&external, None, gas_counter, "attach_unspent_gas_but_use_all_gas")
             .run(&mut external, &context, fees)

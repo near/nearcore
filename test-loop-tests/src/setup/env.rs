@@ -1,6 +1,10 @@
-use super::drop_condition::DropCondition;
+use super::builder::NodeStateBuilder;
+use super::drop_condition::{AddedDropCondition, DropCondition};
+use super::network_rules::{RuleHandle, TestLoopNodeNetwork};
 use super::setup::setup_client;
 use super::state::{NodeExecutionData, NodeSetupState, SharedState};
+use crate::utils::account::{archival_account_id, rpc_account_id};
+use crate::utils::node::{NodeRunner, TestLoopNode, TestLoopNodeMut};
 use near_async::test_loop::TestLoopV2;
 use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
@@ -20,23 +24,32 @@ pub struct TestLoopEnv {
 }
 
 impl TestLoopEnv {
-    /// The function is used to add a new network drop condition to the test loop environment.
-    /// While adding a new drop_condition, we iterate through all the nodes and register the
-    /// drop_condition with the node's peer_manager_actor.
-    ///
-    /// Additionally, we store the drop_condition in the shared_state.
-    /// While adding a new node to the environment, we can iterate through all the drop_conditions
-    /// and register them with the new node's peer_manager_actor.
+    /// Adds a network drop condition: a drop rule on the account of every node, and on the
+    /// account of every node added later.
     pub fn drop(mut self, drop_condition: DropCondition) -> Self {
-        for data in &self.node_datas {
-            data.register_drop_condition(
-                &mut self.test_loop.data,
+        self.add_drop_condition(drop_condition);
+        self
+    }
+
+    /// Same as [`Self::drop`], but borrows the environment and returns the condition's
+    /// handle: one switch over its rule on every account, the accounts of nodes added later
+    /// included, whose count covers them all. Removing it ends the condition everywhere.
+    pub fn add_drop_condition(&mut self, drop_condition: DropCondition) -> RuleHandle {
+        let added = AddedDropCondition::new(drop_condition);
+        let network_rules = self.shared_state.network_shared_state.rules();
+        // A restarted node is a new entry with the account of the old one, so each account
+        // gets the rule once, through its latest entry.
+        for data in self.node_datas.iter().rev() {
+            added.register(
+                data,
+                &self.test_loop.data,
                 self.shared_state.chunks_storage.clone(),
-                &drop_condition,
+                &network_rules,
             );
         }
-        self.shared_state.drop_conditions.push(drop_condition);
-        self
+        let handle = added.handle.clone();
+        self.shared_state.drop_conditions.push(added);
+        handle
     }
 
     /// Reach block with height `genesis_height + 3`. Check that it can be done
@@ -44,26 +57,24 @@ impl TestLoopEnv {
     /// `genesis_height + 2` and it has all chunks.
     /// Needed because for smaller heights blocks may not get all chunks and/or
     /// approvals.
-    pub fn warmup(self) -> Self {
-        let Self { mut test_loop, node_datas: datas, shared_state } = self;
-
+    pub fn warmup(mut self) -> Self {
         // This may happen if you're calling warmup twice or have set skip_warmup in builder.
-        assert!(shared_state.warmup_pending.load(Ordering::Relaxed), "warmup already done");
-        shared_state.warmup_pending.store(false, Ordering::Relaxed);
+        assert!(self.shared_state.warmup_pending.load(Ordering::Relaxed), "warmup already done");
+        self.shared_state.warmup_pending.store(false, Ordering::Relaxed);
 
-        let client_handle = datas[0].client_sender.actor_handle();
-        let client_actor = test_loop.data.get(&client_handle);
-        let max_block_production_delay = client_actor.client.config.max_block_production_delay;
-        let genesis_height = client_actor.client.chain.genesis().height();
-        test_loop.run_until(
+        let client = self.node(0).client();
+        let max_block_production_delay = client.config.max_block_production_delay.get();
+        let genesis_height = client.chain.genesis().height();
+        let client_handle = self.node_datas[0].client_sender.actor_handle();
+        self.test_loop.run_until(
             |test_loop_data| {
                 let client_actor = test_loop_data.get(&client_handle);
                 client_actor.client.chain.head().unwrap().height == genesis_height + 4
             },
             max_block_production_delay * 5,
         );
-        for idx in 0..datas.len() {
-            let client_handle = datas[idx].client_sender.actor_handle();
+        for idx in 0..self.node_datas.len() {
+            let client_handle = self.node_datas[idx].client_sender.actor_handle();
             let event = move |test_loop_data: &mut TestLoopData| {
                 let client_actor = test_loop_data.get(&client_handle);
                 let block =
@@ -71,10 +82,10 @@ impl TestLoopEnv {
                 let num_shards = block.header().chunk_mask().len();
                 assert_eq!(block.header().chunk_mask(), vec![true; num_shards]);
             };
-            test_loop.send_adhoc_event("assertions".to_owned(), Box::new(event));
+            self.test_loop.send_adhoc_event("assertions".to_owned(), Box::new(event));
         }
-        test_loop.run_instant();
-        Self { test_loop, node_datas: datas, shared_state }
+        self.test_loop.run_instant();
+        self
     }
 
     /// Function to stop a node in test loop environment.
@@ -83,9 +94,9 @@ impl TestLoopEnv {
     ///
     /// Note that other nodes may still continue to queue network events into the peer
     /// manager actor of the stopped node but this would not be processed.
-    pub fn kill_node(&mut self, identifier: &str) -> NodeSetupState {
+    pub fn kill_node(&self, identifier: &str) -> NodeSetupState {
         // Make test_loop ignore all events from this node.
-        self.test_loop.remove_events_with_identifier(identifier);
+        self.test_loop.event_denylist().lock().push(identifier.to_string());
 
         // Build node_state
         let node_data = self
@@ -104,9 +115,22 @@ impl TestLoopEnv {
             None => (None, None),
         };
         let cloud_storage = self.get_cloud_storage(node_data);
-        let storage = TestNodeStorage { hot_store, split_store, cold_db, cloud_storage };
+        let state_snapshot_handle = node_data.state_snapshot_handle.clone();
+        let storage = TestNodeStorage {
+            hot_store,
+            split_store,
+            cold_db,
+            cloud_storage,
+            state_snapshot_handle,
+        };
 
-        NodeSetupState { account_id, client_config, storage }
+        NodeSetupState {
+            account_id,
+            client_config,
+            storage,
+            validator_signer: None,
+            store_config: node_data.store_config.clone(),
+        }
     }
 
     fn get_split_store_and_cold_db(
@@ -136,43 +160,164 @@ impl TestLoopEnv {
     /// this function automatically takes care of properly redirecting all network messages to the new node.
     ///
     /// Additionally, we set the NetworkInfo for this node which is required for state sync to work.
-    pub fn restart_node(&mut self, new_identifier: &str, node_state: NodeSetupState) {
+    ///
+    /// Returns the index of the new node in `node_datas`. The stopped node keeps its own entry.
+    pub fn restart_node(&mut self, new_identifier: &str, node_state: NodeSetupState) -> usize {
         // setup_client handles adding the account_id and peer_id details to network_shared_state
-        let node_data =
+        let mut node_data =
             setup_client(new_identifier, &mut self.test_loop, node_state, &self.shared_state);
+        // The endorsement-delay rule of the account outlives the killed node and reads its
+        // delay, so the restarted node shares it rather than starting from zero.
+        if let Some(previous) =
+            self.node_datas.iter().rev().find(|data| data.account_id == node_data.account_id)
+        {
+            node_data.endorsement_delay = previous.endorsement_delay.clone();
+        }
         self.node_datas.push(node_data);
+        self.node_datas.len() - 1
     }
 
     /// Function to add a new node in test loop environment. This function takes in the identifier
     /// and node_state of the new node as input.
     ///
     /// We set the NetworkInfo for this node which is required for state sync to work.
-    pub fn add_node(&mut self, identifier: &str, node_state: NodeSetupState) {
+    ///
+    /// Returns the index of the new node in `node_datas`.
+    pub fn add_node(&mut self, identifier: &str, node_state: NodeSetupState) -> usize {
         // Logically this function is the same as restart_node
-        self.restart_node(identifier, node_state);
+        self.restart_node(identifier, node_state)
     }
 
-    /// Used to finish off remaining events that are still in the loop. This can be necessary if the
-    /// destructor of some components wait for certain condition to become true. Otherwise, the
-    /// destructors may end up waiting forever. This also helps avoid a panic when destructing
-    /// TestLoop itself, as it asserts that all events have been handled.
-    pub fn shutdown_and_drain_remaining_events(mut self, timeout: Duration) {
+    pub fn get_node_data_by_account_id(&self, account_id: &AccountId) -> &NodeExecutionData {
+        let idx = self.account_data_idx(account_id);
+        &self.node_datas[idx]
+    }
+
+    pub fn validator(&self) -> TestLoopNode<'_> {
+        self.node(0)
+    }
+
+    pub fn validator_mut(&mut self) -> TestLoopNodeMut<'_> {
+        self.node_mut(0)
+    }
+
+    pub fn validator_runner(&mut self) -> NodeRunner<'_> {
+        self.node_runner(0)
+    }
+
+    pub fn rpc_node(&self) -> TestLoopNode<'_> {
+        let idx = self.rpc_data_idx();
+        self.node(idx)
+    }
+
+    pub fn rpc_node_mut(&mut self) -> TestLoopNodeMut<'_> {
+        let idx = self.rpc_data_idx();
+        self.node_mut(idx)
+    }
+
+    pub fn node(&self, idx: usize) -> TestLoopNode<'_> {
+        TestLoopNode { data: &self.test_loop.data, node_data: &self.node_datas[idx] }
+    }
+
+    /// The nodes the test loop has not denylisted.
+    pub fn live_nodes(&self) -> impl Iterator<Item = TestLoopNode<'_>> {
+        self.node_datas
+            .iter()
+            .filter(|node_data| !self.test_loop.is_denylisted(&node_data.identifier))
+            .map(|node_data| TestLoopNode { data: &self.test_loop.data, node_data })
+    }
+
+    pub fn node_mut(&mut self, idx: usize) -> TestLoopNodeMut<'_> {
+        TestLoopNodeMut { data: &mut self.test_loop.data, node_data: &self.node_datas[idx] }
+    }
+
+    /// The network of node `idx`, to add rules on what it sends and receives. See
+    /// [`super::network_rules`].
+    pub fn node_network(&self, idx: usize) -> TestLoopNodeNetwork<'_> {
+        self.node_network_for_account(&self.node_datas[idx].account_id)
+    }
+
+    /// [`Self::node_network`] for the node of `account_id`. Rules are keyed by account, so the
+    /// node need not exist yet: a node added later for the account is covered.
+    pub fn node_network_for_account<'a>(
+        &'a self,
+        account_id: &'a AccountId,
+    ) -> TestLoopNodeNetwork<'a> {
+        TestLoopNodeNetwork::new(account_id, self.shared_state.network_shared_state.rules())
+    }
+
+    pub fn node_for_account(&self, account_id: &AccountId) -> TestLoopNode<'_> {
+        let idx = self.account_data_idx(account_id);
+        self.node(idx)
+    }
+
+    #[allow(dead_code)]
+    pub fn node_for_account_mut(&mut self, account_id: &AccountId) -> TestLoopNodeMut<'_> {
+        let idx = self.account_data_idx(account_id);
+        self.node_mut(idx)
+    }
+
+    pub fn rpc_runner(&mut self) -> NodeRunner<'_> {
+        let idx = self.rpc_data_idx();
+        self.node_runner(idx)
+    }
+
+    pub fn node_runner(&mut self, idx: usize) -> NodeRunner<'_> {
+        NodeRunner { test_loop: &mut self.test_loop, node_data: &self.node_datas[idx] }
+    }
+
+    pub fn runner_for_account(&mut self, account_id: &AccountId) -> NodeRunner<'_> {
+        let idx = self.account_data_idx(account_id);
+        self.node_runner(idx)
+    }
+
+    pub fn account_data_idx(&self, account_id: &AccountId) -> usize {
+        self.node_datas
+            .iter()
+            .rposition(|d| &d.account_id == account_id)
+            .unwrap_or_else(|| panic!("node with account id {account_id} not found"))
+    }
+
+    pub fn rpc_data_idx(&self) -> usize {
+        self.account_data_idx(&rpc_account_id())
+    }
+
+    #[allow(dead_code)]
+    pub fn archival_node(&self) -> TestLoopNode<'_> {
+        let idx = self.archival_data_idx();
+        self.node(idx)
+    }
+
+    pub fn archival_node_mut(&mut self) -> TestLoopNodeMut<'_> {
+        let idx = self.archival_data_idx();
+        self.node_mut(idx)
+    }
+
+    pub fn archival_runner(&mut self) -> NodeRunner<'_> {
+        let idx = self.archival_data_idx();
+        self.node_runner(idx)
+    }
+
+    pub fn archival_data_idx(&self) -> usize {
+        self.account_data_idx(&archival_account_id())
+    }
+
+    pub fn node_state_builder(&self) -> NodeStateBuilder<'_> {
+        let genesis = self.shared_state.genesis.clone();
+        let tempdir_path = self.shared_state.tempdir.path().to_path_buf();
+        NodeStateBuilder::new(genesis, tempdir_path)
+            .bucket_config(self.shared_state.bucket_config.clone())
+            .load_memtries_for_tracked_shards(self.shared_state.load_memtries_for_tracked_shards)
+    }
+}
+
+impl Drop for TestLoopEnv {
+    fn drop(&mut self) {
         // State sync dumper is not an Actor, handle stopping separately.
-        for node_data in self.node_datas {
+        for node_data in &self.node_datas {
             self.test_loop.data.get_mut(&node_data.state_sync_dumper_handle).stop();
         }
-
-        self.test_loop.shutdown_and_drain_remaining_events(timeout);
-    }
-
-    pub fn get_node_data_by_account_id(
-        &self,
-        account_id: &AccountId,
-    ) -> Option<&NodeExecutionData> {
-        self.node_datas.iter().find(|data| &data.account_id == account_id)
-    }
-
-    pub fn test_loop_data(&self) -> &TestLoopData {
-        &self.test_loop.data
+        self.test_loop.initiate_shutdown();
+        self.test_loop.run_for(Duration::seconds(30));
     }
 }

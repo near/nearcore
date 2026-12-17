@@ -6,7 +6,7 @@ use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::EpochManagerHandle;
 use near_primitives::account::id::AccountId;
 use near_primitives::block::BlockHeader;
-use near_primitives::receipt::ReceiptOrStateStoredReceipt;
+use near_primitives::receipt::StateStoredReceipt;
 use near_primitives::state_record::state_record_to_account_id;
 use near_primitives::state_record::{DelayedReceipt, StateRecord};
 use near_primitives::trie_key::TrieKey;
@@ -69,12 +69,8 @@ pub fn state_dump(
     // dump ignores the fact that the nodes can be running a newer protocol
     // version than the protocol version of the genesis.
     genesis_config.protocol_version = last_block_header.latest_protocol_version();
-    let shard_config = epoch_manager.get_shard_config(last_block_header.epoch_id()).unwrap();
-    genesis_config.shard_layout = shard_config.shard_layout;
-    genesis_config.num_block_producer_seats_per_shard =
-        shard_config.num_block_producer_seats_per_shard;
-    genesis_config.avg_hidden_validator_seats_per_shard =
-        shard_config.avg_hidden_validator_seats_per_shard;
+    let shard_layout = epoch_manager.get_shard_layout(last_block_header.epoch_id()).unwrap();
+    genesis_config.shard_layout = shard_layout;
     // Record only the filename of the records file.
     // Otherwise the absolute path is stored making it impossible to copy the dumped state to actually use it.
     match records_path {
@@ -149,7 +145,7 @@ pub fn state_dump_redis(
         let trie = runtime
             .get_trie_for_shard(shard_id, last_block_header.prev_hash(), *state_root, false)
             .unwrap();
-        for item in trie.disk_iter().unwrap() {
+        for item in trie.disk_iter() {
             let (key, value) = item.unwrap();
             if let Some(sr) = StateRecord::from_raw_key_value(&key, value) {
                 if let StateRecord::Account { account_id, account } = &sr {
@@ -194,7 +190,7 @@ pub fn state_dump_redis(
                     )?;
                     let value_vec: &[u8] = code.as_ref();
                     let () = redis_connection.set(
-                        [redis_key.clone(), b":".to_vec(), block_hash.0.to_vec()].concat(),
+                        [redis_key, b":".to_vec(), block_hash.0.to_vec()].concat(),
                         value_vec,
                     )?;
                     println!("Contract written: {}", account_id);
@@ -276,7 +272,7 @@ fn iterate_over_records(
             .get_trie_for_shard(shard_id, last_block_header.prev_hash(), *state_root, false)
             .unwrap();
         let mut indices = DelayedReceiptsTracker::new();
-        for item in trie.disk_iter().unwrap() {
+        for item in trie.disk_iter() {
             let (key, value) = item.unwrap();
             if let Some(mut sr) = StateRecord::from_raw_key_value(&key, value) {
                 if !should_include_record(&sr, &account_allowlist) {
@@ -304,7 +300,9 @@ fn iterate_over_records(
                                         .unwrap(),
                                 );
                             }
-                            account.set_locked(stake);
+                            account
+                                .set_locked(stake)
+                                .expect("account with locked balance must be initialized");
                         }
                         total_supply = total_supply
                             .checked_add(account.amount())
@@ -329,8 +327,7 @@ fn iterate_over_records(
         if let Some(indices) = indices.indices {
             for index in indices {
                 let key = TrieKey::DelayedReceipt { index };
-                let value =
-                    near_store::get_pure::<ReceiptOrStateStoredReceipt>(&trie, &key).unwrap();
+                let value = near_store::get_pure::<StateStoredReceipt>(&trie, &key).unwrap();
                 let Some(receipt) = value else {
                     tracing::warn!(
                         %index,

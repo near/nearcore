@@ -1,8 +1,6 @@
-mod tracing_capture;
 use crate::subscriber::use_color_auto;
 use core::fmt::Result;
 use std::time::Instant;
-pub use tracing_capture::TracingCapture;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt;
 use tracing_subscriber::fmt::format::Writer;
@@ -23,18 +21,20 @@ fn setup_subscriber_from_filter(mut env_filter: EnvFilter) {
 
     let _ = fmt::Subscriber::builder()
         .with_ansi(use_color_auto())
-        .with_span_events(fmt::format::FmtSpan::CLOSE)
         .with_env_filter(env_filter)
         .with_writer(fmt::TestWriter::new())
         .with_timer(TestUptime::default())
         .try_init();
 }
 
+// `test_loop=warn` turns off the test loop's per-event trace, which logs every
+// event with the `{:?}` of its message. In long tests the trace is most of the
+// output and most of the run time. Turn it on with `RUST_LOG=test_loop=info`,
+// e.g. for the log visualizer in tools/debug-ui.
+const TEST_LOG_ENV_FILTER: &str = "cranelift=warn,wasmtime=warn,h2=warn,tower=warn,trust_dns=warn,tokio_reactor=info,tokio_core=info,hyper=info,test_loop=warn,debug";
+
 pub fn init_test_logger() {
-    let env_filter = EnvFilter::new(
-        "cranelift=warn,wasmtime=warn,h2=warn,tower=warn,trust_dns=warn,tokio_reactor=info,tokio_core=info,hyper=info,debug",
-    );
-    setup_subscriber_from_filter(env_filter);
+    setup_subscriber_from_filter(EnvFilter::new(TEST_LOG_ENV_FILTER));
 }
 
 pub fn init_test_module_logger(module: &str) {

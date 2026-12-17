@@ -1,26 +1,25 @@
-use crate::Mode;
+use super::Trie;
+use super::TrieCachingStorage;
 use crate::ShardTries;
-use crate::StoreConfig;
-use crate::adapter::StoreAdapter;
 use crate::adapter::trie_store::TrieStoreAdapter;
 use crate::flat::{FlatStorageManager, FlatStorageStatus};
-use crate::{DBCol, NodeStorage, checkpoint_hot_storage_and_cleanup_columns, metrics};
+use crate::{DBCol, Store, metrics};
 use near_primitives::block::Block;
-use near_primitives::errors::EpochError;
 use near_primitives::errors::StorageError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::state::PartialState;
-use near_primitives::state_part::PartId;
+use near_primitives::state_part::StatePartId;
 use near_primitives::types::ShardIndex;
 use near_primitives::types::StateRoot;
+use parking_lot::Mutex;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::Trie;
-use super::TrieCachingStorage;
+#[cfg(feature = "rocksdb")]
+mod disk;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SnapshotError {
@@ -31,6 +30,8 @@ pub enum SnapshotError {
     // Lock for snapshot acquired by another process.
     // Most likely the StateSnapshotActor is creating a snapshot or doing compaction.
     LockWouldBlock,
+    // Error while reading from the snapshot.
+    Storage(StorageError),
     // Any other unexpected error
     Other(String),
 }
@@ -49,6 +50,7 @@ impl std::fmt::Display for SnapshotError {
             SnapshotError::LockWouldBlock => {
                 write!(f, "Accessing state snapshot would block. Retry in a few seconds.")
             }
+            SnapshotError::Storage(err) => write!(f, "{}", err),
             SnapshotError::Other(err_msg) => write!(f, "{}", err_msg),
         }
     }
@@ -58,14 +60,19 @@ impl Error for SnapshotError {}
 
 impl From<SnapshotError> for StorageError {
     fn from(err: SnapshotError) -> Self {
-        StorageError::StorageInconsistentState(err.to_string())
+        match err {
+            SnapshotError::Storage(err) => err,
+            err => StorageError::StorageInconsistentState(err.to_string()),
+        }
     }
 }
 
 /// Snapshot of the state at the epoch boundary.
 pub struct StateSnapshot {
-    /// The state snapshot represents the state including changes of the next block of this block.
-    prev_block_hash: CryptoHash,
+    /// The block the snapshot was taken at. Without spice the snapshot holds the state
+    /// including the changes of the block *after* this one; under spice it holds the state
+    /// this block's own chunks left behind.
+    snapshot_hash: CryptoHash,
     /// Read-only store.
     store: TrieStoreAdapter,
     /// Access to flat storage in that store.
@@ -78,12 +85,12 @@ impl StateSnapshot {
     /// Creates an object and also creates flat storage for the given shards.
     pub fn new(
         store: TrieStoreAdapter,
-        prev_block_hash: CryptoHash,
+        snapshot_hash: CryptoHash,
         flat_storage_manager: FlatStorageManager,
         shard_indexes_and_uids: &[(ShardIndex, ShardUId)],
         block: Option<&Block>,
     ) -> Self {
-        tracing::debug!(target: "state_snapshot", ?shard_indexes_and_uids, ?prev_block_hash, "new state snapshot");
+        tracing::debug!(target: "state_snapshot", ?shard_indexes_and_uids, ?snapshot_hash, "new state snapshot");
         let mut included_shard_uids = vec![];
         for &(shard_index, shard_uid) in shard_indexes_and_uids {
             if let Err(err) = flat_storage_manager.mark_ready_and_create_flat_storage(shard_uid) {
@@ -98,11 +105,16 @@ impl StateSnapshot {
                 let _timer = metrics::MOVE_STATE_SNAPSHOT_FLAT_HEAD_ELAPSED
                     .with_label_values(&[&shard_uid.shard_id.to_string()])
                     .start_timer();
-                if let Some(chunk) = block.chunks().get(shard_index) {
-                    // Flat state snapshot needs to be at a height that lets it
-                    // replay the last chunk of the shard.
-                    let desired_flat_head = chunk.prev_block_hash();
-                    match flat_storage.update_flat_head(desired_flat_head) {
+                // Spice serves the state after the sync block's chunks, so the head is that block.
+                // Otherwise the snapshot needs to sit at a height that lets it replay the shard's
+                // last chunk.
+                let desired_flat_head = if block.is_spice_block() {
+                    Some(*block.hash())
+                } else {
+                    block.chunks().get(shard_index).map(|chunk| *chunk.prev_block_hash())
+                };
+                if let Some(desired_flat_head) = desired_flat_head {
+                    match flat_storage.update_flat_head(&desired_flat_head) {
                         Ok(_) => {
                             tracing::debug!(target: "state_snapshot", ?shard_uid, ?current_flat_head, ?desired_flat_head, "successfully moved flat storage head of the snapshot");
                             included_shard_uids.push(shard_uid);
@@ -112,14 +124,13 @@ impl StateSnapshot {
                         }
                     }
                 } else {
-                    tracing::error!(target: "state_snapshot", ?shard_uid, current_flat_head = ?flat_storage.get_head_hash(), ?prev_block_hash, "failed to move flat storage head of the snapshot, no chunk");
+                    tracing::error!(target: "state_snapshot", ?shard_uid, current_flat_head = ?flat_storage.get_head_hash(), ?snapshot_hash, "failed to move flat storage head of the snapshot, no chunk");
                 }
             }
         }
-        Self { prev_block_hash, store, flat_storage_manager, included_shard_uids }
+        Self { snapshot_hash, store, flat_storage_manager, included_shard_uids }
     }
 
-    /// Returns the UIds for the shards included in the snapshot.
     pub fn get_included_shard_uids(&self) -> Vec<ShardUId> {
         self.included_shard_uids.clone()
     }
@@ -130,30 +141,88 @@ impl StateSnapshot {
     }
 }
 
+/// Holds the state snapshot of a test node, whose stores are in memory. All clones share one
+/// snapshot, which is empty until the node takes one. The test framework keeps a clone and gives
+/// it to the node when it restarts, and the node reopens its snapshot from it.
+#[derive(Clone, Default)]
+pub struct InMemoryStateSnapshotHandle(Arc<Mutex<Option<Store>>>);
+
+impl InMemoryStateSnapshotHandle {
+    #[cfg(feature = "rocksdb")]
+    fn get(&self) -> Option<Store> {
+        self.0.lock().clone()
+    }
+
+    fn set(&self, store: Option<Store>) {
+        *self.0.lock() = store;
+    }
+}
+
+impl std::fmt::Debug for InMemoryStateSnapshotHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryStateSnapshotHandle")
+            .field("is_set", &self.0.lock().is_some())
+            .finish()
+    }
+}
+
 /// Information needed to make a state snapshot.
 #[derive(Debug)]
 pub enum StateSnapshotConfig {
     Disabled,
-    Enabled { state_snapshots_dir: PathBuf },
+    Enabled {
+        state_snapshots_dir: PathBuf,
+        /// Only epoch heights that are multiples of this value produce a snapshot.
+        snapshot_every_n_epochs: u64,
+    },
+    /// For test nodes: keeps the snapshot in `handle`, not on disk.
+    InMemory {
+        handle: InMemoryStateSnapshotHandle,
+        /// Only epoch heights that are multiples of this value produce a snapshot.
+        snapshot_every_n_epochs: u64,
+    },
 }
 
 impl StateSnapshotConfig {
     const STATE_SNAPSHOT_DIR: &str = "state_snapshot";
 
     pub fn enabled(hot_store_path: impl AsRef<Path>) -> Self {
+        Self::enabled_with_cadence(hot_store_path, 1)
+    }
+
+    pub fn enabled_with_cadence(
+        hot_store_path: impl AsRef<Path>,
+        snapshot_every_n_epochs: u64,
+    ) -> Self {
         // Assumptions:
         // * RocksDB checkpoints are taken instantly and for free, because the filesystem supports hard links.
         // * The best place for checkpoints is within the `hot_store_path`, because that directory is often a separate disk.
         Self::Enabled {
             state_snapshots_dir: hot_store_path.as_ref().join(Self::STATE_SNAPSHOT_DIR),
+            snapshot_every_n_epochs,
         }
     }
 
+    pub fn in_memory(handle: InMemoryStateSnapshotHandle, snapshot_every_n_epochs: u64) -> Self {
+        Self::InMemory { handle, snapshot_every_n_epochs }
+    }
+
+    /// The directory of the snapshots on disk. `None` if they are disabled or kept in memory.
     pub fn state_snapshots_dir(&self) -> Option<&Path> {
         match self {
-            StateSnapshotConfig::Disabled => None,
-            StateSnapshotConfig::Enabled { state_snapshots_dir } => Some(state_snapshots_dir),
+            StateSnapshotConfig::Disabled | StateSnapshotConfig::InMemory { .. } => None,
+            StateSnapshotConfig::Enabled { state_snapshots_dir, .. } => Some(state_snapshots_dir),
         }
+    }
+
+    /// Configured snapshot cadence in epochs. Defaults to `1`.
+    pub fn snapshot_cadence(&self) -> u64 {
+        if let StateSnapshotConfig::Enabled { snapshot_every_n_epochs, .. }
+        | StateSnapshotConfig::InMemory { snapshot_every_n_epochs, .. } = self
+        {
+            return *snapshot_every_n_epochs;
+        }
+        1
     }
 }
 
@@ -168,25 +237,19 @@ pub const STATE_SNAPSHOT_COLUMNS: &[DBCol] = &[
     DBCol::FlatStorageStatus,
 ];
 
-type ShardIndexesAndUIds = Vec<(ShardIndex, ShardUId)>;
-
 impl ShardTries {
     pub fn get_trie_nodes_for_part_from_snapshot(
         &self,
         shard_uid: ShardUId,
         state_root: &StateRoot,
         block_hash: &CryptoHash,
-        part_id: PartId,
+        part_id: StatePartId,
         state_trie: Trie,
-    ) -> Result<PartialState, StorageError> {
+    ) -> Result<PartialState, SnapshotError> {
         let guard = self.state_snapshot().try_read().ok_or(SnapshotError::LockWouldBlock)?;
         let data = guard.as_ref().ok_or(SnapshotError::SnapshotNotFound(*block_hash))?;
-        if &data.prev_block_hash != block_hash {
-            return Err(SnapshotError::IncorrectSnapshotRequested(
-                *block_hash,
-                data.prev_block_hash,
-            )
-            .into());
+        if &data.snapshot_hash != block_hash {
+            return Err(SnapshotError::IncorrectSnapshotRequested(*block_hash, data.snapshot_hash));
         };
         let cache = self
             .get_trie_cache_for(shard_uid, true)
@@ -196,79 +259,20 @@ impl ShardTries {
         let flat_storage_chunk_view = data.flat_storage_manager.chunk_view(shard_uid, *block_hash);
 
         let snapshot_trie = Trie::new(storage, *state_root, flat_storage_chunk_view);
-        snapshot_trie.get_trie_nodes_for_part_with_flat_storage(part_id, &state_trie)
+        snapshot_trie
+            .get_trie_nodes_for_part_with_flat_storage(part_id, &state_trie)
+            .map_err(SnapshotError::Storage)
     }
 
-    /// Makes a snapshot of the current state of the DB, if one is not already available.
-    /// If a new snapshot is created, returns the ids of the included shards.
-    pub fn create_state_snapshot(
-        &self,
-        prev_block_hash: CryptoHash,
-        shard_indexes_and_uids: &[(ShardIndex, ShardUId)],
-        block: &Block,
-    ) -> Result<Option<Vec<ShardUId>>, anyhow::Error> {
-        metrics::HAS_STATE_SNAPSHOT.set(0);
-        // The function returns an `anyhow::Error`, because no special handling of errors is done yet. The errors are logged and ignored.
-        let _span =
-            tracing::info_span!(target: "state_snapshot", "create_state_snapshot", ?prev_block_hash)
-                .entered();
-        let _timer = metrics::CREATE_STATE_SNAPSHOT_ELAPSED.start_timer();
-
-        // Checking if state snapshots are enabled is already done on actor level, hence the warning
-        let Some(state_snapshots_dir) = self.state_snapshots_dir() else {
-            tracing::warn!(target: "state_snapshot", "state snapshots are disabled");
-            return Ok(None);
-        };
-
-        // `write()` lock is held for the whole duration of this function.
-        let mut state_snapshot_lock = self.state_snapshot().write();
-        let db_snapshot_hash = self.store().get_state_snapshot_hash();
-        if let Some(state_snapshot) = &*state_snapshot_lock {
-            // only return Ok() when the hash stored in STATE_SNAPSHOT_KEY and in state_snapshot_lock and prev_block_hash are the same
-            if db_snapshot_hash.is_ok_and(|hash| hash == prev_block_hash)
-                && state_snapshot.prev_block_hash == prev_block_hash
-            {
-                tracing::warn!(target: "state_snapshot", ?prev_block_hash, "requested a state snapshot but that is already available");
-                return Ok(None);
-            }
-            tracing::error!(target: "state_snapshot", ?prev_block_hash, ?state_snapshot.prev_block_hash, "requested a state snapshot but that is already available with a different hash");
-        }
-
-        let storage = checkpoint_hot_storage_and_cleanup_columns(
-            &self.store().store(),
-            &Self::get_state_snapshot_base_dir(&prev_block_hash, state_snapshots_dir),
-            // TODO: Cleanup Changes and DeltaMetadata to avoid extra memory usage.
-            // Can't be cleaned up now because these columns are needed to `update_flat_head()`.
-            Some(STATE_SNAPSHOT_COLUMNS),
-        )?;
-        let store = storage.get_hot_store().trie_store();
-        // It is fine to create a separate FlatStorageManager, because
-        // it is used only for reading flat storage in the snapshot a
-        // doesn't introduce memory overhead.
-        let flat_storage_manager = FlatStorageManager::new(store.flat_store());
-        *state_snapshot_lock = Some(StateSnapshot::new(
-            store,
-            prev_block_hash,
-            flat_storage_manager,
-            shard_indexes_and_uids,
-            Some(block),
-        ));
-
-        // this will set the new hash for state snapshot in rocksdb. will retry until success.
-        for _ in 0..3 {
-            let mut store_update = self.store_update();
-            store_update.set_state_snapshot_hash(Some(prev_block_hash));
-            match store_update.commit() {
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::error!(target: "state_snapshot", ?err, "failed to set the new state snapshot for BlockMisc::STATE_SNAPSHOT_KEY in rocksdb");
-                }
-            }
-        }
-
-        metrics::HAS_STATE_SNAPSHOT.set(1);
-        tracing::info!(target: "state_snapshot", ?prev_block_hash, "made a checkpoint");
-        Ok(Some(state_snapshot_lock.as_ref().unwrap().get_included_shard_uids()))
+    /// The block the current snapshot sits at and the shards it covers, if one exists. Also
+    /// `None` while the snapshot lock is held, as it is while a snapshot is being created.
+    ///
+    /// Read back rather than remembered, so a node that restarts between taking a snapshot and
+    /// announcing it can still work out what it holds.
+    pub fn state_snapshot_hash_and_shards(&self) -> Option<(CryptoHash, Vec<ShardUId>)> {
+        let guard = self.state_snapshot().try_read()?;
+        let snapshot = guard.as_ref()?;
+        Some((snapshot.snapshot_hash, snapshot.get_included_shard_uids()))
     }
 
     /// Deletes all snapshots and unset the STATE_SNAPSHOT_KEY.
@@ -278,10 +282,10 @@ impl ShardTries {
         let _timer = metrics::DELETE_STATE_SNAPSHOT_ELAPSED.start_timer();
 
         // Checking if state snapshots are enabled is already done on actor level, hence the warning
-        let Some(state_snapshots_dir) = self.state_snapshots_dir() else {
+        if let StateSnapshotConfig::Disabled = self.state_snapshot_config() {
             tracing::warn!(target: "state_snapshot", "state snapshots are disabled");
             return;
-        };
+        }
 
         // get snapshot_hash after acquiring write lock
         let mut state_snapshot_lock = self.state_snapshot().write();
@@ -290,27 +294,25 @@ impl ShardTries {
             *state_snapshot_lock = None;
         }
 
-        // This will delete all existing snapshots from file system. Will retry 3 times
-        for _ in 0..3 {
-            match self.delete_all_state_snapshots(state_snapshots_dir) {
-                Ok(_) => break,
-                Err(err) => {
-                    tracing::error!(target: "state_snapshot", ?err, "failed to delete the old state snapshot from file system or from rocksdb")
+        match self.state_snapshot_config() {
+            StateSnapshotConfig::Disabled => unreachable!("checked above"),
+            StateSnapshotConfig::Enabled { state_snapshots_dir, .. } => {
+                // This will delete all existing snapshots from file system. Will retry 3 times
+                for _ in 0..3 {
+                    match self.delete_all_state_snapshots(state_snapshots_dir) {
+                        Ok(_) => break,
+                        Err(err) => {
+                            tracing::error!(target: "state_snapshot", ?err, "failed to delete the old state snapshot from file system or from rocksdb")
+                        }
+                    }
                 }
             }
+            StateSnapshotConfig::InMemory { handle, .. } => handle.set(None),
         }
 
-        // this will delete the STATE_SNAPSHOT_KEY-value pair from db. Will retry 3 times
-        for _ in 0..3 {
-            let mut store_update = self.store_update();
-            store_update.set_state_snapshot_hash(None);
-            match store_update.commit() {
-                Ok(_) => break,
-                Err(err) => {
-                    tracing::error!(target: "state_snapshot", ?err, "failed to delete the old state snapshot for block_misc::state_snapshot_key in rocksdb")
-                }
-            }
-        }
+        let mut store_update = self.store_update();
+        store_update.set_state_snapshot_hash(None);
+        store_update.commit();
 
         metrics::HAS_STATE_SNAPSHOT.set(0);
     }
@@ -326,54 +328,9 @@ impl ShardTries {
     }
 
     pub fn get_state_snapshot_base_dir(
-        prev_block_hash: &CryptoHash,
+        snapshot_hash: &CryptoHash,
         state_snapshots_dir: &Path,
     ) -> PathBuf {
-        state_snapshots_dir.join(format!("{prev_block_hash}"))
-    }
-
-    /// Read RocksDB for the latest available snapshot hash, if available, open base_path+snapshot_hash for the state snapshot
-    /// we don't deal with multiple snapshots here because we will deal with it whenever a new snapshot is created and saved to file system
-    pub fn maybe_open_state_snapshot(
-        &self,
-        get_shard_indexes_and_uids_fn: impl FnOnce(
-            CryptoHash,
-        ) -> Result<ShardIndexesAndUIds, EpochError>,
-    ) -> Result<(), anyhow::Error> {
-        let _span =
-            tracing::info_span!(target: "state_snapshot", "maybe_open_state_snapshot").entered();
-        metrics::HAS_STATE_SNAPSHOT.set(0);
-        let state_snapshots_dir = self
-            .state_snapshots_dir()
-            .ok_or_else(|| anyhow::anyhow!("State snapshots disabled"))?;
-
-        // directly return error if no snapshot is found
-        let snapshot_hash = self.store().get_state_snapshot_hash()?;
-
-        let snapshot_path = Self::get_state_snapshot_base_dir(&snapshot_hash, &state_snapshots_dir);
-        let parent_path = snapshot_path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("{snapshot_path:?} needs to have a parent dir"))?;
-        tracing::debug!(target: "state_snapshot", ?snapshot_path, ?parent_path);
-
-        let store_config = StoreConfig::state_snapshot_store_config();
-
-        let opener = NodeStorage::opener(&snapshot_path, &store_config, None, None);
-        let storage = opener.open_in_mode(Mode::ReadOnly)?;
-        let store = storage.get_hot_store().trie_store();
-        let flat_storage_manager = FlatStorageManager::new(store.flat_store());
-
-        let shard_indexes_and_uids = get_shard_indexes_and_uids_fn(snapshot_hash)?;
-        let mut guard = self.state_snapshot().write();
-        *guard = Some(StateSnapshot::new(
-            store,
-            snapshot_hash,
-            flat_storage_manager,
-            &shard_indexes_and_uids,
-            None,
-        ));
-        metrics::HAS_STATE_SNAPSHOT.set(1);
-        tracing::info!(target: "runtime", ?snapshot_hash, ?snapshot_path, "detected and opened a state snapshot");
-        Ok(())
+        state_snapshots_dir.join(format!("{snapshot_hash}"))
     }
 }

@@ -21,10 +21,12 @@ use near_chain::types::RuntimeAdapter;
 use near_chain::validate::validate_chunk_with_chunk_extra_and_roots;
 use near_chain::{ChainStore, ChainStoreAccess, Error};
 use near_chain_configs::MutableValidatorSigner;
+use near_client_primitives::types::BlockNotificationMessage;
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_network::types::{NetworkRequests, PeerManagerMessageRequest};
 use near_primitives::block::Block;
+use near_primitives::errors::EpochError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::stateless_validation::state_witness::{
     ChunkStateWitness, ChunkStateWitnessAck, ChunkStateWitnessSize,
@@ -43,7 +45,6 @@ use std::sync::Arc;
 /// have the previous block available (the chain head), so it wouldn't be an orphan.
 const ALLOWED_ORPHAN_WITNESS_DISTANCE_FROM_HEAD: Range<BlockHeight> = 2..6;
 
-/// Outcome of processing an orphaned witness.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandleOrphanWitnessOutcome {
     SavedToPool,
@@ -60,13 +61,6 @@ pub struct ChunkValidationSenderForPartialWitness {
 pub struct ChunkValidationSender {
     pub chunk_state_witness: Sender<ChunkStateWitnessMessage>,
     pub block_notification: Sender<BlockNotificationMessage>,
-}
-
-/// Message to notify the chunk validation actor about new blocks
-/// so it can process orphan witnesses that were waiting for these blocks.
-#[derive(Debug)]
-pub struct BlockNotificationMessage {
-    pub block: Arc<Block>,
 }
 
 /// An actor for validating chunk state witnesses and orphan witnesses.
@@ -197,11 +191,22 @@ impl ChunkValidationActor {
     }
 
     fn send_state_witness_ack(&self, witness: &ChunkStateWitness) -> Result<(), Error> {
-        let chunk_producer = self
-            .epoch_manager
-            .get_chunk_producer_info(&witness.chunk_production_key())?
-            .account_id()
-            .clone();
+        let key = witness.chunk_production_key();
+        // Resolve anchored like production/verify: under skipped slots the plain
+        // height sampler diverges from the anchored producer and would ack the wrong
+        // validator. The anchor is derived from the parent, which may be absent locally
+        // (a witness can race it); fall back to plain sampling then, as the ack is a
+        // best-effort latency signal and must never abort witness processing.
+        let chunk_producer = match self.epoch_manager.get_chunk_producer_info_from_prev_block(
+            witness.chunk_header().prev_block_hash(),
+            key.shard_id,
+        ) {
+            Ok(info) => info.take_account_id(),
+            Err(EpochError::MissingBlock(_) | EpochError::ChunkProducerNotInDB(_, _)) => {
+                self.epoch_manager.get_chunk_producer_info(&key)?.account_id().clone()
+            }
+            Err(err) => return Err(err.into()),
+        };
 
         // Skip sending ack to self.
         if let Some(validator_signer) = self.validator_signer.get() {
@@ -401,10 +406,11 @@ impl ChunkValidationActor {
             &self.chain_store,
             self.genesis_block.clone(),
             self.epoch_manager.as_ref(),
+            self.runtime_adapter.as_ref(),
         )
         .map_err(|err| {
             CHUNK_WITNESS_VALIDATION_FAILED_TOTAL
-                .with_label_values(&[&shard_id.to_string(), err.prometheus_label_value()])
+                .with_label_values(&[shard_id.to_string().as_str(), err.prometheus_label_value()])
                 .inc();
             tracing::error!(
                 target: "chunk_validation",
@@ -457,7 +463,10 @@ impl ChunkValidationActor {
                         "failed to validate chunk using existing chunk extra",
                     );
                     CHUNK_WITNESS_VALIDATION_FAILED_TOTAL
-                        .with_label_values(&[&shard_id.to_string(), err.prometheus_label_value()])
+                        .with_label_values(&[
+                            shard_id.to_string().as_str(),
+                            err.prometheus_label_value(),
+                        ])
                         .inc();
                     return Err(err);
                 }
@@ -496,7 +505,7 @@ impl ChunkValidationActor {
                 }
                 Err(err) => {
                     near_chain::stateless_validation::metrics::CHUNK_WITNESS_VALIDATION_FAILED_TOTAL
-                        .with_label_values(&[&shard_id.to_string(), err.prometheus_label_value()])
+                        .with_label_values(&[shard_id.to_string().as_str(), err.prometheus_label_value()])
                         .inc();
                     tracing::error!(
                         target: "chunk_validation",
@@ -528,10 +537,11 @@ impl ChunkValidationActor {
             return Err(Error::Other(ERROR_MSG.to_string()));
         }
 
-        // Send acknowledgement back to the chunk producer
+        // Send acknowledgement back to the chunk producer. The ack is a best-effort
+        // latency signal and must never abort witness processing, so log and continue
+        // on failure rather than returning early.
         if let Err(err) = self.send_state_witness_ack(&witness) {
             tracing::error!(target: "chunk_validation", ?err, "failed to send state witness ack");
-            return Err(err);
         }
 
         // Save the witness if configured to do so

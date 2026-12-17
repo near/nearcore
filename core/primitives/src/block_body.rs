@@ -1,14 +1,23 @@
 use crate::challenge::Challenge;
 use crate::sharding::ShardChunkHeader;
-use crate::stateless_validation::spice_chunk_endorsement::SpiceEndorsementCoreStatement;
+use crate::spice::chunk_endorsement::SpiceEndorsementCoreStatement;
 use crate::types::{ChunkExecutionResult, SpiceChunkId};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_crypto::Signature;
 use near_crypto::vrf::{Proof, Value};
 use near_primitives_core::hash::CryptoHash;
 use near_schema_checker_lib::ProtocolSchema;
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct BlockBodyV1 {
     pub chunks: Vec<ShardChunkHeader>,
     #[deprecated]
@@ -27,7 +36,16 @@ impl BlockBodyV1 {
 }
 
 /// V1 -> V2: added chunk_endorsements from chunk_validators
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct BlockBodyV2 {
     pub chunks: Vec<ShardChunkHeader>,
     #[deprecated]
@@ -52,7 +70,16 @@ pub type ChunkEndorsementSignatures = Vec<Option<Box<Signature>>>;
 /// V2 -> V3: block body for spice:
 /// - replacing endorsements with core statements.
 /// - removing deprecated challenges.
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub struct SpiceBlockBodyV3 {
     pub chunks: Vec<ShardChunkHeader>,
 
@@ -60,10 +87,19 @@ pub struct SpiceBlockBodyV3 {
     pub vrf_value: Value,
     pub vrf_proof: Proof,
 
-    pub core_statements: Vec<SpiceCoreStatement>,
+    pub core_statements: SpiceCoreStatements,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
 pub enum SpiceCoreStatement {
     Endorsement(SpiceEndorsementCoreStatement),
     ChunkExecutionResult { chunk_id: SpiceChunkId, execution_result: ChunkExecutionResult },
@@ -78,7 +114,77 @@ impl SpiceCoreStatement {
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    ProtocolSchema,
+)]
+pub struct SpiceCoreStatements(Vec<SpiceCoreStatement>);
+
+impl SpiceCoreStatements {
+    pub fn empty() -> &'static Self {
+        static EMPTY: SpiceCoreStatements = SpiceCoreStatements(Vec::new());
+        &EMPTY
+    }
+
+    pub fn new(statements: Vec<SpiceCoreStatement>) -> Self {
+        Self(statements)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, SpiceCoreStatement> {
+        self.0.iter()
+    }
+
+    pub fn iter_execution_results(
+        &self,
+    ) -> impl Iterator<Item = (&SpiceChunkId, &ChunkExecutionResult)> {
+        self.0.iter().filter_map(|s| match s {
+            SpiceCoreStatement::ChunkExecutionResult { chunk_id, execution_result } => {
+                Some((chunk_id, execution_result))
+            }
+            _ => None,
+        })
+    }
+
+    pub fn iter_endorsements(&self) -> impl Iterator<Item = &SpiceEndorsementCoreStatement> {
+        self.0.iter().filter_map(|s| match s {
+            SpiceCoreStatement::Endorsement(e) => Some(e),
+            _ => None,
+        })
+    }
+}
+
+impl<'a> IntoIterator for &'a SpiceCoreStatements {
+    type Item = &'a SpiceCoreStatement;
+    type IntoIter = std::slice::Iter<'a, SpiceCoreStatement>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum BlockBody {
@@ -108,7 +214,7 @@ impl BlockBody {
         chunks: Vec<ShardChunkHeader>,
         vrf_value: Value,
         vrf_proof: Proof,
-        core_statements: Vec<SpiceCoreStatement>,
+        core_statements: SpiceCoreStatements,
     ) -> Self {
         BlockBody::V3(SpiceBlockBodyV3 { chunks, vrf_value, vrf_proof, core_statements })
     }
@@ -140,6 +246,17 @@ impl BlockBody {
         }
     }
 
+    /// Whether the body carries any of the deprecated challenges.
+    #[inline]
+    pub fn challenges_present(&self) -> bool {
+        #[allow(deprecated)]
+        match self {
+            BlockBody::V1(body) => !body.challenges.is_empty(),
+            BlockBody::V2(body) => !body.challenges.is_empty(),
+            BlockBody::V3(_) => false,
+        }
+    }
+
     #[inline]
     pub fn chunk_endorsements(&self) -> &[ChunkEndorsementSignatures] {
         match self {
@@ -150,9 +267,9 @@ impl BlockBody {
     }
 
     #[inline]
-    pub fn spice_core_statements(&self) -> &[SpiceCoreStatement] {
+    pub fn spice_core_statements(&self) -> &SpiceCoreStatements {
         match self {
-            BlockBody::V1(_) | BlockBody::V2(_) => &[],
+            BlockBody::V1(_) | BlockBody::V2(_) => SpiceCoreStatements::empty(),
             BlockBody::V3(body) => &body.core_statements,
         }
     }
@@ -169,7 +286,7 @@ impl BlockBody {
         // From BlockBodyV2 onwards, we hash the entire body including version.
         match self {
             BlockBody::V1(body) => body.compute_hash(),
-            _ => CryptoHash::hash_borsh(self),
+            BlockBody::V2(_) | BlockBody::V3(_) => CryptoHash::hash_borsh(self),
         }
     }
 }

@@ -1,7 +1,7 @@
 use crate::crypto_hash_timer::CryptoHashTimer;
 use crate::types::{
-    ApplyChunkBlockContext, ApplyChunkResult, ApplyChunkShardContext, RuntimeAdapter,
-    RuntimeStorageConfig, StorageDataSource,
+    ApplyChunkBlockContext, ApplyChunkResult, ApplyChunkShardContext, MaybePinnedMemtrieRoot,
+    RuntimeAdapter, RuntimeStorageConfig, StorageDataSource,
 };
 use near_async::time::Clock;
 use near_chain_primitives::Error;
@@ -13,7 +13,7 @@ use near_primitives::sharding::ChunkHash;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::validator_stake::{ValidatorStake, ValidatorStakeIter};
 use near_primitives::types::{Gas, StateRoot};
-use node_runtime::{PostStateReadyCallback, SignedValidPeriodTransactions};
+use near_runtime::{PostStateReadyCallback, SignedValidPeriodTransactions};
 
 /// Result of updating a shard for some block when it has a new chunk for this
 /// shard.
@@ -94,6 +94,7 @@ pub fn process_shard_update(
     runtime: &dyn RuntimeAdapter,
     shard_update_reason: ShardUpdateReason,
     shard_context: ShardContext,
+    memtrie_pin: MaybePinnedMemtrieRoot,
     on_post_state_ready: Option<PostStateReadyCallback>,
 ) -> Result<ShardUpdateResult, Error> {
     Ok(match shard_update_reason {
@@ -103,6 +104,7 @@ pub fn process_shard_update(
             data,
             shard_context,
             runtime,
+            memtrie_pin,
             on_post_state_ready,
         )?),
         ShardUpdateReason::OldChunk(data) => ShardUpdateResult::OldChunk(apply_old_chunk(
@@ -111,18 +113,36 @@ pub fn process_shard_update(
             data,
             shard_context,
             runtime,
+            memtrie_pin,
         )?),
     })
 }
 
 /// Applies new chunk, which includes applying transactions from chunk and
 /// receipts filtered from outgoing receipts from previous chunks.
+#[tracing::instrument(
+    level = "trace",
+    parent = parent_span.clone(),
+    target = "chain",
+    skip_all,
+    fields(
+        height = data.block.height,
+        shard_id = %shard_context.shard_uid.shard_id(),
+        chunk_hash = ?data.chunk_hash,
+        block_type = ?data.block.block_type,
+        ?apply_reason,
+        transactions_num = data.transactions.len(),
+        incoming_receipts_num = data.receipts.len(),
+        tag_block_production = true,
+    ),
+)]
 pub fn apply_new_chunk(
     apply_reason: ApplyChunkReason,
     parent_span: &tracing::Span,
     data: NewChunkData,
     shard_context: ShardContext,
     runtime: &dyn RuntimeAdapter,
+    memtrie_pin: MaybePinnedMemtrieRoot,
     on_post_state_ready: Option<PostStateReadyCallback>,
 ) -> Result<NewChunkResult, Error> {
     let NewChunkData {
@@ -135,25 +155,10 @@ pub fn apply_new_chunk(
         receipts,
         storage_context,
     } = data;
-    let shard_id = shard_context.shard_uid.shard_id();
-    let _span = tracing::debug_span!(
-        target: "chain",
-        parent: parent_span,
-        "apply_new_chunk",
-        height = block.height,
-        %shard_id,
-        ?chunk_hash,
-        block_type = ?block.block_type,
-        ?apply_reason,
-        transactions_num = transactions.len(),
-        incoming_receipts_num = receipts.len(),
-        tag_block_production = true)
-    .entered();
-
+    let shard_uid = shard_context.shard_uid;
     let _timer = chunk_hash.map(|chunk_hash| CryptoHashTimer::new(Clock::real(), chunk_hash.0));
     let storage_config = RuntimeStorageConfig {
         state_root: prev_state_root,
-        use_flat_storage: true,
         source: storage_context.storage_data_source,
         state_patch: storage_context.state_patch,
     };
@@ -161,11 +166,12 @@ pub fn apply_new_chunk(
         storage_config,
         apply_reason,
         ApplyChunkShardContext {
-            shard_id,
+            shard_uid,
             last_validator_proposals: ValidatorStakeIter::new(&prev_validator_proposals),
             gas_limit,
             is_new_chunk: true,
             on_post_state_ready,
+            memtrie_pin,
         },
         block,
         &receipts,
@@ -181,29 +187,32 @@ pub fn apply_new_chunk(
 /// Applies shard update corresponding to missing chunk.
 /// (logunov) From what I know, the state update may include only validator
 /// accounts update on epoch start.
+#[tracing::instrument(
+    level = "trace",
+    parent = parent_span.clone(),
+    target = "chain",
+    skip_all,
+    fields(
+        height = data.block.height,
+        shard_id = %shard_context.shard_uid.shard_id(),
+        block_type = ?data.block.block_type,
+        ?apply_reason,
+        tag_block_production = true,
+    ),
+)]
 pub fn apply_old_chunk(
     apply_reason: ApplyChunkReason,
     parent_span: &tracing::Span,
     data: OldChunkData,
     shard_context: ShardContext,
     runtime: &dyn RuntimeAdapter,
+    memtrie_pin: MaybePinnedMemtrieRoot,
 ) -> Result<OldChunkResult, Error> {
     let OldChunkData { prev_chunk_extra, block, storage_context } = data;
-    let shard_id = shard_context.shard_uid.shard_id();
-    let _span = tracing::debug_span!(
-        target: "chain",
-        parent: parent_span,
-        "apply_old_chunk",
-        height = block.height,
-        %shard_id,
-        block_type = ?block.block_type,
-        ?apply_reason,
-        tag_block_production = true)
-    .entered();
+    let shard_uid = shard_context.shard_uid;
 
     let storage_config = RuntimeStorageConfig {
         state_root: *prev_chunk_extra.state_root(),
-        use_flat_storage: true,
         source: storage_context.storage_data_source,
         state_patch: storage_context.state_patch,
     };
@@ -211,11 +220,12 @@ pub fn apply_old_chunk(
         storage_config,
         apply_reason,
         ApplyChunkShardContext {
-            shard_id,
+            shard_uid,
             last_validator_proposals: prev_chunk_extra.validator_proposals(),
             gas_limit: prev_chunk_extra.gas_limit(),
             is_new_chunk: false,
             on_post_state_ready: None,
+            memtrie_pin,
         },
         block,
         &[],

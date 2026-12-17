@@ -1,9 +1,8 @@
-use std::cell::RefCell;
-use std::collections::HashSet;
-
 use near_primitives::trie_key::{SmallKeyVec, TrieKey};
 use near_store::trie::AccessOptions;
 use near_store::{StorageError, TrieAccess, TrieUpdate};
+use std::cell::RefCell;
+use std::collections::HashSet;
 
 /// Wraps TrieUpdate and estimates recorded storage proof size for all reads as if the reads were
 /// done on a real Trie, not TrieUpdate.
@@ -116,8 +115,8 @@ impl TrieAccess for TrieUpdateWitnessSizeWrapper {
 
                     recorded.additional_storage_proof_size = recorded
                         .additional_storage_proof_size
-                        .saturating_add(trie_val_len)
-                        .saturating_sub(update_val_len);
+                        .saturating_sub(trie_val_len)
+                        .saturating_add(update_val_len);
                 }
 
                 Some(update_val)
@@ -135,8 +134,8 @@ impl TrieAccess for TrieUpdateWitnessSizeWrapper {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
-
+    use super::TrieUpdateWitnessSizeWrapper;
+    use crate::runtime::trie_update_wrapper::TRIE_INSERT_BASE_SIZE_ESTIMATION;
     use near_crypto::{ED25519PublicKey, PublicKey};
     use near_primitives::account::AccessKey;
     use near_primitives::shard_layout::ShardLayout;
@@ -145,10 +144,7 @@ mod tests {
     use near_store::test_utils::{TestTriesBuilder, test_populate_trie};
     use near_store::trie::AccessOptions;
     use near_store::{Trie, TrieAccess, TrieUpdate};
-
-    use crate::runtime::trie_update_wrapper::TRIE_INSERT_BASE_SIZE_ESTIMATION;
-
-    use super::TrieUpdateWitnessSizeWrapper;
+    use std::str::FromStr;
 
     fn make_wrapper_for_test(
         initial_trie: Vec<(TrieKey, Vec<u8>)>,
@@ -372,6 +368,22 @@ mod tests {
         assert!(trie_recorded_size.abs_diff(wrapper_recorded_size) < trie_recorded_size / 10);
     }
 
+    #[test]
+    fn test_wrapper_different_value_sizes() {
+        let key = int_key(0);
+        let small_value = vec![0xAA; 8];
+        let large_value = vec![0xBB; 1024];
+        let wrapper = make_wrapper_for_test(
+            vec![(key.clone(), small_value.clone())],
+            vec![(key.clone(), Some(large_value.clone()))],
+        );
+        let result = wrapper.get(&key, AccessOptions::DEFAULT).unwrap();
+        assert_eq!(result.unwrap(), large_value);
+
+        let additional = wrapper.recorded.borrow().additional_storage_proof_size;
+        assert_eq!(additional, (large_value.len() - small_value.len()) as i64);
+    }
+
     /// Test the worst-case scenario that `TrieUpdateWitnessSizeWrapper` protects from.
     /// In this scenario the attacker manipulates the state to create a long trie path with many
     /// large branch nodes. Then they add a new entry at the end of this path and submit a
@@ -388,10 +400,7 @@ mod tests {
         // Define the "target_key". Reading the target_key will generate a lot of storage proof.
         let target_account: AccountId = "a".repeat(64).parse().unwrap();
         let target_public_key = PublicKey::ED25519(ED25519PublicKey([0; 32]));
-        let target_key = TrieKey::AccessKey {
-            account_id: target_account.clone(),
-            public_key: target_public_key.clone(),
-        };
+        let target_key = TrieKey::access_key(target_account.clone(), &target_public_key);
 
         // Generate other keys which are similar to the target_key, but differ in one nibble.
         // This will generate a lot of branch nodes with many children on the path to target_key.
@@ -401,7 +410,7 @@ mod tests {
             assert!(value < 16);
             assert!(nibble_index < 2 * bytes.len());
 
-            if nibble_index % 2 == 0 {
+            if nibble_index.is_multiple_of(2) {
                 bytes[nibble_index / 2] = (bytes[nibble_index / 2] & 0xF0) | value;
             } else {
                 bytes[nibble_index / 2] = (bytes[nibble_index / 2] & 0x0F) | (value >> 4);
@@ -420,10 +429,7 @@ mod tests {
                 else {
                     continue;
                 };
-                all_keys.push(TrieKey::AccessKey {
-                    account_id: new_account_id,
-                    public_key: target_public_key.clone(),
-                });
+                all_keys.push(TrieKey::access_key(new_account_id, &target_public_key));
             }
         }
 
@@ -435,10 +441,7 @@ mod tests {
                 let new_key = PublicKey::ED25519(ED25519PublicKey(
                     new_public_key_bytes.clone().try_into().unwrap(),
                 ));
-                all_keys.push(TrieKey::AccessKey {
-                    account_id: target_account.clone(),
-                    public_key: new_key,
-                });
+                all_keys.push(TrieKey::access_key(target_account.clone(), &new_key));
             }
         }
 

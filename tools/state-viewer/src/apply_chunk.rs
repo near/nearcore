@@ -1,3 +1,5 @@
+use crate::cli::StorageSource;
+use crate::util::check_apply_block_result;
 use anyhow::{Context, anyhow};
 use borsh::BorshDeserialize;
 use near_chain::chain::collect_receipts_from_response;
@@ -14,20 +16,19 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::Receipt;
 use near_primitives::sharding::{ChunkHash, ReceiptProof};
 use near_primitives::state_sync::ReceiptProofResponse;
+use near_primitives::transaction::TransactionEnvelope;
 use near_primitives::types::{BlockHeight, ShardId};
+use near_primitives::utils::create_ecc_outcome_id;
 use near_primitives_core::hash::hash;
 use near_primitives_core::types::Gas;
+use near_runtime::SignedValidPeriodTransactions;
 use near_store::DBCol;
 use near_store::Store;
 use near_store::adapter::StoreAdapter;
-use node_runtime::SignedValidPeriodTransactions;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-
-use crate::cli::StorageSource;
-use crate::util::{check_apply_block_result, resulting_chunk_extra};
 
 // `get_incoming_receipts_for_shard` implementation for the case when we don't
 // know of a block containing the target chunk
@@ -43,7 +44,7 @@ fn get_incoming_receipts(
 ) -> anyhow::Result<Vec<Receipt>> {
     let mut receipt_proofs = vec![];
 
-    let chunk_hashes = chain_store.chunk_store().get_all_chunk_hashes_by_height(target_height)?;
+    let chunk_hashes = chain_store.chunk_store().get_all_chunk_hashes_by_height(target_height);
     if !chunk_hashes.contains(chunk_hash) {
         return Err(anyhow!(
             "given chunk hash is not listed in DBCol::ChunkHashesByHeight[{}]",
@@ -166,24 +167,33 @@ pub fn apply_chunk(
         runtime.get_flat_storage_manager().create_flat_storage_for_shard(shard_uid).unwrap();
     }
 
-    let valid_txs = chain_store.compute_transaction_validity(prev_block.header(), &chunk);
+    let valid_txs =
+        chain_store.compute_transaction_validity(prev_block.header(), chunk.to_transactions());
 
+    let target_epoch_id = epoch_manager.get_epoch_id_from_prev_block(prev_block_hash)?;
+    let shard_uid = shard_id_to_uid(epoch_manager, shard_id, &target_epoch_id)?;
     Ok((
         runtime.apply_chunk(
             storage.create_runtime_storage(prev_state_root),
             ApplyChunkReason::UpdateTrackedShard,
             ApplyChunkShardContext {
-                shard_id,
+                shard_uid,
                 last_validator_proposals: chunk_header.prev_validator_proposals(),
                 gas_limit: chunk_header.gas_limit(),
                 is_new_chunk: true,
                 on_post_state_ready: None,
+                memtrie_pin: runtime
+                    .get_tries()
+                    .maybe_pin_memtrie_root(shard_uid, prev_state_root)
+                    .expect("failed to pin memtrie root"),
             },
             ApplyChunkBlockContext {
                 block_type: BlockType::Normal,
                 height: target_height,
                 block_timestamp: prev_timestamp + 1_000_000_000,
                 prev_block_hash: *prev_block_hash,
+                prev_block_height: prev_block.header().height(),
+                prev_block_timestamp: prev_timestamp,
                 gas_price,
                 random_seed: hash("random seed".as_ref()),
                 congestion_info: block_congestion_info,
@@ -201,6 +211,17 @@ enum HashType {
     Receipt,
 }
 
+/// The id of the outcome of `transaction` in the block at `height`: the hash of a signed
+/// transaction, or the unique id of an ECC, which depends on the block.
+fn outcome_id(transaction: &TransactionEnvelope, height: BlockHeight) -> CryptoHash {
+    match transaction {
+        TransactionEnvelope::Signed(tx) => tx.get_hash(),
+        TransactionEnvelope::Unsigned(ecc) => {
+            create_ecc_outcome_id(ecc.hash_without_state_init(), height)
+        }
+    }
+}
+
 fn find_tx_or_receipt(
     hash: &CryptoHash,
     block_hash: &CryptoHash,
@@ -211,6 +232,7 @@ fn find_tx_or_receipt(
     let chunks = block.chunks();
 
     let epoch_id = block.header().epoch_id();
+    let height = block.header().height();
     let shard_layout = epoch_manager.get_shard_layout(epoch_id)?;
 
     let chunk_hashes = chunks.iter_raw().map(|c| c.chunk_hash());
@@ -218,10 +240,8 @@ fn find_tx_or_receipt(
         let shard_id = shard_layout.get_shard_id(shard_index).unwrap();
         let chunk =
             chain_store.get_chunk(chunk_hash).context("Failed looking up candidate chunk")?;
-        for tx in chunk.to_transactions() {
-            if &tx.get_hash() == hash {
-                return Ok(Some((HashType::Tx, shard_id)));
-            }
+        if chunk.to_transactions().iter().any(|tx| &outcome_id(tx, height) == hash) {
+            return Ok(Some((HashType::Tx, shard_id)));
         }
         for receipt in chunk.prev_outgoing_receipts() {
             if &receipt.get_hash() == hash {
@@ -248,7 +268,7 @@ fn apply_tx_in_block(
             HashType::Tx => {
                 println!(
                     "Found tx in block {} shard {}. equivalent command:\nview_state apply --height {} --shard-id {}\n",
-                    &block_hash,
+                    block_hash,
                     shard_id,
                     chain_store.get_block_header(&block_hash)?.height(),
                     shard_id
@@ -292,7 +312,7 @@ fn apply_tx_in_chunk(
     tx_hash: &CryptoHash,
     storage: StorageSource,
 ) -> anyhow::Result<Vec<ApplyChunkResult>> {
-    if chain_store.get_transaction(tx_hash)?.is_none() {
+    if chain_store.get_transaction(tx_hash).is_none() {
         return Err(anyhow!("tx with hash {} not known", tx_hash));
     }
 
@@ -303,8 +323,7 @@ fn apply_tx_in_chunk(
     let head = chain_store.head()?.height;
     let mut chunk_hashes = vec![];
 
-    for item in store.iter(DBCol::ChunkHashesByHeight) {
-        let (k, v) = item.context("scanning ChunkHashesByHeight column")?;
+    for (k, v) in store.iter(DBCol::ChunkHashesByHeight) {
         let height = BlockHeight::from_le_bytes(k[..].try_into().unwrap());
         if height > head {
             let hashes = HashSet::<ChunkHash>::try_from_slice(&v).unwrap();
@@ -337,11 +356,11 @@ fn apply_tx_in_chunk(
     for chunk_hash in chunk_hashes {
         println!(
             "found tx in chunk {}. Equivalent command (which will run faster than apply_tx):\nview_state apply_chunk --chunk_hash {}\n",
-            &chunk_hash.0, &chunk_hash.0
+            chunk_hash.0, chunk_hash.0
         );
         let (apply_result, gas_limit) =
             apply_chunk(epoch_manager, runtime, chain_store, &chunk_hash, None, None, storage)?;
-        println!("resulting chunk extra:\n{:?}", resulting_chunk_extra(&apply_result, gas_limit));
+        println!("resulting chunk extra:\n{:?}", apply_result.to_chunk_extra(gas_limit));
         results.push(apply_result);
     }
     Ok(results)
@@ -391,7 +410,7 @@ fn apply_receipt_in_block(
             HashType::Receipt => {
                 println!(
                     "Found receipt in block {}. Receiver is in shard {}. equivalent command:\nview_state apply --height {} --shard-id {}\n",
-                    &block_hash,
+                    block_hash,
                     shard_id,
                     chain_store.get_block_header(&block_hash)?.height(),
                     shard_id
@@ -439,8 +458,7 @@ fn apply_receipt_in_chunk(
     let mut to_apply = HashSet::new();
     let mut non_applied_chunks = HashMap::new();
 
-    for item in store.iter(DBCol::ChunkHashesByHeight) {
-        let (k, v) = item.context("scanning ChunkHashesByHeight column")?;
+    for (k, v) in store.iter(DBCol::ChunkHashesByHeight) {
         let height = BlockHeight::from_le_bytes(k[..].try_into().unwrap());
         if height > head {
             let hashes = HashSet::<ChunkHash>::try_from_slice(&v).unwrap();
@@ -462,7 +480,7 @@ fn apply_receipt_in_chunk(
                         to_apply.insert((height, to_shard));
                         println!(
                             "found receipt in chunk {}. Receiver is in shard {}",
-                            &chunk_hash.0, to_shard
+                            chunk_hash.0, to_shard
                         );
                         break;
                     }
@@ -496,7 +514,7 @@ fn apply_receipt_in_chunk(
         );
         let (apply_result, gas_limit) =
             apply_chunk(epoch_manager, runtime, chain_store, chunk_hash, None, None, storage)?;
-        let chunk_extra = resulting_chunk_extra(&apply_result, gas_limit);
+        let chunk_extra = apply_result.to_chunk_extra(gas_limit);
         println!("resulting chunk extra:\n{:?}", chunk_extra);
         results.push(apply_result);
     }
@@ -525,5 +543,54 @@ pub fn apply_receipt(
         )?])
     } else {
         apply_receipt_in_chunk(epoch_manager, runtime, store, &mut chain_store, &id, storage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outcome_id;
+    use near_crypto::{InMemorySigner, KeyType};
+    use near_primitives::hash::CryptoHash;
+    use near_primitives::transaction::{EccTransaction, SignedTransaction, TransactionEnvelope};
+    use near_primitives::types::Balance;
+    use near_primitives::universal_state_init::RawStateInit;
+    use near_primitives::utils::create_ecc_outcome_id;
+
+    #[test]
+    fn test_outcome_id() {
+        let alice = "alice.near".parse().unwrap();
+        let signer = InMemorySigner::from_seed(alice, KeyType::ED25519, "alice");
+        let transfer = SignedTransaction::send_money(
+            1,
+            "alice.near".parse().unwrap(),
+            "bob.near".parse().unwrap(),
+            &signer,
+            Balance::from_yoctonear(1),
+            CryptoHash::default(),
+        );
+        let ecc = EccTransaction::new("bob.near".parse().unwrap(), vec![1, 2, 3]);
+
+        // The outcome of a signed transaction is its hash, whatever the block.
+        let signed = TransactionEnvelope::Signed(transfer.clone());
+        assert_eq!(outcome_id(&signed, 10), transfer.get_hash());
+        assert_eq!(outcome_id(&signed, 11), transfer.get_hash());
+
+        // The outcome of an ECC is its unique id, which depends on the block.
+        let unsigned = TransactionEnvelope::Unsigned(ecc.clone());
+        let expected = create_ecc_outcome_id(ecc.hash_without_state_init(), 10);
+        assert_eq!(outcome_id(&unsigned, 10), expected);
+        assert_ne!(outcome_id(&unsigned, 10), outcome_id(&unsigned, 11));
+        assert_ne!(outcome_id(&unsigned, 10), ecc.get_hash());
+
+        // A copy that carries a state init has another hash but the same outcome id.
+        let with_init = EccTransaction::new_with_state_init(
+            "bob.near".parse().unwrap(),
+            vec![1, 2, 3],
+            Some(RawStateInit(vec![7])),
+        );
+        assert_ne!(with_init.hash(), ecc.hash());
+        let with_init = TransactionEnvelope::Unsigned(with_init);
+        assert_eq!(outcome_id(&with_init, 10), expected);
+        assert_ne!(outcome_id(&with_init, 10), outcome_id(&with_init, 11));
     }
 }

@@ -65,7 +65,7 @@ export const ClusterNodeView = ({
     return (
         <div className="cluster-node-view">
             <div className="addr">
-                <a target="_blank" rel="noreferrer" href={'http://' + addr + '/debug'}>
+                <a target="_blank" rel="noreferrer" href={`/${addr}/last_blocks`}>
                     {addr}
                 </a>
             </div>
@@ -103,9 +103,6 @@ function syncStatusToText(syncStatus: SyncStatusResponse): string {
     }
     if (status === 'NoSync') {
         return '';
-    }
-    if (status === 'StateSyncDone') {
-        return 'State sync done';
     }
     if ('EpochSync' in status) {
         return 'Epoch sync';

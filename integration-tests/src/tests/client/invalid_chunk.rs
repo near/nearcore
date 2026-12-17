@@ -8,9 +8,8 @@ use near_primitives::types::chunk_extra::ChunkExtra;
 use near_store::Trie;
 
 /// Check that attempt to process block on top of incorrect state root fails with the expected error.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_invalid_chunk_state() {
     let genesis = Genesis::test(vec!["test0".parse().unwrap()], 1);
     let mut env = TestEnv::builder(&genesis.config).nightshade_runtimes(&genesis).build();
@@ -26,7 +25,7 @@ fn test_invalid_chunk_state() {
         assert_ne!(chunk_extra.state_root(), &Trie::EMPTY_ROOT);
         *chunk_extra.state_root_mut() = Trie::EMPTY_ROOT;
         store_update.save_chunk_extra(&block_hash, &ShardUId::single_shard(), chunk_extra.into());
-        store_update.commit().unwrap();
+        store_update.commit();
     }
 
     let block = env.clients[0].produce_block(2).unwrap().unwrap();

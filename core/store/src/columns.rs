@@ -1,7 +1,5 @@
 use std::fmt;
 
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
-
 /// This enum holds the information about the columns that we use within the
 /// RocksDB storage.
 ///
@@ -69,7 +67,7 @@ pub enum DBCol {
     /// List of recent outbound TIER2 connections. We'll attempt to re-establish
     /// these connections after node restart or upon disconnection.
     /// - *Rows*: single row (empty row name)
-    /// - *Content type*: Vec of [network_primitives::types::ConnectionInfo]
+    /// - *Content type*: Vec of `near_network::types::ConnectionInfo`
     RecentOutboundConnections,
     /// Mapping from EpochId to EpochInfo
     /// - *Rows*: EpochId (CryptoHash)
@@ -117,21 +115,20 @@ pub enum DBCol {
     /// - *Content type*: Map: EpochId -> Set of BlockHash(CryptoHash)
     BlockPerHeight,
     /// Contains State parts that we've received.
-    /// - *Rows*: StatePartKey (BlockHash || ShardId || PartId (u64))
+    /// - *Rows*: StatePartKey (BlockHash || ShardId || StatePartIndex)
     /// - *Content type*: state part (bytes)
     StateParts,
     /// Contains information about which state parts we've applied.
-    /// - *Rows*: StatePartKey (BlockHash || ShardId || PartId (u64))
+    /// - *Rows*: StatePartKey (BlockHash || ShardId || StatePartIndex)
     /// - *Content type*: bool (just a marker that we've applied this part)
     StatePartsApplied,
     /// Contains mapping from epoch_id to epoch start (first block height of the epoch)
     /// - *Rows*: EpochId (CryptoHash)  -- TODO: where does the epoch_id come from? it looks like blockHash..
     /// - *Content type*: BlockHeight (int)
     EpochStart,
-    /// Map account_id to announce_account (which peer has announced which account in the current epoch). // TODO: explain account announcement
-    /// - *Rows*: AccountId (str)
-    /// - *Content type*: AnnounceAccount
-    AccountAnnouncements,
+    /// Deprecated.
+    #[strum(serialize = "AccountAnnouncements")]
+    _AccountAnnouncements,
     /// Next block hashes in the sequence of the canonical chain blocks.
     /// - *Rows*: BlockHash (CryptoHash)
     /// - *Content type*: next block: BlockHash (CryptoHash)
@@ -208,9 +205,10 @@ pub enum DBCol {
     /// - *Rows*: BlockHash
     /// - *Column type*: PartialMerkleTree - MerklePath to the leaf + number of leaves in the whole tree.
     BlockMerkleTree,
-    /// Mapping from height to the set of Chunk Hashes that were included in the block at that height.
+    /// Mapping from height to the set of Chunk Hashes created at that height. Note: a chunk may be
+    /// included in a block with `height >= chunk.height_created()`.
     /// - *Rows*: height (u64)
-    /// - *Column type*: Vec<ChunkHash (CryptoHash)>
+    /// - *Column type*: HashSet<ChunkHash (CryptoHash)>
     ChunkHashesByHeight,
     /// Mapping from block ordinal number (number of the block in the chain) to the BlockHash.
     /// Note: that it can be different than BlockHeight - if we have skipped some heights when creating the blocks.
@@ -232,9 +230,7 @@ pub enum DBCol {
     /// - *Rows*: height (u64)
     /// - *Column type*: empty
     ProcessedBlockHeights,
-    /// Mapping from receipt hash to Receipt. Note that this doesn't store _all_
-    /// receipts. Some receipts are ephemeral and get processed after creation
-    /// without getting into the database at all.
+    /// Mapping from receipt hash to Receipt.
     /// - *Rows*: receipt (CryptoHash)
     /// - *Column type*: Receipt
     Receipts,
@@ -335,6 +331,15 @@ pub enum DBCol {
     /// - *Rows*: BlockShardId (BlockHash || ShardId) - 40 bytes
     /// - *Column type*: `ChunkApplyStats`
     ChunkApplyStats,
+    /// Mapping from Block + Shard to list of processed receipt metadata.
+    /// - *Rows*: block + shard
+    /// - *Content type*: Vec of [near_primitives::receipt::ProcessedReceiptMetadata]
+    ProcessedReceiptIds,
+    /// Mapping from receipt hash to its origin information (parent receipt or originating transaction).
+    /// Used to enable reverse lookups from receipt_id to the originating transaction hash.
+    /// - *Rows*: receipt hash (CryptoHash)
+    /// - *Content type*: [near_primitives::receipt::ReceiptToTxInfo]
+    ReceiptToTx,
     /// Mapping from Block Hash + Target Shard Id + Source Shard Id to Receipt Proof.
     /// The receipts result from applying the chunk on the source shard of the corresponding block.
     /// The key includes the target shard first to enable prefix queries for retrieving all incoming
@@ -343,9 +348,9 @@ pub enum DBCol {
     /// - *Content type*: `near_primitives::sharding::ReceiptProof`
     #[cfg(feature = "protocol_feature_spice")]
     ReceiptProofs,
-    /// Stores produces witnesses by spice executor.
+    /// Stores witnesses produced by the SPICE executor.
     /// - *Rows*: (BlockHash || ShardId)
-    /// - *Content type*: [near_primitives::stateless_validation::spice_state_witness::SpiceChunkStateWitness]
+    /// - *Content type*: [near_primitives::spice::state_witness::SpiceChunkStateWitness]
     #[cfg(feature = "protocol_feature_spice")]
     Witnesses,
     /// All known processed next block hashes regardless of canonical chain.
@@ -355,7 +360,7 @@ pub enum DBCol {
     AllNextBlockHashes,
     /// For spice contains execution results endorsements.
     /// - *Rows*: SpiceEndorsementKey (BlockHash || ShardId || AccountId)
-    /// - *Content type*: [near_primitives::stateless_validation::spice_chunk_endorsement::SpiceStoredVerifiedEndorsement]
+    /// - *Content type*: [near_primitives::spice::chunk_endorsement::SpiceStoredVerifiedEndorsement]
     #[cfg(feature = "protocol_feature_spice")]
     Endorsements,
     /// For spice contains execution results of applying the chunk.
@@ -375,6 +380,56 @@ pub enum DBCol {
     /// - *Content type*: Vec<[near_primitives::types::SpiceUncertifiedChunkInfo]>
     #[cfg(feature = "protocol_feature_spice")]
     UncertifiedChunks,
+    /// For spice, the running per-epoch accumulated chunk endorsement stats as
+    /// of this block, indexed by the current epoch's validator id. Reset at
+    /// each epoch boundary. The epoch's last block snapshots this into its
+    /// header for reward and kickout.
+    /// - *Rows*: BlockHash (CryptoHash)
+    /// - *Content type*: Vec<[near_primitives::types::SpiceChunkEndorsementStats]>
+    // TODO(spice): each block's value is derived from its parent's, so this must
+    // be seeded at the state-sync boundary block (same as UncertifiedChunks) once
+    // spice state sync exists, otherwise the first post-sync block can't compute it.
+    #[cfg(feature = "protocol_feature_spice")]
+    SpiceEndorsementStats,
+    /// Stores contract accesses (code hashes) per SPICE chunk.
+    /// Used to validate the contract code requests and accompany the witness in the catch-up
+    /// dataflow. Written atomically together with the witness.
+    /// - *Rows*: (BlockHash || ShardId)
+    /// - *Content type*: `Vec<CodeHash>`
+    #[cfg(feature = "protocol_feature_spice")]
+    ContractAccesses,
+    /// For spice, the block that certified a chunk's execution result. Written
+    /// once, when the certifying block becomes final.
+    /// - *Rows*: SpiceChunkId (BlockHash || ShardId)
+    /// - *Content type*: [near_primitives::hash::CryptoHash] (certifying block hash)
+    #[cfg(feature = "protocol_feature_spice")]
+    ChunkCertifyingBlock,
+    /// For spice, chunks that failed to decode or verify. Unlike [`DBCol::InvalidChunks`], the
+    /// height prefix lets garbage collection reach these rows: an invalid chunk gets no
+    /// [`DBCol::Chunks`] row, so [`DBCol::ChunkHashesByHeight`] does not list it.
+    /// - *Rows*: BlockHeight || ChunkHash (height_created, chunk_hash)
+    /// - *Content type*: [near_primitives::sharding::EncodedShardChunk]
+    #[cfg(feature = "protocol_feature_spice")]
+    SpiceInvalidChunks,
+    /// Pre-computed chunk producer for the chunk anchored at the given block (its
+    /// grandparent), sampled at height `anchor.height+2` in the anchor's own epoch.
+    /// The column family exists on every build, but rows are only populated (during
+    /// header sync and block processing) once the `EarlyKickout` protocol feature is
+    /// active. Authoritative source for historical chunk producer lookups.
+    /// - *Rows*: BlockHash || ShardId (anchor_block_hash, shard_id) — 40 bytes
+    /// - *Content type*: [near_primitives::types::validator_stake::ValidatorStake]
+    ChunkProducers,
+    /// The hash of the external call a copy ran, by the copy's unique id and the block that
+    /// includes it, keyed like [`DBCol::TransactionResultForBlock`].
+    /// - *Rows*: OutcomeId (CryptoHash) || BlockHash (CryptoHash)
+    /// - *Content type*: [near_primitives::hash::CryptoHash], a key of [`DBCol::Transactions`]
+    ExternalCallTransactions,
+    /// Epoch statistics up to and including the given block: the parent's row plus this
+    /// block, or this block alone at an epoch start. Written together with the block's
+    /// `BlockInfo`.
+    /// - *Rows*: BlockHash
+    /// - *Content type*: `near_epoch_manager::aggregated_epoch_stats::AggregatedEpochStats`
+    AggregatedEpochStats,
 }
 
 /// Defines different logical parts of a db key.
@@ -416,6 +471,21 @@ pub enum DBKeyType {
     ChunkExecutionResultHash,
 }
 
+/// Garbage-collection policy of a column.
+#[derive(PartialEq, Eq, Copy, Clone, Debug)]
+pub enum GcPolicy {
+    /// Deletes the key.
+    Delete,
+    /// Decrements the key's refcount.
+    DecrementRefcount,
+    /// Never collected; kept for the node's lifetime as canonical chain data.
+    Permanent,
+    /// Neither generically collected nor permanent: either collected through a
+    /// dedicated path (e.g. state, flat storage), or node-local / operational /
+    /// legacy data (networking, caches, deprecated).
+    Other,
+}
+
 impl DBCol {
     /// Whether data in this column is effectively immutable.
     ///
@@ -439,11 +509,17 @@ impl DBCol {
             | DBCol::Chunks
             | DBCol::InvalidChunks
             | DBCol::PartialChunks
-            | DBCol::TransactionResultForBlock => true,
+            | DBCol::TransactionResultForBlock
+            | DBCol::ExternalCallTransactions
+            | DBCol::ReceiptToTx => true,
             #[cfg(feature = "protocol_feature_spice")]
             DBCol::UncertifiedChunks
             | DBCol::ExecutionResults
-            | DBCol::UncertifiedExecutionResults => true,
+            | DBCol::UncertifiedExecutionResults
+            | DBCol::SpiceEndorsementStats
+            | DBCol::SpiceInvalidChunks
+            | DBCol::ChunkCertifyingBlock => true,
+            DBCol::ChunkProducers => true,
             _ => false,
         }
     }
@@ -458,7 +534,8 @@ impl DBCol {
     /// Under the hood, we’re using custom merge operator (see
     /// [`crate::db::RocksDB::refcount_merge`]) to properly ‘join’ the
     /// refcounted cells.  This means that the 'value' for a given key must
-    /// never change.
+    /// never change.  The exception is `Receipts`, where the keys are chosen
+    /// by chunk producers and the first value is kept.
     ///
     /// Example:
     ///
@@ -525,9 +602,11 @@ impl DBCol {
             | DBCol::StateChangesForSplitStates
             | DBCol::StateHeaders
             | DBCol::TransactionResultForBlock
+            | DBCol::ExternalCallTransactions
             | DBCol::Transactions
             | DBCol::StateShardUIdMapping
-            | DBCol::ChunkApplyStats => true,
+            | DBCol::ChunkApplyStats
+            | DBCol::ReceiptToTx => true,
             #[cfg(feature = "protocol_feature_spice")]
             | DBCol::ReceiptProofs => true,
             #[cfg(feature = "protocol_feature_spice")]
@@ -542,6 +621,14 @@ impl DBCol {
             | DBCol::UncertifiedExecutionResults => false,
             #[cfg(feature = "protocol_feature_spice")]
             | DBCol::UncertifiedChunks => false,
+            #[cfg(feature = "protocol_feature_spice")]
+            | DBCol::SpiceEndorsementStats => false,
+            #[cfg(feature = "protocol_feature_spice")]
+            | DBCol::ContractAccesses => false,
+            #[cfg(feature = "protocol_feature_spice")]
+            | DBCol::ChunkCertifyingBlock => false,
+            #[cfg(feature = "protocol_feature_spice")]
+            | DBCol::SpiceInvalidChunks => true,
             // TODO
             DBCol::ChallengedBlocks => false,
             DBCol::Misc => false,
@@ -573,8 +660,11 @@ impl DBCol {
             DBCol::_ReceiptIdToShardId => false,
             // This can be re-constructed from the Chunks column, so no need to store in Cold DB.
             DBCol::PartialChunks => false,
-            // BlockHeader is considered cold once ContinuousEpochSync is enabled. Before that, it is false
-            DBCol::BlockHeader => ProtocolFeature::ContinuousEpochSync.enabled(PROTOCOL_VERSION),
+            // Only needed to properly GC Receipts column.
+            // TODO(#15465): the indexer reads this column too, so a split-storage
+            // archival node loses it to gc and cannot serve it past the horizon.
+            DBCol::ProcessedReceiptIds => false,
+            DBCol::BlockHeader => true,
 
             // Columns that are not GC-ed need not be copied to the cold storage.
             DBCol::_BlockExtra
@@ -583,7 +673,7 @@ impl DBCol {
             | DBCol::_Peers
             | DBCol::RecentOutboundConnections
             | DBCol::BlockMerkleTree
-            | DBCol::AccountAnnouncements
+            | DBCol::_AccountAnnouncements
             | DBCol::EpochLightClientBlocks
             | DBCol::PeerComponent
             | DBCol::LastComponentNonce
@@ -604,7 +694,109 @@ impl DBCol {
             | DBCol::FlatStorageStatus
             | DBCol::EpochSyncProof
             | DBCol::StateSyncHashes
-            | DBCol::StateSyncNewChunks => false,
+            | DBCol::StateSyncNewChunks
+            => false,
+            // Read only near the head; the epoch's summary is stored in EpochValidatorInfo.
+            DBCol::AggregatedEpochStats => false,
+            DBCol::ChunkProducers => true,
+        }
+    }
+
+    /// This column's garbage-collection policy.
+    pub const fn gc_policy(&self) -> GcPolicy {
+        match self {
+            DBCol::Block
+            | DBCol::BlockHeader
+            | DBCol::BlockInfo
+            | DBCol::BlockRefCount
+            | DBCol::BlocksToCatchup
+            | DBCol::ChallengedBlocks
+            | DBCol::ChunkApplyStats
+            | DBCol::ChunkExtra
+            | DBCol::ChunkHashesByHeight
+            | DBCol::Chunks
+            | DBCol::HeaderHashesByHeight
+            | DBCol::IncomingReceipts
+            | DBCol::InvalidChunks
+            | DBCol::InvalidChunkStateWitnesses
+            | DBCol::InvalidWitnessesByIndex
+            | DBCol::LatestChunkStateWitnesses
+            | DBCol::LatestWitnessesByIndex
+            | DBCol::NextBlockHashes
+            | DBCol::OutcomeIds
+            | DBCol::PartialChunks
+            | DBCol::ProcessedBlockHeights
+            | DBCol::ProcessedReceiptIds
+            | DBCol::ReceiptToTx
+            | DBCol::StateChanges
+            | DBCol::StateDlInfos
+            | DBCol::StateHeaders
+            | DBCol::StateParts
+            | DBCol::StatePartsApplied
+            | DBCol::StateSyncNewChunks
+            | DBCol::StateTransitionData
+            | DBCol::TransactionResultForBlock
+            | DBCol::ExternalCallTransactions
+            | DBCol::TrieChanges => GcPolicy::Delete,
+            #[cfg(feature = "protocol_feature_spice")]
+            DBCol::AllNextBlockHashes
+            | DBCol::ChunkCertifyingBlock
+            | DBCol::ContractAccesses
+            | DBCol::Endorsements
+            | DBCol::ExecutionResults
+            | DBCol::ReceiptProofs
+            | DBCol::SpiceEndorsementStats
+            | DBCol::UncertifiedChunks
+            | DBCol::SpiceInvalidChunks
+            | DBCol::UncertifiedExecutionResults
+            | DBCol::Witnesses => GcPolicy::Delete,
+
+            DBCol::Receipts | DBCol::Transactions => GcPolicy::DecrementRefcount,
+
+            DBCol::BlockHeight  // block sync needs it + genesis should be accessible
+            | DBCol::BlockMerkleTree
+            | DBCol::BlockOrdinal
+            // https://github.com/nearprotocol/nearcore/pull/2952
+            | DBCol::EpochInfo
+            | DBCol::EpochLightClientBlocks
+            | DBCol::EpochStart
+            | DBCol::EpochSyncProof
+            | DBCol::EpochValidatorInfo => GcPolicy::Permanent,
+
+            DBCol::_AccountAnnouncements
+            | DBCol::_BlockExtra
+            | DBCol::BlockMisc
+            | DBCol::BlockPerHeight  // gc_col_block_per_height
+            | DBCol::CachedContractCode
+            | DBCol::_ChunkPerHeightShard
+            | DBCol::ComponentEdges
+            | DBCol::DbVersion
+            | DBCol::FlatState
+            | DBCol::FlatStateChanges
+            | DBCol::FlatStateDeltaMetadata
+            | DBCol::FlatStorageStatus
+            | DBCol::_GCCount
+            | DBCol::_LastBlockWithNewChunk
+            | DBCol::LastComponentNonce
+            | DBCol::Misc
+            | DBCol::_NextBlockWithNewChunk
+            | DBCol::OutgoingReceipts  // gc_outgoing_receipts
+            | DBCol::PeerComponent
+            | DBCol::_Peers
+            | DBCol::_ReceiptIdToShardId
+            | DBCol::RecentOutboundConnections
+            | DBCol::State
+            | DBCol::StateChangesForSplitStates
+            | DBCol::StateShardUIdMapping
+            // Unneeded keys are removed as new ones are added.
+            | DBCol::StateSyncHashes
+            | DBCol::_TransactionRefCount
+            | DBCol::_TransactionResult => GcPolicy::Other,
+            // GC'd with the anchor block/header it belongs to: a row for anchor A is dropped
+            // once A falls below the GC boundary, far below the near-head consensus read
+            // horizon (a chunk's grandparent anchor is head-2), so no live read is lost.
+            DBCol::ChunkProducers => GcPolicy::Delete,
+            DBCol::AggregatedEpochStats => GcPolicy::Delete,
         }
     }
 
@@ -644,7 +836,7 @@ impl DBCol {
                 &[DBKeyType::BlockHash, DBKeyType::ShardId, DBKeyType::PartId]
             }
             DBCol::EpochStart => &[DBKeyType::EpochId],
-            DBCol::AccountAnnouncements => &[DBKeyType::AccountId],
+            DBCol::_AccountAnnouncements => &[DBKeyType::AccountId],
             DBCol::NextBlockHashes => &[DBKeyType::PreviousBlockHash],
             DBCol::EpochLightClientBlocks => &[DBKeyType::EpochId],
             DBCol::_ReceiptIdToShardId => &[DBKeyType::ReceiptHash],
@@ -670,7 +862,9 @@ impl DBCol {
             DBCol::EpochValidatorInfo => &[DBKeyType::EpochId],
             DBCol::HeaderHashesByHeight => &[DBKeyType::BlockHeight],
             DBCol::StateChangesForSplitStates => &[DBKeyType::BlockHash, DBKeyType::ShardId],
-            DBCol::TransactionResultForBlock => &[DBKeyType::OutcomeId, DBKeyType::BlockHash],
+            DBCol::TransactionResultForBlock | DBCol::ExternalCallTransactions => {
+                &[DBKeyType::OutcomeId, DBKeyType::BlockHash]
+            }
             DBCol::FlatState => &[DBKeyType::ShardUId, DBKeyType::TrieKey],
             DBCol::FlatStateChanges => &[DBKeyType::ShardUId, DBKeyType::BlockHash],
             DBCol::FlatStateDeltaMetadata => &[DBKeyType::ShardUId, DBKeyType::BlockHash],
@@ -685,6 +879,8 @@ impl DBCol {
             DBCol::StateSyncHashes => &[DBKeyType::EpochId],
             DBCol::StateSyncNewChunks => &[DBKeyType::BlockHash],
             DBCol::ChunkApplyStats => &[DBKeyType::BlockHash, DBKeyType::ShardId],
+            DBCol::ProcessedReceiptIds => &[DBKeyType::BlockHash, DBKeyType::ShardId],
+            DBCol::ReceiptToTx => &[DBKeyType::ReceiptHash],
             #[cfg(feature = "protocol_feature_spice")]
             DBCol::ReceiptProofs => &[DBKeyType::BlockHash, DBKeyType::ShardId, DBKeyType::ShardId],
             #[cfg(feature = "protocol_feature_spice")]
@@ -699,7 +895,24 @@ impl DBCol {
             DBCol::UncertifiedExecutionResults => &[DBKeyType::ChunkExecutionResultHash],
             #[cfg(feature = "protocol_feature_spice")]
             DBCol::UncertifiedChunks => &[DBKeyType::BlockHash],
+            #[cfg(feature = "protocol_feature_spice")]
+            DBCol::SpiceEndorsementStats => &[DBKeyType::BlockHash],
+            #[cfg(feature = "protocol_feature_spice")]
+            DBCol::ContractAccesses => &[DBKeyType::BlockHash, DBKeyType::ShardId],
+            #[cfg(feature = "protocol_feature_spice")]
+            DBCol::ChunkCertifyingBlock => &[DBKeyType::BlockHash, DBKeyType::ShardId],
+            #[cfg(feature = "protocol_feature_spice")]
+            DBCol::SpiceInvalidChunks => &[DBKeyType::BlockHeight, DBKeyType::ChunkHash],
+            DBCol::ChunkProducers => &[DBKeyType::BlockHash, DBKeyType::ShardId],
+            DBCol::AggregatedEpochStats => &[DBKeyType::BlockHash],
         }
+    }
+
+    pub fn spice_invalid_chunks() -> DBCol {
+        #[cfg(feature = "protocol_feature_spice")]
+        return DBCol::SpiceInvalidChunks;
+        #[cfg(not(feature = "protocol_feature_spice"))]
+        panic!("Expected protocol_feature_spice to be enabled")
     }
 
     pub fn witnesses() -> DBCol {
@@ -747,6 +960,27 @@ impl DBCol {
     pub fn uncertified_chunks() -> DBCol {
         #[cfg(feature = "protocol_feature_spice")]
         return DBCol::UncertifiedChunks;
+        #[cfg(not(feature = "protocol_feature_spice"))]
+        panic!("Expected protocol_feature_spice to be enabled")
+    }
+
+    pub fn spice_endorsement_stats() -> DBCol {
+        #[cfg(feature = "protocol_feature_spice")]
+        return DBCol::SpiceEndorsementStats;
+        #[cfg(not(feature = "protocol_feature_spice"))]
+        panic!("Expected protocol_feature_spice to be enabled")
+    }
+
+    pub fn contract_accesses() -> DBCol {
+        #[cfg(feature = "protocol_feature_spice")]
+        return DBCol::ContractAccesses;
+        #[cfg(not(feature = "protocol_feature_spice"))]
+        panic!("Expected protocol_feature_spice to be enabled")
+    }
+
+    pub fn chunk_certifying_block() -> DBCol {
+        #[cfg(feature = "protocol_feature_spice")]
+        return DBCol::ChunkCertifyingBlock;
         #[cfg(not(feature = "protocol_feature_spice"))]
         panic!("Expected protocol_feature_spice to be enabled")
     }

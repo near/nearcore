@@ -1,7 +1,6 @@
 use near_o11y::metrics::{
-    HistogramVec, IntCounter, IntCounterVec, IntGauge, exponential_buckets, linear_buckets,
-    try_create_histogram_vec, try_create_int_counter, try_create_int_counter_vec,
-    try_create_int_gauge,
+    HistogramVec, IntCounterVec, IntGauge, exponential_buckets, linear_buckets,
+    try_create_histogram_vec, try_create_int_counter_vec, try_create_int_gauge,
 };
 use near_primitives::stateless_validation::state_witness::ChunkStateWitness;
 use std::sync::LazyLock;
@@ -95,14 +94,6 @@ pub static PROCESS_CONTRACT_CODE_REQUEST_TIME: LazyLock<HistogramVec> = LazyLock
         "Total time taken to process contract code request from a chunk validator",
         &["shard_id"],
         Some(exponential_buckets(0.001, 2.0, 10).unwrap()),
-    )
-    .unwrap()
-});
-
-pub static SHADOW_CHUNK_VALIDATION_FAILED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    try_create_int_counter(
-        "near_shadow_chunk_validation_failed_total",
-        "Shadow chunk validation failures count",
     )
     .unwrap()
 });
@@ -202,16 +193,6 @@ pub fn record_witness_size_metrics(
     encoded_size: usize,
     witness: &ChunkStateWitness,
 ) {
-    if let Err(err) = record_witness_size_metrics_fallible(decoded_size, encoded_size, witness) {
-        tracing::warn!(target: "client", ?err, "failed to record witness size metrics");
-    }
-}
-
-fn record_witness_size_metrics_fallible(
-    decoded_size: usize,
-    encoded_size: usize,
-    witness: &ChunkStateWitness,
-) -> Result<(), std::io::Error> {
     let shard_id = witness.chunk_header().shard_id().to_string();
     CHUNK_STATE_WITNESS_RAW_SIZE
         .with_label_values(&[shard_id.as_str()])
@@ -221,11 +202,10 @@ fn record_witness_size_metrics_fallible(
         .observe(encoded_size as f64);
     CHUNK_STATE_WITNESS_MAIN_STATE_TRANSITION_SIZE
         .with_label_values(&[shard_id.as_str()])
-        .observe(borsh::object_length(&witness.main_state_transition())? as f64);
+        .observe(borsh::object_length(&witness.main_state_transition()).unwrap() as f64);
     CHUNK_STATE_WITNESS_SOURCE_RECEIPT_PROOFS_SIZE
         .with_label_values(&[&shard_id.as_str()])
-        .observe(borsh::object_length(&witness.source_receipt_proofs())? as f64);
-    Ok(())
+        .observe(borsh::object_length(&witness.source_receipt_proofs()).unwrap() as f64);
 }
 
 /// Buckets from 0 to 10MB

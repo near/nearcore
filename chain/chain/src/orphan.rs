@@ -14,10 +14,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use tracing::debug_span;
 
 /// Maximum number of orphans chain can store.
-const MAX_ORPHAN_SIZE: usize = 1024;
+pub const MAX_ORPHAN_SIZE: usize = 32;
 
 /// Maximum age of orphan to store in the chain.
 const MAX_ORPHAN_AGE_SECS: u64 = 300;
@@ -149,14 +148,25 @@ impl OrphanBlockPool {
                     break;
                 }
             }
-            self.height_idx.retain(|_, ref mut xs| xs.iter().any(|x| !removed_hashes.contains(x)));
-            self.prev_hash_idx
-                .retain(|_, ref mut xs| xs.iter().any(|x| !removed_hashes.contains(x)));
-            self.orphans_requested_missing_chunks.retain(|x| !removed_hashes.contains(x));
+            self.prune_side_indexes(&removed_hashes);
 
             self.evicted += old_len - self.orphans.len();
         }
         metrics::NUM_ORPHANS.set(self.orphans.len() as i64);
+    }
+
+    /// Prune `removed` hashes from every side-index and drop empty buckets.
+    /// Precondition: `self.orphans` no longer contains any of these hashes.
+    fn prune_side_indexes(&mut self, removed: &HashSet<CryptoHash>) {
+        self.height_idx.retain(|_, xs| {
+            xs.retain(|x| !removed.contains(x));
+            !xs.is_empty()
+        });
+        self.prev_hash_idx.retain(|_, xs| {
+            xs.retain(|x| !removed.contains(x));
+            !xs.is_empty()
+        });
+        self.orphans_requested_missing_chunks.retain(|x| !removed.contains(x));
     }
 
     pub fn contains(&self, hash: &CryptoHash) -> bool {
@@ -196,7 +206,7 @@ impl OrphanBlockPool {
                 .collect()
         });
 
-        self.height_idx.retain(|_, ref mut xs| xs.iter().any(|x| !removed_hashes.contains(x)));
+        self.prune_side_indexes(&removed_hashes);
 
         metrics::NUM_ORPHANS.set(self.orphans.len() as i64);
         ret
@@ -221,7 +231,8 @@ impl OrphanBlockPool {
         let mut queue = vec![(parent_hash, 0)];
         while let Some((prev_hash, depth)) = queue.pop() {
             if depth == target_depth {
-                break;
+                // Don't process the children of this block, their depth will be above target_depth.
+                continue;
             }
             if let Some(block_hashes) = self.prev_hash_idx.get(&prev_hash) {
                 for hash in block_hashes {
@@ -231,13 +242,6 @@ impl OrphanBlockPool {
                     debug_assert!(_visited.insert(*hash));
                 }
             }
-
-            // probably something serious went wrong here because there shouldn't be so many forks
-            assert!(
-                res.len() <= 100 * target_depth as usize,
-                "found too many orphans {:?}, probably something is wrong with the chain",
-                res
-            );
         }
         res
     }
@@ -291,7 +295,7 @@ impl Chain {
             );
         }
 
-        tracing::debug!(
+        tracing::trace!(
             target: "chain",
             ?block_hash,
             orphans_count = %self.orphans.len(),
@@ -350,7 +354,7 @@ impl Chain {
                                         .iter()
                                         .map(|chunk| (chunk.shard_id(), chunk.chunk_hash()))
                                         .collect::<Vec<_>>();
-                                    tracing::debug!(target: "chain", orphan_hash = ?orphan.hash(), ?missing_chunks_list, "request missing chunks for orphan");
+                                    tracing::trace!(target: "chain", orphan_hash = ?orphan.hash(), ?missing_chunks_list, "request missing chunks for orphan");
                                     Some(OrphanMissingChunks {
                                         missing_chunks,
                                         epoch_id,
@@ -376,38 +380,35 @@ impl Chain {
 
     /// Check for orphans that are ready to be processed or request missing chunks, process these blocks.
     /// `prev_hash`: hash of the block that is just accepted
-    /// `block_accepted`: callback to be called when an orphan is accepted
-    /// `block_misses_chunks`: callback to be called when an orphan is added to the pool of blocks
-    ///                        that have missing chunks
-    /// `orphan_misses_chunks`: callback to be called when it is ready to request missing chunks for
-    ///                         an orphan
-    /// `on_challenge`: callback to be called when an orphan should be challenged
+    #[tracing::instrument(
+        level = "trace",
+        target = "chain",
+        skip_all,
+        fields(?prev_hash, num_orphans = self.orphans.len()),
+    )]
     pub fn check_orphans(
         &mut self,
         prev_hash: CryptoHash,
         block_processing_artifacts: &mut BlockProcessingArtifact,
-        apply_chunks_done_sender: Option<ApplyChunksDoneSender>,
+        apply_chunks_done_sender: ApplyChunksDoneSender,
     ) {
-        let _span = debug_span!(
-            target: "chain",
-            "check_orphans",
-            ?prev_hash,
-            num_orphans = self.orphans.len())
-        .entered();
         // Check if there are orphans we can process.
         // check within the descendants of `prev_hash` to see if there are orphans there that
         // are ready to request missing chunks for
         let orphans_to_check =
             self.orphans.get_orphans_within_depth(prev_hash, NUM_ORPHAN_ANCESTORS_CHECK);
         for orphan_hash in orphans_to_check {
-            let orphan = self.orphans.get(&orphan_hash).unwrap().block.clone();
+            let Some(orphan) = self.orphans.get(&orphan_hash) else {
+                continue;
+            };
+            let orphan = orphan.block.clone();
             if let Some(orphan_missing_chunks) = self.should_request_chunks_for_orphan(&orphan) {
                 block_processing_artifacts.orphans_missing_chunks.push(orphan_missing_chunks);
                 self.orphans.mark_missing_chunks_requested_for_orphan(orphan_hash);
             }
         }
         if let Some(orphans) = self.orphans.remove_by_prev_hash(prev_hash) {
-            tracing::debug!(target: "chain", found_orphans = orphans.len(), "check orphans");
+            tracing::trace!(target: "chain", found_orphans = orphans.len(), "check orphans");
             for orphan in orphans {
                 let block_hash = orphan.hash();
                 self.blocks_delay_tracker.mark_block_unorphaned(&block_hash);
@@ -418,17 +419,17 @@ impl Chain {
                     apply_chunks_done_sender.clone(),
                 );
                 if let Err(err) = res {
-                    tracing::debug!(target: "chain", ?block_hash, ?err, "orphan declined");
+                    tracing::trace!(target: "chain", ?block_hash, ?err, "orphan declined");
                 }
             }
-            tracing::debug!(
+            tracing::trace!(
                 target: "chain",
                 remaining_orphans=self.orphans.len(),
                 "check orphans",
             );
         }
         if let Some(optimistic_block) = self.orphans.remove_optimistic(&prev_hash) {
-            tracing::debug!(target: "chain", ?optimistic_block, "check optimistic orphan");
+            tracing::trace!(target: "chain", ?optimistic_block, "check optimistic orphan");
             self.preprocess_optimistic_block(optimistic_block, apply_chunks_done_sender);
         }
     }
@@ -443,5 +444,283 @@ impl Chain {
     #[inline]
     pub fn is_orphan(&self, hash: &CryptoHash) -> bool {
         self.orphans.contains(hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use near_async::time::{Clock, FakeClock, Utc};
+    use near_primitives::genesis::genesis_block;
+    use near_primitives::test_utils::{TestBlockBuilder, create_test_signer};
+    use near_primitives::types::Balance;
+    use near_primitives::validator_signer::ValidatorSigner;
+    use near_primitives::version::PROTOCOL_VERSION;
+
+    fn make_orphan(clock: &Clock, block: Arc<Block>) -> Orphan {
+        Orphan {
+            block: MaybeValidated::from_validated(block),
+            provenance: crate::Provenance::NONE,
+            added: clock.now(),
+        }
+    }
+
+    /// Clone a block, override its height and prev_hash, then re-sign.
+    fn make_block_at(
+        base: &Arc<Block>,
+        height: BlockHeight,
+        prev_hash: CryptoHash,
+        signer: &ValidatorSigner,
+    ) -> Arc<Block> {
+        let mut block = base.clone();
+        let m = Arc::make_mut(&mut block);
+        m.mut_header().set_prev_hash(prev_hash);
+        m.mut_header().set_height(height);
+        m.recompute_fields_derived_from_chunks();
+        m.mut_header().resign(signer);
+        block
+    }
+
+    /// Assert that every hash in every side-index vector exists in
+    /// `self.orphans`, and vice versa.
+    fn assert_pool_consistency(pool: &OrphanBlockPool) {
+        // Forward: every side-index entry must be live in orphans.
+        for (prev_hash, hashes) in &pool.prev_hash_idx {
+            for hash in hashes {
+                assert!(
+                    pool.orphans.contains_key(hash),
+                    "stale hash {hash} in prev_hash_idx[{prev_hash}]"
+                );
+            }
+        }
+        for (height, hashes) in &pool.height_idx {
+            for hash in hashes {
+                assert!(
+                    pool.orphans.contains_key(hash),
+                    "stale hash {hash} in height_idx[{height}]"
+                );
+            }
+        }
+        // Reverse: every orphan must appear in both side-indexes.
+        for (hash, orphan) in &pool.orphans {
+            let prev = orphan.block.header().prev_hash();
+            assert!(
+                pool.prev_hash_idx.get(prev).map_or(false, |v| v.contains(hash)),
+                "orphan {hash} not found in prev_hash_idx[{prev}]"
+            );
+            let height = orphan.block.header().height();
+            assert!(
+                pool.height_idx.get(&height).map_or(false, |v| v.contains(hash)),
+                "orphan {hash} not found in height_idx[{height}]"
+            );
+        }
+        // get_orphans_within_depth must only return live hashes.
+        for prev_hash in pool.prev_hash_idx.keys() {
+            for hash in pool.get_orphans_within_depth(*prev_hash, 1) {
+                assert!(
+                    pool.orphans.contains_key(&hash),
+                    "get_orphans_within_depth({prev_hash}) returned stale hash {hash}"
+                );
+            }
+        }
+    }
+
+    fn make_genesis() -> Arc<Block> {
+        Arc::new(genesis_block(
+            PROTOCOL_VERSION,
+            vec![],
+            Utc::now_utc(),
+            0,
+            Balance::ZERO,
+            Balance::ZERO,
+            &vec![],
+        ))
+    }
+
+    /// Overflow via height-based eviction must not leave stale hashes in
+    /// prev_hash_idx.  All orphans share one parent; the highest-height
+    /// ones are evicted from `self.orphans` and their hashes must be
+    /// pruned from the side-index vectors too.
+    #[test]
+    fn test_height_eviction_overflow_preserves_side_index_consistency() {
+        let clock = Clock::real();
+        let signer = Arc::new(create_test_signer("test"));
+
+        let genesis = make_genesis();
+        let parent =
+            TestBlockBuilder::from_prev_block(clock.clone(), &genesis, signer.clone()).build();
+        let parent_hash = *parent.hash();
+        let base_height = parent.header().height();
+
+        let mut pool = OrphanBlockPool::new();
+
+        // MAX_ORPHAN_SIZE + 1 orphans, all children of P, at distinct heights.
+        // Height-based eviction removes the highest ones first.
+        for i in 0..=(MAX_ORPHAN_SIZE as u64) {
+            let child = make_block_at(&parent, base_height + 1 + i, parent_hash, &signer);
+            pool.add(make_orphan(&clock, child), false);
+        }
+
+        assert!(pool.len() < MAX_ORPHAN_SIZE);
+        assert_pool_consistency(&pool);
+
+        // get_orphans_within_depth should return exactly the live children.
+        let returned: HashSet<CryptoHash> =
+            pool.get_orphans_within_depth(parent_hash, 1).into_iter().collect();
+        let live: HashSet<CryptoHash> = pool.orphans.keys().copied().collect();
+        assert_eq!(returned, live);
+
+        // remove_by_prev_hash should return all of them with no silent drops.
+        let removed = pool.remove_by_prev_hash(parent_hash).unwrap();
+        assert_eq!(removed.len(), live.len());
+    }
+
+    /// Overflow via age-based eviction must not leave stale hashes in
+    /// height_idx.  Old orphans share a height with newer siblings;
+    /// the old ones are evicted by age, but the surviving siblings keep
+    /// the height_idx bucket alive — stale hashes must be pruned from
+    /// inside the surviving bucket.
+    #[test]
+    fn test_age_eviction_overflow_preserves_side_index_consistency() {
+        let fake_clock = FakeClock::default();
+        let clock = fake_clock.clock();
+        let signer = Arc::new(create_test_signer("test"));
+
+        let genesis = make_genesis();
+        let parent =
+            TestBlockBuilder::from_prev_block(clock.clone(), &genesis, signer.clone()).build();
+        let parent_hash = *parent.hash();
+        let genesis_hash = *genesis.hash();
+        let base_height = parent.header().height();
+
+        let mut pool = OrphanBlockPool::new();
+
+        // Phase 1: "old" orphans at heights base+1..base+10.
+        let num_old = 10u64;
+        for i in 1..=num_old {
+            let child = make_block_at(&parent, base_height + i, parent_hash, &signer);
+            pool.add(make_orphan(&clock, child), false);
+        }
+
+        // Age them past MAX_ORPHAN_AGE_SECS.
+        fake_clock.advance(Duration::seconds(MAX_ORPHAN_AGE_SECS as i64 + 1));
+
+        // Phase 2: "new" orphans at the SAME heights (different prev_hash
+        // so they get distinct block hashes).  These survive age cleanup
+        // and keep the height_idx buckets alive.
+        for i in 1..=num_old {
+            let child = make_block_at(&parent, base_height + i, genesis_hash, &signer);
+            pool.add(make_orphan(&clock, child), false);
+        }
+
+        // Phase 3: fill up to overflow.
+        let remaining = MAX_ORPHAN_SIZE as u64 + 1 - num_old * 2;
+        for i in 0..remaining {
+            let child = make_block_at(&parent, base_height + num_old + 1 + i, parent_hash, &signer);
+            pool.add(make_orphan(&clock, child), false);
+        }
+
+        assert!(pool.len() < MAX_ORPHAN_SIZE);
+        assert_pool_consistency(&pool);
+    }
+
+    /// remove_by_prev_hash must prune stale hashes from height_idx when the
+    /// removed orphans share heights with orphans under a different parent.
+    /// The surviving siblings keep the bucket alive, so stale hashes must be
+    /// pruned from inside the bucket, not only from fully-empty buckets.
+    #[test]
+    fn test_remove_by_prev_hash_preserves_side_index_consistency() {
+        let clock = Clock::real();
+        let signer = Arc::new(create_test_signer("test"));
+
+        let genesis = make_genesis();
+        let parent_p =
+            TestBlockBuilder::from_prev_block(clock.clone(), &genesis, signer.clone()).build();
+        let parent_p_hash = *parent_p.hash();
+        let parent_q_hash = *genesis.hash();
+        let base_height = parent_p.header().height();
+
+        let mut pool = OrphanBlockPool::new();
+
+        // Children of P and Q share the same three heights.
+        for i in 1..=3u64 {
+            let p_child = make_block_at(&parent_p, base_height + i, parent_p_hash, &signer);
+            let q_child = make_block_at(&parent_p, base_height + i, parent_q_hash, &signer);
+            pool.add(make_orphan(&clock, p_child), false);
+            pool.add(make_orphan(&clock, q_child), false);
+        }
+        assert_eq!(pool.len(), 6);
+
+        // Remove children of P. Children of Q keep the height buckets alive,
+        // so the P-children hashes would remain stale without inner pruning.
+        let removed = pool.remove_by_prev_hash(parent_p_hash).unwrap();
+        assert_eq!(removed.len(), 3);
+        assert_eq!(pool.len(), 3);
+        assert_pool_consistency(&pool);
+    }
+
+    /// Test that `get_orphans_within_depth` collects all orphans within the
+    /// target depth when there are multiple forks.
+    ///
+    /// Tree structure:
+    ///   genesis -> block_a (depth 0) -> block_b (depth 1) -> block_d (depth 2) -> block_f (depth 3)
+    ///                               \-> block_c (depth 1) -> block_e (depth 2) -> block_g (depth 3)
+    ///
+    /// With target_depth=2, all 4 orphans (B, C, D, E) must be returned.
+    #[test]
+    fn test_get_orphans_within_depth_with_forks() {
+        let clock = Clock::real();
+        let signer = Arc::new(create_test_signer("test"));
+
+        // Create genesis block.
+        let genesis = Arc::new(genesis_block(
+            PROTOCOL_VERSION,
+            vec![],
+            Utc::now_utc(),
+            0,
+            Balance::ZERO,
+            Balance::ZERO,
+            &vec![],
+        ));
+
+        // Create block_a - the parent of the fork
+        let block_a =
+            TestBlockBuilder::from_prev_block(clock.clone(), &genesis, signer.clone()).build();
+
+        // Create two children of block_a
+        let block_b =
+            TestBlockBuilder::from_prev_block(clock.clone(), &block_a, signer.clone()).build();
+        let block_c =
+            TestBlockBuilder::from_prev_block(clock.clone(), &block_a, signer.clone()).build();
+
+        // Create children of B and C
+        let block_d =
+            TestBlockBuilder::from_prev_block(clock.clone(), &block_b, signer.clone()).build();
+        let block_e =
+            TestBlockBuilder::from_prev_block(clock.clone(), &block_c, signer.clone()).build();
+
+        // Create children of D and E
+        let block_f =
+            TestBlockBuilder::from_prev_block(clock.clone(), &block_d, signer.clone()).build();
+        let block_g = TestBlockBuilder::from_prev_block(clock.clone(), &block_e, signer).build();
+
+        // Add all 6 blocks as orphans.
+        let mut pool = OrphanBlockPool::new();
+        pool.add(make_orphan(&clock, block_b.clone()), false);
+        pool.add(make_orphan(&clock, block_c.clone()), false);
+        pool.add(make_orphan(&clock, block_d.clone()), false);
+        pool.add(make_orphan(&clock, block_e.clone()), false);
+        pool.add(make_orphan(&clock, block_f), false);
+        pool.add(make_orphan(&clock, block_g), false);
+
+        // Query for all orphans within depth 2 from block_a.
+        let result = pool.get_orphans_within_depth(*block_a.hash(), 2);
+        let result_set: HashSet<CryptoHash> = result.into_iter().collect();
+
+        assert!(result_set.contains(block_b.hash()), "missing block B (depth 1)");
+        assert!(result_set.contains(block_c.hash()), "missing block C (depth 1)");
+        assert!(result_set.contains(block_d.hash()), "missing block D (depth 2)");
+        assert!(result_set.contains(block_e.hash()), "missing block E (depth 2)");
+        assert_eq!(result_set.len(), 4);
     }
 }

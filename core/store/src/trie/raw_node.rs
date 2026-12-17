@@ -1,6 +1,5 @@
-use borsh::{BorshDeserialize, BorshSerialize};
-
 use crate::trie::{ChildrenMask, NUM_CHILDREN};
+use borsh::{BorshDeserialize, BorshSerialize};
 use near_primitives::hash::CryptoHash;
 use near_primitives::state::ValueRef;
 use near_schema_checker_lib::ProtocolSchema;
@@ -20,7 +19,6 @@ impl RawTrieNodeWithSize {
     }
 }
 
-/// Trie node.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, ProtocolSchema)]
 #[allow(clippy::large_enum_variant)]
 #[borsh(use_discriminant = true)]

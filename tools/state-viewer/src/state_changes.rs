@@ -93,8 +93,7 @@ fn dump_state_changes(
         let mut state_changes_per_shard: Vec<_> =
             epoch_manager.shard_ids(epoch_id).unwrap().into_iter().map(|_| vec![]).collect();
 
-        for row in key.find_rows_iter(&store) {
-            let (key, value) = row.unwrap();
+        for (key, value) in key.find_rows_iter(&store) {
             let shard_id = get_state_change_shard_id(key.as_ref(), &value.trie_key, block_hash, epoch_id, epoch_manager.as_ref()).unwrap();
             let shard_index = shard_layout.get_shard_index(shard_id).unwrap();
             state_changes_per_shard[shard_index].push(value);
@@ -209,7 +208,7 @@ fn apply_state_changes(
             );
             let mut store_update = chain_store.store_update();
             store_update.save_trie_changes(*block_hash, wrapped_trie_changes);
-            store_update.commit().unwrap();
+            store_update.commit();
         }
     }
 

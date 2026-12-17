@@ -22,7 +22,7 @@ expression: receipts_gas_profile
         CostGasUsed {
             cost_category: "ACTION_COST",
             cost: "CREATE_ACCOUNT",
-            gas_used: 7700000000000,
+            gas_used: 1000000000000,
         },
         CostGasUsed {
             cost_category: "ACTION_COST",
@@ -151,11 +151,6 @@ expression: receipts_gas_profile
         },
         CostGasUsed {
             cost_category: "WASM_HOST_COST",
-            cost: "READ_CACHED_TRIE_NODE",
-            gas_used: 4560000000,
-        },
-        CostGasUsed {
-            cost_category: "WASM_HOST_COST",
             cost: "READ_MEMORY_BASE",
             gas_used: 187910150400,
         },
@@ -257,7 +252,7 @@ expression: receipts_gas_profile
         CostGasUsed {
             cost_category: "WASM_HOST_COST",
             cost: "TOUCHING_TRIE_NODE",
-            gas_used: 4560000000,
+            gas_used: 9120000000,
         },
         CostGasUsed {
             cost_category: "WASM_HOST_COST",
@@ -437,6 +432,8 @@ expression: receipts_gas_profile
     [],
     [],
     [],
+    [],
+    [],
     [
         CostGasUsed {
             cost_category: "WASM_HOST_COST",
@@ -454,6 +451,7 @@ expression: receipts_gas_profile
             gas_used: 0,
         },
     ],
+    [],
     [],
     [],
     [],
@@ -502,5 +500,6 @@ expression: receipts_gas_profile
             gas_used: 2865522486,
         },
     ],
+    [],
     [],
 ]

@@ -1,8 +1,9 @@
-use std::str::FromStr;
-
 use crate::config::Config;
 use near_jsonrpc::RpcConfig;
-use near_network::config_json::{ExperimentalConfig, NetworkConfigOverrides};
+use near_network::config::{ConnectionEncoding, SignedStructFormat};
+use near_network::config_json::{
+    DecodeMemoryLimitsConfig, ExperimentalConfig, NetworkConfigOverrides,
+};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::types::AccountId;
 use near_store::StoreConfig;
@@ -11,6 +12,7 @@ use serde::ser::{
     SerializeTupleStruct, SerializeTupleVariant,
 };
 use serde::{Serialize, Serializer};
+use std::str::FromStr;
 
 /// Tests that we serialize all near_async::time::Duration as
 /// std::time::Duration in the config. This is because they used to be
@@ -36,26 +38,27 @@ fn test_config_duration_all_std() {
         genesis_records_file: Some(Default::default()),
         max_gas_burnt_view: Some(Default::default()),
         produce_chunk_add_transactions_time_limit: Some(Default::default()),
-        rpc: Some(RpcConfig {
-            experimental_debug_pages_src_path: Some(Default::default()),
-            prometheus_addr: Some(Default::default()),
-            ..Default::default()
-        }),
+        rpc: Some(RpcConfig { prometheus_addr: Some(Default::default()), ..Default::default() }),
         rosetta_rpc: Some(Default::default()),
         save_trie_changes: Some(Default::default()),
         split_storage: Some(Default::default()),
         tracked_shadow_validator: Some(AccountId::from_str("test").unwrap()),
         tracked_shard_schedule: Some(Default::default()),
         transaction_pool_size_limit: Some(Default::default()),
+        transaction_pool_strict_nonce_ttl_blocks: Some(Default::default()),
         state_sync: Some(Default::default()),
         trie_viewer_state_size_limit: Some(Default::default()),
         network: near_network::config_json::Config {
+            decode_memory_limits: Some(DecodeMemoryLimitsConfig {
+                low_bytes: Some(0),
+                medium_bytes: Some(0),
+                high_bytes: Some(0),
+            }),
             experimental: ExperimentalConfig {
                 network_config_overrides: NetworkConfigOverrides {
                     accounts_data_broadcast_rate_limit_burst: Some(0),
                     accounts_data_broadcast_rate_limit_qps: Some(0.0),
                     connect_to_reliable_peers_on_startup: Some(true),
-                    highest_peer_horizon: Some(0),
                     max_routes_to_store: Some(0),
                     max_send_peers: Some(0),
                     outbound_disabled: Some(true),
@@ -66,6 +69,12 @@ fn test_config_duration_all_std() {
                     received_messages_rate_limits: Some(
                         near_network::MessagesLimitsOverrideConfig::default(),
                     ),
+                    routing_graph_max_edges_per_message: Some(50_000),
+                    routing_graph_max_edges_per_source: Some(50_000),
+                    routing_graph_max_peers: Some(100_000),
+                    routing_graph_max_edges: Some(1_000_000),
+                    connection_encoding: Some(ConnectionEncoding::PreferBorsh),
+                    signed_struct_format: Some(SignedStructFormat::AcceptBorsh),
                 },
                 ..Default::default()
             },

@@ -41,29 +41,29 @@
 //! in the prefetcher. Implementation details for most limits are in
 //! `core/store/src/trie/prefetching_trie_storage.rs`
 
-use borsh::BorshSerialize as _;
+use crate::{SignedValidPeriodTransactions, metrics};
 use near_o11y::metrics::prometheus;
 use near_o11y::metrics::prometheus::core::GenericCounter;
+use near_parameters::ExtCosts;
+use near_parameters::vm::Config as VmConfig;
+use near_primitives::action::delegate::VersionedDelegateActionRef;
 use near_primitives::receipt::{Receipt, VersionedActionReceipt, VersionedReceiptEnum};
-use near_primitives::transaction::Action;
+use near_primitives::transaction::{Action, TransactionNonce};
 use near_primitives::trie_key::TrieKey;
-use near_primitives::types::AccountId;
-use near_primitives::types::StateRoot;
+use near_primitives::types::{Gas, StateRoot};
 use near_store::{PrefetchApi, PrefetchError, Trie};
-use sha2::Digest;
-use std::str::FromStr;
-
-use crate::{SignedValidPeriodTransactions, metrics};
 /// Transaction runtime view of the prefetching subsystem.
 pub(crate) struct TriePrefetcher {
     prefetch_api: PrefetchApi,
     trie_root: StateRoot,
+    contract_loading_base: Option<Gas>,
+    max_gas_burnt: Gas,
     prefetch_enqueued: GenericCounter<prometheus::core::AtomicU64>,
     prefetch_queue_full: GenericCounter<prometheus::core::AtomicU64>,
 }
 
 impl TriePrefetcher {
-    pub(crate) fn new_if_enabled(trie: &Trie) -> Option<Self> {
+    pub(crate) fn new_if_enabled(trie: &Trie, wasm_config: &VmConfig) -> Option<Self> {
         let Some(caching_storage) = trie.internal_get_storage_as_caching_storage() else {
             return None;
         };
@@ -73,9 +73,14 @@ impl TriePrefetcher {
         let trie_root = *trie.get_root();
         let shard_uid = prefetch_api.shard_uid;
         let metrics_labels: [&str; 1] = [&shard_uid.shard_id.to_string()];
+        let contract_loading_base = wasm_config
+            .fix_contract_loading_cost
+            .then(|| wasm_config.ext_costs.gas_cost(ExtCosts::contract_loading_base));
         Some(Self {
             prefetch_api,
             trie_root,
+            contract_loading_base,
+            max_gas_burnt: wasm_config.limit_config.max_gas_burnt,
             prefetch_enqueued: metrics::PREFETCH_ENQUEUED.with_label_values(&metrics_labels),
             prefetch_queue_full: metrics::PREFETCH_QUEUE_FULL.with_label_values(&metrics_labels),
         })
@@ -104,34 +109,52 @@ impl TriePrefetcher {
             if self.prefetch_api.enable_receipt_prefetching {
                 let trie_key = TrieKey::Account { account_id: account_id.clone() };
                 self.prefetch_trie_key(trie_key)?;
-                if is_refund {
-                    let trie_key = TrieKey::AccessKey {
-                        account_id: account_id.clone(),
-                        public_key: action_receipt.signer_public_key().clone(),
-                    };
+                if is_refund && let Some(signer_public_key) = action_receipt.signer_public_key() {
+                    let trie_key = TrieKey::access_key(account_id.clone(), signer_public_key);
                     self.prefetch_trie_key(trie_key)?;
                 }
                 for action in action_receipt.actions() {
                     match action {
                         Action::Delegate(delegate_action) => {
-                            let trie_key = TrieKey::AccessKey {
-                                account_id: delegate_action.delegate_action.sender_id.clone(),
-                                public_key: delegate_action.delegate_action.public_key.clone(),
-                            };
+                            let trie_key = TrieKey::access_key(
+                                delegate_action.delegate_action.sender_id.clone(),
+                                &delegate_action.delegate_action.public_key,
+                            );
                             self.prefetch_trie_key(trie_key)?;
                         }
+                        Action::DelegateV2(signed_delegate_action) => {
+                            let delegate_action = VersionedDelegateActionRef::from(
+                                &signed_delegate_action.delegate_action,
+                            );
+                            let trie_key = TrieKey::access_key(
+                                delegate_action.sender_id().clone(),
+                                delegate_action.public_key(),
+                            );
+                            self.prefetch_trie_key(trie_key)?;
+                            // A gas key delegate action also reads the per-index
+                            // nonce row during validation; prefetch it too.
+                            match delegate_action.nonce() {
+                                TransactionNonce::GasKeyNonce { nonce_index, .. } => {
+                                    let trie_key = TrieKey::gas_key_nonce(
+                                        delegate_action.sender_id().clone(),
+                                        delegate_action.public_key(),
+                                        nonce_index,
+                                    );
+                                    self.prefetch_trie_key(trie_key)?;
+                                }
+                                TransactionNonce::Nonce { .. } => {}
+                            }
+                        }
                         Action::AddKey(add_key_action) => {
-                            let trie_key = TrieKey::AccessKey {
-                                account_id: account_id.clone(),
-                                public_key: add_key_action.public_key.clone(),
-                            };
+                            let trie_key =
+                                TrieKey::access_key(account_id.clone(), &add_key_action.public_key);
                             self.prefetch_trie_key(trie_key)?;
                         }
                         Action::DeleteKey(delete_key_action) => {
-                            let trie_key = TrieKey::AccessKey {
-                                account_id: account_id.clone(),
-                                public_key: delete_key_action.public_key.clone(),
-                            };
+                            let trie_key = TrieKey::access_key(
+                                account_id.clone(),
+                                &delete_key_action.public_key,
+                            );
                             self.prefetch_trie_key(trie_key)?;
                         }
                         _ => {}
@@ -144,41 +167,22 @@ impl TriePrefetcher {
                 let Action::FunctionCall(fn_call) = action else {
                     continue;
                 };
+                // After `FixContractLoadingCost`, execution aborts early if the
+                // loading base gas cannot be paid, hence we should also abort
+                // prefetching.
+                //
+                // If the per-byte gas cost exceeds attached gas, ideally we
+                // would also stop prefetching. But we don't. Blocking on a read
+                // of the code length before continuing would be somewhat
+                // complex and also undermine the latency benefits of the
+                // prefetcher.
+                if !self.can_pay_contract_loading_base(fn_call.gas) {
+                    continue;
+                }
                 if !code_prefetch_requested {
                     let trie_key = TrieKey::ContractCode { account_id: account_id.clone() };
                     self.prefetch_trie_key(trie_key)?;
                     code_prefetch_requested = true;
-                }
-
-                if self.prefetch_api.sweat_prefetch_receivers.contains(&account_id)
-                    && self.prefetch_api.sweat_prefetch_senders.contains(receipt.predecessor_id())
-                {
-                    if fn_call.method_name == "record_batch" {
-                        self.prefetch_sweat_record_batch(account_id.clone(), &fn_call.args)?;
-                    }
-                }
-
-                let claim_sweat_cfg = &self.prefetch_api.claim_sweat_prefetch_config;
-                if fn_call.method_name == "record_batch_for_hold" {
-                    let config = claim_sweat_cfg.iter().find(|cfg| {
-                        cfg.receiver == account_id.as_str()
-                            && cfg.method_name == fn_call.method_name
-                            && cfg.sender == receipt.predecessor_id().as_str()
-                    });
-                    if config.is_some() {
-                        self.prefetch_claim_sweat_record_batch_for_hold(
-                            account_id.clone(),
-                            &fn_call.args,
-                        )?
-                    }
-                }
-
-                if self.prefetch_api.kaiching_prefetch_config.iter().any(|cfg| {
-                    cfg.sender == receipt.predecessor_id().as_str()
-                        && cfg.receiver == account_id.as_str()
-                        && cfg.method_name == fn_call.method_name
-                }) {
-                    self.prefetch_kaiching(account_id.clone(), &fn_call.args)?;
                 }
             }
         }
@@ -195,15 +199,17 @@ impl TriePrefetcher {
         signed_txs: &SignedValidPeriodTransactions,
     ) -> Result<(), PrefetchError> {
         if self.prefetch_api.enable_receipt_prefetching {
-            for t in signed_txs.iter_nonexpired_transactions() {
+            // The contract accounts of ECCs aren't prefetched: apply reads one only once the call
+            // passes the check of the chunk's shares for ECCs, which is decided during apply.
+            for t in signed_txs.iter_nonexpired_transactions().filter_map(|t| t.as_signed()) {
                 let account_id = t.transaction.signer_id().clone();
                 let trie_key = TrieKey::Account { account_id };
                 self.prefetch_trie_key(trie_key)?;
 
-                let trie_key = TrieKey::AccessKey {
-                    account_id: t.transaction.signer_id().clone(),
-                    public_key: t.transaction.public_key().clone(),
-                };
+                let trie_key = TrieKey::access_key(
+                    t.transaction.signer_id().clone(),
+                    t.transaction.public_key(),
+                );
                 self.prefetch_trie_key(trie_key)?;
             }
         }
@@ -248,142 +254,27 @@ impl TriePrefetcher {
         res
     }
 
-    /// Prefetcher tuned for SWEAT contract calls of method steps_batch.
-    ///
-    /// Remove after #10965 reaches mainnet.
-    fn prefetch_sweat_record_batch(
-        &self,
-        account_id: AccountId,
-        arg: &[u8],
-    ) -> Result<(), PrefetchError> {
-        let Ok(json) = serde_json::de::from_slice::<serde_json::Value>(arg) else {
-            return Ok(());
-        };
-        let Some(list) = &json.get("steps_batch") else {
-            return Ok(());
-        };
-        let Some(list) = list.as_array() else {
-            return Ok(());
-        };
-
-        for tuple in list {
-            let Some(tuple) = tuple.as_array() else {
-                continue;
-            };
-            let Some(user_account) = tuple.first().and_then(|a| a.as_str()) else {
-                continue;
-            };
-            let hashed_account = sha2::Sha256::digest(user_account.as_bytes()).into_iter();
-            // This is a "t" string used as the unique prefix of underlying
-            // data structure terminated by a null value.
-            let mut key = vec![0x74, 0x00];
-            key.extend(hashed_account);
-            let trie_key =
-                TrieKey::ContractData { account_id: account_id.clone(), key: key.to_vec() };
-            near_o11y::io_trace!(count: "prefetch");
-            self.prefetch_trie_key(trie_key)?;
+    fn can_pay_contract_loading_base(&self, prepaid_gas: Gas) -> bool {
+        match self.contract_loading_base {
+            None => true,
+            Some(loading_base) => prepaid_gas.min(self.max_gas_burnt) >= loading_base,
         }
-        Ok(())
-    }
-
-    /// Prefetcher tuned for claim.sweat::record_batch_for_hold contract calls.
-    ///
-    /// Remove after #10965 reaches mainnet.
-    fn prefetch_claim_sweat_record_batch_for_hold(
-        &self,
-        account_id: AccountId,
-        arg: &[u8],
-    ) -> Result<(), PrefetchError> {
-        let Ok(json) = serde_json::de::from_slice::<serde_json::Value>(arg) else {
-            return Ok(());
-        };
-        let Some(list) = json.get("amounts") else {
-            return Ok(());
-        };
-        let Some(list) = list.as_array() else {
-            return Ok(());
-        };
-        for tuple in list {
-            let Some(tuple) = tuple.as_array() else { continue };
-            let Some(user_account) = tuple.first().and_then(|a| a.as_str()) else { continue };
-            let mut account_data_key = Vec::with_capacity(4 + 8 + user_account.len());
-            // (branch v2) StorageKey::Accounts = 4u8
-            let Ok(()) = 4u8.serialize(&mut account_data_key) else { continue };
-            let Ok(()) = user_account.serialize(&mut account_data_key) else { continue };
-            let trie_key =
-                TrieKey::ContractData { account_id: account_id.clone(), key: account_data_key };
-            near_o11y::io_trace!(count: "prefetch");
-            self.prefetch_trie_key(trie_key)?;
-        }
-        Ok(())
-    }
-
-    /// Prefetcher tuned for kaiching contract calls.
-    ///
-    /// Remove after #10965 reaches mainnet.
-    fn prefetch_kaiching(&self, account_id: AccountId, arg: &[u8]) -> Result<(), PrefetchError> {
-        let Ok(json) = serde_json::de::from_slice::<serde_json::Value>(&arg) else {
-            return Ok(());
-        };
-        let Some(msg) = json.get("msg") else {
-            return Ok(());
-        };
-        let Some(json) = msg
-            .as_str()
-            .and_then(|s| serde_json::de::from_slice::<serde_json::Value>(s.as_bytes()).ok())
-        else {
-            return Ok(());
-        };
-        let Some(list) = json.get("rewards") else {
-            return Ok(());
-        };
-        let Some(list) = list.as_array() else {
-            return Ok(());
-        };
-
-        for tuple in list {
-            let Some(tuple) = tuple.as_array() else {
-                continue;
-            };
-            // Unique prefix of underlying data structure.
-            let mut user_account_key = vec![1, 109];
-            let user_account_serialize_result = tuple
-                .get(0)
-                .and_then(|a| a.as_str())
-                .and_then(|a| AccountId::from_str(a).ok())
-                .and_then(|a| borsh::BorshSerialize::serialize(&a, &mut user_account_key).ok());
-            if user_account_serialize_result.is_none() {
-                continue;
-            }
-            let reward_id = tuple.get(2).and_then(|a| a.as_str());
-            let Some(reward_id) = reward_id else {
-                continue;
-            };
-            let user_account_key_hash = sha2::Sha256::digest(&user_account_key);
-            let trie_key = TrieKey::ContractData {
-                account_id: account_id.clone(),
-                key: user_account_key_hash.to_vec(),
-            };
-            near_o11y::io_trace!(count: "prefetch");
-            self.prefetch_trie_key(trie_key)?;
-
-            // Unique prefix of underlying data structure.
-            let mut reward_key = vec![0, 24, 0, 0, 0];
-            reward_key.extend(reward_id.as_bytes());
-            let trie_key =
-                TrieKey::ContractData { account_id: account_id.clone(), key: reward_key };
-            near_o11y::io_trace!(count: "prefetch");
-            self.prefetch_trie_key(trie_key)?;
-        }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::TriePrefetcher;
-    use near_primitives::{trie_key::TrieKey, types::AccountId};
+    use near_crypto::InMemorySigner;
+    use near_parameters::{ExtCosts, RuntimeConfig, RuntimeConfigStore};
+    use near_primitives::hash::CryptoHash;
+    use near_primitives::receipt::Receipt;
+    use near_primitives::transaction::Action;
+    use near_primitives::trie_key::TrieKey;
+    use near_primitives::types::{AccountId, Balance, Gas};
+    use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
     use near_store::adapter::StoreAdapter;
+    use near_store::flat::FlatStorageManager;
     use near_store::test_utils::{create_test_store, test_populate_trie};
     use near_store::trie::AccessOptions;
     use near_store::{ShardTries, ShardUId, StateSnapshotConfig, Trie, TrieConfig};
@@ -472,7 +363,7 @@ mod tests {
 
         let trie_config = TrieConfig { enable_receipt_prefetching: true, ..TrieConfig::default() };
         let store = create_test_store();
-        let flat_storage_manager = near_store::flat::FlatStorageManager::new(store.flat_store());
+        let flat_storage_manager = FlatStorageManager::new(store.flat_store());
         let tries = ShardTries::new(
             store.trie_store(),
             trie_config,
@@ -485,14 +376,15 @@ mod tests {
         // insert different values for each account to ensure they have unique hashes
         for (i, trie_key) in input_keys.iter().enumerate() {
             let storage_key = trie_key.to_vec();
-            kvs.push((storage_key.clone(), Some(i.to_string().as_bytes().to_vec())));
+            kvs.push((storage_key, Some(i.to_string().as_bytes().to_vec())));
         }
         let root = test_populate_trie(&tries, &Trie::EMPTY_ROOT, ShardUId::single_shard(), kvs);
         let trie = tries.get_trie_for_shard(ShardUId::single_shard(), root);
         trie.internal_get_storage_as_caching_storage().unwrap().clear_cache();
 
-        let prefetcher =
-            TriePrefetcher::new_if_enabled(&trie).expect("caching storage should have prefetcher");
+        let runtime_config = RuntimeConfig::test();
+        let prefetcher = TriePrefetcher::new_if_enabled(&trie, &runtime_config.wasm_config)
+            .expect("caching storage should have prefetcher");
         let prefetch_api = &prefetcher.prefetch_api;
 
         assert_eq!(prefetch_api.num_prefetched_and_staged(), 0);
@@ -570,5 +462,70 @@ mod tests {
                 TrieKey::Account { account_id }
             })
             .collect()
+    }
+
+    #[test]
+    fn test_function_call_prefetch_requires_loading_base() {
+        let trie_config = TrieConfig { enable_receipt_prefetching: true, ..TrieConfig::default() };
+        let store = create_test_store();
+        let flat_storage_manager = FlatStorageManager::new(store.flat_store());
+        let tries = ShardTries::new(
+            store.trie_store(),
+            trie_config,
+            flat_storage_manager,
+            StateSnapshotConfig::Disabled,
+        );
+        let shard_uid = ShardUId::new(1, 12345.into());
+        let trie = tries.get_trie_for_shard(shard_uid, Trie::EMPTY_ROOT);
+
+        let protocol_version = ProtocolFeature::FixContractLoadingCost.protocol_version();
+        let runtime_config_store = RuntimeConfigStore::new();
+        let wasm_config = &runtime_config_store.get_config(protocol_version).wasm_config;
+        assert!(wasm_config.fix_contract_loading_cost);
+        let loading_base = wasm_config.ext_costs.gas_cost(ExtCosts::contract_loading_base);
+        let mut prefetcher = TriePrefetcher::new_if_enabled(&trie, wasm_config)
+            .expect("caching storage should have prefetcher");
+        // Isolate function-call prefetching from the general account prefetcher.
+        prefetcher.prefetch_api.enable_receipt_prefetching = false;
+        let account_id: AccountId = "contract.near".parse().unwrap();
+        let signer = InMemorySigner::test_signer(&account_id);
+        let make_receipt = |gas| {
+            let action = Action::function_call(
+                "record_batch",
+                br#"{"steps_batch":[["user.near",100]]}"#,
+                gas,
+            );
+            Receipt::from_tx(
+                CryptoHash::default(),
+                account_id.clone(),
+                account_id.clone(),
+                signer.public_key(),
+                Balance::ZERO,
+                vec![action],
+                PROTOCOL_VERSION,
+            )
+        };
+        let enqueued_before = prefetcher.prefetch_enqueued.get();
+        prefetcher
+            .prefetch_receipts_data(&[make_receipt(
+                loading_base.checked_sub(Gas::from_gas(1)).unwrap(),
+            )])
+            .unwrap();
+        assert_eq!(prefetcher.prefetch_enqueued.get(), enqueued_before);
+        prefetcher.prefetch_receipts_data(&[make_receipt(loading_base)]).unwrap();
+        assert_eq!(prefetcher.prefetch_enqueued.get(), enqueued_before + 1);
+
+        let mut capped_config = wasm_config.as_ref().clone();
+        capped_config.limit_config.max_gas_burnt =
+            loading_base.checked_sub(Gas::from_gas(1)).unwrap();
+        let capped_prefetcher = TriePrefetcher::new_if_enabled(&trie, &capped_config)
+            .expect("caching storage should have prefetcher");
+        assert!(!capped_prefetcher.can_pay_contract_loading_base(loading_base));
+
+        let mut legacy_config = wasm_config.as_ref().clone();
+        legacy_config.fix_contract_loading_cost = false;
+        let legacy_prefetcher = TriePrefetcher::new_if_enabled(&trie, &legacy_config)
+            .expect("caching storage should have prefetcher");
+        assert!(legacy_prefetcher.can_pay_contract_loading_base(Gas::ZERO));
     }
 }

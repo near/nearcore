@@ -1,11 +1,12 @@
 use crate::epoch_block_info::BlockInfo;
 use crate::epoch_info::EpochInfo;
+use crate::hash::CryptoHash;
 use crate::merkle::PartialMerkleTree;
 use crate::types::validator_stake::ValidatorStake;
 use crate::utils::compression::CompressedData;
 use crate::version::BLOCK_HEADER_V3_PROTOCOL_VERSION;
 use crate::{block_header::BlockHeader, merkle::MerklePathItem};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use bytesize::ByteSize;
 use near_crypto::Signature;
 use near_primitives_core::types::ProtocolVersion;
@@ -73,6 +74,7 @@ const EPOCH_SYNC_COMPRESSION_LEVEL: i32 = 3;
     Eq,
     BorshSerialize,
     BorshDeserialize,
+    BorshDeserializeBounded,
     derive_more::From,
     derive_more::AsRef,
     ProtocolSchema,
@@ -120,12 +122,12 @@ pub struct EpochSyncProofEpochData {
     ///  - The old version is the borsh encoding of a vector of `ValidatorStakeV1`, meaning the
     ///    first few bytes are:
     ///       | vec length (4 bytes) | account id len (4 bytes) | account id (variable length) | ...
-    ///  - The old version is the borsh encoding of a vector of `ValidatorStake` which is an enum,
+    ///  - The new version is the borsh encoding of a vector of `ValidatorStake` which is an enum,
     ///    so the first few bytes are:
     ///       | vec length (4 bytes) | enum tag (1 byte) | ...
-    ///  - Right now, the enum tag is always 0 because there's only ValidatorStakeV2, so
+    ///  - Right now, the enum tag is 0 or 1, so
     ///     - The only way for these two to collide is if the account id length has a lowest byte of
-    ///       zero, which is impossible because a valid AccountId has length between 2 and 64.
+    ///       zero or one, which is impossible because a valid AccountId has length between 2 and 64.
     ///  - In the future, the enum tag can be larger. However, assuming that the first element of
     ///    ValidatorStakeVx is always AccountId, then the next 4 bytes after enum tag is the length
     ///    of the account id, but to have a collision the first 3 bytes of that must be zeros, which
@@ -161,6 +163,22 @@ pub struct EpochSyncProofLastEpochData {
     pub first_block_in_epoch: BlockInfo,
     pub last_block_in_epoch: BlockInfo,
     pub second_last_block_in_epoch: BlockInfo,
+}
+
+impl EpochSyncProofLastEpochData {
+    /// Canonical computation of the `epoch_sync_data_hash` carried by the first
+    /// block of the next epoch. Shared by the block producer, header validation,
+    /// and epoch sync proof verification.
+    pub fn compute_epoch_sync_data_hash(&self) -> CryptoHash {
+        CryptoHash::hash_borsh(&(
+            &self.first_block_in_epoch,
+            &self.second_last_block_in_epoch,
+            &self.last_block_in_epoch,
+            &self.epoch_info,
+            &self.next_epoch_info,
+            &self.next_next_epoch_info,
+        ))
+    }
 }
 
 /// Data needed to initialize the current epoch we're syncing to.

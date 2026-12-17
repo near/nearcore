@@ -1,14 +1,12 @@
-use std::cell::{RefCell, RefMut};
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Instant;
-
-use near_time::Clock;
-
 use crate::instrumentation::WINDOW_SIZE_NS;
 use crate::instrumentation::data::{ALL_ACTOR_INSTRUMENTATIONS, InstrumentedThread};
 use crate::instrumentation::metrics::{MESSAGE_DEQUEUE_TIME, MESSAGE_PROCESSING_TIME};
 use crate::instrumentation::queue::InstrumentedQueue;
+use near_time::Clock;
+use std::cell::{RefCell, RefMut};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
 
 thread_local! {
     static THREAD_WRITER: RefCell<Option<InstrumentedThreadWriter>> = const { RefCell::new(None) };
@@ -53,7 +51,7 @@ impl InstrumentedThreadWriter {
         };
         self.advance_window_if_needed_internal(start_time_ns);
         MESSAGE_DEQUEUE_TIME
-            .with_label_values(&[&self.target.actor_name, message_type])
+            .with_label_values(&[self.target.actor_name.as_str(), message_type])
             .observe(dequeue_time_ns as f64 / NANOS_PER_SECOND);
         self.target.start_event(message_type_id, start_time_ns, dequeue_time_ns);
     }
@@ -68,7 +66,7 @@ impl InstrumentedThreadWriter {
         let total_elapsed_ns = self.target.end_event(end_time_ns);
 
         MESSAGE_PROCESSING_TIME
-            .with_label_values(&[&self.target.actor_name, message_type])
+            .with_label_values(&[self.target.actor_name.as_str(), message_type])
             .observe(total_elapsed_ns as f64 / NANOS_PER_SECOND);
     }
 

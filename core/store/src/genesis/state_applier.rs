@@ -2,24 +2,24 @@ use crate::adapter::StoreUpdateAdapter;
 use crate::flat::FlatStateChanges;
 use crate::trie::update::TrieUpdateResult;
 use crate::{
-    ShardTries, TrieUpdate, get_account, has_received_data, set, set_access_key, set_account,
-    set_delayed_receipt, set_gas_key, set_gas_key_nonce, set_postponed_receipt,
+    ShardTries, TrieUpdate, get_account, has_received_data, set, set_access_key_by_handle,
+    set_account, set_delayed_receipt, set_gas_key_nonce_by_handle, set_postponed_receipt,
     set_promise_yield_receipt, set_received_data,
 };
-
 use near_chain_configs::Genesis;
 use near_crypto::PublicKey;
-use near_parameters::StorageUsageConfig;
-use near_primitives::account::{AccessKey, Account, GasKey};
+use near_parameters::{RuntimeConfig, StorageUsageConfig};
+use near_primitives::account::{AccessKey, Account};
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{
-    DelayedReceiptIndices, Receipt, ReceivedData, VersionedReceiptEnum,
+    DelayedReceiptIndices, Receipt, ReceivedData, StateStoredReceipt, StateStoredReceiptMetadata,
+    VersionedReceiptEnum,
 };
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::state_record::{StateRecord, state_record_to_account_id};
 use near_primitives::trie_key::TrieKey;
-use near_primitives::types::{AccountId, Balance, StateChangeCause, StateRoot};
-use near_vm_runner::ContractCode;
+use near_primitives::types::{AccountId, Balance, NonceIndex, StateChangeCause, StateRoot};
+use near_primitives_core::code::ContractCode;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic;
 
@@ -55,28 +55,17 @@ impl<'a> StorageComputer<'a> {
                 Some((account_id.clone(), code.len() as u64))
             }
             StateRecord::AccessKey { account_id, public_key, access_key } => {
-                let public_key: PublicKey = public_key.clone();
                 let access_key: AccessKey = access_key.clone();
                 let storage_usage = self.config.num_extra_bytes_record
-                    + borsh::object_length(&public_key).unwrap() as u64
+                    + public_key.trie_id_len() as u64
                     + borsh::object_length(&access_key).unwrap() as u64;
                 Some((account_id.clone(), storage_usage))
             }
-            StateRecord::GasKey { account_id, public_key, gas_key } => {
-                let public_key: PublicKey = public_key.clone();
-                let gas_key: GasKey = gas_key.clone();
+            StateRecord::GasKeyNonce { account_id, public_key, index: _index, nonce } => {
                 let storage_usage = self.config.num_extra_bytes_record
-                    + borsh::object_length(&public_key).unwrap() as u64
-                    + borsh::object_length(&(None as Option<u32>)).unwrap() as u64
-                    + borsh::object_length(&gas_key).unwrap() as u64;
-                Some((account_id.clone(), storage_usage))
-            }
-            StateRecord::GasKeyNonce { account_id, public_key, index, nonce } => {
-                let public_key: PublicKey = public_key.clone();
-                let storage_usage = self.config.num_extra_bytes_record
-                    + borsh::object_length(&public_key).unwrap() as u64
-                    + borsh::object_length(&(Some(*index) as Option<u32>)).unwrap() as u64
-                    + borsh::object_length(nonce).unwrap() as u64;
+                    + public_key.trie_id_len() as u64
+                    + size_of::<NonceIndex>() as u64
+                    + borsh::object_length(&nonce).unwrap() as u64;
                 Some((account_id.clone(), storage_usage))
             }
             StateRecord::PostponedReceipt(_) => None,
@@ -151,7 +140,7 @@ impl<'a> AutoFlushingTrieUpdate<'a> {
 
     fn flush(&mut self) -> StateRoot {
         let Self { changes, state_root, state_update, .. } = self;
-        tracing::info!(
+        tracing::debug!(
             target: "runtime",
             shard_uid=?self.shard_uid,
             %state_root,
@@ -166,7 +155,7 @@ impl<'a> AutoFlushingTrieUpdate<'a> {
         *state_root = self.tries.apply_all(&trie_changes, self.shard_uid, &mut store_update);
         FlatStateChanges::from_state_changes(&state_changes)
             .apply_to_flat_state(&mut store_update.flat_store_update(), self.shard_uid);
-        store_update.commit().expect("Store update failed on genesis initialization");
+        store_update.commit();
         *state_update = Some(self.tries.new_trie_update(self.shard_uid, *state_root));
         *changes = 0;
         *state_root
@@ -188,13 +177,13 @@ impl GenesisStateApplier {
         delayed_receipts_indices: &mut DelayedReceiptIndices,
         shard_uid: ShardUId,
         validators: &[(AccountId, PublicKey, Balance)],
-        config: &StorageUsageConfig,
+        config: &RuntimeConfig,
         genesis: &Genesis,
         account_ids: HashSet<AccountId>,
     ) {
         let mut postponed_receipts: Vec<Receipt> = vec![];
-        let mut storage_computer = StorageComputer::new(config);
-        tracing::info!(
+        let mut storage_computer = StorageComputer::new(&config.fees.storage_usage_config);
+        tracing::debug!(
             target: "runtime",
             ?shard_uid,
             "processing records…"
@@ -243,7 +232,7 @@ impl GenesisStateApplier {
                 }
                 StateRecord::AccessKey { account_id, public_key, access_key } => {
                     storage.modify(|state_update| {
-                        set_access_key(
+                        set_access_key_by_handle(
                             state_update,
                             account_id.clone(),
                             public_key.clone(),
@@ -251,22 +240,16 @@ impl GenesisStateApplier {
                         );
                     })
                 }
-                StateRecord::GasKey { account_id, public_key, gas_key } => {
-                    storage.modify(|state_update| {
-                        set_gas_key(state_update, account_id.clone(), public_key.clone(), gas_key)
-                    })
-                }
-                StateRecord::GasKeyNonce { account_id, public_key, index, nonce } => {
-                    storage.modify(|state_update| {
-                        set_gas_key_nonce(
+                StateRecord::GasKeyNonce { account_id, public_key, index, nonce } => storage
+                    .modify(|state_update| {
+                        set_gas_key_nonce_by_handle(
                             state_update,
                             account_id.clone(),
                             public_key.clone(),
                             *index,
                             *nonce,
                         );
-                    });
-                }
+                    }),
                 StateRecord::PostponedReceipt(receipt) => {
                     // Delaying processing postponed receipts, until we process all data first
                     postponed_receipts.push(*receipt.clone());
@@ -283,12 +266,15 @@ impl GenesisStateApplier {
                     })
                 }
                 StateRecord::DelayedReceipt(receipt) => storage.modify(|state_update| {
-                    set_delayed_receipt(state_update, delayed_receipts_indices, &*receipt.receipt);
+                    let metadata = StateStoredReceiptMetadata::compute(&receipt.receipt, config)
+                        .expect("Genesis delayed receipt gas overflow");
+                    let receipt = StateStoredReceipt::new_borrowed(&receipt.receipt, metadata);
+                    set_delayed_receipt(state_update, delayed_receipts_indices, &receipt);
                 }),
             }
         });
 
-        tracing::info!(
+        tracing::debug!(
             target: "runtime",
             ?shard_uid,
             "processing account storage…"
@@ -304,7 +290,7 @@ impl GenesisStateApplier {
         }
 
         // Processing postponed receipts after we stored all received data
-        tracing::info!(
+        tracing::debug!(
             target: "runtime",
             ?shard_uid,
             "processing postponed receipts…"
@@ -322,9 +308,12 @@ impl GenesisStateApplier {
                         action_receipt.input_data_ids(),
                     );
                 }
-                VersionedReceiptEnum::PromiseYield(_) => {
+                VersionedReceiptEnum::PromiseYield(action_receipt) => {
+                    let &[data_id] = action_receipt.input_data_ids() else {
+                        panic!("a PromiseYield receipt in genesis must have one input data id");
+                    };
                     storage.modify(|state_update| {
-                        set_promise_yield_receipt(state_update, &receipt);
+                        set_promise_yield_receipt(state_update, &receipt, data_id);
                     });
                 }
                 VersionedReceiptEnum::GlobalContractDistribution(_)
@@ -343,7 +332,7 @@ impl GenesisStateApplier {
                 let mut account: Account = get_account(state_update, account_id)
                     .expect("Genesis storage error")
                     .expect("account must exist");
-                account.set_locked(*amount);
+                account.set_locked(*amount).expect("genesis validator account must be initialized");
                 set_account(state_update, account_id.clone(), &account);
             });
         }
@@ -365,7 +354,7 @@ impl GenesisStateApplier {
         tries: ShardTries,
         shard_uid: ShardUId,
         validators: &[(AccountId, PublicKey, Balance)],
-        config: &StorageUsageConfig,
+        config: &RuntimeConfig,
         genesis: &Genesis,
         shard_account_ids: HashSet<AccountId>,
     ) -> StateRoot {

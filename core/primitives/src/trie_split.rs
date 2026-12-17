@@ -1,14 +1,27 @@
+use crate::borsh_bounded;
 use crate::types::AccountId;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 
 /// The result of splitting a memtrie into two possibly even parts, according to `memory_usage`
 /// stored in the trie nodes.
 ///
 /// **NOTE: This is an artificial value calculated according to `TRIE_COST`. Hence, it does not
 /// represent actual memory allocation, but the split ratio should be roughly consistent with that.**
-#[derive(Debug, Clone, Eq, PartialEq, BorshSerialize, BorshDeserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TrieSplit {
     /// Account ID representing the split path
+    #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
     pub boundary_account: AccountId,
     /// Total `memory_usage` of the left part (excluding the split path)
     pub left_memory: u64,
@@ -31,7 +44,6 @@ impl TrieSplit {
         self.mem_diff() == u64::MAX
     }
 
-    /// Get the split path as bytes
     pub fn split_path_bytes(&self) -> &[u8] {
         self.boundary_account.as_bytes()
     }
@@ -39,5 +51,9 @@ impl TrieSplit {
     /// Get absolute difference between right and left memory
     pub fn mem_diff(&self) -> u64 {
         self.right_memory.abs_diff(self.left_memory)
+    }
+
+    pub fn total_memory(&self) -> u64 {
+        self.left_memory.saturating_add(self.right_memory)
     }
 }

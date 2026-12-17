@@ -1,3 +1,4 @@
+use crate::errors::ErrorKind;
 use crate::models::{AccountIdentifier, Currency, FungibleTokenEvent};
 use near_account_id::AccountId;
 use near_async::messaging::CanSendAsync;
@@ -5,7 +6,10 @@ use near_async::multithread::MultithreadRuntimeHandle;
 use near_client::ViewClientActor;
 use near_primitives::hash::CryptoHash;
 use near_primitives::types::Balance;
-use near_primitives::views::{ExecutionOutcomeWithIdView, SignedTransactionView};
+use near_primitives::views::{
+    AccessKeyPermissionView, ChunkTransactionView, ExecutionOutcomeWithIdView, ExecutionStatusView,
+    SignedTransactionView,
+};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::string::ToString;
@@ -21,9 +25,14 @@ pub(crate) struct ExecutionToReceipts {
     /// receipts map is needed to determine the init account of the receipt
     /// and to determine if a receipt is a refund.
     receipts: HashMap<CryptoHash, AccountId>,
+    /// A mapping from the unique ids of external calls to their contracts.
+    external_calls: HashMap<CryptoHash, AccountId>,
     /// A vector of FungibleTokenEvents derived from logs in the ExecutionOutcomeWithIdView vector.
     events: Vec<FungibleTokenEvent>,
+    /// A mapping from execution ID (transaction or receipt hash) to execution outcome status.
+    statuses: HashMap<CryptoHash, crate::models::ExecutionStatus>,
 }
+
 impl ExecutionToReceipts {
     /// Fetches execution outcomes for given block and constructs a mapping from
     /// transaction or receipt causing the execution to list of created
@@ -41,15 +50,32 @@ impl ExecutionToReceipts {
             .map_err(|e| crate::errors::ErrorKind::InternalError(e.to_string()))?;
         let mut transactions = HashMap::new();
         let mut receipts = HashMap::new();
+        let mut external_calls = HashMap::new();
         for (shard_id, contained) in block.header.chunk_mask.iter().enumerate() {
             if *contained {
                 let chunk = view_client_addr
-                    .send_async(near_client::GetChunk::ChunkHash(
-                        near_primitives::sharding::ChunkHash(block.chunks[shard_id].chunk_hash),
+                    .send_async(near_client::GetChunk::BlockHash(
+                        block_hash,
+                        block.chunks[shard_id].shard_id,
                     ))
                     .await?
                     .map_err(|e| crate::errors::ErrorKind::InternalInvariantError(e.to_string()))?;
-                transactions.extend(chunk.transactions.into_iter().map(|t| (t.hash, t)));
+                for transaction in chunk.transactions {
+                    match transaction {
+                        ChunkTransactionView::Signed(t) => {
+                            transactions.insert(t.hash, t);
+                        }
+                        ChunkTransactionView::Unsigned(call) => {
+                            // A chunk fetched by its block carries every unique id.
+                            let transaction_id = call.transaction_id.ok_or_else(|| {
+                                ErrorKind::InternalInvariantError(
+                                    "external call without a unique id".to_string(),
+                                )
+                            })?;
+                            external_calls.insert(transaction_id, call.contract_id);
+                        }
+                    }
+                }
                 receipts
                     .extend(chunk.receipts.into_iter().map(|t| (t.receipt_id, t.predecessor_id)));
             }
@@ -78,7 +104,28 @@ impl ExecutionToReceipts {
             &block.header,
             currencies,
         )?;
-        Ok(Self { map: map_hash_to_receipts, transactions, receipts, events })
+        let statuses = execution_outcomes
+            .into_iter()
+            .map(|exec| {
+                let status = match exec.outcome.status {
+                    ExecutionStatusView::Unknown => crate::models::ExecutionStatus::Unknown,
+                    ExecutionStatusView::Failure(_) => crate::models::ExecutionStatus::Failure,
+                    ExecutionStatusView::SuccessValue(_)
+                    | ExecutionStatusView::SuccessReceiptId(_) => {
+                        crate::models::ExecutionStatus::Success
+                    }
+                };
+                (exec.id, status)
+            })
+            .collect();
+        Ok(Self {
+            map: map_hash_to_receipts,
+            transactions,
+            receipts,
+            external_calls,
+            events,
+            statuses,
+        })
     }
 
     /// Creates an empty mapping.  This is useful for tests.
@@ -87,8 +134,62 @@ impl ExecutionToReceipts {
             map: Default::default(),
             transactions: Default::default(),
             receipts: Default::default(),
+            external_calls: Default::default(),
             events: Default::default(),
+            statuses: Default::default(),
         }
+    }
+
+    /// Creates a mapping with the given receipts and transactions. Useful for tests.
+    pub(crate) fn with_data(
+        receipts: HashMap<CryptoHash, AccountId>,
+        transactions: HashMap<CryptoHash, SignedTransactionView>,
+    ) -> Self {
+        Self { receipts, transactions, ..Self::empty() }
+    }
+
+    /// Adds external calls to an existing mapping. Useful for tests.
+    pub(crate) fn with_external_calls(
+        mut self,
+        external_calls: HashMap<CryptoHash, AccountId>,
+    ) -> Self {
+        self.external_calls = external_calls;
+        self
+    }
+
+    /// Adds execution statuses to an existing mapping. Useful for tests.
+    pub(crate) fn with_statuses(
+        mut self,
+        statuses: HashMap<CryptoHash, crate::models::ExecutionStatus>,
+    ) -> Self {
+        self.statuses = statuses;
+        self
+    }
+
+    /// Returns the execution outcome status for a given state change cause.
+    fn get_execution_status(
+        &self,
+        cause: &near_primitives::views::StateChangeCauseView,
+    ) -> Option<crate::models::ExecutionStatus> {
+        use near_primitives::views::StateChangeCauseView;
+        let exec_id = match cause {
+            StateChangeCauseView::TransactionProcessing { tx_hash: id }
+            | StateChangeCauseView::ExternalCallProcessing { transaction_id: id } => Some(*id),
+            StateChangeCauseView::ActionReceiptProcessingStarted { receipt_hash }
+            | StateChangeCauseView::ReceiptProcessing { receipt_hash }
+            | StateChangeCauseView::PostponedReceipt { receipt_hash }
+            | StateChangeCauseView::ActionReceiptGasReward { receipt_hash } => Some(*receipt_hash),
+            _ => None,
+        };
+        exec_id.and_then(|id| self.get_execution_status_by_hash(&id))
+    }
+
+    /// Returns the execution outcome status for a given execution hash.
+    fn get_execution_status_by_hash(
+        &self,
+        hash: &CryptoHash,
+    ) -> Option<crate::models::ExecutionStatus> {
+        self.statuses.get(hash).copied()
     }
 
     /// Returns list of related transactions for given NEAR transaction or
@@ -126,8 +227,9 @@ fn convert_cause_to_transaction_id(
     use near_primitives::views::StateChangeCauseView;
 
     match cause {
-        StateChangeCauseView::TransactionProcessing { tx_hash } => {
-            Ok((TransactionIdentifier::transaction(tx_hash), Some(*tx_hash)))
+        StateChangeCauseView::TransactionProcessing { tx_hash: id }
+        | StateChangeCauseView::ExternalCallProcessing { transaction_id: id } => {
+            Ok((TransactionIdentifier::transaction(id), Some(*id)))
         }
         StateChangeCauseView::ActionReceiptProcessingStarted { receipt_hash }
         | StateChangeCauseView::ActionReceiptGasReward { receipt_hash }
@@ -157,6 +259,12 @@ fn convert_cause_to_transaction_id(
                 "State Change 'BandwidthSchedulerStateUpdate' should never be observed".to_string(),
             ))
         }
+        StateChangeCauseView::ContractCompilationStatusUpdate => {
+            Err(ErrorKind::InternalInvariantError(
+                "State Change 'ContractCompilationStatusUpdate' should never be observed"
+                    .to_string(),
+            ))
+        }
     }
 }
 
@@ -165,10 +273,14 @@ async fn get_predecessor_id_from_receipt_or_transaction(
     cause: &near_primitives::views::StateChangeCauseView,
     transactions_in_block: &HashMap<CryptoHash, SignedTransactionView>,
     receipts_in_block: &HashMap<CryptoHash, AccountId>,
+    external_calls_in_block: &HashMap<CryptoHash, AccountId>,
 ) -> Option<AccountIdentifier> {
     let predecessor_id = match cause {
         near_primitives::views::StateChangeCauseView::TransactionProcessing { tx_hash } => {
             transactions_in_block.get(tx_hash)?.signer_id.clone()
+        }
+        near_primitives::views::StateChangeCauseView::ExternalCallProcessing { transaction_id } => {
+            external_calls_in_block.get(transaction_id)?.clone()
         }
         near_primitives::views::StateChangeCauseView::ReceiptProcessing { receipt_hash } => {
             match receipts_in_block.get(receipt_hash) {
@@ -231,6 +343,7 @@ impl<'a> RosettaTransactions<'a> {
         cause: &near_primitives::views::StateChangeCauseView,
     ) -> crate::errors::Result<&mut crate::models::Transaction> {
         let (id, exec_hash) = convert_cause_to_transaction_id(self.block_hash, cause)?;
+        let execution_status = self.exec_to_rx.get_execution_status(cause);
         let tx = self.map.entry(id.hash).or_insert_with_key(|hash| {
             let related_transactions = exec_hash
                 .map(|exec_hash| self.exec_to_rx.get_related(exec_hash))
@@ -241,6 +354,7 @@ impl<'a> RosettaTransactions<'a> {
                 related_transactions,
                 metadata: crate::models::TransactionMetadata {
                     type_: crate::models::TransactionType::Transaction,
+                    execution_status,
                 },
             }
         });
@@ -254,9 +368,11 @@ impl<'a> RosettaTransactions<'a> {
     fn generate_transaction_for_fungible_token(
         &mut self,
         fungible_token_event: &FungibleTokenEvent,
-    ) -> crate::errors::Result<&mut crate::models::Transaction> {
+    ) -> &mut crate::models::Transaction {
         let transaction_identifier = fungible_token_event.receipt_id;
         let related_transactions = self.exec_to_rx.get_related(transaction_identifier);
+        let execution_status =
+            self.exec_to_rx.get_execution_status_by_hash(&transaction_identifier);
         let tx = self
             .map
             .entry(crate::models::TransactionIdentifier::receipt(&transaction_identifier).hash)
@@ -268,9 +384,10 @@ impl<'a> RosettaTransactions<'a> {
                 related_transactions,
                 metadata: crate::models::TransactionMetadata {
                     type_: crate::models::TransactionType::Transaction,
+                    execution_status,
                 },
             });
-        Ok(tx)
+        tx
     }
 }
 
@@ -285,29 +402,41 @@ pub(crate) async fn convert_block_changes_to_transactions(
         near_primitives::views::AccountView,
     >,
     exec_to_rx: ExecutionToReceipts,
+    previous_gas_keys: crate::gas_key_utils::GasKeyInfo,
+    access_key_changes: near_primitives::views::StateChangesView,
 ) -> crate::errors::Result<RosettaTransactionsMap> {
     let mut transactions = RosettaTransactions::new(exec_to_rx, block_hash);
     for account_change in accounts_changes {
         let transactions_in_block = &transactions.exec_to_rx.transactions;
         let receipts_in_block = &transactions.exec_to_rx.receipts;
+        let external_calls_in_block = &transactions.exec_to_rx.external_calls;
         match account_change.value {
             near_primitives::views::StateChangeValueView::AccountUpdate { account_id, account } => {
-                // Calculate the total amount of deposit from transfer actions.
-                // This is needed to separate transfers into a separate operation
-                // to pass the rosetta cli check
+                let is_transaction_processing = matches!(
+                    &account_change.cause,
+                    near_primitives::views::StateChangeCauseView::TransactionProcessing { .. }
+                );
+                let is_gas_reward = matches!(
+                    &account_change.cause,
+                    near_primitives::views::StateChangeCauseView::ActionReceiptGasReward { .. }
+                );
+                // Calculate the total amount of deposit across the transaction's actions,
+                // including the inner actions of a delegate-style action, so that the
+                // deposit can be split into its own operation and the remaining balance
+                // change can be marked as gas prepayment. The per-action sum is driven by
+                // `ActionView::get_deposit_balance`, which mirrors the runtime's
+                // `total_deposit` so a new action type with a deposit cannot be missed.
                 let deposit = match &account_change.cause {
                     near_primitives::views::StateChangeCauseView::TransactionProcessing {
                         tx_hash,
                     } => transactions_in_block.get(tx_hash).and_then(|t| {
-                        let total_sum =
-                            t.actions.iter().fold(Balance::ZERO, |sum, action| match action {
-                                near_primitives::views::ActionView::Transfer { deposit } => {
-                                    sum.checked_add(*deposit).unwrap()
-                                }
-                                _ => sum,
-                            });
+                        let total_sum = t.actions.iter().fold(Balance::ZERO, |sum, action| {
+                            sum.checked_add(action.get_deposit_balance()).unwrap()
+                        });
                         if total_sum.is_zero() { None } else { Some(total_sum) }
                     }),
+                    // An external call's change is its contract's own run, so like a receipt's run
+                    // it is one transfer: the receipts holding its deposits may not be stored yet.
                     _ => None,
                 };
                 let predecessor_id = get_predecessor_id_from_receipt_or_transaction(
@@ -315,6 +444,7 @@ pub(crate) async fn convert_block_changes_to_transactions(
                     &account_change.cause,
                     transactions_in_block,
                     receipts_in_block,
+                    external_calls_in_block,
                 )
                 .await;
                 let previous_account_state = accounts_previous_state.get(&account_id);
@@ -326,6 +456,8 @@ pub(crate) async fn convert_block_changes_to_transactions(
                     &account,
                     deposit,
                     &predecessor_id,
+                    is_transaction_processing,
+                    is_gas_reward,
                 );
                 accounts_previous_state.insert(account_id, account);
             }
@@ -346,11 +478,20 @@ pub(crate) async fn convert_block_changes_to_transactions(
             }
         }
     }
+
+    convert_gas_key_changes_to_operations(
+        view_client_addr,
+        previous_gas_keys,
+        &mut transactions,
+        access_key_changes,
+    )
+    .await?;
+
     for fungible_token_event in transactions.exec_to_rx.events.clone() {
         convert_fungible_token_balance_change_to_operations(
             &fungible_token_event,
             &mut transactions
-                .generate_transaction_for_fungible_token(&fungible_token_event)?
+                .generate_transaction_for_fungible_token(&fungible_token_event)
                 .operations,
         )
     }
@@ -365,6 +506,8 @@ fn convert_account_update_to_operations(
     account: &near_primitives::views::AccountView,
     deposit: Option<Balance>,
     predecessor_id: &Option<crate::models::AccountIdentifier>,
+    is_transaction_processing: bool,
+    is_gas_reward: bool,
 ) {
     let previous_account_balances = previous_account_state
         .map(|account| crate::utils::RosettaAccountBalances::from_account(account, runtime_config))
@@ -443,7 +586,15 @@ fn convert_account_update_to_operations(
                     predecessor_id.clone(),
                 )
                 .map(|metadata| {
-                    if let Some("system") = predecessor_id
+                    if is_transaction_processing {
+                        metadata.with_transfer_fee_type(
+                            crate::models::OperationMetadataTransferFeeType::GasPrepayment,
+                        )
+                    } else if is_gas_reward {
+                        metadata.with_transfer_fee_type(
+                            crate::models::OperationMetadataTransferFeeType::GasReward,
+                        )
+                    } else if let Some("system") = predecessor_id
                         .as_ref()
                         .map(|predecessor_id| predecessor_id.address.as_str())
                     {
@@ -508,7 +659,7 @@ fn convert_account_delete_to_operations(
     previous_account_state: Option<near_primitives::views::AccountView>,
 ) {
     let previous_account_balances = if let Some(previous_account_state) = previous_account_state {
-        crate::utils::RosettaAccountBalances::from_account(previous_account_state, runtime_config)
+        crate::utils::RosettaAccountBalances::from_account(&previous_account_state, runtime_config)
     } else {
         return;
     };
@@ -576,6 +727,140 @@ fn convert_account_delete_to_operations(
             metadata: None,
         });
     }
+}
+
+/// Process access key changes for gas key balance tracking.
+/// Each change is attributed to its specific cause (receipt/transaction).
+async fn convert_gas_key_changes_to_operations(
+    view_client_addr: &MultithreadRuntimeHandle<ViewClientActor>,
+    previous_gas_keys: crate::gas_key_utils::GasKeyInfo,
+    transactions: &mut RosettaTransactions<'_>,
+    access_key_changes: near_primitives::views::StateChangesView,
+) -> crate::errors::Result<()> {
+    let mut gas_key_running_state = previous_gas_keys.into_inner();
+    for change in access_key_changes {
+        match change.value {
+            near_primitives::views::StateChangeValueView::AccessKeyUpdate {
+                account_id,
+                public_key,
+                access_key,
+            } => {
+                let (AccessKeyPermissionView::GasKeyFunctionCall { balance, .. }
+                | AccessKeyPermissionView::GasKeyFullAccess { balance, .. }) =
+                    &access_key.permission
+                else {
+                    // Not a gas key. If it was previously tracked as one, burn its balance.
+                    if let Some(account_keys) = gas_key_running_state.get_mut(&account_id) {
+                        if let Some(prev_balance) = account_keys.remove(&public_key) {
+                            push_gas_key_burn(
+                                &mut transactions.get_for_cause(&change.cause)?.operations,
+                                &account_id,
+                                prev_balance,
+                            );
+                        }
+                    }
+                    continue;
+                };
+                let account_keys = gas_key_running_state.entry(account_id.clone()).or_default();
+                let prev_balance = account_keys.get(&public_key).copied().unwrap_or(Balance::ZERO);
+                let diff = crate::utils::SignedDiff::cmp(
+                    prev_balance.as_yoctonear(),
+                    balance.as_yoctonear(),
+                );
+                account_keys.insert(public_key, *balance);
+                if diff.absolute_difference() == 0 {
+                    continue;
+                }
+                let transactions_in_block = &transactions.exec_to_rx.transactions;
+                let receipts_in_block = &transactions.exec_to_rx.receipts;
+                let external_calls_in_block = &transactions.exec_to_rx.external_calls;
+                let predecessor_id = get_predecessor_id_from_receipt_or_transaction(
+                    view_client_addr,
+                    &change.cause,
+                    transactions_in_block,
+                    receipts_in_block,
+                    external_calls_in_block,
+                )
+                .await;
+                let metadata = crate::models::OperationMetadata::from_predecessor(
+                    predecessor_id.clone(),
+                )
+                .map(|m| {
+                    // An external call's charge falls on the contract's balance, never on a gas key.
+                    if matches!(
+                        change.cause,
+                        near_primitives::views::StateChangeCauseView::TransactionProcessing { .. }
+                    ) {
+                        m.with_transfer_fee_type(
+                            crate::models::OperationMetadataTransferFeeType::GasPrepayment,
+                        )
+                    } else if let Some("system") =
+                        predecessor_id.as_ref().map(|p| p.address.as_str())
+                    {
+                        m.with_transfer_fee_type(
+                            crate::models::OperationMetadataTransferFeeType::GasRefund,
+                        )
+                    } else {
+                        m
+                    }
+                });
+                let ops = &mut transactions.get_for_cause(&change.cause)?.operations;
+                ops.push(crate::models::Operation {
+                    operation_identifier: crate::models::OperationIdentifier::new(ops),
+                    related_operations: None,
+                    account: AccountIdentifier {
+                        address: account_id.into(),
+                        sub_account: Some(crate::models::SubAccount::GasKey.into()),
+                        metadata: None,
+                    },
+                    amount: Some(crate::models::Amount::from_yoctonear_diff(diff)),
+                    type_: crate::models::OperationType::Transfer,
+                    status: Some(crate::models::OperationStatusKind::Success),
+                    metadata,
+                });
+            }
+            near_primitives::views::StateChangeValueView::AccessKeyDeletion {
+                account_id,
+                public_key,
+            } => {
+                if let Some(account_keys) = gas_key_running_state.get_mut(&account_id) {
+                    if let Some(prev_balance) = account_keys.remove(&public_key) {
+                        push_gas_key_burn(
+                            &mut transactions.get_for_cause(&change.cause)?.operations,
+                            &account_id,
+                            prev_balance,
+                        );
+                    }
+                }
+            }
+            // Other changes (e.g. non-gas-key updates, nonce updates) are irrelevant for balance tracking.
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn push_gas_key_burn(
+    operations: &mut Vec<crate::models::Operation>,
+    account_id: &near_primitives::types::AccountId,
+    prev_balance: Balance,
+) {
+    if prev_balance == Balance::ZERO {
+        return;
+    }
+    operations.push(crate::models::Operation {
+        operation_identifier: crate::models::OperationIdentifier::new(operations),
+        related_operations: None,
+        account: AccountIdentifier {
+            address: account_id.clone().into(),
+            sub_account: Some(crate::models::SubAccount::GasKey.into()),
+            metadata: None,
+        },
+        amount: Some(-crate::models::Amount::from_balance(prev_balance)),
+        type_: crate::models::OperationType::GasKeyBalanceBurnt,
+        status: Some(crate::models::OperationStatusKind::Success),
+        metadata: None,
+    });
 }
 
 fn convert_fungible_token_balance_change_to_operations(

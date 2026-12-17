@@ -1,9 +1,10 @@
 use crate::bandwidth_scheduler::BandwidthRequests;
+use crate::borsh_bounded;
 use crate::congestion_info::CongestionInfo;
 use crate::trie_split::TrieSplit;
 use crate::types::StateRoot;
 use crate::types::validator_stake::{ValidatorStake, ValidatorStakeIter, ValidatorStakeV1};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_primitives_core::hash::CryptoHash;
 use near_primitives_core::types::{Balance, BlockHeight, Gas, ShardId};
 use near_schema_checker_lib::ProtocolSchema;
@@ -12,7 +13,16 @@ use near_schema_checker_lib::ProtocolSchema;
 // panicking.
 const DEFAULT_CRYPTO_HASH: &CryptoHash = &CryptoHash::new();
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum ShardChunkHeaderInner {
@@ -84,7 +94,7 @@ impl ShardChunkHeaderInner {
     }
 
     #[inline]
-    pub fn prev_validator_proposals(&self) -> ValidatorStakeIter {
+    pub fn prev_validator_proposals(&self) -> ValidatorStakeIter<'_> {
         match self {
             Self::V1(inner) => ValidatorStakeIter::v1(&inner.prev_validator_proposals),
             Self::V2(inner) => ValidatorStakeIter::new(&inner.prev_validator_proposals),
@@ -254,20 +264,41 @@ impl ShardChunkHeaderInner {
         }
     }
 
+    /// Returns whether this header version has the `proposed_split` field, regardless of whether
+    /// it's `Some` or `None`. Used when creating `ChunkHeaderView` to distinguish "field absent"
+    /// from "field present but None".
+    #[inline]
+    pub fn has_proposed_split_field(&self) -> bool {
+        match self {
+            Self::V1(_) | Self::V2(_) | Self::V3(_) | Self::V4(_) => false,
+            Self::V5(_) => true,
+            Self::V6(_) => false,
+        }
+    }
+
     #[inline]
     pub fn proposed_split(&self) -> Option<&TrieSplit> {
         match self {
             Self::V1(_) | Self::V2(_) | Self::V3(_) | Self::V4(_) => None,
             Self::V5(inner) => inner.proposed_split.as_ref(),
             Self::V6(_) => {
-                debug_assert!(false, "calling proposed_split on spice header");
+                // TODO(spice): pass shard split to produce_block in another way
                 None
             }
         }
     }
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
 pub struct ShardChunkHeaderInnerV1 {
     /// Previous block hash.
     pub prev_block_hash: CryptoHash,
@@ -284,6 +315,7 @@ pub struct ShardChunkHeaderInnerV1 {
     /// Gas limit voted by validators.
     pub gas_limit: Gas,
     /// Total balance burnt in the previous chunk.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub prev_balance_burnt: Balance,
     /// Previous chunk's outgoing receipts merkle root.
     pub prev_outgoing_receipts_root: CryptoHash,
@@ -294,7 +326,16 @@ pub struct ShardChunkHeaderInnerV1 {
 }
 
 // V1 -> V2: Use versioned ValidatorStake structure in proposals
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
 pub struct ShardChunkHeaderInnerV2 {
     /// Previous block hash.
     pub prev_block_hash: CryptoHash,
@@ -311,6 +352,7 @@ pub struct ShardChunkHeaderInnerV2 {
     /// Gas limit voted by validators.
     pub gas_limit: Gas,
     /// Total balance burnt in the previous chunk.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub prev_balance_burnt: Balance,
     /// Previous chunk's outgoing receipts merkle root.
     pub prev_outgoing_receipts_root: CryptoHash,
@@ -321,7 +363,16 @@ pub struct ShardChunkHeaderInnerV2 {
 }
 
 // V2 -> V3: Add congestion info.
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
 pub struct ShardChunkHeaderInnerV3 {
     /// Previous block hash.
     pub prev_block_hash: CryptoHash,
@@ -338,6 +389,7 @@ pub struct ShardChunkHeaderInnerV3 {
     /// Gas limit voted by validators.
     pub gas_limit: Gas,
     /// Total balance burnt in the previous chunk.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub prev_balance_burnt: Balance,
     /// Previous chunk's outgoing receipts merkle root.
     pub prev_outgoing_receipts_root: CryptoHash,
@@ -350,7 +402,16 @@ pub struct ShardChunkHeaderInnerV3 {
 }
 
 // V3 -> V4: Add bandwidth requests.
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
 pub struct ShardChunkHeaderInnerV4 {
     /// Previous block hash.
     pub prev_block_hash: CryptoHash,
@@ -367,6 +428,7 @@ pub struct ShardChunkHeaderInnerV4 {
     /// Gas limit voted by validators.
     pub gas_limit: Gas,
     /// Total balance burnt in the previous chunk.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub prev_balance_burnt: Balance,
     /// Previous chunk's outgoing receipts merkle root.
     pub prev_outgoing_receipts_root: CryptoHash,
@@ -381,7 +443,16 @@ pub struct ShardChunkHeaderInnerV4 {
 }
 
 // V4 -> V5: Add proposed split.
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
 pub struct ShardChunkHeaderInnerV5 {
     /// Previous block hash.
     pub prev_block_hash: CryptoHash,
@@ -398,6 +469,7 @@ pub struct ShardChunkHeaderInnerV5 {
     /// Gas limit voted by validators.
     pub gas_limit: Gas,
     /// Total balance burnt in the previous chunk.
+    #[borsh(deserialize_with_bounded = "borsh_bounded::balance")]
     pub prev_balance_burnt: Balance,
     /// Previous chunk's outgoing receipts merkle root.
     pub prev_outgoing_receipts_root: CryptoHash,
@@ -416,7 +488,16 @@ pub struct ShardChunkHeaderInnerV5 {
 
 // V5 -> V6: a version for spice of a chunk header including only transactions (no previous
 // execution results).
-#[derive(BorshSerialize, BorshDeserialize, Clone, PartialEq, Eq, Debug, ProtocolSchema)]
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    ProtocolSchema,
+)]
 pub struct ShardChunkHeaderInnerV6SpiceTxOnly {
     /// Previous block hash.
     pub prev_block_hash: CryptoHash,

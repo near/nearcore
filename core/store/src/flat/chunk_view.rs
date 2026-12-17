@@ -1,10 +1,9 @@
+use super::FlatStorage;
+use super::types::FlatStateIterator;
 use crate::adapter::flat_store::FlatStoreAdapter;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::state::FlatStateValue;
-
-use super::FlatStorage;
-use super::types::FlatStateIterator;
 
 /// Struct for getting value references from the flat storage, corresponding
 /// to some block defined in `blocks_to_head`.
@@ -49,7 +48,7 @@ impl FlatStorageChunkView {
 
     // TODO: this should be changed to check the values that haven't yet been applied, like in get_value() and contains_key(),
     // because otherwise we're iterating over old state that might have been updated by `self.block_hash`
-    pub fn iter_range(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> FlatStateIterator {
+    pub fn iter_range(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> FlatStateIterator<'_> {
         self.store.iter_range(self.flat_storage.shard_uid(), from, to)
     }
 

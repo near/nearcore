@@ -8,7 +8,8 @@ use near_chain::stateless_validation::processing_tracker::{
 use near_chain::{Block, Provenance};
 use near_chain_configs::Genesis;
 use near_chain_configs::default_orphan_state_witness_max_size;
-use near_client::{BlockNotificationMessage, ChunkValidationActor, HandleOrphanWitnessOutcome};
+use near_client::{ChunkValidationActor, HandleOrphanWitnessOutcome};
+use near_client_primitives::types::BlockNotificationMessage;
 use near_o11y::testonly::init_integration_logger;
 use near_primitives::sharding::ShardChunkHeaderV3;
 use near_primitives::sharding::{
@@ -27,14 +28,12 @@ trait ChunkStateWitnessExt {
 impl ChunkStateWitnessExt for ChunkStateWitness {
     fn mut_source_receipt_proofs(&mut self) -> &mut HashMap<ChunkHash, ReceiptProof> {
         match self {
-            ChunkStateWitness::V1 => unreachable!("ChunkStateWitness V1 is deprecated"),
             ChunkStateWitness::V2(witness) => &mut witness.source_receipt_proofs,
         }
     }
 
     fn mut_chunk_header(&mut self) -> &mut ShardChunkHeader {
         match self {
-            ChunkStateWitness::V1 => unreachable!("ChunkStateWitness V1 is deprecated"),
             ChunkStateWitness::V2(witness) => &mut witness.chunk_header,
         }
     }
@@ -235,9 +234,8 @@ fn setup_orphan_witness_test() -> OrphanWitnessTestEnv {
 }
 
 /// Test that a valid orphan witness is correctly processed once the required block arrives.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_orphan_witness_valid() {
     init_integration_logger();
 
@@ -277,9 +275,8 @@ fn test_orphan_witness_valid() {
         .unwrap();
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_orphan_witness_too_large() {
     init_integration_logger();
 
@@ -294,9 +291,8 @@ fn test_orphan_witness_too_large() {
 }
 
 /// Witnesses which are too far from the chain head should not be saved to the orphan pool
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_orphan_witness_far_from_head() {
     init_integration_logger();
 
@@ -326,9 +322,8 @@ fn test_orphan_witness_far_from_head() {
 // Test that orphan witnesses are only partially validated - an orphan witness with invalid
 // `source_receipt_proofs` will be accepted and saved into the pool, as there's no way to validate
 // this field without the previous block.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_orphan_witness_not_fully_validated() {
     init_integration_logger();
 

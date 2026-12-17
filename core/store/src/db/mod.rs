@@ -1,23 +1,27 @@
 use crate::{DBCol, deserialized_column};
 use near_fmt::{AbbrBytes, StorageKey};
+use near_primitives::types::ShardId;
 use std::collections::HashSet;
-use std::io;
 use std::sync::Arc;
 
+mod cold_column_checked;
 mod colddb;
 mod database_tests;
 pub mod metadata;
 mod mixeddb;
 mod recoverydb;
 pub mod refcount;
+#[cfg(feature = "rocksdb")]
 pub mod rocksdb;
 mod slice;
 mod splitdb;
 mod testdb;
 
+pub use self::cold_column_checked::ColumnCheckedColdDB;
 pub use self::colddb::ColdDB;
 pub use self::mixeddb::{MixedDB, ReadOrder};
 pub use self::recoverydb::RecoveryDB;
+#[cfg(feature = "rocksdb")]
 pub use self::rocksdb::RocksDB;
 pub use self::slice::DBSlice;
 pub use self::splitdb::SplitDB;
@@ -40,8 +44,36 @@ pub const GENESIS_CONGESTION_INFO_KEY: &[u8] = b"GENESIS_CONGESTION_INFO_KEY";
 pub const COLD_HEAD_KEY: &[u8; 9] = b"COLD_HEAD";
 pub const STATE_SYNC_DUMP_KEY: &[u8; 15] = b"STATE_SYNC_DUMP";
 pub const STATE_SNAPSHOT_KEY: &[u8; 18] = b"STATE_SNAPSHOT_KEY";
+/// The shards included in the state snapshot named by `STATE_SNAPSHOT_KEY`.
+pub const STATE_SNAPSHOT_SHARDS_KEY: &[u8] = b"STATE_SNAPSHOT_SHARDS";
 pub const GC_STOP_HEIGHT_KEY: &[u8; 14] = b"GC_STOP_HEIGHT";
-pub const CLOUD_HEAD_KEY: &[u8] = b"CLOUD_HEAD";
+pub const CLOUD_WRITER_BLOCK_HEAD_KEY: &[u8] = b"CLOUD_WRITER_BLOCK_HEAD";
+pub const CLOUD_WRITER_SHARD_HEAD_PREFIX: &[u8] = b"CLOUD_WRITER_SHARD_HEAD:";
+/// Highest height every component this writer archives has reached in the
+/// bucket, whoever put it there. Drives the next batch range to upload.
+pub const CLOUD_WRITER_MIN_HEAD_KEY: &[u8] = b"CLOUD_WRITER_MIN_HEAD";
+/// Hash of the last block of the latest epoch this writer archived its assigned
+/// components for. GC stops at the start of that epoch.
+pub const CLOUD_WRITER_PREV_EPOCH_END_KEY: &[u8] = b"CLOUD_WRITER_PREV_EPOCH_END";
+/// Highest height a cloud-archive reader has written every component through. Present
+/// only in a reader's store, which a running node refuses; only the cloud-archive
+/// tool may use one.
+// TODO(cloud_archival): consider supporting a normal node on a store that was a recent
+// reader's. It is missing at least the epoch info for the epoch after the head; what else
+// it needs is unknown.
+pub const CLOUD_READER_HEAD_KEY: &[u8] = b"CLOUD_READER_HEAD";
+
+pub fn cloud_writer_shard_head_key(shard_id: ShardId) -> Vec<u8> {
+    let mut key = CLOUD_WRITER_SHARD_HEAD_PREFIX.to_vec();
+    key.extend(shard_id.to_le_bytes());
+    key
+}
+
+/// The shard a `cloud_writer_shard_head_key` names, or `None` when the key is not one.
+pub fn cloud_writer_shard_head_key_shard_id(key: &[u8]) -> Option<ShardId> {
+    let suffix: [u8; 8] = key.strip_prefix(CLOUD_WRITER_SHARD_HEAD_PREFIX)?.try_into().ok()?;
+    Some(ShardId::from_le_bytes(suffix))
+}
 
 // `DBCol::Misc` keys
 pub const TRIE_STATE_RESHARDING_STATUS_KEY: &[u8] = b"TRIE_STATE_RESHARDING_STATUS";
@@ -174,7 +206,7 @@ impl DBTransaction {
     }
 }
 
-pub type DBIteratorItem = io::Result<(Box<[u8]>, Box<[u8]>)>;
+pub type DBIteratorItem = (Box<[u8]>, Box<[u8]>);
 pub type DBIterator<'a> = Box<dyn Iterator<Item = DBIteratorItem> + 'a>;
 
 pub trait Database: Sync + Send {
@@ -187,14 +219,14 @@ pub trait Database: Sync + Send {
     ///
     /// You most likely will want to use [`Self::get_with_rc_stripped`] to
     /// properly handle reference-counted columns.
-    fn get_raw_bytes(&self, col: DBCol, key: &[u8]) -> io::Result<Option<DBSlice<'_>>>;
+    fn get_raw_bytes(&self, col: DBCol, key: &[u8]) -> Option<DBSlice<'_>>;
 
     /// Returns value for given `key` forcing a reference count decoding.
     ///
     /// **Panics** if the column is not reference counted.
-    fn get_with_rc_stripped(&self, col: DBCol, key: &[u8]) -> io::Result<Option<DBSlice<'_>>> {
+    fn get_with_rc_stripped(&self, col: DBCol, key: &[u8]) -> Option<DBSlice<'_>> {
         assert!(col.is_rc());
-        Ok(self.get_raw_bytes(col, key)?.and_then(DBSlice::strip_refcount))
+        self.get_raw_bytes(col, key).and_then(DBSlice::strip_refcount)
     }
 
     /// Iterate over all items in given column in lexicographical order sorted
@@ -240,18 +272,18 @@ pub trait Database: Sync + Send {
     fn iter_raw_bytes<'a>(&'a self, col: DBCol) -> DBIterator<'a>;
 
     /// Atomically apply all operations in given batch at once.
-    fn write(&self, batch: DBTransaction) -> io::Result<()>;
+    fn write(&self, batch: DBTransaction);
 
     /// Flush all in-memory data to disk.
     ///
     /// This is a no-op for in-memory databases.
-    fn flush(&self) -> io::Result<()>;
+    fn flush(&self);
 
     /// Compact database representation.
     ///
     /// If the database supports it a form of compaction, calling this function
     /// is blocking until compaction finishes. Otherwise, this is a no-op.
-    fn compact(&self) -> io::Result<()>;
+    fn compact(&self);
 
     /// Returns statistics about the database if available.
     fn get_store_statistics(&self) -> Option<StoreStatistics>;

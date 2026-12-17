@@ -1,23 +1,28 @@
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::Arc;
-
 use crate::commands::apply_range;
+use anyhow::Context;
 use near_chain::runtime::NightshadeRuntime;
-use near_chain::stateless_validation::processing_tracker::ProcessingDoneTracker;
+use near_chain::stateless_validation::chunk_validation::{
+    MainStateTransitionCache, pre_validate_chunk_state_witness, validate_chunk_state_witness,
+};
 use near_chain::stateless_validation::state_witness::CreateWitnessResult;
 use near_chain::{Chain, ChainGenesis, ChainStore, ChainStoreAccess, DoomslugThresholdMode};
 use near_epoch_manager::EpochManager;
 use near_epoch_manager::shard_assignment::shard_id_to_index;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_primitives::stateless_validation::ChunkProductionKey;
-use near_primitives::stateless_validation::state_witness::ChunkStateWitness;
+use near_primitives::stateless_validation::state_witness::{
+    ChunkStateWitness, EncodedChunkStateWitness,
+};
 use near_primitives::types::{BlockHeight, EpochId, ShardId};
+use near_primitives::utils::compression::CompressedData;
 use near_store::Store;
 use near_time::Clock;
 use nearcore::NearConfig;
 use nearcore::NightshadeRuntimeExt;
 use reed_solomon_erasure::galois_8::ReedSolomon;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
 pub enum DumpWitnessesSource {
     /// Dumps latest saved witnesses.
@@ -81,6 +86,39 @@ fn setup_chain(home_dir: &Path, near_config: NearConfig, store: Store) -> Chain 
     .unwrap()
 }
 
+fn validate_witness(chain: &Chain, witness: ChunkStateWitness) -> anyhow::Result<()> {
+    // Round-trip the witness through its compressed on-wire form so that
+    // oversized witnesses (above `MAX_UNCOMPRESSED_STATE_WITNESS_SIZE`) and
+    // borsh/zstd encoding failures are caught here, matching the check that
+    // would reject such a witness during real distribution.
+    let (encoded, _) = EncodedChunkStateWitness::encode(&witness).context("encode witness")?;
+    let (witness, _): (ChunkStateWitness, _) = encoded.decode().context("decode witness")?;
+
+    let pre_validation_output = pre_validate_chunk_state_witness(
+        &witness,
+        chain.chain_store(),
+        chain.genesis_block(),
+        chain.epoch_manager.as_ref(),
+        chain.runtime_adapter.as_ref(),
+    )
+    .context("pre-validation")?;
+    let data_parts = chain.epoch_manager.num_data_parts();
+    let parity_parts = chain.epoch_manager.num_total_parts() - data_parts;
+    let rs = Arc::new(ReedSolomon::new(data_parts, parity_parts).unwrap());
+    validate_chunk_state_witness(
+        witness,
+        pre_validation_output,
+        chain.epoch_manager.as_ref(),
+        chain.runtime_adapter.as_ref(),
+        &MainStateTransitionCache::default(),
+        chain.chain_store.store(),
+        false,
+        rs,
+    )
+    .context("validation")?;
+    Ok(())
+}
+
 #[derive(clap::Parser)]
 pub struct GenerateWitnessesCmd {
     /// Start block height.
@@ -133,7 +171,7 @@ impl GenerateWitnessesCmd {
 
         apply_range(
             crate::cli::ApplyRangeMode::Sequential { save_state_transitions: true },
-            crate::cli::StorageSource::TrieFree,
+            crate::cli::StorageSource::Trie,
             Some(start_height),
             Some(end_height),
             vec![self.shard_id],
@@ -170,20 +208,19 @@ impl GenerateWitnessesCmd {
                     &chunk,
                 )
                 .unwrap();
-            let processing_done_tracker = ProcessingDoneTracker::new();
-            let waiter = processing_done_tracker.make_waiter();
-            let data_parts = epoch_manager.num_data_parts();
-            let parity_parts = epoch_manager.num_total_parts() - data_parts;
-            let rs = Arc::new(ReedSolomon::new(data_parts, parity_parts).unwrap());
-            chain
-                .shadow_validate_state_witness(
-                    state_witness,
-                    chain.epoch_manager.as_ref(),
-                    Some(processing_done_tracker),
-                    rs,
-                )
-                .unwrap();
-            waiter.wait();
+            let shard_id = self.shard_id;
+            match validate_witness(&chain, state_witness) {
+                Ok(()) => tracing::debug!(
+                    target: "state_viewer",
+                    %height, %shard_id, ?chunk_hash,
+                    "validated witness"
+                ),
+                Err(err) => tracing::debug!(
+                    target: "state_viewer",
+                    %height, %shard_id, ?chunk_hash, ?err,
+                    "witness validation failed"
+                ),
+            }
         }
         println!("Validation finished. Use `RUST_LOG=debug` to see validation result");
     }
@@ -275,20 +312,12 @@ impl ValidateWitnessCmd {
         let witness: ChunkStateWitness = borsh::BorshDeserialize::try_from_slice(&encoded_witness)
             .expect("Failed to deserialize witness");
         let chain = setup_chain(home_dir, near_config, store);
-        let processing_done_tracker = ProcessingDoneTracker::new();
-        let waiter = processing_done_tracker.make_waiter();
-        let data_parts = chain.epoch_manager.num_data_parts();
-        let parity_parts = chain.epoch_manager.num_total_parts() - data_parts;
-        let rs = Arc::new(ReedSolomon::new(data_parts, parity_parts).unwrap());
-        chain
-            .shadow_validate_state_witness(
-                witness,
-                chain.epoch_manager.as_ref(),
-                Some(processing_done_tracker),
-                rs,
-            )
-            .unwrap();
-        waiter.wait();
+        match validate_witness(&chain, witness) {
+            Ok(()) => tracing::debug!(target: "state_viewer", "validated witness"),
+            Err(err) => {
+                tracing::debug!(target: "state_viewer", ?err, "witness validation failed")
+            }
+        }
         println!("Validation finished. Use `RUST_LOG=debug` to see validation result");
     }
 }

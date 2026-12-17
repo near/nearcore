@@ -1,26 +1,23 @@
 #![doc = include_str!("../README.md")]
 
 use anyhow::Context;
+use near_async::ActorSystem;
 use near_async::time::Clock;
-use near_config_utils::DownloadConfigType;
-use nearcore::NearNode;
-use tokio::sync::mpsc;
-
 use near_chain_configs::GenesisValidationMode;
-pub use near_primitives;
-use near_primitives::types::{Finality, Gas};
-pub use nearcore::{NearConfig, get_default_home, init_configs};
-
+use near_config_utils::DownloadConfigType;
+use near_epoch_manager::shard_tracker::ShardTracker;
 pub use near_indexer_primitives::{
     IndexerChunkView, IndexerExecutionOutcomeWithOptionalReceipt,
     IndexerExecutionOutcomeWithReceipt, IndexerShard, IndexerTransactionWithOutcome,
     StreamerMessage,
 };
-
-use near_async::ActorSystem;
-use near_epoch_manager::shard_tracker::ShardTracker;
+pub use near_primitives;
+use near_primitives::types::{Finality, Gas};
+use nearcore::NearNode;
+pub use nearcore::{NearConfig, get_default_home, init_configs};
 use streamer::{IndexerClientFetcher, IndexerViewClientFetcher};
 pub use streamer::{build_streamer_message, start};
+use tokio::sync::mpsc;
 
 mod streamer;
 
@@ -91,6 +88,15 @@ pub struct IndexerConfig {
     pub finality: Finality,
     /// Tells whether to validate the genesis file before starting
     pub validate_genesis: bool,
+    /// When `true`, a block whose `StreamerMessage` still fails to build after
+    /// `MAX_BUILD_STREAMER_MESSAGE_ATTEMPTS` retries - for example because a
+    /// receipt it references is not available in the node's storage - is skipped
+    /// with an error log instead of terminating the streamer.
+    ///
+    /// This is meant for best-effort consumers such as the traffic generator
+    /// (the `mirror` tool), where dropping the occasional block is preferable to
+    /// crashing the node.
+    pub skip_broken_blocks: bool,
 }
 
 impl IndexerConfig {
@@ -134,7 +140,7 @@ impl Indexer {
         let near_config =
             indexer_config.load_near_config().context("failed to load near config")?;
         let nearcore::NearNode { client, view_client, shard_tracker, .. } =
-            Self::start_near_node(&indexer_config, near_config.clone())
+            Self::start_near_node(&indexer_config, near_config.clone(), ActorSystem::new())
                 .await
                 .context("failed to start near node as part of indexer")?;
         Ok(Self {
@@ -149,8 +155,9 @@ impl Indexer {
     pub fn start_near_node(
         indexer_config: &IndexerConfig,
         near_config: NearConfig,
+        actor_system: ActorSystem,
     ) -> impl Future<Output = anyhow::Result<NearNode>> {
-        nearcore::start_with_config(&indexer_config.home_dir, near_config, ActorSystem::new())
+        nearcore::start_with_config(&indexer_config.home_dir, near_config, actor_system)
     }
 
     pub fn from_near_node(
@@ -184,7 +191,7 @@ impl Indexer {
 }
 
 /// Function that initializes configs for the node which
-/// accepts `InitConfigWrapper` and calls original `init_configs` from `neard`
+/// accepts `InitConfigArgs` and calls original `init_configs` from `neard`
 pub fn indexer_init_configs(
     dir: &std::path::PathBuf,
     params: InitConfigArgs,
@@ -204,6 +211,5 @@ pub fn indexer_init_configs(
         params.download_config_url.as_deref(),
         params.boot_nodes.as_deref(),
         params.max_gas_burnt_view,
-        None,
     )
 }

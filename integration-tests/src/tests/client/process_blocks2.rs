@@ -1,15 +1,14 @@
 use crate::env::test_env::TestEnv;
 use crate::env::test_env_builder::TestEnvBuilder;
-use assert_matches::assert_matches;
+use near_async::messaging::{IntoSender, noop};
 use near_chain::test_utils::is_optimistic_block_in_processing;
 use near_chain::validate::validate_chunk_with_chunk_extra;
 use near_chain::{Provenance, test_utils};
 use near_chain_configs::Genesis;
-use near_crypto::vrf::Value;
-use near_crypto::{KeyType, PublicKey, Signature};
+use near_crypto::{KeyType, PublicKey};
 use near_network::types::{NetworkRequests, PeerManagerMessageRequest};
 use near_primitives::bandwidth_scheduler::BandwidthRequests;
-use near_primitives::block::{Block, Chunks};
+use near_primitives::block::Block;
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::network::PeerId;
 use near_primitives::optimistic_block::OptimisticBlock;
@@ -46,12 +45,7 @@ fn test_not_process_height_twice() {
     let dup_block_hash = *mut_block.hash();
     // we should have dropped the block before we even tried to process it, so the result should be ok
     env.clients[0]
-        .receive_block_impl(
-            duplicate_block,
-            PeerId::new(PublicKey::empty(KeyType::ED25519)),
-            false,
-            None,
-        )
+        .receive_block_impl(duplicate_block, PeerId::new(PublicKey::empty(KeyType::ED25519)), false)
         .unwrap();
     // check that the second block is not being processed
     assert!(!test_utils::is_block_in_processing(&env.clients[0].chain, &dup_block_hash));
@@ -68,10 +62,11 @@ fn test_not_process_height_twice() {
 /// Runs for the case when we are processing optimistic block, so the full
 /// block can't be put in processing.
 #[cfg(feature = "test_features")]
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_not_process_same_block_twice() {
+    use assert_matches::assert_matches;
+
     let mut env = TestEnv::default_builder().build();
 
     // Produce block 1
@@ -94,7 +89,7 @@ fn test_not_process_same_block_twice() {
         .process_optimistic_block(
             optimistic_block,
             block.chunks().iter_raw().cloned().collect(),
-            None,
+            noop().into_sender(),
         )
         .unwrap();
 
@@ -104,7 +99,6 @@ fn test_not_process_same_block_twice() {
         block.clone(),
         PeerId::new(PublicKey::empty(KeyType::ED25519)),
         false,
-        None,
     );
     assert_matches!(res, Err(near_chain::Error::BlockPendingOptimisticExecution));
 
@@ -114,7 +108,6 @@ fn test_not_process_same_block_twice() {
         block,
         PeerId::new(PublicKey::empty(KeyType::ED25519)),
         false,
-        None,
     );
     assert_matches!(res, Ok(_));
 }
@@ -123,7 +116,7 @@ fn test_not_process_same_block_twice() {
 #[test]
 fn test_bad_shard_id() {
     let accounts = TestEnvBuilder::make_accounts(1);
-    let genesis = Genesis::test_sharded_new_version(accounts, 1, vec![1, 1, 1, 1]);
+    let genesis = Genesis::test_sharded_new_version(accounts, 1, 4);
     let mut env = TestEnv::builder_from_genesis(&genesis).build();
 
     let prev_block = env.clients[0].produce_block(1).unwrap().unwrap();
@@ -163,6 +156,7 @@ fn test_bad_shard_id() {
             chunk.prev_validator_proposals().collect(),
             congestion_info,
             chunk.bandwidth_requests().cloned().unwrap_or_else(BandwidthRequests::empty),
+            None,
             &validator_signer,
         )
     };
@@ -170,67 +164,17 @@ fn test_bad_shard_id() {
     chunks[0] = ShardChunkHeader::V3(modified_chunk);
     let mut_block = Arc::make_mut(&mut block);
     mut_block.set_chunks(chunks.clone());
-    let chunks = Chunks::from_chunk_headers(&chunks, mut_block.header().height());
-    mut_block.mut_header().set_chunk_headers_root(chunks.compute_chunk_headers_root().0);
-    mut_block
-        .mut_header()
-        .set_prev_chunk_outgoing_receipts_root(chunks.compute_chunk_prev_outgoing_receipts_root());
-    let body_hash = mut_block.compute_block_body_hash().unwrap();
-    mut_block.mut_header().set_block_body_hash(body_hash);
+    mut_block.recompute_fields_derived_from_chunks();
     mut_block.mut_header().resign(&validator_signer);
 
     let err = env.clients[0]
         .process_block_test(MaybeValidated::from(block), Provenance::NONE)
         .unwrap_err();
     if let near_chain::Error::InvalidShardId(shard_id) = err {
-        assert!(shard_id == ShardId::new(1));
+        assert_eq!(shard_id, ShardId::new(1));
     } else {
         panic!("Expected InvalidShardId error, got {:?}", err);
     }
-}
-
-/// Test that if a block's content (vrf_value) is corrupted, the invalid block will not affect the node's block processing
-#[test]
-fn test_bad_block_content_vrf() {
-    let accounts = TestEnvBuilder::make_accounts(1);
-    let genesis = Genesis::test_sharded_new_version(accounts, 1, vec![1, 1, 1, 1]);
-    let mut env = TestEnv::builder_from_genesis(&genesis).build();
-
-    let prev_block = env.clients[0].produce_block(1).unwrap().unwrap();
-    env.process_block(0, prev_block, Provenance::PRODUCED);
-    let block = env.clients[0].produce_block(2).unwrap().unwrap();
-    let mut bad_block = block.clone();
-    Arc::make_mut(&mut bad_block).set_vrf_value(Value([0u8; 32]));
-
-    let err = env.clients[0]
-        .receive_block_impl(bad_block, PeerId::new(PublicKey::empty(KeyType::ED25519)), false, None)
-        .unwrap_err();
-    assert_matches!(err, near_chain::Error::InvalidSignature);
-
-    let _ =
-        env.clients[0].process_block_test(MaybeValidated::from(block), Provenance::NONE).unwrap();
-}
-
-/// Test that if a block's signature is corrupted, the invalid block will not affect the node's block processing
-#[test]
-fn test_bad_block_signature() {
-    let accounts = TestEnvBuilder::make_accounts(1);
-    let genesis = Genesis::test_sharded_new_version(accounts, 1, vec![1, 1, 1, 1]);
-    let mut env = TestEnv::builder_from_genesis(&genesis).build();
-
-    let prev_block = env.clients[0].produce_block(1).unwrap().unwrap();
-    env.process_block(0, prev_block, Provenance::PRODUCED);
-    let block = env.clients[0].produce_block(2).unwrap().unwrap();
-    let mut bad_block = block.clone();
-    Arc::make_mut(&mut bad_block).mut_header().set_signature(Signature::default());
-
-    let err = env.clients[0]
-        .receive_block_impl(bad_block, PeerId::new(PublicKey::empty(KeyType::ED25519)), false, None)
-        .unwrap_err();
-    assert_matches!(err, near_chain::Error::InvalidSignature);
-
-    let _ =
-        env.clients[0].process_block_test(MaybeValidated::from(block), Provenance::NONE).unwrap();
 }
 
 enum BadCongestionInfoMode {
@@ -273,14 +217,8 @@ impl BadCongestionInfoMode {
 }
 
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(mode: BadCongestionInfoMode) {
-    // Congestion info isn't part of chunks with spice so it doesn't make sense to test when
-    // congestion info is bad in chunks.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        return;
-    }
-
     let accounts = TestEnvBuilder::make_accounts(1);
-    let genesis = Genesis::test_sharded_new_version(accounts, 1, vec![1, 1, 1, 1]);
+    let genesis = Genesis::test_sharded_new_version(accounts, 1, 4);
     let mut env = TestEnv::builder_from_genesis(&genesis).build();
 
     let prev_block = env.clients[0].produce_block(1).unwrap().unwrap();
@@ -311,6 +249,7 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(mode: BadConges
         chunk.prev_validator_proposals().collect(),
         congestion_info,
         chunk.bandwidth_requests().cloned().unwrap_or_else(BandwidthRequests::empty),
+        None,
         &validator_signer,
     );
     modified_chunk_header.height_included = 2;
@@ -338,6 +277,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(mode: BadConges
     }
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_receipt_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -345,6 +287,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_receipt_bytes() {
     );
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_delayed_receipts_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -352,6 +297,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_delayed_rece
     );
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_buffered_receipts_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -359,6 +307,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_buffered_rec
     );
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_allowed_shard() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -366,6 +317,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_allowed_shar
     );
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_none() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(BadCongestionInfoMode::None);
@@ -387,7 +341,7 @@ fn check_block_produced_from_optimistic_block(block: &Block, optimistic_block: &
 #[test]
 fn test_process_optimistic_block() {
     let accounts = TestEnvBuilder::make_accounts(1);
-    let genesis = Genesis::test_sharded_new_version(accounts, 1, vec![1, 1, 1, 1]);
+    let genesis = Genesis::test_sharded_new_version(accounts, 1, 4);
     let mut env = TestEnv::builder_from_genesis(&genesis).build();
 
     let prev_block = env.clients[0].produce_block(1).unwrap().unwrap();
@@ -405,9 +359,9 @@ fn test_process_optimistic_block() {
 
     // Start processing block and then optimistic block.
     // Check that optimistic block is not in processing.
-    env.clients[0].start_process_block(block.into(), Provenance::NONE, None).unwrap();
+    env.clients[0].start_process_block(block.into(), Provenance::NONE).unwrap();
     let optimistic_block_height = optimistic_block.inner.block_height;
-    env.clients[0].chain.preprocess_optimistic_block(optimistic_block, None);
+    env.clients[0].chain.preprocess_optimistic_block(optimistic_block, noop().into_sender());
     assert!(
         !is_optimistic_block_in_processing(&env.clients[0].chain, optimistic_block_height),
         "Optimistic block should not be in processing because block processing already started"

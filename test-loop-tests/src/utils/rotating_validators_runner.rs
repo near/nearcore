@@ -1,6 +1,5 @@
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-
+use crate::setup::env::TestLoopEnv;
+use crate::utils::transactions;
 use itertools::Itertools as _;
 use near_async::messaging::CanSend as _;
 use near_async::test_loop::data::{TestLoopData, TestLoopDataHandle};
@@ -12,9 +11,8 @@ use near_crypto::Signer;
 use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{AccountId, AccountInfo, Balance, EpochId, Nonce, NumSeats};
-
-use crate::setup::env::TestLoopEnv;
-use crate::utils::transactions;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Allows running with validators rotating on each epoch.
 pub struct RotatingValidatorsRunner {
@@ -125,6 +123,12 @@ impl RotatingValidatorsRunner {
         self.run_for_an_epoch_with_condition(env, &mut |_| false);
     }
 
+    pub fn run_for_epochs(&mut self, env: &mut TestLoopEnv, num_epochs: usize) {
+        for _ in 0..num_epochs {
+            self.run_for_an_epoch(env);
+        }
+    }
+
     /// Run for an epoch rotating validators.
     fn run_for_an_epoch_with_condition(
         &mut self,
@@ -149,7 +153,7 @@ impl RotatingValidatorsRunner {
                 // In case some nodes are misbehaving we are sending transaction to each one.
                 for tx_processor_sender in &tx_processor_senders {
                     let process_tx_request = ProcessTxRequest {
-                        transaction: tx.clone(),
+                        transaction: tx.clone().into(),
                         is_forwarded: false,
                         check_only: false,
                     };
@@ -159,7 +163,7 @@ impl RotatingValidatorsRunner {
         }
 
         let epoch_length = client.epoch_manager.get_epoch_config(&epoch_id).unwrap().epoch_length;
-        let max_block_production_delay = client.config.max_block_production_delay;
+        let max_block_production_delay = client.config.max_block_production_delay.get();
         env.test_loop.run_until(
             |test_loop_data| {
                 if condition(test_loop_data) {
@@ -282,7 +286,6 @@ impl RotatingValidatorsRunner {
         )
     }
 
-    /// Returns accounts of all validators.
     pub fn all_validators_accounts(&self) -> Vec<AccountId> {
         self.validators.iter().flatten().map(|v| v.account.clone()).collect()
     }
