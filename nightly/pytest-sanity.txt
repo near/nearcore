@@ -1,8 +1,5 @@
 # python sanity tests
 # cspell:ignore manytx onetx notx
-pytest sanity/block_production.py
-pytest sanity/block_production.py --features nightly
-pytest sanity/block_production.py --features nightly,protocol_feature_spice
 pytest --timeout=10m sanity/state_sync_routed.py manytx 115
 pytest --timeout=10m sanity/state_sync_routed.py manytx 115 --features nightly
 # TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
