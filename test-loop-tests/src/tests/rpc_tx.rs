@@ -4,7 +4,7 @@ use crate::utils::account::create_account_id;
 use crate::utils::node::{assert_receipts_match_outcomes, total_tokens_burnt};
 use assert_matches::assert_matches;
 use near_async::time::Duration;
-use near_chain_configs::TrackedShardsConfig;
+use near_chain_configs::{MIN_GAS_PRICE, TrackedShardsConfig};
 use near_jsonrpc_primitives::types::transactions::{
     RpcTransactionResponse, RpcTransactionStatusRequest, TransactionInfo,
 };
@@ -78,11 +78,13 @@ fn test_rpc_tx_status_by_signed_transaction_after_inclusion() {
 fn test_rpc_send_included_transaction_again_returns_its_outcome() {
     init_test_logger();
 
-    // Setup: an RPC node and two user accounts.
+    // Setup: an RPC node and two user accounts. The gas price is not zero, so the sender pays for
+    // gas.
     let sender = create_account_id("sender");
     let receiver = create_account_id("receiver");
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
+        .gas_prices(MIN_GAS_PRICE, MIN_GAS_PRICE)
         .add_user_accounts([&sender, &receiver], Balance::from_near(10))
         .build();
     let sender_balance = env.rpc_node().query_balance(&sender);
@@ -191,7 +193,7 @@ fn test_rpc_tx_status_includes_cross_contract_receipt() {
 
     // Setup: an RPC node and a user account with the test contract. The gas price is at least the
     // price gas is bought at, so the call gets no refund receipt and the `ext_sha256` receipt is
-    // its last outgoing receipt, as on mainnet.
+    // its last outgoing receipt, the case #13872 hit.
     let user = create_account_id("user");
     let gas_price = Balance::from_yoctonear(1_000_000_000);
     let mut env = TestLoopBuilder::new()
@@ -233,7 +235,8 @@ fn test_rpc_tx_status_includes_cross_contract_receipt() {
     // before it ran (#13872).
     let outcome =
         tx_status(&mut env, call.get_hash(), &user, TxExecutionStatus::ExecutedOptimistic);
-    // The call's own receipt is local, so the status does not list it, and there is no refund.
+    // The call's own receipt is local, so the status does not list it, and the refund of the
+    // `ext_sha256` receipt has not run yet.
     let [receipt] = &outcome.receipts[..] else {
         panic!("expected only the ext_sha256 receipt, got {:?}", outcome.receipts);
     };
@@ -254,7 +257,8 @@ fn test_rpc_node_without_the_shard_forwards_transaction() {
     init_test_logger();
 
     // Setup: two validators, an observer that tracks no shard, and an RPC node that tracks all
-    // shards. The builder puts the observer after the validators and the RPC node last.
+    // shards. The builder puts the observer after the validators and the RPC node last. The gas
+    // price is not zero, so the sender pays for gas.
     let sender = create_account_id("sender");
     let receiver = create_account_id("receiver");
     let observer = create_account_id("observer");
@@ -264,6 +268,7 @@ fn test_rpc_node_without_the_shard_forwards_transaction() {
         .num_shards(2)
         .enable_rpc()
         .add_non_validator_client(&observer)
+        .gas_prices(MIN_GAS_PRICE, MIN_GAS_PRICE)
         .add_user_accounts([&sender, &receiver], Balance::from_near(10))
         .config_modifier(move |config, index| {
             if index == observer_index {
@@ -272,7 +277,19 @@ fn test_rpc_node_without_the_shard_forwards_transaction() {
         })
         .build();
     assert_eq!(env.node_datas[observer_index].account_id, observer);
-    assert!(env.node(observer_index).tracked_shards().is_empty(), "the observer tracks a shard");
+    let observer_client = env.node(observer_index).client();
+    let head = observer_client.chain.head().unwrap();
+    let sender_shard_id = observer_client
+        .epoch_manager
+        .get_shard_layout(&head.epoch_id)
+        .unwrap()
+        .account_id_to_shard_id(&sender);
+    assert!(
+        !observer_client
+            .shard_tracker
+            .cares_about_shard_this_or_next_epoch(&head.last_block_hash, sender_shard_id),
+        "the observer tracks the sender's shard"
+    );
     let sender_balance = env.rpc_node().query_balance(&sender);
     let receiver_balance = env.rpc_node().query_balance(&receiver);
 

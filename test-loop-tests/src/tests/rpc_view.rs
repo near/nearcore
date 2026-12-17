@@ -3,6 +3,7 @@ use crate::setup::env::TestLoopEnv;
 use crate::utils::account::create_account_id;
 use crate::utils::node::total_tokens_burnt;
 use near_async::time::Duration;
+use near_chain_configs::MIN_GAS_PRICE;
 use near_jsonrpc_primitives::types::query::{QueryResponseKind, RpcQueryRequest};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::fees::tx_cost;
@@ -75,12 +76,14 @@ fn test_rpc_view_account_by_finality() {
 fn test_rpc_view_account_at_old_block() {
     init_test_logger();
 
-    // Setup: an RPC node with in-memory tries and two user accounts. Save an executed block from
-    // before the transfer, and its state root.
+    // Setup: an RPC node with in-memory tries, two user accounts and a gas price that is not zero,
+    // so the sender pays for gas. Save an executed block from before the transfer, and its state
+    // root, which the in-memory trie still holds.
     let sender = create_account_id("sender");
     let receiver = create_account_id("receiver");
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
+        .gas_prices(MIN_GAS_PRICE, MIN_GAS_PRICE)
         .add_user_accounts([&sender, &receiver], Balance::from_near(10))
         .load_memtries_for_tracked_shards(true)
         .build();
@@ -99,6 +102,9 @@ fn test_rpc_view_account_at_old_block() {
         .get_chunk_extra(&old_block.last_block_hash, &shard_uid)
         .unwrap()
         .state_root();
+    let memtries =
+        env.rpc_node().client().runtime_adapter.get_tries().get_memtries(shard_uid).unwrap();
+    assert!(memtries.read().get_root(&old_state_root).is_ok());
     let sender_balance = env.rpc_node().query_balance(&sender);
     let receiver_balance = env.rpc_node().query_balance(&receiver);
 
