@@ -1824,7 +1824,7 @@ impl messaging::Handler<IncomingFrame> for PeerActor {
                     .inc_by(msg.len() as u64);
                 if let Some(charged_bytes) = charged_bytes {
                     metrics::PEER_MESSAGE_DECODE_CHARGED_BYTES
-                        .with_label_values(&labels)
+                        .with_label_values(&[peer_msg.kind().size_class_name()])
                         .observe(charged_bytes as f64);
                 }
                 if !this.received_messages_rate_limits.is_allowed(&peer_msg, now) {

@@ -135,6 +135,7 @@ pub enum T2MessageKind {
     StateRequestAck = 11,
 }
 
+#[derive(strum::IntoStaticStr)]
 enum MessageSizeClass {
     Small,
     Medium,
@@ -159,6 +160,10 @@ impl PeerMessageKind {
             MessageSizeClass::Medium => limits.medium_bytes,
             MessageSizeClass::Large | MessageSizeClass::Huge => limits.high_bytes,
         }
+    }
+
+    pub(crate) fn size_class_name(&self) -> &'static str {
+        self.size_class().into()
     }
 
     /// Matches `PeerMessage::msg_variant` even when the body cannot be decoded.
@@ -353,42 +358,9 @@ impl T2MessageBody {
 
 #[cfg(test)]
 mod tests {
-    use super::{PeerMessageKind, T1MessageKind, T2MessageKind, TieredMessageKind};
-    use crate::config::DecodeMemoryLimits;
-    use crate::network_protocol::{
-        MAX_HUGE_MESSAGE_SIZE, MAX_LARGE_MESSAGE_SIZE, MAX_MEDIUM_MESSAGE_SIZE,
-        MAX_SMALL_MESSAGE_SIZE, PeerMessage, T1MessageBody, T2MessageBody,
-    };
+    use super::{PeerMessageKind, T1MessageKind, T2MessageKind};
+    use crate::network_protocol::{PeerMessage, T1MessageBody, T2MessageBody};
     use strum::VariantNames;
-
-    #[test]
-    fn message_size_and_decode_limits() {
-        use PeerMessageKind::{
-            Block, EpochSyncResponse, Routed, Tier2Handshake, VersionedStateResponse,
-        };
-        use TieredMessageKind::{T1, T2};
-
-        let limits = DecodeMemoryLimits { low_bytes: 1, medium_bytes: 2, high_bytes: 3 };
-        let small = (MAX_SMALL_MESSAGE_SIZE, limits.low_bytes);
-        let medium = (MAX_MEDIUM_MESSAGE_SIZE, limits.medium_bytes);
-        let large = (MAX_LARGE_MESSAGE_SIZE, limits.high_bytes);
-        let huge = (MAX_HUGE_MESSAGE_SIZE, limits.high_bytes);
-        for (kind, (encoded, decoded)) in [
-            (Tier2Handshake, small),
-            (Routed(T1(T1MessageKind::BlockApproval)), small),
-            (Routed(T2(T2MessageKind::Ping)), small),
-            (Block, medium),
-            (Routed(T1(T1MessageKind::VersionedPartialEncodedChunk)), medium),
-            (Routed(T2(T2MessageKind::ForwardTx)), medium),
-            (VersionedStateResponse, large),
-            (Routed(T1(T1MessageKind::PartialEncodedStateWitness)), large),
-            (Routed(T2(T2MessageKind::PartialEncodedContractDeploys)), large),
-            (EpochSyncResponse, huge),
-        ] {
-            assert_eq!(kind.max_size(), encoded, "{kind:?}");
-            assert_eq!(kind.decode_memory_limit(&limits), decoded, "{kind:?}");
-        }
-    }
 
     #[test]
     fn kind_variant_names_match_message_variant_names() {

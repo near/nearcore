@@ -188,8 +188,8 @@ pub(crate) static PEER_MESSAGE_RECEIVED_BY_TYPE_TOTAL: LazyLock<IntCounterVec> =
 pub(crate) static PEER_MESSAGE_DECODE_CHARGED_BYTES: LazyLock<HistogramVec> = LazyLock::new(|| {
     try_create_histogram_vec(
         "near_peer_message_decode_charged_bytes",
-        "Bytes charged against the decode memory limit by borsh-encoded messages, by message types",
-        &["type"],
+        "Memory taken up by decoded borsh messages, by message size class",
+        &["size_class"],
         // 64 B to 1 GiB. The default limits fall on bucket bounds.
         Some(exponential_buckets(64., 4., 13).unwrap()),
     )
