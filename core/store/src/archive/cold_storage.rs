@@ -81,6 +81,16 @@ pub fn update_cold_db(
     let block_hash_vec = hot_store.get_or_err_for_cold(DBCol::BlockHeight, &height_key)?;
     let block_hash_key = block_hash_vec.as_slice();
 
+    // Check before reading any keys: under spice the final head can be ahead of execution, and the
+    // keys of the rows an apply writes, such as `ProcessedReceiptIds`, must not be read before it.
+    check_tracked_shards_applied(
+        hot_store,
+        shard_layout,
+        tracked_shards,
+        block_hash_key,
+        resharding_block_hash,
+    )?;
+
     let key_type_to_keys =
         get_keys_from_store(&hot_store, shard_layout, tracked_shards, &height_key, block_hash_key)?;
     let columns_to_update = DBCol::iter()
@@ -217,6 +227,35 @@ fn update_state_shard_uid_mapping(cold_db: &ColdDB, shard_layout: &ShardLayout) 
 }
 
 // A specialized version of copy_from_store for the State column. Finds all the
+/// Returns a `NotFound` error unless every tracked shard has `TrieChanges` for the block: at the
+/// block itself, or, for a child shard at a resharding boundary, at the resharding block. An apply
+/// writes `TrieChanges` in the same update as its other rows, so then all of them are present.
+fn check_tracked_shards_applied(
+    hot_store: &Store,
+    shard_layout: &ShardLayout,
+    tracked_shards: &[ShardUId],
+    block_hash_key: &[u8],
+    resharding_block_hash: Option<&CryptoHash>,
+) -> io::Result<()> {
+    let child_shard_uids = shard_layout.get_split_child_shard_uids();
+    for tracked_shard in tracked_shards {
+        let shard_uid_key = tracked_shard.to_bytes();
+        let resharding_hash_for_shard = resharding_block_hash
+            .filter(|_| child_shard_uids.contains(tracked_shard))
+            .map(|h| h.as_bytes().as_slice());
+        let applied = [Some(block_hash_key), resharding_hash_for_shard].into_iter().flatten().any(
+            |hash_key| {
+                hot_store.exists(DBCol::TrieChanges, &join_two_keys(hash_key, &shard_uid_key))
+            },
+        );
+        if !applied {
+            let error_message = format!("TrieChanges for {tracked_shard} not present in hot store");
+            return Err(io::Error::new(io::ErrorKind::NotFound, error_message));
+        }
+    }
+    Ok(())
+}
+
 // State nodes that were inserted at given height by reading TrieChanges from
 // all shards and inserts them into the cold store. While `tracked_shards`
 // determine what data must be present, we iterate over all shards as a
@@ -281,13 +320,7 @@ fn copy_state_from_store(
             }
         }
     }
-    for tracked_shard in tracked_shards {
-        if !copied_shards.contains(tracked_shard) {
-            let error_message = format!("TrieChanges for {tracked_shard} not present in hot store");
-            return Err(io::Error::new(io::ErrorKind::NotFound, error_message));
-        }
-    }
-    // We know that `copied_shards` includes all `tracked_shards`.
+    // `check_tracked_shards_applied` made sure `copied_shards` includes all `tracked_shards`.
     // Emit a warning if `copied_shards` contains any unexpected extra shards.
     if copied_shards.len() > tracked_shards.len() {
         tracing::warn!(target: "cold_store", ?copied_shards, ?tracked_shards, "copied state for shards while tracking");
