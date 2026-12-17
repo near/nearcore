@@ -4,7 +4,8 @@
 use crate::spice::data_manager::{
     CodedId, ContractAccesses, ContractCodeId, MAX_CONTRACT_SIZE, MAX_MERKLE_PROOF_ITEMS,
     MAX_REQUESTED_CODES, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES,
-    NonEmptyOrdinals, ReceiptProofId, ReceivedData, RequestedItem, Requester, max_coded_length,
+    NonEmptyOrdinals, ReceiptProofId, ReceivedData, RequestedItem, Requester, ServedCodedItem,
+    ServedData, max_coded_length,
 };
 use near_chain::Error;
 use near_crypto::PublicKey;
@@ -13,15 +14,15 @@ use near_primitives::errors::EpochError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
-    SpiceCodeId, SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent, SpiceDataPart,
-    SpicePartialData, SpiceVerifiedPartialData, VerifyPartialDataError,
+    SpiceCodeId, SpiceCodedDataIdentifier, SpiceDataContent, SpicePartialData,
+    SpiceVerifiedPartialData, VerifyPartialDataError,
 };
 use near_primitives::stateless_validation::contract_distribution::{
-    MAX_CONTRACTS_PER_REQUEST, SpiceChunkContractAccesses,
+    CodeHash, MAX_CONTRACTS_PER_REQUEST, SpiceChunkContractAccesses,
 };
 use near_primitives::types::{AccountId, EpochId, SpiceChunkId};
 use near_store::adapter::chain_store::ChainStoreAdapter;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use strum::IntoStaticStr;
 
@@ -108,7 +109,8 @@ impl CheckedDataRequest {
 /// Checks SPICE data messages against their senders' validator keys. Partial data and contract
 /// accesses are checked against the keys of their block's epoch and the next, or of the header
 /// head's when the block is not stored. Requests name items of several blocks, so they are
-/// checked against the keys of the chain head's epoch and the next.
+/// checked against the keys of the chain head's epoch and the next, or, for a requester with none
+/// there, of the claimed blocks' epochs.
 pub(crate) struct WireVerifier {
     chain_store: ChainStoreAdapter,
     epoch_manager: Arc<dyn EpochManagerAdapter>,
@@ -154,9 +156,9 @@ impl WireVerifier {
     }
 
     /// The keys the requester of `request` has as a validator of the chain head's epoch or the
-    /// next. Only when it has none there: its keys of the epoch of each stored block a contract
-    /// code entry claims, or the next. Epoch data of the chain head is this node's own, so its
-    /// absence is a read failure, not a rejection.
+    /// next. Only when it has none there: its keys of the epoch of each stored block an entry
+    /// claims, or the next. Epoch data of the chain head is this node's own, so its absence is a
+    /// read failure, not a rejection.
     fn request_keys(&self, request: &SpiceDataRequest) -> Result<Vec<PublicKey>, WireError> {
         let head = self.chain_store.head()?;
         let head_keys = self
@@ -166,9 +168,15 @@ impl WireVerifier {
         if !head_keys.is_empty() {
             return Ok(head_keys);
         }
+        let claimed_blocks: BTreeSet<&CryptoHash> = request
+            .wants()
+            .keys()
+            .map(SpiceCodedDataIdentifier::block_hash)
+            .chain(request.codes().iter().map(|code| &code.block_hash))
+            .collect();
         let mut epochs = Vec::new();
-        for code in request.codes() {
-            let Some(header) = self.chain_store.get_block_header_if_exists(&code.block_hash) else {
+        for block_hash in claimed_blocks {
+            let Some(header) = self.chain_store.get_block_header_if_exists(block_hash) else {
                 continue;
             };
             for epoch_id in [*header.epoch_id(), *header.next_epoch_id()] {
@@ -241,8 +249,7 @@ impl WireVerifier {
     /// `request` if it is within the limits documented on [`CheckedDataRequest`] and, when its
     /// requester has validator keys in the chain head's epoch or the next, signed with one of them
     /// for `me`; a requester with no key there is checked against its keys of the epoch of each
-    /// chunk a contract code entry claims, or the next. The limits are checked before the
-    /// signature.
+    /// block an entry claims, or the next. The limits are checked before the signature.
     pub(crate) fn check_request(
         &self,
         me: &AccountId,
@@ -311,13 +318,32 @@ fn check_limits(
     Ok(())
 }
 
-/// The wire content of the parts of `id` served under `commitment`.
-pub(crate) fn wire_content(
-    id: &CodedId,
-    commitment: SpiceDataCommitment,
-    parts: Vec<SpiceDataPart>,
-) -> SpiceDataContent {
-    SpiceDataContent::Coded { id: id.into(), commitment, parts }
+/// A served item as the wire carries it.
+pub(crate) struct WireAnswer {
+    pub(crate) content: SpiceDataContent,
+    /// For a witness: its chunk and the contract code the chunk accessed.
+    pub(crate) accesses: Option<(SpiceChunkId, HashSet<CodeHash>)>,
+}
+
+impl From<ServedData> for WireAnswer {
+    fn from(data: ServedData) -> Self {
+        match data {
+            ServedData::Coded { item, commitment, parts } => {
+                let (id, accesses) = match item {
+                    ServedCodedItem::ReceiptProof(id) => (CodedId::ReceiptProof(id), None),
+                    ServedCodedItem::Witness { chunk, accesses } => {
+                        (CodedId::Witness(chunk.clone()), Some((chunk, accesses)))
+                    }
+                };
+                let content = SpiceDataContent::Coded { id: (&id).into(), commitment, parts };
+                Self { content, accesses }
+            }
+            ServedData::Code { id, bytes } => Self {
+                content: SpiceDataContent::ContractCode { id: (&id).into(), bytes },
+                accesses: None,
+            },
+        }
+    }
 }
 
 impl From<&CodedId> for SpiceCodedDataIdentifier {
@@ -346,11 +372,6 @@ impl From<&SpiceCodedDataIdentifier> for CodedId {
             }
         }
     }
-}
-
-/// The wire content of the contract code `id` names, served whole.
-pub(crate) fn wire_code_content(id: &ContractCodeId, bytes: Box<[u8]>) -> SpiceDataContent {
-    SpiceDataContent::ContractCode { id: id.into(), bytes }
 }
 
 impl From<&ContractCodeId> for SpiceCodeId {

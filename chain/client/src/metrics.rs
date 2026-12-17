@@ -942,6 +942,33 @@ pub static SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES: LazyLock<IntCounterVec> =
         .unwrap()
     });
 
+pub static SPICE_DATA_SERVE_BACKGROUND_REFUSED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "near_spice_data_serve_background_refused_total",
+        "Spice data request items refused because their serve background budget is spent, by kind and budget",
+        &["kind", "budget"],
+    )
+    .unwrap()
+});
+
+pub static SPICE_DATA_SERVE_BACKGROUND_CHARGED_BYTES: LazyLock<IntCounterVec> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "near_spice_data_serve_background_charged_bytes_total",
+            "Bytes charged to the spice data serve background budgets, by kind and budget",
+            &["kind", "budget"],
+        )
+        .unwrap()
+    });
+
+pub static SPICE_DATA_SERVE_CODE_MISSING_FROM_TRIE: LazyLock<IntCounter> = LazyLock::new(|| {
+    try_create_int_counter(
+        "near_spice_data_serve_code_missing_from_trie_total",
+        "Spice contract code requests for code a served chunk accessed that its shard's trie no longer holds",
+    )
+    .unwrap()
+});
+
 pub static SPICE_DATA_REQUEST_FAULTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     try_create_int_counter_vec(
         "near_spice_data_request_faults_total",

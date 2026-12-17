@@ -25,8 +25,8 @@ impl RequesterFault {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Requester {
     /// Signed the request for this node with its validator key of the chain head's epoch or the
-    /// next; with none there, with its key of the epoch of a chunk a contract code item claims, or
-    /// the next.
+    /// next; with none there, with its key of the epoch of a block an item claims, or the next.
+    /// Says nothing of the epochs of the other items of the request.
     Verified(AccountId),
     /// Named by the request, with no validator key of those epochs to check it.
     Unverified(AccountId),

@@ -6,9 +6,7 @@ use crate::spice::chunk_validator_actor::{
     SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived, SpiceContractCodeDelivered,
     send_spice_chunk_endorsement,
 };
-use crate::spice::data_distributor_wire::{
-    Rejected, WireError, WireVerifier, wire_code_content, wire_content,
-};
+use crate::spice::data_distributor_wire::{Rejected, WireAnswer, WireError, WireVerifier};
 #[cfg(test)]
 use crate::spice::data_manager::ContractCodeId;
 pub use crate::spice::data_manager::{CodeNeedChange, NeedChange, RequesterFault};
@@ -16,8 +14,8 @@ use crate::spice::data_manager::{
     CodedId, ContractAccessesOutcome, ContractAccessesOutput, DATA_PARTS_RATIO, Decoded,
     EncodedData, EncodedLengthTooLarge, ParkedMessage, ParkedOutput, ParkedSenderFault,
     PartsOutcome, ProcessedBlockOutput, PullConfig, PullRequest, Push, PushError, ReceiptProofId,
-    RequestedItem, Requester, SenderFault, ServeError, ServeOutcome, ServePolicies, SpiceData,
-    SpiceDataManager, SpiceDataServer, encode,
+    RequestedItem, Requester, SenderFault, ServeConfig, ServeError, ServeOutcome, ServePolicies,
+    ServedData, SpiceData, SpiceDataManager, SpiceDataServer, encode,
 };
 use near_async::MultiSend;
 use near_async::MultiSenderFrom;
@@ -428,6 +426,7 @@ impl SpiceDataDistributorActor {
             chain_store.clone(),
             epoch_manager.clone(),
             ServePolicies::new(chain_store.clone(), epoch_manager.clone()),
+            ServeConfig::default(),
         );
         let wire = WireVerifier::new(chain_store.clone(), epoch_manager.clone());
         Self {
@@ -873,24 +872,30 @@ impl SpiceDataDistributorActor {
         item: &RequestedItem,
         requester: &Requester,
     ) -> Result<(), Error> {
-        let content = match self.data_server.requested_parts(signer.validator_id(), requester, item)
-        {
-            Ok(ServeOutcome::Served { id, commitment, parts }) => {
-                debug_assert!(matches!(
-                    item,
-                    RequestedItem::Coded { ordinals, .. } if ordinals.as_set().len() == parts.len()
-                ));
-                wire_content(&id, commitment, parts)
+        let answer = match self.data_server.requested_parts(
+            signer.validator_id(),
+            requester,
+            item,
+            self.clock.now(),
+        ) {
+            Ok(ServeOutcome::Served(data)) => {
+                debug_assert!(match (&data, item) {
+                    (ServedData::Coded { parts, .. }, RequestedItem::Coded { ordinals, .. }) => {
+                        ordinals.as_set().len() == parts.len()
+                    }
+                    (ServedData::Code { .. }, RequestedItem::ContractCode(_)) => true,
+                    _ => false,
+                });
+                WireAnswer::from(data)
             }
-            Ok(ServeOutcome::ServedCode { id, bytes }) => wire_code_content(&id, bytes),
             Ok(ServeOutcome::NotStored) => {
                 // TODO(spice): Make sure we send requests for data only after we know it may be
                 // available and make this into error.
                 tracing::debug!(target: "spice_data_distribution", ?item, ?requester, "received request for unknown data");
                 return Ok(());
             }
-            Ok(ServeOutcome::Refused(refusal)) => {
-                tracing::debug!(target: "spice_data_distribution", ?item, ?requester, ?refusal, "refused to serve the request");
+            Ok(ServeOutcome::Refused) => {
+                tracing::debug!(target: "spice_data_distribution", ?item, ?requester, "refused to serve the request: its background budgets are spent");
                 return Ok(());
             }
             Err(ServeError::Requester(fault)) => return Err(Error::RequesterFault(fault)),
@@ -900,23 +905,12 @@ impl SpiceDataDistributorActor {
                 return Ok(());
             }
         };
-        // TODO(spice): Check that requester is one of the recipients and implement a
-        // lower-priority way for other nodes that aren't validators (e.g. rpc nodes) to get
-        // data they require.
         // TODO(spice-data-distribution): Answer requesters without validator keys by route-back.
-        if let RequestedItem::Coded { id: CodedId::Witness(chunk_id), .. } = item {
+        let WireAnswer { content, accesses } = answer;
+        if let Some((chunk_id, accesses)) = accesses {
             // Sending accesses proves this node executed the chunk, so the requester can pull the
             // code the chunk accessed from this node.
-            // Witness GC deletes the accesses together with the witness, possibly after we read it.
-            let Some(accesses) = get_contract_accesses(
-                self.chain_store.store_ref(),
-                &chunk_id.block_hash,
-                chunk_id.shard_id,
-            ) else {
-                tracing::debug!(target: "spice_data_distribution", ?item, ?requester, "requested data was garbage collected");
-                return Ok(());
-            };
-            let accesses_msg = SpiceChunkContractAccesses::new(chunk_id.clone(), accesses, signer);
+            let accesses_msg = SpiceChunkContractAccesses::new(chunk_id, accesses, signer);
             self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
                 NetworkRequests::SpiceChunkContractAccesses(
                     vec![requester.account_id().clone()],

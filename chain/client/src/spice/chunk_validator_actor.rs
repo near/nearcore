@@ -379,9 +379,7 @@ impl Handler<SpiceContractCodeDelivered> for SpiceChunkValidatorActor {
         let SpiceContractCodeDelivered { code } = msg;
         let code_hash = code.code_hash().clone();
         let code = CodeBytes(code.into_bytes().into());
-        if let Err(err) = self.handle_contract_code_delivered(code_hash, code) {
-            tracing::error!(target: "spice_chunk_validator", ?err, "error handling delivered contract code");
-        }
+        self.handle_contract_code_delivered(code_hash, code);
     }
 }
 
@@ -405,7 +403,7 @@ impl Handler<SpanWrapped<SpiceChunkStateWitnessMessage>> for SpiceChunkValidator
             return;
         }
         let Some(signer) = self.validator_signer.get() else {
-            tracing::error!(target: "spice_chunk_validator", witness = ?msg.witness, "received a chunk state witness but this is not a validator node");
+            tracing::debug!(target: "spice_chunk_validator", chunk_id = ?msg.witness.chunk_id(), "received a chunk state witness but this is not a validator node");
             return;
         };
         if let Err(err) = self.process_chunk_state_witness(msg, signer) {
@@ -654,10 +652,10 @@ impl SpiceChunkValidatorActor {
     ) -> Result<(), Error> {
         let chunk_id = accesses.payload().chunk.clone();
         let epoch_id = self.epoch_manager.get_epoch_id(&chunk_id.block_hash)?;
-        let signer = self
-            .validator_signer
-            .get()
-            .ok_or_else(|| Error::NotAValidator("no signer".to_owned()))?;
+        let Some(signer) = self.validator_signer.get() else {
+            tracing::debug!(target: "spice_chunk_validator", ?chunk_id, "received contract accesses but this is not a validator node");
+            return Ok(());
+        };
         if self.forget_if_endorsed(&chunk_id, signer.validator_id()) {
             return Ok(());
         }
@@ -675,11 +673,7 @@ impl SpiceChunkValidatorActor {
 
     /// Handles contract code the data distributor fetched. Stores it for every pending chunk
     /// that misses it.
-    fn handle_contract_code_delivered(
-        &mut self,
-        code_hash: CodeHash,
-        code: CodeBytes,
-    ) -> Result<(), Error> {
+    fn handle_contract_code_delivered(&mut self, code_hash: CodeHash, code: CodeBytes) {
         let mut maybe_ready: Vec<SpiceChunkId> = Vec::new();
         for (chunk_id, entry) in &mut self.partial_chunk_data {
             if entry.store_code(&code_hash, &code) {
@@ -687,16 +681,15 @@ impl SpiceChunkValidatorActor {
             }
         }
         if maybe_ready.is_empty() {
-            return Ok(());
+            return;
         }
-        let signer = self
-            .validator_signer
-            .get()
-            .ok_or_else(|| Error::NotAValidator("no signer".to_owned()))?;
+        let Some(signer) = self.validator_signer.get() else {
+            tracing::debug!(target: "spice_chunk_validator", "not a validator, skipping validation of chunks made ready by delivered code");
+            return;
+        };
         for chunk_id in maybe_ready {
             self.validate_ready_candidates(&chunk_id, signer.clone());
         }
-        Ok(())
     }
 
     /// Adds a witness whose block is ready as a candidate of its chunk, unless our endorsement

@@ -299,7 +299,7 @@ fn a_code_request_from_a_validator_that_left_the_set_is_verified_with_its_chunks
 }
 
 #[test]
-fn a_coded_request_from_a_validator_that_left_the_set_stays_unverified() {
+fn a_coded_request_from_a_validator_that_left_the_set_is_verified_with_its_blocks_epoch_keys() {
     let (chain, blocks) = chain_with_blocks(1);
     let me = &producers()[0];
     let requester = &producers()[1];
@@ -309,7 +309,56 @@ fn a_coded_request_from_a_validator_that_left_the_set_stays_unverified() {
     let checked = test_checker(&chain).check_request(me, request);
 
     let (checked_requester, _items) = checked.unwrap().into_parts();
+    assert_eq!(checked_requester, Requester::Verified(requester.clone()));
+}
+
+#[test]
+fn a_coded_request_claiming_only_blocks_not_stored_from_a_validator_that_left_the_set_stays_unverified()
+ {
+    let (chain, _blocks) = chain_with_blocks(1);
+    let me = &producers()[0];
+    let requester = &producers()[1];
+    move_head_past(&chain, requester);
+    let request = SpiceDataRequest::new(
+        wants(1, &[0]),
+        BTreeSet::new(),
+        me,
+        &create_test_signer(requester.as_str()),
+    );
+
+    let checked = test_checker(&chain).check_request(me, request);
+
+    let (checked_requester, _items) = checked.unwrap().into_parts();
     assert_eq!(checked_requester, Requester::Unverified(requester.clone()));
+}
+
+#[test]
+fn a_coded_request_naming_this_node_after_it_left_the_set_and_signed_with_another_key_is_rejected()
+{
+    let (chain, blocks) = chain_with_blocks(1);
+    let me = &producers()[0];
+    move_head_past(&chain, me);
+    let request = proof_request(&blocks, me, &other_key_signer(me));
+
+    let checked = test_checker(&chain).check_request(me, request);
+
+    assert_matches!(checked, Err(WireError::Rejected(Rejected::InvalidSignature)));
+}
+
+#[test]
+fn a_coded_request_signed_with_a_rotated_out_key_is_rejected() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let me = &producers()[0];
+    let requester = &producers()[1];
+    let rotated = EpochId(hash(b"rotated"));
+    store_epoch_with_key(&chain, &rotated, &other_key_signer(requester));
+    move_head_to_epochs(&chain, rotated, rotated);
+    let rotated_out = create_test_signer(requester.as_str());
+    let request = proof_request(&blocks, me, &rotated_out);
+
+    let checked = test_checker(&chain).check_request(me, request);
+
+    assert_matches!(checked, Err(WireError::Rejected(Rejected::InvalidSignature)));
 }
 
 #[test]
