@@ -6,7 +6,6 @@ use near_async::messaging::{CanSend, IntoMultiSender};
 use near_async::time::Clock;
 use near_async::time::{Duration, Instant};
 use near_chain::chain::ChunkStateWitnessMessage;
-use near_chain::near_chain_primitives::error::QueryError;
 use near_chain::spice::core_writer_actor::ProcessedBlock;
 use near_chain::stateless_validation::processing_tracker::{
     ProcessingDoneTracker, ProcessingDoneWaiter,
@@ -40,7 +39,6 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::{ChunkHash, PartialEncodedChunk};
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::state_witness::ChunkStateWitness;
-use near_primitives::test_utils::create_test_signer;
 use near_primitives::transaction::{Action, ExecutionOutcomeWithIdAndProof, SignedTransaction};
 use near_primitives::types::{
     AccountId, Balance, BlockHeight, EpochId, Gas, NumSeats, ShardId, StateRoot,
@@ -48,12 +46,10 @@ use near_primitives::types::{
 use near_primitives::utils::MaybeValidated;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
-    AccountView, FinalExecutionOutcomeView, QueryRequest, QueryResponse, QueryResponseKind,
-    StateItem,
+    AccountView, FinalExecutionOutcomeView, QueryRequest, QueryResponseKind, StateItem,
 };
 use near_store::ShardUId;
 use near_store::db::metadata::DbKind;
-use near_vm_runner::logic::ProtocolVersion;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use time::ext::InstantExt as _;
@@ -524,38 +520,6 @@ impl TestEnv {
         self.rpc_handlers[id].process_tx(tx, false, false)
     }
 
-    /// This function used to be able to upgrade to a specific protocol version
-    /// but due to <https://github.com/near/nearcore/issues/8590> that
-    /// functionality does not work currently.  Hence it is renamed to upgrade
-    /// to the latest version.
-    pub fn upgrade_protocol_to_latest_version(&mut self) {
-        assert_eq!(self.clients.len(), 1, "at the moment, this support only a single client");
-
-        let tip = self.clients[0].chain.head().unwrap();
-        let epoch_id = self.clients[0]
-            .epoch_manager
-            .get_epoch_id_from_prev_block(&tip.last_block_hash)
-            .unwrap();
-        let block_producer =
-            self.clients[0].epoch_manager.get_block_producer(&epoch_id, tip.height).unwrap();
-
-        let mut block = self.clients[0].produce_block(tip.height + 1).unwrap().unwrap();
-        Arc::make_mut(&mut block).mut_header().resign(&create_test_signer(block_producer.as_str()));
-
-        let _ = self.clients[0]
-            .process_block_test_no_produce_chunk(block.into(), Provenance::NONE)
-            .unwrap();
-
-        for i in 0..self.clients[0].chain.epoch_length * 2 {
-            self.produce_block(0, tip.height + i + 2);
-        }
-    }
-
-    pub fn get_head_protocol_version(&self) -> ProtocolVersion {
-        let tip = self.clients[0].chain.head().unwrap();
-        self.clients[0].epoch_manager.get_epoch_protocol_version(&tip.epoch_id).unwrap()
-    }
-
     pub fn get_final_transaction_result(
         &self,
         tx_hash: &CryptoHash,
@@ -611,22 +575,6 @@ impl TestEnv {
             }
         }
         panic!("No client tracks shard {}", shard_id);
-    }
-
-    /// Passes the given query to the runtime adapter using the current head and returns a result.
-    pub fn query_view(&mut self, request: QueryRequest) -> Result<QueryResponse, QueryError> {
-        let head = self.clients[0].chain.head().unwrap();
-        let head_block = self.clients[0].chain.get_block(&head.last_block_hash).unwrap();
-        self.clients[0].runtime_adapter.query(
-            ShardUId::single_shard(),
-            &head_block.chunks()[0].prev_state_root(),
-            head.height,
-            0,
-            &head.prev_block_hash,
-            &head.last_block_hash,
-            head_block.header().epoch_id(),
-            &request,
-        )
     }
 
     pub fn query_state(&mut self, account_id: AccountId) -> Vec<StateItem> {

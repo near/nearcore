@@ -128,12 +128,6 @@ impl TestEnvBuilder {
         self
     }
 
-    /// Sets random seed for each client according to the provided HashMap.
-    pub fn clients_random_seeds(mut self, seeds: HashMap<AccountId, RngSeed>) -> Self {
-        self.seeds = seeds;
-        self
-    }
-
     /// Sets number of clients to given one.  To get [`AccountId`] used by the
     /// validator associated with the client the [`TestEnv::get_client_id`]
     /// method can be used.  Tests should not rely on any particular format of
@@ -371,12 +365,6 @@ impl TestEnvBuilder {
     /// is used.
     pub fn transaction_pool_size_limit(mut self, limit: Option<u64>) -> Self {
         self.transaction_pool_size_limit = limit;
-        self
-    }
-
-    /// Sets track_all_shards flag to true or false.
-    pub fn maybe_track_all_shards(mut self, track_all_shards: bool) -> Self {
-        self.track_all_shards = track_all_shards;
         self
     }
 
