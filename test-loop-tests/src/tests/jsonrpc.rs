@@ -522,8 +522,7 @@ fn test_tx_status_lists_receipts_of_cross_shard_transfer() {
     let mut env = TestLoopBuilder::new()
         .shard_layout(shard_layout)
         .enable_rpc()
-        .add_user_account(&sender, Balance::from_near(10))
-        .add_user_account(&receiver, Balance::from_near(10))
+        .add_user_accounts([&sender, &receiver], Balance::from_near(10))
         .build();
 
     // Apply: transfer between the shards and wait until it is executed.

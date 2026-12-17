@@ -689,8 +689,7 @@ fn test_incoming_receipt_body_gc_on_receiver_only_node() {
         .shard_layout(shard_layout)
         .epoch_length(EPOCH_LENGTH)
         .gc_num_epochs_to_keep(GC_NUM_EPOCHS_TO_KEEP)
-        .add_user_account(&sender, Balance::from_near(10))
-        .add_user_account(&receiver, Balance::from_near(10))
+        .add_user_accounts([&sender, &receiver], Balance::from_near(10))
         .add_non_validator_client(&observer)
         .config_modifier(move |config, client_index| {
             if client_index == 0 {

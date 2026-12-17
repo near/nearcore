@@ -253,8 +253,7 @@ fn test_spice_invalid_chunk_copied_to_cold_storage() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_incoming_receipts_of_invalid_chunk_copied_to_cold_storage() {
     init_test_logger();
 
@@ -321,8 +320,7 @@ fn test_spice_incoming_receipts_of_invalid_chunk_copied_to_cold_storage() {
         .run_until(|node| cold_head_height(node) > block_height, Duration::seconds(60));
     let archival_idx = env.archival_data_idx();
     let cold_store_sender = env.node_datas[archival_idx].cold_store_sender.as_ref().unwrap();
-    let cold_store_actor = env.test_loop.data.get(&cold_store_sender.actor_handle());
-    let cold_db = cold_store_actor.get_cold_db();
+    let cold_db = env.test_loop.data.get(&cold_store_sender.actor_handle()).get_cold_db();
     for receipt_id in &receipt_ids {
         assert!(
             cold_db.get_raw_bytes(DBCol::Receipts, receipt_id.as_ref()).is_some(),
@@ -364,7 +362,7 @@ fn invalid_chunk_with_incoming_receipts(
             .map(|metadata| {
                 metadata
                     .iter()
-                    .filter(|entry| matches!(entry.source(), ReceiptSource::Incoming))
+                    .filter(|entry| *entry.source() == ReceiptSource::Incoming)
                     .map(|entry| *entry.receipt_id())
                     .collect()
             })
