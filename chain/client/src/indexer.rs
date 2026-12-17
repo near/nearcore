@@ -116,6 +116,8 @@ pub async fn build_streamer_message(
         .collect::<Vec<_>>();
 
     for chunk in chunks {
+        // TODO(spice-indexer): spice chunks carry no receipts, so `receipts` is empty; fill it from
+        // the outgoing receipts of the previous execution.
         let ChunkView { transactions, author, header, receipts: chunk_prev_outgoing_receipts } =
             chunk;
 
@@ -353,6 +355,8 @@ impl IndexerViewClientFetcher {
         tracing::debug!(target: INDEXER, height = block.header.height,  "fetch chunks for block");
         let mut futures = FuturesUnordered::new();
         for chunk in &block.chunks {
+            // TODO(spice-indexer): under spice a shard without a new chunk still executes its
+            // incoming and delayed receipts; build its shard from that execution too.
             if !chunk.is_new_chunk(block.header.height) {
                 continue;
             }
