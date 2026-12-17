@@ -1243,7 +1243,7 @@ impl Client {
             return;
         }
 
-        let peer_height = self.verified_peer_heights.get(peer_id);
+        let peer_height = self.verified_peer_heights.get(peer_id, &trusted_tip);
         if peer_height >= Some(height) {
             return;
         }
@@ -1251,8 +1251,9 @@ impl Client {
         if !self.verify_header_approvals_cached(header, &trusted_tip, peer_id) {
             return;
         }
-        let epoch_id = header.epoch_id();
-        self.verified_peer_heights.record(peer_id, *header.hash(), height, *epoch_id);
+        let header_hash = *header.hash();
+        let epoch_id = *header.epoch_id();
+        self.verified_peer_heights.record(peer_id, header_hash, height, epoch_id, &trusted_tip);
     }
 
     /// Whether `header` is in an epoch `trusted_tip` trusts and its approvals
@@ -1283,7 +1284,8 @@ impl Client {
 
     /// Drops the verified peer heights that no longer count: those at or below
     /// the head and those proved in an epoch the trusted tip does not trust.
-    /// The readers skip such entries anyway, so this only frees them.
+    /// Every read of the map skips such entries anyway, so this only frees
+    /// them.
     pub(crate) fn prune_verified_peer_heights(&mut self) {
         let Ok(head) = self.chain.head() else {
             return;

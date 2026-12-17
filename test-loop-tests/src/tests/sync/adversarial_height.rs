@@ -17,8 +17,10 @@ use crate::utils::account::create_account_id;
 use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::transactions::{execute_money_transfers, make_accounts};
+use assert_matches::assert_matches;
 use near_async::messaging::{CanSend, Sender};
 use near_async::time::Duration;
+use near_chain::Error;
 use near_chain_configs::TrackedShardsConfig;
 use near_client::BlockResponse;
 use near_client::Client;
@@ -332,6 +334,13 @@ fn test_synced_node_ignores_far_ahead_block_from_old_epoch() {
     let forged_height = head.height + far_horizon_height(epoch_length);
     let forged_block =
         forge_block_in_genesis_epoch(env.node(0).client(), &head_block, forged_height);
+
+    // The signatures on the forged block are valid for the genesis epoch, so
+    // the epoch check alone is what makes the chain reject its approvals.
+    let node = env.node(0);
+    let chain = &node.client().chain;
+    let result = chain.verify_header_approvals_without_ancestry(forged_block.header(), &head);
+    assert_matches!(result, Err(Error::EpochOutOfBounds(_)));
 
     // Create a fictitious peer id for the adversary.
     let adversary_key = SecretKey::from_seed(KeyType::ED25519, "adversary");
