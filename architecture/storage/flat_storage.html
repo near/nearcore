@@ -269,30 +269,110 @@ real DB cost better.</p>
 <h1 id="code-guide"><a class="header" href="#code-guide">Code guide</a></h1>
 <p>Here we describe structures used for flat storage implementation.</p>
 <h2 id="flatstorage"><a class="header" href="#flatstorage">FlatStorage</a></h2>
-<p>This is the main structure which owns information about ValueRefs for all keys from some fixed
-shard for some set of blocks. It is shared by multiple threads, so it is guarded by RwLock:</p>
+<p>This is the main structure that tracks which blocks are supported by flat storage for a single
+<code>ShardUId</code> and how to answer state queries for them. Conceptually it keeps two kinds of data:</p>
 <ul>
-<li>Chain thread, because it sends queries like:
+<li>the <strong>flat head</strong>, a <code>BlockInfo</code> describing the block whose full key/value mapping is stored in
+<code>DBCol::FlatState</code>, and</li>
+<li>a set of <strong>cached deltas</strong> (<code>FlatStateDelta</code>) for blocks above the flat head, stored both on
+disk and in memory.</li>
+</ul>
+<p><code>FlatStorage</code> is shared across multiple threads (chain processing, chunk application, view
+clients), so it is wrapped in <code>RwLock</code> and all operations are done through <code>&amp;self</code>.</p>
+<p>The most important methods are:</p>
 <ul>
-<li>&quot;new block B was processed by chain&quot; - supported by add_block</li>
-<li>&quot;flat storage head can be moved forward to block B&quot; - supported by update_flat_head</li>
+<li><code>add_delta(delta: FlatStateDelta)</code> — records state changes for a newly processed block. The
+method caches the delta in memory and returns a <code>FlatStoreUpdateAdapter</code> that writes it to
+<code>DBCol::FlatStateChanges</code>/<code>DBCol::FlatStateDeltaMetadata</code>; the caller commits it together with
+the rest of the block's changes. It ensures that the new block is reachable from the current
+flat head.</li>
+<li><code>update_flat_head(block_hash: &amp;CryptoHash)</code> — moves the flat head to the given block.
+Internally it finds a path from the current flat head to <code>block_hash</code>, applies the corresponding
+deltas to <code>DBCol::FlatState</code>, updates <code>DBCol::FlatStorageStatus</code> with the new <code>flat_head</code>, and
+garbage‑collects old deltas from disk and memory.</li>
+<li><code>clear_state(store_update: &amp;mut FlatStoreUpdateAdapter)</code> — removes all flat state values and
+deltas for this shard from the database and marks the status as <code>FlatStorageStatus::Empty</code>.</li>
+<li><code>get_head_hash()</code> — returns the hash of the current flat head block.</li>
+<li><code>hold_flat_head()</code> — returns a <code>FlatHeadHold</code> guard. While any guard is alive, calls to
+<code>update_flat_head</code> are no‑ops. Several holds can exist at once, for example from a state
+snapshot and from background memtrie loading.</li>
+</ul>
+<h2 id="flatstoragemanager"><a class="header" href="#flatstoragemanager">FlatStorageManager</a></h2>
+<p><code>FlatStorageManager</code> owns <code>FlatStorage</code> instances for all shards known to the runtime and provides
+thread‑safe access to them. It is responsible for wiring flat storage into block processing,
+initialization and resharding logic.</p>
+<p>Its main responsibilities are:</p>
+<ul>
+<li>
+<p><strong>Initialization</strong></p>
+<ul>
+<li><code>set_flat_storage_for_genesis(...)</code> — sets up the initial <code>FlatStorageStatus::Ready</code> for a
+shard at the genesis block in an empty database.</li>
+<li><code>create_flat_storage_for_shard(shard_uid)</code> — constructs an in‑memory <code>FlatStorage</code> for the
+given shard based on the status and deltas stored on disk and registers it in the manager.</li>
 </ul>
 </li>
-<li>Thread that applies a chunk, because it sends read queries &quot;what is the ValueRef for key for block B&quot;</li>
-<li>View client (not fully decided)</li>
-</ul>
-<p>Requires ChainAccessForFlatStorage on creation because it needs to know the tree of blocks after
-the flat storage head, to support getting queries correctly.</p>
-<h2 id="flatstoragemanager"><a class="header" href="#flatstoragemanager">FlatStorageManager</a></h2>
-<p>It holds all FlatStorages which NightshadeRuntime knows about and:</p>
+<li>
+<p><strong>Tracking per‑block changes and advancing the head</strong></p>
 <ul>
-<li>provides views for flat storage for some fixed block - supported by new_flat_state_for_shard</li>
-<li>sets initial flat storage state for genesis block - set_flat_storage_for_genesis</li>
-<li>adds/removes/gets flat storage if we started/stopped tracking a shard or need to create a view - create_flat_storage_for_shard, etc.</li>
+<li><code>save_flat_state_changes(block_hash, prev_hash, height, shard_uid, state_changes)</code> — converts
+<code>RawStateChangesWithTrieKey</code> for a block into a <code>FlatStateDelta</code> and either
+<ul>
+<li>calls <code>FlatStorage::add_delta</code> if flat storage is already loaded for this shard, or</li>
+<li>persists the delta on disk so it can be picked up later when flat storage is created.
+It returns a <code>FlatStoreUpdateAdapter</code> that must be committed together with trie changes.</li>
+</ul>
+</li>
+<li><code>update_flat_storage_for_shard(shard_uid, new_flat_head)</code> — asks the corresponding
+<code>FlatStorage</code> to advance its flat head to <code>new_flat_head</code>, applying and
+garbage‑collecting deltas as needed. Fork‑related <code>BlockNotSupported</code> errors are logged and
+ignored; other errors are treated as fatal.</li>
+</ul>
+</li>
+<li>
+<p><strong>Serving read views</strong></p>
+<ul>
+<li><code>chunk_view(shard_uid, block_hash) -&gt; Option&lt;FlatStorageChunkView&gt;</code> — if flat storage exists
+for the shard, returns a <code>FlatStorageChunkView</code> that can be attached to a <code>Trie</code> to answer
+reads for the state as of <code>block_hash</code>. If flat storage is still being created in the
+background, returns <code>None</code>.</li>
+</ul>
+</li>
+<li>
+<p><strong>Lifecycle, resharding and snapshots</strong></p>
+<ul>
+<li><code>remove_flat_storage_for_shard(shard_uid, store_update)</code> — removes the <code>FlatStorage</code> object
+from memory and calls <code>FlatStorage::clear_state</code> to delete all related data from disk.</li>
+<li><code>resharding_catchup_height_reached(...)</code> — inspects <code>FlatStorageStatus</code> for a set of shards
+undergoing resharding and reports how far their resharding catchup has progressed.</li>
+<li><code>want_snapshot(block_hash, min_chunk_prev_height)</code> and <code>snapshot_taken(block_hash)</code> — coordinate
+state snapshots with flat storage. <code>want_snapshot</code> takes a hold on every <code>FlatStorage</code> and
+keeps the guards in the pending snapshot; <code>snapshot_taken</code> for the same block hash drops them.</li>
+<li><code>snapshot_height_wanted()</code> / <code>snapshot_hash_wanted()</code> — expose the requested snapshot point to
+other components (for example, resharding logic) so they do not advance beyond it.</li>
+</ul>
+</li>
 </ul>
 <h2 id="flatstoragechunkview"><a class="header" href="#flatstoragechunkview">FlatStorageChunkView</a></h2>
-<p>Interface for getting ValueRefs from flat storage for some shard for some fixed block, supported
-by get_ref method.</p>
+<p><code>FlatStorageChunkView</code> is a lightweight read‑only view over flat storage for a given shard and a
+given block. It is created by <code>FlatStorageManager::chunk_view</code> and is then passed into <code>Trie</code> so
+that trie lookups can be served from flat storage instead of walking the on‑disk trie.</p>
+<p>The core methods are:</p>
+<ul>
+<li><code>get_value(&amp;self, key: &amp;[u8]) -&gt; Result&lt;Option&lt;FlatStateValue&gt;, StorageError&gt;</code> — returns the
+flat‑state value for a raw trie key as of the block associated with this view. The return type is
+<code>FlatStateValue</code>, which is either a <code>Ref(ValueRef)</code> or an <code>Inlined(Vec&lt;u8&gt;)</code>. In the trie layer
+this is converted into an <code>OptimizedValueRef</code>, so that inlined values can be used directly while
+still preserving correct gas accounting.</li>
+<li><code>contains_key(&amp;self, key: &amp;[u8]) -&gt; Result&lt;bool, StorageError&gt;</code> — checks whether the given key
+is present in the flat state for this block.</li>
+<li><code>iter_range(&amp;self, from: Option&lt;&amp;[u8]&gt;, to: Option&lt;&amp;[u8]&gt;) -&gt; FlatStateIterator</code> — iterates over
+flat‑state entries in a given key range for the shard, reading from <code>DBCol::FlatState</code> at the
+current flat head. It does not apply the deltas between the flat head and the view's block, so
+it can return older values than <code>get_value</code>. This is primarily used for range queries and tools.</li>
+<li><code>get_head_hash(&amp;self) -&gt; CryptoHash</code> and <code>shard_uid(&amp;self) -&gt; ShardUId</code> — expose the underlying
+flat storage head and shard identity for observability and debugging.</li>
+</ul>
 <h2 id="other-notes"><a class="header" href="#other-notes">Other notes</a></h2>
 <h3 id="chain-dependency"><a class="header" href="#chain-dependency">Chain dependency</a></h3>
 <p>If storage is fully empty, then we need to create flat storage from scratch. FlatStorage is stored
@@ -301,12 +381,11 @@ and dependency hierarchy should be the same. But at the same time, we parse gene
 creation. That’s why FlatStorageManager has set_flat_storage_for_genesis method which is called
 during Chain creation.</p>
 <h3 id="regular-block-processing-vs-catchups"><a class="header" href="#regular-block-processing-vs-catchups">Regular block processing vs. catchups</a></h3>
-<p>For these two use cases we have two different flows: first one is handled in Chain.postprocess_block,
-the second one in Chain.block_catch_up_postprocess. Both, when results of applying chunk are ready,
-should call Chain.process_apply_chunk_result → RuntimeAdapter.get_flat_storage_for_shard →
-FlatStorage.add_block, and when results of applying ALL processed/postprocessed chunks are ready,
-should call RuntimeAdapter.get_flat_storage_for_shard → FlatStorage.update_flat_head.</p>
-<p>(because applying some chunk may result in error and we may need to exit there without updating flat head - ?)</p>
+<p>For these two use cases we have two different flows: first one is handled in Chain.postprocess_ready_block,
+the second one in Chain.block_catch_up_postprocess. In both, ChainUpdate.process_apply_chunk_result
+saves the results of each applied chunk and calls FlatStorageManager.save_flat_state_changes, which
+calls FlatStorage.add_delta. After that, Chain.update_flat_storage_and_memtrie calls
+FlatStorageManager.update_flat_storage_for_shard for each shard to move the flat head.</p>
 
                     </main>
 

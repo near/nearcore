@@ -160,7 +160,8 @@
     prev_hash: BlockHash,
     height: BlockHeight,
     epoch_id: EpochId,
-    last_final_block_hash: BlockHash,
+    last_final_block: BlockHash,
+    last_ds_final_block: BlockHash,
     approvals: Vec&lt;Option&lt;Signature&gt;&gt;
     ...
 }
@@ -212,7 +213,7 @@ struct Approval {
     if header.height &lt;= self.head_height:
         return
 
-    last_final_block = store.get_block(header.last_final_block_hash)
+    last_final_block = store.get_block(header.last_final_block)
 
     self.head_height = header.height
     self.head_hash = block.hash()
@@ -264,11 +265,10 @@ def send_approval(self, target_height):
 <!-- cspell:ignore isinstance -->
 <p>We first define a convenience function to fetch approvals that can be included in a block at particular height:</p>
 <pre><code class="language-python">def get_approvals(self, target_height):
-    return [approval for approval
-                     in self.approvals
-                     if approval.target_height == target_height and
-                        (isinstance(approval.inner, Skip) and approval.prev_height == self.head_height or
-                         isinstance(approval.inner, Endorsement) and approval.prev_hash == self.head_hash)]
+    return [approval for approval in self.approvals
+            if approval.target_height == target_height and
+               ((isinstance(approval.inner, Skip) and approval.inner.height == self.head_height) or
+                (isinstance(approval.inner, Endorsement) and approval.inner.block_hash == self.head_hash))]
 </code></pre>
 <p>A block producer assigned for a particular height produces a block at that height whenever they have <code>get_approvals</code> return approvals from block producers whose stake collectively exceeds 2/3 of the total stake.</p>
 <h2 id="finality-condition"><a class="header" href="#finality-condition">Finality condition</a></h2>
