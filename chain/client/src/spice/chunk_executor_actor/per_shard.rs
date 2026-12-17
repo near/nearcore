@@ -33,7 +33,9 @@ use near_network::types::PeerManagerAdapter;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sandbox::state_patch::SandboxStatePatch;
 use near_primitives::shard_layout::ShardLayout;
-use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardChunkHeader, StateSyncInfo};
+use near_primitives::sharding::{
+    ReceiptProof, ShardChunk, ShardChunkHeader, ShardProof, StateSyncInfo,
+};
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::{CodeHash, ContractUpdates};
@@ -45,8 +47,8 @@ use near_primitives::validator_signer::ValidatorSigner;
 use near_runtime::SignedValidPeriodTransactions;
 use near_store::DBCol;
 use near_store::ShardUId;
+use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
-use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tracing::instrument;
@@ -680,21 +682,6 @@ impl PerShardChunkExecutor {
             new_chunk_result,
             &self.config,
         )?;
-        // Chunks carry no receipts, so save the bodies of the incoming receipts here. This shares
-        // `store_update` with the `ChunkExtra` write, so a replay does not count them twice.
-        let prev_hash = block.header().prev_hash();
-        let prev_shard_layout =
-            self.epoch_manager.get_shard_layout(&self.epoch_manager.get_epoch_id(prev_hash)?)?;
-        let incoming_receipts = collect_receipts(&self.get_receipt_proofs_for_shard(
-            prev_hash,
-            &prev_shard_layout,
-            shard_id,
-        ));
-        store_update.chain_store_update().set_spice_incoming_receipts(
-            &block_hash,
-            shard_id,
-            &incoming_receipts,
-        );
         store_update.commit();
         let final_execution_head =
             self.advance_final_execution_head(&block_hash).unwrap_or_else(|err| {
@@ -978,7 +965,12 @@ impl PerShardChunkExecutor {
         let store = self.chain_store.store();
         let mut store_update = store.store_update();
         for proof in receipt_proofs {
-            save_receipt_proof(&mut store_update, &block_hash, &proof)
+            // A replay produces the same proofs again, and the network may have delivered them
+            // first. All proof writes run on this actor, so the check cannot race another write.
+            let ShardProof { from_shard_id, to_shard_id, .. } = proof.1;
+            if !self.chain_store.receipt_proof_exists(block_hash, to_shard_id, from_shard_id) {
+                save_receipt_proof(&mut store_update, &block_hash, &proof)
+            }
         }
         store_update.commit();
     }

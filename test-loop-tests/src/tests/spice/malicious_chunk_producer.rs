@@ -254,12 +254,12 @@ fn test_spice_invalid_chunk_copied_to_cold_storage() {
 
 #[test]
 #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_spice_incoming_receipts_of_invalid_chunk_copied_to_cold_storage() {
+fn test_spice_receipts_of_invalid_chunk_copied_to_cold_storage() {
     init_test_logger();
 
     // Setup: two shards with one user account on each, a node that produces only invalid chunks,
     // and a cold archival node whose hot store keeps few epochs. Without receipt-to-tx rows, which
-    // also list the receipt ids, the incoming receipt ids are the only record of the bodies.
+    // also list the receipt ids, the receipt proofs are the only record of the bodies.
     let epoch_length = 5;
     let sender = create_account_id("account0");
     let receiver = create_account_id("account9");
@@ -285,7 +285,7 @@ fn test_spice_incoming_receipts_of_invalid_chunk_copied_to_cold_storage() {
     ));
 
     // Apply: send a transfer each way every block, until a shard whose chunk is invalid has
-    // applied incoming receipts. Nonces are counted here, since the state lags behind the head.
+    // produced receipts for the other shard. Nonces are counted here, since the state lags behind the head.
     let mut nonces = HashMap::new();
     for account in [&sender, &receiver] {
         nonces.insert(account.clone(), env.archival_node().get_next_nonce(account));
@@ -307,15 +307,15 @@ fn test_spice_incoming_receipts_of_invalid_chunk_copied_to_cold_storage() {
             env.validator().submit_tx(tx);
         }
         env.archival_runner().run_for_number_of_blocks(1);
-        target = invalid_chunk_with_incoming_receipts(&env.archival_node());
+        target = invalid_chunk_with_produced_receipts(&env.archival_node());
         if target.is_some() {
             break;
         }
     }
     let (block_height, receipt_ids) =
-        target.expect("no shard with an invalid chunk applied incoming receipts");
+        target.expect("no shard with an invalid chunk produced receipts");
 
-    // Check: once cold storage passes the block, it holds every incoming receipt body.
+    // Check: once cold storage passes the block, it holds every receipt body.
     env.archival_runner()
         .run_until(|node| cold_head_height(node) > block_height, Duration::seconds(60));
     let archival_idx = env.archival_data_idx();
@@ -342,9 +342,9 @@ fn test_spice_incoming_receipts_of_invalid_chunk_copied_to_cold_storage() {
     }
 }
 
-/// The height and incoming receipt ids of a canonical block in which a shard with an invalid
-/// chunk applied incoming receipts, if there is one.
-fn invalid_chunk_with_incoming_receipts(
+/// The height and receipt ids of a canonical block in which a shard with an invalid chunk produced
+/// receipts, if there is one.
+fn invalid_chunk_with_produced_receipts(
     node: &TestLoopNode,
 ) -> Option<(BlockHeight, Vec<CryptoHash>)> {
     let chain_store = node.client().chain.chain_store();
@@ -356,11 +356,17 @@ fn invalid_chunk_with_incoming_receipts(
         let Some(chunk) = chunks.iter().find(|c| c.chunk_hash() == &chunk_hash) else {
             continue;
         };
-        let receipt_ids = node
-            .store()
-            .chain_store()
-            .get_spice_incoming_receipt_ids(&block_hash, chunk.shard_id())
-            .unwrap_or_default();
+        let receipt_ids: Vec<CryptoHash> = chunks
+            .iter()
+            .filter_map(|to_chunk| {
+                node.store().chain_store().get_receipt_proof(
+                    &block_hash,
+                    to_chunk.shard_id(),
+                    chunk.shard_id(),
+                )
+            })
+            .flat_map(|proof| proof.0.into_iter().map(|receipt| *receipt.receipt_id()))
+            .collect();
         if !receipt_ids.is_empty() {
             return Some((height, receipt_ids));
         }

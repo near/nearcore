@@ -18,15 +18,24 @@ use std::sync::Arc;
 
 // We depend on stored receipts for distribution, so we need to store receipt proof and not only
 // Vec<Receipt>.
+//
+// Spice chunks carry no receipts, so the proof is also where a node gets the receipt bodies, as
+// non-spice gets them from a partial chunk: save each body in `DBCol::Receipts` and increment its
+// refcount. Garbage collection of the proof decrements it. The caller must not save a proof that
+// is already stored, or the bodies are counted twice.
 pub(crate) fn save_receipt_proof(
     store_update: &mut StoreUpdate,
     block_hash: &CryptoHash,
     receipt_proof: &ReceiptProof,
 ) {
-    let &ReceiptProof(_, ShardProof { from_shard_id, to_shard_id, .. }) = receipt_proof;
-    let key = get_receipt_proof_key(block_hash, from_shard_id, to_shard_id);
+    let ReceiptProof(receipts, ShardProof { from_shard_id, to_shard_id, .. }) = receipt_proof;
+    let key = get_receipt_proof_key(block_hash, *from_shard_id, *to_shard_id);
     let value = borsh::to_vec(&receipt_proof).unwrap();
     store_update.set(DBCol::receipt_proofs(), &key, &value);
+    for receipt in receipts {
+        let bytes = borsh::to_vec(receipt).expect("borsh cannot fail");
+        store_update.increment_refcount(DBCol::Receipts, receipt.get_hash().as_ref(), &bytes);
+    }
 }
 
 fn set_witness(
