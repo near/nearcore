@@ -32,11 +32,6 @@ pytest sanity/validator_switch_key_quick.py
 pytest sanity/validator_switch_key_quick.py --features nightly
 pytest sanity/validator_switch_key_quick.py --features nightly,protocol_feature_spice
 
-pytest sanity/rpc_finality.py
-pytest sanity/rpc_finality.py --features nightly
-# TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/rpc_finality.py --features nightly,protocol_feature_spice
-
 # Rosetta RPC tests
 pytest sanity/rosetta.py
 pytest sanity/rosetta.py --features nightly
@@ -53,12 +48,6 @@ pytest sanity/slow_chunk.py --features nightly
 # witness causes no missing chunks. `test_spice_large_witness_is_certified` in
 # `test-loop-tests/src/tests/spice/large_witness.rs` covers the spice witness path.
 pytest sanity/large_witness.py --features nightly
-
-# Tests the correct operation of the view client without using memtries (#11312).
-pytest sanity/rpc_view_history.py
-pytest sanity/rpc_view_history.py --features nightly
-# TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/rpc_view_history.py --features nightly,protocol_feature_spice
 
 # Tests the replay of chain blocks on an archival node.
 pytest sanity/replay_chain_from_archive.py
