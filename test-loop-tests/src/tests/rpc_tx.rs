@@ -119,30 +119,31 @@ fn test_rpc_send_included_transaction_again_returns_its_outcome() {
 fn test_rpc_tx_status_lists_receipts_of_outcomes() {
     init_test_logger();
 
-    // Setup: an RPC node, a sender, and a contract account with the test contract. The gas price
-    // is at least the price gas is bought at, so no transaction gets a refund receipt.
+    // Setup: an RPC node, a sender, and a contract account with the test contract.
     let sender = create_account_id("sender");
     let contract = create_account_id("contract");
-    let gas_price = Balance::from_yoctonear(1_000_000_000);
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
-        .gas_prices(gas_price, gas_price)
         .add_user_accounts([&sender, &contract], Balance::from_near(100))
         .build();
 
-    // Apply and check: a contract deploy goes to the signer's own account, so its only receipt is
-    // the local one, which the status does not list.
+    // Apply and check: the final status lists a receipt for every receipt outcome, gas refunds
+    // included. A contract deploy goes to the signer's own account, so the status does not list
+    // its local receipt, and lists only the refund of the gas bought for it.
     let deploy = env.rpc_node().tx_deploy_test_contract(&contract);
     broadcast_tx_commit(&mut env, &deploy);
-    let outcome = tx_status(&mut env, deploy.get_hash(), &contract);
-    assert_eq!(outcome.receipts, vec![]);
+    let outcome = tx_status(&mut env, deploy.get_hash(), &contract, TxExecutionStatus::Final);
     assert_receipts_match_outcomes(&outcome);
+    let [refund] = &outcome.receipts[..] else {
+        panic!("expected only the refund receipt, got {:?}", outcome.receipts);
+    };
+    assert!(refund.predecessor_id.is_system(), "not a refund: {refund:?}");
 
-    // Apply and check: a transfer and a function call go to another account, so the status lists
-    // a receipt for every receipt outcome, the receipt the transaction created included.
+    // Apply and check: a transfer and a function call go to another account, so the status also
+    // lists the receipt each transaction created.
     let transfer = env.rpc_node().tx_send_money(&sender, &contract, Balance::from_near(1));
     broadcast_tx_commit(&mut env, &transfer);
-    let outcome = tx_status(&mut env, transfer.get_hash(), &sender);
+    let outcome = tx_status(&mut env, transfer.get_hash(), &sender, TxExecutionStatus::Final);
     assert_receipts_match_outcomes(&outcome);
 
     let mut key_value = 42u64.to_le_bytes().to_vec();
@@ -156,7 +157,7 @@ fn test_rpc_tx_status_lists_receipts_of_outcomes() {
         Gas::from_teragas(300),
     );
     broadcast_tx_commit(&mut env, &call);
-    let outcome = tx_status(&mut env, call.get_hash(), &sender);
+    let outcome = tx_status(&mut env, call.get_hash(), &sender, TxExecutionStatus::Final);
     assert_receipts_match_outcomes(&outcome);
 
     // Check: `EXPERIMENTAL_tx_status`, the deprecated name of `tx_status` that nodes still serve,
@@ -166,7 +167,7 @@ fn test_rpc_tx_status_lists_receipts_of_outcomes() {
             tx_hash: call.get_hash(),
             sender_account_id: sender.clone(),
         },
-        wait_until: TxExecutionStatus::ExecutedOptimistic,
+        wait_until: TxExecutionStatus::Final,
     };
     #[allow(deprecated)]
     let response = env
@@ -230,7 +231,8 @@ fn test_rpc_tx_status_includes_cross_contract_receipt() {
     // Check: the executed status waits for the `ext_sha256` receipt and lists it with its
     // successful outcome. The RPC used to treat the last outgoing receipt as a refund and return
     // before it ran (#13872).
-    let outcome = tx_status(&mut env, call.get_hash(), &user);
+    let outcome =
+        tx_status(&mut env, call.get_hash(), &user, TxExecutionStatus::ExecutedOptimistic);
     let function_call_receipts: Vec<_> = outcome
         .receipts
         .iter()
@@ -336,11 +338,13 @@ fn broadcast_tx_commit(env: &mut TestLoopEnv, tx: &SignedTransaction) -> FinalEx
     outcome
 }
 
-/// Asks the `tx_status` method for the executed status of a transaction, with its receipts.
+/// Asks the `tx_status` method for the status of a transaction, with its receipts, waiting until
+/// `wait_until`.
 fn tx_status(
     env: &mut TestLoopEnv,
     tx_hash: CryptoHash,
     sender_account_id: &AccountId,
+    wait_until: TxExecutionStatus,
 ) -> FinalExecutionOutcomeWithReceiptView {
     let sender_account_id = sender_account_id.clone();
     let response = env
@@ -349,7 +353,7 @@ fn tx_status(
             |client| {
                 client.tx_status(RpcTransactionStatusRequest {
                     transaction_info: TransactionInfo::TransactionId { tx_hash, sender_account_id },
-                    wait_until: TxExecutionStatus::ExecutedOptimistic,
+                    wait_until,
                 })
             },
             Duration::seconds(10),
