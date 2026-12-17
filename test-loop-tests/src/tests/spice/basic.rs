@@ -994,6 +994,39 @@ fn test_spice_block_rejected_on_chunk_execution_root_mismatch() {
 }
 
 #[spice_only_test]
+fn test_spice_block_rejected_on_non_default_prev_state_root() {
+    init_test_logger();
+
+    let validators_spec = create_validators_spec(1, 0);
+    let producer = validators_spec_clients(&validators_spec)[0].clone();
+    let mut env = TestLoopBuilder::new().validators_spec(validators_spec).build();
+
+    let mut node = env.node_mut(0);
+    let client = &mut node.client_actor().client;
+
+    // Use an already-produced block: it carries valid doomslug approvals, so
+    // processing the tampered copy reaches the state root check instead of
+    // failing the earlier approvals check.
+    let head = client.chain.head().unwrap();
+    let mut block = client.chain.get_block(&head.last_block_hash).unwrap();
+    assert_eq!(block.header().prev_state_root(), &CryptoHash::default());
+
+    // With spice the header state root must stay default. Set it to something else
+    // and resign so the block is otherwise valid.
+    let signer = create_test_signer(producer.as_str());
+    {
+        let block = Arc::make_mut(&mut block);
+        block.mut_header().set_prev_state_root(CryptoHash::hash_bytes(b"non-default state root"));
+        block.mut_header().resign(&signer);
+    }
+
+    // `start_process_block` returns after validation. If the block passed validation,
+    // `process_block_test` would wait for chunk application, which runs as test loop events.
+    let result = client.start_process_block(block.into(), Provenance::NONE);
+    assert_matches!(result, Err(Error::InvalidStateRoot));
+}
+
+#[spice_only_test]
 fn test_spice_chunk_certifying_block_index() {
     init_test_logger();
 

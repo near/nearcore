@@ -1060,6 +1060,12 @@ impl Chain {
 
             if ProtocolFeature::Spice.enabled(epoch_protocol_version) {
                 validate_spice_chunk_endorsements_in_header(header)?;
+                // With spice chunks don't contain prev_state_roots, so the block producer sets
+                // the header state root to the default hash.
+                // TODO(spice): check against the state root of the appropriate executed block.
+                if header.prev_state_root() != &CryptoHash::default() {
+                    return Err(Error::InvalidStateRoot);
+                }
             } else {
                 validate_chunk_endorsements_in_header(self.epoch_manager.as_ref(), header)?;
             }
