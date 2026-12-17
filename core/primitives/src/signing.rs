@@ -189,8 +189,7 @@ mod tests {
 
         // Honest wire path: untouched bytes deserialize and verify.
         let round_tripped = SignedMessage::<Alpha>::try_from_slice(&bytes).unwrap();
-        let payload =
-            round_tripped.verify(&public_key).expect("untouched round trip must verify");
+        let payload = round_tripped.verify(&public_key).expect("untouched round trip must verify");
         assert_eq!(payload.payload, vec![1, 2, 3, 4, 5]);
 
         // Payload tampering: `Vec<u8>` borsh is 4-byte LE length + bytes, so
