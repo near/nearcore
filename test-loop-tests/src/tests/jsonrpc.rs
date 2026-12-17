@@ -2,6 +2,7 @@ use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
 use crate::setup::peer_manager_actor::HandlerResult;
 use crate::utils::account::{create_account_id, create_validator_id};
+use crate::utils::node::assert_receipts_match_outcomes;
 use crate::utils::sharded_rpc::assert_rpc_error;
 use assert_matches::assert_matches;
 use axum::http::StatusCode;
@@ -552,13 +553,5 @@ fn test_tx_status_lists_receipts_of_cross_shard_transfer() {
     else {
         panic!("tx_status returned no outcome with receipts");
     };
-    let outcome_receipt_ids: HashSet<_> = outcome
-        .final_outcome
-        .receipts_outcome
-        .iter()
-        .map(|receipt_outcome| receipt_outcome.id)
-        .collect();
-    let receipt_ids: HashSet<_> =
-        outcome.receipts.iter().map(|receipt| receipt.receipt_id).collect();
-    assert_eq!(receipt_ids, outcome_receipt_ids);
+    assert_receipts_match_outcomes(&outcome);
 }

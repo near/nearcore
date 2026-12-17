@@ -8,18 +8,10 @@ pytest --timeout=10m sanity/state_sync_routed.py manytx 115 --features nightly
 # TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #pytest --timeout=10m sanity/state_sync_routed.py manytx 115 --features nightly,protocol_feature_spice
 
-pytest sanity/rpc_tx_forwarding.py
-pytest sanity/rpc_tx_forwarding.py --features nightly
-# TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/rpc_tx_forwarding.py --features nightly,protocol_feature_spice
 pytest sanity/catchup_flat_storage_deletions.py
 pytest sanity/catchup_flat_storage_deletions.py --features nightly
 # TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/catchup_flat_storage_deletions.py --features nightly,protocol_feature_spice
-pytest sanity/rpc_tx_status.py
-pytest sanity/rpc_tx_status.py --features nightly
-# TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/rpc_tx_status.py --features nightly,protocol_feature_spice
 pytest sanity/garbage_collection_intense.py
 pytest sanity/garbage_collection_intense.py --features nightly
 # TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
@@ -36,10 +28,6 @@ pytest sanity/concurrent_function_calls.py
 pytest sanity/concurrent_function_calls.py --features nightly
 # TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/concurrent_function_calls.py --features nightly,protocol_feature_spice
-pytest sanity/rpc_tx_submission.py
-pytest sanity/rpc_tx_submission.py --features nightly
-# TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/rpc_tx_submission.py --features nightly,protocol_feature_spice
 pytest sanity/validator_switch_key_quick.py
 pytest sanity/validator_switch_key_quick.py --features nightly
 pytest sanity/validator_switch_key_quick.py --features nightly,protocol_feature_spice
