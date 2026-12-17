@@ -1704,7 +1704,8 @@ impl ClientActor {
         } else {
             // Head is recent, so we still know the validator set for nearby heights
             // and can verify a peer's advertised height before entering sync.
-            self.sync_requirement_from_verified_peers(head.clone())
+            let trusted_tip = self.client.trusted_tip()?;
+            self.sync_requirement_from_verified_peers(head.clone(), &trusted_tip)
         };
         // After state sync the verified peer heights sit below the new head, so peers read as
         // level with us. Our own header head is already ahead and no peer can forge it. It
@@ -1791,8 +1792,13 @@ impl ClientActor {
     /// Sync decision from the SetNetworkInfo heights, each capped by what we proved for
     /// that peer. Their slower push keeps us from syncing over a block we are about to
     /// process.
-    fn sync_requirement_from_verified_peers(&self, head: Tip) -> SyncRequirement {
+    fn sync_requirement_from_verified_peers(
+        &self,
+        head: Tip,
+        trusted_tip: &Tip,
+    ) -> SyncRequirement {
         metrics::PEERS_WITH_INVALID_HASH.set(self.peers_with_invalid_head() as i64);
+        let verified_peer_heights = &self.client.verified_peer_heights;
         let best_peer = self
             .network_info
             .connected_peers
@@ -1804,7 +1810,7 @@ impl ClientActor {
                     return None;
                 }
                 let verified_height =
-                    self.client.verified_peer_heights.get_above(peer_id, head.height);
+                    verified_peer_heights.get_above(peer_id, head.height, trusted_tip);
                 let height = match verified_height {
                     Some(verified_height) => last_block.height.min(verified_height),
                     // Nothing proved above our head: read the peer as level with us, so it
@@ -1929,6 +1935,10 @@ impl ClientActor {
     fn run_sync_step(&mut self) {
         let _span = tracing::trace_span!(target: "client", "run_sync_step").entered();
 
+        // The trusted tip may have moved since the last received block pruned
+        // the verified peer heights.
+        self.client.prune_verified_peer_heights();
+
         let currently_syncing = self.client.sync_handler.sync_status.is_syncing();
         let sync = match self.syncing_info() {
             Ok(sync) => sync,
@@ -2013,9 +2023,18 @@ impl ClientActor {
     /// state sync, block sync) to make progress towards bring the node up to date.
     fn handle_sync_needed(&mut self, highest_height: u64) {
         let head_height = self.client.chain.head().map_or(0, |tip| tip.height);
+        let trusted_tip = match self.client.trusted_tip() {
+            Ok(trusted_tip) => trusted_tip,
+            Err(err) => {
+                tracing::error!(target: "sync", ?err, "sync: error getting the trusted tip");
+                return;
+            }
+        };
+        let verified_peer_heights = &self.client.verified_peer_heights;
+        let verified_highest_height = verified_peer_heights.max_height_across_peers(&trusted_tip);
         let peers = SyncPeers {
             highest_height,
-            verified_highest_height: self.client.verified_peer_heights.max_height_across_peers(),
+            verified_highest_height,
             peers_ahead: self.peers_advertising_above(head_height),
         };
         let sync_step_result = match self.client.sync_handler.handle_sync_needed(

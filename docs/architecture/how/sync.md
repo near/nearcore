@@ -42,6 +42,10 @@ when the claim could change the decision:
   about the current tip. A node bootstrapping through epoch sync keeps its head
   at genesis until state sync finishes, so it checks against the header head
   instead, which starts at the tip of the epoch sync proof it applied.
+- A proved height from an epoch the node no longer trusts stops counting as
+  soon as the trusted tip moves. A fresh node trusts the genesis epoch until
+  epoch sync, so it may have accepted a block forged with genesis keys before
+  it learned of a recent epoch.
 - A block the node requested proves nothing new. It was requested to reach a
   height already proved, and block processing checks its approvals anyway.
 - A header that verifies is checked once, however many peers relay it.

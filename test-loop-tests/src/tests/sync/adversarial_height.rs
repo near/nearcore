@@ -572,6 +572,78 @@ fn test_bootstrapping_node_syncs_despite_far_ahead_claim() {
     assert_certification_kept_up(&env);
 }
 
+// Scenario: a fresh node still trusts the genesis epoch, so a block forged with
+// genesis keys far past the tip proves its height to it. Once epoch sync moves
+// the trusted tip to a recent epoch, that height must stop counting. Otherwise
+// state sync's stale sync hash check acts on it and wipes the node, and once
+// synced the node would start syncing toward it.
+//
+// Setup:
+//   - 4 validators, epoch_length=10, 4 shards, chain past the epoch sync horizon
+//   - Add a fresh node and relay it a genesis-epoch block forged far past the
+//     tip, from a peer that never answers, before it epoch syncs
+//   - Let the full pipeline run, then keep the chain going
+#[test]
+fn test_bootstrapping_node_drops_height_proved_by_genesis_epoch() {
+    init_test_logger();
+
+    let epoch_length = 10;
+    let accounts = make_accounts(100);
+    let mut env = TestLoopBuilder::new()
+        .validators(4, 0)
+        .num_shards(4)
+        .epoch_length(epoch_length)
+        .add_user_accounts(&accounts, Balance::from_near(1_000_000))
+        .build();
+
+    execute_money_transfers(&mut env.test_loop, &env.node_datas, &accounts).unwrap();
+    env.node_runner(0).run_until_head_height(far_horizon_height(epoch_length));
+
+    let syncer_account = create_account_id("syncer");
+    let node_state = env
+        .node_state_builder()
+        .account_id(&syncer_account)
+        .config_modifier(|config| {
+            config.tracked_shards_config = TrackedShardsConfig::AllShards;
+            config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
+            // The attacker advertises the highest height, so the node may ask
+            // it for the epoch sync proof first. This timeout lets it move on
+            // inside the test's deadline.
+            config.epoch_sync.timeout_for_epoch_sync = Duration::seconds(2);
+        })
+        .build();
+    let syncer_idx = env.add_node("syncer", node_state);
+
+    let head = env.node(0).head();
+    let head_block = env.node(0).block(head.last_block_hash);
+    let forged_height = head.height + 100 * epoch_length;
+    let forged_block =
+        forge_block_in_genesis_epoch(env.node(0).client(), &head_block, forged_height);
+    let attacker = PeerInfo {
+        id: PeerId::new(SecretKey::from_seed(KeyType::ED25519, "attacker").public_key()),
+        addr: None,
+        account_id: None,
+    };
+    env.shared_state.network_shared_state.mark_unresponsive(&attacker.id);
+    relay_block_from_peer(&env.node_datas[syncer_idx], &attacker, forged_block);
+
+    run_until_synced(&mut env.test_loop, &env.node_datas, syncer_idx, 0);
+    assert!(!env.test_loop.is_denylisted("syncer"), "syncer must not be wiped");
+
+    let synced_height = env.node(syncer_idx).head().height;
+    let sync_history = track_sync_status(&mut env.test_loop, &env.node_datas, syncer_idx);
+    env.node_runner(0).run_for_number_of_blocks(2 * epoch_length as usize);
+    assert!(
+        env.node(syncer_idx).head().height > synced_height,
+        "syncer should keep following the chain"
+    );
+    assert!(
+        sync_history.borrow().iter().all(|status| status == "NoSync"),
+        "synced node must not sync toward the forged height, saw {:?}",
+        sync_history.borrow(),
+    );
+}
+
 // Scenario: two peers advertise the same fabricated far-ahead height and never
 // answer. They are fewer than half of the candidates, so the median stays at the
 // honest head, and the honest peers stay in the window.

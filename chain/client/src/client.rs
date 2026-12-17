@@ -1235,7 +1235,7 @@ impl Client {
         let Ok(trusted_tip) = self.trusted_tip() else {
             return;
         };
-        self.verified_peer_heights.prune_at_or_below(head_height);
+        self.verified_peer_heights.prune(head_height, &trusted_tip);
 
         let header = block.header();
         let height = header.height();
@@ -1251,7 +1251,8 @@ impl Client {
         if !self.verify_header_approvals_cached(header, &trusted_tip, peer_id) {
             return;
         }
-        self.verified_peer_heights.record(peer_id, *header.hash(), height);
+        let epoch_id = header.epoch_id();
+        self.verified_peer_heights.record(peer_id, *header.hash(), height, *epoch_id);
     }
 
     /// Whether `header` is in an epoch `trusted_tip` trusts and its approvals
@@ -1280,10 +1281,23 @@ impl Client {
         result
     }
 
+    /// Drops the verified peer heights that no longer count: those at or below
+    /// the head and those proved in an epoch the trusted tip does not trust.
+    /// The readers skip such entries anyway, so this only frees them.
+    pub(crate) fn prune_verified_peer_heights(&mut self) {
+        let Ok(head) = self.chain.head() else {
+            return;
+        };
+        let Ok(trusted_tip) = self.trusted_tip() else {
+            return;
+        };
+        self.verified_peer_heights.prune(head.height, &trusted_tip);
+    }
+
     /// The latest tip whose epoch's validators this node trusts: the head once
     /// the node has applied blocks, the header head while the head is still at
     /// genesis.
-    fn trusted_tip(&self) -> Result<Arc<Tip>, near_chain::Error> {
+    pub(crate) fn trusted_tip(&self) -> Result<Arc<Tip>, near_chain::Error> {
         let head = self.chain.head()?;
         // If the head is beyond genesis that means we have already applied
         // some blocks and can trust the current head.
