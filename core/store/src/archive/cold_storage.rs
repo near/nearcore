@@ -83,13 +83,7 @@ pub fn update_cold_db(
 
     // Check before reading any keys: under spice the final head can be ahead of execution, and the
     // keys of the rows an apply writes, such as `ProcessedReceiptIds`, must not be read before it.
-    check_tracked_shards_applied(
-        hot_store,
-        shard_layout,
-        tracked_shards,
-        block_hash_key,
-        resharding_block_hash,
-    )?;
+    check_tracked_shards_applied(hot_store, tracked_shards, block_hash_key)?;
 
     let key_type_to_keys =
         get_keys_from_store(&hot_store, shard_layout, tracked_shards, &height_key, block_hash_key)?;
@@ -227,27 +221,15 @@ fn update_state_shard_uid_mapping(cold_db: &ColdDB, shard_layout: &ShardLayout) 
 }
 
 /// Returns a `NotFound` error unless every tracked shard has `TrieChanges` for the block, which an
-/// apply writes in the same update as its other rows. A child shard at a resharding boundary may
-/// instead have them at the resharding block, where the split writes them.
+/// apply writes in the same update as its other rows.
 fn check_tracked_shards_applied(
     hot_store: &Store,
-    shard_layout: &ShardLayout,
     tracked_shards: &[ShardUId],
     block_hash_key: &[u8],
-    resharding_block_hash: Option<&CryptoHash>,
 ) -> io::Result<()> {
-    let child_shard_uids = shard_layout.get_split_child_shard_uids();
     for tracked_shard in tracked_shards {
-        let shard_uid_key = tracked_shard.to_bytes();
-        let resharding_hash_for_shard = resharding_block_hash
-            .filter(|_| child_shard_uids.contains(tracked_shard))
-            .map(|h| h.as_bytes().as_slice());
-        let applied = [Some(block_hash_key), resharding_hash_for_shard].into_iter().flatten().any(
-            |hash_key| {
-                hot_store.exists(DBCol::TrieChanges, &join_two_keys(hash_key, &shard_uid_key))
-            },
-        );
-        if !applied {
+        let key = join_two_keys(block_hash_key, &tracked_shard.to_bytes());
+        if !hot_store.exists(DBCol::TrieChanges, &key) {
             let error_message = format!("TrieChanges for {tracked_shard} not present in hot store");
             return Err(io::Error::new(io::ErrorKind::NotFound, error_message));
         }
