@@ -902,7 +902,6 @@ fn test_rpc_query_call_function_error_format() {
 
 /// EXPERIMENTAL_receipt queries should fan out across shards and return the receipt
 /// regardless of which RPC node receives the query.
-#[ignore_spice("TODO(spice-test): SPICE does not save receipts to DBCol::Receipts, see #17045.")]
 #[test]
 fn test_rpc_receipt_forwarding() {
     init_test_logger();
