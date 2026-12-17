@@ -411,12 +411,12 @@ fn set_final_execution_head(store: &Store, block: &Block) {
     store_update.commit();
 }
 
-/// A server on `chain`.
 /// The instant serving tests run at, where the background budget's refill does not matter.
 fn test_now() -> Instant {
     FakeClock::default().now()
 }
 
+/// A server on `chain`.
 fn test_server(chain: &Chain) -> SpiceDataServer {
     test_server_with(chain, ServeConfig::default())
 }

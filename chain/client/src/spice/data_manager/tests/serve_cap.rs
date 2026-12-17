@@ -1,7 +1,9 @@
 use super::*;
 use crate::spice::data_manager::certification::FinalHead;
 use crate::spice::data_manager::request::PartsInRange;
-use crate::spice::data_manager::serve_cap::{CODE_RECORD_FINAL_HEIGHTS, ServedBytes, ServedCode};
+use crate::spice::data_manager::serve_cap::{
+    CODE_RECORD_FINAL_HEIGHTS, CapCheck, ServedBytes, ServedCode,
+};
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
 
 const HEIGHT: BlockHeight = 10;
@@ -18,7 +20,7 @@ fn id() -> CodedId {
     ))
 }
 
-/// Charges a request if it is not over the cap, as the server does after serving it. Returns
+/// Charges a request if it is within the cap, as the server does after serving it. Returns
 /// the cost of a request over the cap.
 fn serve_at(
     served: &mut ServedBytes,
@@ -29,11 +31,13 @@ fn serve_at(
 ) -> Option<u64> {
     let ordinals = NonEmptyOrdinals::new((0..parts).collect()).unwrap();
     let requested = PartsInRange::coded(&ordinals, PRODUCERS).unwrap();
-    let over_cap = served.over_cap(height, &id(), account, requested);
-    if over_cap.is_none() {
-        served.charge(height, &id(), account, requested, PART_LENGTH, lowest_kept);
+    match served.check(height, &id(), account, requested, lowest_kept) {
+        CapCheck::Within(grant) => {
+            served.charge(grant, PART_LENGTH);
+            None
+        }
+        CapCheck::Over { cost } => Some(cost),
     }
-    over_cap
 }
 
 fn serve(
@@ -116,7 +120,7 @@ fn final_head_at(final_height: BlockHeight) -> FinalHead {
     }
 }
 
-/// Serves a copy of a code to `account` at `final_height` if it is not over the cap, as the server
+/// Serves a copy of a code to `account` at `final_height` if it is within the cap, as the server
 /// does on `Priority`. Returns the length of a copy over the cap.
 fn serve_code_at(
     served: &mut ServedCode,
@@ -124,12 +128,13 @@ fn serve_code_at(
     final_height: BlockHeight,
 ) -> Option<u64> {
     let code_hash = CodeHash(CryptoHash::default());
-    let final_head = final_head_at(final_height);
-    let over_cap = served.over_cap(&code_hash, account, &final_head);
-    if over_cap.is_none() {
-        served.charge(&code_hash, account, CODE_LENGTH, &final_head);
+    match served.check(&code_hash, account, &final_head_at(final_height)) {
+        CapCheck::Within(grant) => {
+            served.charge(grant, CODE_LENGTH);
+            None
+        }
+        CapCheck::Over { cost } => Some(cost),
     }
-    over_cap
 }
 
 #[test]

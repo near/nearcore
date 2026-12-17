@@ -63,6 +63,8 @@ fn final_head_of(chain_store: &ChainStoreAdapter, tip: &Tip) -> Result<FinalHead
     })
 }
 
+// TODO(spice): Consider reading the final head once per request instead, once a relay can no
+// longer replay a validator's signed request (see `SpiceDataRequestInner::serialize_for_signing`).
 /// Reads the final head, reusing the last read while the final head is the same block.
 #[derive(Default)]
 pub(super) struct FinalHeadReader {

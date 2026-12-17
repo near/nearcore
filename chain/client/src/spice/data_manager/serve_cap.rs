@@ -29,43 +29,56 @@ struct ServedRecord {
     cap: u64,
 }
 
+/// Whether a verified requester's request is within its serve cap.
+pub(crate) enum CapCheck<Grant> {
+    /// Within the cap: serving it is charged with `Grant`.
+    Within(Grant),
+    /// Past the cap by a request that would take `cost` bytes.
+    Over { cost: u64 },
+}
+
+/// Leave to charge one request for coded data to [`ServedBytes`]: the request was within its
+/// requester's cap for the item when checked. Charging it consumes it; dropping it charges
+/// nothing.
+pub(crate) struct CodedGrant {
+    height: BlockHeight,
+    id: CodedId,
+    account: AccountId,
+    requested: PartsInRange,
+    lowest_kept: BlockHeight,
+}
+
 impl ServedBytes {
-    /// The bytes `account` asks for `id` at `height` if they would take it past its cap, else
-    /// `None`. A first request always fits.
-    pub(crate) fn over_cap(
+    /// Whether the parts `account` asks for `id` at `height` stay within its cap, given that every
+    /// record below `lowest_kept` is dropped at the charge. A first request is always within.
+    pub(crate) fn check(
         &self,
         height: BlockHeight,
         id: &CodedId,
         account: &AccountId,
         requested: PartsInRange,
-    ) -> Option<u64> {
-        let record = self.by_height.get(height, &(id.clone(), account.clone()))?;
-        let cost = requested.parts() * record.part_length;
-        match record.served.checked_add(cost) {
-            Some(total) if total <= record.cap => None,
-            _ => Some(cost),
+        lowest_kept: BlockHeight,
+    ) -> CapCheck<CodedGrant> {
+        let key = (id.clone(), account.clone());
+        if let Some(record) = self.by_height.get(height, &key) {
+            let cost = requested.parts() * record.part_length;
+            if record.served.checked_add(cost).is_none_or(|total| total > record.cap) {
+                return CapCheck::Over { cost };
+            }
         }
+        let (id, account) = key;
+        CapCheck::Within(CodedGrant { height, id, account, requested, lowest_kept })
     }
 
-    /// Charges a served request that is not over the cap, whose parts are `part_length` bytes
-    /// each, then drops every record below `lowest_kept`.
-    pub(crate) fn charge(
-        &mut self,
-        height: BlockHeight,
-        id: &CodedId,
-        account: &AccountId,
-        requested: PartsInRange,
-        part_length: u64,
-        lowest_kept: BlockHeight,
-    ) {
-        let record =
-            self.by_height.get_or_insert_with(height, (id.clone(), account.clone()), || {
-                ServedRecord {
-                    served: 0,
-                    part_length,
-                    cap: SERVES_PER_PART * requested.producers() * part_length,
-                }
-            });
+    /// Charges the request `grant` admitted, whose parts are `part_length` bytes each, then
+    /// drops every record below the grant's lowest kept height.
+    pub(crate) fn charge(&mut self, grant: CodedGrant, part_length: u64) {
+        let CodedGrant { height, id, account, requested, lowest_kept } = grant;
+        let record = self.by_height.get_or_insert_with(height, (id, account), || ServedRecord {
+            served: 0,
+            part_length,
+            cap: SERVES_PER_PART * requested.producers() * part_length,
+        });
         record.served += requested.parts() * record.part_length;
         debug_assert!(record.served <= record.cap, "a charge is checked against the cap");
         self.by_height.prune_below(lowest_kept);
@@ -115,38 +128,50 @@ impl ServedCodeRecord {
     }
 }
 
+/// Leave to charge one copy of a contract code to [`ServedCode`]: the copy was within its
+/// requester's cap for the code when checked. Charging it consumes it; dropping it charges
+/// nothing.
+pub(crate) struct CodeGrant {
+    code_hash: CodeHash,
+    account: AccountId,
+    /// The final height the cap was checked at.
+    final_height: BlockHeight,
+}
+
 impl ServedCode {
-    /// The bytes another copy of `code_hash` would take if `account` already got every copy its
-    /// record allows as of `final_head`, else `None`.
-    pub(crate) fn over_cap(
+    /// Whether another copy of `code_hash` for `account` stays within its record's cap as of
+    /// `final_head`.
+    pub(crate) fn check(
         &self,
         code_hash: &CodeHash,
         account: &AccountId,
         final_head: &FinalHead,
-    ) -> Option<u64> {
-        let record = self.records.get(&(code_hash.clone(), account.clone()))?;
-        (record.counts_at(final_head.final_height) && record.copies >= SERVES_PER_PART)
-            .then_some(record.length)
+    ) -> CapCheck<CodeGrant> {
+        let key = (code_hash.clone(), account.clone());
+        let final_height = final_head.final_height;
+        if let Some(record) = self.records.get(&key)
+            && record.counts_at(final_height)
+            && record.copies >= SERVES_PER_PART
+        {
+            return CapCheck::Over { cost: record.length };
+        }
+        let (code_hash, account) = key;
+        CapCheck::Within(CodeGrant { code_hash, account, final_height })
     }
 
-    /// Drops every record that no longer counts as of `final_head`, then records a copy of
-    /// `code_hash`, `length` bytes, served to `account`.
-    pub(crate) fn charge(
-        &mut self,
-        code_hash: &CodeHash,
-        account: &AccountId,
-        length: u64,
-        final_head: &FinalHead,
-    ) {
-        let final_height = final_head.final_height;
+    /// Drops every record that no longer counts as of the grant's final height, then records the
+    /// copy `grant` admitted, `length` bytes.
+    pub(crate) fn charge(&mut self, grant: CodeGrant, length: u64) {
+        let CodeGrant { code_hash, account, final_height } = grant;
         if final_height != self.pruned_at {
             self.records.retain(|_, record| record.counts_at(final_height));
             self.pruned_at = final_height;
         }
-        let record = self
-            .records
-            .entry((code_hash.clone(), account.clone()))
-            .or_insert(ServedCodeRecord { copies: 0, length, first_final_height: final_height });
+        let record = self.records.entry((code_hash, account)).or_insert(ServedCodeRecord {
+            copies: 0,
+            length,
+            first_final_height: final_height,
+        });
         record.copies += 1;
         debug_assert!(record.copies <= SERVES_PER_PART, "a copy is checked against the cap");
     }

@@ -82,18 +82,9 @@ fn server_without_background_budget(chain: &Chain) -> SpiceDataServer {
     server_with_background_budget(chain, 0, 0)
 }
 
-/// A server whose demoted budget holds `demoted_bytes` and whose unverified budget holds
-/// `unverified_bytes`, neither refilling.
-fn server_with_budgets(
-    chain: &Chain,
-    demoted_bytes: u64,
-    unverified_bytes: u64,
-) -> SpiceDataServer {
-    let budget = |burst_bytes| BudgetConfig { bytes_per_second: 0, burst_bytes };
-    test_server_with(
-        chain,
-        ServeConfig { unverified: budget(unverified_bytes), demoted: budget(demoted_bytes) },
-    )
+/// A background budget of `burst_bytes` that never refills.
+fn budget(burst_bytes: u64) -> BudgetConfig {
+    BudgetConfig { bytes_per_second: 0, burst_bytes }
 }
 
 #[spice_only_test]
@@ -123,7 +114,10 @@ fn a_code_recipient_over_its_cap_draws_on_the_demoted_budget() {
     let (chain, blocks) = chain_with_blocks(1);
     let chunk = chunk_of(&blocks[0]);
     store_code(&chain, &chunk, &[CODE], &[CODE]);
-    let mut server = server_with_budgets(&chain, 0, CODE.len() as u64);
+    let mut server = test_server_with(
+        &chain,
+        ServeConfig { unverified: budget(0), demoted: budget(CODE.len() as u64) },
+    );
     let validator = designated_for_all(&chain, &[&chunk]);
     let requester = Requester::Verified(validator.clone());
     for _ in 0..2 {
@@ -144,7 +138,10 @@ fn an_over_cap_code_request_draws_on_the_unverified_budget_once_the_demoted_one_
     let (chain, blocks) = chain_with_blocks(1);
     let chunk = chunk_of(&blocks[0]);
     store_code(&chain, &chunk, &[CODE], &[CODE]);
-    let mut server = server_with_budgets(&chain, 0, CODE.len() as u64);
+    let mut server = test_server_with(
+        &chain,
+        ServeConfig { unverified: budget(CODE.len() as u64), demoted: budget(0) },
+    );
     let validator = designated_for_all(&chain, &[&chunk]);
     let requester = Requester::Verified(validator.clone());
     for _ in 0..2 {
@@ -273,7 +270,10 @@ fn a_code_request_for_a_chunk_within_priority_heights_below_the_cutoff_is_served
     let chunk = chunk_of(&blocks[0]);
     store_code(&chain, &chunk, &[CODE], &[CODE]);
     certify_past(&mut chain, &blocks[0], blocks[0].header().height());
-    let mut server = server_with_budgets(&chain, 0, CODE.len() as u64);
+    let mut server = test_server_with(
+        &chain,
+        ServeConfig { unverified: budget(CODE.len() as u64), demoted: budget(0) },
+    );
     let validator = designated_for_all(&chain, &[&chunk]);
 
     let verified = serve_code(&mut server, &Requester::Verified(validator.clone()), &chunk, CODE);
@@ -297,7 +297,8 @@ fn a_code_recipients_request_for_a_chunk_more_than_priority_heights_below_the_cu
     let height = blocks[0].header().height();
     certify_past(&mut chain, &blocks[0], height + PRIORITY_HEIGHTS_BELOW_CUTOFF);
     // Each budget admits one answer and does not refill.
-    let mut server = server_with_budgets(&chain, 1, 1);
+    let mut server =
+        test_server_with(&chain, ServeConfig { unverified: budget(1), demoted: budget(1) });
     let validator = designated_for_all(&chain, &[&chunk]);
     let requester = Requester::Verified(validator.clone());
 

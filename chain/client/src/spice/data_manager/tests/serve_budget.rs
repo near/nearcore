@@ -15,7 +15,8 @@ fn admits(budgets: &mut BackgroundBudgets, own: Budget, now: Instant) -> bool {
 }
 
 fn charge(budgets: &mut BackgroundBudgets, own: Budget, now: Instant, bytes: u64) {
-    budgets.admit(own, KIND, now).expect("a budget not in debt admits").charge(bytes);
+    let admission = budgets.admit(own, KIND, now).expect("a budget that is not spent admits");
+    budgets.charge(admission, bytes);
 }
 
 #[test]
@@ -93,7 +94,7 @@ fn a_dropped_admission_charges_nothing() {
 }
 
 #[test]
-fn a_demoted_request_draws_on_the_unverified_budget_once_the_demoted_one_is_in_debt() {
+fn a_demoted_request_draws_on_the_unverified_budget_once_the_demoted_one_is_spent() {
     let clock = FakeClock::default();
     let mut budgets = budgets(0, 100);
     charge(&mut budgets, Budget::Demoted, clock.now(), 100);

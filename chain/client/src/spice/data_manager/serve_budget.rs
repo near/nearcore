@@ -6,8 +6,8 @@ use near_async::time::Instant;
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
     /// For unverified requests; verified ones for an item that is not for the requester or not of
-    /// the final head's epoch window; and verified ones the demoted budget is for, once it is in
-    /// debt.
+    /// the final head's epoch window; and verified ones the demoted budget is for, once it is
+    /// spent.
     pub(crate) unverified: BudgetConfig,
     /// For requests that qualify for `Priority` but are over their serve cap or more than
     /// [`PRIORITY_HEIGHTS_BELOW_CUTOFF`](super::serve::PRIORITY_HEIGHTS_BELOW_CUTOFF) heights
@@ -70,14 +70,14 @@ impl BackgroundBudgets {
     }
 
     /// Leave to serve one request for data of `kind`, whose own budget is `own`, at `now`: from
-    /// the first budget it may draw on that is not in debt, or `None` if every one is.
+    /// the first budget it may draw on that is not spent, or `None` if every one is.
     #[must_use]
     pub(super) fn admit(
         &mut self,
         own: Budget,
         kind: &'static str,
         now: Instant,
-    ) -> Option<Admission<'_>> {
+    ) -> Option<Admission> {
         let order: &[Budget] = match own {
             Budget::Unverified => &[Budget::Unverified],
             Budget::Demoted => &[Budget::Demoted, Budget::Unverified],
@@ -88,7 +88,17 @@ impl BackgroundBudgets {
                 .inc();
             return None;
         };
-        Some(Admission { budget, kind, bucket: self.bucket(budget) })
+        Some(Admission { budget, kind })
+    }
+
+    /// Charges `bytes` to the budget that gave `admission`.
+    pub(super) fn charge(&mut self, admission: Admission, bytes: u64) {
+        let Admission { budget, kind } = admission;
+        let bucket = self.bucket(budget);
+        bucket.balance = bucket.balance.saturating_sub(scaled(bytes));
+        metrics::SPICE_DATA_SERVE_BACKGROUND_CHARGED_BYTES
+            .with_label_values(&[kind, budget.label()])
+            .inc_by(bytes);
     }
 
     fn bucket(&mut self, budget: Budget) -> &mut BackgroundBudget {
@@ -99,28 +109,15 @@ impl BackgroundBudgets {
     }
 }
 
-/// Leave to serve one request, given by a background budget that was not in debt. It holds that
-/// budget until it is charged, so the budget's balance falls below zero by at most one charge.
-/// Dropping it charges nothing.
-pub(super) struct Admission<'a> {
+/// Leave to serve one request, given by a background budget that was not spent. Charging it
+/// consumes it; dropping it charges nothing.
+pub(super) struct Admission {
     budget: Budget,
     kind: &'static str,
-    bucket: &'a mut BackgroundBudget,
-}
-
-impl Admission<'_> {
-    /// Charges `bytes` to the budget that gave this admission.
-    pub(super) fn charge(self, bytes: u64) {
-        let Admission { budget, kind, bucket } = self;
-        bucket.balance = bucket.balance.saturating_sub(scaled(bytes));
-        metrics::SPICE_DATA_SERVE_BACKGROUND_CHARGED_BYTES
-            .with_label_values(&[kind, budget.label()])
-            .inc_by(bytes);
-    }
 }
 
 /// Bytes this node may serve on the background lane: a token bucket refilled at a rate up to a
-/// burst. It admits while not in debt.
+/// burst. It admits while its balance is above zero; at or below zero it is spent.
 struct BackgroundBudget {
     config: BudgetConfig,
     /// Bytes times nanoseconds per second, so a refill of `bytes_per_second` times elapsed
@@ -139,7 +136,7 @@ impl BackgroundBudget {
         Self { config, balance, refilled_at: None }
     }
 
-    /// Whether a request may be served at `now`: the bucket, refilled up to `now`, is not in debt.
+    /// Whether a request may be served at `now`: the bucket, refilled up to `now`, is not spent.
     fn admits(&mut self, now: Instant) -> bool {
         if let Some(refilled_at) = self.refilled_at {
             let elapsed = now.saturating_duration_since(refilled_at).as_nanos();

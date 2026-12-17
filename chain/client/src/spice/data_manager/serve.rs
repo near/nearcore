@@ -2,7 +2,7 @@ use super::certification::{FinalHead, FinalHeadReader};
 use super::encode::{EncodedData, EncodedLengthTooLarge, encode};
 use super::request::{NonEmptyOrdinals, PartsInRange, RequestedItem, Requester, RequesterFault};
 use super::serve_budget::{Admission, BackgroundBudgets, Budget, Config};
-use super::serve_cap::{ServedBytes, ServedCode};
+use super::serve_cap::{CapCheck, ServedBytes, ServedCode};
 use super::{
     CodedId, ContractCodeId, DATA_PARTS_RATIO, ReceiptProofId, ServePolicies, SpiceData,
     producers_in_epoch,
@@ -13,7 +13,6 @@ use near_async::time::Instant;
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::block_header::BlockHeader;
-use near_primitives::errors::EpochError;
 use near_primitives::reed_solomon::ReedSolomonEncoderCache;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
@@ -56,7 +55,7 @@ pub(crate) enum ServeOutcome {
     /// This node has not stored the item's data.
     NotStored,
     /// This node does not serve the item to the requester: every background budget the request
-    /// may draw on is in debt, the unverified one and, for a request the demoted budget is for,
+    /// may draw on is spent, the unverified one and, for a request the demoted budget is for,
     /// that one too.
     Refused,
 }
@@ -100,22 +99,12 @@ pub(crate) enum PushError {
     DataTooLarge(#[from] EncodedLengthTooLarge),
 }
 
-/// Where a request starts, before its requester's serve cap is checked.
-enum Entitlement<'a> {
-    /// Verified, from a requester the item is for, of an epoch in the window of `final_head`, and
-    /// at or above its lowest `Priority` height.
-    Priority { account: &'a AccountId, final_head: FinalHead },
-    /// Any other request, on the background budget it draws on first.
-    Background(Budget),
-}
-
 /// How a request is served.
-enum Lane<'a> {
-    /// Entitled to `Priority` and within its requester's serve cap, which it is charged to as of
-    /// `final_head`.
-    Priority { account: &'a AccountId, final_head: FinalHead },
+enum Lane<Grant> {
+    /// Entitled to `Priority` and within its requester's serve cap, charged with `Grant`.
+    Priority(Grant),
     /// Any other request, admitted by the background budget it is charged to.
-    Background(Admission<'a>),
+    Background(Admission),
 }
 
 /// Computes the parts this node sends for the data it produces: its own part for a push,
@@ -129,7 +118,9 @@ pub(crate) struct SpiceDataServer {
     served_bytes: ServedBytes,
     /// Charged for contract code served on `Priority`.
     served_code: ServedCode,
-    /// Charged for requests on the background lane.
+    /// Charged for requests on the background lane. Each [`Self::requested_parts`] call admits at
+    /// most one request and charges or drops its admission before it returns, so a budget
+    /// overspends by at most one answer.
     background: BackgroundBudgets,
     /// Read for every verified request.
     final_heads: FinalHeadReader,
@@ -200,13 +191,13 @@ impl SpiceDataServer {
         }
     }
 
-    /// The parts with `ordinals` of `id`, for a requester entitled as [`Self::entitlement`] says,
-    /// where the item is for a validator of its block's epoch or the next. An entitled requester
-    /// is charged for the parts it gets, until a request would take it past its cap for the item;
-    /// that request is counted and draws on the demoted budget, then on the unverified one. A
-    /// request on the background lane is served while a budget it draws on is not in debt, and
-    /// charged to that budget the larger of the bytes it gets and the item's encoded length. A
-    /// witness counts as stored only with the contract accesses of its chunk.
+    /// The parts with `ordinals` of `id`, on the lane [`Self::lane`] gives, where the item is for a
+    /// validator of its block's epoch or the next. An entitled requester is charged for the parts
+    /// it gets, until a request would take it past its cap for the item; that request is counted
+    /// and draws on the demoted budget, then on the unverified one. A request on the background
+    /// lane is served while a budget it draws on is not spent, and charged to that budget the
+    /// larger of the bytes it gets and the item's encoded length. A witness counts as stored only
+    /// with the contract accesses of its chunk.
     fn serve_coded(
         &mut self,
         me: &AccountId,
@@ -221,28 +212,24 @@ impl SpiceDataServer {
         let kind = coded_id.kind();
         // TODO(spice-data-distribution): serve a validator that is not a recipient of the item on
         // `Background`, once `Priority` work runs ahead of it.
-        let entitlement =
-            self.entitlement(requester, coded_id, &chunk.header, |server, account| {
-                server.validates_block_epochs(&chunk.header, account)
-            })?;
-        let lane = match entitlement {
-            Entitlement::Priority { account, final_head } => {
-                match self.served_bytes.over_cap(height, coded_id, account, requested) {
-                    None => Some(Lane::Priority { account, final_head }),
-                    Some(cost) => {
-                        tracing::debug!(target: "spice_data_distribution", id = ?coded_id, ?requester, cost, "request over the serve cap");
-                        metrics::SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES
-                            .with_label_values(&[kind])
-                            .inc_by(cost);
-                        self.background.admit(Budget::Demoted, kind, now).map(Lane::Background)
-                    }
-                }
-            }
-            Entitlement::Background(budget) => {
-                self.background.admit(budget, kind, now).map(Lane::Background)
-            }
-        };
-        let Some(lane) = lane else {
+        let Some(lane) = self.lane(
+            requester,
+            coded_id,
+            kind,
+            &chunk.header,
+            now,
+            |server, account| server.validates_block_epochs(&chunk.header, account),
+            |server, account, final_head| {
+                server.served_bytes.check(
+                    height,
+                    coded_id,
+                    account,
+                    requested,
+                    final_head.lowest_priority_height(),
+                )
+            },
+        )?
+        else {
             return Ok(ServeOutcome::Refused);
         };
         let Some(data) = self.policies.stored_data(coded_id) else {
@@ -263,30 +250,21 @@ impl SpiceDataServer {
         let parts: Vec<_> =
             parts.into_iter().filter(|part| ordinals.as_set().contains(&part.part_ord)).collect();
         match lane {
-            Lane::Priority { account, final_head } => {
-                self.served_bytes.charge(
-                    height,
-                    coded_id,
-                    account,
-                    requested,
-                    part_length,
-                    final_head.lowest_priority_height(),
-                );
-            }
+            Lane::Priority(grant) => self.served_bytes.charge(grant, part_length),
             Lane::Background(admission) => {
                 // Every answer costs a full encode, so it is charged at least the encoded length.
-                admission.charge((parts.len() as u64 * part_length).max(commitment.encoded_length));
+                let bytes = (parts.len() as u64 * part_length).max(commitment.encoded_length);
+                self.background.charge(admission, bytes);
             }
         }
         Ok(ServeOutcome::Served(ServedData::Coded { item, commitment, parts }))
     }
 
-    /// The contract code `id` names, for a requester entitled as [`Self::entitlement`] says, where
-    /// the code is for a recipient of the claimed chunk. An entitled requester is charged for each
-    /// copy it gets, until a request would take it past its cap for the code; that request is
-    /// counted and draws on the demoted budget, then on the unverified one. A request on the
-    /// background lane is served while a budget it draws on is not in debt, and charged the
-    /// code's length.
+    /// The contract code `id` names, on the lane [`Self::lane`] gives, where the code is for a
+    /// recipient of the claimed chunk. An entitled requester is charged for each copy it gets,
+    /// until a request would take it past its cap for the code; that request is counted and draws
+    /// on the demoted budget, then on the unverified one. A request on the background lane is
+    /// served while a budget it draws on is not spent, and charged the code's length.
     fn serve_blob(
         &mut self,
         me: &AccountId,
@@ -295,27 +273,20 @@ impl SpiceDataServer {
         now: Instant,
     ) -> Result<ServeOutcome, ServeError> {
         let chunk = self.serving_chunk(me, &id.chunk, iter::once(id.chunk.shard_id))?;
-        let entitlement = self.entitlement(requester, id, &chunk.header, |server, account| {
-            server.policies.is_code_recipient(&chunk.header, id.chunk.shard_id, account)
-        })?;
-        let lane = match entitlement {
-            Entitlement::Priority { account, final_head } => {
-                match self.served_code.over_cap(&id.code_hash, account, &final_head) {
-                    None => Some(Lane::Priority { account, final_head }),
-                    Some(length) => {
-                        tracing::debug!(target: "spice_data_distribution", ?id, ?requester, length, "request over the serve cap");
-                        metrics::SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES
-                            .with_label_values(&[CODE_KIND])
-                            .inc_by(length);
-                        self.background.admit(Budget::Demoted, CODE_KIND, now).map(Lane::Background)
-                    }
-                }
-            }
-            Entitlement::Background(budget) => {
-                self.background.admit(budget, CODE_KIND, now).map(Lane::Background)
-            }
-        };
-        let Some(lane) = lane else {
+        let Some(lane) = self.lane(
+            requester,
+            id,
+            CODE_KIND,
+            &chunk.header,
+            now,
+            |server, account| {
+                server.policies.is_code_recipient(&chunk.header, id.chunk.shard_id, account)
+            },
+            |server, account, final_head| {
+                server.served_code.check(&id.code_hash, account, final_head)
+            },
+        )?
+        else {
             return Ok(ServeOutcome::Refused);
         };
         let Some(bytes) = self.policies.stored_code(&id.chunk, chunk.shard_uid, &id.code_hash)?
@@ -324,53 +295,64 @@ impl SpiceDataServer {
         };
         let length = bytes.len() as u64;
         match lane {
-            Lane::Priority { account, final_head } => {
-                self.served_code.charge(&id.code_hash, account, length, &final_head)
-            }
-            Lane::Background(admission) => admission.charge(length),
+            Lane::Priority(grant) => self.served_code.charge(grant, length),
+            Lane::Background(admission) => self.background.charge(admission, length),
         }
         Ok(ServeOutcome::Served(ServedData::Code { id: id.clone(), bytes }))
     }
 
-    /// Where `requester`'s request for item `id` of `header`'s block starts. A verified requester
-    /// starts on `Priority` if the block is of the final head's epoch window, `is_for` says the
-    /// item is for it, and the block is at or above the final head's lowest `Priority` height,
-    /// [`PRIORITY_HEIGHTS_BELOW_CUTOFF`] heights below the lowest uncertified height. Below that
-    /// height it draws on the demoted budget first. Every other request draws on the unverified
-    /// budget.
-    fn entitlement<'a>(
+    /// How `requester`'s request for item `id`, of `kind` and of `header`'s block, is served at
+    /// `now`, or `None` if every background budget it may draw on is spent. A verified requester
+    /// is on `Priority` if the block is of the final head's epoch window, `is_for` says the item
+    /// is for it, the block is at or above the final head's lowest `Priority` height,
+    /// [`PRIORITY_HEIGHTS_BELOW_CUTOFF`] heights below the lowest uncertified height, and
+    /// `check_cap` finds the request within its serve cap. Below that height or over the cap it
+    /// draws on the demoted budget first. Every other request draws on the unverified budget.
+    fn lane<Grant>(
         &mut self,
-        requester: &'a Requester,
+        requester: &Requester,
         id: &dyn std::fmt::Debug,
+        kind: &'static str,
         header: &BlockHeader,
+        now: Instant,
         is_for: impl FnOnce(&Self, &AccountId) -> Result<bool, Error>,
-    ) -> Result<Entitlement<'a>, Error> {
-        let Requester::Verified(account) = requester else {
-            return Ok(Entitlement::Background(Budget::Unverified));
+        check_cap: impl FnOnce(&Self, &AccountId, &FinalHead) -> CapCheck<Grant>,
+    ) -> Result<Option<Lane<Grant>>, Error> {
+        let budget = match requester {
+            Requester::Unverified(_) => Budget::Unverified,
+            Requester::Verified(account) => {
+                let final_head = self.final_heads.read(&self.chain_store)?;
+                if !final_head.in_epoch_window(header) || !is_for(self, account)? {
+                    Budget::Unverified
+                } else if header.height() < final_head.lowest_priority_height() {
+                    tracing::debug!(target: "spice_data_distribution", ?id, ?requester, height = header.height(), "request below the lowest priority height");
+                    Budget::Demoted
+                } else {
+                    match check_cap(self, account, &final_head) {
+                        CapCheck::Within(grant) => return Ok(Some(Lane::Priority(grant))),
+                        CapCheck::Over { cost } => {
+                            tracing::debug!(target: "spice_data_distribution", ?id, ?requester, cost, "request over the serve cap");
+                            metrics::SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES
+                                .with_label_values(&[kind])
+                                .inc_by(cost);
+                            Budget::Demoted
+                        }
+                    }
+                }
+            }
         };
-        let final_head = self.final_heads.read(&self.chain_store)?;
-        if !final_head.in_epoch_window(header) || !is_for(self, account)? {
-            return Ok(Entitlement::Background(Budget::Unverified));
-        }
-        if header.height() < final_head.lowest_priority_height() {
-            tracing::debug!(target: "spice_data_distribution", ?id, ?requester, height = header.height(), "request below the lowest priority height");
-            return Ok(Entitlement::Background(Budget::Demoted));
-        }
-        Ok(Entitlement::Priority { account, final_head })
+        Ok(self.background.admit(budget, kind, now).map(Lane::Background))
     }
 
-    /// Whether `account` is a validator of `header`'s epoch or of the next one. The next epoch
-    /// counts only once its data is stored.
+    /// Whether `account` is a validator of `header`'s epoch or of the next one.
     fn validates_block_epochs(
         &self,
         header: &BlockHeader,
         account: &AccountId,
     ) -> Result<bool, Error> {
         for epoch_id in [header.epoch_id(), header.next_epoch_id()] {
-            match self.epoch_manager.get_epoch_info(epoch_id) {
-                Ok(epoch_info) if epoch_info.account_is_validator(account) => return Ok(true),
-                Ok(_) | Err(EpochError::EpochOutOfBounds(_)) => {}
-                Err(err) => return Err(err.into()),
+            if self.epoch_manager.get_epoch_info(epoch_id)?.account_is_validator(account) {
+                return Ok(true);
             }
         }
         Ok(false)

@@ -53,6 +53,29 @@ fn serve(
     ))
 }
 
+/// A two-shard chain of five-block epochs validated by `test-producer-0` and `test-producer-1`,
+/// with only its genesis block.
+fn chain_with_short_epochs() -> Chain {
+    let genesis = TestGenesisBuilder::new()
+        .shard_layout(ShardLayout::multi_shard(2, 0))
+        .epoch_length(5)
+        // Leaves the total supply unchanged at epoch boundaries, which test blocks don't account
+        // for.
+        .max_inflation_rate(Rational32::from_integer(0))
+        .validators_spec(ValidatorsSpec::desired_roles(
+            &["test-producer-0", "test-producer-1"],
+            &[],
+        ))
+        .build();
+    let epoch_config_store = TestEpochConfigBuilder::build_store_from_genesis(&genesis);
+    get_chain_with_genesis_and_epoch_config_store(
+        Clock::real(),
+        genesis,
+        epoch_config_store,
+        MIN_GC_NUM_EPOCHS_TO_KEEP,
+    )
+}
+
 fn all_ordinals() -> BTreeSet<u64> {
     (0..TOTAL_PARTS as u64).collect()
 }
@@ -324,24 +347,7 @@ fn a_witness_not_in_the_store_serves_nothing() {
 
 #[spice_only_test]
 fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_collects_it() {
-    let genesis = TestGenesisBuilder::new()
-        .shard_layout(ShardLayout::multi_shard(2, 0))
-        .epoch_length(5)
-        // Leaves the total supply unchanged at epoch boundaries, which test blocks don't account
-        // for.
-        .max_inflation_rate(Rational32::from_integer(0))
-        .validators_spec(ValidatorsSpec::desired_roles(
-            &["test-producer-0", "test-producer-1"],
-            &[],
-        ))
-        .build();
-    let epoch_config_store = TestEpochConfigBuilder::build_store_from_genesis(&genesis);
-    let mut chain = get_chain_with_genesis_and_epoch_config_store(
-        Clock::real(),
-        genesis,
-        epoch_config_store,
-        MIN_GC_NUM_EPOCHS_TO_KEEP,
-    );
+    let mut chain = chain_with_short_epochs();
     let genesis_block = chain.genesis_block();
     let mut block = produce_spice_block_certifying_parent(&mut chain, &genesis_block);
     // Far enough from genesis that GC collects blocks while the proof is still served.
@@ -416,7 +422,7 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
 }
 
 #[spice_only_test]
-fn a_validators_first_two_full_answers_are_charged_and_later_ones_are_served_uncharged() {
+fn a_validators_serve_cap_counts_only_its_first_two_full_answers() {
     let (chain, blocks) = chain_with_blocks(1);
     let height = blocks[0].header().height();
     let mut server = test_server(&chain);
@@ -551,7 +557,7 @@ fn a_validators_pull_of_a_receipt_proof_more_than_priority_heights_below_the_cut
 }
 
 #[spice_only_test]
-fn a_request_that_would_cross_the_cap_is_served_and_charges_nothing() {
+fn a_request_that_would_cross_the_cap_is_served_and_leaves_the_cap_unchanged() {
     let (chain, blocks) = chain_with_blocks(1);
     let height = blocks[0].header().height();
     let mut server = test_server(&chain);
@@ -771,25 +777,8 @@ fn a_verified_requester_that_validates_neither_the_items_epoch_nor_the_next_draw
 }
 
 #[spice_only_test]
-fn a_validator_of_an_epoch_outside_the_head_window_draws_on_the_unverified_budget() {
-    let genesis = TestGenesisBuilder::new()
-        .shard_layout(ShardLayout::multi_shard(2, 0))
-        .epoch_length(5)
-        // Leaves the total supply unchanged at epoch boundaries, which test blocks don't account
-        // for.
-        .max_inflation_rate(Rational32::from_integer(0))
-        .validators_spec(ValidatorsSpec::desired_roles(
-            &["test-producer-0", "test-producer-1"],
-            &[],
-        ))
-        .build();
-    let epoch_config_store = TestEpochConfigBuilder::build_store_from_genesis(&genesis);
-    let mut chain = get_chain_with_genesis_and_epoch_config_store(
-        Clock::real(),
-        genesis,
-        epoch_config_store,
-        MIN_GC_NUM_EPOCHS_TO_KEEP,
-    );
+fn a_validator_of_an_epoch_outside_the_final_heads_epoch_window_draws_on_the_unverified_budget() {
+    let mut chain = chain_with_short_epochs();
     let genesis_block = chain.genesis_block();
     let proof_block = produce_spice_block_certifying_parent(&mut chain, &genesis_block);
     let id = receipt_id(&proof_block, 0, 1);
@@ -830,6 +819,122 @@ fn a_validator_of_an_epoch_outside_the_head_window_draws_on_the_unverified_budge
     // The answer was charged to the unverified budget.
     assert_matches!(unverified, Ok(ServeOutcome::Refused));
     assert_eq!(server.served_bytes().len(), 0);
+}
+
+#[spice_only_test]
+fn a_validators_pull_from_the_epoch_after_the_final_heads_is_served_on_priority() {
+    let mut chain = chain_with_short_epochs();
+    let genesis_block = chain.genesis_block();
+    let mut block = produce_spice_block_certifying_parent(&mut chain, &genesis_block);
+    while chain.chain_store.final_head().unwrap().epoch_id == *block.header().epoch_id() {
+        assert!(block.header().height() < 30, "the head never left the final head's epoch");
+        block = produce_spice_block_certifying_parent(&mut chain, &block);
+    }
+    let final_head = chain.chain_store.final_head().unwrap();
+    assert_eq!(block.header().epoch_id(), &final_head.next_epoch_id);
+    assert_ne!(block.header().next_epoch_id(), &final_head.epoch_id);
+    let id = receipt_id(&block, 0, 1);
+    save_proof(&chain, &block, &receipt_data(0, 1));
+    let me = chain
+        .epoch_manager
+        .get_epoch_chunk_producers_for_shard(block.header().epoch_id(), ShardId::new(0))
+        .unwrap()
+        .swap_remove(0);
+    let requester = account("test-producer-1");
+    let epoch_info = chain.epoch_manager.get_epoch_info(block.header().epoch_id()).unwrap();
+    assert!(epoch_info.account_is_validator(&requester));
+    let mut server = server_with_background_budget(&chain, 0, 0);
+
+    let served = server.requested_parts(
+        &me,
+        &Requester::Verified(requester.clone()),
+        &requested_item(&id, ordinals(&[0])),
+        test_now(),
+    );
+
+    assert_matches!(served, Ok(ServeOutcome::Served(ServedData::Coded { .. })));
+    assert!(server.served_bytes().served(block.header().height(), &id, &requester).is_some());
+}
+
+#[spice_only_test]
+fn a_validators_pull_from_the_epoch_before_the_final_heads_is_served_on_priority() {
+    let mut chain = chain_with_short_epochs();
+    let genesis_block = chain.genesis_block();
+    let first_block = produce_spice_block_certifying_parent(&mut chain, &genesis_block);
+    let mut block = first_block.clone();
+    while chain.chain_store.final_head().unwrap().epoch_id == *first_block.header().epoch_id() {
+        assert!(block.header().height() < 30, "the final head never left the first epoch");
+        block = produce_spice_block_certifying_parent(&mut chain, &block);
+    }
+    let final_head = chain.chain_store.final_head().unwrap();
+    // The final head is the first block of its epoch, so its parent is the last of the one before.
+    let final_header = chain.chain_store.get_block_header(&final_head.last_block_hash).unwrap();
+    let item = chain.chain_store.get_block(final_header.prev_hash()).unwrap();
+    assert_eq!(item.header().next_epoch_id(), &final_head.epoch_id);
+    assert_ne!(item.header().epoch_id(), &final_head.epoch_id);
+    assert_ne!(item.header().epoch_id(), &final_head.next_epoch_id);
+    let id = receipt_id(&item, 0, 1);
+    save_proof(&chain, &item, &receipt_data(0, 1));
+    let me = chain
+        .epoch_manager
+        .get_epoch_chunk_producers_for_shard(item.header().epoch_id(), ShardId::new(0))
+        .unwrap()
+        .swap_remove(0);
+    let requester = account("test-producer-1");
+    let epoch_info = chain.epoch_manager.get_epoch_info(item.header().epoch_id()).unwrap();
+    assert!(epoch_info.account_is_validator(&requester));
+    let mut server = server_with_background_budget(&chain, 0, 0);
+
+    let served = server.requested_parts(
+        &me,
+        &Requester::Verified(requester.clone()),
+        &requested_item(&id, ordinals(&[0])),
+        test_now(),
+    );
+
+    assert_matches!(served, Ok(ServeOutcome::Served(ServedData::Coded { .. })));
+    assert!(server.served_bytes().served(item.header().height(), &id, &requester).is_some());
+}
+
+#[spice_only_test]
+fn a_validator_joining_in_the_epoch_after_the_items_is_served_on_priority() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let requester = validator();
+    let without_requester = EpochId(hash(b"without the requester"));
+    store_epoch(&chain, &without_requester, |info| {
+        info.validator_to_index.remove(&requester);
+    });
+    let with_requester = EpochId(hash(b"with the requester"));
+    store_epoch(&chain, &with_requester, |_| {});
+    let block = TestBlockBuilder::from_prev_block(
+        Clock::real(),
+        &blocks[0],
+        Arc::new(create_test_signer(producers()[0].as_str())),
+    )
+    .height(2)
+    .epoch_id(without_requester)
+    .next_epoch_id(with_requester)
+    .build();
+    let mut final_head = Tip::clone(&chain.chain_store.final_head().unwrap());
+    final_head.epoch_id = without_requester;
+    final_head.next_epoch_id = with_requester;
+    let mut store_update = chain.chain_store.store().store_update();
+    store_update.chain_store_update().set_block_header_only(block.header());
+    store_update.chain_store_update().set_final_head(&final_head);
+    store_update.commit();
+    let id = receipt_id(&block, 0, 1);
+    save_proof(&chain, &block, &receipt_data(0, 1));
+    let mut server = server_with_background_budget(&chain, 0, 0);
+
+    let served = server.requested_parts(
+        &producers()[0],
+        &Requester::Verified(requester.clone()),
+        &requested_item(&id, ordinals(&[0])),
+        test_now(),
+    );
+
+    assert_matches!(served, Ok(ServeOutcome::Served(ServedData::Coded { .. })));
+    assert!(server.served_bytes().served(2, &id, &requester).is_some());
 }
 
 #[spice_only_test]
