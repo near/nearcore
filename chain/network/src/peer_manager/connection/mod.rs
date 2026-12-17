@@ -364,12 +364,10 @@ impl Pool {
                         peer_id: conn.peer_info.id.clone(),
                         account_key: conn.owned_account.as_ref().unwrap().account_key.clone(),
                     };
-                    // We duplicate the error logging here, because returning an error
-                    // from insert_ready is expected (pool may regularly reject connections),
-                    // however conflicting connections with the same account key indicate an
-                    // incorrect validator setup, so we log it here as a warn!, rather than just
-                    // info!.
-                    tracing::warn!(target:"network", %id, ?err, "pool register failed");
+                    // Conflicting connections with the same account key indicate an incorrect
+                    // setup of the remote validator, which the operator of this node cannot
+                    // fix, so this is tracked by a metric rather than a warning.
+                    tracing::debug!(target:"network", %id, ?err, "pool register failed");
                     metrics::ALREADY_CONNECTED_ACCOUNT.inc();
                     return Err(err);
                 }
@@ -445,10 +443,10 @@ impl Pool {
             peer.send_message_with_permit(msg, reserved_permit);
             return true;
         }
-        tracing::debug!(target: "network",
+        tracing::trace!(target: "network",
            to = ?peer_id,
            num_connected_peers = pool.ready.len(),
-           ?msg,
+           msg = ?near_fmt::AbbrDebug(&msg),
            "failed sending message: peer not connected"
         );
         false

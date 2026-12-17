@@ -61,6 +61,7 @@ near-runtime.workspace = true
 testlib.workspace = true
 
 [dev-dependencies]
+near-test-macros.workspace = true
 near-primitives = { workspace = true, features = ["clock", "solomon", "rand"] }
 assert_matches.workspace = true
 aurora-engine-transactions.workspace = true
@@ -68,7 +69,6 @@ aurora-engine-types.workspace = true
 ethabi.workspace = true
 insta.workspace = true
 near-state-viewer.workspace = true
-near-undo-block.workspace = true
 rlp.workspace = true
 sha3.workspace = true
 regex.workspace = true
@@ -110,7 +110,6 @@ nightly = [
   "near-rosetta-rpc/nightly",
   "near-store/nightly",
   "near-telemetry/nightly",
-  "near-undo-block/nightly",
   "near-vm-runner/nightly",
   "nearcore/nightly",
   "near-runtime/nightly",

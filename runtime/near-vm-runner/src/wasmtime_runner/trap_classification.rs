@@ -1,3 +1,5 @@
+use super::super::is_disabled_feature_trap;
+use super::wasmtime;
 use wasmtime::Trap;
 
 /// Mirror of [`wasmtime::Trap`] that we own, so we can match exhaustively.
@@ -21,7 +23,7 @@ pub(crate) enum TrapClassification {
     /// Trap codes that exist in Wasmtime but should never be produced by a core
     /// Wasm module running under NEAR's engine configuration (GC, component
     /// model, threads, fuel, etc.).
-    Unreachable {
+    DisabledFeature {
         trap: Trap,
     },
     Unknown {
@@ -31,6 +33,9 @@ pub(crate) enum TrapClassification {
 
 impl From<Trap> for TrapClassification {
     fn from(trap: Trap) -> Self {
+        if is_disabled_feature_trap(trap) {
+            return Self::DisabledFeature { trap };
+        }
         match trap {
             Trap::StackOverflow => Self::StackOverflow,
             Trap::MemoryOutOfBounds => Self::MemoryOutOfBounds,
@@ -87,7 +92,7 @@ impl From<Trap> for TrapClassification {
             | Trap::ThreadNewIndirectInvalidType
             | Trap::ThreadNewIndirectUninitialized
             // pulley interpreter
-            | Trap::DisabledOpcode) => Self::Unreachable { trap: t },
+            | Trap::DisabledOpcode) => Self::DisabledFeature { trap: t },
 
             t => Self::Unknown { trap: t },
         }

@@ -80,6 +80,7 @@ pub type ShardIndex = usize;
     arbitrary::Arbitrary,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     serde::Serialize,
     serde::Deserialize,
     Hash,
@@ -89,6 +90,7 @@ pub type ShardIndex = usize;
     Eq,
     PartialOrd,
     Ord,
+    ProtocolSchema,
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ShardId(u64);

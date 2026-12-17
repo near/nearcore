@@ -121,8 +121,7 @@ fn assert_endorsed(observed: &SpicePartialDataObserved, recipients: &[AccountId]
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_with_one_answering_producer() {
     let Setup { mut env, producers, recipients, faults, observed } = setup();
     // All but one producer goes silent, leaving too few parts to decode from pushes alone, so a
@@ -168,8 +167,7 @@ fn producers_of_both_shards(
 /// decode, so the other shard's producers can only keep applying, and certification
 /// advancing, by requesting the rest from the producer still answering. Contrast `test_spice_partial_data_faults_starve_receipt_proofs`, where the
 /// whole shard goes silent and certification stops for good.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_with_one_answering_receipt_proof_producer() {
     let Setup { mut env, producers, recipients, faults, observed } = setup_with_shards(2, 8);
     let (source_producers, other_producers) = producers_of_both_shards(&env, &recipients[0]);
@@ -205,8 +203,7 @@ fn test_spice_partial_data_faults_with_one_answering_receipt_proof_producer() {
 /// back a commitment. A recipient completes the proof from the one producer whose push
 /// verified, while its own-ordinal asks to the other three keep failing. Liars backing
 /// fabricated commitments are covered by the manager's unit tests.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_with_a_single_honest_receipt_proof_producer() {
     let Setup { mut env, producers, recipients, faults, observed } = setup_with_shards(2, 8);
     let (source_producers, other_producers) = producers_of_both_shards(&env, &recipients[0]);
@@ -236,8 +233,7 @@ fn test_spice_partial_data_faults_with_a_single_honest_receipt_proof_producer() 
 /// The witness twin of the single honest receipt proof producer: three of the four producers
 /// corrupt every witness part they send, so a recipient holds one verified part, too few to
 /// decode, and completes the witness from the honest producer once the gate opens.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_with_a_single_honest_witness_producer() {
     let Setup { mut env, producers, recipients, faults, observed } = setup();
     let liars = &producers[1..];
@@ -261,8 +257,7 @@ fn test_spice_partial_data_faults_with_a_single_honest_witness_producer() {
     assert_endorsed(&observed, &recipients);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_with_delayed_pushes() {
     let Setup { mut env, producers, recipients, faults, observed } = setup();
     let delayed = &producers[1..];
@@ -287,8 +282,7 @@ fn test_spice_partial_data_faults_with_delayed_pushes() {
     assert_endorsed(&observed, &recipients);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_with_corrupted_parts() {
     let Setup { mut env, producers, recipients, faults, observed } = setup();
     // The part is signed but fails its merkle proof, so a recipient has to reject the part without
@@ -310,8 +304,7 @@ fn test_spice_partial_data_faults_with_corrupted_parts() {
     assert_endorsed(&observed, &recipients);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_with_equivocating_producer() {
     let Setup { mut env, producers, recipients, faults, observed } = setup();
     // Two commitments for one item from one producer, both holding a part that verifies. The
@@ -329,8 +322,7 @@ fn test_spice_partial_data_faults_with_equivocating_producer() {
     assert_endorsed(&observed, &recipients);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_with_dropped_contract_accesses() {
     let Setup { mut env, producers, recipients, faults, observed } = setup();
     faults.lock().drop_contract_accesses_from.extend(producers.iter().cloned());
@@ -346,8 +338,7 @@ fn test_spice_partial_data_faults_with_dropped_contract_accesses() {
 /// The fault-free baseline for the fault tests: pushes alone carry every witness, so the recipients
 /// endorse without ever requesting. Without it the `data_requests` assertions elsewhere would also
 /// pass on a chain that requests all the time for unrelated reasons.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_none_armed() {
     let Setup { mut env, producers: _, recipients, faults: _, observed } = setup();
 
@@ -362,8 +353,7 @@ fn test_spice_partial_data_faults_none_armed() {
 /// The control for the fault tests: with every producer silent the recipients have nothing to
 /// validate and never endorse, and without their stake certification stops while blocks keep being
 /// produced. If this ever keeps certifying, the others are passing without the data path.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_starve_the_recipients() {
     /// Enough for anything already in flight to land, and then for a stall to be unambiguous.
     const STARVED_BLOCKS: usize = 8;
@@ -393,8 +383,7 @@ fn test_spice_partial_data_faults_starve_the_recipients() {
 /// certifies first with nothing armed, proving the proofs flow, then drops the ones a whole shard
 /// sends: without them the other shard cannot apply, and certification stops for good while blocks
 /// keep being produced.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_starve_receipt_proofs() {
     /// Enough for the shards to exchange receipt proofs and certify a few chunks.
     const HEALTHY_BLOCKS: usize = 4;
@@ -430,8 +419,7 @@ fn test_spice_partial_data_faults_starve_receipt_proofs() {
 /// Faults and delayed endorsements are separate handlers on the same peer manager, and the
 /// endorsement one consumes what it delays. Counting endorsements is an observer rather than a
 /// handler so that arming both still records them.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_alongside_delayed_endorsements() {
     /// Blocks an endorsement is held back for.
     const ENDORSEMENT_DELAY: BlockHeight = 2;
@@ -452,8 +440,7 @@ fn test_spice_partial_data_faults_alongside_delayed_endorsements() {
 
 /// A skipped height grows the certification lag by one block. Every push still lands before the
 /// witness gate opens, so a healthy chain asks for nothing.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_none_armed_with_a_skipped_block() {
     let Setup { env, recipients, observed, .. } = setup();
     let skipped_height = env.node_for_account(&recipients[0]).head().height + 3;
@@ -476,8 +463,7 @@ fn test_spice_partial_data_faults_none_armed_with_a_skipped_block() {
 /// Only its endorsements count besides the producers', so certification stalls while it is down
 /// and the chunks it missed are below that head when it restarts. Certification resumes only if
 /// it pulls their witnesses.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_partial_data_faults_restart_pulls_witnesses_below_the_final_execution_head() {
     /// Blocks the validator is down for.
     const DOWNTIME: usize = 6;

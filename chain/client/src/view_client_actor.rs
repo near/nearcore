@@ -383,7 +383,7 @@ impl ViewClientActor {
         if self.config.archive {
             return false;
         }
-        match self.chain.head() {
+        match self.chain.chain_store().gc_head() {
             Ok(tip) => block_height < self.runtime.get_gc_stop_height(&tip.last_block_hash),
             Err(_) => false,
         }

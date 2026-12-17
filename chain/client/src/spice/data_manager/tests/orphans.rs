@@ -1,17 +1,20 @@
 use super::*;
 use crate::spice::data_manager::orphans::{
-    OrphanPool, PARKED_BLOCK_MAX_AGE, PARKED_MESSAGE_CHARGE, ParkOutcome, ParkedParts,
-    sender_budget,
+    MIN_PARKED_ACCESSES_CHARGE, MIN_PARKED_MESSAGE_CHARGE, OrphanPool, PARKED_BLOCK_MAX_AGE,
+    ParkOutcome, ParkedParts, sender_budget,
 };
 use bytesize::ByteSize;
 use near_primitives::reed_solomon::reed_solomon_num_data_parts;
+use near_primitives::stateless_validation::contract_distribution::{
+    CodeHash, SpiceChunkContractAccesses,
+};
 
 /// A sender's budget in these tests; the pool takes it per message.
 const BUDGET: u64 = ByteSize::mib(16).0;
 
 /// The item parked for the block `block_hash(block)`.
-fn item_at(block: u64) -> DataId {
-    DataId::receipt_proof(block_hash(block), ShardId::new(0), ShardId::new(1))
+fn item_at(block: u64) -> CodedId {
+    CodedId::ReceiptProof(ReceiptProofId::new(block_hash(block), ShardId::new(0), ShardId::new(1)))
 }
 
 /// A message from `sender` with one part of `part_bytes` bytes and no proof.
@@ -63,7 +66,7 @@ fn full_cap(sender: &AccountId) -> ParkedParts {
 fn small_messages_are_limited_in_count_per_sender() {
     let mut pool = OrphanPool::default();
     let sender = producer(0);
-    let max_messages = BUDGET / PARKED_MESSAGE_CHARGE;
+    let max_messages = BUDGET / MIN_PARKED_MESSAGE_CHARGE;
     for index in 0..max_messages {
         assert_eq!(pool.park(item_at(index), parked(&sender, 1), BUDGET, 0), ParkOutcome::Parked);
     }
@@ -81,7 +84,7 @@ fn small_messages_are_limited_in_count_per_sender() {
 fn a_message_over_the_fixed_charge_is_charged_its_bytes_alone() {
     let mut pool = OrphanPool::default();
     let sender = producer(0);
-    let bytes = BUDGET - PARKED_MESSAGE_CHARGE;
+    let bytes = BUDGET - MIN_PARKED_MESSAGE_CHARGE;
     assert_eq!(pool.park(item_at(0), parked(&sender, bytes), BUDGET, 0), ParkOutcome::Parked);
 
     let result = pool.park(item_at(1), parked(&sender, 1), BUDGET, 0);
@@ -138,7 +141,8 @@ fn a_sender_can_park_a_full_cap_again_once_its_block_ages_out() {
 fn taking_one_item_of_a_block_keeps_the_others_parked_and_charged_until_they_age_out() {
     let mut pool = OrphanPool::default();
     let sender = producer(0);
-    let other = DataId::receipt_proof(block_hash(0), ShardId::new(0), ShardId::new(2));
+    let other =
+        CodedId::ReceiptProof(ReceiptProofId::new(block_hash(0), ShardId::new(0), ShardId::new(2)));
     assert_eq!(pool.park(item_at(0), parked(&sender, 1), BUDGET, 0), ParkOutcome::Parked);
     let other_parts = parked_parts(&sender, &[0], 1, 0);
     assert_eq!(pool.park(other.clone(), other_parts, BUDGET, 0), ParkOutcome::Parked);
@@ -162,7 +166,7 @@ fn one_sender_parking_for_many_blocks_does_not_displace_another_sender() {
     let honest = producer(0);
     let flooder = producer(1);
     assert_eq!(pool.park(item_at(0), parked(&honest, 1), BUDGET, 0), ParkOutcome::Parked);
-    let max_messages = BUDGET / PARKED_MESSAGE_CHARGE;
+    let max_messages = BUDGET / MIN_PARKED_MESSAGE_CHARGE;
     assert!(max_messages > 10, "the flood should outnumber the blocks the old pool kept");
     for index in 1..=max_messages {
         assert_eq!(pool.park(item_at(index), parked(&flooder, 1), BUDGET, 0), ParkOutcome::Parked);
@@ -257,4 +261,138 @@ fn messages_under_one_commitment_park_only_the_ordinals_not_yet_parked() {
         .map(|parked| parked.parts().iter().map(|part| part.part_ord).collect())
         .collect();
     assert_eq!(ordinals, vec![vec![0], vec![1, 2], vec![3]]);
+}
+
+/// The contract accesses `sender` signs for the chunk of `shard` in the block `block_hash(block)`,
+/// listing `hashes` code hashes, as the wire module of a node on `chain` passes them.
+fn accesses(
+    chain: &Chain,
+    sender: &AccountId,
+    block: u64,
+    shard: u64,
+    hashes: u64,
+) -> Authenticated<ContractAccesses> {
+    let chunk = SpiceChunkId { block_hash: block_hash(block), shard_id: ShardId::new(shard) };
+    let hashes = (0..hashes).map(|index| CodeHash(hash(&index.to_le_bytes()))).collect();
+    let signer = create_test_signer(sender.as_str());
+    let accesses = SpiceChunkContractAccesses::new(chunk, hashes, &signer);
+    wire(&chain.chain_store.store().chain_store(), &chain.epoch_manager)
+        .verify_contract_accesses(accesses)
+        .expect("the test accesses are signed by a producer")
+}
+
+#[test]
+fn accesses_and_parts_of_one_sender_share_its_budget_for_a_shard() {
+    let (chain, _) = chain_with_blocks(1);
+    let mut pool = OrphanPool::default();
+    let sender = shard_producer(0, 0);
+    let filler = parked(&sender, BUDGET - MIN_PARKED_ACCESSES_CHARGE + 1);
+    assert_eq!(pool.park(item_at(0), filler, BUDGET, 0), ParkOutcome::Parked);
+
+    let result = pool.park_accesses(accesses(&chain, &sender, 1, 0, 1), BUDGET, 0);
+    assert_eq!(result, ParkOutcome::SenderOverCap);
+
+    assert_eq!(pool.take(&item_at(0)).len(), 1);
+    let result = pool.park_accesses(accesses(&chain, &sender, 1, 0, 1), BUDGET, 0);
+    assert_eq!(result, ParkOutcome::Parked);
+}
+
+#[test]
+fn a_producer_of_two_shards_has_a_budget_per_shard() {
+    let (chain, _) = chain_with_blocks(1);
+    let mut pool = OrphanPool::default();
+    let sender = shard_producer(0, 0);
+    assert_eq!(pool.park(item_at(0), full_cap(&sender), BUDGET, 0), ParkOutcome::Parked);
+
+    let other_shard = pool.park_accesses(accesses(&chain, &sender, 1, 1, 1), BUDGET, 0);
+    let same_shard = pool.park_accesses(accesses(&chain, &sender, 1, 0, 1), BUDGET, 0);
+
+    assert_eq!(other_shard, ParkOutcome::Parked);
+    assert_eq!(same_shard, ParkOutcome::SenderOverCap);
+}
+
+#[test]
+fn a_replayed_accesses_message_for_a_chunk_is_not_charged() {
+    let (chain, _) = chain_with_blocks(1);
+    let mut pool = OrphanPool::default();
+    let sender = shard_producer(0, 0);
+    let budget = 2 * MIN_PARKED_ACCESSES_CHARGE;
+    assert_eq!(
+        pool.park_accesses(accesses(&chain, &sender, 0, 0, 1), budget, 0),
+        ParkOutcome::Parked
+    );
+    for _ in 0..10 {
+        let result = pool.park_accesses(accesses(&chain, &sender, 0, 0, 1), budget, 0);
+        assert_eq!(result, ParkOutcome::AlreadyParked);
+    }
+
+    assert_eq!(
+        pool.park_accesses(accesses(&chain, &sender, 1, 0, 1), budget, 0),
+        ParkOutcome::Parked
+    );
+    let result = pool.park_accesses(accesses(&chain, &sender, 2, 0, 1), budget, 0);
+    assert_eq!(result, ParkOutcome::SenderOverCap);
+    assert_eq!(pool.take_accesses(&block_hash(0)).len(), 1);
+}
+
+#[test]
+fn parked_accesses_are_refunded_when_their_block_ages_out() {
+    let (chain, _) = chain_with_blocks(1);
+    let mut pool = OrphanPool::default();
+    let sender = shard_producer(0, 0);
+    let budget = MIN_PARKED_ACCESSES_CHARGE;
+    assert_eq!(
+        pool.park_accesses(accesses(&chain, &sender, 0, 0, 1), budget, 0),
+        ParkOutcome::Parked
+    );
+    let result = pool.park_accesses(accesses(&chain, &sender, 1, 0, 1), budget, 0);
+    assert_eq!(result, ParkOutcome::SenderOverCap);
+
+    pool.drop_aged(PARKED_BLOCK_MAX_AGE);
+
+    assert!(pool.take_accesses(&block_hash(0)).is_empty());
+    let result =
+        pool.park_accesses(accesses(&chain, &sender, 1, 0, 1), budget, PARKED_BLOCK_MAX_AGE);
+    assert_eq!(result, ParkOutcome::Parked);
+}
+
+#[test]
+fn parked_accesses_are_refunded_when_taken() {
+    let (chain, _) = chain_with_blocks(1);
+    let mut pool = OrphanPool::default();
+    let sender = shard_producer(0, 0);
+    let budget = MIN_PARKED_ACCESSES_CHARGE;
+    assert_eq!(
+        pool.park_accesses(accesses(&chain, &sender, 0, 0, 1), budget, 0),
+        ParkOutcome::Parked
+    );
+    let result = pool.park_accesses(accesses(&chain, &sender, 1, 0, 1), budget, 0);
+    assert_eq!(result, ParkOutcome::SenderOverCap);
+
+    assert_eq!(pool.take_accesses(&block_hash(0)).len(), 1);
+
+    let result = pool.park_accesses(accesses(&chain, &sender, 1, 0, 1), budget, 0);
+    assert_eq!(result, ParkOutcome::Parked);
+}
+
+#[test]
+fn an_accesses_message_is_charged_its_hash_bytes_at_least_the_accesses_minimum() {
+    let (chain, _) = chain_with_blocks(1);
+    let mut pool = OrphanPool::default();
+    let sender = shard_producer(0, 0);
+    let many_hashes = 64;
+    let large_charge =
+        many_hashes * size_of::<CodeHash>() as u64 + size_of::<SpiceChunkId>() as u64;
+    assert!(large_charge > MIN_PARKED_ACCESSES_CHARGE);
+    let budget = large_charge + MIN_PARKED_ACCESSES_CHARGE;
+    let large = accesses(&chain, &sender, 0, 0, many_hashes);
+    assert_eq!(pool.park_accesses(large, budget, 0), ParkOutcome::Parked);
+    assert_eq!(
+        pool.park_accesses(accesses(&chain, &sender, 1, 0, 1), budget, 0),
+        ParkOutcome::Parked
+    );
+
+    let result = pool.park_accesses(accesses(&chain, &sender, 2, 0, 1), budget, 0);
+
+    assert_eq!(result, ParkOutcome::SenderOverCap);
 }

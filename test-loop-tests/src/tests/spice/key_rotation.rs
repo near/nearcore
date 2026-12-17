@@ -4,7 +4,7 @@ use near_async::time::Duration;
 use near_client::spice::data_manager::DATA_PARTS_RATIO;
 use near_crypto::KeyType;
 use near_o11y::testonly::init_test_logger;
-use near_primitives::action::{Action, StakeAction};
+use near_primitives::action::Action;
 use near_primitives::block_body::SpiceCoreStatement;
 use near_primitives::reed_solomon::reed_solomon_num_data_parts;
 use near_primitives::types::{Balance, SpiceChunkId};
@@ -16,8 +16,7 @@ use std::sync::Arc;
 /// Under spice a chunk is executed, and so endorsed, after it is produced, which may be after
 /// the epoch transition. A validator that rotates its key at the transition then endorses the
 /// last chunks of epoch E with its key from E+1. Make sure such endorsements are accepted.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_endorsement_signed_with_next_epoch_key() {
     init_test_logger();
 
@@ -46,7 +45,7 @@ fn test_spice_endorsement_signed_with_next_epoch_key() {
     let stake_tx = env.node_for_account(&producer).tx_from_actions(
         &rotating,
         &rotating,
-        vec![Action::Stake(Box::new(StakeAction { stake, public_key: new_key.clone() }))],
+        vec![Action::stake(stake, new_key.clone())],
     );
     env.runner_for_account(&producer).run_tx(stake_tx, Duration::seconds(5));
 
@@ -117,8 +116,7 @@ fn test_spice_endorsement_signed_with_next_epoch_key() {
 /// Under spice the last chunks of epoch E are executed, and their data pushed and served, after the
 /// head has entered E+1. A producer of E that is in no validator set of E+1 or E+2 still signs that
 /// data with its key from E. Make sure a validator accepts it once its head is in E+1.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_data_from_a_producer_that_left_the_validator_set_is_accepted() {
     init_test_logger();
 
@@ -169,7 +167,7 @@ fn test_spice_data_from_a_producer_that_left_the_validator_set_is_accepted() {
     let unstake_tx = env.node_for_account(&staying).tx_from_actions(
         &leaving,
         &leaving,
-        vec![Action::Stake(Box::new(StakeAction { stake: Balance::ZERO, public_key }))],
+        vec![Action::stake(Balance::ZERO, public_key)],
     );
     env.runner_for_account(&staying).run_tx(unstake_tx, Duration::seconds(5));
 

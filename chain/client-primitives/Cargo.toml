@@ -23,6 +23,9 @@ near-chunks-primitives.workspace = true
 near-crypto.workspace = true
 near-primitives.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [features]
 nightly = [
     "near-primitives/nightly",

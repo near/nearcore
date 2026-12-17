@@ -220,8 +220,7 @@ fn run_until_certification_advances_by(env: &mut TestLoopEnv, heights: BlockHeig
 
 /// The producers push the witness to the whole fallback set when the fallback opens, one block
 /// before anyone may pull it, so a network that loses nothing asks for no data.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_without_designated_endorsements() {
     init_test_logger();
 
@@ -241,8 +240,7 @@ fn slow_test_spice_all_stake_fallback_certifies_without_designated_endorsements(
     assert!(observed.lock().data_requests.is_empty(), "a network losing nothing requested data");
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_without_witness_requests() {
     init_test_logger();
 
@@ -261,8 +259,7 @@ fn slow_test_spice_all_stake_fallback_certifies_without_witness_requests() {
     certify_via_fallback_then_recover(&mut env, drop);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_without_accesses_messages() {
     init_test_logger();
 
@@ -283,8 +280,7 @@ fn slow_test_spice_all_stake_fallback_certifies_without_accesses_messages() {
     assert!(observed.lock().dropped_contract_accesses > 0, "no accesses message was dropped");
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_across_epoch_boundary() {
     init_test_logger();
 
@@ -318,8 +314,7 @@ fn slow_test_spice_all_stake_fallback_certifies_across_epoch_boundary() {
     assert_certified_via_fallback(&env.node(0), frontier.as_ref());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_when_validators_track_all_shards() {
     init_test_logger();
 
@@ -339,8 +334,7 @@ fn slow_test_spice_all_stake_fallback_certifies_when_validators_track_all_shards
     certify_via_fallback_then_recover(&mut env, drop);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_chunk_accessing_contract_code() {
     init_test_logger();
 
@@ -395,8 +389,7 @@ fn slow_test_spice_all_stake_fallback_certifies_chunk_accessing_contract_code() 
 
 /// The protocol upgrade with every designated endorsement dropped: the last
 /// pre-spice block can only certify via the all-stake fallback.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_activation_boundary_all_stake_fallback() {
     init_test_logger();
 
@@ -522,8 +515,7 @@ fn assert_every_fallback_only_chunk_certifies(
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_fallback_only_chunk_certifies_on_a_healthy_network() {
     init_test_logger();
 
@@ -541,8 +533,7 @@ fn slow_test_spice_fallback_only_chunk_certifies_on_a_healthy_network() {
     assert_every_fallback_only_chunk_certifies(&mut env, epoch_length);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_fallback_only_chunk_certifies_when_execution_lags() {
     init_test_logger();
 
@@ -564,8 +555,7 @@ fn slow_test_spice_fallback_only_chunk_certifies_when_execution_lags() {
     assert_every_fallback_only_chunk_certifies(&mut env, epoch_length);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_fallback_only_chunk_certifies_when_validators_track_all_shards() {
     init_test_logger();
 
@@ -587,8 +577,7 @@ fn slow_test_spice_fallback_only_chunk_certifies_when_validators_track_all_shard
 /// A validator that applies no shard moves its final execution head with consensus finality.
 /// The fallback opens long after that head passed the chunk, and the validator still receives
 /// the witness and endorses through the fallback.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_endorsed_by_a_validator_applying_no_shard() {
     init_test_logger();
 
@@ -639,8 +628,7 @@ fn slow_test_spice_all_stake_fallback_endorsed_by_a_validator_applying_no_shard(
 /// The fallback window opens with no new endorsement: every validator is designated, so no
 /// non-designated endorsement arrives, and the offline validator never endorses. The block
 /// producer must certify the chunk on the endorsements already on chain.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_when_window_opens_without_new_endorsements() {
     init_test_logger();
 

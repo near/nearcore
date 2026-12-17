@@ -230,8 +230,7 @@ mod tests {
 
     /// Messages about the last pre-spice block pass the gate; messages about other
     /// pre-spice blocks on the same chain still drop.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn gate_accepts_messages_about_the_last_pre_spice_block() {
         let mut chain = setup_pre_spice_chain_with_epoch_length(1, EPOCH_LENGTH);
         let (last_pre_spice, parent) = grow_to_last_pre_spice_block(&mut chain);
@@ -265,8 +264,7 @@ mod tests {
     /// A header on disk whose block the epoch manager has not recorded yet, as during
     /// header sync, is judged by the head like an unknown block: dropped while the head
     /// is two epochs or more before activation, buffered once activation is imminent.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn gate_falls_back_to_head_for_a_header_without_an_epoch_record() {
         let mut chain = setup_pre_spice_chain_with_epoch_length(1, EPOCH_LENGTH);
         let (last_pre_spice, _parent) = grow_to_last_pre_spice_block(&mut chain);
@@ -314,8 +312,7 @@ mod tests {
 
     /// On a chain that never votes spice the gate keeps dropping everything,
     /// epoch-final blocks included.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn gate_still_drops_everything_on_a_pre_spice_chain() {
         const NUM_BLOCKS: usize = 12;
         let mut chain = setup_pre_spice_chain_with_epoch_length(1, EPOCH_LENGTH);

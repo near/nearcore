@@ -34,7 +34,7 @@ fn env_at(version: ProtocolVersion, signer: &AccountId) -> TestLoopEnv {
         .build()
 }
 
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[ignore_spice("intentional: pins pre-spice version")]
 #[test]
 fn test_transfer_to_universal_account_rejected_while_banned() {
     init_test_logger();
@@ -62,7 +62,7 @@ fn test_transfer_to_universal_account_rejected_while_banned() {
     );
 }
 
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[ignore_spice("intentional: pins pre-spice version")]
 #[test]
 fn test_transfer_to_universal_account_creates_it_once_enabled() {
     init_test_logger();

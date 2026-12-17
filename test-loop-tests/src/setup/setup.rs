@@ -109,7 +109,6 @@ pub fn setup_client(
         &genesis.config,
         epoch_config_store.clone(),
     );
-    #[cfg(feature = "test_features")]
     epoch_manager.write().set_early_kickout_thresholds(shared_state.early_kickout_thresholds);
 
     let contract_cache: Box<dyn ContractRuntimeCache> = if *disable_compiled_contract_cache {
@@ -221,7 +220,6 @@ pub fn setup_client(
                 &genesis.config,
                 epoch_config_store.clone(),
             );
-            #[cfg(feature = "test_features")]
             view_epoch_manager
                 .write()
                 .set_early_kickout_thresholds(shared_state.early_kickout_thresholds);

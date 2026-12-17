@@ -13,8 +13,7 @@ fn claiming(encoded_length: u64) -> (SpiceDataCommitment, Vec<SpiceDataPart>) {
     (commitment, parts)
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_encoded_length_over_its_kinds_cap_is_rejected_for_a_tracked_item_and_an_orphan() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
@@ -22,8 +21,10 @@ fn an_encoded_length_over_its_kinds_cap_is_rejected_for_a_tracked_item_and_an_or
     assert!(manager.is_tracking(&tracked));
     let unknown_block = hash(b"unknown block");
     let orphan_proof = DataId::receipt_proof(unknown_block, ShardId::new(0), ShardId::new(1));
-    let orphan_witness =
-        DataId::Witness(SpiceChunkId { block_hash: unknown_block, shard_id: ShardId::new(0) });
+    let orphan_witness = DataId::Coded(CodedId::Witness(SpiceChunkId {
+        block_hash: unknown_block,
+        shard_id: ShardId::new(0),
+    }));
     let cases = [
         (&tracked, receipt_proof::MAX_ENCODED_LENGTH),
         (&orphan_proof, receipt_proof::MAX_ENCODED_LENGTH),
@@ -38,8 +39,7 @@ fn an_encoded_length_over_its_kinds_cap_is_rejected_for_a_tracked_item_and_an_or
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_encoded_length_at_its_kinds_cap_is_accepted() {
     let (chain, _) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain).manager;
@@ -50,7 +50,10 @@ fn an_encoded_length_at_its_kinds_cap_is_accepted() {
             receipt_proof::MAX_ENCODED_LENGTH,
         ),
         (
-            DataId::Witness(SpiceChunkId { block_hash: unknown_block, shard_id: ShardId::new(0) }),
+            DataId::Coded(CodedId::Witness(SpiceChunkId {
+                block_hash: unknown_block,
+                shard_id: ShardId::new(0),
+            })),
             witness::MAX_ENCODED_LENGTH,
         ),
     ];
@@ -63,8 +66,7 @@ fn an_encoded_length_at_its_kinds_cap_is_accepted() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_encoded_length_at_the_receipt_proof_cap_is_collected_for_a_tracked_item() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
@@ -87,8 +89,7 @@ fn with_proof_items(proof_items: usize) -> (SpiceDataCommitment, Vec<SpiceDataPa
     (commitment, parts)
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_merkle_proof_taller_than_any_items_tree_is_rejected_for_a_tracked_item_and_an_orphan() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
@@ -104,8 +105,7 @@ fn a_merkle_proof_taller_than_any_items_tree_is_rejected_for_a_tracked_item_and_
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_merkle_proof_as_tall_as_the_tallest_tree_is_parked() {
     let (chain, _) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain).manager;
@@ -118,8 +118,7 @@ fn a_merkle_proof_as_tall_as_the_tallest_tree_is_parked() {
 }
 
 /// An item's parts are its chunk producers', which an epoch's chunk-producer seats bound.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn max_requested_parts_covers_the_chunk_producers_of_every_epoch_with_spice() {
     for chain_id in [MAINNET, TESTNET] {
         let config_store = EpochConfigStore::for_chain_id(chain_id, None).unwrap();
@@ -142,8 +141,7 @@ fn spice_runtime_configs() -> Vec<Arc<RuntimeConfig>> {
 }
 
 /// The receipts one chunk sends one shard fit in the grant; the proof and the encoding add little.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn the_receipt_proof_cap_is_above_the_largest_bandwidth_grant() {
     for config in spice_runtime_configs() {
         let max_single_grant = config.bandwidth_scheduler_config.max_single_grant;
@@ -154,8 +152,7 @@ fn the_receipt_proof_cap_is_above_the_largest_bandwidth_grant() {
 
 /// A witness's state proof, incoming receipts and transactions are bounded by soft limits that
 /// one item may overshoot; the witness cap stays above their sum.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn the_witness_cap_is_above_the_runtime_limits_on_a_witness() {
     for config in spice_runtime_configs() {
         let limits = &config.wasm_config.limit_config;

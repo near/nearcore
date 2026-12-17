@@ -9,8 +9,7 @@ use near_store::adapter::StoreAdapter as _;
 /// Spice records the epoch's first block as the sync hash, rather than waiting for two new
 /// chunks in every shard: spice executes every shard at every block, applying a missing chunk
 /// as an empty one, so the epoch's first block is already a well-defined anchor for all of them.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_sync_hash_is_the_epochs_first_block() {
     init_test_logger();
 
@@ -46,8 +45,7 @@ fn test_spice_sync_hash_is_the_epochs_first_block() {
 /// result is tampered with, when it carries another shard's result with that result's own valid
 /// proof, when the certifying block is not final yet or commits no result for this chunk, or
 /// when the state root node is not the root of the synced state.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_state_sync_header_proves_the_post_state_root() {
     const SHARDS_COUNT: usize = 2;
     init_test_logger();

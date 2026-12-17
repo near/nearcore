@@ -14,7 +14,7 @@ use near_client::client_actor::ClientActor;
 use near_client::{
     Client, ProcessTxRequest, ProcessTxResponse, Query, QueryError, ViewClientActor,
 };
-use near_crypto::PublicKey;
+use near_crypto::PublicKeyOrHandle;
 use near_jsonrpc::client::JsonRpcClient;
 use near_jsonrpc_primitives::errors::RpcError;
 use near_jsonrpc_primitives::types::query::{RpcQueryRequest, RpcQueryResponse};
@@ -56,7 +56,6 @@ pub struct TestLoopNode<'a> {
     pub(crate) node_data: &'a NodeExecutionData,
 }
 
-#[cfg_attr(not(feature = "test_features"), allow(dead_code))]
 impl<'a> TestLoopNode<'a> {
     pub fn client(&self) -> &'a Client {
         let handle = self.node_data.client_sender.actor_handle();
@@ -288,11 +287,11 @@ impl<'a> TestLoopNode<'a> {
     pub fn view_access_key_query(
         &self,
         account_id: &AccountId,
-        public_key: &PublicKey,
+        public_key: impl Into<PublicKeyOrHandle>,
     ) -> Result<AccessKeyView, QueryError> {
         let response = self.runtime_query(QueryRequest::ViewAccessKey {
             account_id: account_id.clone(),
-            public_key: public_key.clone(),
+            public_key: public_key.into(),
         })?;
         let QueryResponseKind::AccessKey(access_key_view) = response.kind else {
             panic!("unexpected query response type")
@@ -303,11 +302,11 @@ impl<'a> TestLoopNode<'a> {
     pub fn view_gas_key_nonces_query(
         &self,
         account_id: &AccountId,
-        public_key: &PublicKey,
+        public_key: impl Into<PublicKeyOrHandle>,
     ) -> Result<Vec<Nonce>, QueryError> {
         let response = self.runtime_query(QueryRequest::ViewGasKeyNonces {
             account_id: account_id.clone(),
-            public_key: public_key.clone(),
+            public_key: public_key.into(),
         })?;
         let QueryResponseKind::GasKeyNonces(view) = response.kind else {
             panic!("unexpected query response type")
@@ -554,7 +553,6 @@ pub struct TestLoopNodeMut<'a> {
     pub(crate) node_data: &'a NodeExecutionData,
 }
 
-#[cfg_attr(not(feature = "test_features"), allow(dead_code))]
 impl<'a> TestLoopNodeMut<'a> {
     pub fn client_actor(&mut self) -> &mut ClientActor {
         let handle = self.node_data.client_sender.actor_handle();
@@ -578,7 +576,6 @@ pub struct NodeRunner<'a> {
     pub(crate) node_data: &'a NodeExecutionData,
 }
 
-#[cfg_attr(not(feature = "test_features"), allow(dead_code))]
 impl<'a> NodeRunner<'a> {
     pub fn run_until(
         &mut self,
@@ -826,7 +823,6 @@ impl<'a> NodeRunner<'a> {
 
     /// Runs until the node has executed its head block, so the check covers every block, then
     /// validates the store.
-    #[cfg(feature = "test_features")]
     pub fn validate_store(&mut self) {
         use near_async::messaging::Handler;
         use near_client::NetworkAdversarialMessage;
@@ -843,7 +839,6 @@ impl<'a> NodeRunner<'a> {
         assert_ne!(result, Some(0), "store validation failed");
     }
 
-    #[cfg(feature = "test_features")]
     pub fn send_adversarial_message(&self, message: near_client::NetworkAdversarialMessage) {
         let client_sender = self.node_data.client_sender.clone();
         let account_id = self.node_data.account_id.clone();

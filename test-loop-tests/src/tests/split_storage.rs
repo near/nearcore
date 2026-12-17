@@ -83,7 +83,6 @@ fn test_split_storage_cold_head_advances() {
     let validator_result = env.validator().view_account_query(&account);
     assert_matches!(validator_result, Err(QueryError::UnknownAccount { .. }));
 
-    #[cfg(feature = "test_features")]
     {
         env.validator_runner().validate_store();
         env.archival_runner().validate_store();

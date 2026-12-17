@@ -3,6 +3,7 @@ pub use num_rational;
 
 pub mod account;
 pub mod apply;
+pub mod borsh_bounded;
 pub mod chains;
 pub mod code;
 pub mod config;

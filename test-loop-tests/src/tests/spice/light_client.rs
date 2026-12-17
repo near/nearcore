@@ -41,8 +41,7 @@ fn run_until_certified_light_client_head(env: &mut TestLoopEnv) -> CryptoHash {
     env.validator().final_head().last_block_hash
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_light_client_chunk_execution_proof() {
     init_test_logger();
 
@@ -125,8 +124,7 @@ fn test_spice_light_client_chunk_execution_proof() {
     assert_matches!(result, Err(GetLightClientProofError::ChunkNotCertified { .. }));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_light_client_execution_outcome_proof() {
     init_test_logger();
 
@@ -245,8 +243,7 @@ fn test_spice_light_client_execution_outcome_proof() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_light_client_outcome_proof_by_transaction_id() {
     init_test_logger();
 
@@ -303,8 +300,7 @@ fn test_spice_light_client_outcome_proof_by_transaction_id() {
     .unwrap();
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_light_client_outcome_proof_bad_request() {
     init_test_logger();
 
@@ -373,8 +369,7 @@ fn test_spice_light_client_outcome_proof_bad_request() {
     assert_matches!(result, Err(GetLightClientProofError::UnknownTransactionOrReceipt { .. }));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_light_client_outcome_proof_untracked_shard() {
     init_test_logger();
 
@@ -422,8 +417,7 @@ fn test_spice_light_client_outcome_proof_untracked_shard() {
     assert_matches!(result, Err(GetLightClientProofError::UnavailableShard { .. }));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_light_client_state_proof() {
     init_test_logger();
 
@@ -625,8 +619,7 @@ fn test_spice_light_client_state_proof() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_light_client_block_lite_view_hash() {
     init_test_logger();
 

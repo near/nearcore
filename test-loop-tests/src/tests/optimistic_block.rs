@@ -5,17 +5,12 @@ use crate::setup::peer_manager_actor::HandlerResult;
 use itertools::Itertools;
 use near_async::time::Duration;
 use near_chain_configs::test_genesis::ValidatorsSpec;
-#[cfg(feature = "test_features")]
 use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
-#[cfg(feature = "test_features")]
 use near_primitives::optimistic_block::{OptimisticBlock, OptimisticBlockAdvType};
 use near_primitives::types::{AccountId, Balance, BlockHeight};
-#[cfg(feature = "test_features")]
 use near_primitives::validator_signer::ValidatorSigner;
-#[cfg(feature = "test_features")]
 use std::sync::Arc;
-#[cfg(feature = "test_features")]
 use std::sync::atomic::Ordering;
 
 fn get_builder(num_shards: usize) -> TestLoopBuilder {
@@ -37,9 +32,8 @@ fn get_builder(num_shards: usize) -> TestLoopBuilder {
         .add_user_accounts(&accounts, Balance::from_near(1_000_000))
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_optimistic_block() {
     let num_shards = 3;
     let mut env: TestLoopEnv = get_builder(num_shards).build();
@@ -63,7 +57,6 @@ fn test_optimistic_block() {
     }
 }
 
-#[cfg(feature = "test_features")]
 /// Create an invalid optimistic block based on the adversarial type.
 fn make_invalid_ob(env: &TestLoopEnv, adv_type: OptimisticBlockAdvType) -> OptimisticBlock {
     let client = env.node(0).client();
@@ -94,7 +87,6 @@ fn make_invalid_ob(env: &TestLoopEnv, adv_type: OptimisticBlockAdvType) -> Optim
 }
 
 #[test]
-#[cfg(feature = "test_features")]
 /// Check if validation fails on malformed optimistic blocks.
 fn test_invalid_optimistic_block() {
     let mut env = get_builder(3).build();
@@ -149,10 +141,9 @@ fn test_invalid_optimistic_block() {
     );
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
 /// Test that the optimistic block production does not break after a missing block.
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_optimistic_block_after_missing_block() {
     let num_shards = 3;
     let mut env: TestLoopEnv = get_builder(num_shards).build();
@@ -187,7 +178,6 @@ fn test_optimistic_block_after_missing_block() {
     );
 }
 
-#[cfg(feature = "test_features")]
 fn alter_optimistic_block_at_height(
     env: &mut TestLoopEnv,
     height: BlockHeight,
@@ -227,10 +217,8 @@ fn get_hit_count_and_height(env: &TestLoopEnv, producer: &AccountId) -> (usize, 
     (chain.apply_chunk_results_cache.hits(), chain.head().unwrap().height)
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
-#[cfg(feature = "test_features")]
 /// Test that the optimistic block outcome is dropped on other nodes when
 /// the optimistic block content is different than the block.
 /// In this test we change the block timestamp of the optimistic block that
@@ -293,10 +281,8 @@ fn test_optimistic_block_with_invalidated_outcome() {
 /// chain finalizes enough blocks that without the pin in `get_update_shard_job`,
 /// `delete_memtrie_roots_up_to_height` would evict the prev-state root the
 /// delayed apply needs and `NUM_FAILED_OPTIMISTIC_BLOCK_APPLIES` would rise.
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-#[cfg(feature = "test_features")]
 fn test_optimistic_apply_memtrie_gc_race() {
     let num_shards = 3;
 

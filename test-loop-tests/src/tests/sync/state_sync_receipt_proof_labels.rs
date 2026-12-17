@@ -31,8 +31,10 @@ fn swap_first_two_from_shard_ids(header: &mut ShardStateSyncResponseHeader) {
     }
 }
 
+#[ignore_spice(
+    "TODO(spice-test): building the state sync header fails under spice: no certifying block for the chunk."
+)]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_set_state_header_rejects_swapped_from_shard_id() {
     init_test_logger();
     // The sync hash is stored only after it becomes final. With the default epoch length of 5 that
@@ -112,8 +114,10 @@ fn point_proof_at_shard_without_a_chunk(
     panic!("no block in the receipt range has a shard without a new chunk");
 }
 
+#[ignore_spice(
+    "TODO(spice-test): building the state sync header fails under spice: no certifying block for the chunk."
+)]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_set_state_header_rejects_from_shard_id_without_a_chunk() {
     init_test_logger();
     let mut env = TestLoopBuilder::new()

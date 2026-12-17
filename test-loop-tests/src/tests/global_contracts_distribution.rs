@@ -27,8 +27,8 @@ use std::sync::Arc;
 
 const EPOCH_LENGTH: BlockHeightDelta = 5;
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_stale_global_contract_distribution_after_double_resharding() {
     init_test_logger();
 
@@ -173,9 +173,8 @@ fn test_stale_global_contract_distribution_after_double_resharding() {
     );
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_global_receipt_distribution_at_resharding_boundary() {
     init_test_logger();
     let mut env = GlobalContractsReshardingTestEnv::setup();
@@ -259,8 +258,8 @@ fn test_global_receipt_distribution_at_resharding_boundary() {
 /// then deploys rs_contract (AccountId mode) with a higher auto-incremented nonce.
 /// Verifies all shards have the newer version by calling a function that only
 /// exists in the rs_contract.
+#[ignore_spice("TODO(spice-test): times out under spice; the cause is not known yet.")]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_global_contract_nonce_prevents_stale_overwrite() {
     init_test_logger();
     let mut env = GlobalContractsReshardingTestEnv::setup();
@@ -392,10 +391,10 @@ impl GlobalContractsReshardingTestEnv {
 
 /// Tests that GlobalContractDistribution receipts have ReceiptToTx entries, including
 /// forwarded distribution receipts that hop across shards.
+#[ignore_spice(
+    "TODO(spice-test, spice-resharding): Spice + resharding triggers a refcount bug in GC (testdb `Inserting value with non-positive refcount`). Re-enable once that is resolved."
+)]
 #[test]
-// Spice + resharding triggers a refcount bug in GC (testdb "Inserting value
-// with non-positive refcount"). Re-enable once that is resolved.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_global_distribution_receipt_has_receipt_to_tx() {
     init_test_logger();
     let mut env = GlobalContractsReshardingTestEnv::setup();
@@ -480,8 +479,10 @@ fn test_global_distribution_receipt_has_receipt_to_tx() {
 /// GCD receipts (both initial and forwarded) don't produce execution outcomes — they just
 /// install contract code on shards. Their ReceiptToTx entries are tracked via
 /// `ReceiptSource::ReceiptToTxGc` in ProcessedReceiptIds and cleaned up during GC.
+#[ignore_spice(
+    "TODO(spice-test): under spice the deploy transaction has no execution outcome when the test reads it."
+)]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_global_distribution_receipt_to_tx_gc() {
     init_test_logger();
     let gc_num_epochs_to_keep = 3u64;

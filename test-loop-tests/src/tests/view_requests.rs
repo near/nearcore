@@ -89,7 +89,7 @@ fn test_access_key_changes_includes_gas_key_nonces() {
             state_changes_request: StateChangesRequestView::SingleAccessKeyChanges {
                 keys: vec![AccountWithPublicKey {
                     account_id: submitter,
-                    public_key: gas_key_public,
+                    public_key: gas_key_public.into(),
                 }],
             },
         })
@@ -284,7 +284,7 @@ fn test_access_key_create_and_delete_changes() {
         get_state_changes(env, block_hash, StateChangesRequestView::SingleAccessKeyChanges { keys })
     };
     let new_account_key =
-        AccountWithPublicKey { account_id: new_account.clone(), public_key: public_key.clone() };
+        AccountWithPublicKey { account_id: new_account.clone(), public_key: (&public_key).into() };
 
     // Create an account with a full access key. The receipt runs on the new account.
     let create_tx =
@@ -355,11 +355,11 @@ fn test_access_key_create_and_delete_changes() {
         vec![],
         vec![AccountWithPublicKey {
             account_id: "new.account2_missing1".parse().unwrap(),
-            public_key: public_key.clone(),
+            public_key: (&public_key).into(),
         }],
         vec![AccountWithPublicKey {
             account_id: new_account.clone(),
-            public_key: other_public_key,
+            public_key: other_public_key.into(),
         }],
     ] {
         assert!(single_key_changes(&mut env, delete_block_hash, keys).is_empty());
@@ -377,7 +377,7 @@ fn test_access_key_create_and_delete_changes() {
             vec![
                 AccountWithPublicKey {
                     account_id: "new.account2_missing1".parse().unwrap(),
-                    public_key: public_key.clone(),
+                    public_key: (&public_key).into(),
                 },
                 new_account_key,
             ],

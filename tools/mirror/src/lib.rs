@@ -16,7 +16,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{Receipt, VersionedReceiptEnum};
 use near_primitives::transaction::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction, NonceMode,
-    SignedTransaction, StakeAction, Transaction, TransactionNonce, TransactionV1,
+    SignedTransaction, Transaction, TransactionNonce, TransactionV1,
 };
 use near_primitives::types::{
     AccountId, Balance, BlockHeight, BlockReference, Finality, TransactionOrReceiptId,
@@ -905,7 +905,7 @@ async fn fetch_access_key_nonce(
             BlockReference::Finality(Finality::None),
             QueryRequest::ViewAccessKey {
                 account_id: account_id.clone(),
-                public_key: public_key.clone(),
+                public_key: public_key.into(),
             },
         ))
         .await
@@ -938,7 +938,7 @@ async fn fetch_gas_key_nonces(
             BlockReference::Finality(Finality::None),
             QueryRequest::ViewGasKeyNonces {
                 account_id: account_id.clone(),
-                public_key: public_key.clone(),
+                public_key: public_key.into(),
             },
         ))
         .await
@@ -1017,7 +1017,7 @@ impl<T: ChainAccess> TxMirror<T> {
         txs: Vec<SignedTransaction>,
     ) -> anyhow::Result<()> {
         for tx in txs {
-            tracing::debug!(
+            tracing::trace!(
                 target: "mirror",
                 tx_hash = %tx.get_hash(),
                 signer_id = %tx.transaction.signer_id(),
@@ -1036,7 +1036,7 @@ impl<T: ChainAccess> TxMirror<T> {
                     crate::metrics::TRANSACTIONS_REFORWARDED.inc();
                 }
                 ProcessTxResponse::InvalidTx(err) => {
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "mirror",
                         %tx_hash,
                         ?err,
@@ -1346,7 +1346,7 @@ impl<T: ChainAccess> TxMirror<T> {
                 match key {
                     Some(key) => key,
                     None => {
-                        tracing::debug!(
+                        tracing::trace!(
                             target: "mirror",
                             provenance = %provenance,
                             target_signer_id = %target_signer_id,
@@ -1365,7 +1365,7 @@ impl<T: ChainAccess> TxMirror<T> {
                 // go through, so this is not a warning. Any other error is returned: the
                 // create-account and add-key callers log it and skip the transaction, and
                 // `unstake` stops the run.
-                tracing::debug!(
+                tracing::trace!(
                     target: "mirror",
                     provenance = %provenance,
                     source_signer_id = %predecessor_id,
@@ -1995,7 +1995,7 @@ impl<T: ChainAccess> TxMirror<T> {
                 &mut txs,
                 predecessor_id,
                 receiver_id.clone(),
-                &[Action::Stake(Box::new(StakeAction { public_key, stake: Balance::ZERO }))],
+                &[Action::stake(Balance::ZERO, public_key)],
                 MappedTxProvenance::Unstake(*target_hash),
                 None,
             )

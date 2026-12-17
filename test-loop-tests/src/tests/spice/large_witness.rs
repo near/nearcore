@@ -5,7 +5,7 @@ use assert_matches::assert_matches;
 use near_async::time::Duration;
 use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
-use near_primitives::spice::partial_data::SpiceDataIdentifier;
+use near_primitives::spice::partial_data::{SpiceCodedDataIdentifier, SpiceDataContent};
 use near_primitives::types::{Balance, Gas, SpiceChunkId};
 use near_primitives::views::FinalExecutionStatus;
 use parking_lot::Mutex;
@@ -15,9 +15,7 @@ use std::sync::Arc;
 /// Size of the storage proof garbage, in the runtime's megabytes of 1_000_000 bytes.
 const GARBAGE_SIZE_MBS: u64 = 20;
 
-#[test]
-// Needs `test_features` for the storage proof garbage.
-#[cfg_attr(not(all(feature = "protocol_feature_spice", feature = "test_features")), ignore)]
+#[spice_only_test]
 fn test_spice_large_witness_is_certified() {
     init_test_logger();
 
@@ -44,11 +42,15 @@ fn test_spice_large_witness_is_certified() {
                 let NetworkRequests::SpicePartialData { partial_data, .. } = request else {
                     return;
                 };
-                let SpiceDataIdentifier::Witness { block_hash, shard_id } = partial_data.id()
+                let SpiceDataContent::Coded {
+                    id: SpiceCodedDataIdentifier::Witness { block_hash, shard_id },
+                    commitment,
+                    ..
+                } = partial_data.content()
                 else {
                     return;
                 };
-                if partial_data.commitment().encoded_length > GARBAGE_SIZE_MBS * 1_000_000 {
+                if commitment.encoded_length > GARBAGE_SIZE_MBS * 1_000_000 {
                     let chunk_id = SpiceChunkId { block_hash: *block_hash, shard_id: *shard_id };
                     large_witness_chunks.lock().push(chunk_id);
                 }

@@ -1,3 +1,8 @@
+// Lets tests use `#[ignore_spice(...)]` and `#[spice_only_test]` without a path.
+#[cfg(test)]
+#[macro_use]
+extern crate near_test_macros;
+
 pub use crate::adapter::{
     CHUNK_GRANDPARENT_ANCHOR_HEIGHT_OFFSET, EpochManagerAdapter, epoch_chunk_producers_for_shard,
 };

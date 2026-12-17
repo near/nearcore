@@ -24,7 +24,7 @@ use near_parameters::RuntimeConfigStore;
 use near_parameters::cost::{universal_state_init_content_terms, universal_state_init_size_terms};
 use near_primitives::account::{AccessKey, AccountState};
 use near_primitives::action::{
-    Action, AddKeyAction, GlobalContractDeployMode, GlobalContractIdentifier, StakeAction,
+    Action, AddKeyAction, GlobalContractDeployMode, GlobalContractIdentifier,
     UniversalStateInitAction,
 };
 use near_primitives::errors::{
@@ -789,7 +789,7 @@ fn test_universal_state_init_from_contract_rejects_invalid() {
 /// it held as many entries and keys as its length allows, not for what it decodes to. A payload
 /// of repeated entries decodes to one entry, so counting what decodes would let it through for
 /// the byte fee alone.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
+#[ignore_spice("intentional: pins pre-spice version")]
 #[test]
 fn test_universal_state_init_non_canonical_from_contract_is_charged_for_its_length() {
     init_test_logger();
@@ -937,7 +937,7 @@ fn test_uninitialized_account_rejects_actions_needing_state() {
             public_key: public_key.clone(),
             access_key: AccessKey::full_access(),
         })),
-        Action::Stake(Box::new(StakeAction { stake: Balance::from_near(1), public_key })),
+        Action::stake(Balance::from_near(1), public_key),
         Action::DeployContract(DeployContractAction {
             code: near_test_contracts::trivial_contract().to_vec(),
         }),
@@ -1007,7 +1007,10 @@ fn test_uninitialized_account_views() {
             limit: None,
             include_proof: false,
         },
-        QueryRequest::ViewAccessKey { account_id: account.clone(), public_key: public_key.clone() },
+        QueryRequest::ViewAccessKey {
+            account_id: account.clone(),
+            public_key: public_key.clone().into(),
+        },
         QueryRequest::ViewAccessKeyList {
             account_id: account.clone(),
             after_key: None,
@@ -1015,7 +1018,7 @@ fn test_uninitialized_account_views() {
         },
         QueryRequest::ViewGasKeyNonces {
             account_id: account.clone(),
-            public_key: public_key.clone(),
+            public_key: public_key.clone().into(),
         },
     ];
 

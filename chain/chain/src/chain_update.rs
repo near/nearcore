@@ -283,7 +283,7 @@ impl<'a> ChainUpdate<'a> {
 
         // Add validated block to the db, even if it's not the canonical fork.
         self.chain_store_update.save_block(Arc::clone(&block));
-        self.chain_store_update.inc_block_refcount(prev_hash)?;
+        self.chain_store_update.inc_block_refcount(prev_hash);
 
         let prev_header = self.chain_store_update.get_previous_header(block.header())?;
         // The last pre-spice block ends a pre-spice epoch whose next epoch is spice.
@@ -487,7 +487,7 @@ impl<'a> ChainUpdate<'a> {
         shard_state_header: ShardStateSyncResponseHeader,
     ) -> Result<ShardUId, Error> {
         let _span =
-            tracing::debug_span!(target: "sync", "chain_update_set_state_finalize", %shard_id, ?sync_hash).entered();
+            tracing::trace_span!(target: "sync", "chain_update_set_state_finalize", %shard_id, ?sync_hash).entered();
         let (chunk, incoming_receipts_proofs) = match shard_state_header {
             ShardStateSyncResponseHeader::V1(shard_state_header) => (
                 ShardChunk::V1(shard_state_header.chunk),
@@ -621,7 +621,7 @@ impl<'a> ChainUpdate<'a> {
         sync_hash: CryptoHash,
     ) -> Result<bool, Error> {
         let _span =
-            tracing::debug_span!(target: "sync", "set_state_finalize_on_height", height, %shard_id)
+            tracing::trace_span!(target: "sync", "set_state_finalize_on_height", height, %shard_id)
                 .entered();
         // Note that block headers are already synced and can be taken
         // from store on disk.

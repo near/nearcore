@@ -31,6 +31,10 @@ pub use v1::{ShardLayoutV1, ShardsSplitMapV1};
 pub use v2::{ShardLayoutV2, ShardsSplitMapV2};
 pub use v3::{ShardLayoutV3, ShardsSplitMapV3};
 
+/// Max shards in a layout. Nodes reject longer per-shard lists from peers, so raising it needs
+/// one release that accepts longer lists before any node sends them.
+pub const MAX_SUPPORTED_SHARDS: usize = 512;
+
 /// `ShardLayout` has a version number.
 ///
 /// The version number should increment as when sharding changes. This guarantees the version

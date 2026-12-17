@@ -367,7 +367,7 @@ mod tests {
     use crate::config::storage_removes_compute;
     use crate::state_viewer::TrieViewer;
     use crate::state_viewer::errors::ViewAccessKeyError;
-    use near_crypto::{InMemorySigner, KeyType, PublicKeyHandle};
+    use near_crypto::{InMemorySigner, KeyType, PublicKeyHandle, PublicKeyOrHandle};
     use near_parameters::{RuntimeConfig, RuntimeConfigStore};
     use near_primitives::account::{
         AccessKey, AccessKeyPermission, Account, AccountContract, GasKeyInfo,
@@ -792,8 +792,9 @@ mod tests {
         add_gas_key_to_account(&mut state_update, &mut account, &account_id, &gas_key_public_key);
 
         let viewer = TrieViewer::default();
+        let gas_key = PublicKeyOrHandle::from(gas_key_public_key);
         let view_gas_key = viewer
-            .view_access_key(&state_update, &account_id, &gas_key_public_key)
+            .view_access_key(&state_update, &account_id, &gas_key)
             .expect("expected to find gas key");
         let AccessKeyPermission::GasKeyFullAccess(gas_key_info) = &view_gas_key.permission else {
             unreachable!();
@@ -803,7 +804,7 @@ mod tests {
 
         let expected_nonce = initial_nonce_value(TEST_GAS_KEY_BLOCK_HEIGHT, PROTOCOL_VERSION);
         let view_nonces = viewer
-            .view_gas_key_nonces(&state_update, &account_id, &gas_key_public_key)
+            .view_gas_key_nonces(&state_update, &account_id, &gas_key)
             .expect("expected to find gas key nonces");
         let expected_nonces = vec![expected_nonce; TEST_NUM_NONCES as usize];
         assert_eq!(view_nonces, expected_nonces);
