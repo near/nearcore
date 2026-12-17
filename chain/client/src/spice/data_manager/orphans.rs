@@ -390,7 +390,8 @@ impl SpiceDataManager {
                 continue;
             }
             let chunk_at_height = AtHeight::of_chunk(header, chunk.shard_id);
-            if self.items.add_code_holder(&self.heights, &chunk_at_height, sender.clone()) {
+            let hashes = &accesses.payload().hashes;
+            if self.items.add_code_holder(&self.heights, &chunk_at_height, sender.clone(), hashes) {
                 producer_accesses.push(accesses);
             }
         }

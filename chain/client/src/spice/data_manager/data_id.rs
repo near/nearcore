@@ -8,16 +8,6 @@ use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{BlockHeight, ShardId, SpiceChunkId};
 use std::iter;
 
-/// Identity of a tracked item of any kind, as tests name it.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum DataId {
-    /// Data erasure coded by the producers of the chunk that produces it.
-    Coded(CodedId),
-    /// Contract code one chunk misses. Served by the producers of any chunk that accessed it.
-    ContractCode { chunk: SpiceChunkId, code_hash: CodeHash },
-}
-
 /// Identity of data produced by one chunk's producers and erasure coded among them.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CodedId {
@@ -69,9 +59,10 @@ impl InBlock for SpiceChunkId {
 }
 
 impl<Id: InBlock> AtHeight<Id> {
-    /// `id` at the height of the block `header` heads; `None` if `id` belongs to another block.
-    pub(crate) fn new(header: &BlockHeader, id: Id) -> Option<Self> {
-        (id.block_hash() == header.hash()).then(|| Self { id, height: header.height() })
+    /// `id` at the height of the block `header` heads. `id` belongs to that block.
+    pub(crate) fn new(header: &BlockHeader, id: Id) -> Self {
+        debug_assert_eq!(id.block_hash(), header.hash(), "the id belongs to the header's block");
+        Self { id, height: header.height() }
     }
 }
 
@@ -120,13 +111,6 @@ pub(crate) enum Decoded {
 impl ReceiptProofId {
     pub fn new(block_hash: CryptoHash, from_shard_id: ShardId, to_shard_id: ShardId) -> Self {
         Self { source: SpiceChunkId { block_hash, shard_id: from_shard_id }, to_shard: to_shard_id }
-    }
-}
-
-#[cfg(test)]
-impl From<CodedId> for DataId {
-    fn from(id: CodedId) -> Self {
-        Self::Coded(id)
     }
 }
 

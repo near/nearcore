@@ -62,7 +62,7 @@ const NUM_CONTRACT_CALLS: usize = 5;
 /// preceding* chunk's `main_transition` keeps the forged key within the
 /// finality window.
 #[ignore_spice(
-    "TODO(spice-test): spice requests contract code with `SpiceContractCodeRequest`, so no `ContractCodeRequest` is sent. A spice version would forge that message."
+    "TODO(spice-test): spice pulls contract code with `SpiceDataRequest`, so no `ContractCodeRequest` is sent. A spice version would forge that request."
 )]
 #[test]
 fn test_contract_code_request_rejects_tampered_main_transition() {

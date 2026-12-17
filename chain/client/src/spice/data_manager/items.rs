@@ -1,13 +1,13 @@
 #[cfg(test)]
-use super::DataId;
+use super::ContractCodeId;
 use super::by_height::ByHeight;
 use super::chunk_codes::{ChunkCode, ChunkCodes};
 use super::heights::ChainHeights;
 use super::item::CodedItem;
-use super::pull::CodePullHistory;
 use super::{AtHeight, CodedId, ReceiptProofId};
 use map::ItemMap;
 use near_primitives::hash::CryptoHash;
+use near_primitives::spice::partial_data::SpiceDataCommitment;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -158,8 +158,8 @@ pub(super) struct Items {
     /// The done receipt proofs of every map, by height.
     done_receipt_proofs: ByHeight<ReceiptProofId>,
     /// The contract code each chunk misses, only pulled, and pullable while missed, with the
-    /// chunk's holders. The chunk validator declares and releases the missing code. Pruned below
-    /// the witness kind's lowest needed height.
+    /// chunk's code sources. The chunk validator declares and releases the missing code. Pruned
+    /// below the witness kind's lowest needed height.
     code: ChunkCodes,
 }
 
@@ -260,34 +260,53 @@ impl Items {
         true
     }
 
-    /// Records that `chunk` misses exactly the contract code `hashes`, keeping its holders. Nothing
-    /// for a chunk below the witness kind's lowest needed height.
-    pub(super) fn track_code_need(
+    /// Records that `chunk` misses the contract code `hashes` too. Nothing for a chunk below the
+    /// witness kind's lowest needed height.
+    pub(super) fn add_code_need(
         &mut self,
         heights: &ChainHeights,
         chunk: &AtHeight<SpiceChunkId>,
         hashes: HashSet<CodeHash>,
     ) {
-        self.code.set_missing(heights, chunk, hashes);
+        self.code.add_missing(heights, chunk, hashes);
     }
 
-    /// Records `holder`, a verified sender of contract accesses for `chunk`. Returns `true` if it
-    /// is newly recorded; `false` for a known holder or a chunk below the witness kind's lowest needed height.
+    /// Records that the contract code `code_hash` was delivered: no chunk misses it any more.
+    pub(super) fn settle_code(&mut self, code_hash: &CodeHash) {
+        self.code.remove_missing(code_hash);
+    }
+
+    /// Records `holder`, a verified sender of contract accesses for `chunk` listing `hashes`.
+    /// Returns `true` if it is newly recorded; `false` for a known holder or a chunk below the
+    /// witness kind's lowest needed height.
     pub(super) fn add_code_holder(
         &mut self,
         heights: &ChainHeights,
         chunk: &AtHeight<SpiceChunkId>,
         holder: AccountId,
+        hashes: &BTreeSet<CodeHash>,
     ) -> bool {
-        self.code.insert_holder(heights, chunk, holder)
+        self.code.insert_holder(heights, chunk, holder, hashes)
     }
 
-    /// Forgets `chunk`: the code it misses and its holders.
+    /// Records that the witness of `chunk` decoded under `commitment` with contract accesses
+    /// `hashes`. Nothing for a chunk below the witness kind's lowest needed height.
+    pub(super) fn add_witness_accesses(
+        &mut self,
+        heights: &ChainHeights,
+        chunk: &AtHeight<SpiceChunkId>,
+        commitment: SpiceDataCommitment,
+        hashes: &BTreeSet<CodeHash>,
+    ) {
+        self.code.insert_witness_accesses(heights, chunk, commitment, hashes);
+    }
+
+    /// Forgets `chunk`: the code it misses and its code sources.
     pub(super) fn release_code(&mut self, chunk: &AtHeight<SpiceChunkId>) {
         self.code.remove(chunk);
     }
 
-    /// Forgets the missing code and holders of the chunks below `height`.
+    /// Forgets the missing code and code sources of the chunks below `height`.
     pub(super) fn prune_code_below(&mut self, height: BlockHeight) {
         self.code.prune_below(height);
     }
@@ -306,8 +325,8 @@ impl Items {
             .collect()
     }
 
-    /// Forgets the missing code and holders of the chunks at `height` that are off `canonical`, the
-    /// canonical block there, if any.
+    /// Forgets the missing code and code sources of the chunks at `height` that are off
+    /// `canonical`, the canonical block there, if any.
     pub(super) fn prune_code_off_canonical(
         &mut self,
         height: BlockHeight,
@@ -342,7 +361,7 @@ impl Items {
         }
     }
 
-    pub(super) fn is_done(&self, id: &CodedId) -> bool {
+    pub(super) fn is_marked_done(&self, id: &CodedId) -> bool {
         self.coded(id).is_some_and(CodedItem::is_done)
     }
 
@@ -371,82 +390,46 @@ impl Items {
         self.pull_only.values().flat_map(move |map| map.lowest_pullable(heights))
     }
 
-    /// The contract code to pull, lowest first, each with its sources. Walks the `heights` lowest
-    /// heights holding a chunk missing code that has a source and is not delivered, as each code's
-    /// `history` says. A code's sources are the holders and decoded witness producers of each
-    /// chunk in those heights missing it, less the senders its `history` excludes, each account
-    /// once at its highest such chunk.
-    pub(super) fn code_pools<'p>(
+    /// The chunks missing contract code, lowest height first, one group per height. Each missing
+    /// code comes with its sources at the chunk: the holders and decoded witness producers of the
+    /// chunk whose own contract accesses list the code.
+    pub(super) fn missing_code_by_height(
         &self,
-        heights: NonZeroUsize,
-        history: impl Fn(&CodeHash) -> CodePullHistory<'p>,
-    ) -> Vec<CodePool<'_>> {
-        let mut chunk_sources: HashMap<&AtHeight<SpiceChunkId>, Vec<&AccountId>> = HashMap::new();
-        let mut codes: HashMap<&CodeHash, CodeWalk<'_, 'p>> = HashMap::new();
-        let mut counted = 0;
-        for (height, chunks) in self.code.by_height() {
-            if counted == heights.get() {
-                break;
-            }
-            let mut has_source = false;
-            for (chunk, chunk_code) in chunks {
-                for code_hash in &chunk_code.missing {
-                    let code = codes.entry(code_hash).or_insert_with(|| CodeWalk {
-                        history: history(code_hash),
-                        lowest: height,
-                        chunks: Vec::new(),
-                    });
-                    if code.history.delivered {
-                        continue;
-                    }
-                    let sources = chunk_sources
-                        .entry(chunk)
-                        .or_insert_with(|| self.code_sources_of(chunk, chunk_code));
-                    if sources.iter().any(|account| !code.history.is_excluded(account)) {
-                        has_source = true;
-                        code.chunks.push(chunk);
-                    }
-                }
-            }
-            counted += usize::from(has_source);
-        }
-        let mut pools: Vec<CodePool<'_>> = codes
-            .into_iter()
-            .filter(|(_, code)| !code.chunks.is_empty())
-            .map(|(code_hash, code)| {
-                let mut highest: HashMap<&AccountId, &AtHeight<SpiceChunkId>> = HashMap::new();
-                for &chunk in &code.chunks {
-                    for account in chunk_sources[chunk]
-                        .iter()
-                        .filter(|account| !code.history.is_excluded(account))
-                    {
-                        let source = highest.entry(account).or_insert(chunk);
-                        if chunk.height() > source.height() {
-                            *source = chunk;
-                        }
-                    }
-                }
-                let sources =
-                    highest.into_iter().map(|(account, chunk)| Source { account, chunk }).collect();
-                CodePool { code_hash, lowest: code.lowest, sources }
+    ) -> impl Iterator<Item = impl Iterator<Item = MissingCode<'_>>> {
+        self.code.by_height().map(move |(_, chunks)| {
+            chunks.iter().flat_map(move |(chunk, chunk_code)| {
+                chunk_code.missing.iter().map(move |code_hash| MissingCode {
+                    chunk,
+                    code_hash,
+                    sources: self.code_sources_of(chunk, chunk_code, code_hash),
+                })
             })
-            .collect();
-        pools.sort_by(|a, b| (a.lowest, a.code_hash).cmp(&(b.lowest, b.code_hash)));
-        pools
+        })
     }
 
-    /// The accounts known to have executed `chunk`: the holders in its `code` record and the
-    /// producers bound to any commitment that decoded its witness.
+    /// The accounts known to have executed `chunk` accessing `code_hash`: the holders in its
+    /// `code` record whose list names it, and, while its witness is not done, the producers bound
+    /// to a decoded commitment of the witness whose accesses name it.
     fn code_sources_of<'a>(
         &'a self,
         chunk: &AtHeight<SpiceChunkId>,
         code: &'a ChunkCode,
+        code_hash: &CodeHash,
     ) -> Vec<&'a AccountId> {
-        let witness_producers = self
-            .coded(&CodedId::Witness(chunk.id().clone()))
-            .map(CodedItem::decoded_contributors)
-            .unwrap_or_default();
-        let sources: HashSet<&AccountId> = code.holders.iter().chain(witness_producers).collect();
+        let holders = code
+            .holders
+            .iter()
+            .filter(|(_, listed)| listed.contains(code_hash))
+            .map(|(holder, _)| holder);
+        let witness =
+            self.coded(&CodedId::Witness(chunk.id().clone())).filter(|witness| !witness.is_done());
+        let witness_producers = witness.into_iter().flat_map(|witness| {
+            code.witness_accesses
+                .iter()
+                .filter(|(_, listed)| listed.contains(code_hash))
+                .map(|(commitment, _)| witness.contributors(commitment))
+        });
+        let sources: HashSet<&AccountId> = holders.chain(witness_producers.flatten()).collect();
         sources.into_iter().collect()
     }
 
@@ -459,7 +442,7 @@ impl Items {
     }
 
     /// The heights in `heights` at which any map holds an item or a chunk misses code or has
-    /// code holders.
+    /// code sources.
     pub(super) fn heights_in(
         &self,
         heights: impl RangeBounds<BlockHeight> + Clone,
@@ -482,79 +465,41 @@ impl Items {
             .map_or_else(Vec::new, |map| map.ids_in(heights).cloned().collect())
     }
 
-    /// Whether an item for `id` exists, in any state.
-    #[cfg(test)]
-    pub(super) fn tracks(&self, id: &DataId) -> bool {
-        match id {
-            DataId::Coded(id) => self.contains(id),
-            DataId::ContractCode { chunk, code_hash } => {
-                self.code.missing_in(..).any(|(missing_chunk, missing)| {
-                    missing_chunk.id() == chunk && missing == code_hash
-                })
-            }
-        }
-    }
-
     /// The ids of the items of every map at `heights`, with their heights.
     #[cfg(test)]
     pub(super) fn ids_in(
         &self,
         heights: impl RangeBounds<BlockHeight> + Clone,
-    ) -> impl Iterator<Item = (BlockHeight, DataId)> {
-        let coded = self
-            .push
-            .heights_and_ids_in(heights.clone())
-            .chain(self.pull_only.values().flat_map({
-                let heights = heights.clone();
-                move |map| map.heights_and_ids_in(heights.clone())
-            }))
-            .map(|(height, id)| (height, DataId::Coded(id.clone())));
-        let code = self.code.missing_in(heights).map(|(chunk, code_hash)| {
-            let id =
-                DataId::ContractCode { chunk: chunk.id().clone(), code_hash: code_hash.clone() };
-            (chunk.height(), id)
-        });
-        coded.chain(code)
+    ) -> impl Iterator<Item = (BlockHeight, &CodedId)> {
+        self.push.heights_and_ids_in(heights.clone()).chain(
+            self.pull_only.values().flat_map(move |map| map.heights_and_ids_in(heights.clone())),
+        )
+    }
+
+    /// Each code a chunk misses, named by that chunk.
+    #[cfg(test)]
+    pub(super) fn code_needs(&self) -> impl Iterator<Item = ContractCodeId> + '_ {
+        self.code.missing_in(..).map(|(chunk, code_hash)| ContractCodeId {
+            chunk: chunk.id().clone(),
+            code_hash: code_hash.clone(),
+        })
     }
 
     #[cfg(test)]
-    pub(super) fn is_pullable(&self, id: &DataId) -> bool {
-        match id {
-            DataId::Coded(id) => self.map_of(id).is_some_and(|map| map.is_pullable(id)),
-            DataId::ContractCode { .. } => self.tracks(id),
-        }
+    pub(super) fn is_pullable(&self, id: &CodedId) -> bool {
+        self.map_of(id).is_some_and(|map| map.is_pullable(id))
     }
 
     #[cfg(test)]
-    pub(super) fn is_pull_only(&self, id: &DataId) -> bool {
-        match id {
-            DataId::Coded(id) => self.pull_only_map(id).is_some_and(|map| map.contains(id)),
-            DataId::ContractCode { .. } => self.tracks(id),
-        }
+    pub(super) fn is_pull_only(&self, id: &CodedId) -> bool {
+        self.pull_only_map(id).is_some_and(|map| map.contains(id))
     }
 }
 
-/// One contract code to pull and where from.
-pub(super) struct CodePool<'a> {
-    pub(super) code_hash: &'a CodeHash,
-    /// Height of the lowest chunk in the walked heights missing the code.
-    pub(super) lowest: BlockHeight,
-    /// Each source once, at its highest chunk missing the code.
-    pub(super) sources: Vec<Source<'a>>,
-}
-
-/// An account known to have executed `chunk`, a chunk missing the code, so it can serve the code
-/// for that chunk.
-pub(super) struct Source<'a> {
-    pub(super) account: &'a AccountId,
+/// A chunk missing a contract code, with the accounts whose own execution of the chunk accessed
+/// the code.
+pub(super) struct MissingCode<'a> {
     pub(super) chunk: &'a AtHeight<SpiceChunkId>,
-}
-
-/// What a walk over the chunks missing code learned about one code.
-struct CodeWalk<'a, 'p> {
-    history: CodePullHistory<'p>,
-    /// Height of the first chunk walked that misses the code.
-    lowest: BlockHeight,
-    /// The walked chunks missing the code that have a source of it.
-    chunks: Vec<&'a AtHeight<SpiceChunkId>>,
+    pub(super) code_hash: &'a CodeHash,
+    pub(super) sources: Vec<&'a AccountId>,
 }

@@ -13,7 +13,7 @@ fn wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceCodedDataIdentifier, BTr
     (0..count)
         .map(|shard| {
             let id =
-                DataId::receipt_proof(CryptoHash::default(), ShardId::new(shard), ShardId::new(0));
+                CodedId::receipt_proof(CryptoHash::default(), ShardId::new(shard), ShardId::new(0));
             (coded_wire_id(&id), self::ordinals(ordinals))
         })
         .collect()
@@ -102,10 +102,10 @@ fn witness_wants(
 ) -> BTreeMap<SpiceCodedDataIdentifier, BTreeSet<u64>> {
     (0..count)
         .map(|shard| {
-            let id = DataId::Coded(CodedId::Witness(SpiceChunkId {
+            let id = CodedId::Witness(SpiceChunkId {
                 block_hash: CryptoHash::default(),
                 shard_id: ShardId::new(shard),
-            }));
+            });
             (coded_wire_id(&id), self::ordinals(ordinals))
         })
         .collect()
@@ -410,8 +410,8 @@ fn codes(count: u8) -> BTreeSet<SpiceCodeId> {
 fn a_coded_entry_is_accepted_as_the_coded_id_the_puller_asked_for() {
     let chunk =
         SpiceChunkId { block_hash: CryptoHash::hash_bytes(b"block"), shard_id: ShardId::new(1) };
-    let receipt_proof = DataId::receipt_proof(chunk.block_hash, chunk.shard_id, ShardId::new(2));
-    for id in [coded(&receipt_proof).clone(), CodedId::Witness(chunk)] {
+    let receipt_proof = CodedId::receipt_proof(chunk.block_hash, chunk.shard_id, ShardId::new(2));
+    for id in [receipt_proof, CodedId::Witness(chunk)] {
         let wants = [(SpiceCodedDataIdentifier::from(&id), ordinals(&[0]))].into();
 
         let (_requester, items) = check(wants, BTreeSet::new()).unwrap().into_parts();

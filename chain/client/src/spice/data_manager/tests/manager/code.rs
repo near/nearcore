@@ -16,8 +16,8 @@ fn code_hash() -> CodeHash {
 }
 
 /// The id of the code when `chunk` misses it.
-fn code_id(chunk: &SpiceChunkId) -> DataId {
-    DataId::ContractCode { chunk: chunk.clone(), code_hash: code_hash() }
+fn code_id(chunk: &SpiceChunkId) -> ContractCodeId {
+    ContractCodeId { chunk: chunk.clone(), code_hash: code_hash() }
 }
 
 /// The chunk of `shard` in `block`.
@@ -47,8 +47,17 @@ fn blob_from(sender: &AccountId, chunk: &SpiceChunkId, bytes: &[u8]) -> SpicePar
 
 /// The contract accesses `sender` signs for `chunk`, listing the code.
 fn accesses_from(sender: &AccountId, chunk: &SpiceChunkId) -> SpiceChunkContractAccesses {
+    accesses_listing(sender, chunk, HashSet::from([code_hash()]))
+}
+
+/// The contract accesses `sender` signs for `chunk`, listing `hashes`.
+fn accesses_listing(
+    sender: &AccountId,
+    chunk: &SpiceChunkId,
+    hashes: HashSet<CodeHash>,
+) -> SpiceChunkContractAccesses {
     let signer = create_test_signer(sender.as_str());
-    SpiceChunkContractAccesses::new(chunk.clone(), HashSet::from([code_hash()]), &signer)
+    SpiceChunkContractAccesses::new(chunk.clone(), hashes, &signer)
 }
 
 /// A block after the last of `blocks`, not processed yet.
@@ -128,7 +137,7 @@ impl TestManager {
                 .expect("the test accesses come from a producer");
             requests.extend(pull_requests);
         }
-        let change = CodeNeedChange::Missing { hashes: HashSet::from([code_hash()]) };
+        let change = CodeNeedChange::Needed { hashes: HashSet::from([code_hash()]) };
         requests.extend(self.manager.on_contract_code_needs(
             chunk.clone(),
             change,
@@ -141,25 +150,13 @@ impl TestManager {
 impl TestManager {
     /// Whether any chunk is tracked as missing the code.
     fn tracks_code(&self) -> bool {
-        self.manager.items.ids_in(..).any(|(_, id)| {
-            matches!(id, DataId::ContractCode { code_hash: hash, .. } if hash == code_hash())
-        })
+        self.manager.items.code_needs().any(|id| id.code_hash == code_hash())
     }
 
     /// Asserts no chunk is tracked as missing the code and no pull of it is left.
     fn assert_code_forgotten(&self) {
         assert!(!self.tracks_code());
         assert!(!self.manager.pulls.holds_code_state(&code_hash()));
-    }
-
-    /// The pulls on the validator's confirmation that it stored the code, after which each chunk
-    /// in `needs` misses exactly its hashes.
-    fn confirm_code_stored(&mut self, needs: &[(&SpiceChunkId, &[CodeHash])]) -> Vec<PullRequest> {
-        let needs = needs
-            .iter()
-            .map(|(chunk, hashes)| ((*chunk).clone(), hashes.iter().cloned().collect()))
-            .collect();
-        self.manager.on_contract_code_stored(code_hash(), needs, self.clock.now())
     }
 
     /// The code pulls of `rounds` repeated needs of `chunk`, each after a request timeout.
@@ -325,7 +322,7 @@ fn a_sender_over_its_budget_has_new_accesses_not_wanted_and_earlier_ones_release
             .into_boxed_slice();
     filler.merkle_proof = vec![];
     let unknown_item =
-        DataId::receipt_proof(hash(b"unknown block"), ShardId::new(0), ShardId::new(1));
+        CodedId::receipt_proof(hash(b"unknown block"), ShardId::new(0), ShardId::new(1));
     let result = manager.manager.receive_from(&producer, &unknown_item, &commitment, vec![filler]);
     assert_matches!(result, Ok(PartsOutcome::Collecting));
 
@@ -341,13 +338,13 @@ fn a_code_need_for_a_chunk_whose_block_header_is_not_stored_tracks_nothing() {
     let (chain, _blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
     let chunk = never_arriving_chunk(0);
-    let change = CodeNeedChange::Missing { hashes: HashSet::from([code_hash()]) };
+    let change = CodeNeedChange::Needed { hashes: HashSet::from([code_hash()]) };
 
     let requests =
         manager.manager.on_contract_code_needs(chunk.clone(), change, manager.clock.now());
 
     assert!(requests.is_empty());
-    assert!(!manager.is_tracking(&code_id(&chunk)));
+    assert!(!manager.manager.is_tracking_code_need(&code_id(&chunk)));
 }
 
 #[spice_only_test]
@@ -530,7 +527,7 @@ fn a_code_need_with_no_holder_pulls_nothing_until_an_accesses_message_adds_one()
     let needing = chunk(&blocks[0], 0);
 
     assert!(manager.need_code(&needing, &[]).is_empty());
-    assert!(manager.is_tracking(&code_id(&needing)));
+    assert!(manager.manager.is_tracking_code_need(&code_id(&needing)));
 
     let holder = shard_producer(0, 2);
     let pulls = code_pulls(manager.send_holder_accesses(accesses_from(&holder, &needing)));
@@ -600,35 +597,27 @@ fn accesses_signed_with_a_key_other_than_the_producers_are_rejected_and_make_no_
     assert!(manager.need_code(&needing, &[]).is_empty());
 }
 
-/// A delivery confirmation replaces the needs of each chunk it lists, and its pulls are returned.
 #[spice_only_test]
-fn a_delivery_confirmation_replaces_the_needs_of_the_chunks_it_lists() {
+fn a_need_adds_to_what_the_chunk_misses() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
-    let holder = shard_producer(0, 1);
     let needing = chunk(&blocks[0], 0);
-    let _ = manager.need_code(&needing, &[&holder]);
-    let delivered = CodeHash(hash(b"delivered"));
+    let _ = manager.need_code(&needing, &[]);
+    let other = CodeHash(hash(b"other"));
 
-    let none_missing = vec![(needing.clone(), HashSet::new())];
-    let pulls = manager.manager.on_contract_code_stored(
-        delivered.clone(),
-        none_missing,
-        manager.clock.now(),
-    );
-    assert_matches!(pulls.as_slice(), []);
-    assert!(!manager.is_tracking(&code_id(&needing)));
+    for hashes in [HashSet::new(), HashSet::from([other.clone()])] {
+        let change = CodeNeedChange::Needed { hashes };
+        let _ =
+            manager.manager.on_contract_code_needs(needing.clone(), change, manager.clock.now());
+    }
 
-    manager.clock.advance(PullConfig::default().request_timeout);
-    let code_missing = vec![(needing.clone(), HashSet::from([code_hash()]))];
-    let pulls =
-        manager.manager.on_contract_code_stored(delivered, code_missing, manager.clock.now());
-
-    assert_eq!(code_pulls(pulls), BTreeMap::from([(holder, needing)]));
+    assert!(manager.manager.is_tracking_code_need(&code_id(&needing)));
+    let other_id = ContractCodeId { chunk: needing, code_hash: other };
+    assert!(manager.manager.is_tracking_code_need(&other_id));
 }
 
 #[spice_only_test]
-fn code_hashing_to_its_id_is_delivered_and_a_late_answer_for_it_is_already_settled() {
+fn code_hashing_to_its_id_is_delivered_and_forgotten_so_a_late_answer_is_not_wanted() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
     let holder = shard_producer(0, 1);
@@ -642,22 +631,6 @@ fn code_hashing_to_its_id_is_delivered_and_a_late_answer_for_it_is_already_settl
         Ok(PartsOutcome::Decoded(Decoded::ContractCode(code)))
             if code.code_hash() == &code_hash() && &*code.clone().into_bytes() == CODE
     );
-    let late = manager.manager.receive(blob_from(&holder, &needing, CODE));
-    assert_matches!(late, Ok(PartsOutcome::AlreadySettled));
-}
-
-#[spice_only_test]
-fn an_answer_after_the_delivery_is_confirmed_is_not_wanted() {
-    let (chain, blocks) = chain_with_blocks(2);
-    let mut manager = TestManager::new(&chain);
-    let holder = shard_producer(0, 1);
-    let needing = chunk(&blocks[0], 0);
-    let _ = manager.need_code(&needing, &[&holder]);
-    let delivered = manager.manager.receive(blob_from(&holder, &needing, CODE));
-    assert_matches!(delivered, Ok(PartsOutcome::Decoded(_)));
-
-    assert!(manager.confirm_code_stored(&[(&needing, &[])]).is_empty());
-
     manager.assert_code_forgotten();
     let late = manager.manager.receive(blob_from(&holder, &needing, CODE));
     assert_matches!(late, Ok(PartsOutcome::NotWanted));
@@ -838,33 +811,21 @@ fn a_blob_with_a_bad_signature_blames_no_one_and_the_holders_code_is_still_deliv
 }
 
 #[spice_only_test]
-fn a_blob_from_an_asked_sender_naming_a_chunk_it_does_not_produce_is_blamed() {
+fn code_from_an_asked_sender_is_decoded_whatever_chunk_it_names() {
     let (chain, blocks) = chain_with_blocks(2);
-    let mut manager = TestManager::new(&chain);
     let needing = chunk(&blocks[0], 0);
     let holder = shard_producer(0, 1);
-    let _ = manager.need_code(&needing, &[&holder]);
-
-    let result = manager.manager.receive(blob_from(&holder, &chunk(&blocks[0], 1), CODE));
-
-    assert_matches!(result, Err(SenderFault::NotAProducer));
-    assert!(manager.is_tracking(&code_id(&needing)));
-}
-
-#[spice_only_test]
-fn a_blob_naming_a_shard_outside_the_epoch_layout_is_not_wanted_and_blames_no_one() {
-    let (chain, blocks) = chain_with_blocks(2);
-    let mut manager = TestManager::new(&chain);
-    let needing = chunk(&blocks[0], 0);
-    let holder = shard_producer(0, 1);
-    let _ = manager.need_code(&needing, &[&holder]);
+    let other_shard = chunk(&blocks[0], 1);
     let outside_layout = chunk(&blocks[0], 42);
+    for named in [&needing, &other_shard, &outside_layout] {
+        let mut manager = TestManager::new(&chain);
+        let _ = manager.need_code(&needing, &[&holder]);
 
-    let result = manager.manager.receive(blob_from(&holder, &outside_layout, CODE));
+        let delivered = manager.manager.receive(blob_from(&holder, named, CODE));
 
-    assert_matches!(result, Ok(PartsOutcome::NotWanted));
-    let delivered = manager.manager.receive(blob_from(&holder, &needing, CODE));
-    assert_matches!(delivered, Ok(PartsOutcome::Decoded(_)));
+        assert_matches!(delivered, Ok(PartsOutcome::Decoded(_)), "{named:?}");
+        manager.assert_code_forgotten();
+    }
 }
 
 #[spice_only_test]
@@ -879,8 +840,8 @@ fn expiring_a_chunk_drops_only_the_code_it_misses() {
         receipt_proofs: 0,
         witnesses: blocks[1].header().height(),
     });
-    manager.assert_forgotten(&code_id(&lower));
-    assert!(manager.is_tracking(&code_id(&higher)));
+    assert!(!manager.manager.is_tracking_code_need(&code_id(&lower)));
+    assert!(manager.manager.is_tracking_code_need(&code_id(&higher)));
 
     manager.manager.on_lowest_needed(LowestNeededHeights {
         receipt_proofs: 0,
@@ -913,7 +874,7 @@ fn code_missed_by_two_chunks_is_requested_once() {
     let mut requests = manager.need_code(&lower, &[&lower_holder]);
     requests.extend(manager.need_code(&higher, &[&higher_holder]));
 
-    assert_eq!(code_pulls(requests).len(), 1);
+    assert_eq!(code_pulls(requests), BTreeMap::from([(lower_holder, lower)]));
 }
 
 #[spice_only_test]
@@ -932,6 +893,23 @@ fn a_source_is_asked_at_its_highest_chunk_missing_the_code() {
 }
 
 #[spice_only_test]
+fn a_holder_is_asked_for_code_only_at_a_chunk_its_own_accesses_list() {
+    let (chain, blocks) = chain_with_blocks(3);
+    let mut manager = TestManager::new(&chain);
+    let (lower, higher) = (chunk(&blocks[0], 0), chunk(&blocks[1], 0));
+    let (honest, liar) = (shard_producer(0, 1), shard_producer(0, 2));
+    assert!(manager.send_holder_accesses(accesses_listing(&honest, &higher, [].into())).is_empty());
+    let mut pulls =
+        code_pulls(manager.need_code(&higher, &[&liar])).into_iter().collect::<Vec<_>>();
+    pulls.extend(code_pulls(manager.need_code(&lower, &[&honest])));
+
+    pulls.extend(manager.code_pulls_after_timeouts(&lower, 3));
+
+    assert!(pulls.contains(&(honest.clone(), lower)), "{pulls:?}");
+    assert!(!pulls.contains(&(honest, higher)), "{pulls:?}");
+}
+
+#[spice_only_test]
 fn a_holder_whose_chunk_falls_below_the_lowest_needed_height_is_no_longer_asked() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
@@ -947,30 +925,6 @@ fn a_holder_whose_chunk_falls_below_the_lowest_needed_height_is_no_longer_asked(
     let pulls = manager.code_pulls_after_timeouts(&higher, 3);
 
     assert_eq!(pulls, vec![(higher_holder, higher); 3]);
-}
-
-#[spice_only_test]
-fn a_blob_naming_a_chunk_below_the_witness_lowest_needed_height_is_not_wanted_while_its_code_stays_tracked()
- {
-    let (chain, blocks) = chain_with_blocks(3);
-    let mut manager = TestManager::new(&chain);
-    let (lower, higher) = (chunk(&blocks[0], 0), chunk(&blocks[2], 0));
-    let (lower_holder, higher_holder) = (shard_producer(0, 1), shard_producer(0, 2));
-    let _ = manager.need_code(&lower, &[&lower_holder]);
-    let _ = manager.need_code(&higher, &[&higher_holder]);
-    let pulls = manager.code_pulls_after_timeouts(&higher, 1);
-    assert_eq!(pulls, vec![(higher_holder.clone(), higher.clone())]);
-    manager.manager.on_lowest_needed(LowestNeededHeights {
-        receipt_proofs: 0,
-        witnesses: blocks[1].header().height(),
-    });
-
-    let stale = manager.manager.receive(blob_from(&lower_holder, &lower, CODE));
-
-    assert_matches!(stale, Ok(PartsOutcome::NotWanted));
-    assert!(manager.is_tracking(&code_id(&higher)));
-    let delivered = manager.manager.receive(blob_from(&higher_holder, &higher, CODE));
-    assert_matches!(delivered, Ok(PartsOutcome::Decoded(_)));
 }
 
 #[spice_only_test]
@@ -1002,7 +956,7 @@ fn code_expires_with_the_witness_kinds_lowest_needed_height() {
         witnesses: blocks[1].header().height(),
     });
 
-    manager.assert_forgotten(&code_id(&needing));
+    assert!(!manager.manager.is_tracking_code_need(&code_id(&needing)));
     manager.assert_code_forgotten();
     assert!(manager.need_code(&needing, &[&shard_producer(0, 1)]).is_empty());
     assert!(!manager.tracks_code(), "a need below the lowest needed height is refused");
@@ -1020,7 +974,7 @@ fn code_pull_records_are_pruned_below_the_lowest_uncertified_height() {
     let hashes = HashSet::from([other.clone()]);
     let accesses = SpiceChunkContractAccesses::new(higher.clone(), hashes.clone(), &signer);
     let _ = manager.send_holder_accesses(accesses);
-    let change = CodeNeedChange::Missing { hashes };
+    let change = CodeNeedChange::Needed { hashes };
     let _ = manager.manager.on_contract_code_needs(higher, change, manager.clock.now());
     assert!(manager.manager.pulls.holds_code_state(&other));
 
@@ -1041,11 +995,11 @@ fn a_pruned_fork_chunks_need_is_not_tracked_again() {
     let mut manager = TestManager::new(&chain);
     let fork_chunk = chunk(&fork, 0);
     let _ = manager.need_code(&fork_chunk, &[&shard_producer(0, 1)]);
-    assert!(manager.is_tracking(&code_id(&fork_chunk)));
+    assert!(manager.manager.is_tracking_code_need(&code_id(&fork_chunk)));
 
     manager.set_final_head(&canonical);
     manager.manager.on_final_head(canonical.header().height());
-    manager.assert_forgotten(&code_id(&fork_chunk));
+    assert!(!manager.manager.is_tracking_code_need(&code_id(&fork_chunk)));
 
     assert!(manager.need_code(&fork_chunk, &[&shard_producer(0, 1)]).is_empty());
     assert!(!manager.tracks_code());
@@ -1065,8 +1019,8 @@ fn fork_pruning_drops_only_the_code_the_fork_chunk_misses() {
     manager.set_final_head(&canonical);
     manager.manager.on_final_head(canonical.header().height());
 
-    manager.assert_forgotten(&code_id(&fork_chunk));
-    assert!(manager.is_tracking(&code_id(&waiting)));
+    assert!(!manager.manager.is_tracking_code_need(&code_id(&fork_chunk)));
+    assert!(manager.manager.is_tracking_code_need(&code_id(&waiting)));
     let pulls = manager.code_pulls_after_timeouts(&waiting, 1);
     assert_eq!(pulls, vec![(holder, waiting)]);
 }
@@ -1082,7 +1036,7 @@ fn a_code_answer_from_an_account_not_asked_is_not_wanted() {
     let result = manager.manager.receive(blob_from(&other, &needing, CODE));
 
     assert_matches!(result, Ok(PartsOutcome::NotWanted));
-    assert!(manager.is_tracking(&code_id(&needing)));
+    assert!(manager.manager.is_tracking_code_need(&code_id(&needing)));
 }
 
 #[spice_only_test]
@@ -1114,14 +1068,14 @@ fn releasing_one_chunk_keeps_the_pull_history_of_its_code() {
     let pulls = manager.manager.on_contract_code_needs(lower.clone(), release, manager.clock.now());
 
     assert!(pulls.is_empty(), "the request sent before the release is still outstanding");
-    manager.assert_forgotten(&code_id(&lower));
-    assert!(manager.is_tracking(&code_id(&higher)));
+    assert!(!manager.manager.is_tracking_code_need(&code_id(&lower)));
+    assert!(manager.manager.is_tracking_code_need(&code_id(&higher)));
     let answer = manager.manager.receive(blob_from(&holder, &higher, CODE));
     assert_matches!(answer, Ok(PartsOutcome::Decoded(_)));
 }
 
 #[spice_only_test]
-fn holders_of_a_chunk_no_longer_missing_the_code_are_not_asked_for_it() {
+fn holders_of_a_released_chunk_are_not_asked_for_its_code() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
     let (lower, higher) = (chunk(&blocks[0], 0), chunk(&blocks[1], 1));
@@ -1130,8 +1084,8 @@ fn holders_of_a_chunk_no_longer_missing_the_code_are_not_asked_for_it() {
     assert_eq!(first, BTreeMap::from([(lower_holder, lower.clone())]));
     let _ = manager.need_code(&higher, &[&higher_holder]);
 
-    let change = CodeNeedChange::Missing { hashes: HashSet::new() };
-    let _ = manager.manager.on_contract_code_needs(lower, change, manager.clock.now());
+    let release = CodeNeedChange::NoLongerNeeded;
+    let _ = manager.manager.on_contract_code_needs(lower, release, manager.clock.now());
     let pulls = manager.code_pulls_after_timeouts(&higher, 2);
 
     assert_eq!(pulls, vec![(higher_holder, higher); 2]);
@@ -1147,7 +1101,7 @@ fn releasing_a_chunk_drops_only_the_code_it_misses() {
 
     let release = CodeNeedChange::NoLongerNeeded;
     let _ = manager.manager.on_contract_code_needs(higher.clone(), release, manager.clock.now());
-    manager.assert_forgotten(&code_id(&higher));
+    assert!(!manager.manager.is_tracking_code_need(&code_id(&higher)));
 
     let holder = shard_producer(0, 1);
     let pulls = code_pulls(manager.send_holder_accesses(accesses_from(&holder, &lower)));
@@ -1155,69 +1109,25 @@ fn releasing_a_chunk_drops_only_the_code_it_misses() {
 }
 
 #[spice_only_test]
-fn a_need_leaving_out_a_hash_drops_it_from_the_chunks_missing_code() {
-    let (chain, blocks) = chain_with_blocks(2);
-    let mut manager = TestManager::new(&chain);
-    let needing = chunk(&blocks[0], 0);
-    let _ = manager.need_code(&needing, &[&shard_producer(0, 1)]);
-
-    let change = CodeNeedChange::Missing { hashes: HashSet::new() };
-    let _ = manager.manager.on_contract_code_needs(needing.clone(), change, manager.clock.now());
-
-    manager.assert_forgotten(&code_id(&needing));
-}
-
-#[spice_only_test]
-fn a_need_leaving_out_a_hash_keeps_it_missing_for_another_chunk() {
+fn a_delivered_code_is_no_longer_pulled_for_any_chunk_missing_it() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
     let (lower, higher) = (chunk(&blocks[0], 0), chunk(&blocks[1], 0));
-    let _ = manager.need_code(&lower, &[]);
-    let _ = manager.need_code(&higher, &[]);
-
-    let change = CodeNeedChange::Missing { hashes: HashSet::new() };
-    let _ = manager.manager.on_contract_code_needs(lower.clone(), change, manager.clock.now());
-
-    manager.assert_forgotten(&code_id(&lower));
-    assert!(manager.is_tracking(&code_id(&higher)));
-}
-
-#[spice_only_test]
-fn an_empty_need_keeps_the_chunks_holders_for_a_later_need() {
-    let (chain, blocks) = chain_with_blocks(2);
-    let mut manager = TestManager::new(&chain);
-    let needing = chunk(&blocks[0], 0);
-    let holder = shard_producer(0, 1);
-    assert!(manager.send_holder_accesses(accesses_from(&holder, &needing)).is_empty());
-    let change = CodeNeedChange::Missing { hashes: HashSet::new() };
-    let _ = manager.manager.on_contract_code_needs(needing.clone(), change, manager.clock.now());
-
-    let pulls = code_pulls(manager.need_code(&needing, &[]));
-
-    assert_eq!(pulls, BTreeMap::from([(holder, needing)]));
-}
-
-#[spice_only_test]
-fn a_need_for_a_code_before_its_confirmation_is_overridden_by_it() {
-    let (chain, blocks) = chain_with_blocks(3);
-    let mut manager = TestManager::new(&chain);
-    let (lower, higher, later) = (chunk(&blocks[0], 0), chunk(&blocks[1], 0), chunk(&blocks[2], 0));
-    let holder = shard_producer(0, 1);
+    let (holder, later) = (shard_producer(0, 1), shard_producer(0, 2));
     let _ = manager.need_code(&lower, &[&holder]);
-    let _ = manager.need_code(&higher, &[]);
+    let _ = manager.need_code(&higher, &[&holder]);
+
     let delivered = manager.manager.receive(blob_from(&holder, &lower, CODE));
     assert_matches!(delivered, Ok(PartsOutcome::Decoded(_)));
-    // A need the validator sent before it saw the delivery.
-    assert!(manager.need_code(&later, &[&holder]).is_empty());
-
-    let pulls = manager.confirm_code_stored(&[(&lower, &[]), (&higher, &[]), (&later, &[])]);
+    manager.clock.advance(PullConfig::default().request_timeout);
+    let pulls = manager.send_holder_accesses(accesses_from(&later, &higher));
 
     assert!(pulls.is_empty());
     manager.assert_code_forgotten();
 }
 
 #[spice_only_test]
-fn a_delivered_code_is_not_pulled_before_the_validator_confirms_it() {
+fn a_need_after_a_delivery_starts_a_fresh_pull() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
     let needing = chunk(&blocks[0], 0);
@@ -1225,23 +1135,6 @@ fn a_delivered_code_is_not_pulled_before_the_validator_confirms_it() {
     let _ = manager.need_code(&needing, &[&holder]);
     let delivered = manager.manager.receive(blob_from(&holder, &needing, CODE));
     assert_matches!(delivered, Ok(PartsOutcome::Decoded(_)));
-
-    let pulls = manager.code_pulls_after_timeouts(&needing, 3);
-
-    assert_eq!(pulls, vec![]);
-    assert!(manager.is_tracking(&code_id(&needing)));
-}
-
-#[spice_only_test]
-fn a_need_for_a_code_after_its_confirmation_starts_a_fresh_pull() {
-    let (chain, blocks) = chain_with_blocks(2);
-    let mut manager = TestManager::new(&chain);
-    let needing = chunk(&blocks[0], 0);
-    let holder = shard_producer(0, 1);
-    let _ = manager.need_code(&needing, &[&holder]);
-    let delivered = manager.manager.receive(blob_from(&holder, &needing, CODE));
-    assert_matches!(delivered, Ok(PartsOutcome::Decoded(_)));
-    assert!(manager.confirm_code_stored(&[(&needing, &[])]).is_empty());
 
     let pulls = code_pulls(manager.need_code(&needing, &[]));
 
@@ -1260,7 +1153,7 @@ fn code_a_low_chunk_misses_is_pulled_while_four_higher_heights_hold_other_code()
         let other = HashSet::from([CodeHash(hash(&[index as u8]))]);
         let accesses = SpiceChunkContractAccesses::new(chunk(block, 0), other.clone(), &signer);
         assert!(manager.send_holder_accesses(accesses).is_empty());
-        let change = CodeNeedChange::Missing { hashes: other };
+        let change = CodeNeedChange::Needed { hashes: other };
         let _ =
             manager.manager.on_contract_code_needs(chunk(block, 0), change, manager.clock.now());
     }
@@ -1321,7 +1214,7 @@ fn code_requested_on_need(
     let hashes = HashSet::from([other.clone()]);
     let accesses = SpiceChunkContractAccesses::new(needing.clone(), hashes.clone(), &signer);
     let _ = manager.send_holder_accesses(accesses);
-    let change = CodeNeedChange::Missing { hashes };
+    let change = CodeNeedChange::Needed { hashes };
     manager
         .manager
         .on_contract_code_needs(needing.clone(), change, manager.clock.now())
@@ -1344,7 +1237,7 @@ fn code_whose_every_holder_sent_bad_bytes_does_not_hold_a_pulled_height() {
     let other = CodeHash(hash(b"other code"));
     let requested = code_requested_on_need(&mut manager, &high, &holder, &other);
 
-    assert!(manager.is_tracking(&code_id(&low)));
+    assert!(manager.manager.is_tracking_code_need(&code_id(&low)));
     assert_eq!(requested, vec![other]);
 }
 
@@ -1359,7 +1252,7 @@ fn a_chunk_missing_code_without_a_source_does_not_hold_a_pulled_height() {
     let other = CodeHash(hash(b"other code"));
     let requested = code_requested_on_need(&mut manager, &high, &holder, &other);
 
-    assert!(manager.is_tracking(&code_id(&low)));
+    assert!(manager.manager.is_tracking_code_need(&code_id(&low)));
     assert_eq!(requested, vec![other]);
 }
 
@@ -1372,7 +1265,7 @@ fn every_needed_hash_is_requested_and_no_request_exceeds_the_code_entry_limit() 
     let signer = create_test_signer(shard_producer(0, 1).as_str());
     let accesses = SpiceChunkContractAccesses::new(needing.clone(), hashes.clone(), &signer);
     assert!(manager.send_holder_accesses(accesses).is_empty());
-    let change = CodeNeedChange::Missing { hashes: hashes.clone() };
+    let change = CodeNeedChange::Needed { hashes: hashes.clone() };
 
     let requests = manager.manager.on_contract_code_needs(needing, change, manager.clock.now());
 
@@ -1382,15 +1275,82 @@ fn every_needed_hash_is_requested_and_no_request_exceeds_the_code_entry_limit() 
     assert_eq!(requested, hashes);
 }
 
-/// A witness for `block`'s chunk of shard 0 that decodes but is not the honest one.
-fn fake_witness_data(block: &Block) -> SpiceData {
+/// Code hashes `first..first + count`, none of them `code_hash()`.
+fn invented_hashes(first: usize, count: usize) -> HashSet<CodeHash> {
+    (first..first + count).map(|index| CodeHash(hash(&index.to_le_bytes()))).collect()
+}
+
+/// The code each producer is asked for in `requests`.
+fn codes_by_producer(requests: Vec<PullRequest>) -> HashMap<AccountId, HashSet<CodeHash>> {
+    let mut codes: HashMap<AccountId, HashSet<CodeHash>> = HashMap::new();
+    for request in requests {
+        codes
+            .entry(request.producer)
+            .or_default()
+            .extend(request.codes.into_iter().map(|id| id.code_hash));
+    }
+    codes
+}
+
+#[spice_only_test]
+fn a_source_is_asked_for_at_most_the_code_budget_per_trigger() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let needing = chunk(&blocks[0], 0);
+    let holder = shard_producer(0, 1);
+    let budget = PullConfig::default().max_codes_per_source_per_trigger.get();
+    let hashes = invented_hashes(0, 2 * budget + 4);
+    let accesses = accesses_listing(&holder, &needing, hashes.clone());
+    assert!(manager.send_holder_accesses(accesses).is_empty());
+    let need = || CodeNeedChange::Needed { hashes: hashes.clone() };
+
+    let first =
+        manager.manager.on_contract_code_needs(needing.clone(), need(), manager.clock.now());
+    manager.clock.advance(PullConfig::default().request_timeout);
+    let second = manager.manager.on_contract_code_needs(needing, need(), manager.clock.now());
+
+    let first = codes_by_producer(first).remove(&holder).unwrap();
+    let second = codes_by_producer(second).remove(&holder).unwrap();
+    assert_eq!(first.len(), budget);
+    assert_eq!(second.len(), budget);
+    assert!(first.is_disjoint(&second), "the second trigger asks the code the first left out");
+}
+
+#[spice_only_test]
+fn a_real_hash_a_liar_also_lists_goes_to_an_honest_holder_while_the_liar_is_over_budget() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let needing = chunk(&blocks[0], 0);
+    let (honest, liar) = (shard_producer(0, 1), shard_producer(0, 2));
+    let budget = PullConfig::default().max_codes_per_source_per_trigger.get();
+    let invented = invented_hashes(0, budget);
+    assert_eq!(
+        code_pulls(manager.need_code(&needing, &[&honest])),
+        [(honest.clone(), needing.clone())].into()
+    );
+    let mut liar_list = invented.clone();
+    liar_list.insert(code_hash());
+    assert!(manager.send_holder_accesses(accesses_listing(&liar, &needing, liar_list)).is_empty());
+    manager.clock.advance(PullConfig::default().request_timeout);
+
+    let change = CodeNeedChange::Needed { hashes: invented.clone() };
+    let requests = manager.manager.on_contract_code_needs(needing, change, manager.clock.now());
+
+    let codes = codes_by_producer(requests);
+    assert_eq!(codes[&liar], invented);
+    assert_eq!(codes[&honest], HashSet::from([code_hash()]));
+}
+
+/// A witness for `block`'s chunk of shard 0 listing `accesses`; witnesses of distinct
+/// `applied_receipts` decode under distinct commitments.
+fn witness_accessing(block: &Block, applied_receipts: &[u8], accesses: &[CodeHash]) -> SpiceData {
     SpiceData::StateWitness(Box::new(SpiceChunkStateWitness::new(
         chunk(block, 0),
         PartialState::TrieValues(Vec::new()),
         HashMap::new(),
-        hash(b"fake"),
+        hash(applied_receipts),
         Vec::new(),
-        BTreeSet::new(),
+        accesses.iter().cloned().collect(),
         None,
     )))
 }
@@ -1402,8 +1362,8 @@ fn code_is_pulled_from_the_producers_of_every_decoded_witness_commitment() {
     let id = witness_id(&blocks[0], 0);
     let needing = chunk(&blocks[0], 0);
     manager.on_block_processed(&blocks[0]);
-    manager.deliver(&producers()[0], &id, &fake_witness_data(&blocks[0]));
-    manager.deliver(&producers()[1], &id, &witness_data(&blocks[0], 0));
+    manager.deliver(&producers()[0], &id, &witness_accessing(&blocks[0], b"fake", &[code_hash()]));
+    manager.deliver(&producers()[1], &id, &witness_accessing(&blocks[0], b"", &[code_hash()]));
 
     let mut asked: HashSet<AccountId> =
         code_pulls(manager.need_code(&needing, &[])).into_keys().collect();
@@ -1427,10 +1387,10 @@ fn a_producer_bound_to_a_garbage_witness_commitment_is_not_asked_for_code() {
         parts_with_ordinals(&parts, &[0, 1, 2]),
     );
     assert_matches!(result, Err(SenderFault::GarbageCommitment(_)));
-    manager.deliver(&producers()[0], &id, &witness_data(&blocks[0], 0));
+    manager.deliver(&producers()[0], &id, &witness_accessing(&blocks[0], b"", &[code_hash()]));
     assert_matches!(
         manager.coded_item(&id).commitments().unwrap()[&garbage],
-        CommitmentState::Garbage
+        CommitmentState::Settled
     );
     assert_eq!(manager.bound_commitment(&id, &producers()[2]), Some(&garbage));
 
@@ -1449,8 +1409,70 @@ fn code_is_pulled_from_witness_producers_that_decode_after_the_need() {
     manager.on_block_processed(&blocks[0]);
     assert!(manager.need_code(&needing, &[]).is_empty());
 
-    manager.deliver(&producers()[1], &id, &witness_data(&blocks[0], 0));
+    manager.deliver(&producers()[1], &id, &witness_accessing(&blocks[0], b"", &[code_hash()]));
     let pulls = manager.code_pulls_after_timeouts(&needing, 1);
 
     assert_eq!(pulls, vec![(producers()[1].clone(), needing)]);
+}
+
+#[spice_only_test]
+fn producers_of_a_decoded_witness_not_accessing_the_code_are_not_asked_for_it() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = validator_manager(&chain, &blocks[0]);
+    let id = witness_id(&blocks[0], 0);
+    let needing = chunk(&blocks[0], 0);
+    manager.on_block_processed(&blocks[0]);
+    manager.deliver(&producers()[0], &id, &witness_accessing(&blocks[0], b"other", &[]));
+    manager.deliver(&producers()[1], &id, &witness_accessing(&blocks[0], b"", &[code_hash()]));
+
+    let mut pulls: Vec<_> = code_pulls(manager.need_code(&needing, &[])).into_iter().collect();
+    pulls.extend(manager.code_pulls_after_timeouts(&needing, 2));
+
+    assert_eq!(pulls, vec![(producers()[1].clone(), needing); 3]);
+}
+
+#[spice_only_test]
+fn producers_binding_to_a_decoded_witness_commitment_later_are_asked_for_its_code() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = validator_manager(&chain, &blocks[0]);
+    let id = witness_id(&blocks[0], 0);
+    let needing = chunk(&blocks[0], 0);
+    manager.on_block_processed(&blocks[0]);
+    let witness = witness_accessing(&blocks[0], b"", &[code_hash()]);
+    manager.deliver(&producers()[0], &id, &witness);
+    let (commitment, parts) = encode_to_wire(&encoder(), &witness);
+    let late = manager.manager.receive_from(
+        &producers()[1],
+        &id,
+        &commitment,
+        parts_with_ordinals(&parts, &[1]),
+    );
+    assert_matches!(late, Ok(PartsOutcome::AlreadySettled));
+
+    let mut asked: HashSet<AccountId> =
+        code_pulls(manager.need_code(&needing, &[])).into_keys().collect();
+    asked.extend(manager.code_pulls_after_timeouts(&needing, 1).into_iter().map(|(p, _)| p));
+
+    assert_eq!(asked, HashSet::from([producers()[0].clone(), producers()[1].clone()]));
+}
+
+#[spice_only_test]
+fn producers_of_a_certified_witness_are_not_asked_for_its_code() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = validator_manager(&chain, &blocks[0]);
+    let id = witness_id(&blocks[0], 0);
+    let needing = chunk(&blocks[0], 0);
+    manager.on_block_processed(&blocks[0]);
+    manager.deliver(&producers()[1], &id, &witness_accessing(&blocks[0], b"", &[code_hash()]));
+    manager
+        .manager
+        .apply_core_statements(&certifying_block(&blocks[1], std::slice::from_ref(&needing)))
+        .unwrap();
+    assert!(manager.coded_item(&id).is_done());
+
+    let mut pulls: Vec<_> =
+        code_pulls(manager.need_code(&needing, &[&producers()[0]])).into_iter().collect();
+    pulls.extend(manager.code_pulls_after_timeouts(&needing, 2));
+
+    assert_eq!(pulls, vec![(producers()[0].clone(), needing); 3]);
 }

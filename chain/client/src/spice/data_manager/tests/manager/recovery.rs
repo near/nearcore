@@ -26,7 +26,7 @@ impl Liars {
         Self { fakes }
     }
 
-    fn push_own_parts(&self, manager: &mut TestManager, id: &DataId) {
+    fn push_own_parts(&self, manager: &mut TestManager, id: &CodedId) {
         for fake in &self.fakes {
             manager.push_and_assert_collecting(
                 &fake.producer,
@@ -38,7 +38,7 @@ impl Liars {
     }
 
     /// Every liar completes its fake, which decodes to garbage.
-    fn decode_fakes_as_garbage(&self, manager: &mut TestManager, id: &DataId) {
+    fn decode_fakes_as_garbage(&self, manager: &mut TestManager, id: &CodedId) {
         for fake in &self.fakes {
             let result = manager.manager.receive_from(
                 &fake.producer,
@@ -68,14 +68,14 @@ impl Liars {
 /// serves the honest data. Returns whether the honest commitment decoded.
 fn answer_requests(
     manager: &mut TestManager,
-    id: &DataId,
+    id: &CodedId,
     requests: Vec<PullRequest>,
     liars: &Liars,
     honest: &ProducerParts,
 ) -> bool {
     let mut honest_decoded = false;
     for PullRequest { producer, wants, codes: _ } in requests {
-        let ordinals = &wants[coded(id)];
+        let ordinals = &wants[id];
         let (commitment, parts) = liars.serve(&producer, ordinals).unwrap_or_else(|| {
             assert_eq!(producer, honest.producer);
             let ordinals: Vec<u64> = ordinals.iter().copied().collect();
@@ -97,7 +97,7 @@ fn answer_requests(
 
 /// The single-honest-executor setup: `blocks` to process, the item pullable, N−1 liars and
 /// the honest producer's data.
-fn single_honest_setup() -> (Vec<Arc<Block>>, DataId, TestManager, Liars, ProducerParts) {
+fn single_honest_setup() -> (Vec<Arc<Block>>, CodedId, TestManager, Liars, ProducerParts) {
     let (chain, blocks) = chain_with_blocks(4);
     let mut manager = TestManager::new(&chain);
     let id = manager.track_needed_proof(&blocks[0]);
@@ -139,10 +139,9 @@ fn a_single_honest_producer_whose_push_arrived_completes_at_the_next_block() {
     for fake in &liars.fakes {
         assert_matches!(
             manager.coded_item(&id).commitments().unwrap()[&fake.commitment],
-            CommitmentState::Garbage
+            CommitmentState::Settled
         );
     }
-    assert_eq!(manager.coded_item(&id).decoded_contributors(), HashSet::from([&honest.producer]));
 }
 
 #[spice_only_test]

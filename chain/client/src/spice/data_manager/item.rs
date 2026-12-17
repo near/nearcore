@@ -48,27 +48,12 @@ enum FetchState {
     Done,
 }
 
-impl FetchState {
-    /// The commitments that decoded; none once done.
-    fn decoded_commitments(&self) -> impl Iterator<Item = &SpiceDataCommitment> {
-        let commitments = match self {
-            FetchState::Fetching(commitments) => Some(commitments),
-            FetchState::Done => None,
-        };
-        commitments.into_iter().flatten().filter_map(|(commitment, state)| {
-            matches!(state, CommitmentState::Decoded).then_some(commitment)
-        })
-    }
-}
-
 #[derive(Debug)]
 pub(super) enum CommitmentState {
     /// Collecting parts toward a decode.
     Tracking(CodedTracker),
-    /// Decoded to the item's data. Nothing more can arrive under it.
-    Decoded,
-    /// Decoded to garbage. Nothing more can arrive under it.
-    Garbage,
+    /// Decoded, to data or to garbage. Nothing more can arrive under it.
+    Settled,
 }
 
 impl CodedItem {
@@ -90,14 +75,6 @@ impl CodedItem {
         matches!(self.state, FetchState::Done)
     }
 
-    /// The producers bound to any commitment that decoded.
-    pub(super) fn decoded_contributors(&self) -> HashSet<&AccountId> {
-        self.state
-            .decoded_commitments()
-            .flat_map(|commitment| self.contributors(commitment))
-            .collect()
-    }
-
     /// Each commitment seen, with its state; `None` once the item is done.
     pub(super) fn commitments(&self) -> Option<&HashMap<SpiceDataCommitment, CommitmentState>> {
         match &self.state {
@@ -112,7 +89,7 @@ impl CodedItem {
             CommitmentState::Tracking(tracker) => {
                 Some((self.contributors(commitment).into_iter().collect(), tracker))
             }
-            CommitmentState::Decoded | CommitmentState::Garbage => None,
+            CommitmentState::Settled => None,
         })
     }
 
@@ -160,10 +137,7 @@ impl CodedItem {
         }
         *bound = Some(commitment.clone());
 
-        if matches!(
-            commitments.get(&commitment),
-            Some(CommitmentState::Decoded | CommitmentState::Garbage)
-        ) {
+        if matches!(commitments.get(&commitment), Some(CommitmentState::Settled)) {
             return PartInsertResult::AlreadySettled;
         }
         let encoded_length =
@@ -183,11 +157,8 @@ impl CodedItem {
             tracker.insert_part(id, &commitment, ordinal, part)
         };
         match &result {
-            PartInsertResult::Decoded(_) => {
-                commitments.insert(commitment.clone(), CommitmentState::Decoded);
-            }
-            PartInsertResult::Garbage(_) => {
-                commitments.insert(commitment.clone(), CommitmentState::Garbage);
+            PartInsertResult::Decoded(_) | PartInsertResult::Garbage(_) => {
+                commitments.insert(commitment.clone(), CommitmentState::Settled);
             }
             PartInsertResult::Accepted
             | PartInsertResult::Duplicate

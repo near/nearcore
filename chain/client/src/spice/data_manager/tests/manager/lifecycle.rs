@@ -34,11 +34,8 @@ fn track_block_tracks_exactly_the_needed_items_once() {
     assert!(!manager.is_tracking(&receipt_id(block, 1, 1)));
     assert!(!manager.is_tracking(&receipt_id(block, 0, 0)));
     // The second call did not duplicate the height index entry.
-    let proofs = manager
-        .manager
-        .items
-        .ids_in(..)
-        .filter(|(_, id)| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))));
+    let proofs =
+        manager.manager.items.ids_in(..).filter(|(_, id)| matches!(id, CodedId::ReceiptProof(_)));
     assert_eq!(proofs.count(), 1);
 }
 
@@ -47,7 +44,7 @@ fn a_block_listing_an_id_twice_tracks_it_once() {
     let (chain, blocks) = chain_with_blocks(5);
     let block = &blocks[4];
     let mut manager = TestManager::new(&chain);
-    let DataId::Coded(id) = receipt_id(block, 0, 1) else { panic!("a receipt proof is coded") };
+    let id = receipt_id(block, 0, 1);
 
     manager.manager.track_pushed(block.header(), vec![id.clone(), id]).unwrap();
 
@@ -66,11 +63,7 @@ fn track_block_skips_items_already_on_disk() {
 
     assert!(!manager.is_tracking(&receipt_id(block, 0, 1)));
     assert!(
-        !manager
-            .manager
-            .items
-            .ids_in(..)
-            .any(|(_, id)| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))))
+        !manager.manager.items.ids_in(..).any(|(_, id)| matches!(id, CodedId::ReceiptProof(_)))
     );
 }
 
@@ -233,7 +226,7 @@ fn a_needed_receipt_proof_from_a_block_whose_header_is_not_stored_is_not_tracked
     let requests = manager.need(1, slice::from_ref(&source));
 
     assert!(requests.is_empty());
-    let id = DataId::receipt_proof(source.block_hash, source.shard_id, ShardId::new(1));
+    let id = CodedId::receipt_proof(source.block_hash, source.shard_id, ShardId::new(1));
     assert!(!manager.is_tracking(&id));
 }
 
@@ -316,7 +309,7 @@ fn expiry_drops_the_expired_items_from_every_index() {
 
     manager.assert_forgotten(&expired);
     assert!(manager.is_pullable(&live));
-    assert!(manager.manager.delivered_items.contains_key(coded(&live)));
+    assert!(manager.manager.delivered_items.contains_key(&live));
 }
 
 #[spice_only_test]
@@ -516,7 +509,7 @@ fn an_item_stops_being_pulled_only_after_its_delivery_is_in_the_store() {
     for block in &blocks[..3] {
         manager.track_block(&block);
     }
-    let ids: Vec<DataId> = blocks[..3].iter().map(|block| receipt_id(block, 0, 1)).collect();
+    let ids: Vec<CodedId> = blocks[..3].iter().map(|block| receipt_id(block, 0, 1)).collect();
     manager.certify_up_to(3);
 
     // The proof is on disk but nothing delivered it: the store is not consulted, so the
@@ -615,7 +608,7 @@ fn a_pull_asks_each_producer_for_the_part_its_push_carries() {
     let requests = by_producer(manager.on_block_processed(&blocks[1]));
 
     for producer in producers() {
-        let push = server.build_push(&producer, coded(&id), &receipt_data(0, 1)).unwrap();
+        let push = server.build_push(&producer, &id, &receipt_data(0, 1)).unwrap();
         assert_eq!(requests[&producer][&id], ordinals(&[push.part.part_ord]));
     }
 }

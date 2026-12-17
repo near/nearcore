@@ -1,12 +1,12 @@
 use super::item::CodedItem;
-use super::items::{Items, Source};
+use super::items::Items;
 use super::{
-    CodedId, ContractCodeId, MAX_REQUESTED_CODES, MAX_REQUESTED_DATA_IDS, MAX_REQUESTED_PARTS,
-    MAX_REQUESTED_WITNESSES,
+    AtHeight, CodedId, ContractCodeId, MAX_REQUESTED_CODES, MAX_REQUESTED_DATA_IDS,
+    MAX_REQUESTED_PARTS, MAX_REQUESTED_WITNESSES,
 };
 use near_async::time::{Duration, Instant};
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
-use near_primitives::types::{AccountId, BlockHeight};
+use near_primitives::types::{AccountId, BlockHeight, SpiceChunkId};
 use rand::seq::SliceRandom;
 use rand::thread_rng;
 #[cfg(test)]
@@ -23,6 +23,10 @@ pub(crate) struct PullRequest {
     pub(crate) wants: BTreeMap<CodedId, BTreeSet<u64>>,
     pub(crate) codes: BTreeSet<ContractCodeId>,
 }
+
+/// Code entries a receiver's `SpiceDataRequest` rate limit admits from one peer in one default
+/// `request_timeout`: 600 tokens, at 65 per request of `MAX_REQUESTED_CODES` code entries.
+const MAX_CODES_PER_SOURCE_PER_TRIGGER: usize = 36;
 
 /// Pacing and size limits of pulling.
 #[derive(Debug, Clone)]
@@ -43,6 +47,8 @@ pub(crate) struct Config {
     pub(crate) max_witnesses_per_request: NonZeroUsize,
     /// Contract code items one request may carry.
     pub(crate) max_codes_per_request: NonZeroUsize,
+    /// Contract code items asked of one source at one trigger.
+    pub(crate) max_codes_per_source_per_trigger: NonZeroUsize,
     /// Ordinals one request may carry, summed over its items.
     pub(crate) max_parts_per_request: NonZeroUsize,
 }
@@ -57,6 +63,9 @@ impl Default for Config {
             max_ids_per_request: const { NonZeroUsize::new(MAX_REQUESTED_DATA_IDS).unwrap() },
             max_witnesses_per_request: const { NonZeroUsize::new(MAX_REQUESTED_WITNESSES).unwrap() },
             max_codes_per_request: const { NonZeroUsize::new(MAX_REQUESTED_CODES).unwrap() },
+            max_codes_per_source_per_trigger: const {
+                NonZeroUsize::new(MAX_CODES_PER_SOURCE_PER_TRIGGER).unwrap()
+            },
             max_parts_per_request: const { NonZeroUsize::new(MAX_REQUESTED_PARTS).unwrap() },
         }
     }
@@ -85,32 +94,20 @@ struct CodePulls {
     requests: HashMap<AccountId, Request>,
     /// The highest block height of a chunk the code was requested for.
     height: BlockHeight,
-    /// The code was delivered and the consumer has not confirmed storing it yet; it is not pulled.
-    delivered: bool,
 }
 
-/// What the pulls of one contract code say about pulling it again.
-#[derive(Clone, Copy)]
-pub(super) struct CodePullHistory<'a> {
-    /// The code was delivered and the consumer has not confirmed storing it yet; it is not pulled.
-    pub(super) delivered: bool,
-    bad_senders: Option<&'a HashMap<AccountId, BlockHeight>>,
-}
-
-impl CodePullHistory<'_> {
-    /// `account` sent bytes not hashing to the code and is not a source of it.
-    pub(super) fn is_excluded(&self, account: &AccountId) -> bool {
-        self.bad_senders.is_some_and(|senders| senders.contains_key(account))
-    }
+/// An account whose own execution of `chunk`, a chunk missing the code, accessed the code, so it
+/// can serve the code for that chunk.
+struct Source<'a> {
+    account: &'a AccountId,
+    chunk: &'a AtHeight<SpiceChunkId>,
 }
 
 /// How an answer carrying contract code stands against the pulls made for the code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CodeAnswer {
-    /// Its sender was asked for the code, and the code is not delivered.
+    /// Its sender was asked for the code while it is pulled.
     Asked,
-    /// The code is delivered and its storing not confirmed yet.
-    AlreadyDelivered,
     /// Its sender was not asked for the code, or the code is not pulled.
     NotAsked,
 }
@@ -163,20 +160,9 @@ impl Pulls {
     /// How an answer from `sender` carrying `code_hash` stands against the pulls made.
     pub(super) fn code_answer(&self, code_hash: &CodeHash, sender: &AccountId) -> CodeAnswer {
         match self.code.get(code_hash) {
-            Some(pulls) if pulls.delivered => CodeAnswer::AlreadyDelivered,
             Some(pulls) if pulls.requests.contains_key(sender) => CodeAnswer::Asked,
             _ => CodeAnswer::NotAsked,
         }
-    }
-
-    /// Records `code_hash` delivered by `sender`, which was asked for it. The code is not pulled
-    /// again until `forget_code`.
-    pub(super) fn record_code_delivery(&mut self, code_hash: &CodeHash, sender: &AccountId) {
-        let pulls = self.code.get_mut(code_hash).expect("code is delivered only when pulled");
-        if let Some(request) = pulls.requests.get_mut(sender) {
-            request.answered = true;
-        }
-        pulls.delivered = true;
     }
 
     /// Records `sender`'s answer of bytes not hashing to `code_hash`. While the code is pulled,
@@ -201,14 +187,6 @@ impl Pulls {
         let senders = self.bad_code_senders.entry(code_hash.clone()).or_default();
         let excluded_until = senders.entry(sender).or_insert(until);
         *excluded_until = (*excluded_until).max(until);
-    }
-
-    /// What the pulls of `code_hash` say about pulling it again.
-    fn code_history(&self, code_hash: &CodeHash) -> CodePullHistory<'_> {
-        CodePullHistory {
-            delivered: self.code.get(code_hash).is_some_and(|pulls| pulls.delivered),
-            bad_senders: self.bad_code_senders.get(code_hash),
-        }
     }
 
     /// Forgets the pulls of `code_hash`; a later need for it starts afresh.
@@ -307,32 +285,67 @@ impl Pulls {
             .collect()
     }
 
-    /// Adds a request for each contract code `items` offers to pull that has none outstanding: to
-    /// its source asked longest ago, for the chunk that source executed.
+    /// Adds a request for each contract code missing at the lowest
+    /// `Config::pulled_heights_of_missing_code` heights holding a chunk missing code that has a
+    /// source, when the code has no request outstanding: to its source asked longest ago, for that
+    /// source's highest chunk missing the code. Bad senders of a code are not its sources.
+    /// No source is asked for more than `Config::max_codes_per_source_per_trigger` codes; codes
+    /// asked longest ago, never asked first, take a source's budget first.
     fn add_code_wants(
         &mut self,
         items: &Items,
         trigger: &Trigger,
         wants: &mut BTreeMap<AccountId, ProducerWants>,
     ) {
-        let pools = items.code_pools(self.config.pulled_heights_of_missing_code, |code_hash| {
-            self.code_history(code_hash)
-        });
-        for pool in pools {
-            let pulls = self.code.entry(pool.code_hash.clone()).or_default();
+        let mut highest: HashMap<&CodeHash, HashMap<&AccountId, &AtHeight<SpiceChunkId>>> =
+            HashMap::new();
+        let mut counted = 0;
+        for chunks in items.missing_code_by_height() {
+            if counted == self.config.pulled_heights_of_missing_code.get() {
+                break;
+            }
+            let mut has_source = false;
+            for missing in chunks {
+                let bad_senders = self.bad_code_senders.get(missing.code_hash);
+                for account in missing.sources {
+                    if bad_senders.is_some_and(|senders| senders.contains_key(account)) {
+                        continue;
+                    }
+                    has_source = true;
+                    // Heights ascend, so each account ends at its highest chunk.
+                    highest.entry(missing.code_hash).or_default().insert(account, missing.chunk);
+                }
+            }
+            counted += usize::from(has_source);
+        }
+        let mut codes: Vec<_> = highest.into_iter().collect();
+        let last_asked = |code_hash: &CodeHash| {
+            self.code
+                .get(code_hash)
+                .and_then(|pulls| pulls.requests.values().map(|request| request.created_at).max())
+        };
+        codes.sort_by_cached_key(|(code_hash, _)| (last_asked(code_hash), (*code_hash).clone()));
+        let budget = self.config.max_codes_per_source_per_trigger.get();
+        let mut asked: HashMap<&AccountId, usize> = HashMap::new();
+        for (code_hash, sources) in codes {
+            let sources: Vec<Source<'_>> = sources
+                .into_iter()
+                .filter(|(account, _)| asked.get(account).map_or(true, |count| *count < budget))
+                .map(|(account, chunk)| Source { account, chunk })
+                .collect();
+            let pulls = self.code.entry(code_hash.clone()).or_default();
             if pulls.requests.values().any(|request| request.is_outstanding(trigger)) {
                 continue;
             }
             let Some(source) =
-                least_recently_asked(Some(&pulls.requests), &pool.sources, |source| source.account)
+                least_recently_asked(Some(&pulls.requests), &sources, |source| source.account)
             else {
                 continue;
             };
+            *asked.entry(source.account).or_default() += 1;
             pulls.record_request(source, trigger.at);
-            let id = ContractCodeId {
-                chunk: source.chunk.id().clone(),
-                code_hash: pool.code_hash.clone(),
-            };
+            let id =
+                ContractCodeId { chunk: source.chunk.id().clone(), code_hash: code_hash.clone() };
             wants.entry(source.account.clone()).or_default().codes.insert(id);
         }
     }

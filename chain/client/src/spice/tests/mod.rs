@@ -1,4 +1,4 @@
-use crate::spice::data_manager::{CodedId, DataId, ReceiptProofId};
+use crate::spice::data_manager::{CodedId, ReceiptProofId};
 use near_async::time::Clock;
 use near_chain::spice::boundary::is_last_pre_spice_block;
 use near_chain::test_utils::get_fake_next_block_chunk_headers;
@@ -34,22 +34,17 @@ mod chunk_validator_actor;
 mod data_distributor_actor;
 
 /// The wire id of a witness or receipt proof.
-pub(crate) fn coded_wire_id(id: &DataId) -> SpiceCodedDataIdentifier {
-    let DataId::Coded(id) = id else { panic!("contract code has no coded wire id") };
+pub(crate) fn coded_wire_id(id: &CodedId) -> SpiceCodedDataIdentifier {
     id.into()
 }
 
-impl DataId {
+impl CodedId {
     pub(crate) fn receipt_proof(
         block_hash: CryptoHash,
         from_shard_id: ShardId,
         to_shard_id: ShardId,
     ) -> Self {
-        Self::Coded(CodedId::ReceiptProof(ReceiptProofId::new(
-            block_hash,
-            from_shard_id,
-            to_shard_id,
-        )))
+        Self::ReceiptProof(ReceiptProofId::new(block_hash, from_shard_id, to_shard_id))
     }
 }
 

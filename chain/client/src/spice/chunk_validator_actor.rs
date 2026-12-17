@@ -76,6 +76,8 @@ pub struct SpiceChunkValidatorActor {
     /// Per-chunk witness candidates and contract code, until our endorsement exists. A chunk
     /// dropped from it no longer needs code.
     partial_chunk_data: LruCache<SpiceChunkId, PartialChunkData>,
+    /// Chunks we endorsed, including those whose endorsement the core writer has not stored yet.
+    endorsed: LruCache<SpiceChunkId, ()>,
 
     spice_gate: SpiceMessageGate,
 }
@@ -90,72 +92,45 @@ pub(super) struct PartialChunkData {
     candidates: Vec<WitnessCandidate>,
 }
 
-/// The code a chunk's first accesses message makes it want.
+/// The code a chunk's first accesses message lists.
 enum Accesses {
     NotReceived,
-    /// The listed code this node misses.
-    Wanting(CodeWanter),
+    Listed(CodeList),
     /// The listed code went past its cap; none of it is wanted any more.
     Dropped,
 }
 
-/// Code one source of a chunk's needs lists and misses, with the bytes stored for it, at most
-/// `MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE`.
-#[derive(Default)]
-struct CodeWanter {
-    missing: HashSet<CodeHash>,
+/// Code one source of a chunk's needs lists and the compiled contract cache lacks, with the bytes
+/// stored for it, at most `MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE`.
+struct CodeList {
+    listed: HashSet<CodeHash>,
     bytes_stored: u64,
 }
 
-/// What a wanter did with offered code.
-enum Offer {
-    NotListed,
-    Taken,
-    /// The code would take it past its cap.
-    OverCap,
-}
-
-impl CodeWanter {
-    fn new(missing: HashSet<CodeHash>) -> Self {
-        Self { missing, bytes_stored: 0 }
+impl CodeList {
+    fn new(listed: HashSet<CodeHash>) -> Self {
+        Self { listed, bytes_stored: 0 }
     }
 
-    fn offer(&mut self, hash: &CodeHash, length: u64) -> Offer {
-        if !self.missing.contains(hash) {
-            return Offer::NotListed;
-        }
+    /// Counts `length` bytes of listed code toward the cap; `false`, counting nothing, if they
+    /// would take the list past it.
+    fn take(&mut self, length: u64) -> bool {
         let Some(total) = self
             .bytes_stored
             .checked_add(length)
             .filter(|total| *total <= MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE)
         else {
-            return Offer::OverCap;
+            return false;
         };
         self.bytes_stored = total;
-        self.missing.remove(hash);
-        Offer::Taken
+        true
     }
-}
-
-/// What offered code did to a chunk's pending data.
-pub(super) struct StoredCode {
-    pub(super) stored: bool,
-    /// A wanter listing the code went past its cap and was dropped.
-    pub(super) wanter_dropped: bool,
-}
-
-/// A new source of a chunk's needs.
-pub(super) enum NeedSource {
-    /// The chunk's first accesses message.
-    Accesses,
-    Candidate(Box<SpiceChunkStateWitness>),
 }
 
 /// A witness waiting for the contract code its own accesses list names.
 struct WitnessCandidate {
     witness: SpiceChunkStateWitness,
-    /// Listed code neither cached nor received yet.
-    wanter: CodeWanter,
+    code: CodeList,
 }
 
 impl PartialChunkData {
@@ -163,10 +138,10 @@ impl PartialChunkData {
         Self { accesses: Accesses::NotReceived, code: HashMap::new(), candidates: Vec::new() }
     }
 
-    /// Pending data whose first accesses list misses `missing`.
+    /// Pending data whose first accesses list names `listed`.
     #[cfg(test)]
-    pub(super) fn accessing(missing: HashSet<CodeHash>) -> Self {
-        Self { accesses: Accesses::Wanting(CodeWanter::new(missing)), ..Self::new() }
+    pub(super) fn accessing(listed: HashSet<CodeHash>) -> Self {
+        Self { accesses: Accesses::Listed(CodeList::new(listed)), ..Self::new() }
     }
 
     /// Whether the chunk's first accesses message arrived, including one whose list was dropped.
@@ -174,79 +149,95 @@ impl PartialChunkData {
         !matches!(self.accesses, Accesses::NotReceived)
     }
 
-    /// The code the chunk still misses.
+    /// The code the chunk's lists name and it has not received.
     pub(super) fn missing(&self) -> HashSet<CodeHash> {
         let accessed = match &self.accesses {
-            Accesses::Wanting(wanter) => Some(wanter),
+            Accesses::Listed(list) => Some(list),
             Accesses::NotReceived | Accesses::Dropped => None,
         };
         accessed
             .into_iter()
-            .chain(self.candidates.iter().map(|candidate| &candidate.wanter))
-            .flat_map(|wanter| wanter.missing.iter().cloned())
+            .chain(self.candidates.iter().map(|candidate| &candidate.code))
+            .flat_map(|list| &list.listed)
+            .filter(|hash| !self.code.contains_key(*hash))
+            .cloned()
             .collect()
     }
 
-    /// Stores `bytes` if some wanter misses `hash` and has room left under its cap. A wanter
-    /// listing `hash` without room is dropped, and its code leaves the chunk's missing code.
-    pub(super) fn store_code(&mut self, hash: &CodeHash, bytes: &CodeBytes) -> StoredCode {
-        let mut outcome = StoredCode { stored: false, wanter_dropped: false };
+    /// Stores `bytes` if the chunk misses `hash` and some list naming it has room left under its
+    /// cap. A list naming `hash` without room is dropped. Returns whether the code was stored.
+    pub(super) fn store_code(&mut self, hash: &CodeHash, bytes: &CodeBytes) -> bool {
         if self.code.contains_key(hash) {
-            return outcome;
+            return false;
         }
         let length = bytes.0.len() as u64;
-        if let Accesses::Wanting(wanter) = &mut self.accesses {
-            match wanter.offer(hash, length) {
-                Offer::Taken => outcome.stored = true,
-                Offer::OverCap => {
-                    tracing::debug!(target: "spice_chunk_validator", ?hash, "contract code exceeds what is left of the accesses list's cap; dropping the list");
-                    self.accesses = Accesses::Dropped;
-                    outcome.wanter_dropped = true;
-                }
-                Offer::NotListed => {}
+        let mut stored = false;
+        if let Accesses::Listed(list) = &mut self.accesses
+            && list.listed.contains(hash)
+        {
+            if list.take(length) {
+                stored = true;
+            } else {
+                tracing::debug!(target: "spice_chunk_validator", ?hash, "contract code exceeds what is left of the accesses list's cap; dropping the list");
+                self.accesses = Accesses::Dropped;
             }
         }
-        self.candidates.retain_mut(|candidate| match candidate.wanter.offer(hash, length) {
-            Offer::Taken => {
-                outcome.stored = true;
-                true
+        self.candidates.retain_mut(|candidate| {
+            if !candidate.code.listed.contains(hash) {
+                return true;
             }
-            Offer::OverCap => {
-                tracing::debug!(target: "spice_chunk_validator", ?hash, "contract code exceeds what is left of a candidate's cap; dropping the candidate");
-                outcome.wanter_dropped = true;
-                false
+            if candidate.code.take(length) {
+                stored = true;
+                return true;
             }
-            Offer::NotListed => true,
+            tracing::debug!(target: "spice_chunk_validator", ?hash, "contract code exceeds what is left of a candidate's cap; dropping the candidate");
+            false
         });
-        if outcome.stored {
+        if stored {
             self.code.insert(hash.clone(), bytes.clone());
         }
-        outcome
+        stored
     }
 
-    /// Adds `source`, wanting the `uncached` code the chunk has not received, then stores the
-    /// `held` code its wanters miss, as if delivered. Returns the code the chunk misses if that
-    /// changed.
-    pub(super) fn add_wanter(
+    /// Records the chunk's first accesses list, naming the `listed` code, then stores the `held`
+    /// code it misses, as if delivered. Returns the code the chunk newly misses.
+    pub(super) fn add_accesses(
         &mut self,
-        source: NeedSource,
-        uncached: HashSet<CodeHash>,
+        listed: HashSet<CodeHash>,
         held: &HashMap<CodeHash, CodeBytes>,
-    ) -> Option<HashSet<CodeHash>> {
+    ) -> HashSet<CodeHash> {
+        self.add_list(held, |data| data.accesses = Accesses::Listed(CodeList::new(listed)))
+    }
+
+    /// Adds `witness` as a candidate, its accesses list naming the `listed` code, then stores the
+    /// `held` code it misses, as if delivered. Returns the code the chunk newly misses.
+    pub(super) fn add_candidate(
+        &mut self,
+        witness: SpiceChunkStateWitness,
+        listed: HashSet<CodeHash>,
+        held: &HashMap<CodeHash, CodeBytes>,
+    ) -> HashSet<CodeHash> {
+        self.add_list(held, |data| {
+            data.candidates.push(WitnessCandidate { witness, code: CodeList::new(listed) })
+        })
+    }
+
+    fn add_list(
+        &mut self,
+        held: &HashMap<CodeHash, CodeBytes>,
+        add: impl FnOnce(&mut Self),
+    ) -> HashSet<CodeHash> {
         let before = self.missing();
-        let missing = uncached.into_iter().filter(|hash| !self.code.contains_key(hash)).collect();
-        let wanter = CodeWanter::new(missing);
-        match source {
-            NeedSource::Accesses => self.accesses = Accesses::Wanting(wanter),
-            NeedSource::Candidate(witness) => {
-                self.candidates.push(WitnessCandidate { witness: *witness, wanter })
-            }
-        }
+        add(self);
         for (hash, bytes) in held {
             self.store_code(hash, bytes);
         }
-        let after = self.missing();
-        (after != before).then_some(after)
+        self.missing().into_iter().filter(|hash| !before.contains(hash)).collect()
+    }
+
+    /// Whether every code `candidate` lists is here.
+    fn has_code_of(&self, candidate: &WitnessCandidate) -> bool {
+        candidate.code.listed.iter().all(|hash| self.code.contains_key(hash))
     }
 }
 
@@ -305,6 +296,7 @@ impl SpiceChunkValidatorActor {
             myself_sender,
             validation_spawner: validation_spawner.into_spawner(validation_thread_limit),
             partial_chunk_data: LruCache::new(NonZeroUsize::new(MAX_PENDING_CHUNKS).unwrap()),
+            endorsed: LruCache::new(NonZeroUsize::new(MAX_PENDING_CHUNKS).unwrap()),
             spice_gate: SpiceMessageGate::default(),
         }
     }
@@ -396,6 +388,7 @@ impl Handler<SpiceContractCodeDelivered> for SpiceChunkValidatorActor {
 impl Handler<SpiceChunkEndorsedByUs> for SpiceChunkValidatorActor {
     fn handle(&mut self, msg: SpiceChunkEndorsedByUs) {
         let SpiceChunkEndorsedByUs { chunk_id } = msg;
+        self.endorsed.put(chunk_id.clone(), ());
         self.forget(&chunk_id);
     }
 }
@@ -675,31 +668,24 @@ impl SpiceChunkValidatorActor {
         let uncached = self.uncached_contracts(&epoch_id, &accesses.payload().hashes)?;
         let held = self.held_code(&uncached);
         let entry = self.partial_chunk_data_entry(&chunk_id);
-        if let Some(hashes) = entry.add_wanter(NeedSource::Accesses, uncached, &held) {
-            self.send_missing_code(chunk_id, hashes);
-        }
+        let hashes = entry.add_accesses(uncached, &held);
+        self.send_needed_code(chunk_id, hashes);
         Ok(())
     }
 
     /// Handles contract code the data distributor fetched. Stores it for every pending chunk
-    /// that misses it and confirms the delivery with the needs of every chunk it changed.
+    /// that misses it.
     fn handle_contract_code_delivered(
         &mut self,
         code_hash: CodeHash,
         code: CodeBytes,
     ) -> Result<(), Error> {
         let mut maybe_ready: Vec<SpiceChunkId> = Vec::new();
-        let mut needs: Vec<(SpiceChunkId, HashSet<CodeHash>)> = Vec::new();
         for (chunk_id, entry) in &mut self.partial_chunk_data {
-            let StoredCode { stored, wanter_dropped } = entry.store_code(&code_hash, &code);
-            if stored {
+            if entry.store_code(&code_hash, &code) {
                 maybe_ready.push(chunk_id.clone());
             }
-            if stored || wanter_dropped {
-                needs.push((chunk_id.clone(), entry.missing()));
-            }
         }
-        self.contract_code_needs_sender.send(SpiceContractCodeNeeds::Stored { code_hash, needs });
         if maybe_ready.is_empty() {
             return Ok(());
         }
@@ -714,8 +700,8 @@ impl SpiceChunkValidatorActor {
     }
 
     /// Adds a witness whose block is ready as a candidate of its chunk, unless our endorsement
-    /// exists. Takes listed code another pending chunk holds, sends the chunk's missing code if
-    /// that changed, then submits its ready candidates.
+    /// exists. Takes listed code another pending chunk holds, sends the code the chunk newly
+    /// misses, then submits its ready candidates.
     fn add_candidate(
         &mut self,
         msg: SpiceChunkStateWitnessMessage,
@@ -740,11 +726,17 @@ impl SpiceChunkValidatorActor {
         let uncached = self.uncached_contracts(&epoch_id, witness.contract_accesses())?;
         let held = self.held_code(&uncached);
         let entry = self.partial_chunk_data_entry(&chunk_id);
-        if let Some(hashes) =
-            entry.add_wanter(NeedSource::Candidate(Box::new(witness)), uncached, &held)
-        {
-            self.send_missing_code(chunk_id.clone(), hashes);
-        }
+        let hashes = entry.add_candidate(witness, uncached, &held);
+        self.send_needed_code(chunk_id.clone(), hashes);
+        debug_assert!(
+            self.epoch_manager
+                .get_epoch_chunk_producers_for_shard(&epoch_id, chunk_id.shard_id)
+                .map_or(true, |producers| {
+                    let entry = self.partial_chunk_data.peek(&chunk_id);
+                    entry.map_or(0, |entry| entry.candidates.len()) <= producers.len()
+                }),
+            "the data manager delivers one witness per decoded commitment",
+        );
         self.validate_ready_candidates(&chunk_id, signer);
         Ok(())
     }
@@ -761,17 +753,18 @@ impl SpiceChunkValidatorActor {
         self.partial_chunk_data.get_mut(chunk_id).expect("inserted above")
     }
 
-    /// Sends that `chunk_id` misses exactly `hashes`.
-    fn send_missing_code(&self, chunk_id: SpiceChunkId, hashes: HashSet<CodeHash>) {
-        let change = CodeNeedChange::Missing { hashes };
-        self.contract_code_needs_sender
-            .send(SpiceContractCodeNeeds::Changed { chunk: chunk_id, change });
+    /// Sends that `chunk_id` misses `hashes` too, unless there are none.
+    fn send_needed_code(&self, chunk_id: SpiceChunkId, hashes: HashSet<CodeHash>) {
+        if hashes.is_empty() {
+            return;
+        }
+        let change = CodeNeedChange::Needed { hashes };
+        self.contract_code_needs_sender.send(SpiceContractCodeNeeds { chunk: chunk_id, change });
     }
 
     fn send_code_no_longer_needed(&self, chunk_id: SpiceChunkId) {
         let change = CodeNeedChange::NoLongerNeeded;
-        self.contract_code_needs_sender
-            .send(SpiceContractCodeNeeds::Changed { chunk: chunk_id, change });
+        self.contract_code_needs_sender.send(SpiceContractCodeNeeds { chunk: chunk_id, change });
     }
 
     /// Submits for validation each candidate of the chunk whose code is all here. Once our
@@ -785,7 +778,7 @@ impl SpiceChunkValidatorActor {
         };
         let (ready, waiting): (Vec<_>, Vec<_>) = mem::take(&mut entry.candidates)
             .into_iter()
-            .partition(|candidate| candidate.wanter.missing.is_empty());
+            .partition(|candidate| entry.has_code_of(candidate));
         entry.candidates = waiting;
         let ready: Vec<(SpiceChunkStateWitness, Vec<CodeBytes>)> = ready
             .into_iter()
@@ -825,7 +818,9 @@ impl SpiceChunkValidatorActor {
     /// Whether our endorsement of the chunk exists. If it does, drops every witness held for
     /// the chunk.
     fn forget_if_endorsed(&mut self, chunk_id: &SpiceChunkId, me: &AccountId) -> bool {
-        if !self.core_reader.endorsement_exists(&chunk_id.block_hash, chunk_id.shard_id, me) {
+        if !self.endorsed.contains(chunk_id)
+            && !self.core_reader.endorsement_exists(&chunk_id.block_hash, chunk_id.shard_id, me)
+        {
             return false;
         }
         self.forget(chunk_id);

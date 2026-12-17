@@ -10,7 +10,7 @@ use crate::spice::data_distributor_wire::{
     Rejected, WireError, WireVerifier, wire_code_content, wire_content,
 };
 #[cfg(test)]
-use crate::spice::data_manager::DataId;
+use crate::spice::data_manager::ContractCodeId;
 pub use crate::spice::data_manager::{CodeNeedChange, NeedChange, RequesterFault};
 use crate::spice::data_manager::{
     CodedId, ContractAccessesOutcome, ContractAccessesOutput, DATA_PARTS_RATIO, Decoded,
@@ -211,14 +211,11 @@ pub struct SpiceReceiptProofNeeds {
     pub change: NeedChange,
 }
 
-/// A change in which contract code the chunk validator needs.
+/// A change in which contract code the chunk validator needs for `chunk`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpiceContractCodeNeeds {
-    /// The need of one chunk changed.
-    Changed { chunk: SpiceChunkId, change: CodeNeedChange },
-    /// The delivered code `code_hash` was stored: each chunk it changed misses exactly its
-    /// hashes now. Sent once per delivery, even when no chunk changed.
-    Stored { code_hash: CodeHash, needs: Vec<(SpiceChunkId, HashSet<CodeHash>)> },
+pub struct SpiceContractCodeNeeds {
+    pub chunk: SpiceChunkId,
+    pub change: CodeNeedChange,
 }
 
 impl Handler<SpiceDistributorOutgoingReceipts> for SpiceDataDistributorActor {
@@ -368,15 +365,8 @@ impl Handler<SpiceChunkContractAccessesMessage> for SpiceDataDistributorActor {
 
 impl Handler<SpiceContractCodeNeeds> for SpiceDataDistributorActor {
     fn handle(&mut self, needs: SpiceContractCodeNeeds) {
-        let now = self.clock.now();
-        let requests = match needs {
-            SpiceContractCodeNeeds::Changed { chunk, change } => {
-                self.data_manager.on_contract_code_needs(chunk, change, now)
-            }
-            SpiceContractCodeNeeds::Stored { code_hash, needs } => {
-                self.data_manager.on_contract_code_stored(code_hash, needs, now)
-            }
-        };
+        let SpiceContractCodeNeeds { chunk, change } = needs;
+        let requests = self.data_manager.on_contract_code_needs(chunk, change, self.clock.now());
         self.send_pull_requests(requests);
     }
 }
@@ -474,8 +464,14 @@ impl SpiceDataDistributorActor {
 
     /// Whether the data manager tracks an item for `id`, in any state.
     #[cfg(test)]
-    pub(crate) fn is_tracking(&self, id: &DataId) -> bool {
+    pub(crate) fn is_tracking(&self, id: &CodedId) -> bool {
         self.data_manager.is_tracking(id)
+    }
+
+    /// Whether the data manager tracks the chunk `id` names as missing its code.
+    #[cfg(test)]
+    pub(crate) fn is_tracking_code_need(&self, id: &ContractCodeId) -> bool {
+        self.data_manager.is_tracking_code_need(id)
     }
 
     /// How many data requests this actor rejected for `reason`.

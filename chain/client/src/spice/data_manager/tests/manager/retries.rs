@@ -391,7 +391,7 @@ fn only_the_lowest_pullable_heights_are_pulled() {
 
     assert_eq!(requests.len(), 2 * TOTAL_PARTS);
     for from_shard in [0, 1] {
-        let expected_ids: BTreeSet<DataId> =
+        let expected_ids: BTreeSet<CodedId> =
             blocks[..pulled_heights].iter().map(|block| receipt_id(block, from_shard, 2)).collect();
         for (ordinal, producer) in shard_producers(from_shard).iter().enumerate() {
             let wants = &requests[producer];
@@ -539,7 +539,7 @@ fn a_burst_of_processed_blocks_re_sends_nothing_while_requests_are_outstanding()
 }
 
 /// Each producer pulled from for its own ordinal of every one of `ids`.
-fn own_ordinal_pulls_of(producers: &[AccountId], ids: &[DataId]) -> WantsByProducer {
+fn own_ordinal_pulls_of(producers: &[AccountId], ids: &[CodedId]) -> WantsByProducer {
     producers
         .iter()
         .enumerate()
@@ -585,7 +585,8 @@ fn two_catch_up_shards_at_different_heights_are_pulled_together() {
     // The clock stands still: shard 0's lowest requests are outstanding.
     let requests = by_producer(manager.need(1, &higher));
 
-    let higher_ids: Vec<DataId> = blocks[3..].iter().map(|block| receipt_id(block, 2, 1)).collect();
+    let higher_ids: Vec<CodedId> =
+        blocks[3..].iter().map(|block| receipt_id(block, 2, 1)).collect();
     assert_eq!(requests, own_ordinal_pulls_of(&shard_producers(2), &higher_ids));
     for block in &blocks[..2] {
         assert!(!manager.pulling_from(&receipt_id(block, 2, 0)).is_empty());
@@ -601,7 +602,7 @@ fn the_requests_for_pushed_items_precede_and_never_share_a_request_with_pull_onl
     manager.track_block(&blocks[1]);
     manager.certify_up_to(blocks[1].header().height());
     let pull_only_source = manager.certified_chunk(&blocks[0], 0);
-    let pull_only_id = coded(&receipt_id(&blocks[0], 0, 1)).clone();
+    let pull_only_id = receipt_id(&blocks[0], 0, 1);
 
     let requests = manager.need(1, &[pull_only_source]);
 

@@ -70,12 +70,6 @@ fn item_id() -> CodedId {
     ))
 }
 
-/// The coded id `id` names; panics for contract code.
-fn coded(id: &DataId) -> &CodedId {
-    let DataId::Coded(id) = id else { panic!("expected a coded id, got {id:?}") };
-    id
-}
-
 fn receipt_data(from_shard: u64, to_shard: u64) -> SpiceData {
     receipt_data_with_proof(from_shard, to_shard, Vec::new())
 }
@@ -102,8 +96,8 @@ fn receipt_data_with_proof(
 }
 
 /// `data` as decoded for `id` under its own commitment.
-fn decoded_data(id: &DataId, data: SpiceData) -> Decoded {
-    coded(id).verify_data(data).expect("the data is the data the id names")
+fn decoded_data(id: &CodedId, data: SpiceData) -> Decoded {
+    id.verify_data(data).expect("the data is the data the id names")
 }
 
 /// Merklizes `parts` into a commitment and verifies each part against it.
@@ -309,11 +303,10 @@ fn producers() -> Vec<AccountId> {
 /// A message of `parts` for `id` signed by `signer`.
 fn signed_by(
     signer: &ValidatorSigner,
-    id: &DataId,
+    id: &CodedId,
     commitment: &SpiceDataCommitment,
     parts: Vec<SpiceDataPart>,
 ) -> SpicePartialData {
-    let DataId::Coded(id) = id else { panic!("contract code is not sent as parts") };
     let content = SpiceDataContent::Coded { id: id.into(), commitment: commitment.clone(), parts };
     SpicePartialData::new(content, signer)
 }
@@ -327,8 +320,8 @@ fn ordinals(ordinals: &[u64]) -> BTreeSet<u64> {
     ordinals.iter().copied().collect()
 }
 
-fn receipt_id(block: &Block, from_shard: u64, to_shard: u64) -> DataId {
-    DataId::receipt_proof(*block.hash(), ShardId::new(from_shard), ShardId::new(to_shard))
+fn receipt_id(block: &Block, from_shard: u64, to_shard: u64) -> CodedId {
+    CodedId::receipt_proof(*block.hash(), ShardId::new(from_shard), ShardId::new(to_shard))
 }
 
 /// Encodes `data` into wire parts under its commitment.
@@ -403,11 +396,8 @@ fn save_witness(chain: &Chain, block: &Block, data: &SpiceData) {
     );
 }
 
-fn witness_id(block: &Block, shard: u64) -> DataId {
-    DataId::Coded(CodedId::Witness(SpiceChunkId {
-        block_hash: *block.hash(),
-        shard_id: ShardId::new(shard),
-    }))
+fn witness_id(block: &Block, shard: u64) -> CodedId {
+    CodedId::Witness(SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(shard) })
 }
 
 /// Writes `block` to the store as the final execution head.
@@ -429,8 +419,7 @@ fn test_server(chain: &Chain) -> SpiceDataServer {
 }
 
 /// The item of a request for `ordinals` of `id`.
-fn requested_item(id: &DataId, ordinals: BTreeSet<u64>) -> RequestedItem {
-    let DataId::Coded(id) = id else { panic!("a contract code request names a chunk") };
+fn requested_item(id: &CodedId, ordinals: BTreeSet<u64>) -> RequestedItem {
     RequestedItem::Coded { id: id.clone(), ordinals: NonEmptyOrdinals::new(ordinals).unwrap() }
 }
 

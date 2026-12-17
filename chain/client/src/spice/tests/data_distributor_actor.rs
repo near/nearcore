@@ -10,7 +10,7 @@ use crate::spice::data_distributor_actor::{
 };
 use crate::spice::data_distributor_wire::Rejected;
 use crate::spice::data_manager::{
-    AssembledDataError, CodedId, DATA_PARTS_RATIO, DataId, SenderFault,
+    AssembledDataError, CodedId, ContractCodeId, DATA_PARTS_RATIO, SenderFault,
 };
 use crate::spice::tests::{
     build_pre_spice_block, build_to_last_pre_spice_block, coded_wire_id,
@@ -419,9 +419,9 @@ fn non_producer_witness_validator_account(chain: &Chain) -> AccountId {
         .unwrap()
 }
 
-fn test_receipt_proof_data_id(block: &Block) -> DataId {
+fn test_receipt_proof_data_id(block: &Block) -> CodedId {
     let proof = new_test_receipt_proof(block);
-    DataId::receipt_proof(*block.hash(), proof.1.from_shard_id, proof.1.to_shard_id)
+    CodedId::receipt_proof(*block.hash(), proof.1.from_shard_id, proof.1.to_shard_id)
 }
 
 fn producers_of_receipt_proof(
@@ -763,8 +763,8 @@ fn test_receipts_can_be_reconstructed_impl(num_chunk_producers: usize) {
         panic!();
     };
     assert_eq!(
-        DataId::Coded(CodedId::ReceiptProof(delivered_id)),
-        DataId::receipt_proof(
+        CodedId::ReceiptProof(delivered_id),
+        CodedId::receipt_proof(
             *block.hash(),
             receipt_proof.1.from_shard_id,
             receipt_proof.1.to_shard_id,
@@ -857,14 +857,14 @@ fn drain_outgoing_partial_data(
 
 fn drain_outgoing_delivered_receipts(
     outgoing_rc: &mut UnboundedReceiver<OutgoingMessage>,
-) -> Vec<DataId> {
+) -> Vec<CodedId> {
     let mut delivered = Vec::new();
     while let Ok(message) = outgoing_rc.try_recv() {
         if let OutgoingMessage::ExecutorIncomingUnverifiedReceipts(
             ExecutorIncomingUnverifiedReceipts { id, .. },
         ) = message
         {
-            delivered.push(DataId::Coded(CodedId::ReceiptProof(id)));
+            delivered.push(CodedId::ReceiptProof(id));
         }
     }
     delivered
@@ -923,10 +923,7 @@ fn want_all_parts(
 fn tracks_witness_of(actor: &SpiceDataDistributorActor, chain: &Chain, block: &Block) -> bool {
     let shard_layout = chain.epoch_manager.get_shard_layout(block.header().epoch_id()).unwrap();
     shard_layout.shard_ids().any(|shard_id| {
-        actor.is_tracking(&DataId::Coded(CodedId::Witness(SpiceChunkId {
-            block_hash: *block.hash(),
-            shard_id,
-        })))
+        actor.is_tracking(&CodedId::Witness(SpiceChunkId { block_hash: *block.hash(), shard_id }))
     })
 }
 
@@ -1231,7 +1228,7 @@ fn test_two_candidates_for_one_id_both_reach_the_executor() {
         else {
             panic!();
         };
-        assert_eq!(DataId::Coded(CodedId::ReceiptProof(delivered_id)), data_id);
+        assert_eq!(CodedId::ReceiptProof(delivered_id), data_id);
         assert_eq!(receipt_proof, expected);
     }
     assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
@@ -1878,7 +1875,7 @@ fn test_not_tracking_witnesses_we_already_endorsed_on_start() {
     let mut fake_runner = FakeDelayedActionRunner::default();
     actor.start_actor(&mut fake_runner);
 
-    assert!(!actor.is_tracking(&DataId::Coded(CodedId::Witness(chunk_id))));
+    assert!(!actor.is_tracking(&CodedId::Witness(chunk_id)));
 }
 
 #[spice_only_test]
@@ -1898,7 +1895,7 @@ fn test_not_tracking_witnesses_we_produce_on_start() {
     actor.start_actor(&mut fake_runner);
 
     let chunk_id = SpiceChunkId { block_hash: *next_block.hash(), shard_id };
-    assert!(!actor.is_tracking(&DataId::Coded(CodedId::Witness(chunk_id))));
+    assert!(!actor.is_tracking(&CodedId::Witness(chunk_id)));
 }
 
 #[spice_only_test]
@@ -1922,7 +1919,11 @@ fn test_waiting_on_receipts_without_final_execution_head_on_start() {
     fake_runner.run_queued_actions(&mut actor);
 
     for block_hash in &blocks {
-        assert!(actor.is_tracking(&DataId::receipt_proof(*block_hash, from_shard_id, to_shard_id)));
+        assert!(actor.is_tracking(&CodedId::receipt_proof(
+            *block_hash,
+            from_shard_id,
+            to_shard_id
+        )));
     }
     // No block certifies a proof's source chunk, so the processed head pulls none of them.
     actor.handle(ProcessedBlock { block_hash: *latest_block(&chain).hash() });
@@ -1950,7 +1951,7 @@ fn test_waiting_on_receipts_from_forks_on_start() {
     fake_runner.run_queued_actions(&mut actor);
 
     let id_at =
-        |block_hash: CryptoHash| DataId::receipt_proof(block_hash, from_shard_id, to_shard_id);
+        |block_hash: CryptoHash| CodedId::receipt_proof(block_hash, from_shard_id, to_shard_id);
     for block_hash in [*next_block.hash(), *next_next_block.hash(), *fork_block.hash()] {
         assert!(actor.is_tracking(&id_at(block_hash)));
     }
@@ -1979,7 +1980,7 @@ fn test_a_proof_certified_before_a_restart_is_pulled_after_it() {
     fake_runner.run_queued_actions(&mut actor);
     actor.handle(ProcessedBlock { block_hash: *later_block.hash() });
 
-    let data_id = coded_wire_id(&DataId::receipt_proof(*block.hash(), from_shard_id, to_shard_id));
+    let data_id = coded_wire_id(&CodedId::receipt_proof(*block.hash(), from_shard_id, to_shard_id));
     let requested = requested_receipt_proofs(&mut outgoing_rc);
     let producers = chain
         .epoch_manager
@@ -2021,7 +2022,7 @@ fn test_a_receipt_proof_the_chunk_executor_misses_is_tracked_and_pulled_at_once(
     let mut fake_runner = FakeDelayedActionRunner::default();
     actor.start_actor(&mut fake_runner);
     fake_runner.run_queued_actions(&mut actor);
-    let id = DataId::receipt_proof(*block.hash(), from_shard_id, to_shard_id);
+    let id = CodedId::receipt_proof(*block.hash(), from_shard_id, to_shard_id);
     assert!(!actor.is_tracking(&id));
 
     let source = SpiceChunkId { block_hash: *block.hash(), shard_id: from_shard_id };
@@ -2077,7 +2078,7 @@ fn test_not_waiting_on_receipts_we_already_have_on_start() {
     actor.start_actor(&mut fake_runner);
     fake_runner.run_queued_actions(&mut actor);
 
-    assert!(!actor.is_tracking(&DataId::receipt_proof(
+    assert!(!actor.is_tracking(&CodedId::receipt_proof(
         *next_block.hash(),
         from_shard_id,
         to_shard_id
@@ -2106,7 +2107,7 @@ fn test_not_waiting_on_receipts_we_produce_on_start() {
     actor.start_actor(&mut fake_runner);
     fake_runner.run_queued_actions(&mut actor);
 
-    assert!(!actor.is_tracking(&DataId::receipt_proof(
+    assert!(!actor.is_tracking(&CodedId::receipt_proof(
         *next_block.hash(),
         from_shard_id,
         to_shard_id
@@ -2140,7 +2141,7 @@ fn test_tracking_witness_for_new_block_when_validator() {
     let SpiceDataIdentifier::Coded(coded_id) = &data_id else {
         panic!("a witness id is coded");
     };
-    assert!(actor.is_tracking(&DataId::Coded(CodedId::from(coded_id))));
+    assert!(actor.is_tracking(&CodedId::from(coded_id)));
     let requests = drain_outgoing_data_requests(&mut outgoing_rc);
     assert!(!requests.into_iter().map(|(id, _)| SpiceDataIdentifier::Coded(id)).contains(&data_id));
 }
@@ -2968,8 +2969,8 @@ fn test_requesting_receipts_when_not_validator() {
         panic!();
     };
     assert_eq!(
-        DataId::Coded(CodedId::ReceiptProof(delivered_id)),
-        DataId::receipt_proof(
+        CodedId::ReceiptProof(delivered_id),
+        CodedId::receipt_proof(
             *block.hash(),
             receipt_proof.1.from_shard_id,
             receipt_proof.1.to_shard_id,
@@ -3222,7 +3223,8 @@ fn test_fork_data_below_the_final_head_is_dropped() {
     produce_block_certifying_uncertified_chunks(&mut chain, &fork_block);
     let uncertified_fork_block = produce_block(&mut chain, &block);
     save_final_execution_head(&chain, &block);
-    let proof_id = |block: &Block| DataId::receipt_proof(*block.hash(), from_shard_id, to_shard_id);
+    let proof_id =
+        |block: &Block| CodedId::receipt_proof(*block.hash(), from_shard_id, to_shard_id);
     // The blocks whose witnesses and whose receipt proofs were requested, in that order.
     let requested_blocks = |outgoing_rc: &mut UnboundedReceiver<OutgoingMessage>| {
         let mut witness_blocks = HashSet::new();
@@ -3555,7 +3557,7 @@ fn test_fallback_witness_is_requested_from_the_block_after_the_push() {
     let mut fake_runner = FakeDelayedActionRunner::default();
     actor.start_actor(&mut fake_runner);
     actor.handle(ProcessedBlock { block_hash: *head_block.hash() });
-    assert!(!actor.is_tracking(&DataId::Coded(CodedId::Witness(chunk_id.clone()))));
+    assert!(!actor.is_tracking(&CodedId::Witness(chunk_id.clone())));
     assert!(!requested_witness_chunk_ids(&mut outgoing_rc).contains(&chunk_id));
 
     let next_block = produce_block(&mut chain, &head_block);
@@ -3842,7 +3844,7 @@ fn test_requesting_witnesses_of_a_shard_being_caught_up() {
         actor.handle(ProcessedBlock { block_hash: *block.hash() });
         fake_runner.run_queued_actions(&mut actor);
         let chunk_id = SpiceChunkId { block_hash: *block.hash(), shard_id };
-        assert!(actor.is_tracking(&DataId::Coded(CodedId::Witness(chunk_id))));
+        assert!(actor.is_tracking(&CodedId::Witness(chunk_id)));
     }
     // A witness is pulled once the next block is processed.
     let sync_witness =
@@ -3909,8 +3911,8 @@ fn pulled_producers_on_need(
     chunk: &SpiceChunkId,
     code_hash: CodeHash,
 ) -> Vec<AccountId> {
-    let change = CodeNeedChange::Missing { hashes: HashSet::from([code_hash]) };
-    actor.handle(SpiceContractCodeNeeds::Changed { chunk: chunk.clone(), change });
+    let change = CodeNeedChange::Needed { hashes: HashSet::from([code_hash]) };
+    actor.handle(SpiceContractCodeNeeds { chunk: chunk.clone(), change });
     drain_pulled_producers(outgoing_rc)
 }
 
@@ -3979,41 +3981,51 @@ fn test_one_verified_contract_accesses_message_reaches_the_data_manager_and_the_
     assert_eq!(pulled, vec![producer]);
 }
 
-/// The holders' contract accesses for `chunk`, listing `code_hash`, and the pulls they cause.
+/// The holder's contract accesses for `chunk`, listing `code_hashes`, and the pulls they cause.
 fn pulled_producers_on_accesses(
     actor: &mut SpiceDataDistributorActor,
     outgoing_rc: &mut UnboundedReceiver<OutgoingMessage>,
     chunk: &SpiceChunkId,
-    code_hash: &CodeHash,
+    code_hashes: &[&CodeHash],
     holder: &AccountId,
 ) -> Vec<AccountId> {
     let accesses = SpiceChunkContractAccesses::new(
         chunk.clone(),
-        HashSet::from([code_hash.clone()]),
+        code_hashes.iter().map(|&code_hash| code_hash.clone()).collect(),
         &create_test_signer(holder.as_str()),
     );
     actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
     drain_pulled_producers(outgoing_rc)
 }
 
-/// A delivery confirmation reaches the data manager, and the pulls it returns go out.
 #[spice_only_test]
-fn test_a_delivery_confirmation_reaches_the_data_manager_and_its_pulls_go_out() {
+fn test_a_delivered_code_leaves_the_chunk_while_its_other_missing_code_stays_tracked() {
     let ContractAccessesSetup { mut actor, mut outgoing_rc, chunk, producer } =
         contract_accesses_setup();
-    let delivered = CodeHash(hash(b"delivered"));
+    const DELIVERED: &[u8] = b"delivered code";
+    let delivered = CodeHash(hash(DELIVERED));
     let still_missing = CodeHash(hash(b"still missing"));
-    pulled_producers_on_accesses(&mut actor, &mut outgoing_rc, &chunk, &delivered, &producer);
+    let listed = [&delivered, &still_missing];
+    pulled_producers_on_accesses(&mut actor, &mut outgoing_rc, &chunk, &listed, &producer);
     let pulled = pulled_producers_on_need(&mut actor, &mut outgoing_rc, &chunk, delivered.clone());
     assert_eq!(pulled, vec![producer.clone()]);
+    let pulled =
+        pulled_producers_on_need(&mut actor, &mut outgoing_rc, &chunk, still_missing.clone());
+    assert_eq!(pulled, vec![producer.clone()]);
+    let id = SpiceCodeId {
+        block_hash: chunk.block_hash,
+        shard_id: chunk.shard_id,
+        code_hash: delivered.clone(),
+    };
+    let content = SpiceDataContent::ContractCode { id, bytes: DELIVERED.into() };
 
-    let needs = vec![(chunk.clone(), HashSet::from([still_missing.clone()]))];
-    actor.handle(SpiceContractCodeNeeds::Stored { code_hash: delivered.clone(), needs });
+    let received =
+        actor.receive_data(SpicePartialData::new(content, &create_test_signer(producer.as_str())));
 
-    let code_id = |code_hash| DataId::ContractCode { chunk: chunk.clone(), code_hash };
-    assert!(!actor.is_tracking(&code_id(delivered)));
-    assert!(actor.is_tracking(&code_id(still_missing)));
-    assert_eq!(drain_pulled_producers(&mut outgoing_rc), vec![producer]);
+    assert_matches!(received, Ok(_));
+    let code_id = |code_hash| ContractCodeId { chunk: chunk.clone(), code_hash };
+    assert!(!actor.is_tracking_code_need(&code_id(delivered)));
+    assert!(actor.is_tracking_code_need(&code_id(still_missing)));
 }
 
 #[spice_only_test]
@@ -4035,7 +4047,7 @@ fn test_a_sender_of_bad_code_bytes_is_not_asked_again_after_the_code_is_missed_a
     };
     let (liar, honest) = (liar.clone(), honest.clone());
     let code_hash = CodeHash(hash(b"code"));
-    pulled_producers_on_accesses(&mut actor, &mut outgoing_rc, &chunk, &code_hash, &liar);
+    pulled_producers_on_accesses(&mut actor, &mut outgoing_rc, &chunk, &[&code_hash], &liar);
     let pulled = pulled_producers_on_need(&mut actor, &mut outgoing_rc, &chunk, code_hash.clone());
     assert_eq!(pulled, vec![liar.clone()]);
     let id = SpiceCodeId {
@@ -4050,16 +4062,16 @@ fn test_a_sender_of_bad_code_bytes_is_not_asked_again_after_the_code_is_missed_a
         Err(ReceiveError::SenderFault(SenderFault::CodeHashMismatch))
     );
     let change = CodeNeedChange::NoLongerNeeded;
-    actor.handle(SpiceContractCodeNeeds::Changed { chunk: chunk.clone(), change });
-    let code_id = DataId::ContractCode { chunk: chunk.clone(), code_hash: code_hash.clone() };
-    assert!(!actor.is_tracking(&code_id));
+    actor.handle(SpiceContractCodeNeeds { chunk: chunk.clone(), change });
+    let code_id = ContractCodeId { chunk: chunk.clone(), code_hash: code_hash.clone() };
+    assert!(!actor.is_tracking_code_need(&code_id));
 
     let pulled = pulled_producers_on_need(&mut actor, &mut outgoing_rc, &chunk, code_hash.clone());
     assert!(pulled.is_empty(), "the chunk missing the code anew has no holder yet: {pulled:?}");
     let pulled_on_liar =
-        pulled_producers_on_accesses(&mut actor, &mut outgoing_rc, &chunk, &code_hash, &liar);
+        pulled_producers_on_accesses(&mut actor, &mut outgoing_rc, &chunk, &[&code_hash], &liar);
     let pulled_on_honest =
-        pulled_producers_on_accesses(&mut actor, &mut outgoing_rc, &chunk, &code_hash, &honest);
+        pulled_producers_on_accesses(&mut actor, &mut outgoing_rc, &chunk, &[&code_hash], &honest);
 
     assert!(pulled_on_liar.is_empty(), "{pulled_on_liar:?}");
     assert_eq!(pulled_on_honest, vec![honest]);
