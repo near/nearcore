@@ -3,7 +3,7 @@ use super::encode::{EncodedData, EncodedLengthTooLarge, encode};
 use super::request::{NonEmptyOrdinals, PartsInRange, RequestedItem, Requester, RequesterFault};
 use super::serve_cap::{ServedBytes, ServedCode};
 use super::{
-    CodedId, ContractCodeId, DATA_PARTS_RATIO, DataId, ServePolicies, SpiceData, producers_in_epoch,
+    CodedId, ContractCodeId, DATA_PARTS_RATIO, ServePolicies, SpiceData, producers_in_epoch,
 };
 use crate::metrics;
 use itertools::Itertools as _;
@@ -86,8 +86,7 @@ pub(crate) struct SpiceDataServer {
     /// Charged for coded data pulled by verified requesters; records below the lowest uncertified
     /// height are dropped.
     served_bytes: ServedBytes,
-    /// Charged for contract code served to verified requesters; records whose highest chunk is
-    /// below the lowest uncertified height are dropped.
+    /// Charged for contract code served to verified requesters.
     served_code: ServedCode,
     /// Bytes asked for by requests over the cap.
     #[cfg(test)]
@@ -167,20 +166,19 @@ impl SpiceDataServer {
         coded_id: &CodedId,
         ordinals: &NonEmptyOrdinals,
     ) -> Result<ServeOutcome, ServeError> {
-        let id = &DataId::Coded(coded_id.clone());
         let chunk = self.serving_chunk(me, coded_id.producing_chunk(), coded_id.shard_ids())?;
         let requested = PartsInRange::coded(ordinals, chunk.producers as u64)?;
         let height = chunk.header.height();
         let over_cap = match requester {
             Requester::Verified(account) => {
-                self.served_bytes.over_cap(height, id, account, requested)
+                self.served_bytes.over_cap(height, coded_id, account, requested)
             }
             Requester::Unverified(_) => None,
         };
         if let Some(cost) = over_cap {
-            tracing::debug!(target: "spice_data_distribution", ?id, ?requester, cost, "request over the serve cap");
+            tracing::debug!(target: "spice_data_distribution", id = ?coded_id, ?requester, cost, "request over the serve cap");
             metrics::SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES
-                .with_label_values(&[id.kind()])
+                .with_label_values(&[coded_id.kind()])
                 .inc_by(cost);
             #[cfg(test)]
             {
@@ -199,7 +197,7 @@ impl SpiceDataServer {
             let lowest_uncertified = certification::lowest_uncertified_height(&self.chain_store)?;
             self.served_bytes.charge(
                 height,
-                id,
+                coded_id,
                 account,
                 requested,
                 part_length,
@@ -228,16 +226,12 @@ impl SpiceDataServer {
         if !self.policies.is_code_recipient(&chunk.header, id.chunk.shard_id, account)? {
             return Ok(ServeOutcome::Refused(Refusal::NotRecipient));
         }
-        let lowest_uncertified = certification::lowest_uncertified_height(&self.chain_store)?;
+        let heights = certification::final_heights(&self.chain_store)?;
         let height = chunk.header.height();
-        if height < lowest_uncertified {
+        if height < heights.lowest_uncertified {
             return Ok(ServeOutcome::Refused(Refusal::BelowCutoff));
         }
-        if let Some(length) = self.served_code.over_cap(&id.code_hash, account, lowest_uncertified)
-        {
-            // TODO(spice-data-distribution): the record is dropped only once certification passes
-            // its highest chunk, which needs the endorsements of the validators refused here.
-            // Reset it independently of certification, e.g. on the final head.
+        if let Some(length) = self.served_code.over_cap(&id.code_hash, account, &heights) {
             metrics::SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES
                 .with_label_values(&["contract_code"])
                 .inc_by(length);
@@ -247,13 +241,7 @@ impl SpiceDataServer {
         else {
             return Ok(ServeOutcome::NotStored);
         };
-        self.served_code.charge(
-            &id.code_hash,
-            account,
-            bytes.len() as u64,
-            height,
-            lowest_uncertified,
-        );
+        self.served_code.charge(&id.code_hash, account, bytes.len() as u64, height, &heights);
         Ok(ServeOutcome::ServedCode { id: id.clone(), bytes })
     }
 

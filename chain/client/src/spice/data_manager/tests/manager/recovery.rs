@@ -26,7 +26,7 @@ impl Liars {
         Self { fakes }
     }
 
-    fn push_own_parts(&self, manager: &mut TestManager, id: &DataId) {
+    fn push_own_parts(&self, manager: &mut TestManager, id: &CodedId) {
         for fake in &self.fakes {
             manager.push_and_assert_collecting(
                 &fake.producer,
@@ -38,7 +38,7 @@ impl Liars {
     }
 
     /// Every liar completes its fake, which decodes to garbage.
-    fn decode_fakes_as_garbage(&self, manager: &mut TestManager, id: &DataId) {
+    fn decode_fakes_as_garbage(&self, manager: &mut TestManager, id: &CodedId) {
         for fake in &self.fakes {
             let result = manager.manager.receive_from(
                 &fake.producer,
@@ -68,14 +68,14 @@ impl Liars {
 /// serves the honest data. Returns whether the honest commitment decoded.
 fn answer_requests(
     manager: &mut TestManager,
-    id: &DataId,
+    id: &CodedId,
     requests: Vec<PullRequest>,
     liars: &Liars,
     honest: &ProducerParts,
 ) -> bool {
     let mut honest_decoded = false;
-    for PullRequest { producer, wants } in requests {
-        let ordinals = &wants[&RequestedId::Coded(coded(id).clone())];
+    for PullRequest { producer, wants, codes: _ } in requests {
+        let ordinals = &wants[id];
         let (commitment, parts) = liars.serve(&producer, ordinals).unwrap_or_else(|| {
             assert_eq!(producer, honest.producer);
             let ordinals: Vec<u64> = ordinals.iter().copied().collect();
@@ -97,7 +97,7 @@ fn answer_requests(
 
 /// The single-honest-executor setup: `blocks` to process, the item pullable, N−1 liars and
 /// the honest producer's data.
-fn single_honest_setup() -> (Vec<Arc<Block>>, DataId, TestManager, Liars, ProducerParts) {
+fn single_honest_setup() -> (Vec<Arc<Block>>, CodedId, TestManager, Liars, ProducerParts) {
     let (chain, blocks) = chain_with_blocks(4);
     let mut manager = TestManager::new(&chain);
     let id = manager.track_needed_proof(&blocks[0]);

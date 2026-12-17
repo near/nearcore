@@ -1,6 +1,7 @@
+use super::by_height::ByHeight;
 use super::received::ContractAccesses;
 use super::{
-    CodedId, ContractAccessesOutcome, DATA_PARTS_RATIO, DataId, MAX_MERKLE_PROOF_ITEMS,
+    AtHeight, CodedId, ContractAccessesOutcome, DATA_PARTS_RATIO, MAX_MERKLE_PROOF_ITEMS,
     ParkedMessage, ParkedOutput, ParkedSenderFault, PartsOutcome, SenderFault, SpiceDataManager,
     witness,
 };
@@ -17,7 +18,7 @@ use near_primitives::reed_solomon::{reed_solomon_num_data_parts, reed_solomon_pa
 use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{AccountId, BlockHeight, EpochId, ShardId, SpiceChunkId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::mem;
 
 /// Bytes of parked messages a producer of a shard with `producers` producers may be charged for
@@ -103,7 +104,7 @@ pub(super) enum ParkOutcome {
 pub(super) struct OrphanPool {
     blocks: HashMap<CryptoHash, ParkedBlock>,
     /// The parked blocks by the final head height at which their first message was parked.
-    by_parked_at: BTreeMap<BlockHeight, HashSet<CryptoHash>>,
+    by_parked_at: ByHeight<CryptoHash>,
     /// What each sender's parked messages for each shard are charged.
     charged: HashMap<(AccountId, ShardId), u64>,
 }
@@ -245,8 +246,7 @@ impl OrphanPool {
         else {
             return;
         };
-        let kept = self.by_parked_at.split_off(&oldest_kept);
-        for block_hash in mem::replace(&mut self.by_parked_at, kept).into_values().flatten() {
+        for (block_hash, ()) in self.by_parked_at.take_below(oldest_kept) {
             let block = self.blocks.remove(&block_hash).expect("indexed blocks should be parked");
             for item in block.items.into_values() {
                 for (charge, _) in item.messages {
@@ -292,7 +292,7 @@ impl OrphanPool {
         node_final_height: BlockHeight,
     ) -> &mut ParkedBlock {
         self.blocks.entry(block_hash).or_insert_with(|| {
-            self.by_parked_at.entry(node_final_height).or_default().insert(block_hash);
+            self.by_parked_at.insert(node_final_height, block_hash, ());
             ParkedBlock {
                 parked_at: node_final_height,
                 items: HashMap::new(),
@@ -311,12 +311,7 @@ impl OrphanPool {
         }
         let parked_at = block.parked_at;
         self.blocks.remove(block_hash);
-        if let Some(hashes) = self.by_parked_at.get_mut(&parked_at) {
-            hashes.remove(block_hash);
-            if hashes.is_empty() {
-                self.by_parked_at.remove(&parked_at);
-            }
-        }
+        self.by_parked_at.remove(parked_at, block_hash);
     }
 }
 
@@ -330,7 +325,7 @@ impl SpiceDataManager {
         let mut handed_over =
             ParkedOutput { decoded: Vec::new(), producer_accesses, sender_faults };
         for id in self.orphans.parked_ids(block.hash()) {
-            if self.items.contains(&DataId::Coded(id.clone())) {
+            if self.items.contains(&id) {
                 handed_over.extend(self.hand_over_parked(&id));
             } else if !self.may_still_be_tracked(&id)? {
                 self.orphans.take(&id);
@@ -370,7 +365,8 @@ impl SpiceDataManager {
     }
 
     /// The contract accesses parked for chunks of the block `header`: those of the chunk's
-    /// producers, and the faults of the other senders.
+    /// producers not yet recorded as holders of its chunk's code, each recorded as one, and the
+    /// faults of the other senders.
     fn hand_over_parked_accesses(
         &mut self,
         header: &BlockHeader,
@@ -378,19 +374,24 @@ impl SpiceDataManager {
         let mut producer_accesses = Vec::new();
         let mut sender_faults = Vec::new();
         for accesses in self.orphans.take_accesses(header.hash()) {
-            let shard_id = accesses.payload().chunk.shard_id;
+            let chunk = &accesses.payload().chunk;
             let sender = accesses.sender();
-            let epoch_id = header.epoch_id();
-            if !produces_shard_in(self.epoch_manager.as_ref(), epoch_id, shard_id, sender)? {
+            if !produces_shard_in(
+                self.epoch_manager.as_ref(),
+                header.epoch_id(),
+                chunk.shard_id,
+                sender,
+            )? {
                 sender_faults.push(ParkedSenderFault {
-                    message: ParkedMessage::ContractAccesses(accesses.payload().chunk.clone()),
+                    message: ParkedMessage::ContractAccesses(chunk.clone()),
                     sender: sender.clone(),
                     fault: SenderFault::NotAProducer,
                 });
                 continue;
             }
-            let chunk = &accesses.payload().chunk;
-            if self.items.add_code_holder(chunk, header.height(), sender.clone()) {
+            let chunk_at_height = AtHeight::of_chunk(header, chunk.shard_id);
+            let hashes = &accesses.payload().hashes;
+            if self.items.add_code_holder(&self.heights, &chunk_at_height, sender.clone(), hashes) {
                 producer_accesses.push(accesses);
             }
         }
@@ -452,11 +453,8 @@ impl SpiceDataManager {
                 }
             }
         }
-        let header = self.chain_store.get_block_header_if_exists(id.block_hash());
-        if header
-            .as_ref()
-            .is_some_and(|header| self.heights.expired(&DataId::Coded(id.clone()), header.height()))
-        {
+        let (header, at_height) = self.block_header_of(id.clone()).unzip();
+        if at_height.is_some_and(|id| self.heights.expired(&id)) {
             return Ok(PartsOutcome::NotWanted);
         }
         let block_epochs = match &header {
