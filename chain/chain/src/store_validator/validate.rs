@@ -302,25 +302,6 @@ pub(crate) fn partial_chunk_receipts_exist_in_receipts(
     Ok(())
 }
 
-/// For spice, saving a receipt proof saved the bodies of its receipts, see `save_receipt_proof`.
-#[cfg(feature = "protocol_feature_spice")]
-pub(crate) fn receipt_proof_receipts_exist(
-    sv: &mut StoreValidator,
-    _key: &(),
-    receipt_proof: &near_primitives::sharding::ReceiptProof,
-) -> Result<(), StoreValidatorError> {
-    for receipt in &receipt_proof.0 {
-        let receipt_id = receipt.get_hash();
-        unwrap_or_err_db!(
-            sv.store.get_ser::<Receipt>(DBCol::Receipts, receipt_id.as_bytes()),
-            "ReceiptProofs references {:?} but it doesn't exist in Receipts column",
-            receipt_id
-        );
-        *sv.inner.receipt_refcount.entry(receipt_id).or_insert(0) += 1;
-    }
-    Ok(())
-}
-
 pub(crate) fn processed_receipt_ids_exist_in_receipts(
     sv: &mut StoreValidator,
     _key: &(CryptoHash, ShardId),
@@ -329,7 +310,10 @@ pub(crate) fn processed_receipt_ids_exist_in_receipts(
     for entry in metadata {
         let receipt_id = entry.receipt_id();
         match entry.source() {
-            ReceiptSource::Local | ReceiptSource::Delayed | ReceiptSource::Instant => {
+            ReceiptSource::Local
+            | ReceiptSource::Delayed
+            | ReceiptSource::Instant
+            | ReceiptSource::Incoming => {
                 unwrap_or_err_db!(
                     sv.store.get_ser::<Receipt>(DBCol::Receipts, receipt_id.as_bytes()),
                     "ProcessedReceiptIds references {:?} but it doesn't exist in Receipts column",

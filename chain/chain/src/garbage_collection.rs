@@ -901,7 +901,15 @@ impl<'a> ChainStoreUpdate<'a> {
             self.gc_processed_receipt_ids(&block_hash, shard_id);
             self.gc_col(DBCol::IncomingReceipts, &block_shard_id);
             self.gc_col(DBCol::ChunkApplyStats, &block_shard_id);
-            self.gc_receipt_proofs(&block_hash, shard_id, &shard_layout);
+
+            if cfg!(feature = "protocol_feature_spice") {
+                for to_shard_id in shard_layout.shard_ids() {
+                    self.gc_col(
+                        DBCol::receipt_proofs(),
+                        &get_receipt_proof_key(&block_hash, shard_id, to_shard_id),
+                    );
+                }
+            }
 
             // The following code is mostly for outgoing State Parts.
             // However, if node crashes while State Syncing, it may never clear
@@ -1148,7 +1156,6 @@ impl<'a> ChainStoreUpdate<'a> {
             self.gc_outgoing_receipts(&block_hash, shard_id);
             self.gc_processed_receipt_ids(&block_hash, shard_id);
             self.gc_col(DBCol::IncomingReceipts, &block_shard_id);
-            self.gc_receipt_proofs(&block_hash, shard_id, &shard_layout);
 
             self.gc_col(DBCol::StateTransitionData, &block_shard_id);
             // TODO(spice): Add other relevant columns here
@@ -1332,40 +1339,14 @@ impl<'a> ChainStoreUpdate<'a> {
         self.merge(store_update);
     }
 
-    /// For spice, removes the receipt proofs `from_shard_id` produced in `block_hash`, and the
-    /// receipt bodies that saving them counted.
-    fn gc_receipt_proofs(
-        &mut self,
-        block_hash: &CryptoHash,
-        from_shard_id: ShardId,
-        shard_layout: &ShardLayout,
-    ) {
-        if !cfg!(feature = "protocol_feature_spice") {
-            return;
-        }
-        for to_shard_id in shard_layout.shard_ids() {
-            let Some(receipt_proof) = self.store().chain_store().get_receipt_proof(
-                block_hash,
-                to_shard_id,
-                from_shard_id,
-            ) else {
-                continue;
-            };
-            for receipt in &receipt_proof.0 {
-                self.gc_col(DBCol::Receipts, receipt.get_hash().as_bytes());
-            }
-            self.gc_col(
-                DBCol::receipt_proofs(),
-                &get_receipt_proof_key(block_hash, from_shard_id, to_shard_id),
-            );
-        }
-    }
-
     fn gc_processed_receipt_ids(&mut self, block_hash: &CryptoHash, shard_id: ShardId) {
         let Ok(metadata) = self.get_processed_receipt_ids(block_hash, shard_id) else { return };
         for entry in metadata.as_ref() {
             match entry.source() {
-                ReceiptSource::Local | ReceiptSource::Delayed | ReceiptSource::Instant => {
+                ReceiptSource::Local
+                | ReceiptSource::Delayed
+                | ReceiptSource::Instant
+                | ReceiptSource::Incoming => {
                     self.gc_col(DBCol::Receipts, entry.receipt_id().as_bytes());
                 }
                 ReceiptSource::ReceiptToTxGc => {

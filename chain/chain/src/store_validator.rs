@@ -311,12 +311,6 @@ impl StoreValidator {
                         col,
                     );
                 }
-                #[cfg(feature = "protocol_feature_spice")]
-                DBCol::ReceiptProofs => {
-                    let receipt_proof =
-                        near_primitives::sharding::ReceiptProof::try_from_slice(value_ref)?;
-                    self.check(&validate::receipt_proof_receipts_exist, &(), &receipt_proof, col);
-                }
                 DBCol::Transactions => {
                     let (_value, rc) = refcount::decode_value_with_rc(value_ref);
                     let tx_hash = CryptoHash::try_from(key_ref)?;
@@ -362,15 +356,12 @@ impl StoreValidator {
         }
 
         // Main loop.
-        // Custom sort: PartialChunks, ProcessedReceiptIds and, under spice,
-        // ReceiptProofs must be validated before Receipts so that receipt
-        // refcounts are fully populated before we check them against the
-        // Receipts column.
+        // Custom sort: PartialChunks and ProcessedReceiptIds must be
+        // validated before Receipts so that receipt refcounts are fully
+        // populated before we check them against the Receipts column.
         let mut cols: Vec<DBCol> = DBCol::iter().collect();
         cols.sort_by_key(|col| match col {
             DBCol::PartialChunks | DBCol::ProcessedReceiptIds => 0,
-            #[cfg(feature = "protocol_feature_spice")]
-            DBCol::ReceiptProofs => 0,
             other => 1 + other.into_usize(),
         });
         for col in cols {

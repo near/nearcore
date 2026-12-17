@@ -33,9 +33,7 @@ use near_network::types::PeerManagerAdapter;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sandbox::state_patch::SandboxStatePatch;
 use near_primitives::shard_layout::ShardLayout;
-use near_primitives::sharding::{
-    ReceiptProof, ShardChunk, ShardChunkHeader, ShardProof, StateSyncInfo,
-};
+use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardChunkHeader, StateSyncInfo};
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::{CodeHash, ContractUpdates};
@@ -965,12 +963,7 @@ impl PerShardChunkExecutor {
         let store = self.chain_store.store();
         let mut store_update = store.store_update();
         for proof in receipt_proofs {
-            // A replay produces the same proofs again, and the network may have delivered them
-            // first. All proof writes run on this actor, so the check cannot race another write.
-            let ShardProof { from_shard_id, to_shard_id, .. } = proof.1;
-            if !self.chain_store.receipt_proof_exists(block_hash, to_shard_id, from_shard_id) {
-                save_receipt_proof(&mut store_update, &block_hash, &proof)
-            }
+            save_receipt_proof(&mut store_update, &block_hash, &proof)
         }
         store_update.commit();
     }

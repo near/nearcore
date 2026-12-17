@@ -3036,20 +3036,31 @@ impl Runtime {
                     }
                 }
 
-                if matches!(
-                    self.process_receipt_and_instant_receipts(
-                        receipt,
-                        &mut processing_state,
-                        receipt_sink,
-                        validator_proposals,
-                    )?,
-                    ProcessingResult::Deferred
-                ) {
-                    processing_state.delayed_receipts.push(
-                        &mut processing_state.state_update,
-                        receipt,
-                        &processing_state.apply_state,
-                    )?;
+                match self.process_receipt_and_instant_receipts(
+                    receipt,
+                    &mut processing_state,
+                    receipt_sink,
+                    validator_proposals,
+                )? {
+                    ProcessingResult::Processed(()) => {
+                        // Spice chunks carry no receipts, so no partial chunk stores the body.
+                        // A receipt delayed here is recorded as `Delayed` once processed.
+                        if ProtocolFeature::Spice
+                            .enabled(processing_state.apply_state.current_protocol_version)
+                        {
+                            processing_state.processed_receipts.push(ProcessedReceipt {
+                                receipt: receipt.clone(),
+                                source: ReceiptSource::Incoming,
+                            });
+                        }
+                    }
+                    ProcessingResult::Deferred => {
+                        processing_state.delayed_receipts.push(
+                            &mut processing_state.state_update,
+                            receipt,
+                            &processing_state.apply_state,
+                        )?;
+                    }
                 }
             }
         }

@@ -343,8 +343,7 @@ pub enum DBCol {
     /// Mapping from Block Hash + Target Shard Id + Source Shard Id to Receipt Proof.
     /// The receipts result from applying the chunk on the source shard of the corresponding block.
     /// The key includes the target shard first to enable prefix queries for retrieving all incoming
-    /// receipts to the given shard. Saving a proof also saves its receipt bodies in
-    /// [`DBCol::Receipts`], and garbage collection of the proof removes them.
+    /// receipts to the given shard.
     /// - *Rows*: (BlockHash || ShardId || ShardId)
     /// - *Content type*: `near_primitives::sharding::ReceiptProof`
     #[cfg(feature = "protocol_feature_spice")]

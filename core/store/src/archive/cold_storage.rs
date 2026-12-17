@@ -8,9 +8,8 @@ use near_primitives::block::{Block, BlockHeader, Tip};
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::ProcessedReceiptMetadata;
 use near_primitives::shard_layout::{ShardLayout, ShardUId};
-use near_primitives::sharding::{ReceiptProof, ShardChunk};
+use near_primitives::sharding::ShardChunk;
 use near_primitives::types::{BlockHeight, ShardId};
-use near_primitives::utils::get_receipt_proof_key;
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -593,22 +592,6 @@ fn get_keys_from_store(
                                 .iter()
                                 .map(|m| m.receipt_id().as_bytes().to_vec()),
                         );
-                        // Spice chunks carry no receipts: the bodies came with the receipt proofs
-                        // this shard produced, which are keyed by this block.
-                        if cfg!(feature = "protocol_feature_spice") {
-                            for to_shard_id in shard_layout.shard_ids() {
-                                let proof_key =
-                                    get_receipt_proof_key(block.hash(), shard_id, to_shard_id);
-                                let Some(proof) = store
-                                    .get_ser::<ReceiptProof>(DBCol::receipt_proofs(), &proof_key)
-                                else {
-                                    continue;
-                                };
-                                receipt_ids.extend(
-                                    proof.0.iter().map(|r| r.get_hash().as_bytes().to_vec()),
-                                );
-                            }
-                        }
                     }
                     receipt_ids
                 }
