@@ -13,9 +13,10 @@ use near_primitives::serialize::to_base64;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{AccountId, Balance, Gas};
 use near_primitives::views::{
-    ActionView, FinalExecutionOutcomeView, FinalExecutionOutcomeViewEnum,
+    ActionView, ExecutionStatusView, FinalExecutionOutcomeView, FinalExecutionOutcomeViewEnum,
     FinalExecutionOutcomeWithReceiptView, FinalExecutionStatus, ReceiptEnumView, TxExecutionStatus,
 };
+use serde_json::json;
 use std::collections::HashSet;
 
 #[test]
@@ -27,8 +28,7 @@ fn test_rpc_tx_status_by_signed_transaction_after_inclusion() {
     let receiver = create_account_id("receiver");
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
-        .add_user_account(&sender, Balance::from_near(10))
-        .add_user_account(&receiver, Balance::from_near(10))
+        .add_user_accounts([&sender, &receiver], Balance::from_near(10))
         .build();
 
     // Apply: send a transfer and wait until it is executed.
@@ -52,6 +52,26 @@ fn test_rpc_tx_status_by_signed_transaction_after_inclusion() {
     let outcome = response.final_execution_outcome.unwrap().into_outcome();
     assert_eq!(outcome.transaction.id(), tx.get_hash());
     assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_));
+
+    // Check: asking without waiting for a signed transaction that was never sent returns an error
+    // that it does not exist.
+    let unsent = env.rpc_node().tx_send_money(&sender, &receiver, Balance::from_near(1));
+    let err = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| {
+                client.tx(RpcTransactionStatusRequest {
+                    transaction_info: TransactionInfo::from_signed_tx(unsent.clone()),
+                    wait_until: TxExecutionStatus::None,
+                })
+            },
+            Duration::seconds(10),
+        )
+        .unwrap_err();
+    assert_eq!(
+        *err.data.unwrap(),
+        json!(format!("Transaction {} doesn't exist", unsent.get_hash()))
+    );
 }
 
 #[test]
@@ -63,8 +83,7 @@ fn test_rpc_send_included_transaction_again_returns_its_outcome() {
     let receiver = create_account_id("receiver");
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
-        .add_user_account(&sender, Balance::from_near(10))
-        .add_user_account(&receiver, Balance::from_near(10))
+        .add_user_accounts([&sender, &receiver], Balance::from_near(10))
         .build();
     let receiver_balance = env.rpc_node().query_balance(&receiver);
 
@@ -94,8 +113,7 @@ fn test_rpc_tx_status_lists_receipts_of_outcomes() {
     let receiver = create_account_id("receiver");
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
-        .add_user_account(&sender, Balance::from_near(100))
-        .add_user_account(&receiver, Balance::from_near(10))
+        .add_user_accounts([&sender, &receiver], Balance::from_near(100))
         .build();
 
     // Apply and check: for a transfer, a contract deploy and a function call, the status lists a
@@ -123,6 +141,30 @@ fn test_rpc_tx_status_lists_receipts_of_outcomes() {
     broadcast_tx_commit(&mut env, &call);
     let outcome = tx_status(&mut env, call.get_hash(), &sender);
     assert_receipts_match_outcomes(&outcome);
+
+    // Check: `EXPERIMENTAL_tx_status`, the deprecated name of `tx_status` that nodes still serve,
+    // lists the same receipts.
+    let request = RpcTransactionStatusRequest {
+        transaction_info: TransactionInfo::TransactionId {
+            tx_hash: call.get_hash(),
+            sender_account_id: sender.clone(),
+        },
+        wait_until: TxExecutionStatus::ExecutedOptimistic,
+    };
+    #[allow(deprecated)]
+    let response = env
+        .rpc_runner()
+        .run_with_jsonrpc_client(
+            |client| client.EXPERIMENTAL_tx_status(request),
+            Duration::seconds(10),
+        )
+        .unwrap();
+    let Some(FinalExecutionOutcomeViewEnum::FinalExecutionOutcomeWithReceipt(experimental)) =
+        response.final_execution_outcome
+    else {
+        panic!("EXPERIMENTAL_tx_status returned no outcome with receipts");
+    };
+    assert_eq!(experimental.receipts, outcome.receipts);
 }
 
 #[test]
@@ -182,10 +224,7 @@ fn test_rpc_tx_status_includes_cross_contract_receipt() {
         .iter()
         .find(|receipt_outcome| receipt_outcome.id == receipt.receipt_id)
         .expect("no outcome for the ext_sha256 receipt");
-    assert_matches!(
-        receipt_outcome.outcome.status,
-        near_primitives::views::ExecutionStatusView::SuccessValue(_)
-    );
+    assert_matches!(receipt_outcome.outcome.status, ExecutionStatusView::SuccessValue(_));
 }
 
 #[test]
@@ -203,8 +242,7 @@ fn test_rpc_node_without_the_shard_forwards_transaction() {
         .num_shards(2)
         .enable_rpc()
         .add_non_validator_client(&observer)
-        .add_user_account(&sender, Balance::from_near(10))
-        .add_user_account(&receiver, Balance::from_near(10))
+        .add_user_accounts([&sender, &receiver], Balance::from_near(10))
         .config_modifier(move |config, index| {
             if index == observer_index {
                 config.tracked_shards_config = TrackedShardsConfig::NoShards;
@@ -212,18 +250,7 @@ fn test_rpc_node_without_the_shard_forwards_transaction() {
         })
         .build();
     assert_eq!(env.node_datas[observer_index].account_id, observer);
-    let observer_node = env.node(observer_index);
-    let head = observer_node.head();
-    let shard_layout =
-        observer_node.client().epoch_manager.get_shard_layout(&head.epoch_id).unwrap();
-    let sender_shard_id = shard_layout.account_id_to_shard_id(&sender);
-    assert!(
-        !observer_node
-            .client()
-            .shard_tracker
-            .cares_about_shard_this_or_next_epoch(&head.last_block_hash, sender_shard_id),
-        "the observer tracks the sender's shard"
-    );
+    assert!(env.node(observer_index).tracked_shards().is_empty(), "the observer tracks a shard");
     let sender_balance = env.rpc_node().query_balance(&sender);
     let receiver_balance = env.rpc_node().query_balance(&receiver);
 
