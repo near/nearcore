@@ -329,11 +329,7 @@ fn block_with_raised_height(block: &Block, height: BlockHeight) -> Arc<Block> {
 //   - Advertise a height many epochs ahead, from a peer id nobody vouches for
 //   - Keep the honest chain below the stale threshold, so the claim is the only
 //     thing that could trigger a reset
-//
-// Requires test_features because STALE_SYNC_HASH_THRESHOLD is lowered from 100 to
-// 5 under that feature, making the threshold reachable with epoch_length=10.
 #[test]
-#[cfg(feature = "test_features")]
 fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
     use near_client::SyncStatus;
     use near_client::sync::state::sync_hash_stale_above_height;
@@ -342,6 +338,7 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
     init_test_logger();
 
     let epoch_length = 10;
+    let stale_sync_hash_threshold = 5;
     let accounts = make_accounts(100);
     let mut env = TestLoopBuilder::new()
         .validators(4, 0)
@@ -360,6 +357,7 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
         .config_modifier(|config| {
             config.tracked_shards_config = TrackedShardsConfig::AllShards;
             config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
+            config.state_sync.stale_sync_hash_threshold = stale_sync_hash_threshold;
         })
         .build();
     let victim_idx = env.add_node("victim", node_state);
@@ -397,7 +395,8 @@ fn test_state_syncing_node_ignores_unverified_far_ahead_height() {
     // The honest chain must stay below the threshold, or it would be the one asking
     // for the reset and the assertion below would prove nothing.
     let validator_height = env.node(0).head().height;
-    let stale_threshold = sync_hash_stale_above_height(sync_hash_height, epoch_length);
+    let stale_threshold =
+        sync_hash_stale_above_height(sync_hash_height, epoch_length, stale_sync_hash_threshold);
     assert!(
         validator_height <= stale_threshold,
         "honest height {validator_height} must stay at or below {stale_threshold}",
@@ -478,8 +477,6 @@ fn test_bootstrapping_node_syncs_despite_far_ahead_claim() {
 //   - Two unresponsive peers advertise a height many epochs ahead
 //   - Add a fresh node with the default epoch sync timeout
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_bootstrapping_node_syncs_despite_two_unresponsive_far_ahead_peers() {
     init_test_logger();
 
@@ -532,4 +529,6 @@ fn slow_test_bootstrapping_node_syncs_despite_two_unresponsive_far_ahead_peers()
         sync_deadline,
     );
     assert!(!env.test_loop.is_denylisted("syncer"), "syncer must not be wiped");
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
 }

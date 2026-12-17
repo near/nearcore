@@ -1288,6 +1288,36 @@ fn test_epoch_info_aggregator_overwrites_latest_version_and_proposal() {
 }
 
 #[test]
+fn test_epoch_info_aggregator_keeps_last_proposal_in_block() {
+    // Setup: one validator, and a block whose proposals hold two stakes for one account.
+    // SPICE blocks carry this at an epoch boundary.
+    let stake_amount = Balance::from_yoctonear(1_000_000);
+    let validators = vec![("test0".parse().unwrap(), stake_amount)];
+    let mut em = setup_default_epoch_manager(validators, 100, 1, 1, 90, 60);
+    let account: AccountId = "test0".parse().unwrap();
+    let older_stake = Balance::from_yoctonear(1_000);
+    let newer_stake = Balance::from_yoctonear(2_000);
+
+    let h = hash_range(2);
+    record_block(&mut em, CryptoHash::default(), h[0], 0, vec![]);
+    record_block(
+        &mut em,
+        h[0],
+        h[1],
+        1,
+        vec![stake(account.clone(), older_stake), stake(account.clone(), newer_stake)],
+    );
+
+    // Check: the last proposal in the block wins.
+    let aggregator = em.get_aggregated_epoch_stats(&h[1]).unwrap();
+    assert_eq!(
+        aggregator.all_proposals().get(&account).map(|p| p.stake()),
+        Some(newer_stake),
+        "wrong proposal kept"
+    );
+}
+
+#[test]
 fn test_epoch_info_aggregator_after_restart() {
     let stake_amount = Balance::from_yoctonear(1_000_000);
     let validators =
@@ -1638,9 +1668,8 @@ fn test_chunk_producer_kickout() {
 
 /// Test when all blocks are produced and all chunks are skipped, chunk
 /// validator is not kicked out.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_chunk_validator_kickout_using_production_stats() {
     let stake_amount = Balance::from_yoctonear(1_000_000);
     let num_validators = 3;
@@ -1728,9 +1757,8 @@ fn test_chunk_validator_kickout_using_production_stats() {
 
 /// Similar to test_chunk_validator_kickout_using_production_stats, however all chunks are produced but
 /// but some validators miss chunks and got kicked out.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_chunk_validator_kickout_using_endorsement_stats() {
     let stake_amount = Balance::from_yoctonear(1_000_000);
     let validators: Vec<(AccountId, Balance)> = (0..3)
@@ -1840,9 +1868,8 @@ fn test_chunk_validator_kickout_using_endorsement_stats() {
     );
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_chunk_endorsement_stats_by_shard() {
     let num_validators = 3;
     let num_blocks = 5;

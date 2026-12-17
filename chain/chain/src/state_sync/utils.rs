@@ -1,11 +1,13 @@
+use crate::chain::VerifyBlockHashAndSignatureResult;
 use crate::spice::core::{CertificationWindow, certification_window};
 use crate::types::BlockHeader;
-use crate::{Chain, ChainStoreAccess};
+use crate::{Chain, ChainStoreAccess, ChainStoreUpdate, byzantine_assert};
 use borsh::BorshDeserialize;
 use near_chain_primitives::error::Error;
 use near_primitives::block::{Block, Tip};
 use near_primitives::hash::CryptoHash;
 use near_primitives::types::{BlockHeight, EpochHeight, EpochId};
+use near_primitives::utils::MaybeValidated;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::{DBCol, Store, StoreUpdate};
@@ -431,7 +433,7 @@ impl Chain {
         };
 
         let genesis_hash = self.genesis().hash();
-        tracing::debug!(
+        tracing::trace!(
             target: "sync",
             ?header_head,
             ?sync_hash,
@@ -439,6 +441,75 @@ impl Chain {
             "find_sync_hash");
         assert_ne!(&sync_hash, genesis_hash);
         Ok(Some(sync_hash))
+    }
+
+    /// Processes a block received while the node is in state sync: checks whether it is one of
+    /// the needed blocks (the sync block, its prev block, or an extra block before prev),
+    /// validates it, and stores it.
+    ///
+    /// Returns `Err(Error::InvalidSignature)` if the block body hash or signature is invalid.
+    pub fn receive_state_sync_block(
+        &mut self,
+        sync_hash: &CryptoHash,
+        block: Arc<Block>,
+    ) -> Result<(), Error> {
+        let Ok(header) = self.get_block_header(sync_hash) else {
+            return Ok(());
+        };
+
+        let block: MaybeValidated<Arc<Block>> = block.into();
+        let block_hash = *block.hash();
+        let prev_hash = *header.prev_hash();
+
+        let is_sync_block = block_hash == *sync_hash;
+        let is_prev_block = block_hash == prev_hash;
+        if !is_sync_block && !is_prev_block {
+            let extra_block_hashes = self.get_extra_sync_block_hashes(&prev_hash);
+            tracing::trace!(target: "sync", ?extra_block_hashes, "receive_state_sync_block: extra block hashes for state sync");
+            if !extra_block_hashes.contains(&block_hash) {
+                return Ok(());
+            }
+        }
+
+        match self.verify_block_hash_and_signature(&block)? {
+            VerifyBlockHashAndSignatureResult::Correct => {}
+            VerifyBlockHashAndSignatureResult::Incorrect => {
+                byzantine_assert!(false);
+                tracing::debug!(target: "client", ?block_hash, "block body hash or signature does not match the header during state sync");
+                return Err(Error::InvalidSignature);
+            }
+            VerifyBlockHashAndSignatureResult::CannotVerifyBecauseBlockIsOrphan => {
+                tracing::trace!(target: "client", ?block_hash, "cannot verify block during state sync, the parent block is missing");
+                return Ok(());
+            }
+        }
+        if let Err(err) = self.validate_block(&block) {
+            if err.is_bad_data() {
+                byzantine_assert!(false);
+            }
+            return Err(err);
+        }
+
+        tracing::trace!(target: "sync", ?block_hash, is_sync_block, "state sync - save block");
+        if is_sync_block {
+            self.save_state_sync_block(block);
+            return Ok(());
+        }
+
+        if self.chain_store.block_exists(&block_hash) {
+            return Ok(());
+        }
+        let mut chain_store_update = ChainStoreUpdate::new(&mut self.chain_store);
+        // Save the block and, for extra blocks before `prev_hash`, increment its refcount in the
+        // same store update. `prev_hash` gets referenced later when the sync block is processed,
+        // whereas extra blocks are only kept alive for incoming receipt collection and state
+        // finalization.
+        if !is_prev_block {
+            chain_store_update.inc_block_refcount(&block_hash);
+        }
+        chain_store_update.save_block(block.into_inner());
+        chain_store_update.commit();
+        Ok(())
     }
 
     /// Returns the hashes of all extra blocks which must be downloaded for state sync.
@@ -463,7 +534,7 @@ impl Chain {
         }
 
         let Some(min_height_included) = sync_prev_block.chunks().min_height_included() else {
-            tracing::warn!(target: "sync", ?sync_prev_hash, "cannot find the min block height to sync from");
+            tracing::debug!(target: "sync", ?sync_prev_hash, "cannot find the min block height to sync from");
             return vec![];
         };
 
@@ -500,7 +571,7 @@ impl Chain {
                 known
             }
             Err(err) => {
-                tracing::warn!(target: "sync", ?err, "cannot walk the spice certification window");
+                tracing::debug!(target: "sync", ?err, "cannot walk the spice certification window");
                 vec![]
             }
         }

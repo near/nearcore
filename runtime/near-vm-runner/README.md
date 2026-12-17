@@ -86,3 +86,30 @@ The result would look like this:
     123.15ms run_wasmer
   123.17ms run_vm
 ```
+
+## Upgrading the WASM runtime
+
+Any version upgrade of the underlying WASM runtime (Wasmtime) requires a
+protocol version upgrade. Thus, to facilitate the on-chain upgrade, we must be
+able to maintain at least two different versions in the same binary.
+
+This is achieved by first renaming each wasmtime version in the `Cargo.toml`.
+
+```toml
+wasmtime-45 = { workspace = true, features = [ "..." ], optional = true }
+wasmtime-48 = { workspace = true, features = [ "..." ], optional = true }
+```
+
+Further, we use the following file layout to avoid copy-pasting large chunks of code.
+
+```text
+├── ...
+├── wasmtime_45_runner.rs
+├── wasmtime_48_runner.rs
+└── wasmtime_runner
+    ├── implementation.rs
+    ├── ...
+```
+
+`wasmtime_45_runner.rs` and `wasmtime_48_runner.rs` both import `wasmtime_runner/implementation.rs`, where the actual runner code lives.
+The two parents import `wasmtime` differently (`pub(super) use wasmtime_45 as wasmtime;` and `pub(super) use wasmtime_48 as wasmtime;`). The two copies of `implementation.rs` thus use different dependencies when they reference `wasmtime`.

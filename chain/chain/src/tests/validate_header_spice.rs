@@ -12,8 +12,7 @@ use near_primitives::test_utils::{
 use near_primitives::version::PROTOCOL_VERSION;
 use std::sync::Arc;
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn validate_header_rejects_a_spice_header_in_a_pre_spice_epoch() {
     init_test_logger();
     let clock = Clock::real();

@@ -1,13 +1,11 @@
 use crate::env::test_env::TestEnv;
 use crate::env::test_env_builder::TestEnvBuilder;
-use assert_matches::assert_matches;
 use near_async::messaging::{IntoSender, noop};
 use near_chain::test_utils::is_optimistic_block_in_processing;
 use near_chain::validate::validate_chunk_with_chunk_extra;
 use near_chain::{Provenance, test_utils};
 use near_chain_configs::Genesis;
-use near_crypto::vrf::Value;
-use near_crypto::{KeyType, PublicKey, Signature};
+use near_crypto::{KeyType, PublicKey};
 use near_network::types::{NetworkRequests, PeerManagerMessageRequest};
 use near_primitives::bandwidth_scheduler::BandwidthRequests;
 use near_primitives::block::Block;
@@ -64,10 +62,11 @@ fn test_not_process_height_twice() {
 /// Runs for the case when we are processing optimistic block, so the full
 /// block can't be put in processing.
 #[cfg(feature = "test_features")]
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_not_process_same_block_twice() {
+    use assert_matches::assert_matches;
+
     let mut env = TestEnv::default_builder().build();
 
     // Produce block 1
@@ -178,50 +177,6 @@ fn test_bad_shard_id() {
     }
 }
 
-/// Test that if a block's content (vrf_value) is corrupted, the invalid block will not affect the node's block processing
-#[test]
-fn test_bad_block_content_vrf() {
-    let accounts = TestEnvBuilder::make_accounts(1);
-    let genesis = Genesis::test_sharded_new_version(accounts, 1, 4);
-    let mut env = TestEnv::builder_from_genesis(&genesis).build();
-
-    let prev_block = env.clients[0].produce_block(1).unwrap().unwrap();
-    env.process_block(0, prev_block, Provenance::PRODUCED);
-    let block = env.clients[0].produce_block(2).unwrap().unwrap();
-    let mut bad_block = block.clone();
-    Arc::make_mut(&mut bad_block).set_vrf_value(Value([0u8; 32]));
-
-    let err = env.clients[0]
-        .receive_block_impl(bad_block, PeerId::new(PublicKey::empty(KeyType::ED25519)), false)
-        .unwrap_err();
-    assert_matches!(err, near_chain::Error::InvalidSignature);
-
-    let _ =
-        env.clients[0].process_block_test(MaybeValidated::from(block), Provenance::NONE).unwrap();
-}
-
-/// Test that if a block's signature is corrupted, the invalid block will not affect the node's block processing
-#[test]
-fn test_bad_block_signature() {
-    let accounts = TestEnvBuilder::make_accounts(1);
-    let genesis = Genesis::test_sharded_new_version(accounts, 1, 4);
-    let mut env = TestEnv::builder_from_genesis(&genesis).build();
-
-    let prev_block = env.clients[0].produce_block(1).unwrap().unwrap();
-    env.process_block(0, prev_block, Provenance::PRODUCED);
-    let block = env.clients[0].produce_block(2).unwrap().unwrap();
-    let mut bad_block = block.clone();
-    Arc::make_mut(&mut bad_block).mut_header().set_signature(Signature::default());
-
-    let err = env.clients[0]
-        .receive_block_impl(bad_block, PeerId::new(PublicKey::empty(KeyType::ED25519)), false)
-        .unwrap_err();
-    assert_matches!(err, near_chain::Error::InvalidSignature);
-
-    let _ =
-        env.clients[0].process_block_test(MaybeValidated::from(block), Provenance::NONE).unwrap();
-}
-
 enum BadCongestionInfoMode {
     CorruptReceiptBytes,
     CorruptDelayedReceiptsBytes,
@@ -262,12 +217,6 @@ impl BadCongestionInfoMode {
 }
 
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(mode: BadCongestionInfoMode) {
-    // Congestion info isn't part of chunks with spice so it doesn't make sense to test when
-    // congestion info is bad in chunks.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        return;
-    }
-
     let accounts = TestEnvBuilder::make_accounts(1);
     let genesis = Genesis::test_sharded_new_version(accounts, 1, 4);
     let mut env = TestEnv::builder_from_genesis(&genesis).build();
@@ -328,6 +277,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(mode: BadConges
     }
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_receipt_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -335,6 +287,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_receipt_bytes() {
     );
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_delayed_receipts_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -342,6 +297,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_delayed_rece
     );
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_buffered_receipts_bytes() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -349,6 +307,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_buffered_rec
     );
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_allowed_shard() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(
@@ -356,6 +317,9 @@ fn test_validate_chunk_with_chunk_extra_bad_congestion_info_corrupt_allowed_shar
     );
 }
 
+#[ignore_spice(
+    "TODO(spice-test): spice keeps congestion info in the certified execution result. A spice version should tamper it in one node's execution result and check that the result is not certified."
+)]
 #[test]
 fn test_validate_chunk_with_chunk_extra_bad_congestion_info_none() {
     test_validate_chunk_with_chunk_extra_bad_congestion_info_impl(BadCongestionInfoMode::None);

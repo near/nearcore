@@ -435,8 +435,7 @@ pub(super) mod tests {
 
     const TEST_VALIDATORS: [&str; 2] = ["test-validator-1", "test-validator-2"];
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_output_is_correct() {
         let test_chain = setup();
         let witness = test_chain.valid_witness();
@@ -467,8 +466,7 @@ pub(super) mod tests {
         assert_eq!(new_chunk_data_transactions, transactions);
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_fails_with_unrelated_shard_id() {
         let test_chain = setup();
         let valid_witness = test_chain.valid_witness();
@@ -484,8 +482,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_fails_with_incorrect_number_of_source_receipt_proofs() {
         let test_chain = setup();
         let valid_witness = test_chain.valid_witness();
@@ -501,8 +498,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_fails_with_missing_source_receipt_proofs() {
         let test_chain = setup();
         let valid_witness = test_chain.valid_witness();
@@ -521,8 +517,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_fails_with_source_receipt_proofs_from_incorrect_shard_id() {
         let test_chain = setup();
         let valid_witness = test_chain.valid_witness();
@@ -545,8 +540,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_fails_with_source_receipt_proofs_to_incorrect_shard_id() {
         let test_chain = setup();
         let valid_witness = test_chain.valid_witness();
@@ -569,8 +563,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_fails_with_source_receipt_proofs_not_matching_merkle_root() {
         let test_chain = setup();
         let valid_witness = test_chain.valid_witness();
@@ -604,8 +597,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_fails_with_invalid_applied_receipts_hash() {
         let test_chain = setup();
         let valid_witness = test_chain.valid_witness();
@@ -621,8 +613,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_fails_with_incorrect_transactions() {
         let test_chain = setup();
         let valid_witness = test_chain.valid_witness();
@@ -642,8 +633,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_fails_with_genesis_block() {
         let test_chain = setup();
         let genesis = test_chain.chain.genesis_block();
@@ -673,8 +663,7 @@ pub(super) mod tests {
         assert_invalid_witness(result, "witness is for genesis");
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_fails_with_non_empty_source_receipt_proof_after_genesis() {
         let mut test_chain = setup_without_blocks();
         let genesis = test_chain.chain.genesis_block();
@@ -714,8 +703,7 @@ pub(super) mod tests {
         assert_invalid_witness(result, "genesis source_receipt_proofs should be empty");
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_fails_with_missing_chunk_and_non_empty_txs() {
         let test_chain = setup();
         let valid_witness = test_chain.valid_witness_for_block_with_missing_chunks();
@@ -731,8 +719,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_validation_succeeds_with_valid_witness() {
         let test_chain = setup();
         let witness = test_chain.valid_witness();
@@ -743,8 +730,7 @@ pub(super) mod tests {
         assert_eq!(witness_execution_result, execution_result);
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_validation_succeeds_with_valid_witness_and_missing_chunk() {
         let test_chain = setup();
         let witness = test_chain.valid_witness_for_block_with_missing_chunks();
@@ -754,8 +740,7 @@ pub(super) mod tests {
         assert_eq!(witness_execution_result, execution_result);
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_succeeds_with_proof_of_invalid_chunk() {
         let mut test_chain = setup();
         let bad_tx_root = CryptoHash::hash_bytes(b"wrong tx root");
@@ -767,8 +752,7 @@ pub(super) mod tests {
         assert!(transactions.is_empty());
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_rejects_proof_of_invalid_chunk_for_missing_chunk() {
         let test_chain = setup();
         let valid_witness = test_chain.valid_witness_for_block_with_missing_chunks();
@@ -781,8 +765,7 @@ pub(super) mod tests {
         assert_invalid_witness(test_chain.run_pre_validation(&invalid_witness), "non-new chunk");
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_rejects_proof_of_invalid_chunk_with_non_empty_transactions() {
         let test_chain = setup();
         let valid_witness = test_chain.valid_witness();
@@ -799,8 +782,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_rejects_proof_of_invalid_chunk_with_wrong_encoded_merkle_root() {
         let test_chain = setup();
 
@@ -819,8 +801,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_rejects_fraudulent_proof_of_invalid_chunk() {
         let mut test_chain = setup();
 
@@ -837,8 +818,7 @@ pub(super) mod tests {
         assert_invalid_witness(test_chain.run_pre_validation(&witness), "fraudulent");
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_rejects_proof_of_invalid_chunk_with_missing_parts() {
         let test_chain = setup();
         let valid_witness = test_chain.valid_witness();
@@ -854,8 +834,7 @@ pub(super) mod tests {
         assert_invalid_witness(test_chain.run_pre_validation(&invalid_witness), "missing parts");
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_validation_accepts_proof_of_invalid_chunk_on_decode_failure() {
         let mut test_chain = setup();
 

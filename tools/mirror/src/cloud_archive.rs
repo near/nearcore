@@ -232,7 +232,7 @@ impl SourceStore {
                 Ok(()) => {
                     // A successful read of the bucket's block head ends a run of failures.
                     failures = 0;
-                    tracing::info!(
+                    tracing::debug!(
                         target: "mirror",
                         start_height = self.first_height,
                         "the bucket's block head is below the height the source store opens at; waiting"

@@ -19,6 +19,12 @@ jobs:
     - uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2.8.0
       with:
         persist-credentials: false
+    - name: Reject root-absolute links
+      run: |
+        if grep -rnE '\]\(/[^/]|(src|href)="/[^/]' docs --include='*.md'; then
+          echo "Use a relative link: the book is served under /nearcore/, so a leading / leaves it."
+          exit 1
+        fi
     - name: Install mdbook
       run: |
         curl -L https://github.com/rust-lang/mdBook/releases/download/v$MDBOOK_VERSION/mdbook-v$MDBOOK_VERSION-x86_64-unknown-linux-gnu.tar.gz | tar xz -C ~/.cargo/bin

@@ -646,7 +646,7 @@ impl NetworkState {
             let succeeded = result.is_ok();
 
             if let Err(ref err) = result {
-                tracing::info!(target:"network", %err, %peer_info, "failed to connect");
+                tracing::debug!(target:"network", %err, %peer_info, "failed to connect");
             }
 
             // The peer may not be in the peer store; we try to record the connection attempt but
@@ -756,7 +756,7 @@ impl NetworkState {
         // Check if the message is for myself and don't try to send it in that case.
         if let PeerIdOrHash::PeerId(target) = msg.target() {
             if target == &my_peer_id {
-                tracing::debug!(target: "network", account_id = ?self.config.validator.account_id(), ?my_peer_id, ?msg, "drop signed message to myself");
+                tracing::trace!(target: "network", account_id = ?self.config.validator.account_id(), ?my_peer_id, msg = ?near_fmt::AbbrDebug(&msg), "drop signed message to myself");
                 metrics::CONNECTED_TO_MYSELF.inc();
                 return false;
             }
@@ -784,7 +784,7 @@ impl NetworkState {
                 Ok(peer_id) => {
                     // Remember if we expect a response for this message.
                     if *msg.author() == my_peer_id && msg.expect_response() {
-                        tracing::trace!(target: "network", ?msg, "initiate route back");
+                        tracing::trace!(target: "network", msg = ?near_fmt::AbbrDebug(&msg), "initiate route back");
                         let expected_response = self.expected_response_for_own_request(&msg);
                         self.tier2_route_back.lock().insert(
                             clock,
@@ -807,7 +807,7 @@ impl NetworkState {
                           to = ?msg.target(),
                           reason = ?find_route_error,
                           known_peers = ?self.graph.routing_table.reachable_peers(),
-                          msg = ?msg.body(),
+                          msg = ?near_fmt::AbbrDebug(msg.body()),
                         "dropping signed message"
                     );
                     return false;
@@ -907,7 +907,7 @@ impl NetworkState {
             tracing::debug!(target: "network",
                    account_id = ?self.config.validator.account_id(),
                    to = ?account_id,
-                   ?msg,
+                   msg = ?near_fmt::AbbrDebug(&msg),
                    err = "unknown account",
             );
             return false;
@@ -1134,7 +1134,7 @@ impl NetworkState {
                     None
                 }
                 body => {
-                    tracing::error!(target: "network", ?body, "peer received unexpected message type");
+                    tracing::debug!(target: "network", ?body, "peer received unexpected message type");
                     None
                 }
             },
@@ -1165,7 +1165,7 @@ impl NetworkState {
                 metrics::ROUTED_MESSAGE_DROPPED.with_label_values(&[msg.body_variant()]).inc();
                 // A peer supplies the body, and a `TxStatusResponse` carries a whole
                 // `FinalExecutionOutcomeView`, so log the sender and the variant, not the body.
-                tracing::debug!(
+                tracing::trace!(
                     target: "network",
                     from = ?from,
                     author = ?msg.author(),
@@ -1197,7 +1197,7 @@ impl NetworkState {
             } else {
                 #[cfg(test)]
                 self.config.event_sink.send(Event::RoutedMessageDropped);
-                tracing::debug!(target: "network", ?msg, from = ?from, "message dropped because ttl reached 0");
+                tracing::trace!(target: "network", msg = ?near_fmt::AbbrDebug(&msg), from = ?from, "message dropped because ttl reached 0");
                 metrics::ROUTED_MESSAGE_DROPPED.with_label_values(&[msg.body_variant()]).inc();
                 RoutedAction::Dropped
             }
@@ -1351,7 +1351,7 @@ impl NetworkState {
                 } else {
                     metrics::MessageDropped::OutgoingQueueLimitExceeded
                         .inc_msg_type("EpochSyncResponse");
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "network",
                         %peer_id,
                         "outgoing queue saturated; dropping epoch sync request",
@@ -1379,7 +1379,7 @@ impl NetworkState {
                 None
             }
             msg => {
-                tracing::error!(target: "network", ?msg, "peer received unexpected type");
+                tracing::debug!(target: "network", ?msg, "peer received unexpected type");
                 None
             }
         })

@@ -31,13 +31,9 @@ use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::epoch_ids_since_genesis;
 use crate::utils::execution::{assert_caught_up_shards_applied, assert_execution_kept_up};
 use crate::utils::transactions::{execute_money_transfers, make_accounts};
-use near_async::messaging::Handler;
-use near_async::time::Duration;
 use near_chain::ChainStoreAccess;
 use near_chain_configs::TrackedShardsConfig;
-use near_network::client::{StateRequestHeader, StateRequestResponse, StateRequester};
 use near_o11y::testonly::init_test_logger;
-use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::{ShardLayout, ShardUId};
 use near_primitives::types::{AccountId, Balance, BlockHeight, BlockHeightDelta, ShardId};
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
@@ -295,10 +291,9 @@ fn test_state_sync_simple_five_node() {
     assert_certification_kept_up(&env);
 }
 
+#[ignore_spice("intentional: the synced chunk extra comes from the certified execution result.")]
 #[test]
 #[should_panic(expected = "Invalid Gas Used")]
-// Not applicable to spice: the synced chunk extra comes from the certified execution result.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_state_sync_chunk_extra_divergence_stops_the_node() {
     init_test_logger();
     let accounts = make_accounts(10);
@@ -341,9 +336,10 @@ fn test_state_sync_empty_shard() {
 // Drop shard 0's chunk at offset 0 (first block of each epoch). The sync hash requires
 // all shards to have included >=2 new chunks, so missing shard 0's first chunk shifts the
 // sync hash later by one block.
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
+)]
 #[test]
-// Not applicable to spice: its sync block is the epoch's first block, whatever chunks are missing.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_state_sync_miss_chunks_first_block() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -373,9 +369,10 @@ fn test_state_sync_miss_chunks_first_block() {
 
 // Drop shards 0 and 1 chunks at offset 1 (second block of each epoch). Similar to
 // first_block but the miss is one block later.
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
+)]
 #[test]
-// Not applicable to spice: its sync block is the epoch's first block, whatever chunks are missing.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_state_sync_miss_chunks_second_block() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -403,9 +400,10 @@ fn test_state_sync_miss_chunks_second_block() {
 
 // Drop shards 0 and 2 chunks at offset 2 (third block of each epoch). The sync hash is
 // shifted one block later than usual.
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
+)]
 #[test]
-// Not applicable to spice: its sync block is the epoch's first block, whatever chunks are missing.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_state_sync_miss_chunks_third_block() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -433,9 +431,10 @@ fn test_state_sync_miss_chunks_third_block() {
 
 // Miss chunks at the sync hash block itself (4th block, shards 0, 1). The sync hash block
 // has missing chunks, testing that state sync handles this edge case correctly.
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
+)]
 #[test]
-// Not applicable to spice: its sync block is the epoch's first block, whatever chunks are missing.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_state_sync_miss_chunks_sync_block() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -464,9 +463,10 @@ fn test_state_sync_miss_chunks_sync_block() {
 
 // Miss shard 1 at offset 3 (sync hash block) and shard 3 at offset 1. Combines an early
 // miss with a miss at the sync hash — a composite of the first_block and sync_block patterns.
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
+)]
 #[test]
-// Not applicable to spice: its sync block is the epoch's first block, whatever chunks are missing.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_state_sync_miss_chunks_sync_prev_block() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -495,9 +495,10 @@ fn test_state_sync_miss_chunks_sync_prev_block() {
 // Complex miss pattern: all 4 shards have interleaved chunk misses in the blocks leading
 // up to the sync hash. Each shard reaches its "2 new chunks" threshold at a different block,
 // significantly delaying the sync hash relative to epoch start.
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
+)]
 #[test]
-// Not applicable to spice: its sync block is the epoch's first block, whatever chunks are missing.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_state_sync_miss_chunks_before_last_chunk_included() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -528,9 +529,10 @@ fn test_state_sync_miss_chunks_before_last_chunk_included() {
 // Combination of all chunk miss patterns across 4 shards simultaneously:
 // shard 0: miss near sync hash    shard 1: miss at AND past sync hash
 // shard 2: interleaved early      shard 3: miss only at sync hash block
+#[ignore_spice(
+    "intentional: its sync block is the epoch's first block, whatever chunks are missing."
+)]
 #[test]
-// Not applicable to spice: its sync block is the epoch's first block, whatever chunks are missing.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_state_sync_miss_chunks_multiple() {
     init_test_logger();
     let validators_spec = create_validators_spec(5, 0);
@@ -713,84 +715,6 @@ fn test_state_sync_fork_before_sync() {
     env.node_runner(0).run_for_number_of_blocks(40);
     assert_fork_happened(&env, skip_block_height);
     assert_shard_shuffling_happened(&env, &clients);
-    assert_execution_kept_up(&env);
-    assert_caught_up_shards_applied(&env);
-    assert_certification_kept_up(&env);
-}
-
-fn await_sync_hash(env: &mut TestLoopEnv) -> CryptoHash {
-    env.node_runner(0).run_until(
-        |node| {
-            let tip = node.head();
-            if tip.epoch_id == Default::default() {
-                return false;
-            }
-            node.client().chain.get_sync_hash(&tip.last_block_hash).unwrap().is_some()
-        },
-        Duration::seconds(20),
-    );
-    let client = env.node(0).client();
-    let tip = client.chain.head().unwrap();
-    client.chain.get_sync_hash(&tip.last_block_hash).unwrap().unwrap()
-}
-
-// cspell:ignore reqs
-fn spam_state_sync_header_reqs(env: &mut TestLoopEnv) {
-    let sync_hash = await_sync_hash(env);
-
-    let state_request_handle = env.node_datas[0].state_request_sender.actor_handle();
-    let state_request = env.test_loop.data.get_mut(&state_request_handle);
-
-    let shard_id = ShardId::new(0);
-    for _ in 0..20 {
-        let requester = StateRequester::Other;
-        let res = state_request.handle(StateRequestHeader { shard_id, sync_hash, requester });
-        assert!(!matches!(res, StateRequestResponse::Busy));
-    }
-
-    // The remaining admissions are reserved for validators.
-    let requester = StateRequester::Other;
-    let res = state_request.handle(StateRequestHeader { shard_id, sync_hash, requester });
-    assert!(matches!(res, StateRequestResponse::Busy));
-
-    for _ in 0..10 {
-        let requester = StateRequester::Validator;
-        let res = state_request.handle(StateRequestHeader { shard_id, sync_hash, requester });
-        assert!(!matches!(res, StateRequestResponse::Busy));
-    }
-
-    let requester = StateRequester::Validator;
-    let res = state_request.handle(StateRequestHeader { shard_id, sync_hash, requester });
-    assert!(matches!(res, StateRequestResponse::Busy));
-
-    env.test_loop.run_for(Duration::seconds(40));
-
-    let sync_hash = await_sync_hash(env);
-    let state_request_handle = env.node_datas[0].state_request_sender.actor_handle();
-    let state_request = env.test_loop.data.get_mut(&state_request_handle);
-
-    // After the rate limit window resets, requests shouldn't be throttled anymore.
-    let requester = StateRequester::Other;
-    let res = state_request.handle(StateRequestHeader { shard_id, sync_hash, requester });
-    assert!(!matches!(res, StateRequestResponse::Busy));
-}
-
-// Tests rate limiting of StateRequestHeader responses, with 10 of the 30 admissions reserved for
-// validators. Sends 20 requests from other requesters (none should be throttled), then one more
-// (should be throttled). Then sends 10 requests from validators (none should be throttled), then
-// one more (should be throttled). Waits for the rate limit to reset, then sends one more request
-// from another requester (shouldn't be throttled).
-#[test]
-fn test_state_request() {
-    init_test_logger();
-    let mut env = TestLoopBuilder::new()
-        .epoch_length(EPOCH_LENGTH)
-        .shard_layout(ShardLayout::multi_shard_custom(get_boundary_accounts(4), 1))
-        .validators(4, 0)
-        .shuffle_shard_assignment_for_chunk_producers(true)
-        .config_modifier(|config, _| config.state_requests_reserved_for_validators = Some(10))
-        .build();
-    spam_state_sync_header_reqs(&mut env);
     assert_execution_kept_up(&env);
     assert_caught_up_shards_applied(&env);
     assert_certification_kept_up(&env);

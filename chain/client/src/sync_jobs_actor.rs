@@ -37,7 +37,7 @@ impl SyncJobsActor {
     }
 
     pub fn handle_block_catch_up_request(&mut self, msg: BlockCatchUpRequest) {
-        tracing::debug!(target: "sync", ?msg);
+        tracing::trace!(target: "sync", ?msg);
         let client_sender = self.client_sender.clone();
         let sync_hash = msg.sync_hash;
         let block_hash = msg.block_hash;

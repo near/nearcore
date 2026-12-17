@@ -17,8 +17,7 @@ use near_primitives::views::FinalExecutionStatus;
 
 const NUM_ACCOUNTS: usize = 60;
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_congestion_and_bandwidth_with_execution_lag() {
     init_test_logger();
 

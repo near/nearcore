@@ -22,6 +22,7 @@ fn main() -> anyhow::Result<()> {
         rules::publishable_has_description,
         rules::publishable_has_near_link,
         rules::recursively_publishable,
+        rules::publishable_path_deps_have_version,
         rules::no_superfluous_deps,
     ];
 

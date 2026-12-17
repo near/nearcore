@@ -2,13 +2,17 @@ import './App.scss';
 import { NavLink, Navigate, Route, Routes, useParams } from 'react-router-dom';
 import { ActorsView } from './ActorsView';
 import { ChainAndChunkInfoView } from './ChainAndChunkInfoView';
+import { ClientConfigView } from './ClientConfigView';
 import { ClusterView } from './ClusterView';
+import { CongestionControlView } from './CongestionControlView';
 import { EpochInfoView } from './EpochInfoView';
 import { HeaderBar } from './HeaderBar';
 import { LatestBlocksView } from './LatestBlocksView';
 import { NetworkInfoView } from './NetworkInfoView';
 import { EntityDebugView } from './entity_debug/EntityDebugView';
+import { SplitStoreView } from './SplitStoreView';
 import { SyncInfoView } from './SyncInfoView';
+import { ValidatorInfoView } from './ValidatorInfoView';
 
 function useNodeAddr(): string {
     const params = useParams<{ addr: string }>();
@@ -40,6 +44,15 @@ export const App = () => {
                 <NavLink to="../validator_info" className={navLinkClassName}>
                     Validator Info
                 </NavLink>
+                <NavLink to="../client_config" className={navLinkClassName}>
+                    Client Config
+                </NavLink>
+                <NavLink to="../split_store" className={navLinkClassName}>
+                    Split Store
+                </NavLink>
+                <NavLink to="../congestion_control" className={navLinkClassName}>
+                    Congestion Control
+                </NavLink>
                 <NavLink to="../cluster" className={navLinkClassName}>
                     Cluster View
                 </NavLink>
@@ -65,7 +78,10 @@ export const App = () => {
                     <Route path="*" element={<ChainAndChunkInfoView addr={addr} />} />
                 </Route>
                 <Route path="sync_info" element={<SyncInfoView addr={addr}></SyncInfoView>} />
-                <Route path="validator_info" element={<div>TODO</div>} />
+                <Route path="validator_info" element={<ValidatorInfoView addr={addr} />} />
+                <Route path="client_config" element={<ClientConfigView addr={addr} />} />
+                <Route path="split_store" element={<SplitStoreView addr={addr} />} />
+                <Route path="congestion_control" element={<CongestionControlView addr={addr} />} />
                 <Route path="cluster" element={<ClusterView initialAddr={addr} />} />
                 <Route path="entity_debug" element={<EntityDebugView addr={addr} />} />
                 <Route path="actors" element={<ActorsView addr={addr} />} />
