@@ -1,5 +1,6 @@
 //! Stream wrapper, which allows for custom interactions with the network protocol.
 //! We might want to turn it into a fuzz testing framework for the network protocol.
+use crate::config::DecodeMemoryLimits;
 use crate::network_protocol::{Encoding, PeerMessage, PeerMessageFrames, PeerMessageHeader};
 use crate::tcp;
 use borsh::BorshDeserialize;
@@ -35,7 +36,9 @@ impl Stream {
                 PeerMessageFrames { encoding: Encoding::Borsh, header: Some(frame), body }
             }
         };
-        PeerMessage::deserialize_frames(&frames).map(|(_, msg)| msg).map_err(invalid_data)
+        PeerMessage::deserialize_frames(&frames, &DecodeMemoryLimits::default())
+            .map(|decoded| decoded.msg)
+            .map_err(invalid_data)
     }
 
     pub async fn write(&mut self, msg: &PeerMessage) {
@@ -59,7 +62,7 @@ impl Stream {
     }
 
     /// Writes `frames` as they are, whatever the encoding of the stream.
-    pub(crate) async fn write_frames(&mut self, frames: PeerMessageFrames) {
+    pub async fn write_frames(&mut self, frames: PeerMessageFrames) {
         if let Some(header) = frames.header {
             self.write_encoded(&header).await;
         }

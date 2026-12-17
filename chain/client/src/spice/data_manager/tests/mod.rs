@@ -1,11 +1,12 @@
 use super::item::{CodedItem, CodedTracker, CommitmentState, PartInsertResult};
 use super::request::Requester;
+use super::serve_budget::BudgetConfig;
 use super::*;
 use crate::spice::chunk_executor_actor::{save_receipt_proof, save_witness_and_contract_accesses};
 use crate::spice::data_distributor_wire::{Authenticated, Rejected, WireError, WireVerifier};
 use crate::spice::tests::coded_wire_id;
 use assert_matches::assert_matches;
-use near_async::time::Clock;
+use near_async::time::{Clock, FakeClock, Instant};
 use near_chain::test_utils::{get_chain_with_genesis, process_block_sync};
 use near_chain::{BlockProcessingArtifact, Chain, Provenance};
 use near_chain_configs::test_genesis::{TestGenesisBuilder, ValidatorsSpec};
@@ -37,11 +38,14 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod by_height;
+mod heights;
 mod item;
 mod manager;
 mod orphans;
 mod request;
 mod serve;
+mod serve_budget;
 mod serve_cap;
 mod serve_code;
 
@@ -66,12 +70,6 @@ fn item_id() -> CodedId {
         ShardId::new(0),
         ShardId::new(1),
     ))
-}
-
-/// The coded id `id` names.
-fn coded(id: &DataId) -> &CodedId {
-    let DataId::Coded(id) = id;
-    id
 }
 
 fn receipt_data(from_shard: u64, to_shard: u64) -> SpiceData {
@@ -100,8 +98,8 @@ fn receipt_data_with_proof(
 }
 
 /// `data` as decoded for `id` under its own commitment.
-fn decoded_data(id: &DataId, data: SpiceData) -> Decoded {
-    coded(id).verify_data(data).expect("the data is the data the id names")
+fn decoded_data(id: &CodedId, data: SpiceData) -> Decoded {
+    id.verify_data(data).expect("the data is the data the id names")
 }
 
 /// Merklizes `parts` into a commitment and verifies each part against it.
@@ -159,7 +157,7 @@ fn producer(index: usize) -> AccountId {
 /// An item whose producers are `producer(0)` to `producer(count - 1)`.
 fn item_with_producers(count: usize) -> CodedItem {
     let producers = (0..count).map(producer).collect();
-    CodedItem::new(item_id(), 1, producers)
+    CodedItem::new(AtHeight::assumed(item_id(), 1), producers)
 }
 
 /// Inserts the first `DATA_PARTS` of `parts`, one from each of `senders`, and returns the
@@ -307,11 +305,10 @@ fn producers() -> Vec<AccountId> {
 /// A message of `parts` for `id` signed by `signer`.
 fn signed_by(
     signer: &ValidatorSigner,
-    id: &DataId,
+    id: &CodedId,
     commitment: &SpiceDataCommitment,
     parts: Vec<SpiceDataPart>,
 ) -> SpicePartialData {
-    let DataId::Coded(id) = id;
     let content = SpiceDataContent::Coded { id: id.into(), commitment: commitment.clone(), parts };
     SpicePartialData::new(content, signer)
 }
@@ -325,8 +322,8 @@ fn ordinals(ordinals: &[u64]) -> BTreeSet<u64> {
     ordinals.iter().copied().collect()
 }
 
-fn receipt_id(block: &Block, from_shard: u64, to_shard: u64) -> DataId {
-    DataId::receipt_proof(*block.hash(), ShardId::new(from_shard), ShardId::new(to_shard))
+fn receipt_id(block: &Block, from_shard: u64, to_shard: u64) -> CodedId {
+    CodedId::receipt_proof(*block.hash(), ShardId::new(from_shard), ShardId::new(to_shard))
 }
 
 /// Encodes `data` into wire parts under its commitment.
@@ -401,11 +398,8 @@ fn save_witness(chain: &Chain, block: &Block, data: &SpiceData) {
     );
 }
 
-fn witness_id(block: &Block, shard: u64) -> DataId {
-    DataId::Coded(CodedId::Witness(SpiceChunkId {
-        block_hash: *block.hash(),
-        shard_id: ShardId::new(shard),
-    }))
+fn witness_id(block: &Block, shard: u64) -> CodedId {
+    CodedId::Witness(SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(shard) })
 }
 
 /// Writes `block` to the store as the final execution head.
@@ -417,18 +411,37 @@ fn set_final_execution_head(store: &Store, block: &Block) {
     store_update.commit();
 }
 
+/// The instant serving tests run at, where the background budget's refill does not matter.
+fn test_now() -> Instant {
+    FakeClock::default().now()
+}
+
 /// A server on `chain`.
 fn test_server(chain: &Chain) -> SpiceDataServer {
+    test_server_with(chain, ServeConfig::default())
+}
+
+fn test_server_with(chain: &Chain, config: ServeConfig) -> SpiceDataServer {
     SpiceDataServer::new(
         chain.chain_store.store().chain_store(),
         chain.epoch_manager.clone(),
         ServePolicies::new(chain.chain_store.store().chain_store(), chain.epoch_manager.clone()),
+        config,
     )
 }
 
+/// A server whose background budgets each hold `burst_bytes` and refill at `bytes_per_second`.
+fn server_with_background_budget(
+    chain: &Chain,
+    bytes_per_second: u64,
+    burst_bytes: u64,
+) -> SpiceDataServer {
+    let budget = BudgetConfig { bytes_per_second, burst_bytes };
+    test_server_with(chain, ServeConfig { unverified: budget.clone(), demoted: budget })
+}
+
 /// The item of a request for `ordinals` of `id`.
-fn requested_item(id: &DataId, ordinals: BTreeSet<u64>) -> RequestedItem {
-    let DataId::Coded(id) = id;
+fn requested_item(id: &CodedId, ordinals: BTreeSet<u64>) -> RequestedItem {
     RequestedItem::Coded { id: id.clone(), ordinals: NonEmptyOrdinals::new(ordinals).unwrap() }
 }
 

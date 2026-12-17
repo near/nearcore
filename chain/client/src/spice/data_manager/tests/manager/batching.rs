@@ -45,14 +45,14 @@ fn a_producers_wants_are_packed_into_requests_within_the_wire_caps() {
         let ordinals: usize = request.wants.values().map(BTreeSet::len).sum();
         assert!(ordinals <= cap, "request over the cap: {request:?}");
     }
-    let repacked: BTreeMap<RequestedId, BTreeSet<u64>> =
+    let repacked: BTreeMap<CodedId, BTreeSet<u64>> =
         packed.into_iter().flat_map(|request| request.wants).collect();
     assert_eq!(repacked, unpacked[0].wants);
     assert_eq!(id_capped.len(), 2, "two items over an id cap of one: {id_capped:?}");
     for request in &id_capped {
         assert_eq!(request.wants.len(), 1, "request over the id cap: {request:?}");
     }
-    let repacked: BTreeMap<RequestedId, BTreeSet<u64>> =
+    let repacked: BTreeMap<CodedId, BTreeSet<u64>> =
         id_capped.into_iter().flat_map(|request| request.wants).collect();
     assert_eq!(repacked, unpacked[0].wants);
 }
@@ -93,7 +93,7 @@ fn an_items_ask_larger_than_one_request_spans_requests() {
     );
     let mut asked = BTreeSet::new();
     for request in &requests {
-        let requested_id = RequestedId::Coded(coded(&id).clone());
+        let requested_id = id.clone();
         assert_eq!(request.wants.keys().collect::<Vec<_>>(), vec![&requested_id]);
         let ordinals = &request.wants[&requested_id];
         assert!(ordinals.len() <= cap, "request over the cap: {request:?}");
@@ -115,9 +115,10 @@ fn a_request_holds_at_most_the_witness_limit_of_witnesses() {
     let mut items = Items::default();
     for id in &witnesses {
         let producers = (0..TOTAL_PARTS).map(producer).collect();
-        let item = CodedItem::new(id.clone(), 1, producers);
-        items.insert_push(item);
-        items.mark_pullable(&DataId::Coded(id.clone()));
+        let admission =
+            items.admit_push(&ChainHeights::default(), AtHeight::assumed(id.clone(), 1)).unwrap();
+        items.insert_push(admission, producers);
+        items.mark_pullable(id);
     }
     let mut pulls = Pulls::new(PullConfig::default());
 
@@ -134,10 +135,7 @@ fn a_request_holds_at_most_the_witness_limit_of_witnesses() {
             "request over the cap: {request:?}"
         );
     }
-    let asked: BTreeSet<DataId> = requests
-        .iter()
-        .flat_map(|request| request.wants.keys())
-        .map(RequestedId::data_id)
-        .collect();
-    assert_eq!(asked, witnesses.into_iter().map(DataId::Coded).collect());
+    let asked: BTreeSet<CodedId> =
+        requests.iter().flat_map(|request| request.wants.keys()).cloned().collect();
+    assert_eq!(asked, witnesses.into_iter().collect());
 }

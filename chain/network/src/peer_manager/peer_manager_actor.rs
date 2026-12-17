@@ -7,7 +7,8 @@ use crate::config;
 use crate::debug::{DebugStatus, GetDebugStatus};
 use crate::network_protocol::T2MessageBody;
 use crate::network_protocol::{
-    Disconnect, Edge, PeerIdOrHash, PeerMessage, Ping, Pong, RawRoutedMessage, StateRequestAck,
+    Disconnect, Edge, PeerIdOrHash, PeerMessage, PeerMessageKind, Ping, Pong, RawRoutedMessage,
+    StateRequestAck,
 };
 use crate::network_protocol::{SyncSnapshotHosts, T1MessageBody};
 use crate::peer_manager::connected_peers::ConnectedPeerState;
@@ -161,6 +162,9 @@ pub enum Event {
     HandshakeCompleted(crate::peer::peer_actor::HandshakeCompletedEvent),
     // Reported when the TCP connection has been closed.
     ConnectionClosed(crate::peer::peer_actor::ConnectionClosedEvent),
+    // Reported when a message is dropped because its body exceeds the decode memory limit of
+    // the kind in its header.
+    DecodeMemoryLimitExceeded(PeerMessageKind),
 }
 
 impl messaging::Actor for PeerManagerActor {
@@ -1429,24 +1433,6 @@ impl PeerManagerActor {
                         &*self.transport,
                     );
                 }
-                NetworkResponses::NoResponse
-            }
-            NetworkRequests::SpiceContractCodeRequest(target, request) => {
-                self.state.send_message_to_account(
-                    &self.clock,
-                    &target,
-                    T1MessageBody::SpiceContractCodeRequest(request).into(),
-                    &*self.transport,
-                );
-                NetworkResponses::NoResponse
-            }
-            NetworkRequests::SpiceContractCodeResponse(target, response) => {
-                self.state.send_message_to_account(
-                    &self.clock,
-                    &target,
-                    T1MessageBody::SpiceContractCodeResponse(response).into(),
-                    &*self.transport,
-                );
                 NetworkResponses::NoResponse
             }
         }

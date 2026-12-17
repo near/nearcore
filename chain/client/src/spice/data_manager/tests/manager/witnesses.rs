@@ -25,12 +25,12 @@ fn designated_witness_validator(chain: &Chain, block: &Block, shard: u64) -> Acc
 }
 
 /// A manager for a validator of shard 0's chunks of `block` that applies shard 1 only.
-fn validator_manager(chain: &Chain, block: &Block) -> TestManager {
+pub(super) fn validator_manager(chain: &Chain, block: &Block) -> TestManager {
     TestManager::as_validator(chain, 1, designated_witness_validator(chain, block, 0))
 }
 
-fn store_endorsement(store: &Store, id: &DataId, account: &AccountId) {
-    let DataId::Coded(CodedId::Witness(chunk_id)) = id else { panic!("not a witness id") };
+fn store_endorsement(store: &Store, id: &CodedId, account: &AccountId) {
+    let CodedId::Witness(chunk_id) = id else { panic!("not a witness id") };
     let mut store_update = store.store_update();
     let key = get_endorsements_key(&chunk_id.block_hash, chunk_id.shard_id, account);
     store_update.set(DBCol::endorsements(), &key, &[]);
@@ -139,7 +139,7 @@ fn a_witness_is_settled_at_the_block_certifying_its_chunk_on_any_fork() {
     let (mut chain, blocks) = chain_with_blocks(3);
     let mut manager = validator_manager(&chain, &blocks[0]);
     let id = witness_id(&blocks[0], 0);
-    let DataId::Coded(CodedId::Witness(chunk_id)) = id.clone() else { unreachable!() };
+    let CodedId::Witness(chunk_id) = id.clone() else { unreachable!() };
     manager.on_block_processed(&blocks[0]);
     manager.on_block_processed(&blocks[1]);
     assert!(manager.is_pullable(&id));
@@ -150,7 +150,7 @@ fn a_witness_is_settled_at_the_block_certifying_its_chunk_on_any_fork() {
 
     manager.track_block(&fork_certifier);
 
-    assert!(manager.manager.items.is_marked_done(&id));
+    assert!(manager.is_done(&id));
     assert!(!manager.is_pullable(&id));
     assert!(!manager.manager.pulls.holds_state_for(&id));
     let (commitment, parts) = encode_to_wire(&encoder(), &witness_data(&blocks[0], 0));
@@ -163,7 +163,7 @@ fn a_done_witness_holds_none_of_the_parts_it_collected() {
     let (mut chain, blocks) = chain_with_blocks(1);
     let mut manager = validator_manager(&chain, &blocks[0]);
     let id = witness_id(&blocks[0], 0);
-    let DataId::Coded(CodedId::Witness(chunk_id)) = id.clone() else { unreachable!() };
+    let CodedId::Witness(chunk_id) = id.clone() else { unreachable!() };
     manager.on_block_processed(&blocks[0]);
     let (commitment, parts) = encode_to_wire(&encoder(), &witness_data(&blocks[0], 0));
     manager.push_and_assert_collecting(&producers()[0], &id, &commitment, vec![parts[0].clone()]);
@@ -174,7 +174,7 @@ fn a_done_witness_holds_none_of_the_parts_it_collected() {
 
     manager.track_block(&fork_certifier);
 
-    assert!(manager.manager.items.is_marked_done(&id));
+    assert!(manager.is_done(&id));
     assert!(manager.coded_item(&id).commitments().is_none());
 }
 
@@ -185,7 +185,7 @@ fn a_done_witness_is_kept_past_the_final_head_until_it_expires() {
     let (mut chain, blocks) = chain_with_blocks(3);
     let mut manager = validator_manager(&chain, &blocks[0]);
     let id = witness_id(&blocks[0], 0);
-    let DataId::Coded(CodedId::Witness(chunk_id)) = id.clone() else { unreachable!() };
+    let CodedId::Witness(chunk_id) = id.clone() else { unreachable!() };
     manager.on_block_processed(&blocks[0]);
     let fork_certifier = certifying_block(&blocks[0], &[chunk_id]);
     save_and_record_block(&mut chain, &fork_certifier);
@@ -195,7 +195,7 @@ fn a_done_witness_is_kept_past_the_final_head_until_it_expires() {
 
     manager.on_block_processed(&blocks[1]);
 
-    assert!(manager.manager.items.is_marked_done(&id));
+    assert!(manager.is_done(&id));
     // The canonical chain certifies the first block's chunks too, below the final head.
     let chunk_ids: Vec<SpiceChunkId> = manager
         .shard_ids
@@ -320,7 +320,7 @@ fn a_non_designated_witness_is_tracked_later_by_the_certification_lag() {
     let (chain, blocks) = chain_with_fallback_validators(opening + 1);
     let mut manager = fallback_validator_manager(&chain, &blocks[0]);
     let id = witness_id(&blocks[0], 0);
-    let DataId::Coded(CodedId::Witness(chunk_id)) = id.clone() else { unreachable!() };
+    let CodedId::Witness(chunk_id) = id.clone() else { unreachable!() };
     manager.edit_uncertified_chunks(1..=opening as BlockHeight + 1, |height, row| {
         for info in row.iter_mut().filter(|info| info.chunk_id == chunk_id) {
             info.certifiable_since_height =
@@ -343,7 +343,7 @@ fn a_witness_with_a_stored_execution_result_is_not_tracked_at_its_fallback_openi
     let (chain, blocks) = chain_with_fallback_validators(opening + 1);
     let mut manager = fallback_validator_manager(&chain, &blocks[0]);
     let id = witness_id(&blocks[0], 0);
-    let DataId::Coded(CodedId::Witness(chunk_id)) = id.clone() else { unreachable!() };
+    let CodedId::Witness(chunk_id) = id.clone() else { unreachable!() };
     store_execution_result(&manager.store, &chunk_id);
 
     for block in &blocks {
@@ -526,7 +526,7 @@ fn every_commitment_decoded_from_parked_parts_at_the_opening_is_delivered() {
     let (chain, blocks) = chain_with_fallback_validators(opening + 1);
     let mut manager = fallback_validator_manager(&chain, &blocks[0]);
     let id = witness_id(&blocks[0], 0);
-    let DataId::Coded(CodedId::Witness(chunk_id)) = id.clone() else { unreachable!() };
+    let CodedId::Witness(chunk_id) = id.clone() else { unreachable!() };
     let honest = witness_data(&blocks[0], 0);
     let fake = SpiceData::StateWitness(Box::new(SpiceChunkStateWitness::new(
         chunk_id,
@@ -587,7 +587,7 @@ fn witness_parts_of_a_certified_chunk_of_a_processed_block_are_not_wanted() {
     let (chain, blocks) = chain_with_fallback_validators(1);
     let mut manager = fallback_validator_manager(&chain, &blocks[0]);
     let id = witness_id(&blocks[0], 0);
-    let DataId::Coded(CodedId::Witness(chunk_id)) = id.clone() else { unreachable!() };
+    let CodedId::Witness(chunk_id) = id.clone() else { unreachable!() };
     let (commitment, parts) = encode_to_wire(&encoder(), &witness_data(&blocks[0], 0));
     let sender = &producers()[0];
     manager.on_block_processed(&blocks[0]);
@@ -609,7 +609,7 @@ fn a_witness_certified_on_one_fork_is_not_tracked_again_from_another_forks_uncer
     let (mut chain, blocks) = chain_with_fallback_validators(opening + 1);
     let mut manager = fallback_validator_manager(&chain, &blocks[0]);
     let id = witness_id(&blocks[0], 0);
-    let DataId::Coded(CodedId::Witness(chunk_id)) = id.clone() else { unreachable!() };
+    let CodedId::Witness(chunk_id) = id.clone() else { unreachable!() };
     for block in &blocks[..opening] {
         manager.on_block_processed(block);
     }
@@ -639,7 +639,7 @@ fn a_producer_whose_parked_witness_is_certified_can_park_its_next_push() {
     let (mut chain, blocks) = chain_with_fallback_validators(opening + 1);
     let mut manager = fallback_validator_manager(&chain, &blocks[0]);
     let id = witness_id(&blocks[0], 0);
-    let DataId::Coded(CodedId::Witness(chunk_id)) = id.clone() else { unreachable!() };
+    let CodedId::Witness(chunk_id) = id.clone() else { unreachable!() };
     let sender = &producers()[0];
     for block in &blocks[..opening] {
         manager.on_block_processed(block);
@@ -654,10 +654,10 @@ fn a_producer_whose_parked_witness_is_certified_can_park_its_next_push() {
         vec![0; (sender_budget(TOTAL_PARTS) - 2 * MIN_PARKED_MESSAGE_CHARGE + 1) as usize]
             .into_boxed_slice();
     filler.merkle_proof = vec![];
-    let unknown = DataId::Coded(CodedId::Witness(SpiceChunkId {
+    let unknown = CodedId::Witness(SpiceChunkId {
         block_hash: hash(b"unknown block"),
         shard_id: ShardId::new(0),
-    }));
+    });
     let result = manager.manager.receive_from(sender, &unknown, &commitment, vec![filler]);
     assert_matches!(result, Ok(PartsOutcome::Collecting));
     let next_id = witness_id(&blocks[opening], 0);

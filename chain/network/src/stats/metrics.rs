@@ -44,7 +44,7 @@ impl<L: Labels> Gauge<L> {
 
     /// Adds a point represented by `labels` to the gauge.
     /// Returns a guard of the point - when the guard is dropped
-    /// the point is removed from the gauge.
+    /// the value of the corresponding gauge time series is decremented.
     pub fn new_point(&'static self, labels: &L) -> GaugePoint {
         let point = self.inner.with_label_values(labels.values().as_ref());
         point.inc();
@@ -185,6 +185,16 @@ pub(crate) static PEER_MESSAGE_RECEIVED_BY_TYPE_TOTAL: LazyLock<IntCounterVec> =
         )
         .unwrap()
     });
+pub(crate) static PEER_MESSAGE_DECODE_CHARGED_BYTES: LazyLock<HistogramVec> = LazyLock::new(|| {
+    try_create_histogram_vec(
+        "near_peer_message_decode_charged_bytes",
+        "Memory taken up by decoded borsh messages, by message size class",
+        &["size_class"],
+        // 64 B to 1 GiB. The default limits fall on bucket bounds.
+        Some(exponential_buckets(64., 4., 13).unwrap()),
+    )
+    .unwrap()
+});
 pub(crate) static PEER_MESSAGE_SENT_BY_TYPE_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     try_create_int_counter_vec(
         "near_peer_message_sent_by_type_bytes",
@@ -476,11 +486,12 @@ fn routed_msg_latency(now: time::Utc, msg: &RoutedMessage) -> Option<time::Durat
 }
 
 // The routed message reached its destination. If the number of hops is known, then update the
-// corresponding metric.
+// corresponding metric. The number of hops is capped at MAX_NUM_HOPS to prevent excessive memory usage.
 fn record_routed_msg_hops(msg: &RoutedMessage) {
     const MAX_NUM_HOPS: u32 = 20;
     // We assume that the number of hops is small.
-    // As long as the number of hops is below 10, this metric will not consume too much memory.
+    // As long as the number of hops is bounded by MAX_NUM_HOPS, this metric will not consume
+    // too much memory.
     let num_hops = std::cmp::min(MAX_NUM_HOPS, msg.num_hops());
     NETWORK_ROUTED_MSG_NUM_HOPS
         .with_label_values(&[msg.body_variant(), &num_hops.to_string()])
@@ -498,6 +509,7 @@ pub(crate) enum MessageDropped {
     EccsPerBlockExceeded,
     Duplicate,
     OutgoingQueueLimitExceeded,
+    DecodeMemoryLimitExceeded,
 }
 
 impl MessageDropped {
