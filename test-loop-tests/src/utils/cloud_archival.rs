@@ -214,9 +214,8 @@ pub(crate) fn run_receipts_of_every_kind(
     assert!(delayed > 0, "no delayed receipt");
     assert!(instant > 0, "no receipt applied instantly");
     // Incoming receipts are recorded only under spice.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        assert!(incoming > 0, "no incoming receipt");
-    }
+    let expected = ProtocolFeature::Spice.enabled(PROTOCOL_VERSION);
+    assert_eq!(incoming > 0, expected, "incoming receipts recorded: {incoming}");
     assert!(receipt_to_tx_gc > 0, "no receipt-to-tx marker");
 }
 

@@ -1613,8 +1613,8 @@ pub enum ReceiptSource {
 }
 
 impl ReceiptSource {
-    /// Whether an entry tagged with this source records a receipt the chunk processed,
-    /// rather than an index entry to garbage-collect.
+    /// Whether an entry tagged with this source refcounts the receipt's body in `DBCol::Receipts`,
+    /// rather than being an index entry to garbage-collect.
     pub fn has_receipt_body(&self) -> bool {
         match self {
             ReceiptSource::Local

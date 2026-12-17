@@ -226,10 +226,9 @@ fn update_state_shard_uid_mapping(cold_db: &ColdDB, shard_layout: &ShardLayout) 
     update.commit();
 }
 
-// A specialized version of copy_from_store for the State column. Finds all the
-/// Returns a `NotFound` error unless every tracked shard has `TrieChanges` for the block: at the
-/// block itself, or, for a child shard at a resharding boundary, at the resharding block. An apply
-/// writes `TrieChanges` in the same update as its other rows, so then all of them are present.
+/// Returns a `NotFound` error unless every tracked shard has `TrieChanges` for the block, which an
+/// apply writes in the same update as its other rows. A child shard at a resharding boundary may
+/// instead have them at the resharding block, where the split writes them.
 fn check_tracked_shards_applied(
     hot_store: &Store,
     shard_layout: &ShardLayout,
@@ -256,6 +255,7 @@ fn check_tracked_shards_applied(
     Ok(())
 }
 
+// A specialized version of copy_from_store for the State column. Finds all the
 // State nodes that were inserted at given height by reading TrieChanges from
 // all shards and inserts them into the cold store. While `tracked_shards`
 // determine what data must be present, we iterate over all shards as a

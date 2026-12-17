@@ -5,6 +5,7 @@ use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::execution::assert_execution_kept_up;
 use assert_matches::assert_matches;
 use near_async::time::Duration;
+use near_chain::Error;
 use near_chain_configs::TrackedShardsConfig;
 use near_o11y::testonly::init_test_logger;
 use near_parameters::config::TEST_CONFIG_YIELD_TIMEOUT_LENGTH;
@@ -785,7 +786,7 @@ fn test_delayed_incoming_receipt_body_saved_before_it_executes() {
     // Check: the third receipt has not executed yet, but its body is already saved, as when a
     // partial chunk carries it.
     let validator = env.validator();
-    assert!(validator.get_execution_outcome(&receipt_ids[2]).is_err());
+    assert_matches!(validator.get_execution_outcome(&receipt_ids[2]), Err(Error::DBNotFoundErr(_)));
     assert!(validator.store().get(DBCol::Receipts, receipt_ids[2].as_ref()).is_some());
 
     // Check: once it executes, the receipt refcounts still match what the store references.
