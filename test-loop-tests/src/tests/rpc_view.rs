@@ -8,9 +8,6 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::types::{AccountId, Balance, BlockId, BlockReference, Finality};
 use near_primitives::views::QueryRequest;
 
-#[ignore_spice(
-    "TODO(spice-test): every finality maps to an executed ancestor, see the TODO in `get_block_hash_by_finality`"
-)]
 #[test]
 fn test_rpc_view_account_by_finality() {
     init_test_logger();
