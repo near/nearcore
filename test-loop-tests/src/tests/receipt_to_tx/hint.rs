@@ -650,6 +650,16 @@ fn test_hint_ancestor_distance_misses_when_delay_exceeds_config() {
         action_receipt_id,
         &[ShardId::new(0), ShardId::new(1)],
     );
+    // The tx executed a block before the action receipt: past `max_hop_distance = 0`, and within
+    // the `max_hop_distance = 1` that would let the walk resolve.
+    let tx_height = env
+        .validator()
+        .client()
+        .chain
+        .get_block_header(&outcome.transaction_outcome.block_hash)
+        .unwrap()
+        .height();
+    assert_eq!(action_height - tx_height, 1);
 
     let result = handle(
         &mut env,
