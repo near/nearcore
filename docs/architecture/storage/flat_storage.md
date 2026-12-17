@@ -189,7 +189,7 @@ The most important methods are:
   `DBCol::FlatStateChanges`/`DBCol::FlatStateDeltaMetadata`; the caller commits it together with
   the rest of the block's changes. It ensures that the new block is reachable from the current
   flat head.
-* `update_flat_head(block_hash: &CryptoHash)` — advances the flat head towards the given block.
+* `update_flat_head(block_hash: &CryptoHash)` — moves the flat head to the given block.
   Internally it finds a path from the current flat head to `block_hash`, applies the corresponding
   deltas to `DBCol::FlatState`, updates `DBCol::FlatStorageStatus` with the new `flat_head`, and
   garbage‑collects old deltas from disk and memory.
@@ -221,7 +221,7 @@ Its main responsibilities are:
     * persists the delta on disk so it can be picked up later when flat storage is created.
     It returns a `FlatStoreUpdateAdapter` that must be committed together with trie changes.
   * `update_flat_storage_for_shard(shard_uid, new_flat_head)` — asks the corresponding
-    `FlatStorage` to advance its flat head to (or towards) `new_flat_head`, applying and
+    `FlatStorage` to advance its flat head to `new_flat_head`, applying and
     garbage‑collecting deltas as needed. Fork‑related `BlockNotSupported` errors are logged and
     ignored; other errors are treated as fatal.
 
