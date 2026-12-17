@@ -609,7 +609,7 @@ impl Handler<SpanWrapped<BlockResponse>> for ClientActor {
         // A block we requested proves nothing new: we asked for it to reach a height we
         // already proved, so its approvals need no check here.
         if !was_requested {
-            self.client.note_verified_peer_height(&block, &peer_id);
+            self.client.verify_and_record_peer_height(&block, &peer_id);
         }
         let blocks_at_height =
             self.client.chain.chain_store().get_all_block_hashes_by_height(block.header().height());

@@ -37,8 +37,7 @@ when the claim could change the decision:
   start sync. While already syncing the bar is the head itself.
 - A block the node requested proves nothing new. It was requested to reach a
   height already proved, and block processing checks its approvals anyway.
-- Each distinct header is checked once, whether it passes or fails, however
-  many peers relay it.
+- A header that verifies is checked once, however many peers relay it.
 
 A peer with no proved height reads as level with our head, so it stays a
 candidate to download from but never sets the target. Once the head has not

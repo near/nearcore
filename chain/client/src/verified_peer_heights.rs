@@ -10,8 +10,8 @@ use std::num::NonZeroUsize;
 /// stake).
 pub struct VerifiedPeerHeights {
     by_peer: HashMap<PeerId, BlockHeight>,
-    /// Headers whose approvals already verified; bounds the signature checks
-    /// to one pass per distinct header, however many peers relay or replay it.
+    /// Headers whose approvals already verified, so the caller checks each
+    /// distinct header once, however many peers relay or replay it.
     verified_header_hashes: LruCache<CryptoHash, ()>,
 }
 
@@ -25,29 +25,24 @@ impl Default for VerifiedPeerHeights {
 }
 
 impl VerifiedPeerHeights {
-    /// Record `height` for `peer_id` if the header is verified: by an earlier
-    /// call, or established now by `verify_approvals` (invoked at most once
-    /// per distinct header). Keeps the highest height per peer.
-    pub fn record_if_verified(
-        &mut self,
-        peer_id: &PeerId,
-        header_hash: &CryptoHash,
-        height: BlockHeight,
-        verify_approvals: impl FnOnce() -> bool,
-    ) {
-        if self.get(peer_id).is_some_and(|verified| verified >= height) {
+    /// Whether the header's approvals already verified.
+    pub fn is_header_verified(&self, header_hash: &CryptoHash) -> bool {
+        self.verified_header_hashes.contains(header_hash)
+    }
+
+    /// Records that `peer_id` relayed the header `header_hash` at `height`,
+    /// whose approvals verified. Keeps the highest height per peer.
+    pub fn record(&mut self, peer_id: &PeerId, header_hash: CryptoHash, height: BlockHeight) {
+        self.verified_header_hashes.put(header_hash, ());
+        let peer_height = self.get(peer_id);
+        if peer_height >= Some(height) {
             return;
-        }
-        if !self.verified_header_hashes.contains(header_hash) {
-            if !verify_approvals() {
-                return;
-            }
-            self.verified_header_hashes.put(*header_hash, ());
         }
         self.by_peer.insert(peer_id.clone(), height);
     }
 
-    fn get(&self, peer_id: &PeerId) -> Option<BlockHeight> {
+    /// Highest height `peer_id` is verified to have reached, if any.
+    pub fn get(&self, peer_id: &PeerId) -> Option<BlockHeight> {
         self.by_peer.get(peer_id).copied()
     }
 
@@ -87,45 +82,27 @@ mod tests {
     fn record_keeps_max_height_per_peer() {
         let mut heights = VerifiedPeerHeights::default();
         let p = peer("a");
-        heights.record_if_verified(&p, &header_hash(b"h10"), 10, || true);
-        heights.record_if_verified(&p, &header_hash(b"h5"), 5, || true);
+        heights.record(&p, header_hash(b"h10"), 10);
+        heights.record(&p, header_hash(b"h5"), 5);
         assert_eq!(heights.get(&p), Some(10));
+        assert_eq!(heights.get(&peer("b")), None);
     }
 
     #[test]
-    fn failed_verification_records_nothing() {
+    fn recorded_header_is_verified_for_every_peer() {
         let mut heights = VerifiedPeerHeights::default();
-        let p = peer("a");
-        heights.record_if_verified(&p, &header_hash(b"h10"), 10, || false);
-        assert_eq!(heights.get(&p), None);
-    }
-
-    #[test]
-    fn known_header_skips_verification() {
-        let mut heights = VerifiedPeerHeights::default();
-        let (p1, p2) = (peer("a"), peer("b"));
         let hash = header_hash(b"h10");
-        heights.record_if_verified(&p1, &hash, 10, || true);
-        heights.record_if_verified(&p2, &hash, 10, || panic!("must not re-verify"));
-        assert_eq!(heights.get(&p2), Some(10));
-    }
-
-    #[test]
-    fn already_verified_height_skips_verification() {
-        let mut heights = VerifiedPeerHeights::default();
-        let p = peer("a");
-        heights.record_if_verified(&p, &header_hash(b"h10"), 10, || true);
-        heights.record_if_verified(&p, &header_hash(b"other"), 10, || {
-            panic!("must not verify below already verified height")
-        });
-        assert_eq!(heights.get(&p), Some(10));
+        assert!(!heights.is_header_verified(&hash));
+        heights.record(&peer("a"), hash, 10);
+        assert!(heights.is_header_verified(&hash));
+        assert!(!heights.is_header_verified(&header_hash(b"other")));
     }
 
     #[test]
     fn get_above_hides_entries_at_or_below_head() {
         let mut heights = VerifiedPeerHeights::default();
         let p = peer("a");
-        heights.record_if_verified(&p, &header_hash(b"h10"), 10, || true);
+        heights.record(&p, header_hash(b"h10"), 10);
         assert_eq!(heights.get_above(&p, 9), Some(10));
         assert_eq!(heights.get_above(&p, 10), None);
         assert_eq!(heights.get_above(&p, 11), None);
@@ -135,8 +112,8 @@ mod tests {
     fn prune_at_or_below_drops_caught_up_entries() {
         let mut heights = VerifiedPeerHeights::default();
         let (p1, p2) = (peer("a"), peer("b"));
-        heights.record_if_verified(&p1, &header_hash(b"h10"), 10, || true);
-        heights.record_if_verified(&p2, &header_hash(b"h20"), 20, || true);
+        heights.record(&p1, header_hash(b"h10"), 10);
+        heights.record(&p2, header_hash(b"h20"), 20);
         heights.prune_at_or_below(10);
         assert_eq!(heights.get(&p1), None);
         assert_eq!(heights.get(&p2), Some(20));

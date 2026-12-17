@@ -300,14 +300,14 @@ fn test_max_prev_height_does_not_abort_node() {
 /// models it: the network records the advertised height before any validation,
 /// and the block reaches the client.
 fn relay_block_from_peer(node: &NodeExecutionData, peer: &PeerInfo, block: Arc<Block>) {
-    Sender::<TestLoopNetworkBlockInfo>::from(node).send(TestLoopNetworkBlockInfo {
-        peer: peer.clone(),
-        block_header: block.header().clone(),
-    });
+    let peer = peer.clone();
+    let peer_id = peer.id.clone();
+    let block_info = TestLoopNetworkBlockInfo { peer, block_header: block.header().clone() };
+    Sender::<TestLoopNetworkBlockInfo>::from(node).send(block_info);
     let client_sender: ClientSenderForTestLoopNetwork = node.into();
-    drop(client_sender.block.send_async(
-        BlockResponse { block, peer_id: peer.id.clone(), was_requested: false }.span_wrap(),
-    ));
+    let block_response = BlockResponse { block, peer_id, was_requested: false };
+    let future = client_sender.block.send_async(block_response.span_wrap());
+    drop(future);
 }
 
 /// A block claiming `height` that no validator signed.

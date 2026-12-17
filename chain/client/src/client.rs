@@ -1213,19 +1213,49 @@ impl Client {
         head_height + threshold
     }
 
-    /// Record `peer_id`'s verified height if the relayed block's approvals verify as
-    /// >2/3 of a known epoch's stake; far-ahead blocks (unknown epoch) fail that
-    /// check and are ignored.
-    pub(crate) fn note_verified_peer_height(&mut self, block: &Block, peer_id: &PeerId) {
+    /// Verifies the received block's approvals and records its height for the
+    /// peer that sent it. The approvals must be >2/3 of a known epoch's stake,
+    /// so far-ahead blocks (unknown epoch) fail that check and are ignored.
+    ///
+    /// A claimed height alone must not start sync, which stops block production
+    /// and can end in a data reset. The sync decision and state sync's stale
+    /// sync hash check read these proven heights instead. Heights at or below
+    /// the sync trigger height are skipped, since they cannot change the sync
+    /// decision.
+    pub(crate) fn verify_and_record_peer_height(&mut self, block: &Block, peer_id: &PeerId) {
         let head_height = self.chain.head().map(|tip| tip.height).unwrap_or(0);
         self.verified_peer_heights.prune_at_or_below(head_height);
-        let height = block.header().height();
+
+        let header = block.header();
+        let height = header.height();
         if height <= self.sync_trigger_height(head_height) {
             return;
         }
-        self.verified_peer_heights.record_if_verified(peer_id, block.hash(), height, || {
-            self.chain.verify_header_approvals_without_ancestry(block.header()).is_ok()
-        });
+
+        let peer_height = self.verified_peer_heights.get(peer_id);
+        if peer_height >= Some(height) {
+            return;
+        }
+
+        if !self.verify_header_approvals_cached(header, peer_id) {
+            return;
+        }
+        self.verified_peer_heights.record(peer_id, *header.hash(), height);
+    }
+
+    /// Whether `header`'s approvals verify. The cache allows avoiding redundant
+    /// verification for headers that have already been received from other
+    /// peers and verified.
+    fn verify_header_approvals_cached(&self, header: &BlockHeader, peer_id: &PeerId) -> bool {
+        if self.verified_peer_heights.is_header_verified(header.hash()) {
+            return true;
+        }
+        let verified = self.chain.verify_header_approvals_without_ancestry(header);
+        let result = verified.is_ok();
+        if let Err(err) = verified {
+            tracing::debug!(target: "sync", %peer_id, height = header.height(), ?err, "received block does not prove its height");
+        }
+        result
     }
 
     /// Processes received block. Ban peer if the block header is invalid or the block is ill-formed.
