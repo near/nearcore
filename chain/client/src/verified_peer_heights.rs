@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
 /// Highest block height each peer is *verified* to have reached, via a relayed
-/// block whose approvals we checked against a known epoch's validators (>2/3
-/// stake).
+/// block approved by >2/3 of the stake of the epoch of the node's trusted tip
+/// or the next one.
 pub struct VerifiedPeerHeights {
     by_peer: HashMap<PeerId, BlockHeight>,
     /// Headers whose approvals already verified, so the caller checks each
@@ -25,7 +25,8 @@ impl Default for VerifiedPeerHeights {
 }
 
 impl VerifiedPeerHeights {
-    /// Whether the header's approvals already verified.
+    /// Whether the header's approvals already verified. Says nothing about
+    /// whether the header's epoch is still trusted, so check that first.
     pub fn is_header_verified(&self, header_hash: &CryptoHash) -> bool {
         self.verified_header_hashes.contains(header_hash)
     }
@@ -53,7 +54,7 @@ impl VerifiedPeerHeights {
     }
 
     /// Highest height any peer is verified to have reached. Each recorded height
-    /// is backed by a header approved by >2/3 of a known epoch's stake, so it
+    /// is backed by a header approved by >2/3 of a trusted epoch's stake, so it
     /// holds as evidence of chain progress even after that peer leaves.
     pub fn max_height_across_peers(&self) -> Option<BlockHeight> {
         self.by_peer.values().copied().max()

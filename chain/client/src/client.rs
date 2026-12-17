@@ -1214,8 +1214,12 @@ impl Client {
     }
 
     /// Verifies the received block's approvals and records its height for the
-    /// peer that sent it. The approvals must be >2/3 of a known epoch's stake,
-    /// so far-ahead blocks (unknown epoch) fail that check and are ignored.
+    /// peer that sent it.
+    ///
+    /// The verification only allows blocks within the current or next epoch
+    /// relative to the trusted tip. This is in order to mitigate the risk from
+    /// long-range attacks where an attacker could compromise the private keys
+    /// of genesis or other past epochs.
     ///
     /// A claimed height alone must not start sync, which stops block production
     /// and can end in a data reset. The sync decision and state sync's stale
@@ -1223,7 +1227,14 @@ impl Client {
     /// the sync trigger height are skipped, since they cannot change the sync
     /// decision.
     pub(crate) fn verify_and_record_peer_height(&mut self, block: &Block, peer_id: &PeerId) {
-        let head_height = self.chain.head().map(|tip| tip.height).unwrap_or(0);
+        let Ok(head) = self.chain.head() else {
+            return;
+        };
+        let head_height = head.height;
+
+        let Ok(trusted_tip) = self.trusted_tip() else {
+            return;
+        };
         self.verified_peer_heights.prune_at_or_below(head_height);
 
         let header = block.header();
@@ -1237,25 +1248,54 @@ impl Client {
             return;
         }
 
-        if !self.verify_header_approvals_cached(header, peer_id) {
+        if !self.verify_header_approvals_cached(header, &trusted_tip, peer_id) {
             return;
         }
         self.verified_peer_heights.record(peer_id, *header.hash(), height);
     }
 
-    /// Whether `header`'s approvals verify. The cache allows avoiding redundant
-    /// verification for headers that have already been received from other
-    /// peers and verified.
-    fn verify_header_approvals_cached(&self, header: &BlockHeader, peer_id: &PeerId) -> bool {
+    /// Whether `header` is in an epoch `trusted_tip` trusts and its approvals
+    /// verify. The cache allows avoiding redundant verification for headers
+    /// that have already been received from other peers and verified.
+    fn verify_header_approvals_cached(
+        &self,
+        header: &BlockHeader,
+        trusted_tip: &Tip,
+        peer_id: &PeerId,
+    ) -> bool {
+        // A header may have been cached under an older trusted tip, and a cache
+        // hit skips the epoch check inside the verification below.
+        let epoch_id = header.epoch_id();
+        if !Chain::is_trusted_epoch(epoch_id, trusted_tip) {
+            return false;
+        }
         if self.verified_peer_heights.is_header_verified(header.hash()) {
             return true;
         }
-        let verified = self.chain.verify_header_approvals_without_ancestry(header);
+        let verified = self.chain.verify_header_approvals_without_ancestry(header, trusted_tip);
         let result = verified.is_ok();
         if let Err(err) = verified {
             tracing::debug!(target: "sync", %peer_id, height = header.height(), ?err, "received block does not prove its height");
         }
         result
+    }
+
+    /// The latest tip whose epoch's validators this node trusts: the head once
+    /// the node has applied blocks, the header head while the head is still at
+    /// genesis.
+    fn trusted_tip(&self) -> Result<Arc<Tip>, near_chain::Error> {
+        let head = self.chain.head()?;
+        // If the head is beyond genesis that means we have already applied
+        // some blocks and can trust the current head.
+        let genesis_height = self.chain.genesis().height();
+        if head.height != genesis_height {
+            return Ok(head);
+        }
+        // A node bootstrapping through epoch sync keeps its head at genesis
+        // until state sync finishes. It has nothing better than the epoch sync
+        // proof, so it uses the header head, which starts at the proof's tip.
+        let header_head = self.chain.header_head()?;
+        Ok(header_head)
     }
 
     /// Processes received block. Ban peer if the block header is invalid or the block is ill-formed.
