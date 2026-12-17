@@ -1007,7 +1007,7 @@ impl SpiceDataDistributorActor {
             return Ok(());
         }
         if has_repeated_contracts(request.contracts()) {
-            tracing::warn!(
+            tracing::debug!(
                 target: "spice_data_distribution",
                 ?chunk_id,
                 ?requester,
@@ -1034,7 +1034,7 @@ impl SpiceDataDistributorActor {
             .epoch_manager
             .get_validator_signing_keys_for_block(&chunk_id.block_hash, &requester)?;
         if !public_keys.iter().any(|public_key| request.verify_signature(public_key)) {
-            tracing::warn!(
+            tracing::debug!(
                 target: "spice_data_distribution",
                 ?chunk_id,
                 ?requester,
@@ -1060,7 +1060,7 @@ impl SpiceDataDistributorActor {
                 &chunk_id,
             )?;
             if !eligible {
-                tracing::warn!(
+                tracing::debug!(
                     target: "spice_data_distribution",
                     ?chunk_id,
                     ?requester,
@@ -1099,7 +1099,7 @@ impl SpiceDataDistributorActor {
 
         for contract_hash in request.contracts() {
             if !valid_accesses.contains(contract_hash) {
-                tracing::warn!(
+                tracing::debug!(
                     target: "spice_data_distribution",
                     ?chunk_id,
                     ?contract_hash,
@@ -1124,7 +1124,7 @@ impl SpiceDataDistributorActor {
                     // Bounds what one request can make us send; the requester gives up on a set
                     // past this anyway.
                     if !contracts.push(CodeBytes(bytes)) {
-                        tracing::warn!(
+                        tracing::debug!(
                             target: "spice_data_distribution",
                             ?chunk_id,
                             ?requester,
