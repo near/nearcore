@@ -216,12 +216,14 @@ impl SnapshotHostInfo {
     /// Of two infos from the same host, only the one with the greater key is kept.
     /// A host publishes one info per snapshot, so the epoch height orders them. A V1 copy,
     /// such as one relayed by an older node, never replaces a V2 copy of the same epoch.
-    pub(crate) fn freshness(&self) -> (EpochHeight, u8) {
+    /// Of two V2 copies of the same epoch, the one with the legacy signature is kept, since
+    /// nodes on the previous release drop a copy without it.
+    pub(crate) fn freshness(&self) -> (EpochHeight, u8, bool) {
         let version = match self {
             Self::V1(_) => 1,
             Self::V2(_) => 2,
         };
-        (self.epoch_height(), version)
+        (self.epoch_height(), version, self.legacy_signature().is_some())
     }
 
     pub(crate) fn verify(&self) -> Result<(), SnapshotHostInfoVerificationError> {

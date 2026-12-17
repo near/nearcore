@@ -249,6 +249,32 @@ async fn info_without_legacy_signature_is_accepted() {
 }
 
 #[tokio::test]
+async fn info_with_legacy_signature_replaces_copy_without_it() {
+    init_test_logger();
+    let mut rng = make_rng(2947294234);
+    let key = data::make_secret_key(&mut rng);
+    let peer = PeerId::new(key.public_key());
+    let config = Config { snapshot_hosts_cache_size: 100, part_selection_cache_batch_size: 1 };
+    let cache = SnapshotHostsCache::new(config);
+
+    let full = into_v2(make_snapshot_host_info(&peer, 1, vec![ShardId::new(0)], &key));
+    let bare = SnapshotHostInfoV2 { legacy_signature: None, ..full.clone() };
+    let full = Arc::new(SnapshotHostInfo::V2(full));
+    let bare = Arc::new(SnapshotHostInfo::V2(bare));
+
+    let res = cache.insert(vec![bare.clone()], HashSet::new).await;
+    assert_eq!(unwrap(&res), &vec![bare.clone()]);
+    // The copy with the legacy signature takes its place, and is relayed once.
+    let res = cache.insert(vec![full.clone()], HashSet::new).await;
+    assert_eq!(unwrap(&res), &vec![full.clone()]);
+    for info in [&bare, &full] {
+        let res = cache.insert(vec![info.clone()], HashSet::new).await;
+        assert!(unwrap(&res).is_empty());
+    }
+    assert_eq!(cache.get_host_info(&peer), Some(full));
+}
+
+#[tokio::test]
 async fn all_signatures_are_verified() {
     init_test_logger();
     let mut rng = make_rng(2947294234);
