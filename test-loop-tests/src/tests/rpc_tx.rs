@@ -94,11 +94,11 @@ fn test_rpc_send_included_transaction_again_returns_its_outcome() {
     let tx = env.rpc_node().tx_send_money(&sender, &receiver, amount);
     let first = broadcast_tx_commit(&mut env, &tx);
     let second = broadcast_tx_commit(&mut env, &tx);
-    // `broadcast_tx_commit` does not wait for the gas refund, so run until it lands.
-    for receipt_id in first.receipts_outcome.iter().flat_map(|outcome| &outcome.outcome.receipt_ids)
-    {
-        env.rpc_runner().run_until_outcome_available(*receipt_id, Duration::seconds(5));
-    }
+    // `broadcast_tx_commit` does not wait for the gas refund, so run until every receipt is done.
+    env.rpc_runner().run_until(
+        |node| node.get_final_transaction_result(&tx.get_hash()).is_ok(),
+        Duration::seconds(5),
+    );
 
     // Check: the second send returns the outcome of the first instead of an `InvalidNonce` error,
     // and the transfer is applied once: the sender pays the amount and the gas once.
@@ -233,19 +233,13 @@ fn test_rpc_tx_status_includes_cross_contract_receipt() {
     // before it ran (#13872).
     let outcome =
         tx_status(&mut env, call.get_hash(), &user, TxExecutionStatus::ExecutedOptimistic);
-    let function_call_receipts: Vec<_> = outcome
-        .receipts
-        .iter()
-        .filter(|receipt| {
-            matches!(&receipt.receipt, ReceiptEnumView::Action { actions, .. }
-                if actions.iter().any(|action| matches!(action, ActionView::FunctionCall { .. })))
-        })
-        .collect();
-    let [receipt] = function_call_receipts[..] else {
-        panic!("expected one function call receipt, got {function_call_receipts:?}");
+    // The call's own receipt is local, so the status does not list it, and there is no refund.
+    let [receipt] = &outcome.receipts[..] else {
+        panic!("expected only the ext_sha256 receipt, got {:?}", outcome.receipts);
     };
+    assert_eq!(receipt.receipt_id, ext_sha256_receipt_id);
     assert_matches!(&receipt.receipt, ReceiptEnumView::Action { actions, .. }
-        if matches!(&actions[0], ActionView::FunctionCall { method_name, .. } if method_name == "ext_sha256"));
+        if matches!(&actions[..], [ActionView::FunctionCall { method_name, .. }] if method_name == "ext_sha256"));
     let receipt_outcome = outcome
         .final_outcome
         .receipts_outcome
@@ -295,23 +289,8 @@ fn test_rpc_node_without_the_shard_forwards_transaction() {
 
     // Check: the observer cannot check or include the transfer, so it lands only if the observer
     // forwards it. The RPC node reports it final and the amount moved.
-    let response = env
-        .rpc_runner()
-        .run_with_jsonrpc_client(
-            |client| {
-                client.tx(RpcTransactionStatusRequest {
-                    transaction_info: TransactionInfo::TransactionId {
-                        tx_hash: tx.get_hash(),
-                        sender_account_id: sender.clone(),
-                    },
-                    wait_until: TxExecutionStatus::Final,
-                })
-            },
-            Duration::seconds(30),
-        )
-        .unwrap();
-    let outcome = response.final_execution_outcome.unwrap().into_outcome();
-    assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_));
+    let outcome =
+        tx_status(&mut env, tx.get_hash(), &sender, TxExecutionStatus::Final).final_outcome;
     let sender_paid = amount.checked_add(total_tokens_burnt(&outcome)).unwrap();
     assert_eq!(
         env.rpc_node().query_balance(&sender),
