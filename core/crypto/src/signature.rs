@@ -235,6 +235,14 @@ impl Debug for MlDsa65PublicKeyHandle {
     }
 }
 
+/// Same form as in `PublicKeyHandle::MlDsa65`: `ml-dsa-65-hash:<base58>`. `Debug` prints the bare
+/// base58 and stays that way, so existing debug output does not change.
+impl Display for MlDsa65PublicKeyHandle {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
+        Display::fmt(&PublicKeyHandle::MlDsa65(*self), f)
+    }
+}
+
 /// Serialized the same way as `PublicKeyHandle::MlDsa65`: `ml-dsa-65-hash:<base58>`.
 impl serde::Serialize for MlDsa65PublicKeyHandle {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {

@@ -53,7 +53,7 @@ use near_primitives::types::{
     ShardId,
 };
 use near_primitives::utils::from_timestamp;
-use near_primitives::validator_signer::{InMemoryValidatorSigner, ValidatorSigner};
+use near_primitives::validator_signer::{InMemoryValidatorSigner, PqSigner, ValidatorSigner};
 use near_primitives::version::PROTOCOL_VERSION;
 #[cfg(feature = "rosetta_rpc")]
 use near_rosetta_rpc::RosettaRpcConfig;
@@ -104,6 +104,7 @@ pub const FAST_MAX_BLOCK_PRODUCTION_DELAY: i64 = 500;
 pub const CONFIG_FILENAME: &str = "config.json";
 pub const NODE_KEY_FILE: &str = "node_key.json";
 pub const VALIDATOR_KEY_FILE: &str = "validator_key.json";
+pub const VALIDATOR_PQ_KEY_FILE: &str = "validator_pq_key.json";
 
 pub const NETWORK_TELEMETRY_URL: &str = "https://telemetry.nearone.org/nodes";
 
@@ -225,6 +226,9 @@ pub struct Config {
     pub genesis_file: String,
     pub genesis_records_file: Option<String>,
     pub validator_key_file: String,
+    /// Optional ML-DSA-65 key of the validator, in the format of the validator key file. A
+    /// missing or invalid file is not an error: the node runs without the key.
+    pub validator_pq_key_file: String,
     pub node_key_file: String,
     #[cfg(feature = "json_rpc")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -495,6 +499,7 @@ impl Default for Config {
             genesis_file: GENESIS_CONFIG_FILENAME.to_string(),
             genesis_records_file: None,
             validator_key_file: VALIDATOR_KEY_FILE.to_string(),
+            validator_pq_key_file: VALIDATOR_PQ_KEY_FILE.to_string(),
             node_key_file: NODE_KEY_FILE.to_string(),
             #[cfg(feature = "json_rpc")]
             rpc: Some(RpcConfig::default()),
@@ -936,6 +941,9 @@ impl NearConfig {
 
         self.config.write_to_file(&dir.join(CONFIG_FILENAME)).expect("Error writing config");
 
+        // The ML-DSA key file is not written on purpose. The state dump that calls this builds a
+        // genesis without ML-DSA key hashes, so a copied key would only trigger the key mismatch
+        // warning in the new home dir.
         if let Some(validator_signer) = &self.validator_signer.get() {
             validator_signer
                 .write_to_file(&dir.join(&self.config.validator_key_file))
@@ -1765,18 +1773,58 @@ impl From<NodeKeyFile> for KeyFile {
     }
 }
 
-pub fn load_validator_key(validator_file: &Path) -> anyhow::Result<Option<Arc<ValidatorSigner>>> {
+/// Loads the validator signer. The ML-DSA-65 key in `pq_key_file` is optional: if the file is
+/// missing, undecodable or holds another kind of key, the signer has no ML-DSA key and the
+/// result is still `Ok`, so a bad file never stops the node or cancels a config reload.
+pub fn load_validator_key(
+    validator_file: &Path,
+    pq_key_file: &Path,
+) -> anyhow::Result<Option<Arc<ValidatorSigner>>> {
     if !validator_file.exists() {
         return Ok(None);
     }
-    match InMemoryValidatorSigner::from_file(&validator_file) {
-        Ok(signer) => Ok(Some(Arc::new(signer))),
-        Err(_) => {
-            let error_message =
-                format!("Failed initializing validator signer from {}", validator_file.display());
-            Err(anyhow!(error_message))
+    let Ok(signer) = InMemorySigner::from_file(validator_file) else {
+        return Err(anyhow!(
+            "Failed initializing validator signer from {}",
+            validator_file.display()
+        ));
+    };
+    let validator_signer = match load_pq_signer(pq_key_file) {
+        Some(pq_signer) => {
+            tracing::info!(
+                target: "neard",
+                pq_key_file = %pq_key_file.display(),
+                pq_key_hash = %pq_signer.key_hash(),
+                "loaded the validator ML-DSA key"
+            );
+            InMemoryValidatorSigner::from_signer_with_pq(signer, pq_signer)
         }
-    }
+        None => InMemoryValidatorSigner::from_signer(signer),
+    };
+    Ok(Some(Arc::new(validator_signer)))
+}
+
+/// Returns `None` if there is no usable ML-DSA-65 key. A bad file is logged, a missing one is not.
+fn load_pq_signer(pq_key_file: &Path) -> Option<PqSigner> {
+    read_pq_signer(pq_key_file)
+        .inspect_err(|err| {
+            tracing::warn!(
+                target: "neard",
+                pq_key_file = %pq_key_file.display(),
+                "ignoring the validator ML-DSA key file: {err:#}"
+            );
+        })
+        .ok()
+        .flatten()
+}
+
+fn read_pq_signer(pq_key_file: &Path) -> anyhow::Result<Option<PqSigner>> {
+    let signer = match InMemorySigner::from_file(pq_key_file) {
+        Ok(signer) => signer,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    Ok(Some(PqSigner::try_from(signer)?))
 }
 
 pub fn load_config(
@@ -1793,7 +1841,8 @@ pub fn load_config(
     };
 
     let validator_file: PathBuf = dir.join(&config.validator_key_file);
-    let validator_signer = match load_validator_key(&validator_file) {
+    let pq_key_file: PathBuf = dir.join(&config.validator_pq_key_file);
+    let validator_signer = match load_validator_key(&validator_file, &pq_key_file) {
         Ok(validator_signer) => validator_signer,
         Err(e) => {
             validation_errors.push_validator_key_file_error(e.to_string());
@@ -1897,14 +1946,15 @@ pub fn load_test_config(seed: &str, addr: tcp::ListenerAddr, genesis: Genesis) -
 #[cfg(test)]
 mod tests {
     use crate::config::{
-        CONFIG_FILENAME, Config, create_localnet_configs, generate_or_load_key, init_configs,
+        CONFIG_FILENAME, Config, VALIDATOR_PQ_KEY_FILE, create_localnet_configs,
+        generate_or_load_key, init_configs, load_config, load_validator_key,
     };
     use itertools::Itertools;
     use near_async::time::Duration;
     use near_chain_configs::{
         AdversarialMode, GCConfig, Genesis, GenesisValidationMode, TrackedShardsConfig,
     };
-    use near_crypto::InMemorySigner;
+    use near_crypto::{InMemorySigner, KeyType, PublicKey};
     use near_primitives::types::{AccountId, NumShards, ShardId};
     use near_store::ShardUId;
     use serde_json::json;
@@ -1924,6 +1974,120 @@ mod tests {
         assert_eq!(config.receipt_to_tx_max_hint_window, None);
         assert_eq!(config.receipt_to_tx_max_hop_distance, None);
         assert_eq!(config.receipt_to_tx_max_outcomes_per_request, None);
+    }
+
+    #[test]
+    fn test_validator_pq_key_file_default() {
+        let config: Config = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(config.validator_pq_key_file, "validator_pq_key.json");
+        let config: Config =
+            serde_json::from_value(json!({ "validator_pq_key_file": "pq.json" })).unwrap();
+        assert_eq!(config.validator_pq_key_file, "pq.json");
+    }
+
+    fn write_key(path: &Path, key_type: KeyType, seed: &str) -> PublicKey {
+        let account_id = AccountId::from_str("validator.near").unwrap();
+        let signer = InMemorySigner::from_seed(account_id, key_type, seed);
+        signer.write_to_file(path).unwrap();
+        signer.public_key()
+    }
+
+    /// The ML-DSA key is optional: only a valid ML-DSA-65 key file gives the signer a key, and
+    /// nothing else about the file can make loading fail.
+    #[test]
+    fn test_load_validator_key_with_pq_key() {
+        let dir = tempdir().unwrap();
+        let validator_file = dir.path().join("validator_key.json");
+        let pq_file = dir.path().join("validator_pq_key.json");
+        let ed25519_key = write_key(&validator_file, KeyType::ED25519, "validator");
+        let load = || load_validator_key(&validator_file, &pq_file).unwrap().unwrap();
+
+        // Missing file.
+        let signer = load();
+        assert_eq!(signer.public_key(), ed25519_key);
+        assert_eq!(signer.pq_public_key(), None);
+
+        // Valid file.
+        let pq_key = write_key(&pq_file, KeyType::MLDSA65, "pq");
+        let signer = load();
+        assert_eq!(signer.public_key(), ed25519_key);
+        assert_eq!(signer.pq_public_key(), Some(pq_key));
+
+        // Undecodable file.
+        std::fs::write(&pq_file, "not a key file").unwrap();
+        let signer = load();
+        assert_eq!(signer.public_key(), ed25519_key);
+        assert_eq!(signer.pq_public_key(), None);
+
+        // A key of another kind.
+        write_key(&pq_file, KeyType::ED25519, "not post-quantum");
+        let signer = load();
+        assert_eq!(signer.public_key(), ed25519_key);
+        assert_eq!(signer.pq_public_key(), None);
+    }
+
+    #[test]
+    fn test_load_validator_key_ignores_pq_key_without_validator_key() {
+        let dir = tempdir().unwrap();
+        let pq_file = dir.path().join("validator_pq_key.json");
+        write_key(&pq_file, KeyType::MLDSA65, "pq");
+        let validator_file = dir.path().join("validator_key.json");
+        assert!(load_validator_key(&validator_file, &pq_file).unwrap().is_none());
+    }
+
+    /// A bad validator key file still fails, whatever the ML-DSA key file holds.
+    #[test]
+    fn test_load_validator_key_fails_on_bad_validator_key() {
+        let dir = tempdir().unwrap();
+        let validator_file = dir.path().join("validator_key.json");
+        let pq_file = dir.path().join("validator_pq_key.json");
+        write_key(&pq_file, KeyType::MLDSA65, "pq");
+        std::fs::write(&validator_file, "not a key file").unwrap();
+        assert!(load_validator_key(&validator_file, &pq_file).is_err());
+    }
+
+    /// The same through `load_config`, which is what `neard run` calls.
+    #[test]
+    fn test_load_config_with_validator_pq_key() {
+        let dir = tempdir().unwrap();
+        init_configs(
+            dir.path(),
+            Some("localnet".to_string()),
+            Some(AccountId::from_str("account.near").unwrap()),
+            Some("seed1"),
+            1,
+            false,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let load = || {
+            let near_config = load_config(dir.path(), GenesisValidationMode::UnsafeFast).unwrap();
+            near_config.validator_signer.get().unwrap()
+        };
+        assert_eq!(load().pq_public_key(), None);
+
+        let pq_file = dir.path().join(VALIDATOR_PQ_KEY_FILE);
+        let pq_key = write_key(&pq_file, KeyType::MLDSA65, "pq");
+        assert_eq!(load().pq_public_key(), Some(pq_key.clone()));
+
+        // A bad file does not fail the start.
+        std::fs::write(&pq_file, "not a key file").unwrap();
+        assert_eq!(load().pq_public_key(), None);
+
+        // The file name comes from the config.
+        write_key(&dir.path().join("custom_pq_key.json"), KeyType::MLDSA65, "pq");
+        let config_path = dir.path().join(CONFIG_FILENAME);
+        let mut config = Config::from_file_skip_validation(&config_path).unwrap();
+        config.validator_pq_key_file = "custom_pq_key.json".to_string();
+        config.write_to_file(&config_path).unwrap();
+        assert_eq!(load().pq_public_key(), Some(pq_key));
     }
 
     #[test]
