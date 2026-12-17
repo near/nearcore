@@ -33,7 +33,7 @@ the virtualenv is configured:
 ```
 cd pytest
 . .env/bin/activate
-python tests/sanity/concurrent_function_calls.py
+python tests/sanity/validator_switch_key_quick.py
 ```
 
 This will run the most basic tests that spin up a small cluster locally and wait
@@ -70,7 +70,7 @@ following config:
 and run the test with the following command:
 
 ```shell
-NEAR_PYTEST_CONFIG=<path to config> python tests/sanity/concurrent_function_calls.py
+NEAR_PYTEST_CONFIG=<path to config> python tests/sanity/validator_switch_key_quick.py
 ```
 
 # Writing tests

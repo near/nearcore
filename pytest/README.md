@@ -19,7 +19,7 @@ then execute the test file using python.  For example:
     cargo build
     cd pytest
     python3 -m pip install -U -r requirements.txt
-    python3 tests/sanity/concurrent_function_calls.py
+    python3 tests/sanity/validator_switch_key_quick.py
 
 After the test finishes, log files and other result data from running
 each node will be located in a `~/.near/test#_finished` directory

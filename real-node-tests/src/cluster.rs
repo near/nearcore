@@ -182,8 +182,32 @@ impl Node {
 
     /// Sends `tx` and waits until it and all its receipts are final. Returns the RPC result.
     pub fn send_tx_and_wait(&self, tx: &SignedTransaction) -> Value {
+        self.send_tx_until(tx, "FINAL")
+    }
+
+    /// Sends `tx` without waiting for it to be included.
+    pub fn send_tx_async(&self, tx: &SignedTransaction) {
+        self.send_tx_until(tx, "NONE");
+    }
+
+    /// Waits until `tx`, sent earlier, and all its receipts are final. Returns the RPC result.
+    pub fn wait_tx_final(&self, tx: &SignedTransaction) -> Value {
+        self.rpc(
+            "tx",
+            json!({
+                "tx_hash": tx.get_hash(),
+                "sender_account_id": tx.transaction.signer_id(),
+                "wait_until": "FINAL",
+            }),
+        )
+    }
+
+    fn send_tx_until(&self, tx: &SignedTransaction, wait_until: &str) -> Value {
         let signed_tx_base64 = to_base64(&borsh::to_vec(tx).unwrap());
-        self.rpc("send_tx", json!({ "signed_tx_base64": signed_tx_base64, "wait_until": "FINAL" }))
+        self.rpc(
+            "send_tx",
+            json!({ "signed_tx_base64": signed_tx_base64, "wait_until": wait_until }),
+        )
     }
 
     /// Runs until the node's head is at `height` or above.
@@ -229,6 +253,17 @@ pub fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "condition not met within {timeout:?}");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// The code of test contract `name` (for example `backwards_compatible_rs_contract.wasm`), as
+/// built into the `neard` under test.
+pub fn test_contract(name: &str) -> Vec<u8> {
+    let output = Command::new(neard_binary())
+        .args(["dump-test-contracts", "--contract-name", name])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "neard dump-test-contracts {name} failed");
+    output.stdout
 }
 
 /// The `neard` to run: `NEARD_PATH`, or `target/debug/neard` from the repository root, which is

@@ -5,6 +5,9 @@ expensive real-node-tests real_node_tests tests::block_production::ultra_slow_te
 expensive real-node-tests real_node_tests tests::catchup_flat_storage_deletions::ultra_slow_test_catchup_flat_storage_deletions
 expensive real-node-tests real_node_tests tests::catchup_flat_storage_deletions::ultra_slow_test_catchup_flat_storage_deletions --features nightly
 expensive real-node-tests real_node_tests tests::catchup_flat_storage_deletions::ultra_slow_test_catchup_flat_storage_deletions --features nightly,protocol_feature_spice
+expensive real-node-tests real_node_tests tests::concurrent_function_calls::ultra_slow_test_concurrent_function_calls
+expensive real-node-tests real_node_tests tests::concurrent_function_calls::ultra_slow_test_concurrent_function_calls --features nightly
+expensive real-node-tests real_node_tests tests::concurrent_function_calls::ultra_slow_test_concurrent_function_calls --features nightly,protocol_feature_spice
 
 # catchup tests
 expensive test-loop-tests test_loop_tests tests::catching_up::ultra_slow_test_catchup_random_single_part_sync
