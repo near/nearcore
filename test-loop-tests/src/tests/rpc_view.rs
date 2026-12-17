@@ -1,23 +1,29 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
 use crate::utils::account::create_account_id;
+use crate::utils::node::total_tokens_burnt;
 use near_async::time::Duration;
 use near_jsonrpc_primitives::types::query::{QueryResponseKind, RpcQueryRequest};
 use near_o11y::testonly::init_test_logger;
+use near_primitives::fees::tx_cost;
 use near_primitives::hash::CryptoHash;
 use near_primitives::types::{AccountId, Balance, BlockId, BlockReference, Finality};
+use near_primitives::version::PROTOCOL_VERSION;
 use near_primitives::views::QueryRequest;
 
 #[test]
 fn test_rpc_view_account_by_finality() {
     init_test_logger();
 
-    // Setup: an RPC node and two user accounts.
+    // Setup: an RPC node, two user accounts and a fixed gas price.
     let sender = create_account_id("sender");
     let receiver = create_account_id("receiver");
+    let gas_price = Balance::from_yoctonear(100_000_000);
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
         .add_user_accounts([&sender, &receiver], Balance::from_near(10))
+        // Equal min and max keep the gas price fixed, so `tx_cost` at this price is the exact charge.
+        .gas_prices(gas_price, gas_price)
         .build();
     let sender_balance = env.rpc_node().query_balance(&sender);
     let receiver_balance = env.rpc_node().query_balance(&receiver);
@@ -26,6 +32,8 @@ fn test_rpc_view_account_by_finality() {
     // block before it applied the transaction, and the block before that has neither.
     let amount = Balance::from_near(1);
     let tx = env.rpc_node().tx_send_money(&sender, &receiver, amount);
+    let config = env.rpc_node().client().runtime_adapter.get_runtime_config(PROTOCOL_VERSION);
+    let charge = tx_cost(config, &tx.transaction, gas_price).unwrap().total_cost;
     env.rpc_node().submit_tx(tx.clone());
     env.rpc_runner().run_until_outcome_available(tx.get_hash(), Duration::seconds(5));
     let receipt_id = env.rpc_node().tx_receipt_id(tx.get_hash());
@@ -44,7 +52,7 @@ fn test_rpc_view_account_by_finality() {
     let (hash, sender_now, receiver_now) =
         view_balances(&mut env, BlockReference::Finality(Finality::None), &sender, &receiver);
     assert_eq!(hash, *head.hash());
-    assert!(sender_now < sender_balance);
+    assert_eq!(sender_now, sender_balance.checked_sub(charge).unwrap());
     assert_eq!(receiver_now, receiver_balance.checked_add(amount).unwrap());
 
     let (hash, sender_ds, receiver_ds) =
@@ -64,12 +72,16 @@ fn test_rpc_view_account_by_finality() {
 fn test_rpc_view_account_at_old_block() {
     init_test_logger();
 
-    // Setup: an RPC node and two user accounts. Save an executed block from before the transfer.
+    // Setup: an RPC node, two user accounts and a fixed gas price. Save an executed block from
+    // before the transfer.
     let sender = create_account_id("sender");
     let receiver = create_account_id("receiver");
+    let gas_price = Balance::from_yoctonear(100_000_000);
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
         .add_user_accounts([&sender, &receiver], Balance::from_near(10))
+        // Equal min and max keep the gas price fixed, so `tx_cost` at this price is the exact charge.
+        .gas_prices(gas_price, gas_price)
         .build();
     let old_block = env.rpc_node().last_executed();
     let sender_balance = env.rpc_node().query_balance(&sender);
@@ -79,14 +91,15 @@ fn test_rpc_view_account_at_old_block() {
     // block, so its state is history that the in-memory trie no longer holds.
     let amount = Balance::from_near(1);
     let tx = env.rpc_node().tx_send_money(&sender, &receiver, amount);
-    env.rpc_runner().run_tx(tx, Duration::seconds(5));
+    let outcome = env.rpc_runner().execute_tx(tx, Duration::seconds(5)).unwrap();
     env.rpc_runner()
         .run_until(|node| node.final_head().height > old_block.height + 5, Duration::seconds(10));
 
     // Check: the final block has the transfer, and the old block still has the old balances.
     let (_, sender_final, receiver_final) =
         view_balances(&mut env, BlockReference::Finality(Finality::Final), &sender, &receiver);
-    assert!(sender_final < sender_balance);
+    let sender_paid = amount.checked_add(total_tokens_burnt(&outcome)).unwrap();
+    assert_eq!(sender_final, sender_balance.checked_sub(sender_paid).unwrap());
     assert_eq!(receiver_final, receiver_balance.checked_add(amount).unwrap());
 
     let old_block_reference = BlockReference::BlockId(BlockId::Height(old_block.height));
