@@ -100,6 +100,7 @@ impl NeardCmd {
 
         match neard_cmd.subcmd {
             NeardSubCommand::Init(cmd) => cmd.run(&home_dir)?,
+            NeardSubCommand::InitValidatorPqKey(cmd) => cmd.run(&home_dir)?,
             NeardSubCommand::Localnet(cmd) => cmd.run(&home_dir),
             NeardSubCommand::Run(cmd) => cmd.run(
                 &home_dir,
@@ -215,6 +216,9 @@ impl NeardOpts {
 pub(super) enum NeardSubCommand {
     /// Initializes NEAR configuration
     Init(InitCmd),
+
+    /// Creates the ML-DSA key of the validator node and prints the hybrid staking key for it
+    InitValidatorPqKey(InitValidatorPqKeyCmd),
 
     /// Runs NEAR node
     Run(RunCmd),
@@ -423,6 +427,30 @@ impl InitCmd {
             self.max_gas_burnt_view,
         )
         .context("Failed to initialize configs")
+    }
+}
+
+#[derive(clap::Parser)]
+pub(super) struct InitValidatorPqKeyCmd {
+    /// Validator key file whose ed25519 key goes into the staking key. Defaults to the
+    /// `validator_key_file` of config.json in the home directory.
+    #[clap(long)]
+    validator_key_file: Option<PathBuf>,
+    /// Replace the ML-DSA key file if it exists. By default an existing file is left
+    /// untouched and the staking key is printed for its key.
+    #[clap(long)]
+    force: bool,
+}
+
+impl InitValidatorPqKeyCmd {
+    pub(super) fn run(&self, home_dir: &Path) -> anyhow::Result<()> {
+        let staking_key = nearcore::init_validator_pq_key(
+            home_dir,
+            self.validator_key_file.as_deref(),
+            self.force,
+        )?;
+        println!("{}", staking_key.to_public_key());
+        Ok(())
     }
 }
 

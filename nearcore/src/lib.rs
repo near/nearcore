@@ -1,5 +1,7 @@
 pub use crate::config::NightshadeRuntimeExt;
-pub use crate::config::{NearConfig, init_configs, load_config, load_test_config};
+pub use crate::config::{
+    NearConfig, init_configs, init_validator_pq_key, load_config, load_test_config,
+};
 #[cfg(feature = "json_rpc")]
 use crate::entity_debug::EntityDebugHandlerImpl;
 use crate::metrics::spawn_trie_metrics_loop;

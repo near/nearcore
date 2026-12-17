@@ -305,9 +305,15 @@ no hash is registered.
   both hashes (`current_validators` and `next_validators` of the `validators`
   RPC response do not show the registered one) and runs on. Unlike an Ed25519
   mismatch, this never panics.
-- Not covered: a command that generates the file, holding the old and the new
-  key while a validator changes its key, and a warning that the registered hash
-  changes in the next epoch.
+- `neard init-validator-pq-key` creates the file and prints the hybrid staking
+  key for the pool owner to set in the staking pool contract: the Ed25519 key
+  from `validator_key.json` (or from `--validator-key-file`) followed by the
+  hash of the ML-DSA key, as a `secp256k1:` string (§9). The new file gets the
+  account id of the validator key. An existing file is left untouched, with a
+  warning on stderr, and the command prints the staking key for its key.
+  `--force` replaces the file. Only the staking key goes to stdout.
+- Not covered: holding the old and the new key while a validator changes its
+  key, and a warning that the registered hash changes in the next epoch.
 
 ## Caveats
 

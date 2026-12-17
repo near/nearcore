@@ -36,7 +36,7 @@ use near_chain_configs::{
     default_view_access_keys_limit, default_view_client_threads, get_initial_supply,
 };
 use near_config_utils::{DownloadConfigType, ValidationError, ValidationErrors};
-use near_crypto::{InMemorySigner, KeyFile, KeyType, PublicKey, Signer};
+use near_crypto::{InMemorySigner, KeyFile, KeyType, PublicKey, SecretKey, Signer, StakingKey};
 use near_epoch_manager::EpochManagerHandle;
 #[cfg(feature = "json_rpc")]
 use near_jsonrpc::RpcConfig;
@@ -1827,6 +1827,64 @@ fn read_pq_signer(pq_key_file: &Path) -> anyhow::Result<Option<PqSigner>> {
     Ok(Some(PqSigner::try_from(signer)?))
 }
 
+/// Makes the ML-DSA-65 key of the validator node and returns the hybrid staking key for it: the
+/// ed25519 key from the validator key file together with the hash of the ML-DSA key.
+///
+/// An existing ML-DSA key file is left untouched and its key is used, unless `force` is set. A
+/// new file gets the account id of the validator key.
+pub fn init_validator_pq_key(
+    dir: &Path,
+    validator_key_file: Option<&Path>,
+    force: bool,
+) -> anyhow::Result<StakingKey> {
+    let config = Config::from_file(&dir.join(CONFIG_FILENAME))?;
+    let validator_key_file =
+        validator_key_file.map_or_else(|| dir.join(&config.validator_key_file), Path::to_path_buf);
+    let pq_key_file = dir.join(&config.validator_pq_key_file);
+
+    let validator_key = KeyFile::from_file(&validator_key_file).with_context(|| {
+        format!("failed to read the validator key from {}", validator_key_file.display())
+    })?;
+    let PublicKey::ED25519(ed25519) = validator_key.public_key else {
+        bail!("the validator key in {} is not an ed25519 key", validator_key_file.display());
+    };
+
+    let existing = if force {
+        None
+    } else {
+        read_pq_signer(&pq_key_file).with_context(|| {
+            format!(
+                "failed to read the ML-DSA key from {}, pass --force to replace the file",
+                pq_key_file.display()
+            )
+        })?
+    };
+    let pq_signer = match existing {
+        Some(pq_signer) => {
+            tracing::warn!(
+                target: "neard",
+                pq_key_file = %pq_key_file.display(),
+                "the ML-DSA key file already exists and is left untouched, pass --force to replace it"
+            );
+            pq_signer
+        }
+        None => {
+            let secret_key = SecretKey::from_random(KeyType::MLDSA65);
+            let signer = InMemorySigner::from_secret_key(validator_key.account_id, secret_key);
+            signer.write_to_file(&pq_key_file).with_context(|| {
+                format!("failed to save the ML-DSA key to {}", pq_key_file.display())
+            })?;
+            tracing::info!(
+                target: "neard",
+                pq_key_file = %pq_key_file.display(),
+                "generated the validator ML-DSA key"
+            );
+            PqSigner::try_from(signer)?
+        }
+    };
+    Ok(StakingKey::Hybrid { ed25519, pq_hash: pq_signer.key_hash() })
+}
+
 pub fn load_config(
     dir: &Path,
     genesis_validation: GenesisValidationMode,
@@ -1947,21 +2005,22 @@ pub fn load_test_config(seed: &str, addr: tcp::ListenerAddr, genesis: Genesis) -
 mod tests {
     use crate::config::{
         CONFIG_FILENAME, Config, VALIDATOR_PQ_KEY_FILE, create_localnet_configs,
-        generate_or_load_key, init_configs, load_config, load_validator_key,
+        generate_or_load_key, init_configs, init_validator_pq_key, load_config, load_validator_key,
+        read_pq_signer,
     };
     use itertools::Itertools;
     use near_async::time::Duration;
     use near_chain_configs::{
         AdversarialMode, GCConfig, Genesis, GenesisValidationMode, TrackedShardsConfig,
     };
-    use near_crypto::{InMemorySigner, KeyType, PublicKey};
+    use near_crypto::{InMemorySigner, KeyFile, KeyType, PublicKey, StakingKey};
     use near_primitives::types::{AccountId, NumShards, ShardId};
     use near_store::ShardUId;
     use serde_json::json;
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::str::FromStr;
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
 
     #[test]
     fn config_deserialization_with_missing_receipt_to_tx_fields() {
@@ -2088,6 +2147,81 @@ mod tests {
         config.validator_pq_key_file = "custom_pq_key.json".to_string();
         config.write_to_file(&config_path).unwrap();
         assert_eq!(load().pq_public_key(), Some(pq_key));
+    }
+
+    /// A home dir with the default config and an ed25519 validator key.
+    fn home_dir_with_validator_key() -> (TempDir, PublicKey) {
+        let dir = tempdir().unwrap();
+        Config::default().write_to_file(&dir.path().join(CONFIG_FILENAME)).unwrap();
+        let validator_key =
+            write_key(&dir.path().join("validator_key.json"), KeyType::ED25519, "validator");
+        (dir, validator_key)
+    }
+
+    #[test]
+    fn test_init_validator_pq_key() {
+        let (dir, validator_key) = home_dir_with_validator_key();
+        let PublicKey::ED25519(ed25519) = validator_key else { panic!("not ed25519") };
+        let pq_file = dir.path().join(VALIDATOR_PQ_KEY_FILE);
+
+        // The key that gets printed parses as the hybrid staking key for the new file.
+        let staking_key = init_validator_pq_key(dir.path(), None, false).unwrap();
+        let pq_signer = read_pq_signer(&pq_file).unwrap().unwrap();
+        let printed = staking_key.to_public_key().to_string();
+        assert!(printed.starts_with("secp256k1:"));
+        assert_eq!(
+            StakingKey::from(printed.parse::<PublicKey>().unwrap()),
+            StakingKey::Hybrid { ed25519, pq_hash: pq_signer.key_hash() }
+        );
+        let key_file = KeyFile::from_file(&pq_file).unwrap();
+        assert_eq!(key_file.account_id, AccountId::from_str("validator.near").unwrap());
+
+        // The next run leaves the file untouched and prints the same key.
+        let contents = std::fs::read(&pq_file).unwrap();
+        assert_eq!(init_validator_pq_key(dir.path(), None, false).unwrap(), staking_key);
+        assert_eq!(std::fs::read(&pq_file).unwrap(), contents);
+
+        // With `force` the file gets a new key.
+        let new_staking_key = init_validator_pq_key(dir.path(), None, true).unwrap();
+        assert_ne!(std::fs::read(&pq_file).unwrap(), contents);
+        assert_ne!(new_staking_key, staking_key);
+        assert_eq!(new_staking_key.ed25519(), staking_key.ed25519());
+        let new_pq_signer = read_pq_signer(&pq_file).unwrap().unwrap();
+        assert_eq!(new_staking_key.pq_hash(), Some(&new_pq_signer.key_hash()));
+    }
+
+    #[test]
+    fn test_init_validator_pq_key_with_custom_validator_key_file() {
+        let (dir, _) = home_dir_with_validator_key();
+        let custom_file = dir.path().join("custom_validator_key.json");
+        let custom_key = write_key(&custom_file, KeyType::ED25519, "custom");
+        let PublicKey::ED25519(custom_ed25519) = custom_key else { panic!("not ed25519") };
+
+        let staking_key = init_validator_pq_key(dir.path(), Some(&custom_file), false).unwrap();
+        assert_eq!(staking_key.ed25519(), Some(&custom_ed25519));
+    }
+
+    #[test]
+    fn test_init_validator_pq_key_rejects_bad_files() {
+        let (dir, _) = home_dir_with_validator_key();
+        let pq_file = dir.path().join(VALIDATOR_PQ_KEY_FILE);
+        let validator_file = dir.path().join("validator_key.json");
+
+        // A bad validator key file does not leave an ML-DSA key file behind.
+        write_key(&validator_file, KeyType::SECP256K1, "validator");
+        assert!(init_validator_pq_key(dir.path(), None, false).is_err());
+        std::fs::remove_file(&validator_file).unwrap();
+        assert!(init_validator_pq_key(dir.path(), None, false).is_err());
+        assert!(!pq_file.exists());
+
+        // A bad ML-DSA key file is not replaced unless `force` is set.
+        write_key(&validator_file, KeyType::ED25519, "validator");
+        write_key(&pq_file, KeyType::ED25519, "not-pq");
+        let contents = std::fs::read(&pq_file).unwrap();
+        assert!(init_validator_pq_key(dir.path(), None, false).is_err());
+        assert_eq!(std::fs::read(&pq_file).unwrap(), contents);
+        assert!(init_validator_pq_key(dir.path(), None, true).is_ok());
+        assert!(read_pq_signer(&pq_file).unwrap().is_some());
     }
 
     #[test]

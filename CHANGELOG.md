@@ -24,6 +24,7 @@
 * Nodes now enforce [`network.decode_memory_limits`](docs/advanced_configuration/networking.md#decode-memory-limits) on borsh message bodies. They drop a message that takes up more memory than its limit and keep the connection open. ([#16925](https://github.com/near/nearcore/pull/16925))
 * The new histogram `near_peer_message_decode_charged_bytes` shows how much memory decoded borsh messages take up, by message size class. `near_dropped_message_by_type_and_reason_count` reports messages over their limit as `DecodeMemoryLimitExceeded`. ([#16925](https://github.com/near/nearcore/pull/16925))
 * A validator node can hold an optional ML-DSA-65 key in `validator_pq_key.json`, beside `validator_key.json`. The file name is the new `validator_pq_key_file` option of `config.json`. The key is loaded at start and at each config reload. A missing file is normal, and an undecodable file or one with another kind of key is skipped with a warning, so it never stops the node or cancels a reload. Once per epoch the node warns if the hash of this key differs from the key hash registered on chain for its validator account. Nothing signs with the key yet.
+* The new command `neard init-validator-pq-key` creates the ML-DSA-65 key file of a validator node and prints the hybrid staking key for it, to set in the staking pool contract. It takes the Ed25519 key from `validator_key.json`, or from `--validator-key-file`. An existing key file is left untouched, with a warning on stderr, and the command prints the staking key for its key. `--force` replaces the file.
 
 ## [2.15.0]
 
