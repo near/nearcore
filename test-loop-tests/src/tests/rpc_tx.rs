@@ -1,6 +1,7 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
 use crate::utils::account::create_account_id;
+use crate::utils::node::{assert_receipts_match_outcomes, total_tokens_burnt};
 use assert_matches::assert_matches;
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
@@ -17,7 +18,6 @@ use near_primitives::views::{
     FinalExecutionOutcomeWithReceiptView, FinalExecutionStatus, ReceiptEnumView, TxExecutionStatus,
 };
 use serde_json::json;
-use std::collections::HashSet;
 
 #[test]
 fn test_rpc_tx_status_by_signed_transaction_after_inclusion() {
@@ -85,6 +85,7 @@ fn test_rpc_send_included_transaction_again_returns_its_outcome() {
         .enable_rpc()
         .add_user_accounts([&sender, &receiver], Balance::from_near(10))
         .build();
+    let sender_balance = env.rpc_node().query_balance(&sender);
     let receiver_balance = env.rpc_node().query_balance(&receiver);
 
     // Apply: send a transfer, then send the same signed transaction again after it is executed,
@@ -93,11 +94,21 @@ fn test_rpc_send_included_transaction_again_returns_its_outcome() {
     let tx = env.rpc_node().tx_send_money(&sender, &receiver, amount);
     let first = broadcast_tx_commit(&mut env, &tx);
     let second = broadcast_tx_commit(&mut env, &tx);
+    // `broadcast_tx_commit` does not wait for the gas refund, so run until it lands.
+    for receipt_id in first.receipts_outcome.iter().flat_map(|outcome| &outcome.outcome.receipt_ids)
+    {
+        env.rpc_runner().run_until_outcome_available(*receipt_id, Duration::seconds(5));
+    }
 
     // Check: the second send returns the outcome of the first instead of an `InvalidNonce` error,
-    // and the transfer is applied once.
+    // and the transfer is applied once: the sender pays the amount and the gas once.
     assert_eq!(second.transaction.id(), first.transaction.id());
     assert_matches!(second.status, FinalExecutionStatus::SuccessValue(_));
+    let sender_paid = amount.checked_add(total_tokens_burnt(&first)).unwrap();
+    assert_eq!(
+        env.rpc_node().query_balance(&sender),
+        sender_balance.checked_sub(sender_paid).unwrap()
+    );
     assert_eq!(
         env.rpc_node().query_balance(&receiver),
         receiver_balance.checked_add(amount).unwrap()
@@ -108,31 +119,34 @@ fn test_rpc_send_included_transaction_again_returns_its_outcome() {
 fn test_rpc_tx_status_lists_receipts_of_outcomes() {
     init_test_logger();
 
-    // Setup: an RPC node and two user accounts.
+    // Setup: an RPC node, a sender, and a contract account with the test contract.
     let sender = create_account_id("sender");
-    let receiver = create_account_id("receiver");
+    let contract = create_account_id("contract");
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
-        .add_user_accounts([&sender, &receiver], Balance::from_near(100))
+        .add_user_accounts([&sender, &contract], Balance::from_near(100))
         .build();
 
-    // Apply and check: for a transfer, a contract deploy and a function call, the status lists a
-    // receipt for every receipt outcome.
-    let transfer = env.rpc_node().tx_send_money(&sender, &receiver, Balance::from_near(1));
-    broadcast_tx_commit(&mut env, &transfer);
-    let outcome = tx_status(&mut env, transfer.get_hash(), &sender);
+    // Apply and check: a contract deploy goes to the signer's own account, so its only receipt is
+    // the local one, which the status does not list.
+    let deploy = env.rpc_node().tx_deploy_test_contract(&contract);
+    broadcast_tx_commit(&mut env, &deploy);
+    let outcome = tx_status(&mut env, deploy.get_hash(), &contract);
+    assert_eq!(outcome.receipts, vec![]);
     assert_receipts_match_outcomes(&outcome);
 
-    let deploy = env.rpc_node().tx_deploy_test_contract(&sender);
-    broadcast_tx_commit(&mut env, &deploy);
-    let outcome = tx_status(&mut env, deploy.get_hash(), &sender);
+    // Apply and check: a transfer and a function call go to another account, so the status lists
+    // a receipt for every receipt outcome, the receipt the transaction created included.
+    let transfer = env.rpc_node().tx_send_money(&sender, &contract, Balance::from_near(1));
+    broadcast_tx_commit(&mut env, &transfer);
+    let outcome = tx_status(&mut env, transfer.get_hash(), &sender);
     assert_receipts_match_outcomes(&outcome);
 
     let mut key_value = 42u64.to_le_bytes().to_vec();
     key_value.extend(24u64.to_le_bytes());
     let call = env.rpc_node().tx_call(
         &sender,
-        &sender,
+        &contract,
         "write_key_value",
         key_value,
         Balance::ZERO,
@@ -293,7 +307,11 @@ fn test_rpc_node_without_the_shard_forwards_transaction() {
         .unwrap();
     let outcome = response.final_execution_outcome.unwrap().into_outcome();
     assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_));
-    assert_eq!(env.rpc_node().query_balance(&sender), sender_balance.checked_sub(amount).unwrap());
+    let sender_paid = amount.checked_add(total_tokens_burnt(&outcome)).unwrap();
+    assert_eq!(
+        env.rpc_node().query_balance(&sender),
+        sender_balance.checked_sub(sender_paid).unwrap()
+    );
     assert_eq!(
         env.rpc_node().query_balance(&receiver),
         receiver_balance.checked_add(amount).unwrap()
@@ -347,19 +365,4 @@ fn tx_status(
     };
     assert_matches!(outcome.final_outcome.status, FinalExecutionStatus::SuccessValue(_));
     outcome
-}
-
-/// Every receipt outcome has its receipt listed, except the first receipt of a transaction sent
-/// to the signer's own account, which the status does not list.
-fn assert_receipts_match_outcomes(outcome: &FinalExecutionOutcomeWithReceiptView) {
-    let final_outcome = &outcome.final_outcome;
-    let mut outcome_receipt_ids: HashSet<CryptoHash> =
-        final_outcome.receipts_outcome.iter().map(|receipt_outcome| receipt_outcome.id).collect();
-    let transaction = final_outcome.transaction.as_signed().unwrap();
-    if transaction.signer_id == transaction.receiver_id {
-        outcome_receipt_ids.remove(&final_outcome.transaction_outcome.outcome.receipt_ids[0]);
-    }
-    let receipt_ids: HashSet<CryptoHash> =
-        outcome.receipts.iter().map(|receipt| receipt.receipt_id).collect();
-    assert_eq!(outcome_receipt_ids, receipt_ids);
 }
