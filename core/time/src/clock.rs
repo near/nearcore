@@ -1,4 +1,4 @@
-use crate::{Deadline, Duration, Instant, Utc};
+use crate::{Duration, Instant, Utc};
 use parking_lot::Mutex;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -55,14 +55,6 @@ impl Clock {
         match &self.0 {
             ClockInner::Real => Utc::now_utc(),
             ClockInner::Fake(fake) => fake.now_utc(),
-        }
-    }
-
-    /// Cancellable.
-    pub async fn sleep_until_deadline(&self, t: Deadline) {
-        match t {
-            Deadline::Infinite => std::future::pending().await,
-            Deadline::Finite(t) => self.sleep_until(t).await,
         }
     }
 

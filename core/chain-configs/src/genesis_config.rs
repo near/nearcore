@@ -20,7 +20,6 @@ use near_primitives::shard_layout::ShardLayout;
 use near_primitives::types::StateRoot;
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::{
-    hash::CryptoHash,
     state_record::StateRecord,
     types::{
         AccountId, AccountInfo, Balance, BlockHeight, BlockHeightDelta, Gas, NumBlocks, NumSeats,
@@ -30,9 +29,7 @@ use near_primitives::{
 };
 use num_rational::Rational32;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Serializer;
-use sha2::digest::Digest;
+use serde::{Deserialize, Deserializer};
 use smart_default::SmartDefault;
 use std::collections::HashSet;
 use std::fmt;
@@ -521,54 +518,6 @@ pub fn stream_records_from_file(
     deserializer.deserialize_any(records_processor)
 }
 
-pub struct GenesisJsonHasher {
-    digest: sha2::Sha256,
-}
-
-impl GenesisJsonHasher {
-    pub fn new() -> Self {
-        Self { digest: sha2::Sha256::new() }
-    }
-
-    pub fn process_config(&mut self, config: &GenesisConfig) {
-        let mut ser = Serializer::pretty(&mut self.digest);
-        config.serialize(&mut ser).expect("Error serializing the genesis config.");
-    }
-
-    pub fn process_record(&mut self, record: &StateRecord) {
-        let mut ser = Serializer::pretty(&mut self.digest);
-        record.serialize(&mut ser).expect("Error serializing the genesis record.");
-    }
-
-    pub fn process_state_roots(&mut self, state_roots: &[StateRoot]) {
-        // WARNING: THIS IS INCORRECT, because it is impossible to compute the
-        // genesis hash from the state root in a way that is consistent to that
-        // of a genesis that spells out all the records.
-        // THEREFORE, THIS IS ONLY USED FOR TESTING, and this logic is only
-        // present at all because a genesis hash always has to at least exist.
-        let mut ser = Serializer::pretty(&mut self.digest);
-        state_roots.serialize(&mut ser).expect("Error serializing the state roots.");
-    }
-
-    pub fn process_genesis(&mut self, genesis: &Genesis) {
-        self.process_config(&genesis.config);
-        match &genesis.contents {
-            GenesisContents::StateRoots { state_roots, .. } => {
-                self.process_state_roots(state_roots);
-            }
-            _ => {
-                genesis.for_each_record(|record: &StateRecord| {
-                    self.process_record(record);
-                });
-            }
-        }
-    }
-
-    pub fn finalize(self) -> CryptoHash {
-        CryptoHash(self.digest.finalize().into())
-    }
-}
-
 pub enum GenesisValidationMode {
     Full,
     UnsafeFast,
@@ -712,14 +661,6 @@ impl Genesis {
             serde_json::to_vec_pretty(self).expect("Error serializing the genesis config."),
         )
         .expect("Failed to create / write a genesis config file.");
-    }
-
-    /// Hash of the json-serialized input.
-    /// DEVNOTE: the representation is not unique, and could change on upgrade.
-    pub fn json_hash(&self) -> CryptoHash {
-        let mut hasher = GenesisJsonHasher::new();
-        hasher.process_genesis(self);
-        hasher.finalize()
     }
 
     /// If records vector is empty processes records stream from records_file.

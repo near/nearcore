@@ -704,17 +704,6 @@ impl RuntimeFeesConfig {
         }
     }
 
-    /// The minimum amount of gas required to create and execute a new receipt with a function call
-    /// action.
-    /// This amount is used to determine how many receipts can be created, send and executed for
-    /// some amount of prepaid gas using function calls.
-    pub fn min_receipt_with_function_call_gas(&self) -> Gas {
-        self.fee(ActionCosts::new_action_receipt)
-            .min_send_and_exec_fee()
-            .checked_add(self.fee(ActionCosts::function_call_base).min_send_and_exec_fee())
-            .unwrap()
-    }
-
     /// Given a left over gas amount to be refunded, returns how much should be
     /// subtracted as a penalty introduced with NEP-536.
     ///
