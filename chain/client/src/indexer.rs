@@ -116,8 +116,9 @@ pub async fn build_streamer_message(
         .collect::<Vec<_>>();
 
     for chunk in chunks {
-        // TODO(spice-indexer): spice chunks carry no receipts, so `receipts` is empty; fill it from
-        // the outgoing receipts of the previous execution.
+        // TODO(spice-indexer): spice chunks carry no receipts, so `receipts` is empty. Under spice
+        // the shard executes at every block, so fill it from this shard's `DBCol::OutgoingReceipts`
+        // at the previous block.
         let ChunkView { transactions, author, header, receipts: chunk_prev_outgoing_receipts } =
             chunk;
 
