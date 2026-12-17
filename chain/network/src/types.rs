@@ -1,4 +1,4 @@
-use crate::client::{StateRequestHeader, StateRequestPart, StateRequestResponse};
+use crate::client::{StateRequestHeader, StateRequestPart, StateRequestResponse, StateRequester};
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 /// Type that belong to the network protocol.
 pub use crate::network_protocol::{
@@ -540,6 +540,8 @@ pub struct Tier3Request {
     /// Tier3 connection to `peer_info.addr`. Requests received directly over a Tier3 connection
     /// opened by the requester are answered over that connection.
     pub is_direct: bool,
+    /// Only a request received directly over Tier3 can be a validator's.
+    pub requester: StateRequester,
     /// Contents of the request
     pub body: Tier3RequestBody,
     pub recv_permit: RecvMessagePermit,

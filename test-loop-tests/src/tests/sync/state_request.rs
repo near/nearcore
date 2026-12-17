@@ -8,7 +8,7 @@ use near_async::messaging::Handler;
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
 use near_network::client::{
-    StatePartOrHeader, StateRequestHeader, StateRequestPart, StateRequestResponse,
+    StatePartOrHeader, StateRequestHeader, StateRequestPart, StateRequestResponse, StateRequester,
 };
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
@@ -58,9 +58,10 @@ fn test_state_request_returns_header_and_part() {
 
     let state_request_handle = env.node_datas[0].state_request_sender.actor_handle();
     let state_request = env.test_loop.data.get_mut(&state_request_handle);
+    let requester = StateRequester::Other;
 
     let StateRequestResponse::Respond(StatePartOrHeader(info)) =
-        state_request.handle(StateRequestHeader { shard_id, sync_hash })
+        state_request.handle(StateRequestHeader { shard_id, sync_hash, requester })
     else {
         panic!("the node tracks the shard, so it must return the header");
     };
@@ -69,7 +70,7 @@ fn test_state_request_returns_header_and_part() {
     assert_eq!(response.take_header(), Some(expected_header));
 
     let StateRequestResponse::Respond(StatePartOrHeader(info)) =
-        state_request.handle(StateRequestPart { shard_id, sync_hash, part_idx: 0 })
+        state_request.handle(StateRequestPart { shard_id, sync_hash, part_idx: 0, requester })
     else {
         panic!("the node tracks the shard, so it must return the part");
     };
@@ -105,9 +106,11 @@ fn test_state_request_errors_on_node_without_tracked_shards() {
 
     let state_request_handle = env.node_datas[idx].state_request_sender.actor_handle();
     let state_request = env.test_loop.data.get_mut(&state_request_handle);
+    let requester = StateRequester::Other;
 
-    let header = state_request.handle(StateRequestHeader { shard_id, sync_hash });
+    let header = state_request.handle(StateRequestHeader { shard_id, sync_hash, requester });
     assert_eq!(header, StateRequestResponse::Error);
-    let part = state_request.handle(StateRequestPart { shard_id, sync_hash, part_idx: 0 });
+    let part =
+        state_request.handle(StateRequestPart { shard_id, sync_hash, part_idx: 0, requester });
     assert_eq!(part, StateRequestResponse::Error);
 }
