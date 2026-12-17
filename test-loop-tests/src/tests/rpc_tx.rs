@@ -119,11 +119,14 @@ fn test_rpc_send_included_transaction_again_returns_its_outcome() {
 fn test_rpc_tx_status_lists_receipts_of_outcomes() {
     init_test_logger();
 
-    // Setup: an RPC node, a sender, and a contract account with the test contract.
+    // Setup: an RPC node, a sender, and a contract account with the test contract. The gas price
+    // is at least the price gas is bought at, so no transaction gets a refund receipt.
     let sender = create_account_id("sender");
     let contract = create_account_id("contract");
+    let gas_price = Balance::from_yoctonear(1_000_000_000);
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
+        .gas_prices(gas_price, gas_price)
         .add_user_accounts([&sender, &contract], Balance::from_near(100))
         .build();
 
