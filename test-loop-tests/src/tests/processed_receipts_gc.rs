@@ -751,8 +751,7 @@ fn test_delayed_incoming_receipt_body_saved_before_it_executes() {
         .shard_layout(shard_layout)
         .epoch_length(EPOCH_LENGTH)
         .gas_limit(gas_limit)
-        .add_user_account(&sender, Balance::from_near(10))
-        .add_user_account(&contract, Balance::from_near(10))
+        .add_user_accounts([&sender, &contract], Balance::from_near(10))
         .build();
     let deploy_tx = env.validator().tx_deploy_test_contract(&contract);
     env.validator_runner().run_tx(deploy_tx, Duration::seconds(10));
