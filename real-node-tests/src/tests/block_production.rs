@@ -10,13 +10,14 @@ fn ultra_slow_test_block_production() {
     let target_height = epoch_length * 5;
     let cluster = Cluster::start(
         4,
+        0,
         4,
         json!({
             "epoch_length": epoch_length,
             "block_producer_kickout_threshold": 60,
             "chunk_producer_kickout_threshold": 60,
         }),
-        json!({ "tracked_shards_config": "AllShards" }),
+        |_| json!({ "tracked_shards_config": "AllShards" }),
     );
 
     // Apply and check: poll every node's head until one reaches the target height. All nodes

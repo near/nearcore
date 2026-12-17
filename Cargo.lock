@@ -6622,6 +6622,10 @@ dependencies = [
 name = "real-node-tests"
 version = "0.0.0"
 dependencies = [
+ "borsh",
+ "near-crypto",
+ "near-primitives",
+ "near-test-macros",
  "reqwest 0.13.2",
  "serde_json",
  "tempfile",

@@ -12,6 +12,10 @@ publish = false
 workspace = true
 
 [dev-dependencies]
+borsh.workspace = true
+near-crypto.workspace = true
+near-primitives = { workspace = true, features = ["test_utils"] }
+near-test-macros.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

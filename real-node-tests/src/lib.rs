@@ -6,5 +6,9 @@
 //! skips them by default and nayduck runs them as `expensive` tests.
 #![cfg(test)]
 
+// Lets tests use `#[ignore_spice(...)]` without a path.
+#[macro_use]
+extern crate near_test_macros;
+
 mod cluster;
 mod tests;

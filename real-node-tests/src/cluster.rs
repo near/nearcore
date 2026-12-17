@@ -1,3 +1,8 @@
+use near_crypto::{InMemorySigner, Signer};
+use near_primitives::hash::CryptoHash;
+use near_primitives::serialize::to_base64;
+use near_primitives::transaction::SignedTransaction;
+use near_primitives::types::{AccountId, BlockHeight, Nonce};
 use serde_json::{Value, json};
 use std::fs;
 use std::net::TcpListener;
@@ -23,15 +28,17 @@ pub struct Node {
 }
 
 impl Cluster {
-    /// Creates the homes of `num_validators` validators with `neard localnet`, applies
-    /// `genesis_changes` to every genesis and `config_changes` to every config, and starts the
-    /// nodes. Setting `epoch_length` also sets `transaction_validity_period` to two epochs,
-    /// unless `genesis_changes` sets it.
+    /// Creates the homes of `num_validators` validators and `num_non_validators` other nodes with
+    /// `neard localnet`, applies `genesis_changes` to every genesis and `config_changes(index)` to
+    /// each node's config, and starts the nodes. Node `i` has account `test{i}`, whose key is the
+    /// node's validator key. Setting `epoch_length` also sets `transaction_validity_period` to two
+    /// epochs, unless `genesis_changes` sets it.
     pub fn start(
         num_validators: usize,
+        num_non_validators: usize,
         num_shards: usize,
         mut genesis_changes: Value,
-        config_changes: Value,
+        config_changes: impl Fn(usize) -> Value,
     ) -> Self {
         // `neard` refuses a transaction validity period longer than two epochs, and the localnet
         // default is longer than two short test epochs.
@@ -45,7 +52,8 @@ impl Cluster {
             .arg("--home")
             .arg(dir.path())
             .args(["localnet", "--validators", &num_validators.to_string()])
-            .args(["--non-validators", "0", "--shards", &num_shards.to_string()])
+            .args(["--non-validators", &num_non_validators.to_string()])
+            .args(["--shards", &num_shards.to_string()])
             .args(["--tracked-shards", "none", "--prefix", "test"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -53,8 +61,8 @@ impl Cluster {
             .unwrap();
         assert!(status.success(), "neard localnet failed");
 
-        let ports: Vec<(u16, u16)> =
-            (0..num_validators).map(|_| (free_port(), free_port())).collect();
+        let num_nodes = num_validators + num_non_validators;
+        let ports: Vec<(u16, u16)> = (0..num_nodes).map(|_| (free_port(), free_port())).collect();
         let boot_node = {
             let node_key = read_json(&dir.path().join("test0/node_key.json"));
             format!("{}@127.0.0.1:{}", node_key["public_key"].as_str().unwrap(), ports[0].0)
@@ -75,10 +83,10 @@ impl Cluster {
                         "allow_private_ip_in_public_addrs": true,
                     },
                     "rpc": { "addr": format!("127.0.0.1:{rpc_port}") },
-                    "consensus": { "min_num_peers": usize::from(num_validators > 1) },
+                    "consensus": { "min_num_peers": usize::from(num_nodes > 1) },
                 }),
             );
-            update_json(&home.join("config.json"), &config_changes);
+            update_json(&home.join("config.json"), &config_changes(index));
             let boot_nodes = (index > 0).then(|| boot_node.clone());
             let rpc_client = reqwest::blocking::Client::new();
             nodes.push(Node { home, rpc_port, rpc_client, boot_nodes, process: None });
@@ -134,6 +142,55 @@ impl Node {
         }
     }
 
+    /// Kills the node and starts it again.
+    pub fn restart(&mut self) {
+        self.kill();
+        self.start();
+    }
+
+    /// The node's validator key. `neard localnet` gives the node's account the same key.
+    pub fn signer(&self) -> Signer {
+        InMemorySigner::from_file(&self.home.join("validator_key.json")).unwrap()
+    }
+
+    pub fn account_id(&self) -> AccountId {
+        self.signer().get_account_id()
+    }
+
+    pub fn head_height(&self) -> BlockHeight {
+        self.rpc("block", json!({ "finality": "optimistic" }))["header"]["height"].as_u64().unwrap()
+    }
+
+    pub fn head_hash(&self) -> CryptoHash {
+        let header = &self.rpc("block", json!({ "finality": "optimistic" }))["header"];
+        header["hash"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// The next nonce of `signer`'s access key.
+    pub fn next_nonce(&self, signer: &Signer) -> Nonce {
+        let access_key = self.rpc(
+            "query",
+            json!({
+                "request_type": "view_access_key",
+                "finality": "optimistic",
+                "account_id": signer.get_account_id(),
+                "public_key": signer.public_key(),
+            }),
+        );
+        access_key["nonce"].as_u64().unwrap() + 1
+    }
+
+    /// Sends `tx` and waits until it and all its receipts are final. Returns the RPC result.
+    pub fn send_tx_and_wait(&self, tx: &SignedTransaction) -> Value {
+        let signed_tx_base64 = to_base64(&borsh::to_vec(tx).unwrap());
+        self.rpc("send_tx", json!({ "signed_tx_base64": signed_tx_base64, "wait_until": "FINAL" }))
+    }
+
+    /// Runs until the node's head is at `height` or above.
+    pub fn wait_for_height(&self, height: BlockHeight, timeout: Duration) {
+        wait_for(timeout, || self.head_height() >= height);
+    }
+
     /// Calls JSON-RPC `method` and returns its result. Panics on an error response.
     pub fn rpc(&self, method: &str, params: Value) -> Value {
         match self.try_rpc(method, params.clone()) {
@@ -151,7 +208,8 @@ impl Node {
             .post(format!("http://127.0.0.1:{}", self.rpc_port))
             .header("Content-Type", "application/json")
             .body(request.to_string())
-            .timeout(Duration::from_secs(10))
+            // `send_tx` waits a few blocks for finality.
+            .timeout(Duration::from_secs(30))
             .send()
             .and_then(|response| response.text())
             .map_err(|error| json!(format!("{error:?}")))?;
