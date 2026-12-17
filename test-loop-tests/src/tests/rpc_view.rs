@@ -104,7 +104,10 @@ fn test_rpc_view_account_at_old_block() {
         .state_root();
     let memtries =
         env.rpc_node().client().runtime_adapter.get_tries().get_memtries(shard_uid).unwrap();
-    assert!(memtries.read().get_root(&old_state_root).is_ok());
+    assert!(
+        memtries.read().get_root(&old_state_root).is_ok(),
+        "the in-memory trie no longer holds the old state root"
+    );
     let sender_balance = env.rpc_node().query_balance(&sender);
     let receiver_balance = env.rpc_node().query_balance(&receiver);
 
