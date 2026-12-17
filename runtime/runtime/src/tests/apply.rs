@@ -230,6 +230,7 @@ fn setup_runtime_for_shard(
         vm_generation: Default::default(),
         cache: Some(Box::new(contract_cache)),
         is_new_chunk: true,
+        prev_validator_proposals: Vec::new(),
         save_receipt_to_tx: false,
         congestion_info,
         bandwidth_requests: BlockBandwidthRequests::empty(),
@@ -5485,6 +5486,14 @@ fn apply_call_to_missing_global_contract_for_account(
             self.inner.minimum_stake(prev_block_hash)
         }
 
+        fn stakes_with_hybrid_key(
+            &self,
+            prev_block_hash: &CryptoHash,
+            account_id: &AccountId,
+        ) -> Result<bool, EpochError> {
+            self.inner.stakes_with_hybrid_key(prev_block_hash, account_id)
+        }
+
         fn chain_id(&self) -> String {
             self.chain_id.to_owned()
         }
@@ -7871,6 +7880,7 @@ fn test_access_key_allowance_not_mutated_on_failed_tx() {
         vm_generation: Default::default(),
         cache: Some(Box::new(contract_cache)),
         is_new_chunk: true,
+        prev_validator_proposals: Vec::new(),
         save_receipt_to_tx: false,
         congestion_info: BlockCongestionInfo::new(shards_congestion_info),
         bandwidth_requests: BlockBandwidthRequests::empty(),
@@ -9778,6 +9788,7 @@ mod self_signed_state_init {
             vm_generation: Default::default(),
             cache: Some(Box::new(FilesystemContractRuntimeCache::test().unwrap())),
             is_new_chunk: true,
+            prev_validator_proposals: Vec::new(),
             save_receipt_to_tx: false,
             congestion_info: BlockCongestionInfo::new(shards_congestion_info),
             bandwidth_requests: BlockBandwidthRequests::empty(),

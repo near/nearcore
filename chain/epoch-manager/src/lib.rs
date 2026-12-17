@@ -72,6 +72,7 @@ mod validator_stats;
 const EPOCH_CACHE_SIZE: usize = 50;
 const CHUNK_VALIDATORS_CACHE_SIZE: usize = 1000;
 const CHUNK_PRODUCER_BLACKLIST_CACHE_SIZE: usize = 128;
+const HYBRID_PROPOSERS_CACHE_SIZE: usize = 64;
 
 const EARLY_KICKOUT_MIN_MISSES: u64 = 100;
 const EARLY_KICKOUT_PRODUCTION_THRESHOLD_NUMERATOR: u64 = 80;
@@ -297,6 +298,15 @@ impl EpochInfoProvider for EpochManagerHandle {
         epoch_manager.minimum_stake(prev_block_hash)
     }
 
+    fn stakes_with_hybrid_key(
+        &self,
+        prev_block_hash: &CryptoHash,
+        account_id: &AccountId,
+    ) -> Result<bool, EpochError> {
+        let epoch_manager = self.read();
+        epoch_manager.stakes_with_hybrid_key(prev_block_hash, account_id)
+    }
+
     fn chain_id(&self) -> String {
         let epoch_manager = self.read();
         epoch_manager.config.chain_id().into()
@@ -329,6 +339,10 @@ pub struct EpochManager {
     /// Cache for chunk producer blacklists, keyed by last final block hash. Used to avoid
     /// recomputing the blacklist when fork siblings share a last final block.
     chunk_producer_blacklists: SyncLruCache<CryptoHash, Arc<ChunkProducerBlacklist>>,
+    /// For each account with a proposal in the stats of a block, whether that proposal carries a
+    /// hybrid key hash. Keyed by block hash. Lets the stake actions of a block share one read of
+    /// the stats row, see `stakes_with_hybrid_key`.
+    hybrid_proposers: SyncLruCache<CryptoHash, Arc<HashMap<AccountId, bool>>>,
     early_kickout_thresholds: EarlyKickoutThresholds,
 }
 
@@ -432,6 +446,7 @@ impl EpochManager {
             epoch_chunk_producers_unique: SyncLruCache::new(EPOCH_CACHE_SIZE),
             chunk_validators_cache: SyncLruCache::new(CHUNK_VALIDATORS_CACHE_SIZE),
             chunk_producer_blacklists: SyncLruCache::new(CHUNK_PRODUCER_BLACKLIST_CACHE_SIZE),
+            hybrid_proposers: SyncLruCache::new(HYBRID_PROPOSERS_CACHE_SIZE),
             early_kickout_thresholds: EarlyKickoutThresholds::default(),
         };
         if !epoch_manager.has_epoch_info(&EpochId::default())? {
@@ -1768,10 +1783,69 @@ impl EpochManager {
         let stake_divisor = { config.minimum_stake_divisor };
         Ok(seat_price.checked_div(u128::from(stake_divisor)).unwrap())
     }
+
+    /// Whether the account stakes with a hybrid key, as seen by a chunk applied in a block whose
+    /// parent is `prev_block_hash`.
+    ///
+    /// A proposal made in the current epoch overrides everything else, because it decides the
+    /// validators of the epoch after next. Without one, the account stays in the validators of the
+    /// next epoch with the key it staked with. When the chunk starts a new epoch, the proposals of
+    /// the previous one are already folded into the next epoch's validators, so only those are
+    /// read. That also avoids the stats row of the previous epoch's last block, which a node that
+    /// epoch synced does not have.
+    ///
+    /// Only the proposals recorded in blocks up to `prev_block_hash` are seen. A proposal is
+    /// recorded with the header of the next chunk of its shard (with SPICE, with the certified
+    /// execution result). The runtime adds the proposals in the header of the chunk it applies,
+    /// which are the ones of the previous chunk, also after missing chunks, see
+    /// `ApplyState::prev_validator_proposals`. Still unseen are:
+    /// - the proposals of earlier actions in the chunk being applied,
+    /// - with SPICE, the proposals of chunks whose result is not certified yet, except at an
+    ///   epoch boundary, where the header lists them.
+    ///
+    /// An account that is already in the next epoch's validators with a hash is not affected,
+    /// because only hybrid proposals can have been accepted for it. A new hybrid staker is not
+    /// protected in the gaps above: an Ed25519 stake action there is accepted, and replaces its
+    /// hybrid proposal.
+    pub fn stakes_with_hybrid_key(
+        &self,
+        prev_block_hash: &CryptoHash,
+        account_id: &AccountId,
+    ) -> Result<bool, EpochError> {
+        if !self.is_next_block_epoch_start(prev_block_hash)? {
+            let proposers = self.hybrid_proposers(prev_block_hash)?;
+            if let Some(&hybrid) = proposers.get(account_id) {
+                return Ok(hybrid);
+            }
+        }
+        let next_epoch_id = self.get_next_epoch_id_from_prev_block(prev_block_hash)?;
+        let next_epoch_info = self.get_epoch_info(&next_epoch_id)?;
+        let validator = next_epoch_info.get_validator_by_account(account_id);
+        Ok(validator.is_some_and(|validator| validator.pq_key_hash().is_some()))
+    }
 }
 
 /// Private utilities for EpochManager.
 impl EpochManager {
+    /// Reads the stats of the block once, and shares the result between the stake actions that
+    /// are applied on top of it. Once recorded, the stats of a block do not change.
+    fn hybrid_proposers(
+        &self,
+        block_hash: &CryptoHash,
+    ) -> Result<Arc<HashMap<AccountId, bool>>, EpochError> {
+        self.hybrid_proposers.get_or_try_put(*block_hash, |block_hash| {
+            let aggregator = self.get_aggregated_epoch_stats(block_hash)?;
+            let proposers = aggregator
+                .all_proposals()
+                .iter()
+                .map(|(account_id, proposal)| {
+                    (account_id.clone(), proposal.pq_key_hash().is_some())
+                })
+                .collect();
+            Ok(Arc::new(proposers))
+        })
+    }
+
     /// Returns true if the next block after the given block will be in the next epoch.
     ///
     /// Parameters:

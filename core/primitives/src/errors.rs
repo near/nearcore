@@ -1178,6 +1178,12 @@ pub enum ActionErrorKind {
         number_of_nonces: u64,
         limit: u64,
     } = 32,
+    /// The account stakes with a hybrid key, so a stake action cannot use a plain Ed25519 key,
+    /// not even to unstake.
+    HybridStakingKeyDowngrade {
+        #[borsh(deserialize_with_bounded = "borsh_bounded::account_id")]
+        account_id: AccountId,
+    } = 33,
 }
 
 impl From<ActionErrorKind> for ActionError {
@@ -1427,6 +1433,11 @@ impl Display for ActionErrorKind {
             ActionErrorKind::TriesToUnstake { account_id } => {
                 write!(f, "Account {:?} is not yet staked, but tries to unstake", account_id)
             }
+            ActionErrorKind::HybridStakingKeyDowngrade { account_id } => write!(
+                f,
+                "Account {:?} stakes with a hybrid key and cannot use an Ed25519 key in a stake action",
+                account_id
+            ),
             ActionErrorKind::TriesToStake { account_id, stake, locked, balance } => write!(
                 f,
                 "Account {:?} tries to stake {}, but has staked {} and only has {}",

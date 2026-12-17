@@ -92,6 +92,7 @@ pub fn generate_realistic_state_witness(target_size_bytes: usize) -> ChunkStateW
         vm_generation: Default::default(),
         cache: Some(Box::new(FilesystemContractRuntimeCache::test().unwrap())),
         is_new_chunk: true,
+        prev_validator_proposals: Vec::new(),
         save_receipt_to_tx: false,
         congestion_info,
         bandwidth_requests: BlockBandwidthRequests::empty(),

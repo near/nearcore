@@ -15,7 +15,10 @@ use near_chain_configs::{
     MutableConfigValue, default_produce_chunk_add_transactions_time_limit,
     default_view_access_keys_limit,
 };
-use near_crypto::{InMemorySigner, KeyType, PublicKeyHandle, Signature, Signer};
+use near_crypto::{
+    InMemorySigner, KeyType, MlDsa65PublicKeyHandle, PublicKey, PublicKeyHandle, Signature, Signer,
+    StakingKey,
+};
 use near_epoch_manager::EpochManager;
 use near_epoch_manager::shard_assignment::shard_id_to_uid;
 use near_epoch_manager::shard_tracker::ShardTracker;
@@ -1541,6 +1544,50 @@ fn test_insufficient_stake() {
     env.step_default(vec![staking_transaction3]);
     assert_eq!(env.last_proposals.len(), 1);
     assert!(env.last_proposals[0].stake().is_zero());
+}
+
+/// An Ed25519 stake action is refused for an account that stakes with a hybrid key, also right
+/// after the hybrid one, when the stats of the parent block do not hold its proposal yet and only
+/// the proposals of the previous chunk show it.
+#[test]
+fn test_ed25519_stake_after_a_hybrid_stake_is_refused() {
+    if !ProtocolFeature::PostQuantumCheckpoints.enabled(PROTOCOL_VERSION) {
+        tracing::info!("skipping: no hybrid staking keys in this build");
+        return;
+    }
+    let validators =
+        (0..2).map(|i| AccountId::try_from(format!("test{}", i + 1)).unwrap()).collect::<Vec<_>>();
+    let mut env = TestEnv::new(vec![validators.clone()], 4, false);
+    let signer = InMemorySigner::test_signer(&validators[1]);
+    let PublicKey::ED25519(ed25519) = create_test_signer(validators[1].as_str()).public_key()
+    else {
+        panic!("not an Ed25519 key");
+    };
+    let hybrid =
+        StakingKey::Hybrid { ed25519: ed25519.clone(), pq_hash: MlDsa65PublicKeyHandle([7; 32]) };
+    let stake_with = |nonce: Nonce, key: StakingKey| {
+        SignedTransaction::from_actions(
+            nonce,
+            validators[1].clone(),
+            validators[1].clone(),
+            &signer,
+            vec![Action::stake(TESTING_INIT_STAKE, key)],
+            // runtime does not validate block history
+            CryptoHash::default(),
+        )
+    };
+
+    env.step_default(vec![stake_with(1, hybrid)]);
+    assert_eq!(env.last_proposals.len(), 1);
+    assert!(env.last_proposals[0].pq_key_hash().is_some());
+
+    // The proposal is only in the header of the next chunk, so the previous chunk shows it.
+    env.step_default(vec![stake_with(2, StakingKey::Ed25519(ed25519.clone()))]);
+    assert!(env.last_proposals.is_empty(), "the stake action was not refused");
+
+    // Now the stats of the parent block hold the proposal.
+    env.step_default(vec![stake_with(3, StakingKey::Ed25519(ed25519))]);
+    assert!(env.last_proposals.is_empty(), "the stake action was not refused");
 }
 
 /// Check that flat state is included into trie and is not included into view trie, because we can't apply flat

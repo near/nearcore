@@ -428,6 +428,7 @@ mod tests {
             vm_generation: Default::default(),
             cache: None,
             is_new_chunk: false,
+            prev_validator_proposals: Vec::new(),
             save_receipt_to_tx: false,
             congestion_info: BlockCongestionInfo::default(),
             bandwidth_requests: BlockBandwidthRequests::empty(),
