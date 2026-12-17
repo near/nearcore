@@ -200,6 +200,15 @@ fn test_rpc_tx_status_includes_cross_contract_receipt() {
     env.rpc_runner().run_until_outcome_available(call.get_hash(), Duration::seconds(5));
     let call_receipt_id = env.rpc_node().tx_receipt_id(call.get_hash());
     env.rpc_runner().run_until_outcome_available(call_receipt_id, Duration::seconds(5));
+    let [ext_sha256_receipt_id] =
+        env.rpc_node().execution_outcome(call_receipt_id).outcome.receipt_ids[..]
+    else {
+        panic!("expected the call to create one receipt");
+    };
+    assert!(
+        env.rpc_node().get_execution_outcome(&ext_sha256_receipt_id).is_err(),
+        "the ext_sha256 receipt ran before tx_status was called"
+    );
 
     // Check: the executed status waits for the `ext_sha256` receipt and lists it with its
     // successful outcome. The RPC used to treat the last outgoing receipt as a refund and return
