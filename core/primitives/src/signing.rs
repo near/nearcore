@@ -206,7 +206,7 @@ mod tests {
         // Signature tampering: the signature is the trailing field and its
         // trailing bytes are raw signature bytes, so flipping the last byte
         // must invalidate verification.
-        let mut tampered = bytes.clone();
+        let mut tampered = bytes;
         *tampered.last_mut().unwrap() ^= 0x01;
         let tampered_signed = SignedMessage::<Alpha>::try_from_slice(&tampered).unwrap();
         assert!(
