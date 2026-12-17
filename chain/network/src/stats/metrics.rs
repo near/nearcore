@@ -342,7 +342,7 @@ pub(crate) static ROUTED_MESSAGE_DROPPED: LazyLock<IntCounterVec> = LazyLock::ne
 pub(crate) static TIER3_PUBLIC_ADDR: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     try_create_int_gauge_vec(
         "near_tier3_public_addr",
-        "Own public address advertised in tier3 state sync requests",
+        "Own public address advertised to peers for tier3 state sync connections",
         &["addr"],
     )
     .unwrap()

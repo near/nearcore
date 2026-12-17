@@ -983,9 +983,6 @@ impl TieredMessageBody {
             RoutedMessageBody::VersionedChunkEndorsement(chunk_endorsement) => {
                 T1MessageBody::VersionedChunkEndorsement(chunk_endorsement).into()
             }
-            RoutedMessageBody::StatePartRequest(state_part_request) => {
-                T2MessageBody::StatePartRequest(state_part_request).into()
-            }
             RoutedMessageBody::ChunkContractAccesses(chunk_contract_accesses) => {
                 T1MessageBody::ChunkContractAccesses(chunk_contract_accesses).into()
             }
@@ -998,12 +995,6 @@ impl TieredMessageBody {
             RoutedMessageBody::PartialEncodedContractDeploys(partial_encoded_contract_deploys) => {
                 T2MessageBody::PartialEncodedContractDeploys(partial_encoded_contract_deploys)
                     .into()
-            }
-            RoutedMessageBody::StateHeaderRequest(state_header_request) => {
-                T2MessageBody::StateHeaderRequest(state_header_request).into()
-            }
-            RoutedMessageBody::StateRequestAck(state_request_ack) => {
-                T2MessageBody::StateRequestAck(state_request_ack).into()
             }
             RoutedMessageBody::SpicePartialData(spice_partial_data) => {
                 T1MessageBody::SpicePartialData(spice_partial_data).into()
@@ -1123,10 +1114,7 @@ pub enum T2MessageBody {
     Ping(Ping) = 5,
     Pong(Pong) = 6,
     ChunkStateWitnessAck(ChunkStateWitnessAck) = 7,
-    StatePartRequest(StatePartRequest) = 8,
     PartialEncodedContractDeploys(PartialEncodedContractDeploys) = 9,
-    StateHeaderRequest(StateHeaderRequest) = 10,
-    StateRequestAck(StateRequestAck) = 11,
     // Moved to T1
     // PartialEncodedChunkForward(PartialEncodedChunkForwardMsg) = 12,
 }
@@ -1211,14 +1199,11 @@ pub enum RoutedMessageBody {
     PartialEncodedStateWitness(PartialEncodedStateWitness) = 22,
     PartialEncodedStateWitnessForward(PartialEncodedStateWitness) = 23,
     VersionedChunkEndorsement(ChunkEndorsement) = 24,
-    StatePartRequest(StatePartRequest) = 27,
     ChunkContractAccesses(ChunkContractAccesses) = 28,
     ContractCodeRequest(ContractCodeRequest) = 29,
     ContractCodeResponse(ContractCodeResponse) = 30,
     PartialEncodedContractDeploys(PartialEncodedContractDeploys) = 31,
-    StateHeaderRequest(StateHeaderRequest) = 32,
     SpicePartialData(SpicePartialData) = 33,
-    StateRequestAck(StateRequestAck) = 34,
     SpiceChunkEndorsement(SpiceChunkEndorsement) = 35,
     SpiceDataRequest(SpiceDataRequest) = 36,
     SpiceChunkContractAccesses(SpiceChunkContractAccesses) = 37,
@@ -1303,11 +1288,6 @@ impl fmt::Debug for RoutedMessageBody {
             RoutedMessageBody::VersionedChunkEndorsement(_) => {
                 write!(f, "VersionedChunkEndorsement")
             }
-            RoutedMessageBody::StatePartRequest(request) => write!(
-                f,
-                "StatePartRequest(sync_hash={:?}, shard_id={:?}, part_idx={:?})",
-                request.sync_hash, request.shard_id, request.part_idx,
-            ),
             RoutedMessageBody::ChunkContractAccesses(accesses) => {
                 write!(f, "ChunkContractAccesses(code_hashes={:?})", accesses.contracts())
             }
@@ -1318,16 +1298,6 @@ impl fmt::Debug for RoutedMessageBody {
             RoutedMessageBody::PartialEncodedContractDeploys(deploys) => {
                 write!(f, "PartialEncodedContractDeploys(part={:?})", deploys.part())
             }
-            RoutedMessageBody::StateHeaderRequest(request) => write!(
-                f,
-                "StateHeaderRequest(sync_hash={:?}, shard_id={:?})",
-                request.sync_hash, request.shard_id,
-            ),
-            RoutedMessageBody::StateRequestAck(ack) => write!(
-                f,
-                "StateRequestAck(sync_hash={:?}, shard_id={:?}, part_or_header={:?}, body={:?})",
-                ack.sync_hash, ack.shard_id, ack.part_or_header, ack.body,
-            ),
             RoutedMessageBody::SpicePartialData(spice_partial_data) => write!(
                 f,
                 "SpicePartialData(block_hash={:?}, sender={:?})",
@@ -1428,19 +1398,10 @@ impl From<TieredMessageBody> for RoutedMessageBody {
                 T2MessageBody::ChunkStateWitnessAck(chunk_state_witness_ack) => {
                     RoutedMessageBody::ChunkStateWitnessAck(chunk_state_witness_ack)
                 }
-                T2MessageBody::StatePartRequest(state_part_request) => {
-                    RoutedMessageBody::StatePartRequest(state_part_request)
-                }
                 T2MessageBody::PartialEncodedContractDeploys(partial_encoded_contract_deploys) => {
                     RoutedMessageBody::PartialEncodedContractDeploys(
                         partial_encoded_contract_deploys,
                     )
-                }
-                T2MessageBody::StateHeaderRequest(state_header_request) => {
-                    RoutedMessageBody::StateHeaderRequest(state_header_request)
-                }
-                T2MessageBody::StateRequestAck(state_request_ack) => {
-                    RoutedMessageBody::StateRequestAck(state_request_ack)
                 }
             },
         }

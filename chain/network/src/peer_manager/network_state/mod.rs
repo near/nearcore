@@ -47,7 +47,6 @@ use crate::types::{
     Tier3RequestBody,
 };
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
 use forwarded_txs::ForwardedTxCounters;
 use near_async::futures::{FutureSpawner, FutureSpawnerExt};
 use near_async::messaging::{CanSend, CanSendAsync, Sender};
@@ -83,11 +82,6 @@ pub const PRUNE_EDGES_AFTER: time::Duration = time::Duration::minutes(30);
 
 /// How long to wait between reconnection attempts to the same peer
 pub(crate) const RECONNECT_ATTEMPT_INTERVAL: time::Duration = time::Duration::seconds(10);
-
-/// How long a pending Tier3 request remains valid. After sending a state sync request over
-/// Tier2, we expect the peer to open an inbound Tier3 connection within this window. Entries
-/// older than this are cleaned up periodically.
-pub(crate) const PENDING_TIER3_REQUEST_TIMEOUT: time::Duration = time::Duration::seconds(60);
 
 /// Number of permits in the incoming semaphore - set to 1GB, meaning that neard will handle at most
 /// 1GB of incoming messages at the same time.
@@ -152,9 +146,10 @@ pub(crate) struct NetworkState {
 
     /// AccountsData for TIER1 accounts.
     pub accounts_data: Arc<AccountDataCache>,
-    /// The public address of this node, to which hosts connect to deliver state sync
-    /// responses. Either `tier3_public_addr` from the config, or the result of the vote
-    /// over the IPs reported by TIER2 peers, see `refresh_my_public_addr`.
+    /// The public address of this node, which it advertises as a snapshot host so that
+    /// peers can connect to it to request state. Either `tier3_public_addr` from the config,
+    /// or the result of the vote over the IPs reported by TIER2 peers, see
+    /// `refresh_my_public_addr`.
     pub my_public_addr: Arc<RwLock<Option<SocketAddr>>>,
     /// Peer store that provides read/write access to peers.
     pub peer_store: peer_store::PeerStore,
@@ -181,11 +176,6 @@ pub(crate) struct NetworkState {
     /// Shared counters across all PeerActors, which count the `RoutedMessageBody::ForwardTx`
     /// messages since last block.
     pub(crate) forwarded_txs: ForwardedTxCounters,
-
-    /// Peers from which we expect an inbound Tier3 connection, because we sent them a state
-    /// sync request over Tier2. Maps peer_id to the time the request was sent. Entries are
-    /// cleaned up after PENDING_TIER3_REQUEST_TIMEOUT.
-    pub pending_tier3_requests: DashMap<PeerId, time::Instant>,
 
     /// State requests to snapshot hosts which are waiting for a Tier3 connection to the host to
     /// be opened, by host. They are sent once the connection is ready, or dropped if it fails.
@@ -350,7 +340,6 @@ impl NetworkState {
                 NonZeroUsize::new(RECENT_ROUTED_MESSAGES_CACHE_SIZE).unwrap(),
             )),
             forwarded_txs: ForwardedTxCounters::default(),
-            pending_tier3_requests: DashMap::new(),
             queued_tier3_requests: Mutex::new(HashMap::new()),
             outgoing_queue_limiter: OutgoingQueueLimiter::new(
                 config.outgoing_queue_limiter_capacity_bytes,
@@ -845,7 +834,6 @@ impl NetworkState {
                 let hash = msg.hash();
                 this.receive_routed_message(
                     &clock,
-                    msg.author().clone(),
                     my_peer_id,
                     hash,
                     msg.body_owned(),
@@ -915,7 +903,6 @@ impl NetworkState {
     pub async fn receive_routed_message(
         self: &Arc<Self>,
         clock: &time::Clock,
-        msg_author: PeerId,
         prev_hop: PeerId,
         msg_hash: CryptoHash,
         body: TieredMessageBody,
@@ -1060,55 +1047,9 @@ impl NetworkState {
                         .send(ChunkStateWitnessAckMessage(ack, recv_permit));
                     None
                 }
-                T2MessageBody::StateHeaderRequest(request) => {
-                    self.peer_manager_adapter.send(Tier3Request {
-                        peer_info: PeerInfo {
-                            id: msg_author,
-                            addr: Some(request.addr),
-                            account_id: None,
-                        },
-                        is_direct: false,
-                        body: Tier3RequestBody::StateHeader(StateHeaderRequestBody {
-                            shard_id: request.shard_id,
-                            sync_hash: request.sync_hash,
-                        }),
-                        recv_permit,
-                    });
-                    None
-                }
-                T2MessageBody::StatePartRequest(request) => {
-                    self.peer_manager_adapter.send(Tier3Request {
-                        peer_info: PeerInfo {
-                            id: msg_author,
-                            addr: Some(request.addr),
-                            account_id: None,
-                        },
-                        is_direct: false,
-                        body: Tier3RequestBody::StatePart(StatePartRequestBody {
-                            shard_id: request.shard_id,
-                            sync_hash: request.sync_hash,
-                            part_idx: request.part_idx,
-                        }),
-                        recv_permit,
-                    });
-                    None
-                }
                 T2MessageBody::PartialEncodedContractDeploys(deploys) => {
                     self.partial_witness_adapter
                         .send(PartialEncodedContractDeploysMessage(deploys, recv_permit));
-                    None
-                }
-                T2MessageBody::StateRequestAck(ack) => {
-                    self.client
-                        .send_async(
-                            StateRequestUpdateMessage {
-                                peer_id: msg_author,
-                                update: StateRequestUpdate::Ack(ack),
-                            }
-                            .span_wrap(),
-                        )
-                        .await
-                        .ok();
                     None
                 }
                 body => {
@@ -1205,7 +1146,6 @@ impl NetworkState {
                 let msg_hash = msg.hash();
                 self.receive_routed_message(
                     clock,
-                    msg.author().clone(),
                     peer_id.clone(),
                     msg_hash,
                     msg.body_owned(),
@@ -1264,8 +1204,7 @@ impl NetworkState {
             PeerMessage::Challenge(_) => None,
             PeerMessage::StateRequestHeader(shard_id, sync_hash) => {
                 self.peer_manager_adapter.send(Tier3Request {
-                    peer_info: PeerInfo { id: peer_id, addr: None, account_id: None },
-                    is_direct: true,
+                    peer_id,
                     body: Tier3RequestBody::StateHeader(StateHeaderRequestBody {
                         shard_id,
                         sync_hash,
@@ -1276,8 +1215,7 @@ impl NetworkState {
             }
             PeerMessage::StateRequestPart(shard_id, sync_hash, part_idx) => {
                 self.peer_manager_adapter.send(Tier3Request {
-                    peer_info: PeerInfo { id: peer_id, addr: None, account_id: None },
-                    is_direct: true,
+                    peer_id,
                     body: Tier3RequestBody::StatePart(StatePartRequestBody {
                         shard_id,
                         sync_hash,

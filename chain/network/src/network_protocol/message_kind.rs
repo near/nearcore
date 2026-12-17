@@ -103,6 +103,11 @@ pub enum T1MessageKind {
 }
 
 /// Kind of a `T2MessageBody`. Discriminants match the ones of `T2MessageBody`.
+///
+/// `StatePartRequest`, `StateHeaderRequest` and `StateRequestAck` have no `T2MessageBody`. Nodes
+/// on the previous release send and forward such messages. Their header is accepted, and the
+/// message is dropped when its body fails to decode.
+// TODO(network-overhaul): Remove these kinds in the next release.
 #[derive(
     BorshSerialize,
     BorshDeserialize,
@@ -340,12 +345,9 @@ impl T2MessageBody {
             T2MessageBody::Ping(_) => T2MessageKind::Ping,
             T2MessageBody::Pong(_) => T2MessageKind::Pong,
             T2MessageBody::ChunkStateWitnessAck(_) => T2MessageKind::ChunkStateWitnessAck,
-            T2MessageBody::StatePartRequest(_) => T2MessageKind::StatePartRequest,
             T2MessageBody::PartialEncodedContractDeploys(_) => {
                 T2MessageKind::PartialEncodedContractDeploys
             }
-            T2MessageBody::StateHeaderRequest(_) => T2MessageKind::StateHeaderRequest,
-            T2MessageBody::StateRequestAck(_) => T2MessageKind::StateRequestAck,
         }
     }
 }
@@ -360,6 +362,18 @@ mod tests {
     fn kind_variant_names_match_message_variant_names() {
         assert_eq!(PeerMessageKind::VARIANTS, PeerMessage::VARIANTS);
         assert_eq!(T1MessageKind::VARIANTS, T1MessageBody::VARIANTS);
-        assert_eq!(T2MessageKind::VARIANTS, T2MessageBody::VARIANTS);
+
+        // TODO(network-overhaul): Remove with these kinds, which have no `T2MessageBody`.
+        let without_body: [&str; 3] = [
+            T2MessageKind::StatePartRequest.into(),
+            T2MessageKind::StateHeaderRequest.into(),
+            T2MessageKind::StateRequestAck.into(),
+        ];
+        let with_body: Vec<&str> = T2MessageKind::VARIANTS
+            .iter()
+            .copied()
+            .filter(|kind| !without_body.contains(kind))
+            .collect();
+        assert_eq!(with_body, T2MessageBody::VARIANTS);
     }
 }
