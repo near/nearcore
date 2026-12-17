@@ -5,7 +5,8 @@ mod peer;
 mod proto_conv;
 mod state_sync;
 mod trace_context;
-use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
+use borsh::error::LimitExceeded;
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
 use bytesize::{KIB, MIB};
 pub use edge::*;
 pub use message_kind::*;
@@ -43,7 +44,7 @@ mod _proto {
     include!(concat!(env!("OUT_DIR"), "/proto/mod.rs"));
 }
 
-use crate::config::NetworkTransitionConfig;
+use crate::config::{DecodeMemoryLimits, NetworkTransitionConfig};
 use crate::network_protocol::proto_conv::trace_context::{
     extract_span_context, inject_trace_context,
 };
@@ -764,6 +765,23 @@ pub enum ParsePeerMessageError {
     ProtoConv(#[source] proto_conv::ParsePeerMessageError),
     #[error("BorshDecode")]
     BorshDecode(#[from] io::Error),
+    #[error("MissingHeader")]
+    MissingHeader,
+    #[error("DecodeMemoryLimitExceeded({kind:?})")]
+    DecodeMemoryLimitExceeded {
+        kind: PeerMessageKind,
+        #[source]
+        exceeded: LimitExceeded,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct DecodedFrames {
+    pub msg: PeerMessage,
+    /// The header of a borsh-encoded message.
+    pub header: Option<PeerMessageHeader>,
+    /// The bytes charged by the bounded decode of a borsh-encoded body.
+    pub charged_bytes: Option<usize>,
 }
 
 impl PeerMessage {
@@ -791,10 +809,11 @@ impl PeerMessage {
         }
     }
 
-    /// Deserializes a message from its frames, also returning the parsed borsh header, if any.
+    /// The header kind selects the borsh budget. The caller must check it against the decoded body.
     pub(crate) fn deserialize_frames(
         frames: &PeerMessageFrames,
-    ) -> Result<(Option<PeerMessageHeader>, PeerMessage), ParsePeerMessageError> {
+        limits: &DecodeMemoryLimits,
+    ) -> Result<DecodedFrames, ParsePeerMessageError> {
         let span = tracing::trace_span!(target: "network", "deserialize").entered();
         match frames.encoding {
             Encoding::Proto => {
@@ -806,16 +825,31 @@ impl PeerMessage {
                 }
                 let msg =
                     (&proto_msg).try_into().map_err(|err| ParsePeerMessageError::ProtoConv(err))?;
-                Ok((None, msg))
+                Ok(DecodedFrames { msg, header: None, charged_bytes: None })
             }
             Encoding::Borsh => {
                 let header =
-                    frames.header.as_deref().map(PeerMessageHeader::try_from_slice).transpose()?;
-                if let Some(span_context) = header.as_ref().and_then(|h| h.trace_context()) {
+                    frames.header.as_deref().ok_or(ParsePeerMessageError::MissingHeader)?;
+                let header = PeerMessageHeader::try_from_slice(header)?;
+                if let Some(span_context) = header.trace_context() {
                     span.clone().or_current().add_link(span_context.span_context());
                 }
-                let msg = PeerMessage::try_from_slice(&frames.body)?;
-                Ok((header, msg))
+                let kind = header.kind();
+                let mut budget = Budget::from_bytes(kind.decode_memory_limit(limits));
+                let msg = PeerMessage::try_from_slice_bounded(&frames.body, &mut budget).map_err(
+                    |err| match LimitExceeded::from_io_error(&err) {
+                        Some(exceeded) => ParsePeerMessageError::DecodeMemoryLimitExceeded {
+                            kind,
+                            exceeded: *exceeded,
+                        },
+                        None => ParsePeerMessageError::BorshDecode(err),
+                    },
+                )?;
+                Ok(DecodedFrames {
+                    msg,
+                    header: Some(header),
+                    charged_bytes: Some(budget.used_bytes()),
+                })
             }
         }
     }
@@ -1025,6 +1059,7 @@ impl From<T2MessageBody> for TieredMessageBody {
     ProtocolSchema,
     Debug,
 )]
+#[cfg_attr(test, derive(strum::EnumVariantNames))]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum T1MessageBody {
@@ -1082,6 +1117,7 @@ impl T1MessageBody {
     ProtocolSchema,
     Debug,
 )]
+#[cfg_attr(test, derive(strum::EnumVariantNames))]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum T2MessageBody {
