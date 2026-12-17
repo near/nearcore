@@ -154,7 +154,8 @@ impl ShardedTransactionPool {
     /// Migrate all of the transactions in the pool from the old shard layout to
     /// the new shard layout.
     /// It works by emptying the pools for old shard uids and re-inserting the
-    /// transactions back to the pool with the new shard uids.
+    /// transactions back to the pool with the new shard uids. A new pool may hold
+    /// transactions already, so the size limit does not apply to the moved ones.
     pub fn reshard(&mut self, old_shard_layout: &ShardLayout, new_shard_layout: &ShardLayout) {
         tracing::debug!(
             target: "resharding",
@@ -174,7 +175,7 @@ impl ShardedTransactionPool {
         for validated_tx in validated_txs {
             let account_id = validated_tx.routing_account_id();
             let new_shard_uid = new_shard_layout.account_id_to_shard_uid(account_id);
-            self.insert_transaction(new_shard_uid, validated_tx);
+            self.pool_for_shard(new_shard_uid).insert_moved_transaction(validated_tx);
         }
     }
 }
@@ -184,9 +185,11 @@ mod tests {
     use crate::client::ShardedTransactionPool;
     use near_crypto::{InMemorySigner, KeyType};
     use near_o11y::testonly::init_test_logger;
+    use near_pool::InsertTransactionResult;
     use near_primitives::{
         epoch_info::RngSeed,
         hash::CryptoHash,
+        num_rational::Rational32,
         shard_layout::ShardLayout,
         transaction::{
             EccTransaction, SignedTransaction, ValidatedEcc, ValidatedTransaction,
@@ -325,6 +328,97 @@ mod tests {
             assert_eq!(total, n);
         }
         tracing::info!("finished");
+    }
+
+    /// The pool of the parent shard is full, and the pool of a child shard already holds
+    /// a transaction. Nothing may be lost, as the node has no other copy.
+    #[test]
+    fn test_resharding_full_pool_keeps_all_transactions() {
+        let old_shard_layout = ShardLayout::multi_shard_custom(vec!["aurora".parse().unwrap()], 3);
+        let new_shard_layout =
+            ShardLayout::derive_shard_layout(&old_shard_layout, "near".parse().unwrap());
+
+        let new_tx = |signer_id: &str, nonce: u64| {
+            let signer =
+                InMemorySigner::from_seed(signer_id.parse().unwrap(), KeyType::ED25519, signer_id);
+            ValidatedTransaction::new_for_test(SignedTransaction::send_money(
+                nonce,
+                signer_id.parse().unwrap(),
+                "bob".parse().unwrap(),
+                &signer,
+                Balance::from_yoctonear(1),
+                CryptoHash::default(),
+            ))
+        };
+        let parent_txs: Vec<_> = (0..10).map(|nonce| new_tx("zzz", nonce)).collect();
+        let child_tx = new_tx("zzz", 10);
+        let shard_uid = |layout: &ShardLayout| {
+            layout.account_id_to_shard_uid(&AccountId::from_str("zzz").unwrap())
+        };
+        let parent = shard_uid(&old_shard_layout);
+        let child = shard_uid(&new_shard_layout);
+
+        // The limit is exactly what the transactions of the parent shard take.
+        let size_limit = parent_txs.iter().map(|tx| tx.wire_size()).sum();
+        let mut pool = ShardedTransactionPool::new(TEST_SEED, Some(size_limit));
+        for tx in &parent_txs {
+            assert_eq!(
+                pool.insert_transaction(parent, tx.clone()),
+                InsertTransactionResult::Success
+            );
+        }
+        assert_eq!(
+            pool.insert_transaction(child, child_tx.clone()),
+            InsertTransactionResult::Success
+        );
+
+        pool.reshard(&old_shard_layout, &new_shard_layout);
+
+        // The limit still holds for transactions that are new to the node.
+        assert_eq!(
+            pool.insert_transaction(child, new_tx("zzz", 11)),
+            InsertTransactionResult::NoSpaceLeft
+        );
+
+        assert!(drain(&mut pool, parent).is_empty());
+        let mut resharded: Vec<_> =
+            drain(&mut pool, child).iter().map(|tx| tx.get_hash()).collect();
+        let mut expected: Vec<_> =
+            parent_txs.iter().chain([&child_tx]).map(|tx| tx.get_hash()).collect();
+        resharded.sort();
+        expected.sort();
+        assert_eq!(resharded, expected);
+    }
+
+    /// Same as above for ECCs, which have a limit of their own.
+    #[test]
+    fn test_resharding_full_pool_keeps_all_eccs() {
+        let old_shard_layout = ShardLayout::multi_shard_custom(vec!["aurora".parse().unwrap()], 3);
+        let new_shard_layout =
+            ShardLayout::derive_shard_layout(&old_shard_layout, "near".parse().unwrap());
+        let zzz = AccountId::from_str("zzz").unwrap();
+        let parent = old_shard_layout.account_id_to_shard_uid(&zzz);
+        let child = new_shard_layout.account_id_to_shard_uid(&zzz);
+
+        // Room for exactly three ECCs, and for more transactions than the test needs.
+        let size_limit = 100 * ecc("zzz", 0).get_size();
+        let mut pool = ShardedTransactionPool::new(TEST_SEED, Some(size_limit))
+            .with_ecc_size_share(Rational32::new(3, 100));
+        for tag in 2..=4 {
+            assert_eq!(
+                pool.insert_transaction(parent, ecc("zzz", tag)),
+                InsertTransactionResult::Success
+            );
+        }
+        assert_eq!(
+            pool.insert_transaction(parent, ecc("zzz", 5)),
+            InsertTransactionResult::NoSpaceLeft
+        );
+        assert_eq!(pool.insert_transaction(child, ecc("zzz", 1)), InsertTransactionResult::Success);
+
+        pool.reshard(&old_shard_layout, &new_shard_layout);
+
+        assert_eq!(drain_eccs(&mut pool, child)[&zzz], vec![1, 2, 3, 4]);
     }
 
     fn ecc(contract_id: &str, tag: u8) -> ValidatedEcc {

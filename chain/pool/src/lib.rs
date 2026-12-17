@@ -135,6 +135,20 @@ impl TransactionPool {
         }
     }
 
+    /// Inserts a transaction that another pool of this node held until now. Unlike
+    /// `insert_transaction`, it ignores the size limit: the transaction already takes space in this
+    /// node, and refusing it would lose it. The pool may end up over its limit, and then refuses new
+    /// transactions until it shrinks. Does nothing if the transaction is already in the pool.
+    pub fn insert_moved_transaction(
+        &mut self,
+        validated_tx: impl Into<ValidatedTransactionEnvelope>,
+    ) {
+        match validated_tx.into() {
+            ValidatedTransactionEnvelope::Signed(tx) => self.signed.insert(tx, None),
+            ValidatedTransactionEnvelope::Unsigned(ecc) => self.eccs.insert(ecc, None),
+        };
+    }
+
     /// Puts back transactions that were taken out of the pool, e.g. because their chunk missed a
     /// block. They are expected in the order of arrival. ECCs go ahead of everything
     /// waiting for their contract, including ECCs put back earlier, and keep their order among
