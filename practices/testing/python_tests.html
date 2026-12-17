@@ -318,9 +318,6 @@ if want_async:
     # and see if the tx has finished
     finished = 'result' in resp and 'receipts_outcome' in resp['result'] and len(resp['result']['receipts_outcome']) &gt; 0
 </code></pre>
-<p>See
-<a href="https://github.com/near/nearcore/blob/master/pytest/tests/sanity/rpc_tx_forwarding.py">rpc_tx_forwarding.py</a>
-for an example of signing and submitting a transaction.</p>
 <h2 id="adversarial-behavior"><a class="header" href="#adversarial-behavior">Adversarial behavior</a></h2>
 <p>Some tests need certain nodes in the cluster to exercise behavior that is
 impossible to be invoked by an honest node. For such tests, we provide the
