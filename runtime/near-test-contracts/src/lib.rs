@@ -175,6 +175,30 @@ fn smoke_test() {
     assert!(!sharded_contract_test_contract().is_empty());
 }
 
+#[test]
+fn encoder_built_contracts_pass_wasm_validation() {
+    let contracts = [
+        (
+            "LargeContract",
+            LargeContract { functions: 2, locals_per_function: 2, panic_imports: 2 }.make(),
+        ),
+        ("function_with_a_lot_of_nop", function_with_a_lot_of_nop(10)),
+        ("contract_with_num_globals", contract_with_num_globals(10)),
+        ("many_data_segments_contract", many_data_segments_contract(10)),
+        ("many_element_segments_contract", many_element_segments_contract(10)),
+        ("fallback_elements_contract", fallback_elements_contract(10, 2)),
+        ("max_blocks_contract", max_blocks_contract(2, 3)),
+        ("float_nan_loop_contract", float_nan_loop_contract()),
+        ("wide_arithmetic_loop_contract", wide_arithmetic_loop_contract()),
+        ("int_baseline_loop_contract", int_baseline_loop_contract()),
+    ];
+    let features = wasmparser_236::WasmFeatures::all();
+    for (name, code) in contracts {
+        let result = wasmparser_236::Validator::new_with_features(features).validate_all(&code);
+        assert!(result.is_ok(), "{name}: {:?}", result.err());
+    }
+}
+
 pub struct LargeContract {
     pub functions: u32,
     pub locals_per_function: u32,
