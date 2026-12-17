@@ -348,6 +348,7 @@ SignedAccountData = 262423273
 SignedDelegateAction = 1081742746
 SignedOwnedAccount = 503563708
 SignedTransaction = 240969335
+SigningDomain = 3758947382
 SlashState = 1824634671
 SlashedValidator = 2601657743
 SnapshotHostInfo = 695690825
