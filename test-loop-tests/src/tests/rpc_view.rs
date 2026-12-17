@@ -39,9 +39,12 @@ fn test_rpc_view_account_by_finality() {
     let receipt_id = env.rpc_node().tx_receipt_id(tx.get_hash());
     env.rpc_runner().run_until_outcome_available(receipt_id, Duration::seconds(5));
 
-    // Check: the head, the doomslug final block and the final block are three consecutive blocks.
+    // Check: the head, the doomslug final block and the final block are three consecutive blocks,
+    // and the RPC node has executed the head. Under SPICE each finality maps to the first executed
+    // ancestor of its block, so each one still answers from its own block.
     let node = env.rpc_node();
     let head = node.head_block();
+    assert_eq!(node.last_executed().last_block_hash, *head.hash());
     let doomslug_final = node.block(*head.header().last_ds_final_block());
     let final_head = node.final_head();
     assert_eq!(doomslug_final.header().height(), head.header().height() - 1);
@@ -72,8 +75,8 @@ fn test_rpc_view_account_by_finality() {
 fn test_rpc_view_account_at_old_block() {
     init_test_logger();
 
-    // Setup: an RPC node, two user accounts and a fixed gas price. Save an executed block from
-    // before the transfer.
+    // Setup: an RPC node with in-memory tries, two user accounts and a fixed gas price. Save an
+    // executed block from before the transfer, and its state root.
     let sender = create_account_id("sender");
     let receiver = create_account_id("receiver");
     let gas_price = Balance::from_yoctonear(100_000_000);
@@ -82,18 +85,47 @@ fn test_rpc_view_account_at_old_block() {
         .add_user_accounts([&sender, &receiver], Balance::from_near(10))
         // Equal min and max keep the gas price fixed, so `tx_cost` at this price is the exact charge.
         .gas_prices(gas_price, gas_price)
+        .load_memtries_for_tracked_shards(true)
         .build();
     let old_block = env.rpc_node().last_executed();
+    let shard_uid = env
+        .rpc_node()
+        .client()
+        .epoch_manager
+        .get_shard_layout(&old_block.epoch_id)
+        .unwrap()
+        .account_id_to_shard_uid(&sender);
+    let old_state_root = *env
+        .rpc_node()
+        .client()
+        .chain
+        .get_chunk_extra(&old_block.last_block_hash, &shard_uid)
+        .unwrap()
+        .state_root();
     let sender_balance = env.rpc_node().query_balance(&sender);
     let receiver_balance = env.rpc_node().query_balance(&receiver);
 
-    // Apply: send a transfer, then run until the old block is several blocks behind the final
-    // block, so its state is history that the in-memory trie no longer holds.
+    // Apply: send a transfer, then run until the final block includes all its receipts, the gas
+    // refund included, and the in-memory trie no longer holds the old block's state root. A view
+    // at the old block must then read the trie from disk (#11312).
     let amount = Balance::from_near(1);
     let tx = env.rpc_node().tx_send_money(&sender, &receiver, amount);
     let outcome = env.rpc_runner().execute_tx(tx, Duration::seconds(5)).unwrap();
-    env.rpc_runner()
-        .run_until(|node| node.final_head().height > old_block.height + 5, Duration::seconds(10));
+    let last_receipt_height = outcome
+        .receipts_outcome
+        .iter()
+        .map(|receipt_outcome| env.rpc_node().block(receipt_outcome.block_hash).header().height())
+        .max()
+        .unwrap();
+    env.rpc_runner().run_until(
+        |node| {
+            let memtries =
+                node.client().runtime_adapter.get_tries().get_memtries(shard_uid).unwrap();
+            node.final_head().height >= last_receipt_height
+                && memtries.read().get_root(&old_state_root).is_err()
+        },
+        Duration::seconds(10),
+    );
 
     // Check: the final block has the transfer, and the old block still has the old balances.
     let (_, sender_final, receiver_final) =
