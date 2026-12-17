@@ -56,7 +56,6 @@ fn test_indexer_local_receipt() {
 
     let mut env = setup();
     let tx = create_local_tx(&env);
-    let submit_tx_height = env.rpc_node().head().height;
     let outcome = env.rpc_runner().execute_tx(tx, Duration::seconds(5)).unwrap();
     let tx_outcome_status = outcome.transaction_outcome.outcome.status;
     let ExecutionStatusView::SuccessReceiptId(receipt_id) = tx_outcome_status else {
@@ -67,7 +66,8 @@ fn test_indexer_local_receipt() {
     assert_eq!(outcome.receipts_outcome.len(), 2);
     let receipt_outcome = &outcome.receipts_outcome[0];
 
-    let tx_included_height = submit_tx_height + 3;
+    let tx_included_height =
+        env.rpc_node().block(outcome.transaction_outcome.block_hash).header().height();
     let mut indexer_receiver = start_indexer(&env, SyncModeEnum::BlockHeight(tx_included_height));
     let msg = receive_indexer_message(&mut env, &mut indexer_receiver);
     let indexer_shard = &msg.shards[0];
@@ -272,7 +272,8 @@ fn test_indexer_delayed_local_receipt() {
     let last_tx_outcome = env
         .validator_runner()
         .run_until_outcome_available(last_tx.get_hash(), Duration::seconds(2));
-    let last_tx_included_height = env.validator().head().height;
+    let last_tx_included_height =
+        env.validator().block(last_tx_outcome.block_hash).header().height();
     let ExecutionStatus::SuccessReceiptId(last_tx_receipt_id) =
         last_tx_outcome.outcome_with_id.outcome.status
     else {
@@ -281,7 +282,8 @@ fn test_indexer_delayed_local_receipt() {
     let last_tx_receipt_outcome = env
         .validator_runner()
         .run_until_outcome_available(last_tx_receipt_id, Duration::seconds(2));
-    let last_tx_receipt_executed_height = env.validator().head().height;
+    let last_tx_receipt_executed_height =
+        env.validator().block(last_tx_receipt_outcome.block_hash).header().height();
     assert_eq!(last_tx_receipt_executed_height, last_tx_included_height + 2);
 
     let mut indexer_receiver =
@@ -308,7 +310,7 @@ fn test_indexer_failed_local_tx() {
         AdvProduceChunksMode::ProduceWithoutTx,
     ));
     let tx = create_local_tx(&env);
-    env.validator().submit_tx(tx);
+    let tx_hash = env.validator().submit_tx(tx);
     // Wait for the transaction to expire. This will happen because the chunk producer
     // does not include any transactions in the chunks (enabled by the adversarial message above).
     env.validator_runner().run_for_number_of_blocks((TX_VALIDITY_PERIOD + 1) as usize);
@@ -318,7 +320,9 @@ fn test_indexer_failed_local_tx() {
         AdvProduceChunksMode::ProduceWithoutTxValidityCheck,
     ));
 
-    let tx_included_height = env.validator().head().height + 2;
+    let tx_outcome =
+        env.validator_runner().run_until_outcome_available(tx_hash, Duration::seconds(5));
+    let tx_included_height = env.validator().block(tx_outcome.block_hash).header().height();
     let mut indexer_receiver = start_indexer(&env, SyncModeEnum::BlockHeight(tx_included_height));
     let msg = receive_indexer_message(&mut env, &mut indexer_receiver);
     let indexer_shard = &msg.shards[0];
@@ -336,11 +340,7 @@ fn test_indexer_failed_local_tx() {
 fn test_indexer_deploy_contract_local_tx() {
     init_test_logger();
     let mut env = setup();
-    deploy_test_contract(&mut env);
-    // The deploy_contract receipt also produces a price_surplus refund receipt processed one
-    // block later, so `head` ends up one block past the block that actually contains the tx;
-    // back off by that amount to land on the tx block.
-    let deploy_contract_height = env.validator().head().height - 1;
+    let deploy_contract_height = deploy_test_contract(&mut env);
 
     let mut indexer_receiver =
         start_indexer(&env, SyncModeEnum::BlockHeight(deploy_contract_height));
@@ -449,8 +449,10 @@ fn test_indexer_receipt_execution_outcomes_order() {
 
     // Wait for all transactions to be included and local receipts executed.
     let last_tx = txs.last().unwrap();
-    env.validator_runner().run_until_outcome_available(last_tx.get_hash(), Duration::seconds(5));
-    let tx_included_height = env.validator().head().height;
+    let last_tx_outcome = env
+        .validator_runner()
+        .run_until_outcome_available(last_tx.get_hash(), Duration::seconds(5));
+    let tx_included_height = env.validator().block(last_tx_outcome.block_hash).header().height();
 
     let mut indexer_receiver = start_indexer(&env, SyncModeEnum::BlockHeight(tx_included_height));
     let msg = receive_indexer_message(&mut env, &mut indexer_receiver);
@@ -744,9 +746,11 @@ fn create_burn_gas_tx(env: &TestLoopEnv, gas_to_burn: Gas) -> SignedTransaction 
     )
 }
 
-fn deploy_test_contract(env: &mut TestLoopEnv) {
+/// Deploys the test contract and returns the height of the block that includes the deploy.
+fn deploy_test_contract(env: &mut TestLoopEnv) -> BlockHeight {
     let tx = env.rpc_node().tx_deploy_test_contract(&user_account());
-    env.rpc_runner().run_tx(tx, Duration::seconds(3));
+    let outcome = env.rpc_runner().execute_tx(tx, Duration::seconds(3)).unwrap();
+    env.rpc_node().block(outcome.transaction_outcome.block_hash).header().height()
 }
 
 #[test]
