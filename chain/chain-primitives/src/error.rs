@@ -1,3 +1,4 @@
+use near_crypto::PublicKeyOrHandle;
 use near_primitives::block::BlockValidityError;
 use near_primitives::challenge::{ChunkProofs, MaybeEncodedShardChunk};
 use near_primitives::errors::{
@@ -47,13 +48,13 @@ pub enum QueryError {
     },
     #[error("Access key for public key {public_key} does not exist while viewing")]
     UnknownAccessKey {
-        public_key: near_crypto::PublicKey,
+        public_key: PublicKeyOrHandle,
         block_height: near_primitives::types::BlockHeight,
         block_hash: near_primitives::hash::CryptoHash,
     },
     #[error("Gas key for public key {public_key} does not exist while viewing")]
     UnknownGasKey {
-        public_key: near_crypto::PublicKey,
+        public_key: PublicKeyOrHandle,
         block_height: near_primitives::types::BlockHeight,
         block_hash: near_primitives::hash::CryptoHash,
     },

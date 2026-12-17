@@ -1,4 +1,5 @@
 use super::*;
+use crate::spice::data_manager::request::PartsInRange;
 use crate::spice::data_manager::serve_cap::ServedBytes;
 
 const HEIGHT: BlockHeight = 10;
@@ -20,7 +21,8 @@ fn serve_at(
     parts: u64,
     lowest_kept: BlockHeight,
 ) -> Option<u64> {
-    let requested = requested_item(&id(), (0..parts).collect()).parts_in_range(PRODUCERS).unwrap();
+    let ordinals = NonEmptyOrdinals::new((0..parts).collect()).unwrap();
+    let requested = PartsInRange::coded(&ordinals, PRODUCERS).unwrap();
     let over_cap = served.over_cap(height, &id(), account, requested);
     if over_cap.is_none() {
         served.charge(height, &id(), account, requested, PART_LENGTH, lowest_kept);

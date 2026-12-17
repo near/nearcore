@@ -1,4 +1,4 @@
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_primitives_core::hash::{CryptoHash, hash};
 use near_schema_checker_lib::ProtocolSchema;
 use std::fmt::{Debug, Formatter};
@@ -6,7 +6,9 @@ use std::fmt::{Debug, Formatter};
 /// Serialized TrieNodeWithSize or state value.
 pub type TrieValue = std::sync::Arc<[u8]>;
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, Eq, PartialEq, ProtocolSchema)]
+#[derive(
+    BorshSerialize, BorshDeserialize, BorshDeserializeBounded, Clone, Eq, PartialEq, ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 /// TODO (#8984): consider supporting format containing trie values only for

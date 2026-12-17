@@ -14,10 +14,11 @@
 //! calls in the chunk may have used the cold compilation budget or already
 //! admitted the same code hash.
 
+use crate::cache_warming::spawn_lazy_cache_warming;
 use crate::config::{
     EccCost, ecc_cost, receipt_gas_price, safe_add_balance, safe_add_compute, safe_gas_to_balance,
 };
-use crate::contract_compilation_status::try_admit_contract_compilation;
+use crate::contract_compilation_status::try_admit_external_call_compilation;
 use crate::contract_preparation::{
     ContractPreparation, prepare_contract_metadata, prepare_function_call,
 };
@@ -182,7 +183,7 @@ pub(crate) enum ExternalCallResult {
 ///
 /// Returns `Deferred`, with nothing written, when the call's cold code does not fit the chunk's
 /// compilation budget. Unlike receipts, external calls are skipped rather than queued for retry,
-/// like calls beyond the chunk's ECC count limit, and get no outcome. What was recorded for them
+/// like a repeat of a transaction earlier in the chunk, and get no outcome. What was recorded for them
 /// still counts toward the storage proof share, and their fee compute counts toward both the
 /// chunk's compute and its ECC compute share.
 ///
@@ -300,9 +301,12 @@ pub enum EccDryRun {
 /// `state_update`. The chunk producer uses it to pack only the calls that the contract accepts.
 ///
 /// As in apply, an accepted call's writes are committed to `state_update`, so that the next
-/// call runs on top of them. A refused call leaves nothing in it. `external_calls` counts the
+/// call runs on top of them. A refused call leaves no writes in it. `external_calls` counts the
 /// call toward the shares whatever comes of it, so the caller keeps a copy to go back to if the
-/// call is refused: a refused call is not in the chunk, and apply does not count it.
+/// call is refused: a refused call is not in the chunk, and apply does not count it. For the
+/// same reason, a caller that leaves a refused call out of the chunk restores the compilations
+/// admitted before the run (`TrieUpdate::contract_compilation_checkpoint`): as in apply, the
+/// run's admission of the call's code stays in `state_update`, even though the call is refused.
 ///
 /// `loaded_account` is the contract's account if the chunk's signed transactions have read it
 /// already, as apply does by then. Otherwise it is read from `state_update`, and the read counts
@@ -697,6 +701,10 @@ fn gas_exceeded() -> TxExecutionError {
 /// compilation budget. Unlike receipts, external calls are skipped rather than queued for retry.
 /// Admission survives a refused call's rollback because compilation work has already been done.
 ///
+/// Before a protocol upgrade that changes the compiled-contract cache key, an admitted call's code
+/// is also compiled for the next VM config in the background, as receipts' code is in the
+/// preparation pipeline.
+///
 /// A `RuntimeError`, such as a storage error, stops applying the chunk.
 pub(crate) fn run_external_call(
     state_update: &mut TrieUpdate,
@@ -725,6 +733,39 @@ pub(crate) fn run_external_call(
         AccessOptions::DEFAULT,
         apply_state.current_protocol_version,
     )?;
+    // Admission comes before the recording budget is set, like the reads of the contract's
+    // account and of its code's size: what it reads, the code's compilation status, is the
+    // protocol's bookkeeping and not up to the call, so it must not fail the read and stop the
+    // chunk when a state init left little of the budget.
+    if let ContractPreparation::Ready { contract: code_ext, code_len, .. } = &preparation {
+        if ProtocolFeature::ContractCompilationStatus.enabled(apply_state.current_protocol_version)
+        {
+            // The preparation always sizes an ECC's code, as ECCs exist only with
+            // `fix_contract_loading_cost` (`test_external_calls_have_contract_loading_cost_fix`).
+            let Some(code_len) = *code_len else {
+                return Err(RuntimeError::ExecutionInvariantBroken(
+                    "external call without the code size, which fix_contract_loading_cost provides"
+                        .to_string(),
+                ));
+            };
+            // A call whose contract refuses it keeps its admission, as its code is compiled
+            // either way, and nobody pays for it. Only a malicious chunk producer packs such
+            // calls: an honest one leaves out the calls that its dry runs refuse or that don't
+            // fit. That producer can still use up the budget with them, but a call that does
+            // not fit doesn't mark the budget as reached, as a receipt that does not fit
+            // would. So the chunk's receipts still run as long as their code is compiled or
+            // fits what is left, rather than all of them waiting for a later chunk.
+            if try_admit_external_call_compilation(
+                state_update,
+                apply_state,
+                code_ext.identifier.hash(),
+                code_len,
+            )? == ContractCompilationAdmission::Deferred
+            {
+                return Ok(ProcessingResult::Deferred);
+            }
+        }
+    }
     let context = external_call_context(apply_state, account, ecc, execution_mode);
 
     // A run may record only so much of the trie in the storage proof. A read past the cap fails
@@ -753,37 +794,29 @@ pub(crate) fn run_external_call(
         None,
     );
     let outcome = match preparation {
-        ContractPreparation::Ready { contract: code_ext, gas_counter } => {
+        ContractPreparation::Ready { contract: code_ext, gas_counter, .. } => {
             let contract_identifier = code_ext.identifier.clone();
-            if ProtocolFeature::ContractCompilationStatus
-                .enabled(apply_state.current_protocol_version)
-            {
-                if let Some(code_len) = contract_identifier.resolve_code_len(
-                    runtime_ext.trie_update,
-                    AccessOptions::DEFAULT,
-                    &epoch_info_provider.chain_id(),
-                    apply_state.current_protocol_version,
-                )? {
-                    // TODO(ecc): This contract compilation admission is
-                    // completely free if the ecc is refused. But it can still
-                    // block a shard from executing. Solve this before
-                    // increasing `max_eccs`.
-                    if try_admit_contract_compilation(
-                        runtime_ext.trie_update,
-                        apply_state,
-                        contract_identifier.hash(),
-                        code_len,
-                    )? == ContractCompilationAdmission::Deferred
-                    {
-                        return Ok(ProcessingResult::Deferred);
-                    }
-                }
-            }
             record_contract_call(
                 runtime_ext.trie_update,
                 &contract_identifier,
                 &apply_state.apply_reason,
             )?;
+            // Before a protocol upgrade that changes the compiled-contract cache key, compile the
+            // code for the next config in the background too, so that the first call after the
+            // upgrade finds it in the cache. Receipts warm their contracts in the preparation
+            // pipeline, which external calls don't use, so a contract called only through them
+            // is warmed here. Only chunk apply sets `next_wasm_config`: dry runs, a producer's or
+            // a view call's, don't warm.
+            if let (Some(next_config), Some(cache)) =
+                (apply_state.next_wasm_config.as_ref(), apply_state.cache.as_deref())
+            {
+                spawn_lazy_cache_warming(
+                    code_ext.storage.clone(),
+                    contract_identifier.clone(),
+                    Arc::clone(next_config),
+                    cache.handle(),
+                );
+            }
             // External calls don't go through the receipt preparation pipeline, which is keyed
             // by receipts and prepares contracts with the limits of internal calls.
             let contract = prepare_function_call(

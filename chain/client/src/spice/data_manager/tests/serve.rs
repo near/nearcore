@@ -1,5 +1,5 @@
 use super::*;
-use crate::spice::data_manager::policy::witness;
+use crate::spice::data_manager::certification;
 use near_chain::test_utils::{
     get_chain_with_genesis_and_epoch_config_store, get_chain_with_num_shards,
     produce_spice_block_certifying_parent,
@@ -53,13 +53,12 @@ fn all_ordinals() -> BTreeSet<u64> {
 
 fn served_parts(outcome: Result<ServeOutcome, ServeError>) -> usize {
     match outcome {
-        Ok(ServeOutcome::Parts { parts, .. }) => parts.len(),
+        Ok(ServeOutcome::Served { parts, .. }) => parts.len(),
         other => panic!("expected parts, got {other:?}"),
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_producer_serves_the_requested_parts_of_its_stored_proof_under_the_pushed_commitment() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -68,7 +67,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_proof_under_the_pushed_co
     let mut server = test_server(&chain);
     let me = &producers()[0];
 
-    let pushed = server.build_push(me, &id, &data).unwrap();
+    let pushed = server.build_push(me, coded(&id), &data).unwrap();
     // One data part and one parity part.
     let requested = [1, DATA_PARTS as u64];
     let served = server
@@ -79,14 +78,13 @@ fn a_producer_serves_the_requested_parts_of_its_stored_proof_under_the_pushed_co
     assert_eq!(pushed.commitment, commitment);
     assert_matches!(
         served,
-        ServeOutcome::Parts { commitment: served_commitment, parts: served_parts }
+        ServeOutcome::Served { commitment: served_commitment, parts: served_parts, .. }
             if served_commitment == commitment
                 && served_parts == parts_with_ordinals(&parts, &requested)
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn data_over_its_kinds_cap_is_neither_pushed_nor_served() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -98,29 +96,27 @@ fn data_over_its_kinds_cap_is_neither_pushed_nor_served() {
     let mut server = test_server(&chain);
     let me = &producers()[0];
 
-    let pushed = server.build_push(me, &id, &data);
+    let pushed = server.build_push(me, coded(&id), &data);
     let served = server.requested_parts(me, &unverified(), &requested_item(&id, ordinals(&[0])));
 
     assert_matches!(pushed.err(), Some(PushError::DataTooLarge(_)));
     assert_matches!(served, Err(ServeError::DataTooLarge(_)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_push_carries_only_the_pushing_producers_own_part() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
     let data = receipt_data(0, 1);
     let mut server = test_server(&chain);
 
-    let pushed = server.build_push(&producers()[2], &id, &data).unwrap();
+    let pushed = server.build_push(&producers()[2], coded(&id), &data).unwrap();
 
     let (_, parts) = encode_to_wire(&encoder(), &data);
     assert_eq!(pushed.part, parts[2]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_push_never_goes_to_a_producer() {
     // For this test we need a node that is a chunk producer of both shard 0 (so it produces the
     // proof) and shard 1 (so it is a recipient), because we want to test that a push skips it.
@@ -137,15 +133,14 @@ fn a_push_never_goes_to_a_producer() {
     let mut server = test_server(&chain);
     let policies =
         ServePolicies::new(chain.chain_store.store().chain_store(), chain.epoch_manager.clone());
-    assert!(policies.recipients(&id).unwrap().contains(&me));
+    assert!(policies.recipients(coded(&id)).unwrap().contains(&me));
 
-    let pushed = server.build_push(&me, &id, &receipt_data(0, 1)).unwrap();
+    let pushed = server.build_push(&me, coded(&id), &receipt_data(0, 1)).unwrap();
 
     assert!(!pushed.recipients.contains(&me));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_proof_below_the_final_execution_head_is_still_served() {
     let (chain, blocks) = chain_with_blocks(2);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -157,11 +152,10 @@ fn a_proof_below_the_final_execution_head_is_still_served() {
         .requested_parts(&producers()[0], &unverified(), &requested_item(&id, ordinals(&[0])))
         .unwrap();
 
-    assert_matches!(served, ServeOutcome::Parts { .. });
+    assert_matches!(served, ServeOutcome::Served { .. });
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_request_to_a_node_that_is_not_a_producer_is_refused() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -177,8 +171,7 @@ fn a_request_to_a_node_that_is_not_a_producer_is_refused() {
     assert_matches!(served, Err(ServeError::Requester(RequesterFault::NotAProducer)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_proof_not_in_the_store_serves_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -191,8 +184,7 @@ fn a_proof_not_in_the_store_serves_nothing() {
     assert_matches!(served, ServeOutcome::NotStored);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_ordinal_outside_the_producer_set_is_refused() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = receipt_id(&blocks[0], 0, 1);
@@ -208,8 +200,7 @@ fn an_ordinal_outside_the_producer_set_is_refused() {
     assert_matches!(served, Err(ServeError::Requester(RequesterFault::OrdinalOutsideProducerSet)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_shard_outside_the_layout_is_refused() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut server = test_server(&chain);
@@ -230,8 +221,7 @@ fn a_shard_outside_the_layout_is_refused() {
     assert_matches!(unknown_to, Err(ServeError::Requester(RequesterFault::UnknownShard)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_witness_shard_outside_the_layout_is_refused() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut server = test_server(&chain);
@@ -245,8 +235,7 @@ fn a_witness_shard_outside_the_layout_is_refused() {
     assert_matches!(served, Err(ServeError::Requester(RequesterFault::UnknownShard)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_commitment() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = witness_id(&blocks[0], 0);
@@ -255,7 +244,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_
     let mut server = test_server(&chain);
     let me = &producers()[0];
 
-    let pushed = server.build_push(me, &id, &data).unwrap();
+    let pushed = server.build_push(me, coded(&id), &data).unwrap();
     let requested = [1, DATA_PARTS as u64];
     let served = server
         .requested_parts(me, &unverified(), &requested_item(&id, ordinals(&requested)))
@@ -266,14 +255,13 @@ fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_
     assert_eq!(pushed.part, parts[0]);
     assert_matches!(
         served,
-        ServeOutcome::Parts { commitment: served_commitment, parts: served_parts }
+        ServeOutcome::Served { commitment: served_commitment, parts: served_parts, .. }
             if served_commitment == commitment
                 && served_parts == parts_with_ordinals(&parts, &requested)
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_witness_push_goes_to_the_chunks_validators_that_do_not_produce_it() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = witness_id(&blocks[0], 0);
@@ -290,13 +278,13 @@ fn a_witness_push_goes_to_the_chunks_validators_that_do_not_produce_it() {
     assert!(!expected.is_empty(), "the push needs a recipient that is not a producer");
     assert!(validators.len() > expected.len(), "a producer must validate the chunk too");
 
-    let pushed = server.build_push(&producers()[0], &id, &witness_data(&blocks[0], 0)).unwrap();
+    let pushed =
+        server.build_push(&producers()[0], coded(&id), &witness_data(&blocks[0], 0)).unwrap();
 
     assert_eq!(pushed.recipients, expected);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_witness_not_in_the_store_serves_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut server = test_server(&chain);
@@ -312,8 +300,7 @@ fn a_witness_not_in_the_store_serves_nothing() {
     assert_matches!(served, ServeOutcome::NotStored);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_collects_it() {
     let genesis = TestGenesisBuilder::new()
         .shard_layout(ShardLayout::multi_shard(2, 0))
@@ -367,13 +354,14 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
         }
     };
     while block.header().epoch_id() == &next_epoch_id {
+        set_final_execution_head(&chain.chain_store.store(), &block);
         chain.clear_data(&gc_config).unwrap();
         assert_eq!(chain.chain_store.tail(), prev_epoch_start - 1, "gc lags the head");
         let served =
             server.requested_parts(&producer, &unverified(), &requested_item(&id, ordinals(&[0])));
         assert_matches!(
             served,
-            Ok(ServeOutcome::Parts { .. }),
+            Ok(ServeOutcome::Served { .. }),
             "not served with head at {}",
             block.header().height()
         );
@@ -389,6 +377,7 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
     ) {
         assert!(block.header().height() < max_height, "gc never collected the proof");
         block = produce_spice_block_certifying_parent(&mut chain, &block);
+        set_final_execution_head(&chain.chain_store.store(), &block);
         chain.clear_data(&gc_config).unwrap();
     }
     let served =
@@ -396,8 +385,7 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
     assert_matches!(served, Ok(ServeOutcome::NotStored) | Err(ServeError::Chain(_)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_validators_first_two_full_answers_are_charged_and_later_ones_are_served_uncharged() {
     let (chain, blocks) = chain_with_blocks(1);
     let height = blocks[0].header().height();
@@ -416,8 +404,7 @@ fn a_validators_first_two_full_answers_are_charged_and_later_ones_are_served_unc
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_record_is_dropped_once_its_block_is_certified() {
     let (mut chain, blocks) = chain_with_blocks(1);
     let old = &blocks[0];
@@ -428,7 +415,9 @@ fn a_record_is_dropped_once_its_block_is_certified() {
     assert!(server.served_bytes().served(old.header().height(), &old_id, &validator()).is_some());
 
     let mut block = old.clone();
-    while witness::lowest_needed_height(&chain.chain_store).unwrap() <= old.header().height() {
+    while certification::lowest_uncertified_height(&chain.chain_store).unwrap()
+        <= old.header().height()
+    {
         assert!(block.header().height() < old.header().height() + 10, "never certified");
         block = produce_spice_block_certifying_parent(&mut chain, &block);
     }
@@ -439,8 +428,7 @@ fn a_record_is_dropped_once_its_block_is_certified() {
     assert!(server.served_bytes().served(block.header().height(), &new_id, &validator()).is_some());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_request_that_would_cross_the_cap_is_served_and_charges_nothing() {
     let (chain, blocks) = chain_with_blocks(1);
     let height = blocks[0].header().height();
@@ -458,8 +446,7 @@ fn a_request_that_would_cross_the_cap_is_served_and_charges_nothing() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_faulty_request_over_a_full_cap_is_still_a_fault() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut server = test_server(&chain);
@@ -482,8 +469,7 @@ fn a_faulty_request_over_a_full_cap_is_still_a_fault() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn unverified_requests_are_served_and_leave_no_record() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut server = test_server(&chain);
@@ -496,8 +482,7 @@ fn unverified_requests_are_served_and_leave_no_record() {
     assert_eq!(server.served_bytes().len(), 0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_request_over_the_cap_is_counted_even_when_the_item_is_no_longer_stored() {
     let (chain, blocks) = chain_with_blocks(1);
     let height = blocks[0].header().height();

@@ -1,4 +1,10 @@
 # python sandbox node tests
 pytest sandbox/patch_state.py --features sandbox
+# TODO(spice-test): sandbox state patching is not supported under spice yet.
+#pytest sandbox/patch_state.py --features sandbox,nightly,protocol_feature_spice
 pytest sandbox/fast_forward.py --features sandbox
+# TODO(spice-test): sandbox state patching is not supported under spice yet.
+#pytest sandbox/fast_forward.py --features sandbox,nightly,protocol_feature_spice
 pytest sandbox/fast_forward_epoch_boundary.py --features sandbox
+# TODO(spice-test): sandbox state patching is not supported under spice yet.
+#pytest sandbox/fast_forward_epoch_boundary.py --features sandbox,nightly,protocol_feature_spice

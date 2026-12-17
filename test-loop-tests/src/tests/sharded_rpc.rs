@@ -1,6 +1,7 @@
 use crate::utils::sharded_rpc::{TwoShardHarness, assert_rpc_error, rpc_error_info};
 use near_async::time::Duration;
-use near_crypto::{KeyType, PublicKeyHandle, SecretKey};
+use near_client_primitives::types::QueryError;
+use near_crypto::{KeyType, PublicKey, PublicKeyHandle, SecretKey};
 use near_jsonrpc::client::ChunkId;
 use near_jsonrpc_primitives::errors::{RpcError, RpcErrorKind};
 use near_jsonrpc_primitives::message::Message;
@@ -25,7 +26,10 @@ use near_jsonrpc_primitives::types::view_code::RpcViewCodeRequest;
 use near_jsonrpc_primitives::types::view_gas_key_nonces::RpcViewGasKeyNoncesRequest;
 use near_jsonrpc_primitives::types::view_state::RpcViewStateRequest;
 use near_o11y::testonly::init_test_logger;
-use near_primitives::action::{GlobalContractDeployMode, GlobalContractIdentifier};
+use near_primitives::account::AccessKey;
+use near_primitives::action::{
+    Action, AddKeyAction, GlobalContractDeployMode, GlobalContractIdentifier,
+};
 use near_primitives::errors::ActionsValidationError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
@@ -34,9 +38,11 @@ use near_primitives::types::{
     TransactionOrReceiptId,
 };
 use near_primitives::universal_state_init::{UniversalStateInit, UniversalStateInitV1};
-use near_primitives::views::{QueryRequest, StateChangesRequestView, StateInitView};
+use near_primitives::views::{
+    FinalExecutionStatus, QueryRequest, StateChangesRequestView, StateInitView,
+};
 use near_store::ShardUId;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// EXPERIMENTAL_view_account queries should be forwarded to the right shard.
@@ -113,8 +119,9 @@ fn test_rpc_query_view_access_key_forwarding() {
     let mut run_query_view_access_key = |node_id: &AccountId,
                                          account: &AccountId|
      -> Result<(), RpcError> {
-        let public_key =
-            near_primitives::test_utils::create_user_test_signer(account.as_ref()).public_key();
+        let public_key = near_primitives::test_utils::create_user_test_signer(account.as_ref())
+            .public_key()
+            .into();
         let result = h.env.runner_for_account(node_id).run_jsonrpc_query(
             RpcQueryRequest {
                 block_reference: BlockReference::Finality(Finality::None),
@@ -160,7 +167,7 @@ fn test_rpc_query_unknown_access_key_error_format() {
                         block_reference: BlockReference::Finality(Finality::None),
                         request: QueryRequest::ViewAccessKey {
                             account_id: alice.clone(),
-                            public_key: bogus_key.clone(),
+                            public_key: bogus_key.clone().into(),
                         },
                     })
                     .unwrap(),
@@ -213,7 +220,7 @@ fn test_rpc_query_unknown_account_error_format() {
                         block_reference: BlockReference::Finality(Finality::None),
                         request: QueryRequest::ViewAccessKey {
                             account_id: nonexistent.clone(),
-                            public_key: bogus_key.clone(),
+                            public_key: bogus_key.clone().into(),
                         },
                     })
                     .unwrap(),
@@ -298,7 +305,10 @@ fn test_rpc_uninitialized_account_error_format() {
             limit: None,
             include_proof: false,
         },
-        QueryRequest::ViewAccessKey { account_id: account.clone(), public_key: public_key.clone() },
+        QueryRequest::ViewAccessKey {
+            account_id: account.clone(),
+            public_key: public_key.clone().into(),
+        },
         QueryRequest::ViewAccessKeyList {
             account_id: account.clone(),
             after_key: None,
@@ -306,7 +316,7 @@ fn test_rpc_uninitialized_account_error_format() {
         },
         QueryRequest::ViewGasKeyNonces {
             account_id: account.clone(),
-            public_key: public_key.clone(),
+            public_key: public_key.clone().into(),
         },
     ];
     let mut requests: Vec<_> = queries
@@ -353,7 +363,7 @@ fn test_rpc_uninitialized_account_error_format() {
             serde_json::to_value(RpcViewAccessKeyRequest {
                 block_reference: block_reference.clone(),
                 account_id: account.clone(),
-                public_key: public_key.clone(),
+                public_key: public_key.clone().into(),
             })
             .unwrap(),
         ),
@@ -372,7 +382,7 @@ fn test_rpc_uninitialized_account_error_format() {
             serde_json::to_value(RpcViewGasKeyNoncesRequest {
                 block_reference: block_reference.clone(),
                 account_id: account.clone(),
-                public_key,
+                public_key: public_key.into(),
             })
             .unwrap(),
         ),
@@ -694,7 +704,7 @@ fn test_rpc_query_view_gas_key_nonces_forwarding() {
                     block_reference: BlockReference::Finality(Finality::None),
                     request: QueryRequest::ViewGasKeyNonces {
                         account_id: account.clone(),
-                        public_key,
+                        public_key: public_key.into(),
                     },
                 },
                 Duration::seconds(5),
@@ -771,6 +781,76 @@ fn test_rpc_query_view_global_contract_code_by_account_id_forwarding() {
     run_query_view_global_contract(&h.alice_node, &h.alice).unwrap();
 }
 
+/// Global contract code is replicated to every shard, so a node should serve a code-hash query
+/// from any shard it tracks. Queries each node's view client directly, bypassing RPC routing,
+/// so a node that does not track the epoch's first shard must answer on its own.
+#[test]
+fn test_view_global_contract_code_on_node_not_tracking_first_shard() {
+    init_test_logger();
+    let mut h = TwoShardHarness::new();
+
+    let code = near_test_contracts::trivial_contract().to_vec();
+    let code_hash = CryptoHash::hash_bytes(&code);
+    let deploy = h.env.node_for_account(&h.alice_node).tx_deploy_global_contract(
+        &h.alice,
+        code.clone(),
+        GlobalContractDeployMode::CodeHash,
+    );
+    h.env.runner_for_account(&h.alice_node).run_tx(deploy, Duration::seconds(5));
+    // `run_tx` doesn't wait for the code's distribution.
+    h.env.runner_for_account(&h.alice_node).run_for_number_of_blocks(1);
+    // With SPICE, queries read the last executed block, which can trail the head.
+    let head = h.env.node_for_account(&h.alice_node).head_block().header().clone();
+    for node in [&h.alice_node, &h.zoe_node] {
+        h.env.runner_for_account(node).run_until_block_executed(&head, Duration::seconds(5));
+    }
+
+    // Check the setup: each RPC node tracks exactly one shard, so one of them does not track
+    // the epoch's first shard.
+    let mut nodes_tracking_first_shard = 0;
+    for node in [&h.alice_node, &h.zoe_node] {
+        let client = h.env.node_for_account(node).client();
+        let epoch_id = h.env.node_for_account(node).head().epoch_id;
+        let shard_ids = client.epoch_manager.shard_ids(&epoch_id).unwrap();
+        let tracked: Vec<bool> = shard_ids
+            .iter()
+            .map(|&shard_id| {
+                client.shard_tracker.rpc_tracks_shard_at_epoch(shard_id, &epoch_id).unwrap()
+            })
+            .collect();
+        assert_eq!(tracked.iter().filter(|&&t| t).count(), 1, "{node} should track one shard");
+        if tracked[0] {
+            nodes_tracking_first_shard += 1;
+        }
+    }
+    assert_eq!(nodes_tracking_first_shard, 1, "exactly one RPC node should track the first shard");
+
+    for node in [&h.alice_node, &h.zoe_node] {
+        let response = h
+            .env
+            .node_for_account(node)
+            .runtime_query(QueryRequest::ViewGlobalContractCode { code_hash })
+            .unwrap_or_else(|err| panic!("query on {node} failed: {err:?}"));
+        let near_primitives::views::QueryResponseKind::ViewCode(view) = response.kind else {
+            panic!("query on {node}: unexpected response {:?}", response.kind);
+        };
+        assert_eq!(view.hash, code_hash, "query on {node}");
+        assert_eq!(view.code, code, "query on {node}");
+
+        // An unknown hash reports missing code, not an unavailable shard.
+        let missing_hash = CryptoHash::hash_bytes(b"missing");
+        let err = h
+            .env
+            .node_for_account(node)
+            .runtime_query(QueryRequest::ViewGlobalContractCode { code_hash: missing_hash })
+            .unwrap_err();
+        assert!(
+            matches!(err, QueryError::NoGlobalContractCode { .. }),
+            "query on {node}: expected missing global contract code, got {err:?}"
+        );
+    }
+}
+
 /// Cross-shard CallFunction that triggers a VM error should return the backward-compatible
 /// error format from `process_query_response`.
 #[test]
@@ -822,9 +902,8 @@ fn test_rpc_query_call_function_error_format() {
 
 /// EXPERIMENTAL_receipt queries should fan out across shards and return the receipt
 /// regardless of which RPC node receives the query.
+#[ignore_spice("TODO(spice-test): SPICE does not save receipts to DBCol::Receipts, see #17045.")]
 #[test]
-// TODO(spice-test): SPICE does not save receipts to DBCol::Receipts, see #17045.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_rpc_receipt_forwarding() {
     init_test_logger();
     let mut h = TwoShardHarness::new();
@@ -971,7 +1050,7 @@ fn test_rpc_experimental_view_access_key_forwarding() {
                     client.EXPERIMENTAL_view_access_key(RpcViewAccessKeyRequest {
                         block_reference: BlockReference::Finality(Finality::None),
                         account_id: account.clone(),
-                        public_key,
+                        public_key: public_key.into(),
                     })
                 },
                 Duration::seconds(5),
@@ -1039,7 +1118,7 @@ fn test_rpc_experimental_view_gas_key_nonces_forwarding() {
                     client.EXPERIMENTAL_view_gas_key_nonces(RpcViewGasKeyNoncesRequest {
                         block_reference: BlockReference::Finality(Finality::None),
                         account_id: account.clone(),
-                        public_key,
+                        public_key: public_key.into(),
                     })
                 },
                 Duration::seconds(5),
@@ -1326,13 +1405,103 @@ fn test_rpc_experimental_view_access_key_error_format() {
                 client.EXPERIMENTAL_view_access_key(RpcViewAccessKeyRequest {
                     block_reference: BlockReference::Finality(Finality::None),
                     account_id: h.alice.clone(),
-                    public_key: bogus_key.clone(),
+                    public_key: bogus_key.clone().into(),
                 })
             },
             Duration::seconds(5),
         )
         .unwrap_err();
     assert_rpc_error(&err, "UNKNOWN_ACCESS_KEY");
+}
+
+/// The per-key view requests take an ML-DSA-65 key by its full public key or by its handle on
+/// every entry point, and report a missing one in the form it was asked for.
+#[test]
+fn test_rpc_key_views_by_handle() {
+    init_test_logger();
+    let mut h = TwoShardHarness::new();
+
+    let num_nonces = 2;
+    let public_key = SecretKey::from_seed(KeyType::MLDSA65, "pq").public_key();
+    let missing_key = SecretKey::from_seed(KeyType::MLDSA65, "missing").public_key();
+    let both_forms = |key: &PublicKey| [key.to_string(), PublicKeyHandle::from(key).to_string()];
+
+    let tx = h.env.node_for_account(&h.alice_node).tx_from_actions(
+        &h.alice,
+        &h.alice,
+        vec![Action::AddKey(Box::new(AddKeyAction {
+            public_key: public_key.clone(),
+            access_key: AccessKey::gas_key_full_access(num_nonces),
+        }))],
+    );
+    let outcome =
+        h.env.runner_for_account(&h.alice_node).execute_tx(tx, Duration::seconds(5)).unwrap();
+    assert!(matches!(outcome.status, FinalExecutionStatus::SuccessValue(_)), "{outcome:?}");
+    let added_in = outcome.receipts_outcome[0].block_hash;
+    h.env.runner_for_account(&h.alice_node).run_for_number_of_blocks(2);
+
+    let alice = h.alice.clone();
+    let view = |request_type: &str, key: &str| {
+        let params = json!({ "finality": "optimistic", "account_id": alice, "public_key": key });
+        let mut query_params = params.clone();
+        query_params["request_type"] = request_type.into();
+        [(format!("EXPERIMENTAL_{request_type}"), params), ("query".to_string(), query_params)]
+    };
+    let view_by_path =
+        |key: &str| ("query".to_string(), json!([format!("access_key/{alice}/{key}"), ""]));
+    let key_changes = |key: &str| {
+        let keys = json!([{ "account_id": alice, "public_key": key }]);
+        let changes_type = "single_access_key_changes";
+        let params = json!({ "block_id": added_in, "changes_type": changes_type, "keys": keys });
+        ("changes".to_string(), params)
+    };
+    let mut call = |node_id: &AccountId, (method, params): (String, Value)| {
+        let request = Message::request(method, params);
+        let response = h.env.runner_for_account(node_id).run_with_jsonrpc_client(
+            |client| client.transport.send_jsonrpc_request(request, false),
+            Duration::seconds(5),
+        );
+        match response {
+            Ok(Message::Response(response)) => response.result,
+            other => panic!("expected a response, got: {other:?}"),
+        }
+    };
+
+    // zoe's node forwards the request, alice's node answers it itself.
+    for node_id in [&h.zoe_node, &h.alice_node] {
+        for key in both_forms(&public_key) {
+            let [experimental, query] = view("view_access_key", &key);
+            for request in [experimental, query, view_by_path(&key)] {
+                let access_key = call(node_id, request).unwrap();
+                assert_eq!(access_key["permission"]["GasKeyFullAccess"]["num_nonces"], num_nonces);
+            }
+            for request in view("view_gas_key_nonces", &key) {
+                let nonces = call(node_id, request).unwrap();
+                assert_eq!(nonces["nonces"].as_array().unwrap().len(), usize::from(num_nonces));
+            }
+        }
+        let [by_key, by_handle] =
+            both_forms(&public_key).map(|key| call(node_id, key_changes(&key)).unwrap());
+        assert!(!by_key["changes"].as_array().unwrap().is_empty());
+        assert_eq!(by_key, by_handle);
+        for key in both_forms(&missing_key) {
+            let [experimental, query] = view("view_access_key", &key);
+            let err = call(node_id, experimental).unwrap_err();
+            assert_rpc_error(&err, "UNKNOWN_ACCESS_KEY");
+            assert_eq!(rpc_error_info(&err)["public_key"], key);
+            // `query` reports it in its backward-compatible shape.
+            for request in [query, view_by_path(&key)] {
+                let message = format!("access key {key} does not exist while viewing");
+                assert_eq!(call(node_id, request).unwrap()["error"], message);
+            }
+            for request in view("view_gas_key_nonces", &key) {
+                let err = call(node_id, request).unwrap_err();
+                assert_rpc_error(&err, "UNKNOWN_GAS_KEY");
+                assert_eq!(rpc_error_info(&err)["public_key"], key);
+            }
+            assert_eq!(call(node_id, key_changes(&key)).unwrap()["changes"], json!([]));
+        }
+    }
 }
 
 /// Queries with Finality::Final should be forwarded cross-shard just like
@@ -1978,7 +2147,7 @@ fn test_rpc_changes_single_access_key_scatter_gather() {
         state_changes_request: StateChangesRequestView::SingleAccessKeyChanges {
             keys: vec![near_primitives::types::AccountWithPublicKey {
                 account_id: alice,
-                public_key: signer.public_key(),
+                public_key: signer.public_key().into(),
             }],
         },
     })

@@ -25,7 +25,6 @@ const NUM_CLIENTS: usize = NUM_PRODUCERS + NUM_VALIDATORS + NUM_RPC;
 
 /// A very simple test that exercises congestion control in the typical setup
 /// with producers, validators, rpc nodes, single shard tracking and state sync.
-#[cfg_attr(not(feature = "test_features"), ignore)]
 #[test]
 fn slow_test_congestion_control_simple() {
     init_test_logger();
@@ -48,11 +47,10 @@ fn slow_test_congestion_control_simple() {
     env.node_runner(0).run_for_number_of_blocks(2 * epoch_length as usize);
 }
 
-#[cfg_attr(not(feature = "test_features"), ignore)]
+#[ignore_spice(
+    "intentional: missing chunks are applied as empty new chunks, so missed_chunks_count is always 0 and shards never enter ShardStuck."
+)]
 #[test]
-// N/A under spice: missing chunks are applied as empty new chunks, so
-// missed_chunks_count is always 0 and shards never enter ShardStuck.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_one_shard_congested() {
     init_test_logger();
 

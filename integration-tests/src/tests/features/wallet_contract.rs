@@ -77,7 +77,7 @@ pub fn view_balance(env: &TestEnv, account: &AccountIdRef) -> Balance {
 }
 
 fn view_nonce(env: &TestEnv, account: &AccountIdRef, pk: PublicKey) -> u64 {
-    let request = QueryRequest::ViewAccessKey { account_id: account.into(), public_key: pk };
+    let request = QueryRequest::ViewAccessKey { account_id: account.into(), public_key: pk.into() };
     match view_request(&env, request).kind {
         QueryResponseKind::AccessKey(view) => view.nonce,
         _ => panic!("wrong query response"),

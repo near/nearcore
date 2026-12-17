@@ -31,7 +31,7 @@ use near_async::time::{Clock, Duration, Instant};
 use near_chain::chain::{
     BlockCatchUpRequest, BlockMissingChunks, BlocksCatchUpState, VerifyBlockHashAndSignatureResult,
 };
-use near_chain::orphan::OrphanMissingChunks;
+use near_chain::orphan::{MAX_ORPHAN_SIZE, OrphanMissingChunks};
 use near_chain::resharding::types::ReshardingSender;
 use near_chain::spice::core::find_newly_certified_block_hashes;
 use near_chain::state_snapshot_actor::SnapshotCallbacks;
@@ -81,11 +81,10 @@ use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::version::ProtocolFeature;
 use near_primitives::views::{CatchupStatusView, DroppedReason};
 use parking_lot::Mutex;
-use reed_solomon_erasure::galois_8::ReedSolomon;
 use std::cmp::max;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use tracing::instrument;
 
 const NUM_REBROADCAST_BLOCKS: usize = 30;
@@ -182,8 +181,6 @@ pub struct Client {
     last_optimistic_block_produced: Option<OptimisticBlock>,
     /// Cached precomputed set of the chunk producers for current and next epochs.
     chunk_producer_accounts_cache: Option<(EpochId, Arc<Vec<AccountId>>)>,
-    /// Reed-Solomon encoder for shadow chunk validation.
-    shadow_validation_reed_solomon: OnceLock<Arc<ReedSolomon>>,
     /// The last epoch for which the validator key was checked. Used to ensure
     /// the check runs once per epoch on the first non-syncing head block, even
     /// if the epoch boundary was crossed during sync.
@@ -268,15 +265,6 @@ impl Client {
                 validator_id, local_key, on_chain_key,
             );
         }
-    }
-
-    /// Returns the Reed-Solomon encoder for shadow validation, initializing it lazily if needed.
-    pub(crate) fn shadow_validation_reed_solomon_encoder(&self) -> &Arc<ReedSolomon> {
-        self.shadow_validation_reed_solomon.get_or_init(|| {
-            let data_parts = self.epoch_manager.num_data_parts();
-            let parity_parts = self.epoch_manager.num_total_parts() - data_parts;
-            Arc::new(ReedSolomon::new(data_parts, parity_parts).unwrap())
-        })
     }
 }
 
@@ -515,7 +503,6 @@ impl Client {
             upgrade_schedule,
             last_optimistic_block_produced: None,
             chunk_producer_accounts_cache: None,
-            shadow_validation_reed_solomon: OnceLock::new(),
             last_validator_key_check_epoch: None,
             block_notification_watch_sender,
             verified_peer_heights: VerifiedPeerHeights::default(),
@@ -1149,7 +1136,9 @@ impl Client {
 
         let spice_info = if ProtocolFeature::Spice.enabled(protocol_version) {
             let core_statements = SpiceCoreStatements::new(
-                self.chain.spice_core_reader.core_statements_for_next_block(&prev_header)?,
+                self.chain
+                    .spice_core_reader
+                    .core_statements_for_next_block(&prev_header, height)?,
             );
             let newly_certified_block_execution_results = self
                 .chain
@@ -1318,6 +1307,7 @@ impl Client {
         }
 
         let prev_hash = *block.header().prev_hash();
+        let block_height = block.header().height();
         let block = block.into();
         self.verify_and_rebroadcast_block(&block, was_requested, &peer_id)?;
         let provenance =
@@ -1326,9 +1316,14 @@ impl Client {
         match &res {
             Ok(()) => {}
             Err(near_chain::Error::Orphan) => {
+                // If the previous block is not known, try to fetch the previous bocks, as long as
+                // they'll fit in the orphan cache.
                 let is_orphan = self.chain.is_orphan(&prev_hash);
-                tracing::trace!(target: "chain", ?prev_hash, is_orphan, "orphan error");
-                if !is_orphan {
+                let head_height = self.chain.head()?.height;
+                let near_head =
+                    block_height.saturating_sub(head_height) < MAX_ORPHAN_SIZE as BlockHeight;
+                tracing::trace!(target: "chain", ?prev_hash, is_orphan, near_head, "orphan error");
+                if !is_orphan && near_head {
                     self.request_block(prev_hash, peer_id)
                 }
             }
@@ -1943,20 +1938,6 @@ impl Client {
                 self.produce_chunks(&block, &signer);
             } else {
                 tracing::trace!(target: "client", can_produce_with_provenance, can_produce_with_sync_status, skip_produce_chunk, "not producing a chunk");
-            }
-        }
-
-        // Run shadow chunk validation on the new block, unless it's coming from sync.
-        // Syncing has to be fast to catch up with the rest of the chain,
-        // applying the chunks would make the sync unworkably slow.
-        if provenance != Provenance::SYNC {
-            if let Err(err) = self.shadow_validate_block_chunks(&block) {
-                tracing::error!(
-                    target: "client",
-                    ?err,
-                    block_hash = ?block.hash(),
-                    "block chunks shadow validation failed"
-                );
             }
         }
 

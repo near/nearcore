@@ -1,3 +1,8 @@
+// Lets tests use `#[ignore_spice(...)]` and `#[spice_only_test]` without a path.
+#[cfg(test)]
+#[macro_use]
+extern crate near_test_macros;
+
 pub use block_processing_utils::BlockProcessingArtifact;
 pub use chain::{Chain, MemtrieLoadingSpawner, collect_receipts};
 pub use chain_update::ChainUpdate;

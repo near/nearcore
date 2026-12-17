@@ -38,11 +38,7 @@ fn test_config_duration_all_std() {
         genesis_records_file: Some(Default::default()),
         max_gas_burnt_view: Some(Default::default()),
         produce_chunk_add_transactions_time_limit: Some(Default::default()),
-        rpc: Some(RpcConfig {
-            experimental_debug_pages_src_path: Some(Default::default()),
-            prometheus_addr: Some(Default::default()),
-            ..Default::default()
-        }),
+        rpc: Some(RpcConfig { prometheus_addr: Some(Default::default()), ..Default::default() }),
         rosetta_rpc: Some(Default::default()),
         save_trie_changes: Some(Default::default()),
         split_storage: Some(Default::default()),

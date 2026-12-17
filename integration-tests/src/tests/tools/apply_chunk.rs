@@ -36,9 +36,8 @@ fn send_txs(env: &TestEnv, signers: &[Signer], height: u64, hash: CryptoHash) {
     }
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_apply_chunk() {
     let genesis = Genesis::test_sharded(
         Clock::real(),
@@ -128,9 +127,8 @@ fn test_apply_chunk() {
     }
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_apply_tx_apply_receipt() {
     let genesis = Genesis::test_sharded(
         Clock::real(),

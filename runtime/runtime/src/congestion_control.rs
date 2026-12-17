@@ -236,7 +236,7 @@ impl ReceiptSinkV2WithInfo {
         state_update: &mut TrieUpdate,
         apply_state: &ApplyState,
     ) -> Result<(), RuntimeError> {
-        tracing::debug!(target: "runtime", "forwarding receipts from outgoing buffers");
+        tracing::trace!(target: "runtime", "forwarding receipts from outgoing buffers");
 
         // There mustn't be any shard ids in both the parents and the current
         // shard ids. If this happens the same buffer will be processed twice.

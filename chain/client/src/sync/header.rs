@@ -260,7 +260,7 @@ impl HeaderSync {
         peer: &PeerAdvertisedHead,
     ) -> Result<(), near_chain::Error> {
         let locator = self.get_locator(chain)?;
-        tracing::debug!(target: "sync", peer_id = %peer.peer_info.id, ?locator, "requesting headers");
+        tracing::trace!(target: "sync", peer_id = %peer.peer_info.id, ?locator, "requesting headers");
         self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
             NetworkRequests::BlockHeadersRequest {
                 hashes: locator,
@@ -302,11 +302,11 @@ impl HeaderSync {
                     if *ordinal == tip_ordinal {
                         return Err(e);
                     }
-                    tracing::debug!(target: "sync", ordinal, error = ?e, "failed to get block hash from ordinal, this is normal if we just finished epoch sync");
+                    tracing::trace!(target: "sync", ordinal, error = ?e, "failed to get block hash from ordinal, this is normal if we just finished epoch sync");
                 }
             }
         }
-        tracing::debug!(target: "sync", ?locator, ?ordinals);
+        tracing::trace!(target: "sync", ?locator, ?ordinals);
         Ok(locator)
     }
 }

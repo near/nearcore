@@ -153,7 +153,7 @@ pub struct ApplyChunkResult {
 
 impl ApplyChunkResult {
     /// Returns root and paths for all the outcomes in the result.
-    #[instrument(target = "runtime", level = "debug", "compute_outcomes_proof", skip_all, fields(
+    #[instrument(target = "runtime", level = "trace", "compute_outcomes_proof", skip_all, fields(
         num_outcomes = outcomes.len()
     ))]
     pub fn compute_outcomes_proof(
@@ -901,7 +901,7 @@ mod tests {
             .build();
         assert_ne!(block.header().raw_timestamp(), prev_block.header().raw_timestamp());
 
-        let context = Chain::get_apply_chunk_block_context(&block, prev_block.header(), true);
+        let context = Chain::get_apply_chunk_block_context(&block, prev_block.header());
         assert_eq!(context.height, height);
         assert_eq!(context.block_timestamp, block.header().raw_timestamp());
         assert_eq!(context.prev_block_hash, *prev_block.hash());

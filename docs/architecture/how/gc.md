@@ -83,5 +83,9 @@ transaction validation: `transaction_validity_period` requires headers for
 approximately the last two epochs, and GC retains at least
 `MIN_GC_NUM_EPOCHS_TO_KEEP = 3` epochs of data.
 
+With SPICE, chunk execution can lag behind the head. While it does, `gc_stop` is
+counted back from the final execution head instead, so that GC keeps both the
+blocks that are not executed yet and the headers their transactions need.
+
 On archival nodes with split storage, block headers are copied to cold storage
 before being removed from the hot store.

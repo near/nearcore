@@ -3,14 +3,30 @@ use crate::config::DecodeMemoryLimits;
 use crate::network_protocol::PeersResponse;
 use crate::network_protocol::testonly as data;
 use crate::network_protocol::{RoutedMessage, RoutedMessageBody};
-use crate::testonly::make_rng;
+use crate::testonly::{Rng, make_rng};
 use crate::types::{Disconnect, HandshakeFailureReason, PeerMessage};
 use crate::types::{PartialEncodedChunkRequestMsg, PartialEncodedChunkResponseMsg};
 use anyhow::{Context as _, bail};
 use itertools::Itertools as _;
 use near_async::time;
+use near_crypto::KeyType;
+use near_primitives::action::delegate::{DelegateAction, NonDelegateAction, SignedDelegateAction};
+use near_primitives::action::{Action, TransferAction};
+use near_primitives::challenge::{BlockDoubleSign, ChallengeBody};
 use near_primitives::network::PeerId;
+use near_primitives::receipt::Receipt;
+use near_primitives::sharding::ShardProof;
 use near_primitives::state_sync::{PartOrHeader, StateRequestAckBody};
+use near_primitives::test_utils::{
+    assert_bounded_decode_matches_plain, assert_bounded_decode_matches_plain_on_truncations,
+};
+use near_primitives::transaction::{EccTransaction, ExecutionOutcomeWithIdAndProof};
+use near_primitives::types::Balance;
+use near_primitives::universal_state_init::RawStateInit;
+use near_primitives::version::PROTOCOL_VERSION;
+use near_primitives::views::{
+    EccTransactionView, FinalExecutionOutcomeView, FinalExecutionStatus, TransactionEnvelopeView,
+};
 use rand::Rng as _;
 
 #[test]
@@ -238,9 +254,9 @@ fn verify_signed_structs() {
 
 #[test]
 fn handshake_tracked_shards_too_many() {
-    use crate::network_protocol::MAX_TRACKED_SHARDS_PER_PEER;
     use crate::network_protocol::proto;
     use crate::network_protocol::proto_conv::ParsePeerChainInfoV2Error;
+    use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 
     let mut rng = make_rng(8475629384);
     let mut clock = time::FakeClock::default();
@@ -251,17 +267,17 @@ fn handshake_tracked_shards_too_many() {
 
     // len == cap: must succeed.
     let mut ok_proto = base.clone();
-    ok_proto.tracked_shards = (0..MAX_TRACKED_SHARDS_PER_PEER as u64).collect();
+    ok_proto.tracked_shards = (0..MAX_SUPPORTED_SHARDS as u64).collect();
     let parsed = PeerChainInfoV2::try_from(&ok_proto).expect("at-cap parse should succeed");
-    assert_eq!(parsed.tracked_shards.len(), MAX_TRACKED_SHARDS_PER_PEER);
+    assert_eq!(parsed.tracked_shards.len(), MAX_SUPPORTED_SHARDS);
 
     // len == cap + 1: must fail with TooManyTrackedShards, before any per-shard allocation.
     let mut too_many_proto = base;
-    too_many_proto.tracked_shards = (0..=MAX_TRACKED_SHARDS_PER_PEER as u64).collect();
+    too_many_proto.tracked_shards = (0..=MAX_SUPPORTED_SHARDS as u64).collect();
     match PeerChainInfoV2::try_from(&too_many_proto) {
         Err(ParsePeerChainInfoV2Error::TooManyTrackedShards { count, max }) => {
-            assert_eq!(count, MAX_TRACKED_SHARDS_PER_PEER + 1);
-            assert_eq!(max, MAX_TRACKED_SHARDS_PER_PEER);
+            assert_eq!(count, MAX_SUPPORTED_SHARDS + 1);
+            assert_eq!(max, MAX_SUPPORTED_SHARDS);
         }
         other => panic!("expected TooManyTrackedShards, got: {other:?}"),
     }
@@ -290,58 +306,110 @@ fn trace_context_round_trips_span_context() {
     assert!(extracted.is_sampled());
 }
 
-#[test]
-fn serialize_deserialize() -> anyhow::Result<()> {
-    let mut rng = make_rng(89028037453);
-    let mut clock = time::FakeClock::default();
-
-    let chain = data::Chain::make(&mut clock, &mut rng, 12);
-    let a = data::make_secret_key(&mut rng);
-    let b = data::make_secret_key(&mut rng);
+/// Includes messages that reach every hand-written `BorshDeserializeBounded` impl.
+fn make_test_messages(
+    rng: &mut Rng,
+    clock: &time::FakeClock,
+    chain: &data::Chain,
+) -> Vec<PeerMessage> {
+    let a = data::make_secret_key(rng);
+    let b = data::make_secret_key(rng);
     let edge = data::make_edge(&a, &b, 1);
 
     let block3_chunks = chain.blocks[3].chunks();
     let chunk_hash = block3_chunks[0].chunk_hash();
-    let routed_message1 = Box::new(data::make_routed_message(
-        &mut rng,
-        T2MessageBody::PartialEncodedChunkRequest(PartialEncodedChunkRequestMsg {
-            chunk_hash: chunk_hash.clone(),
-            part_ords: vec![],
-            tracking_shards: Default::default(),
-        })
-        .into(),
-    ));
-    let routed_message2 = Box::new(data::make_routed_message(
-        &mut rng,
-        T2MessageBody::PartialEncodedChunkResponse(PartialEncodedChunkResponseMsg {
-            chunk_hash: chunk_hash.clone(),
-            parts: data::make_chunk_parts(chain.chunks[chunk_hash].clone()),
-            receipts: vec![],
-        })
-        .into(),
-    ));
-    let msgs = [
-        PeerMessage::Tier1Handshake(data::make_handshake(&mut rng, &chain)),
-        PeerMessage::Tier2Handshake(data::make_handshake(&mut rng, &chain)),
+    let signer = data::make_signer(rng);
+    let account_id = signer.get_account_id();
+    let state_init = Some(RawStateInit(vec![1, 2, 3]));
+    let ecc = EccTransaction::new_with_state_init(account_id.clone(), vec![4, 5], state_init);
+    let mut optimistic_block = OptimisticBlock::new_dummy(7, *chain.blocks[5].hash());
+    optimistic_block.init();
+    let approval = Approval::new(*chain.blocks[5].hash(), 5, 6, &data::make_validator_signer(rng));
+    let mut challenge = Challenge {
+        body: ChallengeBody::BlockDoubleSign(BlockDoubleSign {
+            left_block_header: vec![1],
+            right_block_header: vec![2],
+        }),
+        account_id: account_id.clone(),
+        signature: Signature::empty(KeyType::ED25519),
+        hash: CryptoHash::default(),
+    };
+    challenge.init();
+    let tx_status = FinalExecutionOutcomeView {
+        status: FinalExecutionStatus::NotStarted,
+        transaction: TransactionEnvelopeView::Unsigned(EccTransactionView::new(
+            ecc.clone(),
+            CryptoHash::default(),
+        )),
+        transaction_outcome: ExecutionOutcomeWithIdAndProof::default().into(),
+        receipts_outcome: vec![],
+    };
+    let refund =
+        Receipt::new_balance_refund(&account_id, Balance::from_yoctonear(1), PROTOCOL_VERSION);
+    let receipt_proof = ReceiptProof(
+        vec![refund],
+        ShardProof { from_shard_id: ShardId::new(0), to_shard_id: ShardId::new(1), proof: vec![] },
+    );
+    let transfer = Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(1) });
+    let delegate_action = DelegateAction {
+        sender_id: account_id.clone(),
+        receiver_id: account_id.clone(),
+        actions: vec![NonDelegateAction::try_from(transfer).unwrap()],
+        nonce: 1,
+        max_block_height: 100,
+        public_key: signer.public_key(),
+    };
+    let delegate = Action::Delegate(Box::new(SignedDelegateAction::sign(&signer, delegate_action)));
+    let delegate_tx = SignedTransaction::from_actions(
+        1,
+        account_id.clone(),
+        account_id.clone(),
+        &signer,
+        vec![delegate],
+        CryptoHash::default(),
+    );
+    let signed_tx = data::make_signed_transaction(rng);
+    let routed = |rng: &mut Rng, body: TieredMessageBody| {
+        PeerMessage::Routed(Box::new(data::make_routed_message(rng, body)))
+    };
+    vec![
+        PeerMessage::Tier1Handshake(data::make_handshake(rng, chain)),
+        PeerMessage::Tier2Handshake(data::make_handshake(rng, chain)),
         PeerMessage::HandshakeFailure(
-            data::make_peer_info(&mut rng),
+            data::make_peer_info(rng),
             HandshakeFailureReason::InvalidTarget,
         ),
         PeerMessage::LastEdge(edge),
-        PeerMessage::SyncRoutingTable(data::make_routing_table(&mut rng)),
-        PeerMessage::RequestUpdateNonce(data::make_partial_edge(&mut rng)),
+        PeerMessage::SyncRoutingTable(data::make_routing_table(rng)),
+        PeerMessage::RequestUpdateNonce(data::make_partial_edge(rng)),
         PeerMessage::PeersRequest(PeersRequest { max_peers: None, max_direct_peers: None }),
         PeerMessage::PeersResponse(PeersResponse {
-            peers: (0..5).map(|_| data::make_peer_info(&mut rng)).collect(),
-            direct_peers: (0..5).map(|_| data::make_peer_info(&mut rng)).collect(),
+            peers: (0..5).map(|_| data::make_peer_info(rng)).collect(),
+            direct_peers: (0..5).map(|_| data::make_peer_info(rng)).collect(),
         }),
         PeerMessage::BlockHeadersRequest(chain.blocks.iter().map(|b| *b.hash()).collect()),
         PeerMessage::BlockHeaders(chain.get_block_headers().map(Into::into).collect()),
         PeerMessage::BlockRequest(*chain.blocks[5].hash()),
         PeerMessage::Block(chain.blocks[5].clone()),
-        PeerMessage::Transaction(data::make_signed_transaction(&mut rng)),
-        PeerMessage::Routed(routed_message1),
-        PeerMessage::Routed(routed_message2),
+        PeerMessage::Transaction(data::make_signed_transaction(rng)),
+        routed(
+            rng,
+            T2MessageBody::PartialEncodedChunkRequest(PartialEncodedChunkRequestMsg {
+                chunk_hash: chunk_hash.clone(),
+                part_ords: vec![],
+                tracking_shards: Default::default(),
+            })
+            .into(),
+        ),
+        routed(
+            rng,
+            T2MessageBody::PartialEncodedChunkResponse(PartialEncodedChunkResponseMsg {
+                chunk_hash: chunk_hash.clone(),
+                parts: data::make_chunk_parts(chain.chunks[chunk_hash].clone()),
+                receipts: vec![],
+            })
+            .into(),
+        ),
         PeerMessage::Disconnect(Disconnect { remove_from_connection_store: false }),
         PeerMessage::StateRequestHeader(ShardId::new(1), *chain.blocks[5].hash()),
         PeerMessage::StateRequestPart(ShardId::new(1), *chain.blocks[5].hash(), 7),
@@ -354,17 +422,41 @@ fn serialize_deserialize() -> anyhow::Result<()> {
         PeerMessage::SyncAccountsData(SyncAccountsData {
             accounts_data: (0..4)
                 .map(|_| {
-                    Arc::new(data::make_signed_account_data(
-                        &mut rng,
-                        &clock.clock(),
-                        Encoding::Proto,
-                    ))
+                    Arc::new(data::make_signed_account_data(rng, &clock.clock(), Encoding::Proto))
                 })
                 .collect(),
             incremental: true,
             requesting_full_sync: true,
         }),
-    ];
+        PeerMessage::Tier3Handshake(data::make_handshake(rng, chain)),
+        PeerMessage::OptimisticBlock(optimistic_block),
+        PeerMessage::Challenge(Box::new(challenge)),
+        PeerMessage::SyncSnapshotHosts(SyncSnapshotHosts { hosts: vec![] }),
+        PeerMessage::EpochSyncRequest,
+        PeerMessage::Transaction(delegate_tx),
+        routed(rng, T1MessageBody::BlockApproval(approval).into()),
+        routed(rng, T2MessageBody::TxStatusRequest(account_id, CryptoHash::default()).into()),
+        routed(rng, T2MessageBody::TxStatusResponse(Box::new(tx_status)).into()),
+        routed(rng, T2MessageBody::ForwardTx(signed_tx.into()).into()),
+        routed(rng, T2MessageBody::ForwardTx(ecc.into()).into()),
+        routed(
+            rng,
+            T2MessageBody::PartialEncodedChunkResponse(PartialEncodedChunkResponseMsg {
+                chunk_hash: chunk_hash.clone(),
+                parts: vec![],
+                receipts: vec![receipt_proof],
+            })
+            .into(),
+        ),
+    ]
+}
+
+#[test]
+fn serialize_deserialize() -> anyhow::Result<()> {
+    let mut rng = make_rng(89028037453);
+    let mut clock = time::FakeClock::default();
+    let chain = data::Chain::make(&mut clock, &mut rng, 12);
+    let msgs = make_test_messages(&mut rng, &clock, &chain);
 
     // Check that serialize;deserialize = 1
     for encoding in [Encoding::Proto, Encoding::Borsh] {
@@ -386,6 +478,20 @@ fn serialize_deserialize() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[test]
+fn bounded_decode_matches_plain() {
+    let mut rng = make_rng(89028037453);
+    let mut clock = time::FakeClock::default();
+    let chain = data::Chain::make(&mut clock, &mut rng, 12);
+    let msgs = make_test_messages(&mut rng, &clock, &chain);
+    for m in &msgs {
+        let bytes = borsh::to_vec(m).unwrap();
+        let decoded = assert_bounded_decode_matches_plain::<PeerMessage>(&bytes);
+        assert_eq!(&decoded.unwrap(), m);
+        assert_bounded_decode_matches_plain_on_truncations::<PeerMessage>(&bytes);
+    }
 }
 
 /// Older nodes still send AnnounceAccounts in field 2 of RoutingTableUpdate, which is now
@@ -712,10 +818,10 @@ fn snapshot_host_info_signed_data() {
 
 #[test]
 fn snapshot_host_info_too_many_shards() {
-    use crate::network_protocol::MAX_SHARDS_PER_SNAPSHOT_HOST_INFO;
     use crate::network_protocol::proto;
     use crate::network_protocol::proto_conv::ParseSnapshotHostInfoError;
     use crate::network_protocol::state_sync::SnapshotHostInfo;
+    use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 
     let mut rng = make_rng(2847510394);
     // A host info with empty shards, so converting it to proto does not trip the
@@ -728,17 +834,17 @@ fn snapshot_host_info_too_many_shards() {
 
     // len == cap: must succeed.
     let mut ok_proto = base.clone();
-    ok_proto.shards = (0..MAX_SHARDS_PER_SNAPSHOT_HOST_INFO as u64).collect();
+    ok_proto.shards = (0..MAX_SUPPORTED_SHARDS as u64).collect();
     let parsed = SnapshotHostInfo::try_from(&ok_proto).expect("at-cap parse should succeed");
-    assert_eq!(parsed.shards().len(), MAX_SHARDS_PER_SNAPSHOT_HOST_INFO);
+    assert_eq!(parsed.shards().len(), MAX_SUPPORTED_SHARDS);
 
     // len == cap + 1: must fail with TooManyShards, before any per-shard allocation.
     let mut too_many = base;
-    too_many.shards = (0..=MAX_SHARDS_PER_SNAPSHOT_HOST_INFO as u64).collect();
+    too_many.shards = (0..=MAX_SUPPORTED_SHARDS as u64).collect();
     match SnapshotHostInfo::try_from(&too_many) {
         Err(ParseSnapshotHostInfoError::TooManyShards { count, max }) => {
-            assert_eq!(count, MAX_SHARDS_PER_SNAPSHOT_HOST_INFO + 1);
-            assert_eq!(max, MAX_SHARDS_PER_SNAPSHOT_HOST_INFO);
+            assert_eq!(count, MAX_SUPPORTED_SHARDS + 1);
+            assert_eq!(max, MAX_SUPPORTED_SHARDS);
         }
         other => panic!("expected TooManyShards, got: {other:?}"),
     }

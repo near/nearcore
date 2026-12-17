@@ -448,7 +448,7 @@ impl From<NearActions> for Vec<crate::models::Operation> {
                         validated_operations::StakeOperation {
                             account: receiver_account_identifier.clone(),
                             amount: action.stake,
-                            public_key: (&action.public_key).into(),
+                            public_key: (&action.public_key.to_public_key()).into(),
                         }
                         .into_operation(crate::models::OperationIdentifier::new(&operations)),
                     );
@@ -765,17 +765,18 @@ impl TryFrom<Vec<crate::models::Operation>> for NearActions {
                         validated_operations::StakeOperation::try_from(tail_operation)?;
                     receiver_account_id.try_set(&stake_operation.account)?;
 
-                    let public_key = (&stake_operation.public_key).try_into().map_err(|_| {
-                        crate::errors::ErrorKind::InvalidInput(format!(
-                            "Invalid public_key: {:?}",
-                            stake_operation.public_key
-                        ))
-                    })?;
+                    let public_key: near_crypto::PublicKey =
+                        (&stake_operation.public_key).try_into().map_err(|_| {
+                            crate::errors::ErrorKind::InvalidInput(format!(
+                                "Invalid public_key: {:?}",
+                                stake_operation.public_key
+                            ))
+                        })?;
 
                     actions.push(
                         near_primitives::transaction::StakeAction {
                             stake: stake_operation.amount,
-                            public_key,
+                            public_key: public_key.into(),
                         }
                         .into(),
                     )
@@ -1071,7 +1072,8 @@ mod tests {
             near_primitives::transaction::StakeAction {
                 stake: Balance::from_yoctonear(456),
                 public_key: near_crypto::SecretKey::from_random(near_crypto::KeyType::ED25519)
-                    .public_key(),
+                    .public_key()
+                    .into(),
             }
             .into(),
         ];

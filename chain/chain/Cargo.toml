@@ -53,6 +53,7 @@ near-vm-runner.workspace = true
 near-schema-checker-lib.workspace = true
 
 [dev-dependencies]
+near-test-macros.workspace = true
 near-mainnet-res.workspace = true
 near-primitives = { workspace = true, features = ["clock"] }
 near-test-contracts.workspace = true
@@ -70,7 +71,6 @@ test_features = [
     "near-store/test_features",
     "near-runtime/test_features",
 ]
-shadow_chunk_validation = []
 protocol_feature_spice = [
     "near-epoch-manager/protocol_feature_spice",
     "near-primitives/protocol_feature_spice",

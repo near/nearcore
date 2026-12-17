@@ -1,7 +1,8 @@
 use crate::spice::chunk_validator_actor::{
-    MAX_BLOCKS_WITH_PENDING_CONTRACT_ACCESSES, PartialChunkData, SpiceChunkStateWitnessMessage,
-    SpiceChunkValidatorActor,
+    PartialChunkData, SpiceChunkStateWitnessMessage, SpiceChunkValidatorActor,
+    SpiceContractAccessesReceived,
 };
+use crate::spice::data_distributor_wire::WireVerifier;
 use assert_matches::assert_matches;
 use near_async::futures::AsyncComputationSpawner;
 use near_async::messaging::{Handler, IntoAsyncSender, IntoSender, Sender, noop};
@@ -26,9 +27,7 @@ use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
-use near_network::spice::data_distribution::{
-    SpiceChunkContractAccessesMessage, SpiceContractCodeResponseMessage,
-};
+use near_network::spice::data_distribution::SpiceContractCodeResponseMessage;
 use near_network::types::{
     NetworkRequestWithPermit, NetworkRequests, PeerManagerAdapter, PeerManagerMessageRequest,
 };
@@ -88,11 +87,10 @@ fn chunk_producer_for_block(actor: &TestActor, block: &Block) -> String {
 fn send_empty_contract_accesses(actor: &mut TestActor, block: &Block) {
     let producer = chunk_producer_for_block(actor, block);
     let accesses = make_contract_accesses_with_signer(block, HashSet::new(), &producer);
-    actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
+    actor.send_accesses(accesses);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_valid_witness_adds_endorsement_to_core_state() {
     let mut actor = setup();
     let head = actor.chain_store.head().unwrap();
@@ -120,8 +118,7 @@ fn test_valid_witness_adds_endorsement_to_core_state() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_valid_witness_sends_endorsements() {
     let mut actor = {
         let genesis = TestGenesisBuilder::new()
@@ -164,8 +161,7 @@ fn test_valid_witness_sends_endorsements() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_invalid_witness_does_not_send_endorsements() {
     let mut actor = {
         let genesis = TestGenesisBuilder::new()
@@ -190,8 +186,7 @@ fn test_invalid_witness_does_not_send_endorsements() {
     assert_matches!(actor.network_rc.try_recv(), Err(TryRecvError::Empty));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_invalid_witness_does_not_record_endorsement_in_core() {
     let mut actor = setup();
     let head = actor.chain_store.head().unwrap();
@@ -208,37 +203,7 @@ fn test_invalid_witness_does_not_record_endorsement_in_core() {
     assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_none());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_witness_arriving_before_block() {
-    let mut actor = setup();
-    let head = actor.chain_store.head().unwrap();
-    let prev_block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
-
-    let starting_state_root = test_starting_state_root(&actor);
-    record_execution_results(&actor, &prev_block, starting_state_root);
-
-    let block = build_block(&actor.chain, &prev_block);
-
-    send_empty_contract_accesses(&mut actor, &block);
-    let witness_message = valid_witness_message(&actor, &block, &prev_block, &starting_state_root);
-
-    actor.handle(witness_message.span_wrap());
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_none());
-
-    process_block_sync(
-        &mut actor.chain,
-        block.clone().into(),
-        Provenance::PRODUCED,
-        &mut BlockProcessingArtifact::default(),
-    )
-    .unwrap();
-    actor.handle(ProcessedBlock { block_hash: *block.hash() });
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_some());
-}
-
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_witness_arriving_before_block_without_accesses_message() {
     let mut actor = setup();
     let head = actor.chain_store.head().unwrap();
@@ -264,8 +229,7 @@ fn test_witness_arriving_before_block_without_accesses_message() {
     assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_some());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_witness_arriving_before_execution_results_for_parent() {
     let mut actor = setup();
     let head = actor.chain_store.head().unwrap();
@@ -285,8 +249,7 @@ fn test_witness_arriving_before_execution_results_for_parent() {
     assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_some());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_witness_arriving_before_block_and_execution_results() {
     let mut actor = setup();
     let head = actor.chain_store.head().unwrap();
@@ -343,6 +306,17 @@ struct TestActor {
     epoch_manager: Arc<dyn EpochManagerAdapter>,
     core_reader: SpiceCoreReader,
     core_writer_sender: Sender<SpiceChunkEndorsementMessage>,
+}
+
+impl TestActor {
+    /// Hands `accesses` to the actor as the data distributor does: only once the wire module
+    /// verified them.
+    fn send_accesses(&mut self, accesses: SpiceChunkContractAccesses) {
+        let wire = WireVerifier::new(self.chain_store.clone(), self.epoch_manager.clone());
+        if let Ok(accesses) = wire.verify_contract_accesses(accesses) {
+            self.handle(SpiceContractAccessesReceived(accesses));
+        }
+    }
 }
 
 impl<M> Handler<M> for TestActor
@@ -577,10 +551,7 @@ fn simulate_chunk_application(
                 on_post_state_ready: None,
                 memtrie_pin: MaybePinnedMemtrieRoot::no_memtries(),
             },
-            {
-                let is_new_chunk = true;
-                Chain::get_apply_chunk_block_context(&block, prev_block.header(), is_new_chunk)
-            },
+            Chain::get_apply_chunk_block_context(&block, prev_block.header()),
             &TEST_RECEIPTS,
             transactions,
         )
@@ -735,8 +706,7 @@ fn send_contract_code(actor: &mut TestActor, block: &Block, contracts: Vec<CodeB
 }
 
 /// Empty accesses message signals no contracts needed — witness should finalize immediately.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_empty_contract_accesses_finalizes_witness() {
     let mut actor = setup();
     let head = actor.chain_store.head().unwrap();
@@ -750,7 +720,7 @@ fn test_empty_contract_accesses_finalizes_witness() {
 
     // Send empty accesses then witness.
     let accesses = make_contract_accesses(&block, HashSet::new());
-    actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
+    actor.send_accesses(accesses);
     actor.handle(witness_message.span_wrap());
 
     // No contract requests should be sent.
@@ -760,8 +730,7 @@ fn test_empty_contract_accesses_finalizes_witness() {
     assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_some());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_witness_before_empty_accesses() {
     let mut actor = setup();
     let head = actor.chain_store.head().unwrap();
@@ -777,12 +746,11 @@ fn test_witness_before_empty_accesses() {
     assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_some());
 
     let accesses = make_contract_accesses(&block, HashSet::new());
-    actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
+    actor.send_accesses(accesses);
     assert_no_contract_requests(&mut actor.network_rc);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_witness_without_accesses_message_requests_its_missing_contracts() {
     let mut actor = setup();
     let head = actor.chain_store.head().unwrap();
@@ -809,18 +777,17 @@ fn test_witness_without_accesses_message_requests_its_missing_contracts() {
     assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_none());
 
     let accesses = make_contract_accesses(&block, contracts);
-    actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
+    actor.send_accesses(accesses);
     assert_no_contract_requests(&mut actor.network_rc);
 
     // A message that disagrees with the witness does not displace the witness's own accesses.
     let hash_c: CodeHash = hash(b"contract_c").into();
     let disagreeing = make_contract_accesses(&block, HashSet::from([hash_c]));
-    actor.handle(SpiceChunkContractAccessesMessage(disagreeing, RecvMessagePermit::none()));
+    actor.send_accesses(disagreeing);
     assert_no_contract_requests(&mut actor.network_rc);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_contract_accesses_sends_request_for_missing() {
     let mut actor = setup();
     let head = actor.chain_store.head().unwrap();
@@ -829,35 +796,11 @@ fn test_contract_accesses_sends_request_for_missing() {
     let hash_a: CodeHash = hash(b"contract_a").into();
     let hash_b: CodeHash = hash(b"contract_b").into();
     let accesses = make_contract_accesses(&block, HashSet::from([hash_a.clone(), hash_b.clone()]));
-    actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
+    actor.send_accesses(accesses);
 
     let requests = drain_contract_requests(&mut actor.network_rc);
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0], HashSet::from([hash_a, hash_b]));
-}
-
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_contract_accesses_invalid_signature_rejected() {
-    let mut actor = setup();
-    let head = actor.chain_store.head().unwrap();
-    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
-    let prev_block = actor.chain_store.get_block(&head.prev_block_hash).unwrap();
-
-    let starting_state_root = test_starting_state_root(&actor);
-    record_execution_results(&actor, &prev_block, starting_state_root);
-
-    let witness_message = valid_witness_message(&actor, &block, &prev_block, &starting_state_root);
-
-    // Sign accesses with a key that does not belong to the chunk producer.
-    let hash_a: CodeHash = hash(b"contract_a").into();
-    let accesses =
-        make_contract_accesses_with_signer(&block, HashSet::from([hash_a]), "not-a-chunk-producer");
-    actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
-    actor.handle(witness_message.span_wrap());
-
-    assert!(drain_contract_requests(&mut actor.network_rc).is_empty());
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_some());
 }
 
 fn setup_two_validators() -> TestActor {
@@ -888,8 +831,7 @@ fn drain_endorsements(
 }
 
 /// A later accesses message starts no fetch, so a wrong one arriving second changes nothing.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn later_accesses_message_starts_no_fetch() {
     let mut actor = setup_two_validators();
     let head = actor.chain_store.head().unwrap();
@@ -905,13 +847,13 @@ fn later_accesses_message_starts_no_fetch() {
     // Correct accesses (empty set) from validator-1.
     let correct_accesses =
         make_contract_accesses_with_signer(&block, HashSet::new(), "test-validator-1");
-    actor.handle(SpiceChunkContractAccessesMessage(correct_accesses, RecvMessagePermit::none()));
+    actor.send_accesses(correct_accesses);
 
     // Malicious accesses (bogus hashes) from validator-2.
     let bogus_hash: CodeHash = hash(b"bogus_contract").into();
     let malicious_accesses =
         make_contract_accesses_with_signer(&block, HashSet::from([bogus_hash]), "test-validator-2");
-    actor.handle(SpiceChunkContractAccessesMessage(malicious_accesses, RecvMessagePermit::none()));
+    actor.send_accesses(malicious_accesses);
     assert_no_contract_requests(&mut actor.network_rc);
 
     // Send witness — should finalize using the correct (first) accesses.
@@ -922,8 +864,7 @@ fn later_accesses_message_starts_no_fetch() {
 
 /// A wrong first accesses message only starts a useless fetch: the witness's own list asks for
 /// the code it needs, and the witness validates once that code arrives.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn wrong_accesses_message_does_not_stop_a_witness_whose_code_arrives() {
     let mut actor = setup_two_validators();
     let head = actor.chain_store.head().unwrap();
@@ -935,7 +876,7 @@ fn wrong_accesses_message_does_not_stop_a_witness_whose_code_arrives() {
     let bogus_hash: CodeHash = hash(b"bogus_contract").into();
     let wrong_accesses =
         make_contract_accesses_with_signer(&block, HashSet::from([bogus_hash]), "test-validator-2");
-    actor.handle(SpiceChunkContractAccessesMessage(wrong_accesses, RecvMessagePermit::none()));
+    actor.send_accesses(wrong_accesses);
     drain_contract_requests(&mut actor.network_rc);
 
     let (code_hash, code) = test_contract(b"contract_a");
@@ -955,8 +896,7 @@ fn wrong_accesses_message_does_not_stop_a_witness_whose_code_arrives() {
 
 /// A later witness for the chunk never replaces an earlier one: whichever order a fake and the
 /// honest witness arrive in, both wait for their code and the honest one is endorsed.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn honest_witness_is_endorsed_whatever_order_a_fake_arrives_in() {
     for fake_first in [true, false] {
         let mut actor = setup_two_validators();
@@ -994,8 +934,7 @@ fn honest_witness_is_endorsed_whatever_order_a_fake_arrives_in() {
 
 /// A witness is validated once its own code arrives, while another witness of the chunk still
 /// waits for different code.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn witness_is_validated_once_its_own_code_arrives_while_another_waits() {
     let mut actor = setup_two_validators();
     let head = actor.chain_store.head().unwrap();
@@ -1022,7 +961,7 @@ fn witness_is_validated_once_its_own_code_arrives_while_another_waits() {
         HashSet::from([hash_b.clone()]),
         accesses_sender.as_str(),
     );
-    actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
+    actor.send_accesses(accesses);
     for code_hash in [hash_a.clone(), hash_b.clone()] {
         let witness_message = valid_witness_message_with_accesses(
             &actor,
@@ -1059,8 +998,7 @@ fn witness_is_validated_once_its_own_code_arrives_while_another_waits() {
 
 /// No witness starts validating once our endorsement exists: neither one held before the
 /// endorsement nor one arriving after it.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn no_witness_starts_validating_once_our_endorsement_exists() {
     let mut actor = setup_two_validators();
     let head = actor.chain_store.head().unwrap();
@@ -1100,8 +1038,7 @@ fn no_witness_starts_validating_once_our_endorsement_exists() {
 }
 
 /// An accesses message arriving once our endorsement exists requests no code.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn accesses_message_after_our_endorsement_requests_no_code() {
     let mut actor = setup_two_validators();
     let head = actor.chain_store.head().unwrap();
@@ -1117,14 +1054,13 @@ fn accesses_message_after_our_endorsement_requests_no_code() {
     let (code_hash, _) = test_contract(b"contract_a");
     let accesses =
         make_contract_accesses_with_signer(&block, HashSet::from([code_hash]), "test-validator-1");
-    actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
+    actor.send_accesses(accesses);
     assert_no_contract_requests(&mut actor.network_rc);
 }
 
 /// A candidate witness that is not ready when its code arrives waits for its block again, and is
 /// validated once the block is ready.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn candidate_witness_not_ready_when_its_code_arrives_is_validated_later() {
     let mut actor = setup_two_validators();
     let head = actor.chain_store.head().unwrap();
@@ -1183,8 +1119,7 @@ fn code_past_its_request_cap_is_not_stored_and_other_requests_keep_their_own_cap
 
 /// Code received for a fake witness serves the honest one that follows: a producer answers one
 /// code request per chunk and requester, so asking again would never be answered.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn honest_witness_after_a_failed_fake_uses_the_code_already_received() {
     let mut actor = setup_two_validators();
     let head = actor.chain_store.head().unwrap();
@@ -1220,8 +1155,7 @@ fn honest_witness_after_a_failed_fake_uses_the_code_already_received() {
 
 /// A witness that waited for its block is dropped without requesting code once our
 /// endorsement exists.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn witness_waiting_for_its_block_requests_no_code_once_our_endorsement_exists() {
     let mut actor = setup();
     let head = actor.chain_store.head().unwrap();
@@ -1250,49 +1184,6 @@ fn witness_waiting_for_its_block_requests_no_code_once_our_endorsement_exists() 
     record_execution_results(&actor, &block, starting_state_root);
     actor.handle(ProcessedBlock { block_hash: *block.hash() });
     assert_no_contract_requests(&mut actor.network_rc);
-}
-
-/// Contract accesses for a block we do not have are buffered only when signed by a chunk
-/// producer, and only once per sender.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_contract_accesses_for_unknown_block_require_producer_signature() {
-    let mut actor = setup();
-    let head = actor.chain_store.head().unwrap();
-    let prev_block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
-    let block = build_block(&actor.chain, &prev_block);
-    let hash_a: CodeHash = hash(b"contract_a").into();
-
-    let forged =
-        make_contract_accesses_with_signer(&block, HashSet::from([hash_a]), "not-a-chunk-producer");
-    actor.handle(SpiceChunkContractAccessesMessage(forged, RecvMessagePermit::none()));
-    assert_eq!(actor.actor.num_pending_contract_accesses(), 0);
-
-    for _ in 0..2 {
-        send_empty_contract_accesses(&mut actor, &block);
-    }
-    assert_eq!(actor.actor.num_pending_contract_accesses(), 1);
-}
-
-/// A chunk producer naming blocks that never arrive cannot grow the buffer past its cap.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
-fn test_contract_accesses_for_unknown_blocks_are_capped() {
-    let mut actor = setup();
-    let head = actor.chain_store.head().unwrap();
-    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
-    let signer = create_test_signer("test-validator");
-    let shard_id = block.chunks()[0].shard_id();
-
-    for i in 0..MAX_BLOCKS_WITH_PENDING_CONTRACT_ACCESSES + 5 {
-        let chunk_id = SpiceChunkId { block_hash: hash(&i.to_le_bytes()), shard_id };
-        let accesses = SpiceChunkContractAccesses::new(chunk_id, HashSet::new(), &signer);
-        actor.handle(SpiceChunkContractAccessesMessage(accesses, RecvMessagePermit::none()));
-    }
-    assert_eq!(
-        actor.actor.num_pending_contract_accesses(),
-        MAX_BLOCKS_WITH_PENDING_CONTRACT_ACCESSES
-    );
 }
 
 /// Validates that MAX_CONTRACTS_PER_REQUEST is large enough to cover the maximum

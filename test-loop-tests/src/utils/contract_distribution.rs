@@ -71,10 +71,7 @@ pub(crate) fn assert_all_chunk_endorsements_received(
 
 /// Clears the compiled contract caches for all the clients.
 pub(crate) fn clear_compiled_contract_caches(env: &TestLoopEnv) {
-    #[cfg(feature = "test_features")]
     for i in 0..env.node_datas.len() {
         env.node(i).client().runtime_adapter.compiled_contract_cache().test_only_clear().unwrap();
     }
-    #[cfg(not(feature = "test_features"))]
-    let _ignore = env;
 }
