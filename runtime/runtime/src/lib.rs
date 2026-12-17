@@ -3012,9 +3012,8 @@ impl Runtime {
                 ValidateReceiptMode::ExistingReceipt,
             )
             .map_err(RuntimeError::ReceiptValidationError)?;
-            // Spice chunks carry no receipts, so no partial chunk stores the body. Record every
-            // incoming receipt, whether it is processed, delayed or postponed, as a partial chunk
-            // stores it without spice.
+            // Spice chunks carry no receipts, so record every incoming receipt here, as a partial
+            // chunk stores it without spice.
             if ProtocolFeature::Spice.enabled(processing_state.apply_state.current_protocol_version)
             {
                 processing_state.processed_receipts.push(ProcessedReceipt {
