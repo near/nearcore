@@ -33,7 +33,6 @@ use near_network::types::{PartialEncodedChunkRequestMsg, PartialEncodedChunkResp
 use near_parameters::RuntimeConfig;
 use near_primitives::action::delegate::{DelegateAction, NonDelegateAction, SignedDelegateAction};
 use near_primitives::block::Block;
-use near_primitives::epoch_info::RngSeed;
 use near_primitives::errors::InvalidTxError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::{ChunkHash, PartialEncodedChunk};
@@ -73,9 +72,6 @@ pub struct TestEnv {
     pub rpc_handlers: Vec<RpcHandlerActor>,
     pub spice_chunk_executors: Vec<TestonlySyncChunkExecutorActor>,
     pub(crate) account_indices: AccountIndices,
-    // random seed to be inject in each client according to AccountId
-    // if not set, a default constant TEST_SEED will be injected
-    pub(crate) seeds: HashMap<AccountId, RngSeed>,
     pub(crate) enable_split_store: bool,
     pub(crate) save_tx_outcomes: bool,
     pub(crate) save_receipt_to_tx: bool,
@@ -621,11 +617,6 @@ impl TestEnv {
     /// Restarts client at given index. Note that the new client reuses runtime
     /// adapter of old client.
     pub fn restart(&mut self, idx: usize) {
-        let account_id = self.get_client_id(idx);
-        let rng_seed = match self.seeds.get(&account_id) {
-            Some(seed) => *seed,
-            None => TEST_SEED,
-        };
         let num_validator_seats = self.validators.len() as NumSeats;
         let (client, chunk_validation_inner) = setup_client_with_runtime(
             self.clock.clone(),
@@ -638,7 +629,7 @@ impl TestEnv {
             self.clients[idx].epoch_manager.clone(),
             self.clients[idx].shard_tracker.clone(),
             self.clients[idx].runtime_adapter.clone(),
-            rng_seed,
+            TEST_SEED,
             self.enable_split_store,
             self.save_tx_outcomes,
             self.save_receipt_to_tx,
