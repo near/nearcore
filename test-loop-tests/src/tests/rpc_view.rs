@@ -75,16 +75,13 @@ fn test_rpc_view_account_by_finality() {
 fn test_rpc_view_account_at_old_block() {
     init_test_logger();
 
-    // Setup: an RPC node with in-memory tries, two user accounts and a fixed gas price. Save an
-    // executed block from before the transfer, and its state root.
+    // Setup: an RPC node with in-memory tries and two user accounts. Save an executed block from
+    // before the transfer, and its state root.
     let sender = create_account_id("sender");
     let receiver = create_account_id("receiver");
-    let gas_price = Balance::from_yoctonear(100_000_000);
     let mut env = TestLoopBuilder::new()
         .enable_rpc()
         .add_user_accounts([&sender, &receiver], Balance::from_near(10))
-        // Equal min and max keep the gas price fixed, so `tx_cost` at this price is the exact charge.
-        .gas_prices(gas_price, gas_price)
         .load_memtries_for_tracked_shards(true)
         .build();
     let old_block = env.rpc_node().last_executed();
