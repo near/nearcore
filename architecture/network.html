@@ -535,9 +535,15 @@ and ignores the protobuf copy of the handshake. Both sides use the encoding of
 the handshake for the rest of the connection. The first frame of a connection
 is treated as borsh if it parses as a borsh header, and as a protobuf message
 otherwise; a node which accepts only borsh closes the connection in the latter
-case. We should be careful when making changes to messages. Only messages
-implementing <code>BorshSerialize</code>, <code>BorshDeserialize</code> can be sent. We also use
-<code>borsh</code> for database storage.</p>
+case. Peer messages implement <code>BorshSerialize</code>, <code>BorshDeserialize</code> and
+<code>BorshDeserializeBounded</code>. We also use <code>borsh</code> for database storage.</p>
+<p>Before the handshake completes, each borsh body uses <code>low_bytes</code>. Afterwards the
+header kind selects the
+<a href="../advanced_configuration/networking.html#decode-memory-limits">decode limit</a>.
+The node checks the kind against the body only after decoding succeeds, so any
+body can cost up to <code>high_bytes</code>. A mismatch closes the connection. Exceeding
+the budget drops only that message. Protobuf and payloads decoded later have
+no such budget.</p>
 <h2 id="103-messages-sentreceived-through-chainjsonrpc"><a class="header" href="#103-messages-sentreceived-through-chainjsonrpc">10.3 Messages sent/received through <code>chain/jsonrpc</code></a></h2>
 <p>Near runs a <code>json REST server</code> using the axum framework. All messages sent
 and received must implement <code>serde::Serialize</code> and <code>serde::Deserialize</code>.</p>

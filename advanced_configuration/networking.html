@@ -206,6 +206,42 @@ node to act as a proxy for validators.</li>
 </ul>
 </li>
 </ul>
+<h3 id="decode-memory-limits"><a class="header" href="#decode-memory-limits">Decode memory limits</a></h3>
+<p><code>network.decode_memory_limits</code> in <code>config.json</code> sets how much memory a
+received borsh message may take up once decoded. Each message kind uses one
+of three limits. The node drops a message that goes over its limit. Omitted
+fields use these defaults.</p>
+<div class="table-wrapper"><table><thead><tr><th>Field</th><th>Default</th><th>Message kinds</th></tr></thead><tbody>
+<tr><td><code>low_bytes</code></td><td>4 MiB</td><td>Small, including handshakes and pings</td></tr>
+<tr><td><code>medium_bytes</code></td><td>256 MiB</td><td>Medium, including blocks and transactions</td></tr>
+<tr><td><code>high_bytes</code></td><td>1 GiB</td><td>Large and huge, including state witnesses, state responses and epoch sync responses</td></tr>
+</tbody></table>
+</div>
+<pre><code class="language-json">{
+  &quot;network&quot;: {
+    &quot;decode_memory_limits&quot;: {
+      &quot;low_bytes&quot;: 4194304,
+      &quot;medium_bytes&quot;: 268435456,
+      &quot;high_bytes&quot;: 1073741824
+    }
+  }
+}
+</code></pre>
+<p>Startup requires <code>low_bytes &lt;= medium_bytes &lt;= high_bytes</code> and enough
+<code>low_bytes</code> for the in-memory size of <code>PeerMessage</code>. Handshakes need extra
+space for fields such as the chain ID. Setting <code>low_bytes</code> to the minimum
+can prevent connections.</p>
+<p>Before the handshake completes, all borsh messages use <code>low_bytes</code>. After
+that, the header selects the limit. The header is checked against the body
+only after decoding, so any message can take up to <code>high_bytes</code> whatever its
+kind. The limit covers the decoded message and the memory it holds on to.
+Concurrent decodes and temporary allocations can raise peak memory above a
+single limit. Protobuf is unaffected.</p>
+<p>Dropping a message keeps the connection open.
+<code>near_dropped_message_by_type_and_reason_count</code> reports these drops by header
+kind with reason <code>DecodeMemoryLimitExceeded</code>, even for a truncated body whose
+declared lengths exceed the limit. <code>near_peer_message_decode_charged_bytes</code>
+shows how much memory successfully decoded messages take up, by size class.</p>
 
                     </main>
 
