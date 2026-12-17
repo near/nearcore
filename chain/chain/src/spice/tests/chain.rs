@@ -26,8 +26,7 @@ fn spice_chain_reader(
     )
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_block_is_not_executed_until_every_tracked_shard_has_chunk_extra() {
     let (mut chain, _core_reader) = setup();
     let genesis = chain.genesis_block();
@@ -51,8 +50,7 @@ fn test_block_is_not_executed_until_every_tracked_shard_has_chunk_extra() {
     reader.check_block_executed(block.header()).unwrap();
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_block_is_executed_when_no_shards_are_tracked() {
     let (mut chain, _core_reader) = setup();
     let genesis = chain.genesis_block();

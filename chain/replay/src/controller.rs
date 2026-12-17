@@ -220,8 +220,7 @@ impl MemtrieShardReplayController {
             storage_data_source: StorageDataSource::Db,
             state_patch: Default::default(),
         };
-        let block_context =
-            Chain::get_apply_chunk_block_context(&block, prev_block.header(), is_new_chunk);
+        let block_context = Chain::get_apply_chunk_block_context(&block, prev_block.header());
 
         let (update_reason, prev_state_root, prev_chunk_extra_for_result) = if is_new_chunk {
             let chunk = chain_store.get_chunk(&chunk_header.chunk_hash())?;

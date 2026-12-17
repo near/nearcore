@@ -5,6 +5,7 @@
 use near_chain_primitives::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_primitives::block::BlockHeader;
+use near_primitives::epoch_info::EpochInfo;
 use near_primitives::errors::EpochError;
 use near_primitives::stateless_validation::validator_assignment::ChunkValidatorAssignments;
 use near_primitives::types::{
@@ -12,6 +13,7 @@ use near_primitives::types::{
     SpiceUncertifiedChunkInfo,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Blocks a chunk must stay certifiable-but-uncertified before the all-stake fallback opens for it.
 /// Well below epoch length (to rescue liveness before the one-epoch lag guard stalls consensus).
@@ -34,6 +36,67 @@ pub fn fallback_eligible(
         return Ok(false);
     };
     Ok(carrying_height.saturating_sub(certifiable_since) >= SPICE_FALLBACK_CERTIFICATION_DELAY)
+}
+
+/// The validators whose endorsement of a chunk counts: its designated validators, and every
+/// validator of the chunk's epoch while the all-stake fallback is open for it.
+pub struct ChunkRecipients {
+    designated: Arc<ChunkValidatorAssignments>,
+    /// The chunk's epoch, when the all-stake fallback is open for the chunk.
+    fallback_epoch: Option<Arc<EpochInfo>>,
+}
+
+impl ChunkRecipients {
+    /// The recipients as of the chunk's own block: the fallback is open only for a fallback-only
+    /// chunk.
+    pub fn at_production(
+        epoch_manager: &dyn EpochManagerAdapter,
+        chunk_block_header: &BlockHeader,
+        shard_id: ShardId,
+    ) -> Result<Self, Error> {
+        let fallback_open = is_fallback_only_chunk(epoch_manager, chunk_block_header, shard_id)?;
+        Self::new(epoch_manager, chunk_block_header, shard_id, fallback_open)
+    }
+
+    /// The recipients as of a block at `carrying_height`, whose parent lists the chunk as
+    /// `chunk_info`.
+    pub fn carried_at(
+        epoch_manager: &dyn EpochManagerAdapter,
+        chunk_block_header: &BlockHeader,
+        chunk_info: &SpiceUncertifiedChunkInfo,
+        carrying_height: BlockHeight,
+    ) -> Result<Self, Error> {
+        let fallback_open =
+            fallback_eligible(epoch_manager, chunk_block_header, chunk_info, carrying_height)?;
+        Self::new(epoch_manager, chunk_block_header, chunk_info.chunk_id.shard_id, fallback_open)
+    }
+
+    fn new(
+        epoch_manager: &dyn EpochManagerAdapter,
+        chunk_block_header: &BlockHeader,
+        shard_id: ShardId,
+        fallback_open: bool,
+    ) -> Result<Self, Error> {
+        let epoch_id = chunk_block_header.epoch_id();
+        let designated = epoch_manager.get_chunk_validator_assignments(
+            epoch_id,
+            shard_id,
+            chunk_block_header.height(),
+        )?;
+        let fallback_epoch =
+            if fallback_open { Some(epoch_manager.get_epoch_info(epoch_id)?) } else { None };
+        Ok(Self { designated, fallback_epoch })
+    }
+
+    /// Whether `account_id` is a designated validator of the chunk, or a validator of the chunk's
+    /// epoch while the fallback is open.
+    pub fn contains(&self, account_id: &AccountId) -> bool {
+        self.designated.contains(account_id)
+            || self
+                .fallback_epoch
+                .as_ref()
+                .is_some_and(|epoch| epoch.account_is_validator(account_id))
+    }
 }
 
 /// Whether `endorsers`, all attesting one execution result, certify the chunk in a block at

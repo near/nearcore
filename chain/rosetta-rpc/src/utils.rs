@@ -382,7 +382,10 @@ pub(crate) async fn query_access_key(
 > {
     let access_key_query = near_client::Query::new(
         block_id,
-        near_primitives::views::QueryRequest::ViewAccessKey { account_id, public_key },
+        near_primitives::views::QueryRequest::ViewAccessKey {
+            account_id,
+            public_key: public_key.into(),
+        },
     );
     let access_key_query_response = match view_client_addr.send_async(access_key_query).await? {
         Ok(query_response) => query_response,

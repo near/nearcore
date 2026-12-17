@@ -33,6 +33,12 @@ deny = [
     { name = "borsh", version = "0.10, <0.10.2" },
 ]
 
+skip-tree = [
+    # Wasmtime 45 is kept next to Wasmtime 48 until protocol versions using it are no longer
+    # supported. Its whole dependency tree duplicates the Wasmtime 48 tree.
+    { crate = "wasmtime@45.0.0", reason = "kept for older protocol versions" },
+]
+
 skip = [
     # wasmer and wasmtime
     { name = "memoffset", version = "=0.6.5" },

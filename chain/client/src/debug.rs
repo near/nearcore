@@ -151,6 +151,7 @@ impl BlockProductionTracker {
                 let (chunk_producer, received_time) =
                     chunk_inclusion_tracker.get_chunk_producer_and_received_time(chunk_hash)?;
                 chunk_collection_info.push(ChunkCollection {
+                    shard_id,
                     chunk_producer,
                     received_time: Some(received_time),
                     chunk_included: true,
@@ -164,6 +165,7 @@ impl BlockProductionTracker {
                     })?
                     .take_account_id();
                 chunk_collection_info.push(ChunkCollection {
+                    shard_id,
                     chunk_producer,
                     received_time: None,
                     chunk_included: false,

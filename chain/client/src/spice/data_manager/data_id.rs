@@ -2,6 +2,7 @@ use super::item::{AssembledDataError, SpiceData};
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{ShardId, SpiceChunkId};
 use std::iter;
 
@@ -75,6 +76,15 @@ impl CodedId {
         &self.producing_chunk().block_hash
     }
 
+    /// The shards the id names.
+    pub(crate) fn shard_ids(&self) -> impl Iterator<Item = ShardId> {
+        let to_shard = match self {
+            CodedId::ReceiptProof(id) => Some(id.to_shard),
+            CodedId::Witness(_) => None,
+        };
+        iter::once(self.producing_chunk().shard_id).chain(to_shard)
+    }
+
     /// Pairs decoded `data` with this id, if it is the data the id names.
     pub(crate) fn verify_data(&self, data: SpiceData) -> Result<Decoded, AssembledDataError> {
         match (self, data) {
@@ -108,27 +118,19 @@ pub(crate) enum RequestedId {
 }
 
 impl RequestedId {
+    /// The id of an item the request may be for.
+    #[cfg(test)]
     pub(crate) fn data_id(&self) -> DataId {
-        match self {
-            Self::Coded(id) => DataId::Coded(id.clone()),
-        }
+        let Self::Coded(id) = self;
+        DataId::Coded(id.clone())
     }
+}
 
-    /// The chunk whose producers serve the item: the coded data's producing chunk.
-    pub(crate) fn producing_chunk(&self) -> &SpiceChunkId {
-        match self {
-            Self::Coded(id) => id.producing_chunk(),
-        }
-    }
-
-    /// The shards the id names.
-    pub(crate) fn shard_ids(&self) -> impl Iterator<Item = ShardId> {
-        let to_shard = match self {
-            Self::Coded(CodedId::ReceiptProof(id)) => Some(id.to_shard),
-            Self::Coded(CodedId::Witness(_)) => None,
-        };
-        iter::once(self.producing_chunk().shard_id).chain(to_shard)
-    }
+/// Identity of one contract code that the chunk `chunk` accessed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct ContractCodeId {
+    pub(crate) chunk: SpiceChunkId,
+    pub(crate) code_hash: CodeHash,
 }
 
 impl From<CodedId> for RequestedId {

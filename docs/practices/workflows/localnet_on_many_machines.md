@@ -54,11 +54,11 @@ And if everything goes well, the nodes should communicate and start producing bl
 
 ## Troubleshooting
 
-The debug mode is enabled by default, so you should be able to see what's going on by going to ``http://machine1:RPC_ADDR_PORT/debug``
+The debug mode is enabled by default. To inspect a node, point the debug UI (`tools/debug-ui/`) at `machine1:RPC_ADDR_PORT`.
 
 ### If node keeps saying "waiting for peers"
 
-See if you can see the machine1's debug page from machine2. (if not - there might be a firewall blocking the connection).
+See if you can reach machine1's `/status` endpoint from machine2 (if not - there might be a firewall blocking the connection).
 
 Make sure that you set the right ports (it should use node0's NETWORK port) and that you set the ip add there to 0.0.0.0
 

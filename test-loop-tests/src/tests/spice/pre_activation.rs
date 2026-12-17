@@ -23,7 +23,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
-    SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent, SpiceDataIdentifier,
+    SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent,
     testonly_create_spice_partial_data,
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
@@ -177,8 +177,7 @@ impl SpiceTrafficCounter {
 
 /// A pre-spice chain produces, validates, executes and garbage-collects normally under a
 /// spice build, and the spice actors neither write a spice column nor emit any traffic.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_pre_spice_chain_runs_under_spice_build() {
     init_test_logger();
 
@@ -212,8 +211,7 @@ fn test_pre_spice_chain_runs_under_spice_build() {
 /// Restarting a node on a pre-spice chain must be inert too: the actors' `start_actor`
 /// recovery paths read the store head, and an ungated one would request missing spice
 /// data or try to execute the chain from scratch.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_pre_spice_chain_survives_node_restart() {
     init_test_logger();
 
@@ -251,8 +249,7 @@ fn test_pre_spice_chain_survives_node_restart() {
 ///
 /// The drop counts are read off each actor's own gate, so the assertions also pin down
 /// *which* actor gated each kind.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
     init_test_logger();
 
@@ -290,7 +287,8 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
     });
     node_data.spice_data_distributor_sender.send(SpiceDataRequestMessage {
         request: SpiceDataRequest::new(
-            BTreeMap::from([(SpiceDataIdentifier::Coded(data_id), BTreeSet::from([0]))]),
+            BTreeMap::from([(data_id, BTreeSet::from([0]))]),
+            BTreeSet::new(),
             &node_data.account_id,
             &signer,
         ),

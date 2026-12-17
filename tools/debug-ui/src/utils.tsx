@@ -60,7 +60,7 @@ export function addDebugPortLink(peer_network_addr: string): ReactElement {
     }
     const peer_rpc_port = DEFAULT_RPC_PORT + peer_num;
     const peer_rpc_address =
-        peer_network_addr.replace(/:.*/, ':') + peer_rpc_port.toString() + '/debug';
+        peer_network_addr.replace(/:.*/, ':') + peer_rpc_port.toString() + '/last_blocks';
     return <a href={'http://localhost:3000/' + peer_rpc_address}>{peer_network_addr}</a>;
 }
 

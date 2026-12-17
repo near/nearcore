@@ -436,13 +436,13 @@
         "type": "string"
       },
       "AccountWithPublicKey": {
-        "description": "Account ID with its public key.",
+        "description": "Account ID with one of its keys, named by public key or by handle.",
         "properties": {
           "account_id": {
             "$ref": "#/components/schemas/AccountId"
           },
           "public_key": {
-            "$ref": "#/components/schemas/PublicKey"
+            "$ref": "#/components/schemas/PublicKeyOrHandle"
           }
         },
         "required": [
@@ -7616,6 +7616,24 @@
             "minimum": 0,
             "type": "integer"
           },
+          "max_element_segment_entries_per_contract": {
+            "description": "If present, stores the maximum sum of entries across all element\nsegments in a contract. Repeated and overlapping entries are counted\nindividually.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_element_segments_per_contract": {
+            "description": "If present, stores max number of element segments in a contract,\nincluding empty segments.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "max_elements_per_contract_table": {
             "description": "If present, stores max number of elements in a single contract's table",
             "format": "uint",
@@ -8497,6 +8515,16 @@
             "const": "TooManyGlobals",
             "description": "Contract declares too many entries in the wasm global section.",
             "type": "string"
+          },
+          {
+            "const": "TooManyElementSegmentEntries",
+            "description": "Contract declares too many entries across all wasm element segments.",
+            "type": "string"
+          },
+          {
+            "const": "TooManyElementSegments",
+            "description": "Contract declares too many wasm element segments.",
+            "type": "string"
           }
         ],
         "title": "PrepareError"
@@ -8516,6 +8544,11 @@
       },
       "PublicKeyHandle": {
         "title": "PublicKeyHandle",
+        "type": "string"
+      },
+      "PublicKeyOrHandle": {
+        "description": "A public key, or its handle as listed by `view_access_key_list`, e.g. `ml-dsa-65-hash:...`.",
+        "title": "PublicKeyOrHandle",
         "type": "string"
       },
       "RawStateInit": {
@@ -11319,7 +11352,7 @@
                 "$ref": "#/components/schemas/BlockId"
               },
               "public_key": {
-                "$ref": "#/components/schemas/PublicKey"
+                "$ref": "#/components/schemas/PublicKeyOrHandle"
               }
             },
             "required": [
@@ -11339,7 +11372,7 @@
                 "$ref": "#/components/schemas/Finality"
               },
               "public_key": {
-                "$ref": "#/components/schemas/PublicKey"
+                "$ref": "#/components/schemas/PublicKeyOrHandle"
               }
             },
             "required": [
@@ -11356,7 +11389,7 @@
                 "$ref": "#/components/schemas/AccountId"
               },
               "public_key": {
-                "$ref": "#/components/schemas/PublicKey"
+                "$ref": "#/components/schemas/PublicKeyOrHandle"
               },
               "sync_checkpoint": {
                 "$ref": "#/components/schemas/SyncCheckpoint"
@@ -15774,7 +15807,7 @@
           "name": "public_key",
           "required": false,
           "schema": {
-            "$ref": "#/components/schemas/PublicKey"
+            "$ref": "#/components/schemas/PublicKeyOrHandle"
           }
         },
         {

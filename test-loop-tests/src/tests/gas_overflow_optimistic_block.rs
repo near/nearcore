@@ -17,9 +17,8 @@ const REQUIRED_PROGRESS: BlockHeight = 5;
 
 /// One chunk producer per shard, so each validator applies only its own shard, as on
 /// mainnet. The forged chunks are never endorsed, so honest validators should keep going.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_forged_max_gas_chunk_header_does_not_abort_honest_validators() {
     init_test_logger();
 

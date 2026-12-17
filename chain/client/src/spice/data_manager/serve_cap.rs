@@ -1,10 +1,12 @@
 use super::DataId;
 use super::request::PartsInRange;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{AccountId, BlockHeight};
 use std::collections::{BTreeMap, HashMap};
 
-/// How many times over a verified requester is served every part of an item as a validator;
-/// past that, its requests for the item are treated as unverified.
+/// How many times over a verified requester is served every part of an item, or a contract code,
+/// as a validator; past that, its requests for coded data are treated as unverified and its
+/// requests for the code are refused.
 const SERVES_PER_PART: u64 = 2;
 
 /// Bytes this node served each verified requester per item, kept by the item's block height.
@@ -79,5 +81,71 @@ impl ServedBytes {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.by_height.values().map(HashMap::len).sum()
+    }
+}
+
+/// Copies of contract code this node served each verified requester, one record per code and
+/// requester whichever chunks the requests claimed. A record below the lowest kept height counts
+/// as dropped, and is dropped at the next charge.
+#[derive(Default)]
+pub(crate) struct ServedCode {
+    records: HashMap<(CodeHash, AccountId), ServedCodeRecord>,
+    lowest_kept: BlockHeight,
+}
+
+/// Copies of one code served to one requester. Never more than [`SERVES_PER_PART`].
+struct ServedCodeRecord {
+    copies: u64,
+    /// The code's length: the bytes one copy takes.
+    length: u64,
+    /// The height of the highest chunk a copy was served for.
+    height: BlockHeight,
+}
+
+impl ServedCode {
+    /// The bytes another copy of `code_hash` would take if `account` already got every copy it
+    /// may for a chunk at or above `lowest_kept`, else `None`.
+    pub(crate) fn over_cap(
+        &self,
+        code_hash: &CodeHash,
+        account: &AccountId,
+        lowest_kept: BlockHeight,
+    ) -> Option<u64> {
+        let record = self.records.get(&(code_hash.clone(), account.clone()))?;
+        (record.height >= lowest_kept && record.copies >= SERVES_PER_PART).then_some(record.length)
+    }
+
+    /// Drops every record below `lowest_kept`, then records a copy of `code_hash`, `length` bytes,
+    /// served to `account` for a chunk at `height`.
+    pub(crate) fn charge(
+        &mut self,
+        code_hash: &CodeHash,
+        account: &AccountId,
+        length: u64,
+        height: BlockHeight,
+        lowest_kept: BlockHeight,
+    ) {
+        if lowest_kept > self.lowest_kept {
+            self.records.retain(|_, record| record.height >= lowest_kept);
+            self.lowest_kept = lowest_kept;
+        }
+        let record = self
+            .records
+            .entry((code_hash.clone(), account.clone()))
+            .or_insert(ServedCodeRecord { copies: 0, length, height });
+        record.copies += 1;
+        record.height = record.height.max(height);
+        debug_assert!(record.copies <= SERVES_PER_PART, "a copy is checked against the cap");
+    }
+
+    /// Copies of `code_hash` served to `account`.
+    #[cfg(test)]
+    pub(crate) fn copies(&self, code_hash: &CodeHash, account: &AccountId) -> Option<u64> {
+        self.records.get(&(code_hash.clone(), account.clone())).map(|record| record.copies)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.records.len()
     }
 }

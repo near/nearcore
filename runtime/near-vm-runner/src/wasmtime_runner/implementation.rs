@@ -1,3 +1,7 @@
+// See runtime/near-vm-runner/README.md why we need this.
+#![allow(clippy::duplicate_mod)]
+
+use super::{WASMTIME_VERSION, apply_version_specific_config, wasmtime};
 use crate::cache::get_contract_cache_key;
 use crate::compile_priority::CompilePriority;
 use crate::errors::ContractPrecompilatonResult;
@@ -40,9 +44,7 @@ mod load;
 #[cfg(test)]
 mod test_instance_limits;
 #[cfg(test)]
-mod test_loaded_module_weight;
-#[cfg(test)]
-pub(crate) mod test_logic;
+pub(crate) mod test_loaded_module_weight;
 mod trap_classification;
 
 /// The maximum amount of concurrent calls this engine can handle.
@@ -115,6 +117,7 @@ impl CompilationLockMap {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn contains_key(&self, key: &CryptoHash) -> bool {
         self.inner.contains_key(key)
     }
@@ -176,6 +179,7 @@ fn guest_memory_size(pages: u32) -> Option<usize> {
 /// Everything that influences the serialized artifact lives here, only the
 /// instance allocation strategy differs between the two engines.
 fn apply_compiler_config(config: &mut wasmtime::Config, max_memory_size: usize) {
+    apply_version_specific_config(config);
     config
         // From official documentation:
         // > Note that systems loading many modules may wish to disable this
@@ -214,6 +218,9 @@ fn apply_compiler_config(config: &mut wasmtime::Config, max_memory_size: usize) 
         .cranelift_nan_canonicalization(true)
         // Enable signals-based traps. This is required to elide explicit bounds-checking.
         .signals_based_traps(true)
+        // Use Unix signals on macOS: the two Wasmtime versions would otherwise
+        // overwrite each other's Mach exception port on threads that use both.
+        .macos_use_mach_ports(false)
         // Configure linear memories such that explicit bounds-checking can be elided.
         .force_memory_init_memfd(true)
         .memory_guaranteed_dense_image_size(0)
@@ -374,20 +381,20 @@ impl ConcurrencySemaphore {
     }
 }
 
-enum Export<T> {
+pub(super) enum Export<T> {
     Unresolved(ModuleExport),
     Resolved(T),
 }
 
 pub struct Ctx {
-    memory: Export<Memory>,
-    limits: StoreLimits,
+    pub(super) memory: Export<Memory>,
+    pub(super) limits: StoreLimits,
     /// The runtime-independent state the host functions operate on.
-    host: HostCtx<'static>,
+    pub(super) host: HostCtx<'static>,
 }
 
 impl Ctx {
-    fn new(
+    pub(super) fn new(
         ext: &'static mut dyn External,
         context: &'static VMContext,
         fees_config: Arc<RuntimeFeesConfig>,
@@ -454,7 +461,7 @@ impl IntoVMError for wasmtime::Error {
                     C::UnreachableCodeReached => WasmTrap::Unreachable,
                     C::Interrupt => break 'nondet "interrupt",
                     C::HeapMisaligned => break 'nondet "heap misaligned",
-                    C::Unreachable { trap } => {
+                    C::DisabledFeature { trap } => {
                         panic!(
                             "contract produced a trap that should be unreachable \
                                 under NEAR's engine configuration: {trap:?}"
@@ -603,6 +610,7 @@ impl WasmtimeVM {
                 &prepared_code,
                 &self.config.limit_config,
                 self.priority,
+                WASMTIME_VERSION,
             );
             let serialized = match result {
                 Ok(serialized) => serialized,

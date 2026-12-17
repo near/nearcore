@@ -25,14 +25,15 @@ pub const ML_DSA_65_SIGNATURE_LENGTH: usize = 3309;
 /// FIPS 204 seed length in bytes (used to derive an ML-DSA private key).
 pub const ML_DSA_65_SEED_LENGTH: usize = 32;
 /// SHA3-256 output length used as the on-trie identifier for an
-/// ML-DSA-65 access key. The same digest is expected to be reused as
-/// the account-id payload for ML-DSA-65 implicit accounts when that
-/// feature lands; update this comment then.
+/// ML-DSA-65 access key. A `0u` universal account's state init lists
+/// ML-DSA-65 keys by this digest. The account id itself is the SHA3-256
+/// of the whole state init, not of a key.
 pub const ML_DSA_65_HASH_LENGTH: usize = 32;
 /// Wire-format prefix for an ML-DSA-65 access-key identifier (the SHA3-256
 /// digest, not the full pubkey). Used in `view_access_key_list` responses
-/// and accepted by `PublicKeyHandle::from_str`.
-const ML_DSA_65_HASH_PREFIX: &str = "ml-dsa-65-hash:";
+/// and accepted by `PublicKeyHandle::from_str` and
+/// `PublicKeyOrHandle::from_str`.
+pub(crate) const ML_DSA_65_HASH_PREFIX: &str = "ml-dsa-65-hash:";
 
 #[derive(Debug, Copy, Clone, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(bolero::TypeGenerator))]
@@ -197,11 +198,11 @@ impl bolero::TypeGenerator for MlDsa65PublicKey {
     }
 }
 
-/// On-trie identifier of an ML-DSA-65 access key - and, in the future,
-/// the basis for ML-DSA-65 implicit-account ids. Stored as the SHA3-256
+/// On-trie identifier of an ML-DSA-65 access key. Stored as the SHA3-256
 /// digest of (domain-tag || raw pubkey) because the full 1952-byte pubkey
-/// would be prohibitive to keep in state. Cannot sign or verify; only
-/// appears as a lookup key and in view-API responses.
+/// would be prohibitive to keep in state. This handle cannot sign or verify.
+/// It appears as a lookup key, in view-API responses, and in the `access_keys`
+/// of a `0u` universal account's state init.
 #[derive(
     Clone,
     Copy,
@@ -375,7 +376,7 @@ impl PublicKey {
 ///   `PublicKey`       owns {Ed25519, Secp256k1, MlDsa65Full} = {0,1,2}
 ///   `PublicKeyHandle` owns {Ed25519, Secp256k1, MlDsa65Hash} = {0,1,3}
 /// `MlDsa65Full` (the 1952-byte key) must never appear in a handle;
-/// `MlDsa65Hash` (the 32-byte digest) must never appear on the wire.
+/// `MlDsa65Hash` (the 32-byte digest) must never decode as a `PublicKey`.
 /// Both deserializers match this enum exhaustively, so a future scheme
 /// cannot silently reuse a reserved tag: the compiler forces a decision
 /// in both enums.
@@ -920,6 +921,21 @@ fn ml_dsa_65_secret_from_seed(
     Ok(MlDsa65SecretKey(Box::new(arr)))
 }
 
+/// Verifies an ML-DSA-65 signature over `message` against `public_key` using
+/// the FIPS 204 pure ML-DSA mode with an empty context string.
+///
+/// Accepts raw fixed-size byte-array references so callers with borrowed slices
+/// (such as the `ml_dsa_verify` VM host function) can verify without heap
+/// allocations or copying.
+pub fn ml_dsa_65_verify(
+    signature: &[u8; ML_DSA_65_SIGNATURE_LENGTH],
+    message: &[u8],
+    public_key: &[u8; ML_DSA_65_PUBLIC_KEY_LENGTH],
+) -> bool {
+    let unparsed = UnparsedPublicKey::new(&ML_DSA_65, &public_key[..]);
+    unparsed.verify(message, &signature[..]).is_ok()
+}
+
 /// Build an [`MlDsa65SecretKey`] from a 32-byte seed.
 ///
 /// Wraps `PqdsaKeyPair::from_seed`.
@@ -1170,8 +1186,7 @@ impl Signature {
                 SECP256K1.verify_ecdsa(&message, &sig, &pub_key).is_ok()
             }
             (Signature::MLDSA65(signature), PublicKey::MLDSA65(public_key)) => {
-                let unparsed = UnparsedPublicKey::new(&ML_DSA_65, &public_key.0[..]);
-                unparsed.verify(data, &signature.0[..]).is_ok()
+                ml_dsa_65_verify(&signature.0, data, &public_key.0)
             }
             _ => false,
         }
@@ -1911,5 +1926,35 @@ mod tests {
         );
         let sig = sk.sign(KAT_MESSAGE);
         assert!(sig.verify(KAT_MESSAGE, &pk), "self-produced signature must verify");
+    }
+
+    #[cfg(feature = "rand")]
+    #[test]
+    fn test_ml_dsa_65_verify_raw_matches_signature_verify() {
+        let sk = SecretKey::from_seed(KeyType::MLDSA65, "raw-verify-seed");
+        let pk = sk.public_key();
+        let msg = b"raw-verify-message";
+        let sig = sk.sign(msg);
+
+        let PublicKey::MLDSA65(pk_bytes) = &pk else { unreachable!() };
+        let Signature::MLDSA65(sig_bytes) = &sig else { unreachable!() };
+
+        assert!(super::ml_dsa_65_verify(&sig_bytes.0, msg, &pk_bytes.0));
+
+        // Tampered message, tampered signature, wrong key, and all-zero key must fail.
+        assert!(!super::ml_dsa_65_verify(&sig_bytes.0, b"wrong-message", &pk_bytes.0));
+
+        let mut bad_sig = sig_bytes.0.clone();
+        bad_sig[0] ^= 0x01;
+        assert!(!super::ml_dsa_65_verify(&bad_sig, msg, &pk_bytes.0));
+
+        let other_pk = SecretKey::from_seed(KeyType::MLDSA65, "other-seed").public_key();
+        let PublicKey::MLDSA65(other_pk_bytes) = &other_pk else { unreachable!() };
+        assert!(!super::ml_dsa_65_verify(&sig_bytes.0, msg, &other_pk_bytes.0));
+        assert!(!super::ml_dsa_65_verify(
+            &sig_bytes.0,
+            msg,
+            &[0u8; super::ML_DSA_65_PUBLIC_KEY_LENGTH]
+        ));
     }
 }

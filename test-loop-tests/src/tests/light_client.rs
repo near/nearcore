@@ -361,9 +361,8 @@ fn test_next_light_client_block_epoch_boundary() {
 
 /// Deploys a contract, calls it (once succeeding, once failing), and verifies the
 /// `light_client_proof` merkle proofs for the transaction and each of its receipt outcomes.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_light_client_execution_outcome_proof() {
     init_test_logger();
 
@@ -469,9 +468,8 @@ fn check_outcome_proofs(
 /// A shard that is not split still moves one slot up in the chunk vector when a shard below it
 /// splits. An outcome in that shard's last chunk before the change is confirmed by a block in the
 /// new layout, so the outer merkle path must be taken at the new position.
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_light_client_execution_outcome_proof_across_resharding() {
     init_test_logger();
 

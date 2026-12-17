@@ -16,8 +16,7 @@ use std::sync::Arc;
 /// Under spice a chunk is executed, and so endorsed, after it is produced, which may be after
 /// the epoch transition. A validator that rotates its key at the transition then endorses the
 /// last chunks of epoch E with its key from E+1. Make sure such endorsements are accepted.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_endorsement_signed_with_next_epoch_key() {
     init_test_logger();
 
@@ -117,8 +116,7 @@ fn test_spice_endorsement_signed_with_next_epoch_key() {
 /// Under spice the last chunks of epoch E are executed, and their data pushed and served, after the
 /// head has entered E+1. A producer of E that is in no validator set of E+1 or E+2 still signs that
 /// data with its key from E. Make sure a validator accepts it once its head is in E+1.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_data_from_a_producer_that_left_the_validator_set_is_accepted() {
     init_test_logger();
 

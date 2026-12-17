@@ -275,7 +275,7 @@ impl Connection {
                 Ok((message, _timestamp)) => break message,
                 Err(RecvError::Parse(len)) if skipped < MAX_SKIPPED_FRAMES => {
                     skipped += 1;
-                    tracing::debug!(target: "network", %len, "dropping a non protobuf message, probably a borsh handshake");
+                    tracing::trace!(target: "network", %len, "dropping a non protobuf message, probably a borsh handshake");
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -417,7 +417,7 @@ impl Connection {
         msg: &crate::network_protocol::RoutedMessage,
     ) -> Option<RoutedMessage> {
         if !self.target_is_for_me(msg.target()) {
-            tracing::debug!(
+            tracing::trace!(
                 target: "network",
                 connection = ?&self,
                 body_variant = msg.body_variant(),
@@ -579,7 +579,7 @@ impl PeerStream {
         }
         msg.map(|decoded| {
             let m = decoded.msg;
-            tracing::debug!(target: "network", connection = ?&self, message = %&m, msg_length, "received peer message");
+            tracing::trace!(target: "network", connection = ?&self, message = %&m, msg_length, "received peer message");
             (m, first_byte_time)
         })
         .map_err(|_| RecvError::Parse(msg_length))
