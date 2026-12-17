@@ -1,0 +1,213 @@
+use serde_json::{Value, json};
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// A local cluster of `neard` processes. The nodes are killed when it is dropped, and their home
+/// directories are kept if the test failed.
+pub struct Cluster {
+    pub nodes: Vec<Node>,
+    dir: Option<tempfile::TempDir>,
+}
+
+pub struct Node {
+    pub home: PathBuf,
+    rpc_port: u16,
+    /// One client per node, so its connections are reused. A new connection per call runs out
+    /// of local ports when a test polls in a loop.
+    rpc_client: reqwest::blocking::Client,
+    boot_nodes: Option<String>,
+    process: Option<Child>,
+}
+
+impl Cluster {
+    /// Creates the homes of `num_validators` validators with `neard localnet`, applies
+    /// `genesis_changes` to every genesis and `config_changes` to every config, and starts the
+    /// nodes. Setting `epoch_length` also sets `transaction_validity_period` to two epochs,
+    /// unless `genesis_changes` sets it.
+    pub fn start(
+        num_validators: usize,
+        num_shards: usize,
+        mut genesis_changes: Value,
+        config_changes: Value,
+    ) -> Self {
+        // `neard` refuses a transaction validity period longer than two epochs, and the localnet
+        // default is longer than two short test epochs.
+        if let Some(epoch_length) = genesis_changes.get("epoch_length").and_then(Value::as_u64) {
+            if genesis_changes.get("transaction_validity_period").is_none() {
+                genesis_changes["transaction_validity_period"] = json!(2 * epoch_length);
+            }
+        }
+        let dir = tempfile::Builder::new().prefix("real-node-tests").tempdir().unwrap();
+        let status = Command::new(neard_binary())
+            .arg("--home")
+            .arg(dir.path())
+            .args(["localnet", "--validators", &num_validators.to_string()])
+            .args(["--non-validators", "0", "--shards", &num_shards.to_string()])
+            .args(["--tracked-shards", "none", "--prefix", "test"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "neard localnet failed");
+
+        let ports: Vec<(u16, u16)> =
+            (0..num_validators).map(|_| (free_port(), free_port())).collect();
+        let boot_node = {
+            let node_key = read_json(&dir.path().join("test0/node_key.json"));
+            format!("{}@127.0.0.1:{}", node_key["public_key"].as_str().unwrap(), ports[0].0)
+        };
+        let mut nodes = vec![];
+        for (index, (network_port, rpc_port)) in ports.into_iter().enumerate() {
+            let home = dir.path().join(format!("test{index}"));
+            update_json(&home.join("genesis.json"), &genesis_changes);
+            let node_key = read_json(&home.join("node_key.json"));
+            let public_addr =
+                format!("{}@127.0.0.1:{network_port}", node_key["public_key"].as_str().unwrap());
+            update_json(
+                &home.join("config.json"),
+                &json!({
+                    "network": {
+                        "addr": format!("127.0.0.1:{network_port}"),
+                        "public_addrs": [public_addr],
+                        "allow_private_ip_in_public_addrs": true,
+                    },
+                    "rpc": { "addr": format!("127.0.0.1:{rpc_port}") },
+                    "consensus": { "min_num_peers": usize::from(num_validators > 1) },
+                }),
+            );
+            update_json(&home.join("config.json"), &config_changes);
+            let boot_nodes = (index > 0).then(|| boot_node.clone());
+            let rpc_client = reqwest::blocking::Client::new();
+            nodes.push(Node { home, rpc_port, rpc_client, boot_nodes, process: None });
+        }
+        // Built before the nodes start, so a failed start still kills them and keeps the logs.
+        let mut cluster = Self { nodes, dir: Some(dir) };
+        for node in &mut cluster.nodes {
+            node.start();
+        }
+        cluster
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for node in &mut self.nodes {
+            node.kill();
+        }
+        let dir = self.dir.take().unwrap();
+        if std::thread::panicking() {
+            eprintln!("node homes and logs kept at {}", dir.into_path().display());
+        }
+    }
+}
+
+impl Node {
+    /// Starts `neard run` and waits until its RPC answers. Output goes to `stdout` and `stderr`
+    /// in the node's home.
+    pub fn start(&mut self) {
+        assert!(self.process.is_none(), "node at {} is already running", self.home.display());
+        let output = |name: &str| {
+            fs::OpenOptions::new().create(true).append(true).open(self.home.join(name)).unwrap()
+        };
+        let mut command = Command::new(neard_binary());
+        command.arg("--home").arg(&self.home).arg("run");
+        if let Some(boot_nodes) = &self.boot_nodes {
+            command.args(["--boot-nodes", boot_nodes]);
+        }
+        command
+            .env("RUST_BACKTRACE", "1")
+            .env("RUST_LOG", std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()))
+            .stdin(Stdio::null())
+            .stdout(output("stdout"))
+            .stderr(output("stderr"));
+        self.process = Some(command.spawn().unwrap());
+        wait_for(Duration::from_secs(30), || self.try_rpc("status", json!([])).is_ok());
+    }
+
+    pub fn kill(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            process.kill().unwrap();
+            process.wait().unwrap();
+        }
+    }
+
+    /// Calls JSON-RPC `method` and returns its result. Panics on an error response.
+    pub fn rpc(&self, method: &str, params: Value) -> Value {
+        match self.try_rpc(method, params.clone()) {
+            Ok(result) => result,
+            Err(error) => panic!("{method} {params} failed: {error}"),
+        }
+    }
+
+    /// Calls JSON-RPC `method` and returns its result, or the error response or transport error.
+    pub fn try_rpc(&self, method: &str, params: Value) -> Result<Value, Value> {
+        let request =
+            json!({ "jsonrpc": "2.0", "id": "dontcare", "method": method, "params": params });
+        let response = self
+            .rpc_client
+            .post(format!("http://127.0.0.1:{}", self.rpc_port))
+            .header("Content-Type", "application/json")
+            .body(request.to_string())
+            .timeout(Duration::from_secs(10))
+            .send()
+            .and_then(|response| response.text())
+            .map_err(|error| json!(format!("{error:?}")))?;
+        let response: Value =
+            serde_json::from_str(&response).map_err(|error| json!(error.to_string()))?;
+        match response.get("result") {
+            Some(result) => Ok(result.clone()),
+            None => Err(response["error"].clone()),
+        }
+    }
+}
+
+/// Runs `condition` every 100 ms until it returns true. Panics after `timeout`.
+pub fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !condition() {
+        assert!(Instant::now() < deadline, "condition not met within {timeout:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The `neard` to run: `NEARD_PATH`, or `target/debug/neard` from the repository root, which is
+/// where nayduck puts it. Build it with the same features as the tests.
+fn neard_binary() -> PathBuf {
+    if let Ok(path) = std::env::var("NEARD_PATH") {
+        return PathBuf::from(path);
+    }
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    [Path::new("target/debug/neard").to_path_buf(), repo_root.join("target/debug/neard")]
+        .into_iter()
+        .find(|path| path.exists())
+        .expect("no neard binary: build one with the tests' features and set NEARD_PATH")
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Merges `changes` into the JSON file at `path`: objects merge key by key, other values replace.
+fn update_json(path: &Path, changes: &Value) {
+    let mut value = read_json(path);
+    merge(&mut value, changes);
+    fs::write(path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+}
+
+fn merge(value: &mut Value, changes: &Value) {
+    match (value, changes) {
+        (Value::Object(value), Value::Object(changes)) => {
+            for (key, change) in changes {
+                merge(value.entry(key.clone()).or_insert(Value::Null), change);
+            }
+        }
+        (value, change) => *value = change.clone(),
+    }
+}

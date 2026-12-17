@@ -6619,6 +6619,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "real-node-tests"
+version = "0.0.0"
+dependencies = [
+ "reqwest 0.13.2",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "redis"
 version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

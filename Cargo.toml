@@ -60,6 +60,7 @@ members = [
     "runtime/runtime",
     "runtime/runtime-params-estimator",
     "runtime/runtime-params-estimator/estimator-warehouse",
+    "real-node-tests",
     "test-loop-tests",
     "test-utils/store-validator",
     "test-utils/test-macros",
