@@ -442,6 +442,15 @@ pub struct EpochSyncConfig {
     #[serde(with = "near_time::serde_duration_as_std")]
     #[cfg_attr(feature = "schemars", schemars(with = "DurationAsStdSchemaProvider"))]
     pub timeout_for_epoch_sync: Duration,
+    /// Path of the epoch sync anchor file, relative to the home directory.
+    /// Defaults to `epoch_sync_anchor.json` in the home directory.
+    ///
+    /// Before a data reset the node saves there which block producers the chain
+    /// it has finalized hands over to. After the reset it only applies an epoch
+    /// sync proof that contains them. The file must be outside the store
+    /// directory, which the reset deletes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_path: Option<PathBuf>,
 }
 
 /// The lowest `epoch_sync_horizon_num_epochs` a node starts with.
@@ -468,6 +477,7 @@ impl Default for EpochSyncConfig {
             // the GC period (typically 5 epochs) to be able to do header sync.
             epoch_sync_horizon_num_epochs: default_epoch_sync_horizon_num_epochs(),
             timeout_for_epoch_sync: Duration::seconds(60),
+            anchor_path: None,
         }
     }
 }

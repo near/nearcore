@@ -1,4 +1,5 @@
 use crate::client_actor::{ClientActor, ShutdownReason};
+use crate::sync::epoch_anchor::{load_epoch_sync_anchor, save_epoch_sync_anchor};
 use crate::sync::peers::{PeerAdvertisedHead, PeerSelector};
 use near_async::messaging::{CanSend, Handler};
 use near_async::time::Clock;
@@ -44,16 +45,27 @@ pub struct EpochSync {
     network_adapter: PeerManagerAdapter,
     genesis: BlockHeader,
     config: EpochSyncConfig,
+    /// The anchor in the anchor file. It is saved before a data reset, and
+    /// every proof the node validates afterwards has to contain it.
+    saved_anchor: Option<EpochSyncAnchor>,
 }
 
 impl EpochSync {
+    /// Fails if the anchor file at `config.anchor_path` cannot be read.
     pub fn new(
         clock: Clock,
         network_adapter: PeerManagerAdapter,
         genesis: BlockHeader,
         config: EpochSyncConfig,
-    ) -> Self {
-        Self { clock, network_adapter, genesis, config }
+    ) -> Result<Self, Error> {
+        let saved_anchor = match &config.anchor_path {
+            Some(anchor_path) => load_epoch_sync_anchor(anchor_path, genesis.hash())?,
+            None => None,
+        };
+        if let Some(anchor) = &saved_anchor {
+            tracing::info!(target: "sync", ?anchor, "loaded the epoch sync anchor");
+        }
+        Ok(Self { clock, network_adapter, genesis, config, saved_anchor })
     }
 
     /// Sends an epoch sync request to a random peer, or waits if a previous
@@ -146,6 +158,7 @@ impl EpochSync {
         }
 
         self.verify_proof(proof, epoch_manager)?;
+        self.verify_proof_contains_saved_anchor(proof)?;
 
         Ok(true)
     }
@@ -200,17 +213,18 @@ impl EpochSync {
         Ok(Some(EpochSyncAnchor::for_next_epoch(&final_header)))
     }
 
-    /// Checks that `proof` continues the chain this node has finalized.
+    /// Checks that `proof` continues the chain this node has finalized. Returns
+    /// the anchor that shows it, for the node to save before the data reset.
     fn verify_proof_continues_local_chain(
         &self,
         chain: &Chain,
         proof: &EpochSyncProofV1,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<EpochSyncAnchor>, Error> {
         let anchor = self.final_head_anchor(chain)?;
         if let Some(anchor) = &anchor {
             Self::verify_proof_contains_anchor(&proof.all_epochs, anchor)?;
         }
-        Ok(())
+        Ok(anchor)
     }
 
     /// Checks that `all_epochs` has an entry for the epoch of `anchor` and that
@@ -243,6 +257,41 @@ impl EpochSync {
             )));
         }
         Ok(())
+    }
+
+    /// Checks the proof against the anchor from the anchor file, if there is
+    /// one. After a data reset it stands in for the chain the node had.
+    fn verify_proof_contains_saved_anchor(&self, proof: &EpochSyncProofV1) -> Result<(), Error> {
+        let Some(anchor) = &self.saved_anchor else {
+            return Ok(());
+        };
+        let result = Self::verify_proof_contains_anchor(&proof.all_epochs, anchor);
+        if result.is_err() {
+            let anchor_path = &self.config.anchor_path;
+            tracing::error!(target: "sync", ?anchor, ?anchor_path, "epoch sync proof does not continue the chain this node followed before its data reset, delete the anchor file only if that chain was abandoned");
+        }
+        result
+    }
+
+    /// Saves `anchor` to the anchor file, where it outlives a data reset. Does
+    /// nothing without a configured anchor path.
+    ///
+    /// A failure is logged and does not stop the reset: the node is then as
+    /// exposed after the reset as it would be without the file, and no more.
+    fn save_anchor(&mut self, anchor: EpochSyncAnchor) {
+        let Some(anchor_path) = &self.config.anchor_path else {
+            return;
+        };
+        if self.saved_anchor.as_ref() == Some(&anchor) {
+            return;
+        }
+        let genesis_hash = self.genesis.hash();
+        if let Err(err) = save_epoch_sync_anchor(anchor_path, genesis_hash, &anchor) {
+            tracing::error!(target: "sync", ?err, ?anchor_path, "failed to save the epoch sync anchor, the proof applied after the data reset will not be checked against it");
+            return;
+        }
+        tracing::info!(target: "sync", ?anchor, ?anchor_path, "saved the epoch sync anchor");
+        self.saved_anchor = Some(anchor);
     }
 
     /// Applies a previously validated epoch sync proof to the store and updates
@@ -658,13 +707,21 @@ impl ClientActor {
         if epoch_sync.proof_shows_head_beyond_horizon(&self.client.chain, proof, head.height) {
             let continues_local_chain =
                 epoch_sync.verify_proof_continues_local_chain(&self.client.chain, proof);
-            if let Err(err) = continues_local_chain {
-                // Either the proof is of another chain, or this node finalized
-                // blocks the network did not. Neither is a reason to delete the
-                // store on a peer's word.
-                tracing::error!(target: "sync", ?err, %source_peer, head_height = head.height, "epoch sync proof does not continue the local chain, keeping the store");
-                self.note_epoch_sync_proof_unusable(source_peer);
-                return;
+            let anchor = match continues_local_chain {
+                Ok(anchor) => anchor,
+                Err(err) => {
+                    // Either the proof is of another chain, or this node
+                    // finalized blocks the network did not. Neither is a reason
+                    // to delete the store on a peer's word.
+                    tracing::error!(target: "sync", ?err, %source_peer, head_height = head.height, "epoch sync proof does not continue the local chain, keeping the store");
+                    self.note_epoch_sync_proof_unusable(source_peer);
+                    return;
+                }
+            };
+            if let Some(anchor) = anchor {
+                // The store is about to go, and the anchor is all that is left
+                // to check the next proof against.
+                self.client.sync_handler.epoch_sync.save_anchor(anchor);
             }
             tracing::info!(target: "sync", head_height = head.height, "stale node validated epoch sync proof, requesting data reset");
             if let Some(tx) = self.shutdown_signal.take() {

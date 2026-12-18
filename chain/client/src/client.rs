@@ -371,7 +371,7 @@ impl Client {
             network_adapter.clone(),
             chain.genesis().clone(),
             config.epoch_sync.clone(),
-        );
+        )?;
         let header_sync = HeaderSync::new(
             clock.clone(),
             network_adapter.clone(),
