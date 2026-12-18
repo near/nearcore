@@ -5,17 +5,21 @@
 //! epoch may have left long ago and stopped guarding their keys, and whoever
 //! holds those keys can sign another history of the chain. A proof of that
 //! history verifies, so a node must also compare it with the chain it
-//! finalized before it deletes its store.
+//! finalized: before it deletes its store, and again when it applies a proof to
+//! the empty store afterwards.
 
-use super::util::TEST_EPOCH_SYNC_HORIZON;
+use super::util::{TEST_EPOCH_SYNC_HORIZON, far_horizon_height, run_until_synced};
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
 use crate::setup::network_rules::RuleHandle;
 use crate::setup::peer_manager_actor::TestLoopNetworkBlockInfo;
+use crate::utils::account::create_account_id;
 use crate::utils::transactions::{execute_money_transfers, make_accounts};
 use near_async::messaging::{CanSend, Sender};
 use near_async::time::Duration;
+use near_chain_configs::TrackedShardsConfig;
 use near_client::SyncStatus;
+use near_client::sync::epoch_anchor::load_epoch_sync_anchor;
 use near_client_primitives::types::EpochSyncStatus;
 use near_crypto::{KeyType, SecretKey};
 use near_network::client::EpochSyncResponseMessage;
@@ -35,6 +39,7 @@ use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{AccountId, Balance, BlockHeight, EpochId};
 use near_primitives::utils::compression::CompressedData;
 use near_store::adapter::StoreAdapter;
+use std::path::Path;
 use std::sync::Arc;
 
 const EPOCH_LENGTH: u64 = 10;
@@ -91,6 +96,24 @@ fn run_forked_chain(accounts: &[AccountId], min_height: BlockHeight) -> ForkedCh
         head_header: head_header.as_ref().clone(),
         epoch_sync_proof,
     }
+}
+
+/// Adds a node with an empty store. With `anchor_path` it reads its epoch sync
+/// anchor from that file, the way a node does when it comes back from a data
+/// reset.
+fn add_empty_node(env: &mut TestLoopEnv, identifier: &str, anchor_path: Option<&Path>) -> usize {
+    let account_id = create_account_id(identifier);
+    let node_state = env
+        .node_state_builder()
+        .account_id(&account_id)
+        .config_modifier(|config| {
+            config.tracked_shards_config = TrackedShardsConfig::AllShards;
+            config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
+            config.epoch_sync.timeout_for_epoch_sync = Duration::seconds(2);
+            config.epoch_sync.anchor_path = anchor_path.map(Path::to_path_buf);
+        })
+        .build();
+    env.add_node(identifier, node_state)
 }
 
 /// Cuts the node off from every other node, so that an adversary is the only
@@ -155,6 +178,14 @@ fn serve_forked_proof(env: &mut TestLoopEnv, node_idx: usize, forked_chain: &For
         recv_permit: RecvMessagePermit::none(),
     });
     env.test_loop.run_for(Duration::seconds(1));
+}
+
+/// The hash of the block a node's header head is at once it applies the proof
+/// of the forked chain.
+fn forked_proof_header_head(forked_chain: &ForkedChain) -> CryptoHash {
+    let (forked_proof, _) = forked_chain.epoch_sync_proof.decode().unwrap();
+    let forked_proof = forked_proof.into_v1();
+    *forked_proof.current_epoch.first_block_header_in_epoch.hash()
 }
 
 /// The anchor a node reads from its final head: the epoch after it and the
@@ -371,5 +402,98 @@ fn test_stale_node_keeps_its_store_despite_proof_with_copied_epoch_id() {
     assert!(
         restarted_head > head_before,
         "node 0 should follow the honest chain, head stuck at {head_before}"
+    );
+}
+
+// Scenario: a node falls far behind the honest network and resets its data on
+// an honest proof. It comes back with an empty store and asks for a proof
+// again, and this time an adversary answers with the proof of another chain.
+// The node has no chain left to compare the proof with. It must still refuse,
+// because the proof does not contain the anchor it saved before the reset.
+//
+// Setup:
+//   - Two networks from one genesis, 4 validators, epoch_length=10. Only the
+//     forked one runs money transfers.
+//   - On the honest network node 0 stops at height 30 and the rest run far
+//     past the horizon
+//   - Node 0 restarts with an anchor path configured and signals a data reset
+//   - A node with an empty store and the same anchor file stands for node 0
+//     after the reset. At first it hears only the adversary.
+//
+// Assertions:
+//   - The reset saves the block producers the final head of node 0 hands over
+//     to as the anchor
+//   - The empty node does not apply the forked proof, although it verifies
+//   - Once the empty node hears the honest peers, it syncs to their chain
+#[test]
+fn test_node_after_data_reset_rejects_proof_of_another_chain() {
+    init_test_logger();
+
+    let accounts = make_accounts(100);
+    let mut env = build_network(&accounts, TEST_EPOCH_SYNC_HORIZON);
+    let anchor_path = env.shared_state.tempdir.path().join("epoch_sync_anchor.json");
+
+    let kill_height = 3 * EPOCH_LENGTH;
+    env.node_runner(0).run_until_head_height(kill_height);
+    let node0_identifier = env.node_datas[0].identifier.clone();
+    let mut killed_state = env.kill_node(&node0_identifier);
+    killed_state.client_config.epoch_sync.anchor_path = Some(anchor_path.clone());
+    env.node_runner(1).run_until_head_height(kill_height + far_horizon_height(EPOCH_LENGTH));
+
+    // Node 0 learns from an honest proof that it is beyond the horizon. It
+    // saves the anchor and asks for the data reset.
+    let restart_id = format!("{}-restart", node0_identifier);
+    let restarted_idx = env.restart_node(&restart_id, killed_state);
+    let expected_anchor = final_head_anchor(&env, restarted_idx);
+    let genesis = env.node(restarted_idx).client().chain.genesis().clone();
+    let genesis_hash = *genesis.hash();
+    let genesis_height = genesis.height();
+    env.node_runner(1).run_for_number_of_blocks(5);
+    assert!(env.test_loop.is_denylisted(&restart_id), "node 0 should ask for a data reset");
+    let saved_anchor = load_epoch_sync_anchor(&anchor_path, &genesis_hash).unwrap();
+    assert_eq!(saved_anchor, Some(expected_anchor));
+
+    let forked_chain = run_forked_chain(&accounts, far_horizon_height(EPOCH_LENGTH));
+
+    let empty_idx = add_empty_node(&mut env, "node0_after_reset", Some(&anchor_path));
+    let isolated = isolate_node(&env, empty_idx);
+    serve_forked_proof(&mut env, empty_idx, &forked_chain);
+    let header_head = env.node(empty_idx).client().chain.header_head().unwrap();
+    assert_eq!(
+        header_head.height, genesis_height,
+        "a proof of another chain must not be applied after the data reset"
+    );
+
+    // With the honest peers back, the node gets a proof that contains the
+    // anchor and bootstraps from it.
+    isolated.remove();
+    run_until_synced(&mut env.test_loop, &env.node_datas, empty_idx, 1);
+}
+
+// Scenario: the same empty node as above, but without an anchor file. It
+// applies the proof of the other chain. This is the exposure of a node that
+// never had a chain of its own, and it shows that the anchor is what stops the
+// proof in the test above.
+//
+// Assertions:
+//   - The header head of the empty node moves to the forked chain
+#[test]
+fn test_node_without_anchor_applies_proof_of_another_chain() {
+    init_test_logger();
+
+    let accounts = make_accounts(100);
+    let mut env = build_network(&accounts, TEST_EPOCH_SYNC_HORIZON);
+    env.node_runner(0).run_until_head_height(far_horizon_height(EPOCH_LENGTH));
+
+    let forked_chain = run_forked_chain(&accounts, far_horizon_height(EPOCH_LENGTH));
+
+    let empty_idx = add_empty_node(&mut env, "empty_node", None);
+    isolate_node(&env, empty_idx);
+    serve_forked_proof(&mut env, empty_idx, &forked_chain);
+    let header_head = env.node(empty_idx).client().chain.header_head().unwrap();
+    assert_eq!(
+        header_head.last_block_hash,
+        forked_proof_header_head(&forked_chain),
+        "without an anchor nothing tells the forked proof from an honest one"
     );
 }

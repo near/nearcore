@@ -2,6 +2,7 @@ pub use crate::config::NightshadeRuntimeExt;
 pub use crate::config::{NearConfig, init_configs, load_config, load_test_config};
 #[cfg(feature = "json_rpc")]
 use crate::entity_debug::EntityDebugHandlerImpl;
+use crate::epoch_sync_anchor::resolve_epoch_sync_anchor_path;
 use crate::metrics::spawn_trie_metrics_loop;
 use crate::state_sync_dumper::StateSyncDumper;
 use anyhow::Context;
@@ -72,6 +73,7 @@ pub mod dyn_config;
 pub mod entity_debug;
 #[cfg(feature = "json_rpc")]
 mod entity_debug_serializer;
+pub mod epoch_sync_anchor;
 mod metrics;
 pub mod migrations;
 pub mod state_sync_dumper;
@@ -429,6 +431,17 @@ pub async fn start_with_config_and_synchronization_impl(
         config.config.adversarial_mode,
         env::var("ADVERSARY_CONSENT").ok().as_deref(),
     )?;
+
+    // The client reads and writes the epoch sync anchor file at this path, so
+    // it is resolved before anything takes a copy of the client config.
+    let mut config = config;
+    let anchor_path = resolve_epoch_sync_anchor_path(
+        home_dir,
+        config.client_config.epoch_sync.anchor_path.as_deref(),
+        config.config.store.path.as_deref(),
+    )?;
+    config.client_config.epoch_sync.anchor_path = Some(anchor_path);
+
     if config.config.enable_compiler_daemon {
         // Keep using the running executable's inode after a rename-over binary
         // upgrade. Resolving this symlink up front would leave a stale deleted

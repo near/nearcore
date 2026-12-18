@@ -5328,6 +5328,11 @@
       },
       "EpochSyncConfig": {
         "properties": {
+          "anchor_path": {
+            "description": "Path of the epoch sync anchor file, relative to the home directory.\nDefaults to `epoch_sync_anchor.json` in the home directory.\n\nBefore a data reset the node saves there which block producers the chain\nit has finalized hands over to. After the reset it only applies an epoch\nsync proof that contains them. The file must be outside the store\ndirectory, which the reset deletes.",
+            "nullable": true,
+            "type": "string"
+          },
           "epoch_sync_horizon_num_epochs": {
             "default": 2,
             "description": "Number of epochs behind the network head beyond which the node will use\nepoch sync instead of header sync. At the consumption site, this is\nmultiplied by epoch_length to get the horizon in blocks. Must be at\nleast 2.",
