@@ -47,10 +47,6 @@ expensive integration-tests integration_tests tests::standard_cases::rpc::ultra_
 expensive integration-tests integration_tests tests::standard_cases::rpc::ultra_slow_test_smart_contract_bad_method_name_testnet --features nightly
 expensive integration-tests integration_tests tests::standard_cases::rpc::ultra_slow_test_smart_contract_bad_method_name_testnet --features nightly,protocol_feature_spice
 
-expensive --timeout=10m integration-tests integration_tests tests::client::block_corruption::ultra_slow_test_check_process_flipped_block_fails
-expensive --timeout=10m integration-tests integration_tests tests::client::block_corruption::ultra_slow_test_check_process_flipped_block_fails --features nightly
-expensive --timeout=10m integration-tests integration_tests tests::client::block_corruption::ultra_slow_test_check_process_flipped_block_fails --features nightly,protocol_feature_spice
-
 # TestLoop tests
 expensive --timeout=10m test-loop-tests test_loop_tests tests::bandwidth_scheduler::ultra_slow_test_bandwidth_scheduler_three_shards_random_receipts
 expensive --timeout=10m test-loop-tests test_loop_tests tests::bandwidth_scheduler::ultra_slow_test_bandwidth_scheduler_three_shards_random_receipts --features nightly

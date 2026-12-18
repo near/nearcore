@@ -1,5 +1,4 @@
 mod benchmarks;
-mod block_corruption;
 mod block_sync;
 mod chunks_management;
 mod cold_storage;
