@@ -285,7 +285,7 @@ fn slow_test_cross_shard_tx() {
 
 #[ignore_spice("TODO(spice-test)")]
 #[test]
-fn slow_test_cross_shard_tx_drop_chunks() {
+fn slow_test_fuzz_cross_shard_tx_drop_chunks() {
     test_cross_shard_tx_common(Params { rotate_validators: false, drop_chunks: true });
 }
 
@@ -301,6 +301,6 @@ fn slow_test_cross_shard_tx_with_validator_rotation() {
     "TODO(spice-test): a validator rotating out of a shard unloads its memtrie at the epoch start while the chunk executor still applies the previous epoch's chunks"
 )]
 #[test]
-fn slow_test_cross_shard_tx_with_validator_rotation_drop_chunks() {
+fn slow_test_fuzz_cross_shard_tx_with_validator_rotation_drop_chunks() {
     test_cross_shard_tx_common(Params { rotate_validators: true, drop_chunks: true });
 }
