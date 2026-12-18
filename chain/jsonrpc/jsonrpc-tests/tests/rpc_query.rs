@@ -664,11 +664,8 @@ async fn test_request_body_above_axum_default_limit() {
     assert!(body.len() > 2 * 1024 * 1024);
     assert!(body.len() < RpcLimitsConfig::default().json_payload_max_size);
 
-    let (status, response_bytes) = client
-        .transport
-        .send_http_request("/", body, JSONRPC_RESPONSE_LIMIT, &[])
-        .await
-        .unwrap();
+    let (status, response_bytes) =
+        client.transport.send_http_request("/", body, JSONRPC_RESPONSE_LIMIT, &[]).await.unwrap();
 
     assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let response: Value = serde_json::from_slice(&response_bytes).unwrap();
