@@ -44,6 +44,12 @@ fail-fast = false
 filter = 'test(/^(.*::slow_test|slow_test)/)'
 slow-timeout = { period = "30s", terminate-after = 3, grace-period = "1s" }
 
+# This fuzz test draws a new random seed on each attempt, so a retry would likely pass and hide a
+# failure on a rare schedule. The failed attempt prints the seed to replay it.
+[[profile.ci.overrides]]
+filter = 'package(near-chain) & test(=tests::doomslug::slow_test_fuzzy_doomslug_liveness_and_safety)'
+retries = 0
+
 # Tests that take longer than the heat death of the universe of time to execute. Consider making
 # the test faster, but if you must `ultra_slow_test*` tests are given 1h to execute. These are
 # generally left for nayduck to execute.
