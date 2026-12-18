@@ -580,6 +580,7 @@ impl ChunkExecutorActor {
         apply_block_postprocessing(
             self.runtime_adapter.as_ref(),
             self.epoch_manager.as_ref(),
+            &self.shard_tracker,
             &self.chain_store,
             &block,
         )?;
