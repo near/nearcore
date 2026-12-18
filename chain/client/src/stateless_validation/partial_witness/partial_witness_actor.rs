@@ -496,9 +496,10 @@ impl PartialWitnessActor {
         let epoch_manager = self.epoch_manager.clone();
         let runtime_adapter = self.runtime.clone();
 
-        // V1 resolves via the epoch sampler; V2 via the signed grandparent anchor, reliably
-        // processed even when the part races its parent. Unresolvable anchor (unprocessed, or
-        // missing DB row) => drop; an unprocessed anchor means the node is 2+ blocks behind.
+        // V1 resolves via the epoch sampler; V2/V3 via the signed grandparent anchor, reliably
+        // processed even when the part races its parent. V3 shares V2's producer-resolution path
+        // (it differs only in the signing scheme). Unresolvable anchor (unprocessed, or missing
+        // DB row) => drop; an unprocessed anchor means the node is 2+ blocks behind.
         let chunk_producer_info = match &partial_witness {
             VersionedPartialEncodedStateWitness::V1(_) => {
                 self.epoch_manager.get_chunk_producer_info(&ChunkProductionKey {
@@ -507,9 +508,10 @@ impl PartialWitnessActor {
                     shard_id,
                 })
             }
-            VersionedPartialEncodedStateWitness::V2(v2) => {
+            VersionedPartialEncodedStateWitness::V2(_)
+            | VersionedPartialEncodedStateWitness::V3(_) => {
                 self.epoch_manager.get_chunk_producer_info_anchored(
-                    Some(v2.prev_prev_block_hash()),
+                    partial_witness.prev_prev_block_hash(),
                     &epoch_id,
                     height_created,
                     shard_id,

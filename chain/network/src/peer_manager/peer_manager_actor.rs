@@ -1276,7 +1276,8 @@ impl PeerManagerActor {
                         VersionedPartialEncodedStateWitness::V1(w) => {
                             T1MessageBody::PartialEncodedStateWitness(w)
                         }
-                        v @ VersionedPartialEncodedStateWitness::V2(_) => {
+                        v @ (VersionedPartialEncodedStateWitness::V2(_)
+                        | VersionedPartialEncodedStateWitness::V3(_)) => {
                             T1MessageBody::VersionedPartialEncodedStateWitness(v)
                         }
                     };
@@ -1305,7 +1306,8 @@ impl PeerManagerActor {
                     VersionedPartialEncodedStateWitness::V1(w) => {
                         T1MessageBody::PartialEncodedStateWitnessForward(w.clone())
                     }
-                    VersionedPartialEncodedStateWitness::V2(_) => {
+                    VersionedPartialEncodedStateWitness::V2(_)
+                    | VersionedPartialEncodedStateWitness::V3(_) => {
                         T1MessageBody::VersionedPartialEncodedStateWitnessForward(
                             versioned_witness.clone(),
                         )

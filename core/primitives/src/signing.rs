@@ -1,5 +1,5 @@
 use crate::validator_signer::ValidatorSigner;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use near_crypto::{PublicKey, Signature};
 use near_primitives_core::hash::CryptoHash;
 use near_schema_checker_lib::ProtocolSchema;
@@ -15,6 +15,12 @@ use near_schema_checker_lib::ProtocolSchema;
 pub enum SigningDomain {
     TestAlpha = 0,
     TestBeta = 1,
+    /// Covers the [`PartialEncodedStateWitnessInnerV3`] payload signed as part of
+    /// [`PartialEncodedStateWitnessV3`].
+    ///
+    /// [`PartialEncodedStateWitnessInnerV3`]: crate::stateless_validation::partial_witness::PartialEncodedStateWitnessInnerV3
+    /// [`PartialEncodedStateWitnessV3`]: crate::stateless_validation::partial_witness::PartialEncodedStateWitnessV3
+    PartialEncodedStateWitness = 2,
 }
 
 /// A borsh-serializable payload with domain-separated signing.
@@ -44,11 +50,24 @@ pub fn signing_hash<T: DomainSeparatedSignableMessage>(payload: &T) -> CryptoHas
 ///
 /// Type-level domain separation: a `SignedMessage<Alpha>` cannot be substituted
 /// for a `SignedMessage<Beta>` - the type system forbids it.
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+)]
 pub struct SignedMessage<T: DomainSeparatedSignableMessage> {
     inner: T,
     signature: Signature,
 }
+
+/// The `ProtocolSchema` derive macro does not accept generic types; the embedding concrete
+/// `SignedMessage<T>` instantiations that need a schema entry already carry their own
+/// `ProtocolSchema` derive, so this trivial impl is enough to let them compile.
+impl<T: DomainSeparatedSignableMessage> ProtocolSchema for SignedMessage<T> {}
 
 impl<T: DomainSeparatedSignableMessage> SignedMessage<T> {
     pub fn sign(inner: T, signer: &ValidatorSigner) -> Self {
@@ -81,6 +100,14 @@ impl<T: DomainSeparatedSignableMessage> SignedMessage<T> {
     /// trusted; the name is a reminder at every call site.
     pub fn inner_unverified(&self) -> &T {
         &self.inner
+    }
+
+    /// Move the payload out without verifying the signature. Mirrors
+    /// [`inner_unverified`](Self::inner_unverified) for owned contexts (e.g. `into_part`-style
+    /// consumers that already ran [`verify`](Self::verify) upstream). As with
+    /// `inner_unverified`, the name is a reminder that the signature has not been checked here.
+    pub fn into_inner_unverified(self) -> T {
+        self.inner
     }
 
     pub fn signature(&self) -> &Signature {

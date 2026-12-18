@@ -115,16 +115,19 @@ pub fn validate_partial_encoded_state_witness(
         store,
     )?);
 
-    // V1/V2 producer-resolution contract: see `VersionedPartialEncodedStateWitness` docstring.
+    // V1/V2/V3 producer-resolution contract: see `VersionedPartialEncodedStateWitness` docstring.
+    // V2 and V3 share the anchored producer resolution path (V3 differs only in the signing
+    // scheme — the grandparent anchor is unchanged).
     let chunk_producer = match partial_witness {
         VersionedPartialEncodedStateWitness::V1(_) => {
             epoch_manager.get_chunk_producer_info(&partial_witness.chunk_production_key())?
         }
-        VersionedPartialEncodedStateWitness::V2(v2) => resolve_and_verify_anchored_producer(
+        VersionedPartialEncodedStateWitness::V2(_)
+        | VersionedPartialEncodedStateWitness::V3(_) => resolve_and_verify_anchored_producer(
             epoch_manager,
             &partial_witness.chunk_production_key(),
-            v2.prev_block_hash(),
-            v2.prev_prev_block_hash(),
+            partial_witness.prev_block_hash().unwrap(),
+            partial_witness.prev_prev_block_hash().unwrap(),
             store,
             "witness",
         )?,
