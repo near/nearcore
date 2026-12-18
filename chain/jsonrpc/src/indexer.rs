@@ -11,7 +11,6 @@ use near_primitives::receipt::ReceiptSource;
 use near_primitives::shard_layout::{ShardUId, get_block_shard_uid};
 use near_primitives::types::BlockId;
 use near_primitives::utils::{chunk_transaction_outcome_ids, get_block_shard_id};
-use near_primitives::version::ProtocolFeature;
 use near_store::DBCol;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
@@ -48,11 +47,6 @@ impl JsonRpcHandler {
         let protocol = self
             .view_client_send(GetProtocolConfig(BlockId::Hash(request.block_hash).into()))
             .await?;
-        if ProtocolFeature::Spice.enabled(protocol.protocol_version) {
-            return Err(RpcIndexerBlockError::Unsupported {
-                error_message: "spice indexer execution is not supported yet".into(),
-            });
-        }
         let (tracker, store) = {
             let pool = self.pool.read();
             (pool.shard_tracker.clone(), pool.chain_store.clone())
@@ -103,6 +97,8 @@ fn validate_message(
         return Err(incomplete("message shard order does not match block layout"));
     }
     for (shard, header) in message.shards.iter().zip(&message.block.chunks) {
+        // TODO(spice-indexer): under spice a shard without a new chunk can have execution data;
+        // accept and check it here.
         let included = tracked.iter().any(|uid| uid.shard_id() == shard.shard_id)
             && header.is_new_chunk(message.block.header.height);
         if !included {
@@ -112,6 +108,8 @@ fn validate_message(
             continue;
         }
         let chunk = shard.chunk.as_ref().ok_or_else(|| incomplete("missing tracked new chunk"))?;
+        // TODO(spice-indexer): an invalid spice chunk has no body in `DBCol::Chunks`, so its block
+        // returns `DATA_UNAVAILABLE` here, and the streamer cannot build it either.
         let stored_chunk =
             store.chunk_store().get_chunk(&header.chunk_hash.into()).map_err(unavailable)?;
         // Genesis was never executed and has no execution/processed indexes.
