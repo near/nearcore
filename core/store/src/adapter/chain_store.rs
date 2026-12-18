@@ -121,9 +121,14 @@ impl ChainStoreAdapter {
 
     pub fn spice_final_execution_head(&self) -> Result<Arc<Tip>, Error> {
         option_to_not_found(
-            self.store.caching_get_ser(DBCol::BlockMisc, SPICE_FINAL_EXECUTION_HEAD_KEY),
+            self.spice_final_execution_head_if_exists(),
             "SPICE FINAL EXECUTION HEAD",
         )
+    }
+
+    /// `None` if no final execution head is recorded yet, e.g. before spice starts.
+    pub fn spice_final_execution_head_if_exists(&self) -> Option<Arc<Tip>> {
+        self.store.caching_get_ser(DBCol::BlockMisc, SPICE_FINAL_EXECUTION_HEAD_KEY)
     }
 
     pub fn spice_execution_head(&self) -> Option<Arc<Tip>> {
@@ -136,11 +141,10 @@ impl ChainStoreAdapter {
     /// spice, e.g. for the base blocks of their transactions.
     pub fn gc_head(&self) -> Result<Arc<Tip>, Error> {
         let head = self.head()?;
-        match self.spice_final_execution_head() {
-            Ok(execution_head) if execution_head.height < head.height => Ok(execution_head),
-            Ok(_) | Err(Error::DBNotFoundErr(_)) => Ok(head),
-            Err(err) => Err(err),
-        }
+        Ok(self
+            .spice_final_execution_head_if_exists()
+            .filter(|execution_head| execution_head.height < head.height)
+            .unwrap_or(head))
     }
 
     /// Largest approval target height sent by us
@@ -714,11 +718,7 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
         block: &Block,
     ) -> Result<Option<Arc<Tip>>, Error> {
         let chain_store = self.store_update.store.chain_store();
-        let current = match chain_store.spice_final_execution_head() {
-            Ok(head) => Some(head),
-            Err(Error::DBNotFoundErr(_)) => None,
-            Err(err) => return Err(err),
-        };
+        let current = chain_store.spice_final_execution_head_if_exists();
         if block.header().last_final_block() == &CryptoHash::default() {
             return Ok(current);
         }
@@ -738,8 +738,7 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
     /// Forward-only: writes the SPICE execution head only when `tip` is higher
     /// than the current head (or none is set). The execution-head scan only moves
     /// forward by construction; this is belt-and-suspenders against an
-    /// out-of-order / fork re-run. Differs from
-    /// `Self::set_spice_execution_head`, which is unconditional.
+    /// out-of-order / fork re-run.
     ///
     /// Same intra-update caveat as `update_spice_final_execution_head`: the check
     /// reads the committed `Store`, not pending writes in this `StoreUpdate`. Safe
