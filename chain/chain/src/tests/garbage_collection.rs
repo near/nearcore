@@ -685,8 +685,10 @@ fn test_fork_far_away_from_epoch_end() {
 /// collected while the blocks that are ahead of it should not.
 #[test]
 fn test_clear_old_data() {
-    let epoch_length: u64 = 2;
-    let max_height = 14usize;
+    // In SPICE an epoch ends two blocks after the first block that records certification in
+    // it, so an epoch of fewer than 4 blocks lasts longer than `epoch_length`.
+    let epoch_length: u64 = 5;
+    let max_height = 35usize;
     let mut chain = get_chain_with_epoch_length(Clock::real(), epoch_length);
     let epoch_manager = chain.epoch_manager.clone();
     let genesis = chain.get_block_by_height(0).unwrap();
