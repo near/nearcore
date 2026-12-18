@@ -1,7 +1,7 @@
 use super::StateSyncDownloadSource;
 use super::chain_requests::StateHeaderValidationRequest;
 use super::task_tracker::TaskTracker;
-use super::util::{get_state_header_if_exists_in_storage, increment_download_count};
+use super::util::increment_download_count;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use near_async::messaging::AsyncSender;
@@ -12,6 +12,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::state_part::{StatePartId, StatePartIndex};
 use near_primitives::state_sync::{ShardStateSyncResponseHeader, StatePartKey};
 use near_primitives::types::ShardId;
+use near_store::adapter::StoreAdapter;
 use near_store::{DBCol, Store};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -56,9 +57,7 @@ impl StateSyncDownloader {
         async move {
             let handle = task_tracker.get_handle(&format!("shard {} header", shard_id)).await;
             handle.set_status("Reading existing header");
-            let existing_header =
-                get_state_header_if_exists_in_storage(&store, sync_hash, shard_id);
-            if let Some(header) = existing_header {
+            if let Some(header) = store.chain_store().get_state_header(shard_id, sync_hash) {
                 return Ok(header);
             }
 

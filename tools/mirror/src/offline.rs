@@ -307,14 +307,14 @@ impl crate::ChainAccess for ChainAccess {
                 continue;
             }
             let Ok(header) = self.chain.get_block_header(&outcome.block_hash) else { continue };
-            if self.chain.is_on_current_chain(&header).unwrap_or(false) {
+            if self.chain.is_on_current_chain(&header) {
                 return Ok(outcome.into());
             }
         }
         let mut earliest: Option<(BlockHeight, _)> = None;
         for outcome in rejected {
             let Ok(header) = self.chain.get_block_header(&outcome.block_hash) else { continue };
-            if !self.chain.is_on_current_chain(&header).unwrap_or(false) {
+            if !self.chain.is_on_current_chain(&header) {
                 continue;
             }
             if earliest.as_ref().is_none_or(|(height, _)| header.height() < *height) {

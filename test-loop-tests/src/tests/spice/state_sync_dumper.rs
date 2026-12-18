@@ -96,15 +96,14 @@ fn test_spice_state_sync_dumper_waits_for_execution() {
             .client()
             .chain
             .chain_store()
-            .are_chunks_applied(&sync_hash, shard_layout.shard_uids())
-            .unwrap(),
+            .are_chunks_applied(&sync_hash, shard_layout.shard_uids()),
         "the RPC node should not apply the sync block before final blocks certified it",
     );
 
     env.rpc_runner().run_until(
         |node| {
             let chain_store = node.client().chain.chain_store();
-            if chain_store.are_chunks_applied(&sync_hash, shard_layout.shard_uids()).unwrap() {
+            if chain_store.are_chunks_applied(&sync_hash, shard_layout.shard_uids()) {
                 return true;
             }
             for progress in chain_store.iter_state_sync_dump_progress() {

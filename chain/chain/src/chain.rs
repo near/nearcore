@@ -1722,7 +1722,7 @@ impl Chain {
             let execution_head = Tip::from_header(&header);
             let mut store_update = self.chain_store.store().store_update();
             let mut adapter = store_update.chain_store_update();
-            adapter.set_spice_execution_head(&execution_head)?;
+            adapter.set_spice_execution_head(&execution_head);
             adapter.set_spice_final_execution_head(&execution_head);
             store_update.commit();
         }
@@ -3238,7 +3238,7 @@ impl Chain {
         let last_final_block_hash = *self.head_header()?.last_final_block();
         let last_final_height = self.get_block_header(&last_final_block_hash)?.height();
         for hdr in block_headers {
-            if hdr.height() > last_final_height || !self.chain_store.is_on_current_chain(hdr)? {
+            if hdr.height() > last_final_height || !self.chain_store.is_on_current_chain(hdr) {
                 return Err(Error::Other(format!("{} not on current chain", hdr.hash())));
             }
         }

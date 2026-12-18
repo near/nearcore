@@ -450,7 +450,9 @@ impl ChainStateSyncAdapter {
         shard_id: ShardId,
         sync_hash: CryptoHash,
     ) -> Result<ShardStateSyncResponseHeader, Error> {
-        self.chain_store.get_state_header(shard_id, sync_hash)
+        self.chain_store
+            .get_state_header(shard_id, sync_hash)
+            .ok_or_else(|| Error::Other("Cannot get shard_state_header".into()))
     }
 
     pub fn set_state_header(
@@ -740,8 +742,8 @@ impl ChainStateSyncAdapter {
             return Ok(false);
         }
 
-        Ok(self.chain_store.is_on_current_chain(&sync_header)?
-            && self.chain_store.is_on_current_chain(header)?)
+        Ok(self.chain_store.is_on_current_chain(&sync_header)
+            && self.chain_store.is_on_current_chain(header))
     }
 
     pub fn set_state_part(
