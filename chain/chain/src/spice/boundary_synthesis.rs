@@ -460,13 +460,11 @@ pub fn boundary_state_witness(
     )?;
     let mut source_receipt_proofs = HashMap::new();
     for source_block in &source_blocks {
-        let proofs = match chain_store.get_incoming_receipts(source_block.hash(), shard_id) {
-            Ok(proofs) => proofs,
+        let Some(proofs) = chain_store.get_incoming_receipts(source_block.hash(), shard_id) else {
             // Pre-spice, the entry is written for every block regardless of tracking,
             // so it is absent only when all of the block's chunks are old and there
             // are no receipts; see `get_incoming_receipts_for_shard`.
-            Err(Error::DBNotFoundErr(_)) => continue,
-            Err(err) => return Err(err),
+            continue;
         };
         let source_shard_layout =
             epoch_manager.get_shard_layout(source_block.header().epoch_id())?;

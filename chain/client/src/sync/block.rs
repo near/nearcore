@@ -277,8 +277,7 @@ impl BlockSync {
             // the peer we asked owes us nothing.
             let on_canonical_chain = chain
                 .get_block_header(block_hash)
-                .and_then(|header| chain.chain_store().is_on_current_chain(&header))
-                .unwrap_or(false);
+                .is_ok_and(|header| chain.chain_store().is_on_current_chain(&header));
             if on_canonical_chain {
                 peer_selector.record_failed_to_serve(asked_peer_id, now);
             }

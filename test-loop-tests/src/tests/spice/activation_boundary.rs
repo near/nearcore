@@ -507,7 +507,7 @@ fn run_restart_across_boundary(kill_at: impl Fn(&TestLoopNode<'_>) -> bool) {
                 .chain
                 .chain_store
                 .spice_execution_head()
-                .is_ok_and(|head| head.height > last_pre_spice_height)
+                .is_some_and(|head| head.height > last_pre_spice_height)
         },
         Duration::seconds(60),
     );

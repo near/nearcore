@@ -434,7 +434,7 @@ pub(crate) fn block_chunks_exist(
 /// With SPICE, only the execution head and its ancestors are surely executed.
 fn is_on_execution_chain(sv: &StoreValidator, block: &Block) -> bool {
     let chain_store = sv.store.chain_store();
-    let Ok(execution_head) = chain_store.spice_execution_head() else {
+    let Some(execution_head) = chain_store.spice_execution_head() else {
         return false;
     };
     let height = block.header().height();
