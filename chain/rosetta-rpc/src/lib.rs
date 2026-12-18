@@ -19,7 +19,7 @@ use std::convert::AsRef;
 use std::sync::Arc;
 use std::time::Duration;
 use strum::IntoEnumIterator;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 use utoipa::OpenApi;
@@ -1070,14 +1070,15 @@ mod openapi {
 use openapi::RosettaOpenApi;
 
 fn get_cors(cors_allowed_origins: &[String]) -> CorsLayer {
-    if cors_allowed_origins == ["*".to_string()] {
+    if cors_allowed_origins.iter().any(|origin| origin == "*") {
         return CorsLayer::permissive();
     }
-    let mut cors = CorsLayer::new();
-    for origin in cors_allowed_origins {
-        cors = cors.allow_origin(origin.parse::<HeaderValue>().unwrap());
-    }
-    cors.allow_methods([Method::GET, Method::POST])
+    // `CorsLayer::allow_origin` replaces the allowed origins rather than adding to them, so all of
+    // them have to be passed in a single call.
+    let origins = cors_allowed_origins.iter().map(|origin| origin.parse::<HeaderValue>().unwrap());
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([Method::GET, Method::POST])
         .allow_headers([AUTHORIZATION, ACCEPT, CONTENT_TYPE])
         .max_age(Duration::from_hours(1))
 }
