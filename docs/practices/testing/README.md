@@ -44,7 +44,8 @@ It requires nextest harness which can be installed by running `cargo install car
    straightforward, see for example `spin_up_cluster.py`
    [here](https://github.com/near/nearcore/blob/master/pytest/tests/sanity/spin_up_cluster.py).
    See the `Test infrastructure` section below for details. These tests are moving to the
-   `real-node-tests` crate, which runs `neard` processes from Rust.
+   `real-node-tests` crate, which runs `neard` processes from Rust; see
+   `real-node-tests/README.md`.
 
 Expensive and python tests are not part of CI, and are run by a custom nightly
 runner. The results of the latest runs are available
