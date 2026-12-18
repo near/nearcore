@@ -1,6 +1,7 @@
 use near_chain_configs::default_view_access_keys_limit;
 use near_chain_configs::test_utils::TESTING_INIT_BALANCE;
 use near_crypto::{InMemorySigner, KeyType, PublicKey, Signature};
+use near_jsonrpc::RpcLimitsConfig;
 use near_jsonrpc::client::{ChunkId, JSONRPC_RESPONSE_LIMIT, JsonRpcClient, new_client};
 use near_jsonrpc_primitives::errors::RpcError;
 use near_jsonrpc_primitives::errors::RpcErrorKind;
@@ -19,6 +20,7 @@ use near_o11y::testonly::init_test_logger;
 use near_primitives::account::{AccessKey, AccessKeyPermission};
 use near_primitives::action::{AddKeyAction, GlobalContractDeployMode};
 use near_primitives::hash::CryptoHash;
+use near_primitives::serialize::to_base64;
 use near_primitives::transaction::{Action, SignedTransaction};
 use near_primitives::types::{
     AccountId, Balance, BlockId, BlockReference, EpochId, Gas, ShardId, SyncCheckpoint,
@@ -642,6 +644,35 @@ async fn test_parse_error_status_code() {
         .unwrap();
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// A request body above axum's default limit of 2 MiB, but within `json_payload_max_size`,
+/// reaches the JSON-RPC handler.
+#[tokio::test]
+async fn test_request_body_above_axum_default_limit() {
+    let setup = create_test_setup_with_node_type(NodeType::NonValidator);
+    let client = new_client(&setup.server_addr);
+
+    // 3 MiB of zeros is not a valid transaction, so the handler answers with an error.
+    let json = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "dontcare",
+        "method": "broadcast_tx_async",
+        "params": [to_base64(&vec![0u8; 3 * 1024 * 1024])],
+    });
+    let body = json.to_string().into_bytes();
+    assert!(body.len() > 2 * 1024 * 1024);
+    assert!(body.len() < RpcLimitsConfig::default().json_payload_max_size);
+
+    let (status, response_bytes) = client
+        .transport
+        .send_http_request("/", body, JSONRPC_RESPONSE_LIMIT, &[])
+        .await
+        .unwrap();
+
+    assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let response: Value = serde_json::from_slice(&response_bytes).unwrap();
+    assert_ne!(response["error"], Value::Null);
 }
 
 #[tokio::test]
