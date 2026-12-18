@@ -2,6 +2,7 @@ use crate::epoch_block_info::BlockInfo;
 use crate::epoch_info::EpochInfo;
 use crate::hash::CryptoHash;
 use crate::merkle::PartialMerkleTree;
+use crate::types::EpochId;
 use crate::types::validator_stake::ValidatorStake;
 use crate::utils::compression::CompressedData;
 use crate::version::BLOCK_HEADER_V3_PROTOCOL_VERSION;
@@ -13,6 +14,25 @@ use near_primitives_core::types::ProtocolVersion;
 use near_schema_checker_lib::ProtocolSchema;
 use std::fmt::Debug;
 use std::sync::Arc;
+
+/// An anchor for the epoch sync proof to enforce that the proof continues the
+/// local chain.
+///
+/// The anchor contains the epoch id and block producers hash of the next epoch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EpochSyncAnchor {
+    /// The `next_epoch_id` of the block headers of the epoch before.
+    pub epoch_id: EpochId,
+    /// The `next_bp_hash` of the block headers of the epoch before.
+    pub bp_hash: CryptoHash,
+}
+
+impl EpochSyncAnchor {
+    /// The anchor for the epoch after the one `header` is in.
+    pub fn for_next_epoch(header: &BlockHeader) -> Self {
+        Self { epoch_id: *header.next_epoch_id(), bp_hash: *header.next_bp_hash() }
+    }
+}
 
 /// Versioned enum for EpochSyncProof. Because this structure is sent over the network and also
 /// persisted on disk, we want it to be deserializable even if the structure changes in the future.
