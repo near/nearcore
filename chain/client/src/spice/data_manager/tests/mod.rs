@@ -2,9 +2,8 @@ use super::item::{CodedItem, CodedTracker, CommitmentState, PartInsertResult};
 use super::request::Requester;
 use super::serve_budget::BudgetConfig;
 use super::*;
-use crate::spice::chunk_executor_actor::{save_receipt_proof, save_witness_and_contract_accesses};
 use crate::spice::data_distributor_wire::{Authenticated, Rejected, WireError, WireVerifier};
-use crate::spice::tests::coded_wire_id;
+use crate::spice::tests::{coded_wire_id, save_witness_and_contract_accesses};
 use assert_matches::assert_matches;
 use near_async::time::{Clock, FakeClock, Instant};
 use near_chain::test_utils::{get_chain_with_genesis, process_block_sync};
@@ -364,7 +363,7 @@ fn parts_with_ordinals(parts: &[SpiceDataPart], ordinals: &[u64]) -> Vec<SpiceDa
 fn save_proof(chain: &Chain, block: &Block, data: &SpiceData) {
     let SpiceData::ReceiptProof(proof) = data else { panic!("not a receipt proof") };
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(&mut store_update, block.hash(), proof);
+    store_update.chain_store_update().set_receipt_proof(block.hash(), proof);
     store_update.commit();
 }
 

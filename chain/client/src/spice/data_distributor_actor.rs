@@ -1,7 +1,5 @@
 use crate::metrics;
 use crate::spice::chunk_executor_actor::ExecutorIncomingUnverifiedReceipts;
-use crate::spice::chunk_executor_actor::get_contract_accesses;
-use crate::spice::chunk_executor_actor::get_witness;
 use crate::spice::chunk_validator_actor::{
     SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived, SpiceContractCodeDelivered,
     send_spice_chunk_endorsement,
@@ -751,11 +749,11 @@ impl SpiceDataDistributorActor {
             // Sent before the witness for the same reason as in the initial distribution: the
             // recipient can check its compiled contract cache while the parts arrive.
             // Witness GC deletes the accesses together with the witness, possibly after we read it.
-            let Some(accesses) = get_contract_accesses(
-                self.chain_store.store_ref(),
-                &chunk_id.block_hash,
-                chunk_id.shard_id,
-            ) else {
+            let Some(accesses) = self
+                .chain_store
+                .chunk_store()
+                .get_contract_accesses(&chunk_id.block_hash, chunk_id.shard_id)
+            else {
                 tracing::debug!(target: "spice_data_distribution", ?data_id, "witness garbage collected - not pushing it");
                 continue;
             };
@@ -826,7 +824,7 @@ impl SpiceDataDistributorActor {
         producers_count: usize,
     ) -> Result<Option<EncodedData>, EncodedLengthTooLarge> {
         let Some(witness) =
-            get_witness(self.chain_store.store_ref(), &chunk_id.block_hash, chunk_id.shard_id)
+            self.chain_store.chunk_store().get_witness(&chunk_id.block_hash, chunk_id.shard_id)
         else {
             return Ok(None);
         };
