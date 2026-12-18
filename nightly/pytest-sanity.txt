@@ -13,9 +13,6 @@ pytest sanity/network_borsh_transition.py
 pytest sanity/network_borsh_transition.py --features nightly
 # TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #pytest sanity/network_borsh_transition.py --features nightly,protocol_feature_spice
-pytest sanity/validator_switch_key_quick.py
-pytest sanity/validator_switch_key_quick.py --features nightly
-pytest sanity/validator_switch_key_quick.py --features nightly,protocol_feature_spice
 
 # Rosetta RPC tests
 pytest sanity/rosetta.py

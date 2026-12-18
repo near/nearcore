@@ -4,3 +4,4 @@ mod concurrent_function_calls;
 mod garbage_collection_intense;
 mod replay_chain_from_archive;
 mod slow_chunk;
+mod validator_switch_key_quick;

@@ -41,8 +41,8 @@ It requires nextest harness which can be installed by running `cargo install car
 3. **Python tests:** We have an infrastructure to spin up nodes, both locally and
    remotely, in python, and interact with them using RPC. The infrastructure and
    the tests are located in the `pytest` folder. The infrastructure is relatively
-   straightforward, see for example `validator_switch_key_quick.py`
-   [here](https://github.com/near/nearcore/blob/master/pytest/tests/sanity/validator_switch_key_quick.py).
+   straightforward, see for example `spin_up_cluster.py`
+   [here](https://github.com/near/nearcore/blob/master/pytest/tests/sanity/spin_up_cluster.py).
    See the `Test infrastructure` section below for details. These tests are moving to the
    `real-node-tests` crate, which runs `neard` processes from Rust.
 
@@ -129,21 +129,21 @@ cd pytest
 virtualenv . --python=python3
 . .env/bin/activate
 pip install -r requirements.txt
-python tests/sanity/validator_switch_key_quick.py
+python tests/sanity/spin_up_cluster.py
 ```
 
 This will create a python virtual environment, activate the environment, install
 all the required packages specified in the `requirements.txt` file and run the
-`tests/sanity/validator_switch_key_quick.py` file. After the first time, we only need to
+`tests/sanity/spin_up_cluster.py` file. After the first time, we only need to
 activate the environment and can then run the tests:
 
 ```shell
 cd pytest
 . .env/bin/activate
-python tests/sanity/validator_switch_key_quick.py
+python tests/sanity/spin_up_cluster.py
 ```
 
-Use `pytest/tests/sanity/validator_switch_key_quick.py` as the basic example of starting a
+Use `pytest/tests/sanity/spin_up_cluster.py` as the basic example of starting a
 cluster with multiple nodes, and doing RPC calls.
 
 See `pytest/tests/sanity/state_sync_routed.py` to see how to delay the launch of the

@@ -221,6 +221,14 @@ impl Node {
         Command::new(neard_binary()).arg("--home").arg(&self.home).args(args).output().unwrap()
     }
 
+    /// Sends `SIGHUP`, which makes the node reload the updatable parts of its config, such as the
+    /// validator key file.
+    pub fn reload_config(&self) {
+        let pid = self.process.as_ref().expect("the node is not running").id();
+        let status = Command::new("kill").args(["-HUP", &pid.to_string()]).status().unwrap();
+        assert!(status.success(), "kill -HUP {pid} failed");
+    }
+
     /// Kills the node and starts it again.
     pub fn restart(&mut self) {
         self.kill();

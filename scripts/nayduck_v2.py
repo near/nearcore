@@ -83,7 +83,7 @@ Usage examples
     # Schedule a new test run
     nayduck_v2.py schedule --branch my-branch --test-file nightly/ci.txt
     nayduck_v2.py schedule --dry-run --test-file nightly/ci.txt
-    echo "pytest sanity/validator_switch_key_quick.py" | nayduck_v2.py schedule --stdin
+    echo "pytest sanity/spin_up_cluster.py" | nayduck_v2.py schedule --stdin
 
     # Manage existing runs
     nayduck_v2.py retry 4078
