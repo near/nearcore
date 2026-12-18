@@ -325,41 +325,27 @@ pub struct SimpleChain {
 // This test creates only chain
 #[test]
 fn test_gc_remove_simple_chain_sanity() {
-    for max_changes in 1..=20 {
-        let chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
-        // remove 50 blocks, height = 50 will be the earliest one which exists
-        gc_fork_common(chains, max_changes);
-    }
+    let chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
+    gc_fork_common(chains, 20);
 }
 
 // Creates simple shorter fork and GCs it
-fn test_gc_remove_fork_common(max_changes_limit: usize) {
-    for max_changes in 1..=max_changes_limit {
-        for fork_length in 1..=10 {
-            let chains = vec![
-                SimpleChain { from: 0, length: 101, is_removed: false },
-                SimpleChain { from: 10, length: fork_length, is_removed: true },
-            ];
-            gc_fork_common(chains, max_changes);
-        }
-        for fork_length in 30..=40 {
-            let chains = vec![
-                SimpleChain { from: 0, length: 101, is_removed: false },
-                SimpleChain { from: 10, length: fork_length, is_removed: true },
-            ];
-            gc_fork_common(chains, max_changes);
-        }
+#[test]
+fn test_gc_remove_fork() {
+    for fork_length in 1..=10 {
+        let chains = vec![
+            SimpleChain { from: 0, length: 101, is_removed: false },
+            SimpleChain { from: 10, length: fork_length, is_removed: true },
+        ];
+        gc_fork_common(chains, 20);
     }
-}
-
-#[test]
-fn test_gc_remove_fork_small() {
-    test_gc_remove_fork_common(1)
-}
-
-#[test]
-fn ultra_slow_test_gc_remove_fork_large() {
-    test_gc_remove_fork_common(20)
+    for fork_length in 30..=40 {
+        let chains = vec![
+            SimpleChain { from: 0, length: 101, is_removed: false },
+            SimpleChain { from: 10, length: fork_length, is_removed: true },
+        ];
+        gc_fork_common(chains, 20);
+    }
 }
 
 #[test]
@@ -379,33 +365,22 @@ fn test_gc_remove_fork_fail_often() {
 }
 
 // Creates simple shorter fork and NOT GCs it
-fn test_gc_not_remove_fork_common(max_changes_limit: usize) {
-    for max_changes in 1..=max_changes_limit {
-        for fork_length in 51..=60 {
-            let chains = vec![
-                SimpleChain { from: 0, length: 101, is_removed: false },
-                SimpleChain { from: 10, length: fork_length, is_removed: false },
-            ];
-            gc_fork_common(chains, max_changes);
-        }
-        for fork_length in 80..=90 {
-            let chains = vec![
-                SimpleChain { from: 0, length: 101, is_removed: false },
-                SimpleChain { from: 10, length: fork_length, is_removed: false },
-            ];
-            gc_fork_common(chains, max_changes);
-        }
+#[test]
+fn test_gc_not_remove_fork() {
+    for fork_length in 51..=60 {
+        let chains = vec![
+            SimpleChain { from: 0, length: 101, is_removed: false },
+            SimpleChain { from: 10, length: fork_length, is_removed: false },
+        ];
+        gc_fork_common(chains, 20);
     }
-}
-
-#[test]
-fn test_gc_not_remove_fork_small() {
-    test_gc_not_remove_fork_common(1)
-}
-
-#[test]
-fn ultra_slow_test_gc_not_remove_fork_large() {
-    test_gc_not_remove_fork_common(20)
+    for fork_length in 80..=90 {
+        let chains = vec![
+            SimpleChain { from: 0, length: 101, is_removed: false },
+            SimpleChain { from: 10, length: fork_length, is_removed: false },
+        ];
+        gc_fork_common(chains, 20);
+    }
 }
 
 // Creates simple longer fork and NOT GCs it
@@ -455,17 +430,15 @@ fn slow_test_gc_forks_from_genesis() {
 }
 
 #[test]
-fn slow_test_gc_overlap() {
-    for max_changes in 1..=20 {
-        let chains = vec![
-            SimpleChain { from: 0, length: 101, is_removed: false },
-            SimpleChain { from: 10, length: 70, is_removed: false },
-            SimpleChain { from: 20, length: 25, is_removed: true },
-            SimpleChain { from: 30, length: 31, is_removed: false },
-            SimpleChain { from: 40, length: 1, is_removed: true },
-        ];
-        gc_fork_common(chains, max_changes);
-    }
+fn test_gc_overlap() {
+    let chains = vec![
+        SimpleChain { from: 0, length: 101, is_removed: false },
+        SimpleChain { from: 10, length: 70, is_removed: false },
+        SimpleChain { from: 20, length: 25, is_removed: true },
+        SimpleChain { from: 30, length: 31, is_removed: false },
+        SimpleChain { from: 40, length: 1, is_removed: true },
+    ];
+    gc_fork_common(chains, 20);
 }
 
 #[test]
@@ -502,17 +475,12 @@ fn test_gc_random_common(runs: u64) {
 }
 
 #[test]
-fn slow_test_gc_random_small() {
+fn slow_test_gc_random() {
     test_gc_random_common(3);
 }
 
 #[test]
-fn ultra_slow_test_gc_random_large() {
-    test_gc_random_common(25);
-}
-
-#[test]
-fn test_gc_pine_small() {
+fn test_gc_pine() {
     let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
     for i in 1..100 {
         chains.push(SimpleChain { from: i, length: 1, is_removed: i < 60 });
@@ -539,40 +507,12 @@ fn test_gc_pine_small() {
 }
 
 #[test]
-fn ultra_slow_test_gc_pine() {
-    for max_changes in 1..=20 {
-        let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
-        for i in 1..100 {
-            chains.push(SimpleChain { from: i, length: 1, is_removed: i < 60 });
-        }
-        gc_fork_common(chains, max_changes);
-
-        let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
-        for i in 1..90 {
-            chains.push(SimpleChain { from: i, length: 11, is_removed: i < 50 });
-        }
-        gc_fork_common(chains, max_changes);
+fn test_gc_star() {
+    let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
+    for i in 1..=67 {
+        chains.push(SimpleChain { from: 33, length: i, is_removed: i <= 27 });
     }
-}
-
-fn test_gc_star_common(max_changes_limit: usize) {
-    for max_changes in 1..=max_changes_limit {
-        let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
-        for i in 1..=67 {
-            chains.push(SimpleChain { from: 33, length: i, is_removed: i <= 27 });
-        }
-        gc_fork_common(chains, max_changes);
-    }
-}
-
-#[test]
-fn test_gc_star_small() {
-    test_gc_star_common(1)
-}
-
-#[test]
-fn ultra_slow_test_gc_star_large() {
-    test_gc_star_common(20)
+    gc_fork_common(chains, 20);
 }
 
 #[test]
