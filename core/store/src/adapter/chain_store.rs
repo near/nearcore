@@ -11,7 +11,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::PartialMerkleTree;
 use near_primitives::receipt::{ProcessedReceiptMetadata, Receipt, ReceiptToTxInfo};
 use near_primitives::shard_layout::ShardUId;
-use near_primitives::sharding::{ReceiptProof, ShardChunk};
+use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardProof};
 use near_primitives::state_sync::{ShardStateSyncResponseHeader, StateHeaderKey};
 use near_primitives::transaction::{ExecutionOutcomeWithProof, TransactionEnvelope};
 use near_primitives::types::{BlockHeight, EpochId, NumBlocks, ShardId, SpiceChunkId};
@@ -774,6 +774,12 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
             self.store_update.set_ser(DBCol::BlockMisc, SPICE_EXECUTION_HEAD_KEY, tip);
         }
         Ok(())
+    }
+
+    pub fn set_receipt_proof(&mut self, block_hash: &CryptoHash, receipt_proof: &ReceiptProof) {
+        let ShardProof { from_shard_id, to_shard_id, .. } = receipt_proof.1;
+        let key = get_receipt_proof_key(block_hash, from_shard_id, to_shard_id);
+        self.store_update.set_ser(DBCol::receipt_proofs(), &key, receipt_proof);
     }
 
     /// For spice, records a chunk's certifying block; written once, at finality.

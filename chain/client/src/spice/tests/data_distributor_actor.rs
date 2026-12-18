@@ -1,6 +1,4 @@
-use crate::spice::chunk_executor_actor::{
-    ExecutorIncomingUnverifiedReceipts, save_receipt_proof, save_witness_and_contract_accesses,
-};
+use crate::spice::chunk_executor_actor::ExecutorIncomingUnverifiedReceipts;
 use crate::spice::chunk_validator_actor::{
     SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived,
 };
@@ -14,7 +12,8 @@ use crate::spice::data_manager::{
 };
 use crate::spice::tests::{
     build_pre_spice_block, build_to_last_pre_spice_block, coded_wire_id,
-    pre_spice_boundary_genesis, save_and_record_block, store_code,
+    pre_spice_boundary_genesis, save_and_record_block, save_witness_and_contract_accesses,
+    store_code,
 };
 use assert_matches::assert_matches;
 use itertools::Itertools as _;
@@ -1241,7 +1240,7 @@ fn test_incoming_partial_data_for_already_known_receipts() {
 
     let receipt_proof = new_test_receipt_proof(&block);
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(&mut store_update, block.hash(), &receipt_proof);
+    store_update.chain_store_update().set_receipt_proof(block.hash(), &receipt_proof);
     store_update.commit();
     let (incoming_data, recipient) = receipt_proof_incoming_data(&chain, &block);
 
@@ -2063,8 +2062,7 @@ fn test_not_waiting_on_receipts_we_already_have_on_start() {
     let next_block = produce_block(&mut chain, &block);
 
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(
-        &mut store_update,
+    store_update.chain_store_update().set_receipt_proof(
         next_block.hash(),
         &ReceiptProof(vec![], ShardProof { from_shard_id, to_shard_id, proof: vec![] }),
     );
@@ -2512,7 +2510,7 @@ fn test_handling_data_request_with_receipts_in_store() {
 
     let receipt_proof = new_test_receipt_proof(&block);
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(&mut store_update, block.hash(), &receipt_proof);
+    store_update.chain_store_update().set_receipt_proof(block.hash(), &receipt_proof);
     store_update.commit();
     let mut producers = producers_of_receipt_proof(&chain, &block, &receipt_proof);
     let total_parts = producers.len();
@@ -2668,7 +2666,7 @@ fn test_handling_batched_data_request() {
 
     let receipt_proof = new_test_receipt_proof(&block);
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(&mut store_update, block.hash(), &receipt_proof);
+    store_update.chain_store_update().set_receipt_proof(block.hash(), &receipt_proof);
     store_update.commit();
 
     let state_witness = new_test_witness(&block);
@@ -2786,7 +2784,7 @@ fn test_handling_batched_data_request_continues_after_failing_entry() {
 
     let receipt_proof = new_test_receipt_proof(&block);
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(&mut store_update, block.hash(), &receipt_proof);
+    store_update.chain_store_update().set_receipt_proof(block.hash(), &receipt_proof);
     store_update.commit();
 
     let state_witness = new_test_witness(&block);
@@ -2911,7 +2909,7 @@ fn test_requesting_receipts_when_not_validator() {
     let block = latest_block(&chain);
     let receipt_proof = new_test_receipt_proof(&block);
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(&mut store_update, block.hash(), &receipt_proof);
+    store_update.chain_store_update().set_receipt_proof(block.hash(), &receipt_proof);
     store_update.commit();
 
     let mut producers = producers_of_receipt_proof(&chain, &block, &receipt_proof);

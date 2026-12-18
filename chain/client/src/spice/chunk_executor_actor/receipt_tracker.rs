@@ -1,12 +1,10 @@
 //! Per-shard buffer of network-path receipt proofs awaiting verification.
 
-use super::storage::save_receipt_proof;
 use near_chain::Error;
 use near_chain::spice::core::SpiceCoreReader;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ReceiptProof;
 use near_primitives::types::{BlockHeight, ChunkExecutionResult, ShardId};
-use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -60,8 +58,8 @@ impl UnverifiedReceiptTracker {
                 // deliveries share a key, so batching them would overwrite within
                 // one transaction. Separate commits make the writes idempotent.
                 Ok(()) => {
-                    let mut store_update = chain_store.store().store_update();
-                    save_receipt_proof(&mut store_update, source_block, &receipt_proof);
+                    let mut store_update = chain_store.store_update();
+                    store_update.set_receipt_proof(source_block, &receipt_proof);
                     store_update.commit();
                 }
                 Err(err) => {
