@@ -64,16 +64,37 @@ use std::sync::Arc;
 
 const PROCESSED_CONTRACT_CODE_REQUESTS_CACHE_SIZE: usize = 30;
 
-/// Returns true if a message's version is wrong for its epoch and should be dropped:
-/// a V2 message before EarlyKickout is active, or a V1 message at or after it. If we
-/// cannot resolve the version (for example during header sync), returns false: this gate
-/// only rejects a known-wrong version, so an unknown one is left for downstream validation
-/// to accept or drop. This matters for V2, whose parts are never retransmitted.
-pub(super) fn version_mismatch(version: Option<ProtocolVersion>, is_v2: bool) -> bool {
+/// Wire-format version of a message that needs its wire variant gated against its epoch's
+/// protocol features. Stays a small enum so a call site can `match` on it exhaustively when
+/// the next migration adds another variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MessageVersion {
+    V1,
+    V2,
+    V3,
+}
+
+/// Returns true if a message's wire version is wrong for its epoch and should be dropped:
+/// a V1 message at or after `EarlyKickout`; a V2 message before `EarlyKickout` or at or
+/// after `DomainSeparatedMessageSigning`; a V3 message before
+/// `DomainSeparatedMessageSigning`. If we cannot resolve the version (for example during
+/// header sync), returns false: this gate only rejects a known-wrong version, so an unknown
+/// one is left for downstream validation to accept or drop. This matters for V2/V3, whose
+/// parts are never retransmitted.
+pub(super) fn version_mismatch(
+    version: Option<ProtocolVersion>,
+    msg_version: MessageVersion,
+) -> bool {
     let Some(version) = version else {
         return false;
     };
-    is_v2 != ProtocolFeature::EarlyKickout.enabled(version)
+    let early_kickout = ProtocolFeature::EarlyKickout.enabled(version);
+    let domain_separated = ProtocolFeature::DomainSeparatedMessageSigning.enabled(version);
+    match msg_version {
+        MessageVersion::V1 => early_kickout,
+        MessageVersion::V2 => !early_kickout || domain_separated,
+        MessageVersion::V3 => !domain_separated,
+    }
 }
 
 /// Same check as [`version_mismatch`], for a partial state witness.
@@ -81,7 +102,12 @@ pub(super) fn witness_version_mismatch(
     version: Option<ProtocolVersion>,
     witness: &VersionedPartialEncodedStateWitness,
 ) -> bool {
-    version_mismatch(version, matches!(witness, VersionedPartialEncodedStateWitness::V2(_)))
+    let msg_version = match witness {
+        VersionedPartialEncodedStateWitness::V1(_) => MessageVersion::V1,
+        VersionedPartialEncodedStateWitness::V2(_) => MessageVersion::V2,
+        VersionedPartialEncodedStateWitness::V3(_) => MessageVersion::V3,
+    };
+    version_mismatch(version, msg_version)
 }
 
 pub struct PartialWitnessActor {
@@ -738,9 +764,13 @@ impl PartialWitnessActor {
         partial_deploys: PartialEncodedContractDeploys,
     ) -> Result<(), Error> {
         tracing::trace!(target: "client", ?partial_deploys, "received partial encoded contract deploys");
+        let deploys_msg_version = match &partial_deploys {
+            PartialEncodedContractDeploys::V1(_) => MessageVersion::V1,
+            PartialEncodedContractDeploys::V2(_) => MessageVersion::V2,
+        };
         if self.should_drop_for_version(
             &partial_deploys.chunk_production_key(),
-            matches!(&partial_deploys, PartialEncodedContractDeploys::V2(_)),
+            deploys_msg_version,
             "partial encoded contract deploys",
         ) {
             return Ok(());
@@ -875,11 +905,11 @@ impl PartialWitnessActor {
     fn should_drop_for_version(
         &self,
         key: &ChunkProductionKey,
-        is_v2: bool,
+        msg_version: MessageVersion,
         message_type: &str,
     ) -> bool {
         let version = self.epoch_manager.get_epoch_protocol_version(&key.epoch_id).ok();
-        if version_mismatch(version, is_v2) {
+        if version_mismatch(version, msg_version) {
             tracing::debug!(target: "client", ?key, message_type, "dropping message: version gate");
             return true;
         }
@@ -893,9 +923,14 @@ impl PartialWitnessActor {
         &self,
         accesses: ChunkContractAccesses,
     ) -> Result<(), Error> {
+        let accesses_msg_version = match &accesses {
+            ChunkContractAccesses::V1(_) => MessageVersion::V1,
+            ChunkContractAccesses::V2(_) => MessageVersion::V2,
+            ChunkContractAccesses::V3(_) => MessageVersion::V3,
+        };
         if self.should_drop_for_version(
             &accesses.chunk_production_key(),
-            matches!(&accesses, ChunkContractAccesses::V2(_)),
+            accesses_msg_version,
             "chunk contract accesses",
         ) {
             return Ok(());
@@ -981,17 +1016,19 @@ impl PartialWitnessActor {
                 // V1 is emitted only below EarlyKickout, where the wasm config does not change
                 // across epochs, so the chunk's own epoch has the main transition's config.
                 ChunkContractAccesses::V1(_) => accesses.chunk_production_key().epoch_id,
-                // V2 passed the anchor check, so the prev prev block is processed. An unknown
+                // V2/V3 passed the anchor check, so the prev prev block is processed. An unknown
                 // main transition block can then only be the chunk's parent, whose epoch we get
-                // from the prev prev block.
-                ChunkContractAccesses::V2(v2) => {
-                    let prev_block_hash = v2.prev_block_hash();
+                // from the prev prev block. V3 shares this path (it differs only in the signing
+                // scheme).
+                ChunkContractAccesses::V2(_) | ChunkContractAccesses::V3(_) => {
+                    let prev_block_hash = accesses.prev_block_hash().unwrap();
                     if main_transition_block_hash != prev_block_hash {
                         return Err(Error::Other(format!(
                             "main transition block {main_transition_block_hash} is unknown and not the chunk's parent {prev_block_hash}"
                         )));
                     }
-                    self.epoch_manager.get_epoch_id_from_prev_block(v2.prev_prev_block_hash())?
+                    self.epoch_manager
+                        .get_epoch_id_from_prev_block(accesses.prev_prev_block_hash().unwrap())?
                 }
             },
             Err(err) => return Err(err.into()),

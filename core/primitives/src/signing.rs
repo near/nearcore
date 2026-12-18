@@ -21,6 +21,12 @@ pub enum SigningDomain {
     /// [`PartialEncodedStateWitnessInnerV3`]: crate::stateless_validation::partial_witness::PartialEncodedStateWitnessInnerV3
     /// [`PartialEncodedStateWitnessV3`]: crate::stateless_validation::partial_witness::PartialEncodedStateWitnessV3
     PartialEncodedStateWitness = 2,
+    /// Covers the [`ChunkContractAccessesInnerV3`] payload signed as part of
+    /// [`ChunkContractAccessesV3`].
+    ///
+    /// [`ChunkContractAccessesInnerV3`]: crate::stateless_validation::contract_distribution::ChunkContractAccessesInnerV3
+    /// [`ChunkContractAccessesV3`]: crate::stateless_validation::contract_distribution::ChunkContractAccessesV3
+    ChunkContractAccesses = 3,
 }
 
 /// A borsh-serializable payload with domain-separated signing.
