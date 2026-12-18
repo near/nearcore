@@ -92,7 +92,7 @@ impl ChunkStoreAdapter {
         )
     }
 
-    /// Information from applying chunk.
+    /// Information from applying chunk, or `None` if the chunk has not been applied at `block_hash`.
     pub fn get_chunk_extra_if_exists(
         &self,
         block_hash: &CryptoHash,
