@@ -16,7 +16,7 @@ use near_network::types::{
 use near_primitives::block::{Approval, ApprovalInner, compute_bp_hash_from_validator_stakes};
 use near_primitives::epoch_block_info::BlockInfo;
 use near_primitives::epoch_sync::{
-    EpochSyncProof, EpochSyncProofCurrentEpochData, EpochSyncProofEpochData,
+    EpochSyncAnchor, EpochSyncProof, EpochSyncProofCurrentEpochData, EpochSyncProofEpochData,
     EpochSyncProofLastEpochData, EpochSyncProofV1,
 };
 use near_primitives::hash::CryptoHash;
@@ -173,6 +173,72 @@ impl EpochSync {
     ) -> bool {
         let horizon = self.config.epoch_sync_horizon_num_epochs * chain.epoch_length;
         chain_head_height.saturating_add(horizon) < Self::min_peer_height_for_proof(chain, proof)
+    }
+
+    /// The anchor of the chain this node has finalized: the epoch the final
+    /// head hands over to and the block producers of that epoch. A proof that
+    /// contains it continues that chain, and only such a proof may trigger a
+    /// data reset.
+    ///
+    /// `verify_proof` ties a proof to genesis only. The block producers of an
+    /// old epoch may have left long ago and stopped guarding their keys.
+    /// Whoever holds those keys can sign another history from that epoch on,
+    /// and a proof of that history verifies.
+    ///
+    /// Returns `None` on a node with no final block past genesis, since it has
+    /// no history of its own.
+    fn final_head_anchor(&self, chain: &Chain) -> Result<Option<EpochSyncAnchor>, Error> {
+        let final_head = chain.final_head()?;
+        if final_head.height == self.genesis.height() {
+            return Ok(None);
+        }
+        let final_header = chain.get_block_header(&final_head.last_block_hash)?;
+        Ok(Some(EpochSyncAnchor::for_next_epoch(&final_header)))
+    }
+
+    /// Checks that `proof` continues the chain this node has finalized.
+    fn verify_proof_continues_local_chain(
+        &self,
+        chain: &Chain,
+        proof: &EpochSyncProofV1,
+    ) -> Result<(), Error> {
+        let anchor = self.final_head_anchor(chain)?;
+        if let Some(anchor) = &anchor {
+            Self::verify_proof_contains_anchor(&proof.all_epochs, anchor)?;
+        }
+        Ok(())
+    }
+
+    /// Checks that `all_epochs` has an entry for the epoch of `anchor` and that
+    /// the block producers of the entry hash to the anchor's `bp_hash`.
+    ///
+    /// Finding the epoch id is not enough. `verify_proof` compares epoch ids
+    /// only between neighboring entries, so a forged proof can copy them from
+    /// the real chain. Naming the real block producers is of no use to a forger
+    /// either, because the entry needs their signatures.
+    fn verify_proof_contains_anchor(
+        all_epochs: &[EpochSyncProofEpochData],
+        anchor: &EpochSyncAnchor,
+    ) -> Result<(), Error> {
+        let epoch_id = &anchor.epoch_id;
+        // The last entry with this id counts, since every entry after it is
+        // verified against it.
+        let mut newest_first = all_epochs.iter().rev();
+        let epoch = newest_first.find(|epoch| epoch.last_final_block_header.epoch_id() == epoch_id);
+        let Some(epoch) = epoch else {
+            return Err(Error::InvalidEpochSyncProof(format!("no entry for epoch {epoch_id:?}")));
+        };
+        let block_producers_match = Self::verify_block_producer_handoff(
+            &epoch.block_producers,
+            epoch.use_versioned_bp_hash_format,
+            &anchor.bp_hash,
+        );
+        if !block_producers_match {
+            return Err(Error::InvalidEpochSyncProof(format!(
+                "block producers of epoch {epoch_id:?} differ from the expected ones"
+            )));
+        }
+        Ok(())
     }
 
     /// Applies a previously validated epoch sync proof to the store and updates
@@ -575,13 +641,27 @@ impl ClientActor {
             .record_failed_to_serve(peer_id, self.clock.now_utc());
     }
 
-    fn reset_data_or_choose_a_sync_phase(&mut self, proof: &EpochSyncProofV1) {
+    fn reset_data_or_choose_a_sync_phase(
+        &mut self,
+        proof: &EpochSyncProofV1,
+        source_peer: &PeerId,
+    ) {
         let Ok(head) = self.client.chain.head() else {
             tracing::error!(target: "sync", "failed to read head while handling epoch sync proof");
             return;
         };
         let epoch_sync = &self.client.sync_handler.epoch_sync;
         if epoch_sync.proof_shows_head_beyond_horizon(&self.client.chain, proof, head.height) {
+            let continues_local_chain =
+                epoch_sync.verify_proof_continues_local_chain(&self.client.chain, proof);
+            if let Err(err) = continues_local_chain {
+                // Either the proof is of another chain, or this node finalized
+                // blocks the network did not. Neither is a reason to delete the
+                // store on a peer's word.
+                tracing::error!(target: "sync", ?err, %source_peer, head_height = head.height, "epoch sync proof does not continue the local chain, keeping the store");
+                self.note_epoch_sync_proof_unusable(source_peer);
+                return;
+            }
             tracing::info!(target: "sync", head_height = head.height, "stale node validated epoch sync proof, requesting data reset");
             if let Some(tx) = self.shutdown_signal.take() {
                 let _ = tx.send(ShutdownReason::EpochSyncDataReset);
@@ -651,7 +731,7 @@ impl Handler<EpochSyncResponseMessage> for ClientActor {
         };
         let genesis_height = self.client.chain.genesis().height();
         if tip_height != genesis_height {
-            self.reset_data_or_choose_a_sync_phase(&proof);
+            self.reset_data_or_choose_a_sync_phase(&proof, &msg.from_peer);
             return;
         }
 
@@ -670,12 +750,120 @@ impl Handler<EpochSyncResponseMessage> for ClientActor {
 #[cfg(test)]
 mod tests {
     use super::EpochSync;
-    use near_chain::Error;
+    use near_async::time::Utc;
+    use near_chain::{BlockHeader, Error};
     use near_crypto::{KeyType, MlDsa65PublicKeyHandle, PublicKey};
     use near_primitives::block::compute_bp_hash_from_validator_stakes;
+    use near_primitives::epoch_sync::{EpochSyncAnchor, EpochSyncProofEpochData};
     use near_primitives::hash::CryptoHash;
-    use near_primitives::types::Balance;
     use near_primitives::types::validator_stake::ValidatorStake;
+    use near_primitives::types::{Balance, EpochId};
+    use near_primitives::version::PROTOCOL_VERSION;
+    use std::sync::Arc;
+
+    fn block_producers(account_ids: &[&str]) -> Vec<ValidatorStake> {
+        let mut block_producers = vec![];
+        for account_id in account_ids {
+            block_producers.push(ValidatorStake::test(account_id.parse().unwrap()));
+        }
+        block_producers
+    }
+
+    /// A proof entry for the genesis epoch, the epoch of every genesis header.
+    fn genesis_epoch_data(block_producers: Vec<ValidatorStake>) -> EpochSyncProofEpochData {
+        let header = BlockHeader::genesis(
+            PROTOCOL_VERSION,
+            0,
+            CryptoHash::default(),
+            CryptoHash::default(),
+            CryptoHash::default(),
+            CryptoHash::default(),
+            CryptoHash::default(),
+            1,
+            Utc::UNIX_EPOCH,
+            Balance::ZERO,
+            Balance::ZERO,
+            CryptoHash::default(),
+        );
+        EpochSyncProofEpochData {
+            block_producers,
+            use_versioned_bp_hash_format: true,
+            last_final_block_header: Arc::new(header),
+            this_epoch_endorsements_for_last_final_block: vec![],
+        }
+    }
+
+    #[track_caller]
+    fn assert_invalid_proof(result: Result<(), Error>, expected_message: &str) {
+        match result {
+            Err(Error::InvalidEpochSyncProof(message)) => {
+                assert!(message.contains(expected_message), "unexpected message: {message}");
+            }
+            other => panic!("expected InvalidEpochSyncProof, got: {other:?}"),
+        }
+    }
+
+    /// The anchor a node takes for `epoch_id` when `block_producers` are the
+    /// ones its own chain hands over to.
+    fn anchor_for(epoch_id: EpochId, block_producers: &Vec<ValidatorStake>) -> EpochSyncAnchor {
+        let bp_hash = compute_bp_hash_from_validator_stakes(block_producers, true);
+        EpochSyncAnchor { epoch_id, bp_hash }
+    }
+
+    #[test]
+    fn verify_proof_contains_anchor_accepts_the_expected_block_producers() {
+        let expected = block_producers(&["alice", "bob"]);
+        let all_epochs = [genesis_epoch_data(expected.clone())];
+        let anchor = anchor_for(EpochId::default(), &expected);
+        EpochSync::verify_proof_contains_anchor(&all_epochs, &anchor).unwrap();
+    }
+
+    /// A forged proof can copy an epoch id of the real chain, but not the block
+    /// producers the node expects for it.
+    #[test]
+    fn verify_proof_contains_anchor_rejects_other_block_producers() {
+        let expected = block_producers(&["alice", "bob"]);
+        let forged = block_producers(&["mallory"]);
+        let all_epochs = [genesis_epoch_data(forged)];
+        let anchor = anchor_for(EpochId::default(), &expected);
+        let result = EpochSync::verify_proof_contains_anchor(&all_epochs, &anchor);
+        assert_invalid_proof(result, "differ from the expected ones");
+    }
+
+    #[test]
+    fn verify_proof_contains_anchor_rejects_missing_epoch() {
+        let expected = block_producers(&["alice", "bob"]);
+        let all_epochs = [genesis_epoch_data(expected.clone())];
+        let epoch_id = EpochId(CryptoHash::hash_bytes(b"epoch missing from the proof"));
+        let anchor = anchor_for(epoch_id, &expected);
+        let result = EpochSync::verify_proof_contains_anchor(&all_epochs, &anchor);
+        assert_invalid_proof(result, "no entry for epoch");
+    }
+
+    /// The entries after the last one with the epoch id are verified against
+    /// it, so an earlier entry with the same id must not vouch for the proof.
+    #[test]
+    fn verify_proof_contains_anchor_reads_the_last_entry() {
+        let expected = block_producers(&["alice", "bob"]);
+        let forged = block_producers(&["mallory"]);
+        let all_epochs = [genesis_epoch_data(expected.clone()), genesis_epoch_data(forged)];
+        let anchor = anchor_for(EpochId::default(), &expected);
+        let result = EpochSync::verify_proof_contains_anchor(&all_epochs, &anchor);
+        assert_invalid_proof(result, "differ from the expected ones");
+    }
+
+    /// The hash covers the encoding the entry claims for its block producers,
+    /// so the right block producers under the other encoding do not match.
+    #[test]
+    fn verify_proof_contains_anchor_rejects_other_bp_hash_format() {
+        let expected = block_producers(&["alice", "bob"]);
+        let mut epoch_data = genesis_epoch_data(expected.clone());
+        epoch_data.use_versioned_bp_hash_format = false;
+        let all_epochs = [epoch_data];
+        let anchor = anchor_for(EpochId::default(), &expected);
+        let result = EpochSync::verify_proof_contains_anchor(&all_epochs, &anchor);
+        assert_invalid_proof(result, "differ from the expected ones");
+    }
 
     /// Regression test: an attacker-supplied epoch sync proof may carry a block header whose height
     /// is u64::MAX. `verify_block_endorsements` computes `block_height + 1`, which would overflow

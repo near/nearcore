@@ -651,6 +651,36 @@ impl BlockHeader {
         }
     }
 
+    pub fn set_next_epoch_id(&mut self, value: EpochId) {
+        match self {
+            BlockHeader::BlockHeaderV1(_)
+            | BlockHeader::BlockHeaderV2(_)
+            | BlockHeader::BlockHeaderV3(_) => {
+                unreachable!("old header should not appear in tests")
+            }
+            BlockHeader::BlockHeaderV4(header) => header.inner_lite.next_epoch_id = value,
+            BlockHeader::BlockHeaderV5(header) => header.inner_lite.next_epoch_id = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_lite.next_epoch_id = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_lite.next_epoch_id = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_lite.next_epoch_id = value,
+        }
+    }
+
+    pub fn set_next_bp_hash(&mut self, value: CryptoHash) {
+        match self {
+            BlockHeader::BlockHeaderV1(_)
+            | BlockHeader::BlockHeaderV2(_)
+            | BlockHeader::BlockHeaderV3(_) => {
+                unreachable!("old header should not appear in tests")
+            }
+            BlockHeader::BlockHeaderV4(header) => header.inner_lite.next_bp_hash = value,
+            BlockHeader::BlockHeaderV5(header) => header.inner_lite.next_bp_hash = value,
+            BlockHeader::BlockHeaderV6(header) => header.inner_lite.next_bp_hash = value,
+            BlockHeader::BlockHeaderV7(header) => header.inner_lite.next_bp_hash = value,
+            BlockHeader::BlockHeaderV8(header) => header.inner_lite.next_bp_hash = value,
+        }
+    }
+
     pub fn set_chunk_execution_root(&mut self, value: CryptoHash) {
         match self {
             BlockHeader::BlockHeaderV8(header) => header.inner_lite.chunk_execution_root = value,
