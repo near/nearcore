@@ -27,6 +27,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+/// How many lines of each node's log a failed test prints.
+const LOG_LINES_ON_FAILURE: usize = 30;
+
 /// A local cluster of `neard` processes. The nodes are killed when it is dropped, and their home
 /// directories are kept if the test failed.
 pub struct Cluster {
@@ -218,6 +221,14 @@ impl Drop for Cluster {
         }
         let dir = self.dir.take().unwrap();
         if std::thread::panicking() {
+            // Nayduck keeps only the test's own output, so print the end of each node's log.
+            for node in &self.nodes {
+                let log = fs::read_to_string(node.home.join("stderr")).unwrap_or_default();
+                let lines: Vec<&str> = log.lines().collect();
+                let tail = &lines[lines.len().saturating_sub(LOG_LINES_ON_FAILURE)..];
+                eprintln!("--- last {} lines of {}/stderr", tail.len(), node.home.display());
+                eprintln!("{}", tail.join("\n"));
+            }
             eprintln!("node homes and logs kept at {}", dir.into_path().display());
         }
     }
@@ -244,6 +255,20 @@ impl Node {
             .stdin(Stdio::null())
             .stdout(output("stdout"))
             .stderr(output("stderr"));
+        // A test killed at its timeout does not drop the cluster. On Linux the node then still
+        // dies, because it gets `SIGKILL` when the thread that started it exits.
+        #[cfg(target_os = "linux")]
+        // SAFETY: `prctl` is async-signal-safe and the closure uses no state shared with the
+        // parent process.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         self.process = Some(command.spawn().unwrap());
         wait_for(Duration::seconds(30), || self.call(|client| client.status()).is_ok());
     }

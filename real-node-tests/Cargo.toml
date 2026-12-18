@@ -29,6 +29,9 @@ reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+
 # The tests run a separately built `neard`; build it with the same features. They also pass to
 # the crates whose config and genesis types the tests edit, so those match the `neard` build.
 [features]

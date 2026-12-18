@@ -6625,6 +6625,7 @@ dependencies = [
  "assert_matches",
  "borsh",
  "futures",
+ "libc",
  "near-async",
  "near-chain-configs",
  "near-crypto",
