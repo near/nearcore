@@ -158,6 +158,7 @@ fn do_fork(
 // Build Chain 1 from the full data, then GC it.
 // Build Chain 2 from the data removing everything that should be removed after GC.
 // Make sure that Chain 1 == Chain 2.
+// Each block gets 1..=max_changes random trie changes on each shard.
 fn gc_fork_common(simple_chains: Vec<SimpleChain>, max_changes: usize) {
     // Running the test
     println!(
@@ -443,8 +444,8 @@ fn test_gc_overlap() {
 
 #[test]
 fn test_gc_boundaries() {
-    // GC keeps the canonical chain from height 60. The forks end at heights 56 to 66, so some
-    // are removed and some are kept.
+    // A fork is removed when its last block is at height 60 or lower. The forks here end at
+    // heights 56 to 66.
     for i in 55..=61 {
         for len in 1..=5 {
             let chains = vec![
