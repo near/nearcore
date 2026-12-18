@@ -29,24 +29,17 @@ pub struct Node {
 
 impl Cluster {
     /// Creates the homes of `num_validators` validators and `num_non_validators` other nodes with
-    /// `neard localnet`, applies `genesis_changes` to every genesis and `config_changes(index)` to
-    /// each node's config, and starts the nodes. Node `i` has account `test{i}`, whose key is the
-    /// node's validator key. Setting `epoch_length` also sets `transaction_validity_period` to two
-    /// epochs, unless `genesis_changes` sets it.
+    /// `neard localnet`, edits every genesis with `change_genesis` and merges
+    /// `config_changes(index)` into each node's config, and starts the nodes. Node `i` has account
+    /// `test{i}`, whose key is the node's validator key. A transaction validity period longer than
+    /// two epochs is cut to two epochs, the most `neard` accepts.
     pub fn start(
         num_validators: usize,
         num_non_validators: usize,
         num_shards: usize,
-        mut genesis_changes: Value,
+        change_genesis: impl Fn(&mut Value),
         config_changes: impl Fn(usize) -> Value,
     ) -> Self {
-        // `neard` refuses a transaction validity period longer than two epochs, and the localnet
-        // default is longer than two short test epochs.
-        if let Some(epoch_length) = genesis_changes.get("epoch_length").and_then(Value::as_u64) {
-            if genesis_changes.get("transaction_validity_period").is_none() {
-                genesis_changes["transaction_validity_period"] = json!(2 * epoch_length);
-            }
-        }
         let dir = tempfile::Builder::new().prefix("real-node-tests").tempdir().unwrap();
         let status = Command::new(neard_binary())
             .arg("--home")
@@ -70,7 +63,13 @@ impl Cluster {
         let mut nodes = vec![];
         for (index, (network_port, rpc_port)) in ports.into_iter().enumerate() {
             let home = dir.path().join(format!("test{index}"));
-            update_json(&home.join("genesis.json"), &genesis_changes);
+            let mut genesis = read_json(&home.join("genesis.json"));
+            change_genesis(&mut genesis);
+            let max_validity_period = 2 * genesis["epoch_length"].as_u64().unwrap();
+            if genesis["transaction_validity_period"].as_u64().unwrap() > max_validity_period {
+                genesis["transaction_validity_period"] = json!(max_validity_period);
+            }
+            write_json(&home.join("genesis.json"), &genesis);
             let node_key = read_json(&home.join("node_key.json"));
             let public_addr =
                 format!("{}@127.0.0.1:{network_port}", node_key["public_key"].as_str().unwrap());
@@ -127,6 +126,8 @@ impl Node {
         }
         command
             .env("RUST_BACKTRACE", "1")
+            // Lets a test start nodes with `adversarial_mode`, as the pytest cluster does.
+            .env("ADVERSARY_CONSENT", "1")
             .env("RUST_LOG", std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()))
             .stdin(Stdio::null())
             .stdout(output("stdout"))
@@ -287,11 +288,15 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
 }
 
+fn write_json(path: &Path, value: &Value) {
+    fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+}
+
 /// Merges `changes` into the JSON file at `path`: objects merge key by key, other values replace.
 fn update_json(path: &Path, changes: &Value) {
     let mut value = read_json(path);
     merge(&mut value, changes);
-    fs::write(path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    write_json(path, &value);
 }
 
 fn merge(value: &mut Value, changes: &Value) {

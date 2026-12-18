@@ -13,7 +13,10 @@ fn ultra_slow_test_concurrent_function_calls() {
         4,
         1,
         4,
-        json!({ "epoch_length": 10, "block_producer_kickout_threshold": 80 }),
+        |genesis| {
+            genesis["epoch_length"] = json!(10);
+            genesis["block_producer_kickout_threshold"] = json!(80);
+        },
         |index| {
             if index == 4 { json!({ "tracked_shards_config": "AllShards" }) } else { json!({}) }
         },

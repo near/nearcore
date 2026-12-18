@@ -14,16 +14,22 @@ fn ultra_slow_test_catchup_flat_storage_deletions() {
     // not in epochs 2 and 3, and again from epoch 4. So the observer has flat storage for the
     // shard from before, and catches up on it during epoch 3.
     let epoch_length = 10;
-    let mut cluster = Cluster::start(1, 1, 1, json!({ "epoch_length": epoch_length }), |index| {
-        if index == 0 {
-            json!({ "tracked_shards_config": "AllShards" })
-        } else {
-            json!({
-                "tracked_shards_config": { "Schedule": [[0], [0], [], []] },
-                "consensus": { "state_sync_p2p_timeout": { "secs": 0, "nanos": 500_000_000 } },
-            })
-        }
-    });
+    let mut cluster = Cluster::start(
+        1,
+        1,
+        1,
+        |genesis| genesis["epoch_length"] = json!(epoch_length),
+        |index| {
+            if index == 0 {
+                json!({ "tracked_shards_config": "AllShards" })
+            } else {
+                json!({
+                    "tracked_shards_config": { "Schedule": [[0], [0], [], []] },
+                    "consensus": { "state_sync_p2p_timeout": { "secs": 0, "nanos": 500_000_000 } },
+                })
+            }
+        },
+    );
     let validator_account = cluster.nodes[0].account_id();
     let observer_account = cluster.nodes[1].account_id();
 

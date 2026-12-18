@@ -5,10 +5,6 @@ pytest --timeout=10m sanity/state_sync_routed.py manytx 115 --features nightly
 # TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #pytest --timeout=10m sanity/state_sync_routed.py manytx 115 --features nightly,protocol_feature_spice
 
-pytest sanity/garbage_collection_intense.py
-pytest sanity/garbage_collection_intense.py --features nightly
-# TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/garbage_collection_intense.py --features nightly,protocol_feature_spice
 pytest sanity/large_messages.py
 pytest sanity/large_messages.py --features nightly
 # TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.

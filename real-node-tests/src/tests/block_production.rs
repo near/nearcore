@@ -12,11 +12,11 @@ fn ultra_slow_test_block_production() {
         4,
         0,
         4,
-        json!({
-            "epoch_length": epoch_length,
-            "block_producer_kickout_threshold": 60,
-            "chunk_producer_kickout_threshold": 60,
-        }),
+        |genesis| {
+            genesis["epoch_length"] = json!(epoch_length);
+            genesis["block_producer_kickout_threshold"] = json!(60);
+            genesis["chunk_producer_kickout_threshold"] = json!(60);
+        },
         |_| json!({ "tracked_shards_config": "AllShards" }),
     );
 
