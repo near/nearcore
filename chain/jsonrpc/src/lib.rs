@@ -3376,14 +3376,19 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request};
     use axum::routing::post;
+    use futures::executor::block_on;
+    use std::future::poll_fn;
     use tower_service::Service;
 
     /// Sends a CORS preflight request from `origin` and returns the allowed origin from the response.
     fn preflight_allowed_origin(cors_allowed_origins: &[&str], origin: &str) -> Option<String> {
         let cors_allowed_origins: Vec<String> =
             cors_allowed_origins.iter().map(|origin| origin.to_string()).collect();
-        let mut app =
-            Router::new().route("/", post(|| async {})).layer(get_cors(&cors_allowed_origins));
+        // `Router` is a `Service` for every body type, so pick one to make the calls unambiguous.
+        let mut service = Router::new()
+            .route("/", post(|| async {}))
+            .layer(get_cors(&cors_allowed_origins))
+            .into_service::<Body>();
         let request = Request::builder()
             .method(Method::OPTIONS)
             .uri("/")
@@ -3391,9 +3396,9 @@ mod tests {
             .header("access-control-request-method", "POST")
             .body(Body::empty())
             .unwrap();
-        let response = futures::executor::block_on(async {
-            std::future::poll_fn(|cx| app.poll_ready(cx)).await.unwrap();
-            app.call(request).await.unwrap()
+        let response = block_on(async {
+            poll_fn(|cx| service.poll_ready(cx)).await.unwrap();
+            service.call(request).await.unwrap()
         });
         let allowed_origin = response.headers().get("access-control-allow-origin")?;
         Some(allowed_origin.to_str().unwrap().to_string())
