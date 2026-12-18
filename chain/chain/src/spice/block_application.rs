@@ -3,6 +3,8 @@ use crate::metrics::BLOCK_HEIGHT_SPICE_EXECUTION_HEAD;
 use crate::types::{RuntimeAdapter, Tip};
 use near_chain_primitives::Error;
 use near_epoch_manager::EpochManagerAdapter;
+use near_epoch_manager::shard_assignment::shard_id_to_uid;
+use near_epoch_manager::shard_tracker::ShardTracker;
 use near_primitives::block::BlockHeader;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardUId;
@@ -29,12 +31,21 @@ use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 /// head waits only on the shards tracked this epoch, so any other shard, like one caught up for
 /// the next epoch, can lag behind it. Such a shard follows each final block it applies instead,
 /// see `apply_shard_postprocessing`.
+///
+/// When the final execution head enters a new epoch, it also drops the memtries this node no
+/// longer needs, which block processing does at the epoch's first block without spice.
 pub fn apply_block_postprocessing(
     runtime_adapter: &dyn RuntimeAdapter,
     epoch_manager: &dyn EpochManagerAdapter,
+    shard_tracker: &ShardTracker,
     chain_store: &ChainStoreAdapter,
     block: &Block,
 ) -> Result<(), Error> {
+    let prev_final = match chain_store.spice_final_execution_head() {
+        Ok(head) => Some(head),
+        Err(Error::DBNotFoundErr(_)) => None,
+        Err(err) => return Err(err),
+    };
     let mut store_update = chain_store.store().store_update();
     let new_final = store_update.chain_store_update().update_spice_final_execution_head(block)?;
     store_update
@@ -54,6 +65,37 @@ pub fn apply_block_postprocessing(
         .collect();
     update_flat_storage_head(runtime_adapter, &shard_uids_applied_up_to_new_final, &new_final);
     gc_memtrie_roots(runtime_adapter, chain_store, &shard_uids_applied_up_to_new_final, &new_final);
+    if prev_final.is_none_or(|prev_final| prev_final.epoch_id != new_final.epoch_id) {
+        retain_memtries(runtime_adapter, epoch_manager, shard_tracker, chain_store, &new_final)?;
+    }
+    Ok(())
+}
+
+/// Keeps the memtries of the shards this node cares about in the epoch of the final execution head
+/// or of the chain head, or in the epoch after either. Every block of the previous epoch is
+/// final and applied by now, so the shards only that epoch needed can go.
+fn retain_memtries(
+    runtime_adapter: &dyn RuntimeAdapter,
+    epoch_manager: &dyn EpochManagerAdapter,
+    shard_tracker: &ShardTracker,
+    chain_store: &ChainStoreAdapter,
+    final_execution_head: &Tip,
+) -> Result<(), Error> {
+    let chain_head = chain_store.head()?;
+    let mut shard_uids = vec![];
+    for tip in [final_execution_head, chain_head.as_ref()] {
+        for shard_id in epoch_manager.shard_ids(&tip.epoch_id)? {
+            if shard_tracker.cares_about_shard(&tip.prev_block_hash, shard_id)
+                || shard_tracker.will_care_about_shard(&tip.prev_block_hash, shard_id)
+            {
+                let shard_uid = shard_id_to_uid(epoch_manager, shard_id, &tip.epoch_id)?;
+                if !shard_uids.contains(&shard_uid) {
+                    shard_uids.push(shard_uid);
+                }
+            }
+        }
+    }
+    runtime_adapter.get_tries().retain_memtries(&shard_uids);
     Ok(())
 }
 
