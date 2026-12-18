@@ -1,4 +1,4 @@
-use crate::cluster::Cluster;
+use crate::cluster::ClusterBuilder;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -8,17 +8,16 @@ fn ultra_slow_test_block_production() {
     // Setup: four validators that track all four shards.
     let epoch_length = 20;
     let target_height = epoch_length * 5;
-    let cluster = Cluster::start(
-        4,
-        0,
-        4,
-        |genesis| {
-            genesis["epoch_length"] = json!(epoch_length);
+    let cluster = ClusterBuilder::new()
+        .validators(4)
+        .shards(4)
+        .epoch_length(epoch_length)
+        .genesis(|genesis| {
             genesis["block_producer_kickout_threshold"] = json!(60);
             genesis["chunk_producer_kickout_threshold"] = json!(60);
-        },
-        |_| json!({ "tracked_shards_config": "AllShards" }),
-    );
+        })
+        .config(json!({ "tracked_shards_config": "AllShards" }))
+        .start();
 
     // Apply and check: poll every node's head until one reaches the target height. All nodes
     // agree on the block at each height, and no node falls more than two heights behind the

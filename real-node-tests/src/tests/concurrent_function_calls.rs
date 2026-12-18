@@ -1,4 +1,4 @@
-use crate::cluster::{Cluster, test_contract};
+use crate::cluster::{ClusterBuilder, test_contract};
 use near_primitives::action::{Action, FunctionCallAction};
 use near_primitives::serialize::to_base64;
 use near_primitives::transaction::SignedTransaction;
@@ -9,18 +9,14 @@ use serde_json::json;
 fn ultra_slow_test_concurrent_function_calls() {
     // Setup: four validators and an observer that tracks all four shards. The test contract is
     // deployed on `test0`, and holds key `i` with value `i` for `i` in 0..10.
-    let cluster = Cluster::start(
-        4,
-        1,
-        4,
-        |genesis| {
-            genesis["epoch_length"] = json!(10);
-            genesis["block_producer_kickout_threshold"] = json!(80);
-        },
-        |index| {
-            if index == 4 { json!({ "tracked_shards_config": "AllShards" }) } else { json!({}) }
-        },
-    );
+    let cluster = ClusterBuilder::new()
+        .validators(4)
+        .non_validators(1)
+        .shards(4)
+        .epoch_length(10)
+        .genesis(|genesis| genesis["block_producer_kickout_threshold"] = json!(80))
+        .node_config(4, json!({ "tracked_shards_config": "AllShards" }))
+        .start();
     let observer = &cluster.nodes[4];
     let signer = cluster.nodes[0].signer();
     let contract = cluster.nodes[0].account_id();

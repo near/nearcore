@@ -27,26 +27,76 @@ pub struct Node {
     process: Option<Child>,
 }
 
-impl Cluster {
-    /// Creates the homes of `num_validators` validators and `num_non_validators` other nodes with
-    /// `neard localnet`, edits every genesis with `change_genesis` and merges
-    /// `config_changes(index)` into each node's config, and starts the nodes. Node `i` has account
-    /// `test{i}`, whose key is the node's validator key. A transaction validity period longer than
-    /// two epochs is cut to two epochs, the most `neard` accepts.
-    pub fn start(
-        num_validators: usize,
-        num_non_validators: usize,
-        num_shards: usize,
-        change_genesis: impl Fn(&mut Value),
-        config_changes: impl Fn(usize) -> Value,
-    ) -> Self {
+/// Sets up a [`Cluster`]. Node `i` has account `test{i}`, whose key is the node's validator key.
+/// The validators come first, then the other nodes.
+pub struct ClusterBuilder {
+    num_validators: usize,
+    num_non_validators: usize,
+    num_shards: usize,
+    genesis_changes: Vec<Box<dyn Fn(&mut Value)>>,
+    config: Value,
+    node_configs: Vec<(usize, Value)>,
+}
+
+impl ClusterBuilder {
+    pub fn new() -> Self {
+        Self {
+            num_validators: 1,
+            num_non_validators: 0,
+            num_shards: 1,
+            genesis_changes: vec![],
+            config: json!({}),
+            node_configs: vec![],
+        }
+    }
+
+    pub fn validators(mut self, num_validators: usize) -> Self {
+        self.num_validators = num_validators;
+        self
+    }
+
+    pub fn non_validators(mut self, num_non_validators: usize) -> Self {
+        self.num_non_validators = num_non_validators;
+        self
+    }
+
+    pub fn shards(mut self, num_shards: usize) -> Self {
+        self.num_shards = num_shards;
+        self
+    }
+
+    pub fn epoch_length(self, epoch_length: u64) -> Self {
+        self.genesis(move |genesis| genesis["epoch_length"] = json!(epoch_length))
+    }
+
+    /// Edits every node's genesis. A transaction validity period longer than two epochs is cut
+    /// to two epochs afterwards, the most `neard` accepts.
+    pub fn genesis(mut self, change: impl Fn(&mut Value) + 'static) -> Self {
+        self.genesis_changes.push(Box::new(change));
+        self
+    }
+
+    /// Merges `config` into every node's config: objects merge key by key, other values replace.
+    pub fn config(mut self, config: Value) -> Self {
+        merge(&mut self.config, &config);
+        self
+    }
+
+    /// Merges `config` into the config of node `index`, after [`Self::config`].
+    pub fn node_config(mut self, index: usize, config: Value) -> Self {
+        self.node_configs.push((index, config));
+        self
+    }
+
+    /// Creates the node homes with `neard localnet`, applies the changes and starts the nodes.
+    pub fn start(self) -> Cluster {
         let dir = tempfile::Builder::new().prefix("real-node-tests").tempdir().unwrap();
         let status = Command::new(neard_binary())
             .arg("--home")
             .arg(dir.path())
-            .args(["localnet", "--validators", &num_validators.to_string()])
-            .args(["--non-validators", &num_non_validators.to_string()])
-            .args(["--shards", &num_shards.to_string()])
+            .args(["localnet", "--validators", &self.num_validators.to_string()])
+            .args(["--non-validators", &self.num_non_validators.to_string()])
+            .args(["--shards", &self.num_shards.to_string()])
             .args(["--tracked-shards", "none", "--prefix", "test"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -54,7 +104,7 @@ impl Cluster {
             .unwrap();
         assert!(status.success(), "neard localnet failed");
 
-        let num_nodes = num_validators + num_non_validators;
+        let num_nodes = self.num_validators + self.num_non_validators;
         let ports: Vec<(u16, u16)> = (0..num_nodes).map(|_| (free_port(), free_port())).collect();
         let boot_node = {
             let node_key = read_json(&dir.path().join("test0/node_key.json"));
@@ -64,7 +114,9 @@ impl Cluster {
         for (index, (network_port, rpc_port)) in ports.into_iter().enumerate() {
             let home = dir.path().join(format!("test{index}"));
             let mut genesis = read_json(&home.join("genesis.json"));
-            change_genesis(&mut genesis);
+            for change in &self.genesis_changes {
+                change(&mut genesis);
+            }
             let max_validity_period = 2 * genesis["epoch_length"].as_u64().unwrap();
             if genesis["transaction_validity_period"].as_u64().unwrap() > max_validity_period {
                 genesis["transaction_validity_period"] = json!(max_validity_period);
@@ -73,8 +125,9 @@ impl Cluster {
             let node_key = read_json(&home.join("node_key.json"));
             let public_addr =
                 format!("{}@127.0.0.1:{network_port}", node_key["public_key"].as_str().unwrap());
-            update_json(
-                &home.join("config.json"),
+            let mut config = read_json(&home.join("config.json"));
+            merge(
+                &mut config,
                 &json!({
                     "network": {
                         "addr": format!("127.0.0.1:{network_port}"),
@@ -85,13 +138,17 @@ impl Cluster {
                     "consensus": { "min_num_peers": usize::from(num_nodes > 1) },
                 }),
             );
-            update_json(&home.join("config.json"), &config_changes(index));
+            merge(&mut config, &self.config);
+            for (_, node_config) in self.node_configs.iter().filter(|(i, _)| *i == index) {
+                merge(&mut config, node_config);
+            }
+            write_json(&home.join("config.json"), &config);
             let boot_nodes = (index > 0).then(|| boot_node.clone());
             let rpc_client = reqwest::blocking::Client::new();
             nodes.push(Node { home, rpc_port, rpc_client, boot_nodes, process: None });
         }
         // Built before the nodes start, so a failed start still kills them and keeps the logs.
-        let mut cluster = Self { nodes, dir: Some(dir) };
+        let mut cluster = Cluster { nodes, dir: Some(dir) };
         for node in &mut cluster.nodes {
             node.start();
         }
@@ -290,13 +347,6 @@ fn read_json(path: &Path) -> Value {
 
 fn write_json(path: &Path, value: &Value) {
     fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
-}
-
-/// Merges `changes` into the JSON file at `path`: objects merge key by key, other values replace.
-fn update_json(path: &Path, changes: &Value) {
-    let mut value = read_json(path);
-    merge(&mut value, changes);
-    write_json(path, &value);
 }
 
 fn merge(value: &mut Value, changes: &Value) {

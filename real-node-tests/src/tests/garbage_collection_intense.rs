@@ -1,4 +1,4 @@
-use crate::cluster::{Cluster, Node, test_contract};
+use crate::cluster::{ClusterBuilder, Node, test_contract};
 use near_crypto::Signer;
 use near_primitives::action::{Action, FunctionCallAction};
 use near_primitives::transaction::SignedTransaction;
@@ -11,29 +11,10 @@ fn ultra_slow_test_garbage_collection_intense() {
     // Setup: two validators with fast blocks and fast GC, one shard, and the test contract on
     // `test0`. `test0` has most of the stake.
     let epoch_length = 5;
-    let config = json!({
-        "consensus": {
-            "min_block_production_delay": { "secs": 0, "nanos": 150_000_000 },
-            "max_block_production_delay": { "secs": 0, "nanos": 600_000_000 },
-            "max_block_wait_delay": { "secs": 0, "nanos": 600_000_000 },
-        },
-        "gc_step_period": { "secs": 0, "nanos": 100_000_000 },
-        "rpc": {
-            "polling_config": {
-                "polling_interval": { "secs": 0, "nanos": 10_000_000 },
-                "polling_timeout": { "secs": 10, "nanos": 0 },
-            },
-        },
-        "save_tx_outcomes": true,
-        // Enables the `adv_check_store` RPC.
-        "adversarial_mode": "Rpc",
-    });
-    let cluster = Cluster::start(
-        2,
-        0,
-        1,
-        |genesis| {
-            genesis["epoch_length"] = json!(epoch_length);
+    let cluster = ClusterBuilder::new()
+        .validators(2)
+        .epoch_length(epoch_length)
+        .genesis(|genesis| {
             genesis["num_block_producer_seats"] = json!(5);
             genesis["chunk_producer_kickout_threshold"] = json!(80);
             genesis["shard_layout"] = json!({ "V0": { "num_shards": 1, "version": 1 } });
@@ -41,9 +22,25 @@ fn ultra_slow_test_garbage_collection_intense() {
             genesis["records"][0]["Account"]["account"]["locked"] =
                 json!("110000000000000000000000000000000");
             genesis["total_supply"] = json!("3060000000000000000000000000000000");
-        },
-        |_| config.clone(),
-    );
+        })
+        .config(json!({
+            "consensus": {
+                "min_block_production_delay": { "secs": 0, "nanos": 150_000_000 },
+                "max_block_production_delay": { "secs": 0, "nanos": 600_000_000 },
+                "max_block_wait_delay": { "secs": 0, "nanos": 600_000_000 },
+            },
+            "gc_step_period": { "secs": 0, "nanos": 100_000_000 },
+            "rpc": {
+                "polling_config": {
+                    "polling_interval": { "secs": 0, "nanos": 10_000_000 },
+                    "polling_timeout": { "secs": 10, "nanos": 0 },
+                },
+            },
+            "save_tx_outcomes": true,
+            // Enables the `adv_check_store` RPC.
+            "adversarial_mode": "Rpc",
+        }))
+        .start();
     let [validator, sender] = &cluster.nodes[..] else { unreachable!() };
     let signer = validator.signer();
     let deploy = SignedTransaction::deploy_contract(
