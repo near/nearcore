@@ -1,10 +1,10 @@
 use crate::cluster::{ClusterBuilder, test_contract};
+use assert_matches::assert_matches;
 use near_chain_configs::TrackedShardsConfig;
 use near_primitives::action::{Action, FunctionCallAction};
-use near_primitives::serialize::to_base64;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, Gas};
-use serde_json::json;
+use near_primitives::views::FinalExecutionStatus;
 
 #[test]
 fn ultra_slow_test_concurrent_function_calls() {
@@ -51,7 +51,7 @@ fn ultra_slow_test_concurrent_function_calls() {
         // not track the contract's shard, so the observer waits instead.
         cluster.nodes[1].send_tx_async(&write);
         let outcome = observer.wait_tx_final(&write);
-        assert!(outcome["status"].get("SuccessValue").is_some(), "{outcome}");
+        assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_), "{outcome:?}");
     }
 
     // Apply and check: six threads at once each read 100 values from the observer, and every
@@ -61,18 +61,8 @@ fn ultra_slow_test_concurrent_function_calls() {
             scope.spawn(|| {
                 for i in 0..100u64 {
                     let key = i % 10;
-                    let result = observer.rpc(
-                        "query",
-                        json!({
-                            "request_type": "call_function",
-                            "finality": "optimistic",
-                            "account_id": contract,
-                            "method_name": "read_value",
-                            "args_base64": to_base64(&key.to_le_bytes()),
-                        }),
-                    );
-                    let bytes: Vec<u8> = serde_json::from_value(result["result"].clone()).unwrap();
-                    assert_eq!(u64::from_le_bytes(bytes.try_into().unwrap()), key);
+                    let value = observer.call_function(&contract, "read_value", &key.to_le_bytes());
+                    assert_eq!(u64::from_le_bytes(value.try_into().unwrap()), key);
                 }
             });
         }

@@ -1,12 +1,13 @@
 use crate::cluster::{ClusterBuilder, Node, sleep, test_contract};
+use assert_matches::assert_matches;
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
 use near_crypto::{InMemorySigner, KeyType, Signer};
 use near_primitives::action::{Action, FunctionCallAction, TransferAction};
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{Balance, Gas, Nonce};
-use serde_json::json;
+use near_primitives::types::{Balance, BlockId, BlockReference, Gas, Nonce};
+use near_primitives::views::FinalExecutionStatus;
 use std::collections::HashMap;
 
 #[ignore_spice(
@@ -76,7 +77,7 @@ fn ultra_slow_test_replay_chain_from_archive() {
             rpc.head_hash(),
         );
         let outcome = rpc.send_tx_and_wait(&create);
-        assert!(outcome["status"].get("SuccessValue").is_some(), "{outcome}");
+        assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_), "{outcome:?}");
         accounts.push(account);
     }
     for account in &accounts {
@@ -88,7 +89,7 @@ fn ultra_slow_test_replay_chain_from_archive() {
             rpc.head_hash(),
         );
         let outcome = rpc.send_tx_and_wait(&deploy);
-        assert!(outcome["status"].get("SuccessValue").is_some(), "{outcome}");
+        assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_), "{outcome:?}");
     }
 
     // Apply: until GC has run for a while, keep sending transfers between the accounts, which
@@ -147,13 +148,13 @@ fn ultra_slow_test_replay_chain_from_archive() {
 
     // Check: the archival node still has an early block, and GC removed it from the other
     // nodes.
-    let early_block = json!({ "block_id": gc_blocks_limit - 1 });
+    let early_height = gc_blocks_limit - 1;
     for (index, node) in cluster.nodes.iter().enumerate() {
-        let block = node.try_rpc("block", early_block.clone());
+        let block = node.try_block(BlockReference::BlockId(BlockId::Height(early_height)));
         if index == 3 {
-            assert!(block.is_ok(), "the archival node lost block {early_block}: {block:?}");
+            assert!(block.is_ok(), "the archival node lost block {early_height}: {block:?}");
         } else {
-            assert!(block.is_err(), "node {index} still has block {early_block}");
+            assert!(block.is_err(), "node {index} still has block {early_height}");
         }
     }
 

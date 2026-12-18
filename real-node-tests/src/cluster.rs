@@ -1,19 +1,30 @@
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use near_async::time::{Duration, Instant};
 use near_chain_configs::{Genesis, GenesisValidationMode};
-use near_crypto::{InMemorySigner, Signer};
+use near_crypto::{InMemorySigner, PublicKeyOrHandle, Signer};
+use near_jsonrpc_client_internal::{JsonRpcClient, RpcTransport};
+use near_jsonrpc_primitives::errors::{RpcError, RpcErrorKind};
+use near_jsonrpc_primitives::message::Message;
+use near_jsonrpc_primitives::types::query::{QueryResponseKind, RpcQueryRequest};
+use near_jsonrpc_primitives::types::transactions::{RpcTransactionStatusRequest, TransactionInfo};
 use near_network::tcp::ListenerAddr;
 use near_primitives::hash::CryptoHash;
-use near_primitives::serialize::to_base64;
 use near_primitives::state_record::StateRecord;
 use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{AccountId, Balance, BlockHeight, Nonce};
+use near_primitives::types::{AccountId, Balance, BlockHeight, BlockReference, Nonce};
+use near_primitives::views::{
+    AccountView, BlockView, FinalExecutionOutcomeView, QueryRequest, StatusResponse,
+    TxExecutionStatus,
+};
 use near_store::config::SplitStorageConfig;
 use nearcore::config::Config;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 
 /// A local cluster of `neard` processes. The nodes are killed when it is dropped, and their home
 /// directories are kept if the test failed.
@@ -28,9 +39,10 @@ pub struct Node {
     /// boot node takes.
     pub public_addr: String,
     rpc_port: u16,
-    /// One client per node, so its connections are reused. A new connection per call runs out
-    /// of local ports when a test polls in a loop.
-    rpc_client: reqwest::blocking::Client,
+    /// One HTTP client per node, so its connections are reused. A new connection per call runs
+    /// out of local ports when a test polls in a loop.
+    http_client: reqwest::blocking::Client,
+    client: JsonRpcClient,
     boot_nodes: Option<String>,
     process: Option<Child>,
 }
@@ -164,8 +176,21 @@ impl ClusterBuilder {
             config.write_to_file(&home.join("config.json")).unwrap();
 
             let boot_nodes = (index > 0).then(|| boot_node.clone());
-            let rpc_client = reqwest::blocking::Client::new();
-            nodes.push(Node { home, public_addr, rpc_port, rpc_client, boot_nodes, process: None });
+            let http_client = reqwest::blocking::Client::new();
+            let transport = BlockingTransport {
+                http_client: http_client.clone(),
+                url: format!("http://127.0.0.1:{rpc_port}"),
+            };
+            let client = JsonRpcClient::new_with_transport(Arc::new(transport));
+            nodes.push(Node {
+                home,
+                public_addr,
+                rpc_port,
+                http_client,
+                client,
+                boot_nodes,
+                process: None,
+            });
         }
         Cluster { nodes, dir: Some(dir) }
     }
@@ -215,7 +240,7 @@ impl Node {
             .stdout(output("stdout"))
             .stderr(output("stderr"));
         self.process = Some(command.spawn().unwrap());
-        wait_for(Duration::seconds(30), || self.try_rpc("status", json!([])).is_ok());
+        wait_for(Duration::seconds(30), || self.call(|client| client.status()).is_ok());
     }
 
     pub fn kill(&mut self) {
@@ -240,7 +265,7 @@ impl Node {
 
     /// The node's Prometheus metrics, in the text format.
     pub fn metrics(&self) -> String {
-        self.rpc_client
+        self.http_client
             .get(format!("http://127.0.0.1:{}/metrics", self.rpc_port))
             .send()
             .and_then(|response| response.text())
@@ -281,57 +306,119 @@ impl Node {
         self.signer().get_account_id()
     }
 
+    /// Calls the node with its typed JSON-RPC client, for example
+    /// `node.call(|client| client.validators(None))`.
+    pub fn call<T>(
+        &self,
+        request: impl FnOnce(&JsonRpcClient) -> BoxFuture<'static, Result<T, RpcError>>,
+    ) -> Result<T, RpcError> {
+        // The transport is blocking, so the future is ready when `request` returns.
+        futures::executor::block_on(request(&self.client))
+    }
+
+    pub fn block(&self, reference: BlockReference) -> BlockView {
+        self.try_block(reference).unwrap()
+    }
+
+    pub fn try_block(&self, reference: BlockReference) -> Result<BlockView, RpcError> {
+        self.call(|client| client.block(reference))
+    }
+
+    /// The node's head block.
+    pub fn head(&self) -> BlockView {
+        self.block(BlockReference::latest())
+    }
+
     pub fn head_height(&self) -> BlockHeight {
-        self.rpc("block", json!({ "finality": "optimistic" }))["header"]["height"].as_u64().unwrap()
+        self.head().header.height
     }
 
     pub fn head_hash(&self) -> CryptoHash {
-        let header = &self.rpc("block", json!({ "finality": "optimistic" }))["header"];
-        header["hash"].as_str().unwrap().parse().unwrap()
+        self.head().header.hash
+    }
+
+    pub fn status(&self) -> StatusResponse {
+        self.call(|client| client.status()).unwrap()
+    }
+
+    /// Runs `request` on the state at the head.
+    pub fn query(&self, request: QueryRequest) -> Result<QueryResponseKind, RpcError> {
+        self.query_at(BlockReference::latest(), request)
+    }
+
+    pub fn query_at(
+        &self,
+        block_reference: BlockReference,
+        request: QueryRequest,
+    ) -> Result<QueryResponseKind, RpcError> {
+        let request = RpcQueryRequest { block_reference, request };
+        self.call(|client| client.query(request)).map(|response| response.kind)
+    }
+
+    pub fn view_account(&self, account_id: &AccountId) -> Result<AccountView, RpcError> {
+        self.view_account_at(BlockReference::latest(), account_id)
+    }
+
+    pub fn view_account_at(
+        &self,
+        block_reference: BlockReference,
+        account_id: &AccountId,
+    ) -> Result<AccountView, RpcError> {
+        let request = QueryRequest::ViewAccount { account_id: account_id.clone() };
+        match self.query_at(block_reference, request)? {
+            QueryResponseKind::ViewAccount(account) => Ok(account),
+            kind => panic!("unexpected view_account response {kind:?}"),
+        }
+    }
+
+    /// Calls view method `method_name` of `account_id` and returns its result.
+    pub fn call_function(&self, account_id: &AccountId, method_name: &str, args: &[u8]) -> Vec<u8> {
+        let request = QueryRequest::CallFunction {
+            account_id: account_id.clone(),
+            method_name: method_name.to_string(),
+            args: args.to_vec().into(),
+            state_init: None,
+        };
+        match self.query(request).unwrap() {
+            QueryResponseKind::CallResult(result) => result.result,
+            kind => panic!("unexpected call_function response {kind:?}"),
+        }
     }
 
     /// The next nonce of `signer`'s access key.
     pub fn next_nonce(&self, signer: &Signer) -> Nonce {
-        let access_key = self.rpc(
-            "query",
-            json!({
-                "request_type": "view_access_key",
-                "finality": "optimistic",
-                "account_id": signer.get_account_id(),
-                "public_key": signer.public_key(),
-            }),
-        );
-        access_key["nonce"].as_u64().unwrap() + 1
+        let request = QueryRequest::ViewAccessKey {
+            account_id: signer.get_account_id(),
+            public_key: PublicKeyOrHandle::PublicKey(signer.public_key()),
+        };
+        match self.query(request).unwrap() {
+            QueryResponseKind::AccessKey(access_key) => access_key.nonce + 1,
+            kind => panic!("unexpected view_access_key response {kind:?}"),
+        }
     }
 
-    /// Sends `tx` and waits until it and all its receipts are final. Returns the RPC result.
-    pub fn send_tx_and_wait(&self, tx: &SignedTransaction) -> Value {
-        self.send_tx_until(tx, "FINAL")
+    /// Sends `tx` and waits until it and all its receipts are final.
+    pub fn send_tx_and_wait(&self, tx: &SignedTransaction) -> FinalExecutionOutcomeView {
+        let response = self.call(|client| client.send_tx(tx.clone(), TxExecutionStatus::Final));
+        response.unwrap().final_execution_outcome.unwrap().into_outcome()
     }
 
     /// Sends `tx` without waiting for it to be included.
     pub fn send_tx_async(&self, tx: &SignedTransaction) {
-        self.send_tx_until(tx, "NONE");
+        self.call(|client| client.send_tx(tx.clone(), TxExecutionStatus::None)).unwrap();
     }
 
-    /// Waits until `tx`, sent earlier, and all its receipts are final. Returns the RPC result.
-    pub fn wait_tx_final(&self, tx: &SignedTransaction) -> Value {
-        self.rpc(
-            "tx",
-            json!({
-                "tx_hash": tx.get_hash(),
-                "sender_account_id": tx.transaction.signer_id(),
-                "wait_until": "FINAL",
-            }),
-        )
-    }
-
-    fn send_tx_until(&self, tx: &SignedTransaction, wait_until: &str) -> Value {
-        let signed_tx_base64 = to_base64(&borsh::to_vec(tx).unwrap());
-        self.rpc(
-            "send_tx",
-            json!({ "signed_tx_base64": signed_tx_base64, "wait_until": wait_until }),
-        )
+    /// Waits until `tx`, sent earlier, and all its receipts are final.
+    pub fn wait_tx_final(&self, tx: &SignedTransaction) -> FinalExecutionOutcomeView {
+        let request = RpcTransactionStatusRequest {
+            transaction_info: TransactionInfo::TransactionId {
+                tx_hash: tx.get_hash(),
+                sender_account_id: tx.transaction.signer_id().clone(),
+            },
+            wait_until: TxExecutionStatus::Final,
+        };
+        let response = self.call(|client| client.tx(request)).unwrap();
+        response.final_execution_outcome.unwrap().into_outcome()
     }
 
     /// Runs until the node's head is at `height` or above.
@@ -339,34 +426,59 @@ impl Node {
         wait_for(timeout, || self.head_height() >= height);
     }
 
-    /// Calls JSON-RPC `method` and returns its result. Panics on an error response.
+    /// Calls JSON-RPC `method`, for a method the typed client does not have. Panics on an error.
     pub fn rpc(&self, method: &str, params: Value) -> Value {
-        match self.try_rpc(method, params.clone()) {
-            Ok(result) => result,
-            Err(error) => panic!("{method} {params} failed: {error}"),
+        let request = Message::request(method.to_string(), params.clone());
+        let response =
+            futures::executor::block_on(self.client.transport.send_jsonrpc_request(request, false));
+        match response {
+            Ok(Message::Response(response)) => match response.result {
+                Ok(result) => result,
+                Err(error) => panic!("{method} {params} failed: {error:?}"),
+            },
+            other => panic!("{method} {params} failed: {other:?}"),
         }
     }
+}
 
-    /// Calls JSON-RPC `method` and returns its result, or the error response or transport error.
-    pub fn try_rpc(&self, method: &str, params: Value) -> Result<Value, Value> {
-        let request =
-            json!({ "jsonrpc": "2.0", "id": "dontcare", "method": method, "params": params });
-        let response = self
-            .rpc_client
-            .post(format!("http://127.0.0.1:{}", self.rpc_port))
+/// The name of a handler error, such as `UNKNOWN_ACCOUNT`.
+pub fn error_name(error: &RpcError) -> &str {
+    match &error.error_struct {
+        Some(RpcErrorKind::HandlerError(error)) => error["name"].as_str().unwrap(),
+        _ => panic!("not a handler error: {error:?}"),
+    }
+}
+
+/// Sends JSON-RPC requests with a blocking HTTP client, so the typed client's futures are ready
+/// when they are created.
+struct BlockingTransport {
+    http_client: reqwest::blocking::Client,
+    url: String,
+}
+
+impl RpcTransport for BlockingTransport {
+    fn send_http_request(
+        &self,
+        endpoint: &str,
+        body: Vec<u8>,
+        _response_size_limit: usize,
+        extra_headers: &[(&str, &str)],
+    ) -> BoxFuture<'static, Result<(reqwest::StatusCode, Vec<u8>), String>> {
+        let mut request = self
+            .http_client
+            .post(format!("{}{endpoint}", self.url))
             .header("Content-Type", "application/json")
-            .body(request.to_string())
+            .body(body)
             // `send_tx` waits a few blocks for finality.
-            .timeout(Duration::seconds(30).unsigned_abs())
-            .send()
-            .and_then(|response| response.text())
-            .map_err(|error| json!(format!("{error:?}")))?;
-        let response: Value =
-            serde_json::from_str(&response).map_err(|error| json!(error.to_string()))?;
-        match response.get("result") {
-            Some(result) => Ok(result.clone()),
-            None => Err(response["error"].clone()),
+            .timeout(Duration::seconds(30).unsigned_abs());
+        for (name, value) in extra_headers {
+            request = request.header(*name, *value);
         }
+        let response = request
+            .send()
+            .and_then(|response| Ok((response.status(), response.bytes()?.to_vec())))
+            .map_err(|error| format!("{error:?}"));
+        futures::future::ready(response).boxed()
     }
 }
 

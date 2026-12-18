@@ -1,11 +1,12 @@
 use crate::cluster::{ClusterBuilder, Node, sleep, test_contract};
+use assert_matches::assert_matches;
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
 use near_primitives::action::{Action, FunctionCallAction};
 use near_primitives::hash::CryptoHash;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, Gas};
-use serde_json::json;
+use near_primitives::views::FinalExecutionStatus;
 
 #[ignore_spice(
     "intentional: under spice a chunk is included without waiting for its execution, so a slow chunk causes no missing chunks"
@@ -63,7 +64,7 @@ fn ultra_slow_test_slow_chunk() {
 
     // Check: the slow call succeeded.
     let outcome = rpc.wait_tx_final(&call);
-    assert!(outcome["status"].get("SuccessValue").is_some(), "{outcome}");
+    assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_), "{outcome:?}");
 }
 
 /// Follows the node's head block by block until the chunk mask of a block matches `condition`,
@@ -75,16 +76,13 @@ fn wait_for_block(
 ) -> Option<u64> {
     let mut seen: Option<CryptoHash> = None;
     loop {
-        let header = node.rpc("block", json!({ "finality": "optimistic" }))["header"].clone();
-        let hash: CryptoHash = header["hash"].as_str().unwrap().parse().unwrap();
-        let height = header["height"].as_u64().unwrap();
-        if seen != Some(hash) {
-            seen = Some(hash);
-            let mask: Vec<bool> = serde_json::from_value(header["chunk_mask"].clone()).unwrap();
-            if condition(&mask) {
-                return Some(height);
+        let header = node.head().header;
+        if seen != Some(header.hash) {
+            seen = Some(header.hash);
+            if condition(&header.chunk_mask) {
+                return Some(header.height);
             }
-            if height >= last_height {
+            if header.height >= last_height {
                 return None;
             }
         }

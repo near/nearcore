@@ -4,8 +4,7 @@ use near_chain_configs::TrackedShardsConfig;
 use near_primitives::action::{Action, TransferAction};
 use near_primitives::num_rational::Rational32;
 use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{Balance, Nonce};
-use serde_json::{Value, json};
+use near_primitives::types::{Balance, BlockId, BlockReference, Nonce};
 use std::collections::HashSet;
 
 /// Two validators and two observers run for several epochs. Then a third observer starts that
@@ -131,28 +130,22 @@ impl Transfers {
 /// `amount + locked` of `test0` and `test1`, as `node` sees them.
 fn balances(node: &Node) -> [Balance; 2] {
     ["test0", "test1"].map(|account_id| {
-        let account = node.rpc(
-            "query",
-            json!({ "request_type": "view_account", "finality": "optimistic", "account_id": account_id }),
-        );
-        let amount = |key: &str| account[key].as_str().unwrap().parse::<u128>().unwrap();
-        Balance::from_yoctonear(amount("amount") + amount("locked"))
+        let account = node.view_account(&account_id.parse().unwrap()).unwrap();
+        account.amount.checked_add(account.locked).unwrap()
     })
 }
 
 fn head_height(node: &Node) -> Option<u64> {
-    let block = node.try_rpc("block", json!({ "finality": "optimistic" })).ok()?;
-    block["header"]["height"].as_u64()
+    Some(node.try_block(BlockReference::latest()).ok()?.header.height)
 }
 
 /// The heights of the blocks `node` still has, walking back from its head until GC removed one.
 fn kept_heights(node: &Node) -> HashSet<u64> {
     let mut heights = HashSet::new();
-    let mut block_id: Value =
-        node.rpc("block", json!({ "finality": "optimistic" }))["header"]["hash"].clone();
-    while let Ok(block) = node.try_rpc("block", json!({ "block_id": block_id })) {
-        heights.insert(block["header"]["height"].as_u64().unwrap());
-        block_id = block["header"]["prev_hash"].clone();
+    let mut hash = node.head_hash();
+    while let Ok(block) = node.try_block(BlockReference::BlockId(BlockId::Hash(hash))) {
+        heights.insert(block.header.height);
+        hash = block.header.prev_hash;
     }
     heights
 }

@@ -3,8 +3,8 @@ use near_async::time::{Duration, Instant};
 use near_chain_configs::TrackedShardsConfig;
 use near_primitives::action::{Action, TransferAction};
 use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::Balance;
-use serde_json::{Value, json};
+use near_primitives::types::{Balance, BlockId, BlockReference};
+use near_primitives::views::BlockHeaderView;
 use std::fs;
 
 /// The end-to-end test of moving a validator key to another node. It covers what test-loop does
@@ -42,8 +42,7 @@ fn ultra_slow_test_validator_switch_key_quick() {
     cluster.nodes[new].reload_config();
     let other = &cluster.nodes[1];
     other.wait_for_height(other.head_height() + 5, Duration::seconds(30));
-    let status = cluster.nodes[new].rpc("status", json!([]));
-    assert_eq!(status["validator_account_id"], Value::Null);
+    assert_eq!(cluster.nodes[new].status().validator_account_id, None);
 
     // Apply: move `test0`'s key to the shadowing node, stop the old node, and reload the key.
     fs::copy(
@@ -64,24 +63,20 @@ fn ultra_slow_test_validator_switch_key_quick() {
     let started = Instant::now();
     loop {
         assert!(started.elapsed() < Duration::seconds(100), "the validators got stuck");
-        let validators = other.rpc("validators", json!([null]));
-        let mut next_validators: Vec<String> =
-            serde_json::from_value::<Vec<Value>>(validators["next_validators"].clone())
-                .unwrap()
-                .iter()
-                .map(|validator| validator["account_id"].as_str().unwrap().to_string())
-                .collect();
+        let validators = other.call(|client| client.validators(None)).unwrap();
+        let mut next_validators: Vec<String> = validators
+            .next_validators
+            .iter()
+            .map(|validator| validator.account_id.to_string())
+            .collect();
         next_validators.sort();
         assert_eq!(next_validators, ["test0", "test1"]);
 
-        let heads: Vec<Value> = [new, other]
-            .iter()
-            .map(|node| node.rpc("block", json!({ "finality": "optimistic" }))["header"].clone())
-            .collect();
-        let heights: Vec<u64> = heads.iter().map(|head| head["height"].as_u64().unwrap()).collect();
+        let heads = [new.head().header, other.head().header];
+        let heights = heads.each_ref().map(|head| head.height);
         assert!(heights.iter().all(|height| *height < max_height), "the nodes are not in sync");
-        let has_block = |node: &crate::cluster::Node, head: &Value| {
-            node.try_rpc("block", json!({ "block_id": head["hash"] })).is_ok()
+        let has_block = |node: &crate::cluster::Node, head: &BlockHeaderView| {
+            node.try_block(BlockReference::BlockId(BlockId::Hash(head.hash))).is_ok()
         };
         let synchronized = has_block(new, &heads[1]) && has_block(other, &heads[0]);
         if synchronized && heights[0] > target_height {
@@ -92,13 +87,7 @@ fn ultra_slow_test_validator_switch_key_quick() {
 
     // Check: a transfer to `test0` is applied, so chunks keep being executed with the moved key.
     // Only the new node tracks `test0`'s shard.
-    let test0_balance = || -> u128 {
-        let account = new.rpc(
-            "query",
-            json!({ "request_type": "view_account", "finality": "optimistic", "account_id": "test0" }),
-        );
-        account["amount"].as_str().unwrap().parse().unwrap()
-    };
+    let test0_balance = || new.view_account(&"test0".parse().unwrap()).unwrap().amount;
     let balance_before = test0_balance();
     let signer = other.signer();
     let transfer = SignedTransaction::from_actions(
@@ -110,5 +99,6 @@ fn ultra_slow_test_validator_switch_key_quick() {
         other.head_hash(),
     );
     other.send_tx_async(&transfer);
-    crate::cluster::wait_for(Duration::seconds(100), || test0_balance() == balance_before + 100);
+    let expected_balance = balance_before.checked_add(Balance::from_yoctonear(100)).unwrap();
+    crate::cluster::wait_for(Duration::seconds(100), || test0_balance() == expected_balance);
 }

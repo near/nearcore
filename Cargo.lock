@@ -6622,10 +6622,14 @@ dependencies = [
 name = "real-node-tests"
 version = "0.0.0"
 dependencies = [
+ "assert_matches",
  "borsh",
+ "futures",
  "near-async",
  "near-chain-configs",
  "near-crypto",
+ "near-jsonrpc-client-internal",
+ "near-jsonrpc-primitives",
  "near-network",
  "near-primitives",
  "near-store",

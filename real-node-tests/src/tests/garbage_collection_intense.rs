@@ -1,4 +1,5 @@
-use crate::cluster::{ClusterBuilder, Node, set_stake, test_contract};
+use crate::cluster::{ClusterBuilder, Node, error_name, set_stake, test_contract};
+use assert_matches::assert_matches;
 use near_async::time::Duration;
 use near_chain_configs::AdversarialMode;
 use near_crypto::Signer;
@@ -6,6 +7,8 @@ use near_primitives::action::{Action, FunctionCallAction};
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, Gas, Nonce};
+use near_primitives::types::{BlockId, BlockReference};
+use near_primitives::views::FinalExecutionStatus;
 use serde_json::json;
 
 #[test]
@@ -48,7 +51,7 @@ fn ultra_slow_test_garbage_collection_intense() {
         validator.head_hash(),
     );
     let outcome = validator.send_tx_and_wait(&deploy);
-    assert!(outcome["status"].get("SuccessValue").is_some(), "{outcome}");
+    assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_), "{outcome:?}");
     let mut nonce = validator.next_nonce(&signer);
 
     // Apply: until height 300, send up to four groups of transactions per block through `test1`.
@@ -80,7 +83,7 @@ fn ultra_slow_test_garbage_collection_intense() {
     // Apply: delete all strings.
     for i in 1..20 {
         let outcome = sender.send_tx_and_wait(&call(sender, &signer, nonce, "delete_strings", i));
-        assert!(outcome["status"].get("SuccessValue").is_some(), "{outcome}");
+        assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_), "{outcome:?}");
         nonce += 1;
     }
 
@@ -88,17 +91,9 @@ fn ultra_slow_test_garbage_collection_intense() {
     // collected, and the store is consistent.
     let deletions_height = sender.head_height();
     sender.wait_for_height(deletions_height + 6 * epoch_length, Duration::seconds(60));
-    let error = sender
-        .try_rpc(
-            "query",
-            json!({
-                "request_type": "view_account",
-                "account_id": signer.get_account_id(),
-                "block_id": deletions_height,
-            }),
-        )
-        .unwrap_err();
-    assert_eq!(error["cause"]["name"], "GARBAGE_COLLECTED_BLOCK", "{error}");
+    let block = BlockReference::BlockId(BlockId::Height(deletions_height));
+    let error = sender.view_account_at(block, &signer.get_account_id()).unwrap_err();
+    assert_eq!(error_name(&error), "GARBAGE_COLLECTED_BLOCK");
     let checks = sender.rpc("adv_check_store", json!([]));
     assert_ne!(checks, json!(0), "the store is inconsistent");
 }

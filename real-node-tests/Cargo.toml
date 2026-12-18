@@ -12,10 +12,14 @@ publish = false
 workspace = true
 
 [dev-dependencies]
+assert_matches.workspace = true
 borsh.workspace = true
+futures.workspace = true
 near-async.workspace = true
 near-chain-configs.workspace = true
 near-crypto = { workspace = true, features = ["rand"] }
+near-jsonrpc-client-internal.workspace = true
+near-jsonrpc-primitives.workspace = true
 near-network.workspace = true
 near-primitives = { workspace = true, features = ["test_utils"] }
 near-store.workspace = true

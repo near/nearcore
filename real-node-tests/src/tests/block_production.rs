@@ -1,7 +1,8 @@
 use crate::cluster::ClusterBuilder;
 use near_async::time::{Duration, Instant};
 use near_chain_configs::TrackedShardsConfig;
-use serde_json::json;
+use near_primitives::hash::CryptoHash;
+use near_primitives::types::{BlockReference, Finality};
 use std::collections::{HashMap, HashSet};
 
 #[test]
@@ -24,7 +25,7 @@ fn ultra_slow_test_block_production() {
     // agree on the block at each height, and no node falls more than two heights behind the
     // newest height that every pair of nodes has both seen.
     let started = Instant::now();
-    let mut hash_at_height: HashMap<u64, String> = HashMap::new();
+    let mut hash_at_height: HashMap<u64, CryptoHash> = HashMap::new();
     let mut seen_heights = vec![HashSet::new(); cluster.nodes.len()];
     let mut last_common = vec![vec![0; cluster.nodes.len()]; cluster.nodes.len()];
     let min_common =
@@ -33,9 +34,8 @@ fn ultra_slow_test_block_production() {
     while max_height < target_height {
         assert!(started.elapsed() < Duration::seconds(150), "too slow: height {max_height}");
         for (index, node) in cluster.nodes.iter().enumerate() {
-            let header = &node.rpc("block", json!({ "finality": "optimistic" }))["header"];
-            let height = header["height"].as_u64().unwrap();
-            let hash = header["hash"].as_str().unwrap().to_string();
+            let header = node.head().header;
+            let (height, hash) = (header.height, header.hash);
             max_height = max_height.max(height);
             let expected_hash = hash_at_height.entry(height).or_insert_with(|| hash.clone());
             assert_eq!(*expected_hash, hash, "two blocks at height {height}");
@@ -60,10 +60,8 @@ fn ultra_slow_test_block_production() {
 
     // Check: the doomslug final and the final blocks are close to the head.
     let node = &cluster.nodes[0];
-    for finality in ["near-final", "final"] {
-        let height = node.rpc("block", json!({ "finality": finality }))["header"]["height"]
-            .as_u64()
-            .unwrap();
-        assert!(height >= target_height - 10, "{finality} block at {height}");
+    for finality in [Finality::DoomSlug, Finality::Final] {
+        let height = node.block(BlockReference::Finality(finality.clone())).header.height;
+        assert!(height >= target_height - 10, "{finality:?} block at {height}");
     }
 }
