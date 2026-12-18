@@ -1,4 +1,5 @@
-use crate::cluster::{ClusterBuilder, Node, test_contract};
+use crate::cluster::{ClusterBuilder, Node, sleep, test_contract};
+use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
 use near_crypto::{InMemorySigner, KeyType, Signer};
 use near_primitives::action::{Action, FunctionCallAction, TransferAction};
@@ -7,7 +8,6 @@ use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, Gas, Nonce};
 use serde_json::json;
 use std::collections::HashMap;
-use std::time::Duration;
 
 #[ignore_spice(
     "TODO(spice-test): the archival node cannot serve an early block after GC: UNKNOWN_BLOCK, DB Not Found Error: epoch block"
@@ -34,10 +34,10 @@ fn ultra_slow_test_replay_chain_from_archive() {
             genesis.config.chunk_producer_kickout_threshold = 0;
         })
         .config(move |config| {
-            config.consensus.state_sync_p2p_timeout = near_async::time::Duration::milliseconds(500);
+            config.consensus.state_sync_p2p_timeout = Duration::milliseconds(500);
             config.gc.gc_num_epochs_to_keep = gc_num_epochs_to_keep;
             config.gc.gc_blocks_limit = gc_blocks_limit;
-            config.gc.gc_step_period = near_async::time::Duration::milliseconds(100);
+            config.gc.gc_step_period = Duration::milliseconds(100);
         })
         .node_config(0, |config| config.tracked_shards_config = Some(TrackedShardsConfig::NoShards))
         .node_config(1, |config| config.tracked_shards_config = Some(TrackedShardsConfig::NoShards))
@@ -50,7 +50,7 @@ fn ultra_slow_test_replay_chain_from_archive() {
         })
         .start();
     let rpc = &cluster.nodes[2];
-    rpc.wait_for_height(5, Duration::from_secs(60));
+    rpc.wait_for_height(5, Duration::seconds(60));
 
     // Setup: one account in each shard, each created by a validator and holding the test
     // contract.
@@ -142,7 +142,7 @@ fn ultra_slow_test_replay_chain_from_archive() {
             rpc.send_tx_async(tx);
         }
         step += 1;
-        std::thread::sleep(Duration::from_millis(500));
+        sleep(Duration::milliseconds(500));
     }
 
     // Check: the archival node still has an early block, and GC removed it from the other
@@ -159,7 +159,7 @@ fn ultra_slow_test_replay_chain_from_archive() {
 
     // Apply: stop the nodes and replay the chain from genesis on the archival node.
     let end_height = rpc.head_height() + 1;
-    cluster.nodes[2].wait_for_height(end_height, Duration::from_secs(30));
+    cluster.nodes[2].wait_for_height(end_height, Duration::seconds(30));
     for node in &mut cluster.nodes {
         node.kill();
     }

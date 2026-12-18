@@ -1,4 +1,5 @@
 use crate::cluster::{ClusterBuilder, Node, set_stake, test_contract};
+use near_async::time::Duration;
 use near_chain_configs::AdversarialMode;
 use near_crypto::Signer;
 use near_primitives::action::{Action, FunctionCallAction};
@@ -6,7 +7,6 @@ use near_primitives::shard_layout::ShardLayout;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, Gas, Nonce};
 use serde_json::json;
-use std::time::Duration;
 
 #[test]
 fn ultra_slow_test_garbage_collection_intense() {
@@ -26,15 +26,13 @@ fn ultra_slow_test_garbage_collection_intense() {
             genesis.config.total_supply = Balance::from_near(3_060_000_000);
         })
         .config(|config| {
-            config.consensus.min_block_production_delay =
-                near_async::time::Duration::milliseconds(150);
-            config.consensus.max_block_production_delay =
-                near_async::time::Duration::milliseconds(600);
-            config.consensus.max_block_wait_delay = near_async::time::Duration::milliseconds(600);
-            config.gc.gc_step_period = near_async::time::Duration::milliseconds(100);
+            config.consensus.min_block_production_delay = Duration::milliseconds(150);
+            config.consensus.max_block_production_delay = Duration::milliseconds(600);
+            config.consensus.max_block_wait_delay = Duration::milliseconds(600);
+            config.gc.gc_step_period = Duration::milliseconds(100);
             let polling = &mut config.rpc.as_mut().unwrap().polling_config;
-            polling.polling_interval = near_async::time::Duration::milliseconds(10);
-            polling.polling_timeout = near_async::time::Duration::seconds(10);
+            polling.polling_interval = Duration::milliseconds(10);
+            polling.polling_timeout = Duration::seconds(10);
             config.save_tx_outcomes = Some(true);
             // Enables the `adv_check_store` RPC.
             config.adversarial_mode = AdversarialMode::Rpc;
@@ -89,7 +87,7 @@ fn ultra_slow_test_garbage_collection_intense() {
     // Check: once GC has caught up, the block where the deletions finished is garbage
     // collected, and the store is consistent.
     let deletions_height = sender.head_height();
-    sender.wait_for_height(deletions_height + 6 * epoch_length, Duration::from_secs(60));
+    sender.wait_for_height(deletions_height + 6 * epoch_length, Duration::seconds(60));
     let error = sender
         .try_rpc(
             "query",

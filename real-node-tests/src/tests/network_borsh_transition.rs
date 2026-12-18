@@ -1,8 +1,8 @@
 use crate::cluster::{Cluster, ClusterBuilder};
+use near_async::time::Duration;
 use near_network::config::{ConnectionEncoding, SignedStructFormat};
 use nearcore::config::Config;
 use serde_json::json;
-use std::time::Duration;
 
 /// The protobuf to borsh transition spans four releases, see `NetworkTransitionConfig`. Each is
 /// simulated on the current binary by its `(connection_encoding, signed_struct_format)`.
@@ -64,14 +64,14 @@ fn max_height(cluster: &Cluster) -> u64 {
 
 fn wait_for_all_blocks(cluster: &Cluster, height: u64) {
     for node in &cluster.nodes {
-        node.wait_for_height(height, Duration::from_secs(60));
+        node.wait_for_height(height, Duration::seconds(60));
     }
 }
 
 /// Waits until every node is connected to every other node.
 fn wait_for_all_peers(cluster: &Cluster) {
     let others = cluster.nodes.len() as u64 - 1;
-    crate::cluster::wait_for(Duration::from_secs(60), || {
+    crate::cluster::wait_for(Duration::seconds(60), || {
         cluster.nodes.iter().all(|node| {
             node.rpc("network_info", json!({}))["num_active_peers"].as_u64().unwrap() >= others
         })

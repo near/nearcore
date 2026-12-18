@@ -1,11 +1,11 @@
-use crate::cluster::{ClusterBuilder, Node, test_contract};
+use crate::cluster::{ClusterBuilder, Node, sleep, test_contract};
+use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
 use near_primitives::action::{Action, FunctionCallAction};
 use near_primitives::hash::CryptoHash;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, Gas};
 use serde_json::json;
-use std::time::Duration;
 
 #[ignore_spice(
     "intentional: under spice a chunk is included without waiting for its execution, so a slow chunk causes no missing chunks"
@@ -25,7 +25,7 @@ fn ultra_slow_test_slow_chunk() {
         .start();
     let rpc = &cluster.nodes[4];
     // The chain is slow to warm up, and missing blocks there would also cause missing chunks.
-    rpc.wait_for_height(10, Duration::from_secs(60));
+    rpc.wait_for_height(10, Duration::seconds(60));
     let signer = rpc.signer();
     let deploy = SignedTransaction::deploy_contract(
         rpc.next_nonce(&signer),
@@ -88,6 +88,6 @@ fn wait_for_block(
                 return None;
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        sleep(Duration::milliseconds(100));
     }
 }

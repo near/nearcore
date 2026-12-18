@@ -1,7 +1,7 @@
 use crate::cluster::ClusterBuilder;
+use near_async::time::{Duration, Instant};
 use std::io::Write;
 use std::net::TcpStream;
-use std::time::{Duration, Instant};
 
 #[test]
 fn ultra_slow_test_large_messages() {
@@ -15,7 +15,7 @@ fn ultra_slow_test_large_messages() {
     for seconds in [20, 120] {
         std::thread::scope(|scope| {
             for _ in 0..16 {
-                scope.spawn(|| flood(node.network_socket_addr(), Duration::from_secs(seconds)));
+                scope.spawn(|| flood(node.network_socket_addr(), Duration::seconds(seconds)));
             }
         });
         let height = node.head_height();

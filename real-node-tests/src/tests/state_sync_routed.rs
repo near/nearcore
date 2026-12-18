@@ -1,4 +1,5 @@
-use crate::cluster::{ClusterBuilder, Node, wait_for};
+use crate::cluster::{ClusterBuilder, Node, sleep, wait_for};
+use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
 use near_primitives::action::{Action, TransferAction};
 use near_primitives::num_rational::Rational32;
@@ -6,7 +7,6 @@ use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, Nonce};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::time::Duration;
 
 /// Two validators and two observers run for several epochs. Then a third observer starts that
 /// both validators blacklist, so it has to state sync through the observers. Transfers between
@@ -30,7 +30,7 @@ fn ultra_slow_test_state_sync_routed() {
         })
         .config(|config| {
             config.tracked_shards_config = Some(TrackedShardsConfig::AllShards);
-            config.consensus.state_sync_p2p_timeout = near_async::time::Duration::milliseconds(500);
+            config.consensus.state_sync_p2p_timeout = Duration::milliseconds(500);
             // With short test epochs, the default of 100 puts the trigger past the last block a
             // node in state sync can verify.
             config.state_sync.get_or_insert_with(Default::default).stale_sync_hash_threshold = 5;
@@ -63,10 +63,10 @@ fn ultra_slow_test_state_sync_routed() {
             transfers.send(&cluster.nodes[0], &signers, boot);
             sent += 1;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        sleep(Duration::milliseconds(250));
     }
     let observed_height = boot.head_height();
-    boot.wait_for_height(observed_height + 5, Duration::from_secs(30));
+    boot.wait_for_height(observed_height + 5, Duration::seconds(30));
     assert_eq!(balances(&cluster.nodes[0]), transfers.expected_balances);
     assert!(sent > 1, "sent {sent} rounds of transfers");
 
@@ -74,27 +74,25 @@ fn ultra_slow_test_state_sync_routed() {
     // its own process during state sync, so its RPC can be down for a moment.
     cluster.nodes[4].start();
     let (boot, late_node) = (&cluster.nodes[2], &cluster.nodes[4]);
-    wait_for(Duration::from_secs(300), || {
+    wait_for(Duration::seconds(300), || {
         if balances(&cluster.nodes[0]) == transfers.expected_balances {
             transfers.send(&cluster.nodes[0], &signers, boot);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        sleep(Duration::milliseconds(100));
         head_height(late_node).is_some_and(|height| height >= observed_height)
     });
 
     // Check: the late node's head is a block the boot node has kept.
     let catch_up_height = late_node.head_height();
-    boot.wait_for_height(catch_up_height, Duration::from_secs(60));
+    boot.wait_for_height(catch_up_height, Duration::seconds(60));
     assert!(kept_heights(boot).contains(&catch_up_height), "{catch_up_height} not kept");
 
     // Check: the late node is connected to the two observers.
-    wait_for(Duration::from_secs(60), || tier2_connections(late_node) == 2);
+    wait_for(Duration::seconds(60), || tier2_connections(late_node) == 2);
 
     // Check: both a validator and the late node reach the expected balances.
-    wait_for(Duration::from_secs(60), || {
-        balances(&cluster.nodes[0]) == transfers.expected_balances
-    });
-    wait_for(Duration::from_secs(60), || balances(late_node) == transfers.expected_balances);
+    wait_for(Duration::seconds(60), || balances(&cluster.nodes[0]) == transfers.expected_balances);
+    wait_for(Duration::seconds(60), || balances(late_node) == transfers.expected_balances);
 }
 
 /// Transfers between `test0` and `test1`, and the balances they should lead to.

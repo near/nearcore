@@ -1,3 +1,4 @@
+use near_async::time::{Duration, Instant};
 use near_chain_configs::{Genesis, GenesisValidationMode};
 use near_crypto::{InMemorySigner, Signer};
 use near_network::tcp::ListenerAddr;
@@ -13,7 +14,6 @@ use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 
 /// A local cluster of `neard` processes. The nodes are killed when it is dropped, and their home
 /// directories are kept if the test failed.
@@ -157,7 +157,7 @@ impl ClusterBuilder {
                 config.save_trie_changes = Some(true);
                 config.split_storage = Some(SplitStorageConfig {
                     enable_split_storage_view_client: true,
-                    cold_store_loop_sleep_duration: near_async::time::Duration::milliseconds(100),
+                    cold_store_loop_sleep_duration: Duration::milliseconds(100),
                     ..SplitStorageConfig::default()
                 });
             }
@@ -215,7 +215,7 @@ impl Node {
             .stdout(output("stdout"))
             .stderr(output("stderr"));
         self.process = Some(command.spawn().unwrap());
-        wait_for(Duration::from_secs(30), || self.try_rpc("status", json!([])).is_ok());
+        wait_for(Duration::seconds(30), || self.try_rpc("status", json!([])).is_ok());
     }
 
     pub fn kill(&mut self) {
@@ -357,7 +357,7 @@ impl Node {
             .header("Content-Type", "application/json")
             .body(request.to_string())
             // `send_tx` waits a few blocks for finality.
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::seconds(30).unsigned_abs())
             .send()
             .and_then(|response| response.text())
             .map_err(|error| json!(format!("{error:?}")))?;
@@ -370,12 +370,17 @@ impl Node {
     }
 }
 
+/// [`std::thread::sleep`] for a [`Duration`].
+pub fn sleep(duration: Duration) {
+    std::thread::sleep(duration.unsigned_abs());
+}
+
 /// Runs `condition` every 100 ms until it returns true. Panics after `timeout`.
 pub fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     while !condition() {
         assert!(Instant::now() < deadline, "condition not met within {timeout:?}");
-        std::thread::sleep(Duration::from_millis(100));
+        sleep(Duration::milliseconds(100));
     }
 }
 

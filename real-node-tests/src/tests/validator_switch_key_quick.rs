@@ -1,11 +1,11 @@
 use crate::cluster::{ClusterBuilder, set_stake};
+use near_async::time::{Duration, Instant};
 use near_chain_configs::TrackedShardsConfig;
 use near_primitives::action::{Action, TransferAction};
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::Balance;
 use serde_json::{Value, json};
 use std::fs;
-use std::time::{Duration, Instant};
 
 /// The end-to-end test of moving a validator key to another node. It covers what test-loop does
 /// not: reloading the key file on `SIGHUP`, and the account announcement that makes peers send the
@@ -41,7 +41,7 @@ fn ultra_slow_test_validator_switch_key_quick() {
     fs::remove_file(cluster.nodes[new].home.join("validator_key.json")).unwrap();
     cluster.nodes[new].reload_config();
     let other = &cluster.nodes[1];
-    other.wait_for_height(other.head_height() + 5, Duration::from_secs(30));
+    other.wait_for_height(other.head_height() + 5, Duration::seconds(30));
     let status = cluster.nodes[new].rpc("status", json!([]));
     assert_eq!(status["validator_account_id"], Value::Null);
 
@@ -55,7 +55,7 @@ fn ultra_slow_test_validator_switch_key_quick() {
     cluster.nodes[new].reload_config();
     let other = &cluster.nodes[1];
     let new = &cluster.nodes[new];
-    other.wait_for_height(other.head_height() + 2, Duration::from_secs(30));
+    other.wait_for_height(other.head_height() + 2, Duration::seconds(30));
 
     // Check: for about three and a half epochs, `test0` and `test1` stay the next validators,
     // and the two running nodes stay in sync, each having the other's head block.
@@ -63,7 +63,7 @@ fn ultra_slow_test_validator_switch_key_quick() {
     let target_height = max_height - epoch_length / 2;
     let started = Instant::now();
     loop {
-        assert!(started.elapsed() < Duration::from_secs(100), "the validators got stuck");
+        assert!(started.elapsed() < Duration::seconds(100), "the validators got stuck");
         let validators = other.rpc("validators", json!([null]));
         let mut next_validators: Vec<String> =
             serde_json::from_value::<Vec<Value>>(validators["next_validators"].clone())
@@ -87,7 +87,7 @@ fn ultra_slow_test_validator_switch_key_quick() {
         if synchronized && heights[0] > target_height {
             break;
         }
-        other.wait_for_height(heights[1] + 1, Duration::from_secs(10));
+        other.wait_for_height(heights[1] + 1, Duration::seconds(10));
     }
 
     // Check: a transfer to `test0` is applied, so chunks keep being executed with the moved key.
@@ -110,5 +110,5 @@ fn ultra_slow_test_validator_switch_key_quick() {
         other.head_hash(),
     );
     other.send_tx_async(&transfer);
-    crate::cluster::wait_for(Duration::from_secs(100), || test0_balance() == balance_before + 100);
+    crate::cluster::wait_for(Duration::seconds(100), || test0_balance() == balance_before + 100);
 }

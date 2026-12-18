@@ -1,8 +1,8 @@
 use crate::cluster::ClusterBuilder;
+use near_async::time::{Duration, Instant};
 use near_chain_configs::TrackedShardsConfig;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
 
 #[test]
 fn ultra_slow_test_block_production() {
@@ -31,7 +31,7 @@ fn ultra_slow_test_block_production() {
         |last_common: &Vec<Vec<u64>>| last_common.iter().flatten().copied().min().unwrap();
     let mut max_height = 0;
     while max_height < target_height {
-        assert!(started.elapsed() < Duration::from_secs(150), "too slow: height {max_height}");
+        assert!(started.elapsed() < Duration::seconds(150), "too slow: height {max_height}");
         for (index, node) in cluster.nodes.iter().enumerate() {
             let header = &node.rpc("block", json!({ "finality": "optimistic" }))["header"];
             let height = header["height"].as_u64().unwrap();
