@@ -7,6 +7,7 @@ use near_async::messaging::CanSend as _;
 use near_async::test_loop::sender::TestLoopSender;
 use near_async::time::Duration;
 use near_chain::Block;
+use near_chain::test_utils::fuzz_seed;
 use near_client::client_actor::ClientActor;
 use near_epoch_manager::EpochManagerAdapter;
 use near_network::client::{BlockApproval, BlockResponse};
@@ -20,7 +21,8 @@ use near_primitives::shard_layout::ShardLayout;
 use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::types::{AccountId, Balance, BlockHeight, EpochId, NumSeats};
 use parking_lot::RwLock;
-use rand::{Rng as _, thread_rng};
+use rand::rngs::StdRng;
+use rand::{Rng as _, SeedableRng as _};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -34,9 +36,7 @@ use std::sync::Arc;
 fn slow_test_fuzz_consensus_with_epoch_switches() {
     init_test_logger();
 
-    let seed: u64 = thread_rng().r#gen();
-    println!("RNG seed: {seed}. If test fails use it to find the issue.");
-    let rng: rand::rngs::StdRng = rand::SeedableRng::seed_from_u64(seed);
+    let rng = StdRng::seed_from_u64(fuzz_seed());
     let rng = Arc::new(RwLock::new(rng));
 
     let validators: Vec<Vec<AccountId>> = [

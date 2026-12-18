@@ -1,4 +1,5 @@
 use crate::doomslug::ChunksReadiness;
+use crate::test_utils::fuzz_seed;
 use crate::{Doomslug, DoomslugThresholdMode};
 use near_async::time::{Duration, FakeClock, Instant, Utc};
 use near_chain_configs::MutableConfigValue;
@@ -9,7 +10,7 @@ use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{ApprovalStake, Balance, BlockHeight};
 use num_rational::Rational32;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng, thread_rng};
+use rand::{Rng, SeedableRng};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use time::ext::InstantExt as _;
@@ -331,14 +332,8 @@ fn one_iter(
 #[test]
 fn slow_test_fuzzy_doomslug_liveness_and_safety() {
     // Each run draws a new random schedule of message delays and dropped approvals, so every CI
-    // run checks new schedules. One run per setting keeps the test fast. To replay a failed run,
-    // set DOOMSLUG_FUZZ_SEED to the seed it printed.
-    let seed = match std::env::var("DOOMSLUG_FUZZ_SEED") {
-        Ok(seed) => seed.parse().expect("DOOMSLUG_FUZZ_SEED must be a u64"),
-        Err(_) => thread_rng().r#gen(),
-    };
-    println!("DOOMSLUG_FUZZ_SEED={seed}");
-    let mut rng = StdRng::seed_from_u64(seed);
+    // run checks new schedules. One run per setting keeps the test fast.
+    let mut rng = StdRng::seed_from_u64(fuzz_seed());
     for (time_to_gst_millis, height_goal) in
         &[(0, 200), (1000, 200), (10000, 300), (100000, 400), (500000, 500)]
     {
