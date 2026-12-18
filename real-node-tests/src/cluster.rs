@@ -142,6 +142,22 @@ impl ClusterBuilder {
             for (_, node_config) in self.node_configs.iter().filter(|(i, _)| *i == index) {
                 merge(&mut config, node_config);
             }
+            // An archival node keeps old data in a cold store, as the pytest cluster sets up.
+            if config["archive"] == json!(true) && config.get("cold_store").is_none() {
+                let mut cold_store = config["store"].clone();
+                cold_store["path"] = json!("cold-data");
+                merge(
+                    &mut config,
+                    &json!({
+                        "cold_store": cold_store,
+                        "save_trie_changes": true,
+                        "split_storage": {
+                            "enable_split_storage_view_client": true,
+                            "cold_store_loop_sleep_duration": { "secs": 0, "nanos": 100_000_000 },
+                        },
+                    }),
+                );
+            }
             write_json(&home.join("config.json"), &config);
             let boot_nodes = (index > 0).then(|| boot_node.clone());
             let rpc_client = reqwest::blocking::Client::new();
@@ -198,6 +214,11 @@ impl Node {
             process.kill().unwrap();
             process.wait().unwrap();
         }
+    }
+
+    /// Runs `neard --home <home> <args>` to completion, for a subcommand such as `replay-archive`.
+    pub fn run_neard(&self, args: &[&str]) -> std::process::Output {
+        Command::new(neard_binary()).arg("--home").arg(&self.home).args(args).output().unwrap()
     }
 
     /// Kills the node and starts it again.
