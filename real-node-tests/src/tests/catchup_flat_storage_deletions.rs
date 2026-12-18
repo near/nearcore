@@ -2,11 +2,9 @@ use crate::cluster::{ClusterBuilder, Node, error_name};
 use assert_matches::assert_matches;
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
-use near_primitives::action::{Action, DeleteAccountAction, TransferAction};
 use near_primitives::errors::{ActionError, ActionErrorKind, TxExecutionError};
-use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, BlockId, BlockReference, Finality, ShardId};
-use near_primitives::views::{ExecutionStatusView, FinalExecutionStatus};
+use near_primitives::views::ExecutionStatusView;
 
 #[ignore_spice(
     "TODO(spice-test): after catching up into epoch 4, the observer still answers view queries for the shard with UNAVAILABLE_SHARD"
@@ -41,18 +39,7 @@ fn ultra_slow_test_catchup_flat_storage_deletions() {
     assert_eq!(error_name(&error), "UNAVAILABLE_SHARD");
     let validator = &cluster.nodes[0];
     let signer = cluster.nodes[1].signer();
-    let delete = SignedTransaction::from_actions(
-        validator.next_nonce(&signer),
-        observer_account.clone(),
-        observer_account.clone(),
-        &signer,
-        vec![Action::DeleteAccount(DeleteAccountAction {
-            beneficiary_id: validator_account.clone(),
-        })],
-        validator.head_hash(),
-    );
-    let outcome = validator.send_tx_and_wait(&delete);
-    assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_), "{outcome:?}");
+    validator.run_tx(&validator.tx_delete_account(&signer, &validator_account));
 
     // Apply: run into epoch 4, so the observer caught up and tracks the shard again.
     validator.wait_for_height(4 * epoch_length + 5, Duration::seconds(120));
@@ -69,15 +56,8 @@ fn ultra_slow_test_catchup_flat_storage_deletions() {
     // balance after it.
     let validator = &cluster.nodes[0];
     let signer = validator.signer();
-    let transfer = SignedTransaction::from_actions(
-        validator.next_nonce(&signer),
-        validator_account.clone(),
-        observer_account.clone(),
-        &signer,
-        vec![Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(1) })],
-        validator.head_hash(),
-    );
-    let outcome = validator.send_tx_and_wait(&transfer);
+    let transfer = validator.tx_send_money(&signer, &observer_account, Balance::from_yoctonear(1));
+    let outcome = validator.execute_tx(&transfer);
     assert_matches!(
         &outcome.receipts_outcome[0].outcome.status,
         ExecutionStatusView::Failure(TxExecutionError::ActionError(ActionError {

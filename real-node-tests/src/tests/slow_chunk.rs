@@ -2,9 +2,7 @@ use crate::cluster::{ClusterBuilder, Node, sleep, test_contract};
 use assert_matches::assert_matches;
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
-use near_primitives::action::{Action, FunctionCallAction};
 use near_primitives::hash::CryptoHash;
-use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, Gas};
 use near_primitives::views::FinalExecutionStatus;
 
@@ -28,29 +26,17 @@ fn ultra_slow_test_slow_chunk() {
     // The chain is slow to warm up, and missing blocks there would also cause missing chunks.
     rpc.wait_for_height(10, Duration::seconds(60));
     let signer = rpc.signer();
-    let deploy = SignedTransaction::deploy_contract(
-        rpc.next_nonce(&signer),
-        &signer.get_account_id(),
-        test_contract("rs_contract.wasm"),
-        &signer,
-        rpc.head_hash(),
-    );
-    rpc.send_tx_and_wait(&deploy);
+    rpc.run_tx(&rpc.tx_deploy_contract(&signer, test_contract("rs_contract.wasm")));
 
     // Apply: call a method that sleeps for 5 seconds but burns little gas, the extreme case of
     // undercharging. It is sent without waiting, as its chunk takes long to apply.
-    let call = SignedTransaction::from_actions(
-        rpc.next_nonce(&signer),
-        signer.get_account_id(),
-        signer.get_account_id(),
+    let call = rpc.tx_call(
         &signer,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: "sleep".to_string(),
-            args: 5_000_000_000u64.to_le_bytes().to_vec(),
-            gas: Gas::from_teragas(150),
-            deposit: Balance::from_yoctonear(1),
-        }))],
-        rpc.head_hash(),
+        &signer.get_account_id(),
+        "sleep",
+        5_000_000_000u64.to_le_bytes().to_vec(),
+        Balance::from_yoctonear(1),
+        Gas::from_teragas(150),
     );
     rpc.send_tx_async(&call);
 

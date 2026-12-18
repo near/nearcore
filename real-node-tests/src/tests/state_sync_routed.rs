@@ -1,10 +1,8 @@
 use crate::cluster::{ClusterBuilder, Node, sleep, wait_for};
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
-use near_primitives::action::{Action, TransferAction};
 use near_primitives::num_rational::Rational32;
-use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{Balance, BlockId, BlockReference, Nonce};
+use near_primitives::types::{Balance, BlockId, BlockReference};
 use std::collections::HashSet;
 
 /// Two validators and two observers run for several epochs. Then a third observer starts that
@@ -51,15 +49,14 @@ fn ultra_slow_test_state_sync_routed() {
         cluster.nodes[index].start();
     }
     let signers = [cluster.nodes[0].signer(), cluster.nodes[1].signer()];
-    let mut transfers =
-        Transfers { expected_balances: balances(&cluster.nodes[0]), next_nonce: 2, step: 0 };
+    let mut transfers = Transfers { expected_balances: balances(&cluster.nodes[0]), step: 0 };
 
     // Apply: until height 115, send three more transfers whenever the earlier ones are done.
     let boot = &cluster.nodes[2];
     let mut sent = 0;
     while boot.head_height() < start_late_node_at {
         if balances(&cluster.nodes[0]) == transfers.expected_balances {
-            transfers.send(&cluster.nodes[0], &signers, boot);
+            transfers.send(&cluster.nodes[0], &signers);
             sent += 1;
         }
         sleep(Duration::milliseconds(250));
@@ -75,7 +72,7 @@ fn ultra_slow_test_state_sync_routed() {
     let (boot, late_node) = (&cluster.nodes[2], &cluster.nodes[4]);
     wait_for(Duration::seconds(300), || {
         if balances(&cluster.nodes[0]) == transfers.expected_balances {
-            transfers.send(&cluster.nodes[0], &signers, boot);
+            transfers.send(&cluster.nodes[0], &signers);
         }
         sleep(Duration::milliseconds(100));
         head_height(late_node).is_some_and(|height| height >= observed_height)
@@ -97,32 +94,22 @@ fn ultra_slow_test_state_sync_routed() {
 /// Transfers between `test0` and `test1`, and the balances they should lead to.
 struct Transfers {
     expected_balances: [Balance; 2],
-    next_nonce: Nonce,
     step: u64,
 }
 
 impl Transfers {
     /// Sends three transfers through `via`, with amounts in 0..=500 yoctoNEAR.
-    fn send(&mut self, via: &Node, signers: &[near_crypto::Signer; 2], head: &Node) {
-        let block_hash = head.head_hash();
+    fn send(&mut self, via: &Node, signers: &[near_crypto::Signer; 2]) {
         for _ in 0..3 {
             self.step += 1;
             let from = (self.step % 2) as usize;
             let to = 1 - from;
             let amount = Balance::from_yoctonear((self.step * 37 % 501) as u128);
-            let tx = SignedTransaction::from_actions(
-                self.next_nonce,
-                signers[from].get_account_id(),
-                signers[to].get_account_id(),
-                &signers[from],
-                vec![Action::Transfer(TransferAction { deposit: amount })],
-                block_hash,
-            );
-            via.send_tx_async(&tx);
+            let receiver = signers[to].get_account_id();
+            via.send_tx_async(&via.tx_send_money(&signers[from], &receiver, amount));
             self.expected_balances[from] =
                 self.expected_balances[from].checked_sub(amount).unwrap();
             self.expected_balances[to] = self.expected_balances[to].checked_add(amount).unwrap();
-            self.next_nonce += 1;
         }
     }
 }

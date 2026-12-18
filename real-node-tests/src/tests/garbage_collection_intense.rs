@@ -1,14 +1,11 @@
 use crate::cluster::{ClusterBuilder, Node, error_name, set_stake, test_contract};
-use assert_matches::assert_matches;
 use near_async::time::Duration;
 use near_chain_configs::AdversarialMode;
 use near_crypto::Signer;
-use near_primitives::action::{Action, FunctionCallAction};
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{Balance, Gas, Nonce};
+use near_primitives::types::{Balance, Gas};
 use near_primitives::types::{BlockId, BlockReference};
-use near_primitives::views::FinalExecutionStatus;
 use serde_json::json;
 
 #[test]
@@ -43,16 +40,8 @@ fn ultra_slow_test_garbage_collection_intense() {
         .start();
     let [validator, sender] = &cluster.nodes[..] else { unreachable!() };
     let signer = validator.signer();
-    let deploy = SignedTransaction::deploy_contract(
-        validator.next_nonce(&signer),
-        &signer.get_account_id(),
-        test_contract("backwards_compatible_rs_contract.wasm"),
-        &signer,
-        validator.head_hash(),
-    );
-    let outcome = validator.send_tx_and_wait(&deploy);
-    assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_), "{outcome:?}");
-    let mut nonce = validator.next_nonce(&signer);
+    let code = test_contract("backwards_compatible_rs_contract.wasm");
+    validator.run_tx(&validator.tx_deploy_contract(&signer, code));
 
     // Apply: until height 300, send up to four groups of transactions per block through `test1`.
     // Each group inserts or deletes the contract's strings 0..i for each i in 1..20, alternating.
@@ -75,16 +64,13 @@ fn ultra_slow_test_garbage_collection_intense() {
         group += 1;
         for i in 1..20 {
             let method = if (group + i) % 2 == 0 { "insert_strings" } else { "delete_strings" };
-            sender.send_tx_async(&call(sender, &signer, nonce, method, i));
-            nonce += 1;
+            sender.send_tx_async(&call(sender, &signer, method, i));
         }
     }
 
     // Apply: delete all strings.
     for i in 1..20 {
-        let outcome = sender.send_tx_and_wait(&call(sender, &signer, nonce, "delete_strings", i));
-        assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_), "{outcome:?}");
-        nonce += 1;
+        sender.run_tx(&call(sender, &signer, "delete_strings", i));
     }
 
     // Check: once GC has caught up, the block where the deletions finished is garbage
@@ -99,20 +85,9 @@ fn ultra_slow_test_garbage_collection_intense() {
 }
 
 /// A call of `method` on the contract with strings `0..end`, signed by `signer`.
-fn call(node: &Node, signer: &Signer, nonce: Nonce, method: &str, end: u64) -> SignedTransaction {
+fn call(node: &Node, signer: &Signer, method: &str, end: u64) -> SignedTransaction {
     let mut args = 0u64.to_le_bytes().to_vec();
     args.extend(end.to_le_bytes());
-    SignedTransaction::from_actions(
-        nonce,
-        signer.get_account_id(),
-        signer.get_account_id(),
-        signer,
-        vec![Action::FunctionCall(Box::new(FunctionCallAction {
-            method_name: method.to_string(),
-            args,
-            gas: Gas::from_teragas(100),
-            deposit: Balance::ZERO,
-        }))],
-        node.head_hash(),
-    )
+    let contract = signer.get_account_id();
+    node.tx_call(signer, &contract, method, args, Balance::ZERO, Gas::from_teragas(100))
 }

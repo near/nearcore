@@ -1,8 +1,6 @@
 use crate::cluster::{ClusterBuilder, test_contract};
 use assert_matches::assert_matches;
 use near_chain_configs::TrackedShardsConfig;
-use near_primitives::action::{Action, FunctionCallAction};
-use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, Gas};
 use near_primitives::views::FinalExecutionStatus;
 
@@ -23,29 +21,19 @@ fn ultra_slow_test_concurrent_function_calls() {
     let observer = &cluster.nodes[4];
     let signer = cluster.nodes[0].signer();
     let contract = cluster.nodes[0].account_id();
-    let deploy = SignedTransaction::deploy_contract(
-        observer.next_nonce(&signer),
-        &contract,
-        test_contract("backwards_compatible_rs_contract.wasm"),
-        &signer,
-        observer.head_hash(),
-    );
-    cluster.nodes[0].send_tx_and_wait(&deploy);
+    let code = test_contract("backwards_compatible_rs_contract.wasm");
+    cluster.nodes[0].run_tx(&observer.tx_deploy_contract(&signer, code));
     for i in 0..10u64 {
         let mut key_value = i.to_le_bytes().to_vec();
         key_value.extend(i.to_le_bytes());
-        let write = SignedTransaction::from_actions(
-            observer.next_nonce(&signer),
-            contract.clone(),
-            contract.clone(),
+        let deposit = Balance::from_yoctonear(100_000_000_000);
+        let write = observer.tx_call(
             &signer,
-            vec![Action::FunctionCall(Box::new(FunctionCallAction {
-                method_name: "write_key_value".to_string(),
-                args: key_value,
-                gas: Gas::from_teragas(10),
-                deposit: Balance::from_yoctonear(100_000_000_000),
-            }))],
-            observer.head_hash(),
+            &contract,
+            "write_key_value",
+            key_value,
+            deposit,
+            Gas::from_teragas(10),
         );
         // Sent through another node, which forwards it. Waiting on that node fails while it does
         // not track the contract's shard, so the observer waits instead.

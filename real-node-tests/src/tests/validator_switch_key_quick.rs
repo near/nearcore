@@ -1,8 +1,6 @@
 use crate::cluster::{ClusterBuilder, set_stake};
 use near_async::time::{Duration, Instant};
 use near_chain_configs::TrackedShardsConfig;
-use near_primitives::action::{Action, TransferAction};
-use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, BlockId, BlockReference};
 use near_primitives::views::BlockHeaderView;
 use std::fs;
@@ -90,15 +88,8 @@ fn ultra_slow_test_validator_switch_key_quick() {
     let test0_balance = || new.view_account(&"test0".parse().unwrap()).unwrap().amount;
     let balance_before = test0_balance();
     let signer = other.signer();
-    let transfer = SignedTransaction::from_actions(
-        other.next_nonce(&signer),
-        signer.get_account_id(),
-        "test0".parse().unwrap(),
-        &signer,
-        vec![Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(100) })],
-        other.head_hash(),
-    );
-    other.send_tx_async(&transfer);
+    let test0 = "test0".parse().unwrap();
+    other.send_tx_async(&other.tx_send_money(&signer, &test0, Balance::from_yoctonear(100)));
     let expected_balance = balance_before.checked_add(Balance::from_yoctonear(100)).unwrap();
     crate::cluster::wait_for(Duration::seconds(100), || test0_balance() == expected_balance);
 }

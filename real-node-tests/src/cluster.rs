@@ -2,7 +2,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use near_async::time::{Duration, Instant};
 use near_chain_configs::{Genesis, GenesisValidationMode};
-use near_crypto::{InMemorySigner, PublicKeyOrHandle, Signer};
+use near_crypto::{InMemorySigner, PublicKey, PublicKeyOrHandle, Signer};
 use near_jsonrpc_client_internal::{JsonRpcClient, RpcTransport};
 use near_jsonrpc_primitives::errors::{RpcError, RpcErrorKind};
 use near_jsonrpc_primitives::message::Message;
@@ -12,19 +12,20 @@ use near_network::tcp::ListenerAddr;
 use near_primitives::hash::CryptoHash;
 use near_primitives::state_record::StateRecord;
 use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{AccountId, Balance, BlockHeight, BlockReference, Nonce};
+use near_primitives::types::{AccountId, Balance, BlockHeight, BlockReference, Gas, Nonce};
 use near_primitives::views::{
-    AccountView, BlockView, FinalExecutionOutcomeView, QueryRequest, StatusResponse,
-    TxExecutionStatus,
+    AccountView, BlockView, FinalExecutionOutcomeView, FinalExecutionStatus, QueryRequest,
+    StatusResponse, TxExecutionStatus,
 };
 use near_store::config::SplitStorageConfig;
 use nearcore::config::Config;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A local cluster of `neard` processes. The nodes are killed when it is dropped, and their home
 /// directories are kept if the test failed.
@@ -43,6 +44,8 @@ pub struct Node {
     /// out of local ports when a test polls in a loop.
     http_client: reqwest::blocking::Client,
     client: JsonRpcClient,
+    /// The last nonce used per access key, shared by all nodes of the cluster.
+    nonces: Arc<Mutex<HashMap<(AccountId, PublicKey), Nonce>>>,
     boot_nodes: Option<String>,
     process: Option<Child>,
 }
@@ -132,6 +135,7 @@ impl ClusterBuilder {
             format!("{}@127.0.0.1:{port}", node_key["public_key"].as_str().unwrap())
         };
         let boot_node = public_addr(0, ports[0].0);
+        let nonces = Arc::default();
         let mut nodes = vec![];
         for (index, (network_port, rpc_port)) in ports.into_iter().enumerate() {
             let home = dir.path().join(format!("test{index}"));
@@ -188,6 +192,7 @@ impl ClusterBuilder {
                 rpc_port,
                 http_client,
                 client,
+                nonces: Arc::clone(&nonces),
                 boot_nodes,
                 process: None,
             });
@@ -385,20 +390,123 @@ impl Node {
         }
     }
 
-    /// The next nonce of `signer`'s access key.
+    /// The next nonce for `signer`'s access key. The first call reads the key's nonce from the
+    /// chain, later calls count up locally, so transactions sent before earlier ones land still
+    /// get distinct nonces.
     pub fn next_nonce(&self, signer: &Signer) -> Nonce {
-        let request = QueryRequest::ViewAccessKey {
-            account_id: signer.get_account_id(),
-            public_key: PublicKeyOrHandle::PublicKey(signer.public_key()),
-        };
-        match self.query(request).unwrap() {
-            QueryResponseKind::AccessKey(access_key) => access_key.nonce + 1,
-            kind => panic!("unexpected view_access_key response {kind:?}"),
+        let key = (signer.get_account_id(), signer.public_key());
+        let mut nonces = self.nonces.lock().unwrap();
+        let nonce = nonces.entry(key).or_insert_with(|| {
+            let request = QueryRequest::ViewAccessKey {
+                account_id: signer.get_account_id(),
+                public_key: PublicKeyOrHandle::PublicKey(signer.public_key()),
+            };
+            match self.query(request).unwrap() {
+                QueryResponseKind::AccessKey(access_key) => access_key.nonce,
+                kind => panic!("unexpected view_access_key response {kind:?}"),
+            }
+        });
+        *nonce += 1;
+        *nonce
+    }
+
+    pub fn tx_send_money(
+        &self,
+        signer: &Signer,
+        receiver_id: &AccountId,
+        amount: Balance,
+    ) -> SignedTransaction {
+        SignedTransaction::send_money(
+            self.next_nonce(signer),
+            signer.get_account_id(),
+            receiver_id.clone(),
+            signer,
+            amount,
+            self.head_hash(),
+        )
+    }
+
+    /// Deploys `code` to `signer`'s own account.
+    pub fn tx_deploy_contract(&self, signer: &Signer, code: Vec<u8>) -> SignedTransaction {
+        SignedTransaction::deploy_contract(
+            self.next_nonce(signer),
+            &signer.get_account_id(),
+            code,
+            signer,
+            self.head_hash(),
+        )
+    }
+
+    pub fn tx_call(
+        &self,
+        signer: &Signer,
+        contract_id: &AccountId,
+        method_name: &str,
+        args: Vec<u8>,
+        deposit: Balance,
+        gas: Gas,
+    ) -> SignedTransaction {
+        SignedTransaction::call(
+            self.next_nonce(signer),
+            signer.get_account_id(),
+            contract_id.clone(),
+            signer,
+            deposit,
+            method_name.to_string(),
+            args,
+            gas,
+            self.head_hash(),
+        )
+    }
+
+    /// Creates `new_account_id` with `amount` and a full access key `public_key`.
+    pub fn tx_create_account(
+        &self,
+        signer: &Signer,
+        new_account_id: &AccountId,
+        amount: Balance,
+        public_key: PublicKey,
+    ) -> SignedTransaction {
+        SignedTransaction::create_account(
+            self.next_nonce(signer),
+            signer.get_account_id(),
+            new_account_id.clone(),
+            amount,
+            public_key,
+            signer,
+            self.head_hash(),
+        )
+    }
+
+    /// Deletes `signer`'s own account and sends its balance to `beneficiary_id`.
+    pub fn tx_delete_account(
+        &self,
+        signer: &Signer,
+        beneficiary_id: &AccountId,
+    ) -> SignedTransaction {
+        SignedTransaction::delete_account(
+            self.next_nonce(signer),
+            signer.get_account_id(),
+            signer.get_account_id(),
+            beneficiary_id.clone(),
+            signer,
+            self.head_hash(),
+        )
+    }
+
+    /// Sends `tx`, waits until it and all its receipts are final, and returns its success value.
+    /// Panics if it failed.
+    #[track_caller]
+    pub fn run_tx(&self, tx: &SignedTransaction) -> Vec<u8> {
+        let outcome = self.execute_tx(tx);
+        match &outcome.status {
+            FinalExecutionStatus::SuccessValue(value) => value.clone(),
+            _ => panic!("transaction failed: {outcome:?}"),
         }
     }
 
     /// Sends `tx` and waits until it and all its receipts are final.
-    pub fn send_tx_and_wait(&self, tx: &SignedTransaction) -> FinalExecutionOutcomeView {
+    pub fn execute_tx(&self, tx: &SignedTransaction) -> FinalExecutionOutcomeView {
         let response = self.call(|client| client.send_tx(tx.clone(), TxExecutionStatus::Final));
         response.unwrap().final_execution_outcome.unwrap().into_outcome()
     }

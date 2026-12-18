@@ -1,14 +1,10 @@
 use crate::cluster::{ClusterBuilder, Node, sleep, test_contract};
-use assert_matches::assert_matches;
 use near_async::time::Duration;
 use near_chain_configs::TrackedShardsConfig;
 use near_crypto::{InMemorySigner, KeyType, Signer};
-use near_primitives::action::{Action, FunctionCallAction, TransferAction};
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{Balance, BlockId, BlockReference, Gas, Nonce};
-use near_primitives::views::FinalExecutionStatus;
-use std::collections::HashMap;
+use near_primitives::types::{AccountId, Balance, BlockId, BlockReference, Gas};
 
 #[ignore_spice(
     "TODO(spice-test): the archival node cannot serve an early block after GC: UNKNOWN_BLOCK, DB Not Found Error: epoch block"
@@ -55,41 +51,20 @@ fn ultra_slow_test_replay_chain_from_archive() {
 
     // Setup: one account in each shard, each created by a validator and holding the test
     // contract.
-    let mut nonces = HashMap::new();
-    let mut next_nonce = |signer: &Signer| -> Nonce {
-        let nonce = nonces.entry(signer.get_account_id()).or_insert_with(|| rpc.next_nonce(signer));
-        *nonce += 1;
-        *nonce - 1
-    };
     let validators: Vec<Signer> = cluster.nodes[..2].iter().map(Node::signer).collect();
     let mut accounts = vec![];
     for (index, prefix) in ["aaa", "ggg", "lll", "rrr", "vvv"].into_iter().enumerate() {
         let creator = &validators[index % validators.len()];
-        let account_id = format!("{prefix}.{}", creator.get_account_id()).parse().unwrap();
-        let account = InMemorySigner::from_seed(account_id, KeyType::ED25519, prefix);
-        let create = SignedTransaction::create_account(
-            next_nonce(creator),
-            creator.get_account_id(),
-            account.get_account_id(),
-            Balance::from_near(1000),
-            account.public_key(),
-            creator,
-            rpc.head_hash(),
-        );
-        let outcome = rpc.send_tx_and_wait(&create);
-        assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_), "{outcome:?}");
+        let account_id: AccountId =
+            format!("{prefix}.{}", creator.get_account_id()).parse().unwrap();
+        let account = InMemorySigner::from_seed(account_id.clone(), KeyType::ED25519, prefix);
+        let amount = Balance::from_near(1000);
+        rpc.run_tx(&rpc.tx_create_account(creator, &account_id, amount, account.public_key()));
         accounts.push(account);
     }
     for account in &accounts {
-        let deploy = SignedTransaction::deploy_contract(
-            next_nonce(account),
-            &account.get_account_id(),
-            test_contract("backwards_compatible_rs_contract.wasm"),
-            account,
-            rpc.head_hash(),
-        );
-        let outcome = rpc.send_tx_and_wait(&deploy);
-        assert_matches!(outcome.status, FinalExecutionStatus::SuccessValue(_), "{outcome:?}");
+        let code = test_contract("backwards_compatible_rs_contract.wasm");
+        rpc.run_tx(&rpc.tx_deploy_contract(account, code));
     }
 
     // Apply: until GC has run for a while, keep sending transfers between the accounts, which
@@ -97,19 +72,11 @@ fn ultra_slow_test_replay_chain_from_archive() {
     let last_workload_height = epoch_length * (gc_num_epochs_to_keep + 2) + gc_blocks_limit;
     let mut step: u64 = 0;
     while rpc.head_height() <= last_workload_height {
-        let block_hash = rpc.head_hash();
         let txs: Vec<SignedTransaction> = match step % 3 {
             0 => {
                 let from = &accounts[step as usize % accounts.len()];
                 let to = &accounts[(step as usize + 1) % accounts.len()];
-                vec![SignedTransaction::from_actions(
-                    next_nonce(from),
-                    from.get_account_id(),
-                    to.get_account_id(),
-                    from,
-                    vec![Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(1) })],
-                    block_hash,
-                )]
+                vec![rpc.tx_send_money(from, &to.get_account_id(), Balance::from_yoctonear(1))]
             }
             kind => {
                 let (method, args) = if kind == 1 {
@@ -122,19 +89,9 @@ fn ultra_slow_test_replay_chain_from_archive() {
                 accounts
                     .iter()
                     .map(|account| {
-                        SignedTransaction::from_actions(
-                            next_nonce(account),
-                            account.get_account_id(),
-                            account.get_account_id(),
-                            account,
-                            vec![Action::FunctionCall(Box::new(FunctionCallAction {
-                                method_name: method.to_string(),
-                                args: args.clone(),
-                                gas: Gas::from_teragas(300),
-                                deposit: Balance::ZERO,
-                            }))],
-                            block_hash,
-                        )
+                        let contract = account.get_account_id();
+                        let gas = Gas::from_teragas(300);
+                        rpc.tx_call(account, &contract, method, args.clone(), Balance::ZERO, gas)
                     })
                     .collect()
             }
