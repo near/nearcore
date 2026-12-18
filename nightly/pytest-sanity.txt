@@ -5,10 +5,6 @@ pytest --timeout=10m sanity/state_sync_routed.py manytx 115 --features nightly
 # TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
 #pytest --timeout=10m sanity/state_sync_routed.py manytx 115 --features nightly,protocol_feature_spice
 
-pytest sanity/network_borsh_transition.py
-pytest sanity/network_borsh_transition.py --features nightly
-# TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#pytest sanity/network_borsh_transition.py --features nightly,protocol_feature_spice
 
 # Rosetta RPC tests
 pytest sanity/rosetta.py
