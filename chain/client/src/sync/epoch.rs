@@ -185,6 +185,10 @@ impl EpochSync {
     /// Whoever holds those keys can sign another history from that epoch on,
     /// and a proof of that history verifies.
     ///
+    /// The proof of the node's own chain always contains the anchor. A data
+    /// reset is only considered for a proof that ends above the head of the
+    /// node, see `MIN_EPOCH_SYNC_HORIZON_NUM_EPOCHS`.
+    ///
     /// Returns `None` on a node with no final block past genesis, since it has
     /// no history of its own.
     fn final_head_anchor(&self, chain: &Chain) -> Result<Option<EpochSyncAnchor>, Error> {

@@ -1,6 +1,9 @@
 use crate::config::Config;
 use near_async::time::Duration;
-use near_chain_configs::{DumpConfig, ExternalStorageLocation, MIN_GC_NUM_EPOCHS_TO_KEEP};
+use near_chain_configs::{
+    DumpConfig, ExternalStorageLocation, MIN_EPOCH_SYNC_HORIZON_NUM_EPOCHS,
+    MIN_GC_NUM_EPOCHS_TO_KEEP,
+};
 use near_config_utils::{ValidationError, ValidationErrors};
 use near_store::archive::cloud_storage::opener::CloudStorageOpener;
 use std::collections::HashSet;
@@ -39,6 +42,7 @@ impl<'a> ConfigValidator<'a> {
         self.validate_cloud_archival_config();
         self.validate_cold_store_config();
         self.validate_state_sync_config();
+        self.validate_epoch_sync_config();
         self.validate_tracked_shards_config();
 
         if self.config.consensus.min_block_production_delay
@@ -232,6 +236,19 @@ impl<'a> ConfigValidator<'a> {
         }
     }
 
+    fn validate_epoch_sync_config(&mut self) {
+        let Some(epoch_sync) = &self.config.epoch_sync else {
+            return;
+        };
+        let horizon = epoch_sync.epoch_sync_horizon_num_epochs;
+        if horizon < MIN_EPOCH_SYNC_HORIZON_NUM_EPOCHS {
+            let error_message = format!(
+                "'config.epoch_sync.epoch_sync_horizon_num_epochs': {horizon}, should be at least {MIN_EPOCH_SYNC_HORIZON_NUM_EPOCHS}.",
+            );
+            self.validation_errors.push_config_semantics_error(error_message);
+        }
+    }
+
     fn validate_cold_store_config(&mut self) {
         // Checking that if cold storage is configured, trie changes are definitely saved.
         // Unlike in the previous case, None is not a valid option here.
@@ -389,8 +406,8 @@ mod tests {
         recommended_gc_blocks_limit_for_block_delay, set_block_production_delay,
     };
     use near_chain_configs::{
-        CloudArchivalWriterConfig, GCConfig, MIN_BLOCK_PRODUCTION_DELAY, StateSyncConfig,
-        TrackedShardsConfig,
+        CloudArchivalWriterConfig, EpochSyncConfig, GCConfig, MIN_BLOCK_PRODUCTION_DELAY,
+        StateSyncConfig, TrackedShardsConfig,
     };
     use near_store::archive::cloud_storage::config::{
         CloudArchivalConfig, test_cloud_archival_config,
@@ -410,6 +427,16 @@ mod tests {
         let mut config = Config::default();
         config.tracked_shards_config = Some(TrackedShardsConfig::AllShards);
         config.tracked_shards = Some(vec![]);
+        validate_config(&config).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "epoch_sync_horizon_num_epochs': 1, should be at least 2")]
+    fn test_epoch_sync_horizon_below_minimum() {
+        let mut config = Config::default();
+        let mut epoch_sync = EpochSyncConfig::default();
+        epoch_sync.epoch_sync_horizon_num_epochs = 1;
+        config.epoch_sync = Some(epoch_sync);
         validate_config(&config).unwrap();
     }
 

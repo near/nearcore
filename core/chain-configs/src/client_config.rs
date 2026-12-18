@@ -433,7 +433,8 @@ fn default_stale_sync_hash_threshold() -> BlockHeightDelta {
 pub struct EpochSyncConfig {
     /// Number of epochs behind the network head beyond which the node will use
     /// epoch sync instead of header sync. At the consumption site, this is
-    /// multiplied by epoch_length to get the horizon in blocks.
+    /// multiplied by epoch_length to get the horizon in blocks. Must be at
+    /// least 2.
     #[serde(default = "default_epoch_sync_horizon_num_epochs")]
     pub epoch_sync_horizon_num_epochs: u64,
     /// Timeout for epoch sync requests. The node will continue retrying indefinitely even
@@ -443,8 +444,20 @@ pub struct EpochSyncConfig {
     pub timeout_for_epoch_sync: Duration,
 }
 
+/// The lowest `epoch_sync_horizon_num_epochs` a node starts with.
+///
+/// A node considers a data reset when its head plus the horizon is below the
+/// first block of the last epoch of an epoch sync proof plus
+/// `max(epoch_length, transaction_validity_period)`. The epoch manager keeps
+/// `transaction_validity_period` within two epochs, so with a horizon of two
+/// epochs or more that proof ends above the head of the node. It then has the
+/// epoch after the final head of the node, which the node looks up in the proof
+/// before the reset. With a shorter horizon the proof of the node's own chain
+/// can lack that epoch, and the node would turn it down every time.
+pub const MIN_EPOCH_SYNC_HORIZON_NUM_EPOCHS: u64 = 2;
+
 fn default_epoch_sync_horizon_num_epochs() -> u64 {
-    2
+    MIN_EPOCH_SYNC_HORIZON_NUM_EPOCHS
 }
 
 impl Default for EpochSyncConfig {

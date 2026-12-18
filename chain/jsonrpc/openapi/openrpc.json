@@ -4165,7 +4165,7 @@
         "properties": {
           "epoch_sync_horizon_num_epochs": {
             "default": 2,
-            "description": "Number of epochs behind the network head beyond which the node will use\nepoch sync instead of header sync. At the consumption site, this is\nmultiplied by epoch_length to get the horizon in blocks.",
+            "description": "Number of epochs behind the network head beyond which the node will use\nepoch sync instead of header sync. At the consumption site, this is\nmultiplied by epoch_length to get the horizon in blocks. Must be at\nleast 2.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
