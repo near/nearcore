@@ -175,6 +175,30 @@ fn smoke_test() {
     assert!(!sharded_contract_test_contract().is_empty());
 }
 
+#[test]
+fn encoder_built_contracts_pass_wasm_validation() {
+    let contracts = [
+        (
+            "LargeContract",
+            LargeContract { functions: 2, locals_per_function: 2, panic_imports: 2 }.make(),
+        ),
+        ("function_with_a_lot_of_nop", function_with_a_lot_of_nop(10)),
+        ("contract_with_num_globals", contract_with_num_globals(10)),
+        ("many_data_segments_contract", many_data_segments_contract(10)),
+        ("many_element_segments_contract", many_element_segments_contract(10)),
+        ("fallback_elements_contract", fallback_elements_contract(10, 2)),
+        ("max_blocks_contract", max_blocks_contract(2, 3)),
+        ("float_nan_loop_contract", float_nan_loop_contract()),
+        ("wide_arithmetic_loop_contract", wide_arithmetic_loop_contract()),
+        ("int_baseline_loop_contract", int_baseline_loop_contract()),
+    ];
+    let features = wasmparser_236::WasmFeatures::all();
+    for (name, code) in contracts {
+        let result = wasmparser_236::Validator::new_with_features(features).validate_all(&code);
+        assert!(result.is_ok(), "{name}: {:?}", result.err());
+    }
+}
+
 pub struct LargeContract {
     pub functions: u32,
     pub locals_per_function: u32,
@@ -306,16 +330,16 @@ pub fn many_data_segments_contract(num_segments: u32) -> Vec<u8> {
     let mut exports = ExportSection::new();
     exports.export("main", ExportKind::Func, 0);
     module.section(&exports);
-    let mut data = DataSection::new();
-    for i in 0..num_segments {
-        data.active(0, &ConstExpr::i32_const(0), [i as u8]);
-    }
-    module.section(&data);
     let mut code = CodeSection::new();
     let mut f = Function::new([]);
     f.instruction(&Instruction::End);
     code.function(&f);
     module.section(&code);
+    let mut data = DataSection::new();
+    for i in 0..num_segments {
+        data.active(0, &ConstExpr::i32_const(0), [i as u8]);
+    }
+    module.section(&data);
     module.finish()
 }
 

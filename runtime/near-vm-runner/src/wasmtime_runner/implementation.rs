@@ -1,7 +1,7 @@
 // See runtime/near-vm-runner/README.md why we need this.
 #![allow(clippy::duplicate_mod)]
 
-use super::{WASMTIME_VERSION, apply_version_specific_config, wasmtime};
+use super::{WASMTIME_VERSION, apply_version_specific_config, compilation_strategy, wasmtime};
 use crate::cache::get_contract_cache_key;
 use crate::compile_priority::CompilePriority;
 use crate::errors::ContractPrecompilatonResult;
@@ -37,7 +37,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use wasmtime::{
     CallHook, Engine, Extern, ExternType, Inlining, Instance, InstanceAllocationStrategy,
     InstancePre, Memory, ModuleExport, OptLevel, PoolingAllocationConfig, RegallocAlgorithm, Store,
-    StoreLimits, StoreLimitsBuilder, Strategy, Val, WasmBacktraceDetails,
+    StoreLimits, StoreLimitsBuilder, Val, WasmBacktraceDetails,
 };
 
 mod load;
@@ -197,12 +197,7 @@ fn apply_compiler_config(config: &mut wasmtime::Config, max_memory_size: usize) 
         .memory_init_cow(true)
         // Wasm stack metering is implemented by instrumentation, we don't want wasmtime to trap before that
         .max_wasm_stack(1024 * 1024 * 1024)
-        // Winch on x86_64 (production); Cranelift elsewhere
-        // (e.g. aarch64 development environment) since Winch on
-        // aarch64 lacks wide-arithmetic support in wasmtime 45.
-        // TODO: drop the Cranelift fallback once a wasmtime release
-        // adds wide-arithmetic to Winch on aarch64.
-        .strategy(if cfg!(target_arch = "x86_64") { Strategy::Winch } else { Strategy::Cranelift })
+        .strategy(compilation_strategy())
         // No-op for Winch wasm bodies (single-pass codegen, no opt
         // pipeline).
         .cranelift_opt_level(OptLevel::None)

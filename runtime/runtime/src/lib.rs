@@ -3012,6 +3012,14 @@ impl Runtime {
                 ValidateReceiptMode::ExistingReceipt,
             )
             .map_err(RuntimeError::ReceiptValidationError)?;
+            // Spice chunks carry no receipts, so record every incoming receipt here, as a partial
+            // chunk stores it without spice.
+            if ProtocolFeature::Spice.enabled(protocol_version) {
+                processing_state.processed_receipts.push(ProcessedReceipt {
+                    receipt: receipt.clone(),
+                    source: ReceiptSource::Incoming,
+                });
+            }
             if processing_state.total.compute >= compute_limit
                 || processing_state.state_update.trie.check_proof_size_limit_exceed()
                 || processing_state.state_update.contract_compilation_limit_reached()

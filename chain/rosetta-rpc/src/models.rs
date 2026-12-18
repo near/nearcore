@@ -904,47 +904,6 @@ pub(crate) struct Operation {
     pub metadata: Option<OperationMetadata>,
 }
 
-/// This is Operation which mustn't contain DelegateActionOperation.
-///
-/// This struct is needed to avoid the recursion when Action/DelegateAction is deserialized.
-///
-/// Important: Don't make the inner Action public, this must only be constructed
-/// through the correct interface that ensures the inner Action is actually not
-/// a delegate action. That would break an assumption of this type, which we use
-/// in several places. For example, borsh de-/serialization relies on it. If the
-/// invariant is broken, we may end up with a `Transaction` or `Receipt` that we
-/// can serialize but deserializing it back causes a parsing error.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ToSchema)]
-pub(crate) struct NonDelegateActionOperation(crate::models::Operation);
-
-impl From<NonDelegateActionOperation> for crate::models::Operation {
-    fn from(action: NonDelegateActionOperation) -> Self {
-        action.0
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize, PartialEq, Clone, Debug, thiserror::Error)]
-#[error("Delegate operation cannot contain a delegate operation")]
-pub struct IsDelegateOperation;
-
-impl TryFrom<crate::models::Operation> for NonDelegateActionOperation {
-    type Error = IsDelegateOperation;
-
-    fn try_from(operation: crate::models::Operation) -> Result<Self, IsDelegateOperation> {
-        if matches!(operation.type_, crate::models::OperationType::DelegateAction) {
-            Err(IsDelegateOperation)
-        } else {
-            Ok(Self(operation))
-        }
-    }
-}
-
-impl From<IsDelegateOperation> for crate::errors::ErrorKind {
-    fn from(value: IsDelegateOperation) -> Self {
-        crate::errors::ErrorKind::InvalidInput(value.to_string())
-    }
-}
-
 /// The operation_identifier uniquely identifies an operation within a
 /// transaction.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ToSchema)]
