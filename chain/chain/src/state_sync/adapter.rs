@@ -742,8 +742,8 @@ impl ChainStateSyncAdapter {
             return Ok(false);
         }
 
-        Ok(self.chain_store.is_on_current_chain(&sync_header)
-            && self.chain_store.is_on_current_chain(header))
+        Ok(self.chain_store.is_on_current_chain(&sync_header)?
+            && self.chain_store.is_on_current_chain(header)?)
     }
 
     pub fn set_state_part(

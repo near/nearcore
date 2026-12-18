@@ -3232,7 +3232,7 @@ impl Chain {
         let last_final_block_hash = *self.head_header()?.last_final_block();
         let last_final_height = self.get_block_header(&last_final_block_hash)?.height();
         for hdr in block_headers {
-            if hdr.height() > last_final_height || !self.chain_store.is_on_current_chain(hdr) {
+            if hdr.height() > last_final_height || !self.chain_store.is_on_current_chain(hdr)? {
                 return Err(Error::Other(format!("{} not on current chain", hdr.hash())));
             }
         }

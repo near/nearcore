@@ -280,7 +280,7 @@ fn find_common_header(
 ) -> Option<Arc<BlockHeader>> {
     for hash in hashes {
         if let Ok(header) = chain_store.get_block_header(hash) {
-            if chain_store.is_on_current_chain(&header) {
+            if chain_store.is_on_current_chain(&header).unwrap_or(false) {
                 return Some(header);
             }
         }
