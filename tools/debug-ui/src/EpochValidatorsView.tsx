@@ -246,6 +246,8 @@ export const EpochValidatorsView = ({ addr }: EpochValidatorViewProps) => {
         error: epochError,
         isLoading: epochIsLoading,
         isFetching,
+        isPreviousData,
+        dataUpdatedAt,
     } = useQuery<EpochInfoResponse, Error>(['epochInfo', addr, currentEpochId], () => fetchEpochInfo(addr, currentEpochId), {
         onSuccess: (data) => {
             if (!isValidEpochData(data)) {
@@ -335,6 +337,55 @@ export const EpochValidatorsView = ({ addr }: EpochValidatorViewProps) => {
         }
 
         navigateToEpoch(epochs[targetIndex].epoch_id);
+    };
+
+    // Export only the selected epoch's participation counters. Do not combine
+    // them with the separately fetched head or protocol version tracker.
+    const exportEpochEvidence = () => {
+        if (!epochs || isFetching || isPreviousData || !dataUpdatedAt) return;
+        const selected = epochs[1];
+        if (currentEpochId !== null && selected.epoch_id !== currentEpochId) return;
+        const info = selected.validator_info;
+        if (!info || !Array.isArray(info.current_validators)) return;
+        const counter = (value: unknown) =>
+            typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+                ? value.toString()
+                : null;
+        const evidence = {
+            version: 1,
+            requested_epoch_id: currentEpochId,
+            observed_epoch_id: selected.epoch_id,
+            observed_epoch_height: counter(selected.epoch_height),
+            observed_start_height: counter(selected.height),
+            fetched_at: new Date(dataUpdatedAt).toISOString(),
+            validators: info.current_validators.map((validator) => ({
+                account_id: validator.account_id,
+                blocks: {
+                    produced: counter(validator.num_produced_blocks),
+                    expected: counter(validator.num_expected_blocks),
+                },
+                chunks: {
+                    produced: counter(validator.num_produced_chunks),
+                    expected: counter(validator.num_expected_chunks),
+                },
+                endorsements: {
+                    produced: counter(validator.num_produced_endorsements),
+                    expected: counter(validator.num_expected_endorsements),
+                },
+            })),
+        };
+        const blob = new Blob([JSON.stringify(evidence, null, 2) + '\n'], {
+            type: 'application/json',
+        });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'epoch-validator-evidence.json';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        // Allow the browser to begin reading the download before revoking.
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
 
     const handleButtonClick = async () => {
@@ -567,6 +618,17 @@ export const EpochValidatorsView = ({ addr }: EpochValidatorViewProps) => {
                 onChange={handleEpochIdInput}
             />
             <button onClick={handleButtonClick}>Show Validators</button>
+            <button
+                onClick={exportEpochEvidence}
+                disabled={
+                    !epochs?.[1].validator_info ||
+                    isFetching ||
+                    isPreviousData ||
+                    !dataUpdatedAt ||
+                    (currentEpochId !== null && epochs[1].epoch_id !== currentEpochId)
+                }>
+                Download epoch participation JSON
+            </button>
             {showNotFound && (
                 <div className="error">
                     Epoch {currentEpochId ? <code>{currentEpochId}</code> : ''} not found.
