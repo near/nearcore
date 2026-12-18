@@ -226,10 +226,10 @@ impl ChainStoreAdapter {
     /// Returns if given block header is on the current chain.
     ///
     /// This is done by fetching header by height and checking that it's the
-    /// same one as provided. A height without a block on the current chain gives false.
-    pub fn is_on_current_chain(&self, header: &BlockHeader) -> bool {
-        self.get_block_header_by_height(header.height())
-            .is_ok_and(|chain_header| chain_header.hash() == header.hash())
+    /// same one as provided.
+    pub fn is_on_current_chain(&self, header: &BlockHeader) -> Result<bool, Error> {
+        let chain_header = self.get_block_header_by_height(header.height())?;
+        Ok(chain_header.hash() == header.hash())
     }
 
     pub fn get_next_block_hash(&self, hash: &CryptoHash) -> Result<CryptoHash, Error> {
@@ -357,6 +357,14 @@ impl ChainStoreAdapter {
             self.store.get_ser(DBCol::BlockOrdinal, &index_to_bytes(block_ordinal)),
             format_args!("BLOCK ORDINAL: {}", block_ordinal),
         )
+    }
+
+    pub fn get_block_merkle_tree_from_ordinal(
+        &self,
+        block_ordinal: NumBlocks,
+    ) -> Result<PartialMerkleTree, Error> {
+        let block_hash = self.get_block_hash_from_ordinal(block_ordinal)?;
+        self.get_block_merkle_tree(&block_hash)
     }
 
     pub fn get_epoch_light_client_block(
