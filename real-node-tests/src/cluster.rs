@@ -1,11 +1,16 @@
+use near_chain_configs::{Genesis, GenesisValidationMode};
 use near_crypto::{InMemorySigner, Signer};
+use near_network::tcp::ListenerAddr;
 use near_primitives::hash::CryptoHash;
 use near_primitives::serialize::to_base64;
+use near_primitives::state_record::StateRecord;
 use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{AccountId, BlockHeight, Nonce};
+use near_primitives::types::{AccountId, Balance, BlockHeight, Nonce};
+use near_store::config::SplitStorageConfig;
+use nearcore::config::Config;
 use serde_json::{Value, json};
 use std::fs;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -36,9 +41,9 @@ pub struct ClusterBuilder {
     num_validators: usize,
     num_non_validators: usize,
     num_shards: usize,
-    genesis_changes: Vec<Box<dyn Fn(&mut Value)>>,
-    config: Value,
-    node_configs: Vec<(usize, Value)>,
+    genesis_changes: Vec<Box<dyn Fn(&mut Genesis)>>,
+    config_changes: Vec<Box<dyn Fn(&mut Config)>>,
+    node_config_changes: Vec<(usize, Box<dyn Fn(&mut Config)>)>,
 }
 
 impl ClusterBuilder {
@@ -48,8 +53,8 @@ impl ClusterBuilder {
             num_non_validators: 0,
             num_shards: 1,
             genesis_changes: vec![],
-            config: json!({}),
-            node_configs: vec![],
+            config_changes: vec![],
+            node_config_changes: vec![],
         }
     }
 
@@ -69,25 +74,25 @@ impl ClusterBuilder {
     }
 
     pub fn epoch_length(self, epoch_length: u64) -> Self {
-        self.genesis(move |genesis| genesis["epoch_length"] = json!(epoch_length))
+        self.genesis(move |genesis| genesis.config.epoch_length = epoch_length)
     }
 
     /// Edits every node's genesis. A transaction validity period longer than two epochs is cut
     /// to two epochs afterwards, the most `neard` accepts.
-    pub fn genesis(mut self, change: impl Fn(&mut Value) + 'static) -> Self {
+    pub fn genesis(mut self, change: impl Fn(&mut Genesis) + 'static) -> Self {
         self.genesis_changes.push(Box::new(change));
         self
     }
 
-    /// Merges `config` into every node's config: objects merge key by key, other values replace.
-    pub fn config(mut self, config: Value) -> Self {
-        merge(&mut self.config, &config);
+    /// Edits every node's config.
+    pub fn config(mut self, change: impl Fn(&mut Config) + 'static) -> Self {
+        self.config_changes.push(Box::new(change));
         self
     }
 
-    /// Merges `config` into the config of node `index`, after [`Self::config`].
-    pub fn node_config(mut self, index: usize, config: Value) -> Self {
-        self.node_configs.push((index, config));
+    /// Edits the config of node `index`, after [`Self::config`].
+    pub fn node_config(mut self, index: usize, change: impl Fn(&mut Config) + 'static) -> Self {
+        self.node_config_changes.push((index, Box::new(change)));
         self
     }
 
@@ -110,59 +115,54 @@ impl ClusterBuilder {
 
         let num_nodes = self.num_validators + self.num_non_validators;
         let ports: Vec<(u16, u16)> = (0..num_nodes).map(|_| (free_port(), free_port())).collect();
-        let boot_node = {
-            let node_key = read_json(&dir.path().join("test0/node_key.json"));
-            format!("{}@127.0.0.1:{}", node_key["public_key"].as_str().unwrap(), ports[0].0)
+        let public_addr = |index: usize, port: u16| {
+            let node_key = read_json(&dir.path().join(format!("test{index}/node_key.json")));
+            format!("{}@127.0.0.1:{port}", node_key["public_key"].as_str().unwrap())
         };
+        let boot_node = public_addr(0, ports[0].0);
         let mut nodes = vec![];
         for (index, (network_port, rpc_port)) in ports.into_iter().enumerate() {
             let home = dir.path().join(format!("test{index}"));
-            let mut genesis = read_json(&home.join("genesis.json"));
+            let mut genesis =
+                Genesis::from_file(home.join("genesis.json"), GenesisValidationMode::UnsafeFast)
+                    .unwrap();
             for change in &self.genesis_changes {
                 change(&mut genesis);
             }
-            let max_validity_period = 2 * genesis["epoch_length"].as_u64().unwrap();
-            if genesis["transaction_validity_period"].as_u64().unwrap() > max_validity_period {
-                genesis["transaction_validity_period"] = json!(max_validity_period);
+            let max_validity_period = 2 * genesis.config.epoch_length;
+            if genesis.config.transaction_validity_period > max_validity_period {
+                genesis.config.transaction_validity_period = max_validity_period;
             }
-            write_json(&home.join("genesis.json"), &genesis);
-            let node_key = read_json(&home.join("node_key.json"));
-            let public_addr =
-                format!("{}@127.0.0.1:{network_port}", node_key["public_key"].as_str().unwrap());
-            let mut config = read_json(&home.join("config.json"));
-            merge(
-                &mut config,
-                &json!({
-                    "network": {
-                        "addr": format!("127.0.0.1:{network_port}"),
-                        "public_addrs": [public_addr.clone()],
-                        "allow_private_ip_in_public_addrs": true,
-                    },
-                    "rpc": { "addr": format!("127.0.0.1:{rpc_port}") },
-                    "consensus": { "min_num_peers": usize::from(num_nodes > 1) },
-                }),
-            );
-            merge(&mut config, &self.config);
-            for (_, node_config) in self.node_configs.iter().filter(|(i, _)| *i == index) {
-                merge(&mut config, node_config);
+            genesis.to_file(home.join("genesis.json"));
+
+            let public_addr = public_addr(index, network_port);
+            let mut config = Config::from_file_skip_validation(&home.join("config.json")).unwrap();
+            config.network.addr = format!("127.0.0.1:{network_port}");
+            config.network.public_addrs = vec![public_addr.parse().unwrap()];
+            config.network.allow_private_ip_in_public_addrs = true;
+            config.rpc.as_mut().unwrap().addr =
+                ListenerAddr::new(SocketAddr::from(([127, 0, 0, 1], rpc_port)));
+            config.consensus.min_num_peers = usize::from(num_nodes > 1);
+            for change in &self.config_changes {
+                change(&mut config);
             }
-            // An archival node keeps old data in a cold store, as the pytest cluster sets up.
-            if config["archive"] == json!(true) && config.get("cold_store").is_none() {
-                let mut cold_store = config["store"].clone();
-                cold_store["path"] = json!("cold-data");
-                merge(
-                    &mut config,
-                    &json!({
-                        "cold_store": cold_store,
-                        "save_trie_changes": true,
-                        "split_storage": {
-                            "enable_split_storage_view_client": true,
-                            "cold_store_loop_sleep_duration": { "secs": 0, "nanos": 100_000_000 },
-                        },
-                    }),
-                );
+            for (_, change) in self.node_config_changes.iter().filter(|(i, _)| *i == index) {
+                change(&mut config);
             }
-            write_json(&home.join("config.json"), &config);
+            // An archival node keeps old data in a cold store.
+            if config.archive && config.cold_store.is_none() {
+                let mut cold_store = config.store.clone();
+                cold_store.path = Some("cold-data".into());
+                config.cold_store = Some(cold_store);
+                config.save_trie_changes = Some(true);
+                config.split_storage = Some(SplitStorageConfig {
+                    enable_split_storage_view_client: true,
+                    cold_store_loop_sleep_duration: near_async::time::Duration::milliseconds(100),
+                    ..SplitStorageConfig::default()
+                });
+            }
+            config.write_to_file(&home.join("config.json")).unwrap();
+
             let boot_nodes = (index > 0).then(|| boot_node.clone());
             let rpc_client = reqwest::blocking::Client::new();
             nodes.push(Node { home, public_addr, rpc_port, rpc_client, boot_nodes, process: None });
@@ -208,7 +208,7 @@ impl Node {
         }
         command
             .env("RUST_BACKTRACE", "1")
-            // Lets a test start nodes with `adversarial_mode`, as the pytest cluster does.
+            // Lets a test start nodes with `adversarial_mode`.
             .env("ADVERSARY_CONSENT", "1")
             .env("RUST_LOG", std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()))
             .stdin(Stdio::null())
@@ -257,13 +257,13 @@ impl Node {
         self.boot_nodes = Some(boot_node);
     }
 
-    /// Merges `changes` into the node's config file. A running node only sees some of them, after
+    /// Edits the node's config file. A running node only sees some changes, after
     /// [`Self::reload_config`]; the rest apply at its next start.
-    pub fn update_config(&self, changes: Value) {
+    pub fn update_config(&self, change: impl FnOnce(&mut Config)) {
         let path = self.home.join("config.json");
-        let mut config = read_json(&path);
-        merge(&mut config, &changes);
-        write_json(&path, &config);
+        let mut config = Config::from_file_skip_validation(&path).unwrap();
+        change(&mut config);
+        config.write_to_file(&path).unwrap();
     }
 
     /// Kills the node and starts it again.
@@ -403,25 +403,24 @@ fn neard_binary() -> PathBuf {
         .expect("no neard binary: build one with the tests' features and set NEARD_PATH")
 }
 
+/// Sets the stake of validator `account_id` at genesis, in its validator entry and its account.
+pub fn set_stake(genesis: &mut Genesis, account_id: &str, stake: Balance) {
+    let validator =
+        genesis.config.validators.iter_mut().find(|v| v.account_id == account_id).unwrap();
+    validator.amount = stake;
+    for record in &mut genesis.force_read_records().0 {
+        if let StateRecord::Account { account_id: id, account } = record {
+            if id == account_id {
+                account.set_locked(stake).unwrap();
+            }
+        }
+    }
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 fn read_json(path: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
-}
-
-fn write_json(path: &Path, value: &Value) {
-    fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
-}
-
-fn merge(value: &mut Value, changes: &Value) {
-    match (value, changes) {
-        (Value::Object(value), Value::Object(changes)) => {
-            for (key, change) in changes {
-                merge(value.entry(key.clone()).or_insert(Value::Null), change);
-            }
-        }
-        (value, change) => *value = change.clone(),
-    }
 }

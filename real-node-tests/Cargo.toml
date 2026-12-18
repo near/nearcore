@@ -13,16 +13,37 @@ workspace = true
 
 [dev-dependencies]
 borsh.workspace = true
+near-async.workspace = true
+near-chain-configs.workspace = true
 near-crypto = { workspace = true, features = ["rand"] }
+near-network.workspace = true
 near-primitives = { workspace = true, features = ["test_utils"] }
+near-store.workspace = true
 near-test-macros.workspace = true
+nearcore = { workspace = true, features = ["json_rpc"] }
 reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
-# The tests run a separately built `neard`. These features only select which tests run and how;
-# build `neard` with the same features.
+# The tests run a separately built `neard`; build it with the same features. They also pass to
+# the crates whose config and genesis types the tests edit, so those match the `neard` build.
 [features]
-nightly = []
-protocol_feature_spice = []
-test_features = []
+nightly = [
+    "near-chain-configs/nightly",
+    "near-network/nightly",
+    "near-primitives/nightly",
+    "near-store/nightly",
+    "nearcore/nightly",
+]
+protocol_feature_spice = [
+    "near-chain-configs/protocol_feature_spice",
+    "near-primitives/protocol_feature_spice",
+    "near-store/protocol_feature_spice",
+    "nearcore/protocol_feature_spice",
+]
+test_features = [
+    "near-network/test_features",
+    "near-primitives/test_features",
+    "near-store/test_features",
+    "nearcore/test_features",
+]

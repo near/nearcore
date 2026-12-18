@@ -1,4 +1,5 @@
-use crate::cluster::ClusterBuilder;
+use crate::cluster::{ClusterBuilder, set_stake};
+use near_chain_configs::TrackedShardsConfig;
 use near_primitives::action::{Action, TransferAction};
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::Balance;
@@ -15,30 +16,24 @@ fn ultra_slow_test_validator_switch_key_quick() {
     // tracks the shards it gets once it holds `test0`'s key. `test0` has a bit more stake than
     // `test1`, so their places in the validator set do not swap because of rewards.
     let epoch_length = 20;
-    let default_stake: u128 = 50_000_000_000_000_000_000_000_000_000_000;
-    let stake_delta: u128 = 5_000_000_000_000_000_000_000_000_000_000;
+    let default_stake = Balance::from_near(50_000_000);
+    let stake_delta = Balance::from_near(5_000_000);
     let mut cluster = ClusterBuilder::new()
         .validators(2)
         .non_validators(1)
         .shards(3)
         .epoch_length(epoch_length)
         .genesis(move |genesis| {
-            genesis["block_producer_kickout_threshold"] = json!(10);
-            genesis["chunk_producer_kickout_threshold"] = json!(10);
-            let higher = (default_stake + stake_delta).to_string();
-            let lower = (default_stake - stake_delta).to_string();
-            genesis["validators"][0]["amount"] = json!(higher);
-            genesis["validators"][1]["amount"] = json!(lower);
-            genesis["records"][0]["Account"]["account"]["locked"] = json!(higher);
-            genesis["records"][2]["Account"]["account"]["locked"] = json!(lower);
+            genesis.config.block_producer_kickout_threshold = 10;
+            genesis.config.chunk_producer_kickout_threshold = 10;
+            set_stake(genesis, "test0", default_stake.checked_add(stake_delta).unwrap());
+            set_stake(genesis, "test1", default_stake.checked_sub(stake_delta).unwrap());
         })
-        .node_config(
-            2,
-            json!({
-                "tracked_shards_config": { "ShadowValidator": "test0" },
-                "store": { "load_mem_tries_for_tracked_shards": true },
-            }),
-        )
+        .node_config(2, |config| {
+            config.tracked_shards_config =
+                Some(TrackedShardsConfig::ShadowValidator("test0".parse().unwrap()));
+            config.store.load_memtries_for_tracked_shards = true;
+        })
         .start();
     let (old, new) = (0, 2);
 

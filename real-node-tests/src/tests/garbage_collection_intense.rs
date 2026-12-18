@@ -1,6 +1,8 @@
-use crate::cluster::{ClusterBuilder, Node, test_contract};
+use crate::cluster::{ClusterBuilder, Node, set_stake, test_contract};
+use near_chain_configs::AdversarialMode;
 use near_crypto::Signer;
 use near_primitives::action::{Action, FunctionCallAction};
+use near_primitives::shard_layout::ShardLayout;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, Gas, Nonce};
 use serde_json::json;
@@ -15,31 +17,28 @@ fn ultra_slow_test_garbage_collection_intense() {
         .validators(2)
         .epoch_length(epoch_length)
         .genesis(|genesis| {
-            genesis["num_block_producer_seats"] = json!(5);
-            genesis["chunk_producer_kickout_threshold"] = json!(80);
-            genesis["shard_layout"] = json!({ "V0": { "num_shards": 1, "version": 1 } });
-            genesis["validators"][0]["amount"] = json!("110000000000000000000000000000000");
-            genesis["records"][0]["Account"]["account"]["locked"] =
-                json!("110000000000000000000000000000000");
-            genesis["total_supply"] = json!("3060000000000000000000000000000000");
+            genesis.config.num_block_producer_seats = 5;
+            genesis.config.chunk_producer_kickout_threshold = 80;
+            #[allow(deprecated)]
+            let shard_layout = ShardLayout::v0(1, 1);
+            genesis.config.shard_layout = shard_layout;
+            set_stake(genesis, "test0", Balance::from_near(110_000_000));
+            genesis.config.total_supply = Balance::from_near(3_060_000_000);
         })
-        .config(json!({
-            "consensus": {
-                "min_block_production_delay": { "secs": 0, "nanos": 150_000_000 },
-                "max_block_production_delay": { "secs": 0, "nanos": 600_000_000 },
-                "max_block_wait_delay": { "secs": 0, "nanos": 600_000_000 },
-            },
-            "gc_step_period": { "secs": 0, "nanos": 100_000_000 },
-            "rpc": {
-                "polling_config": {
-                    "polling_interval": { "secs": 0, "nanos": 10_000_000 },
-                    "polling_timeout": { "secs": 10, "nanos": 0 },
-                },
-            },
-            "save_tx_outcomes": true,
+        .config(|config| {
+            config.consensus.min_block_production_delay =
+                near_async::time::Duration::milliseconds(150);
+            config.consensus.max_block_production_delay =
+                near_async::time::Duration::milliseconds(600);
+            config.consensus.max_block_wait_delay = near_async::time::Duration::milliseconds(600);
+            config.gc.gc_step_period = near_async::time::Duration::milliseconds(100);
+            let polling = &mut config.rpc.as_mut().unwrap().polling_config;
+            polling.polling_interval = near_async::time::Duration::milliseconds(10);
+            polling.polling_timeout = near_async::time::Duration::seconds(10);
+            config.save_tx_outcomes = Some(true);
             // Enables the `adv_check_store` RPC.
-            "adversarial_mode": "Rpc",
-        }))
+            config.adversarial_mode = AdversarialMode::Rpc;
+        })
         .start();
     let [validator, sender] = &cluster.nodes[..] else { unreachable!() };
     let signer = validator.signer();

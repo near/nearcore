@@ -1,7 +1,8 @@
 use crate::cluster::{ClusterBuilder, Node};
+use near_chain_configs::TrackedShardsConfig;
 use near_primitives::action::{Action, DeleteAccountAction, TransferAction};
 use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{AccountId, Balance};
+use near_primitives::types::{AccountId, Balance, ShardId};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -17,14 +18,15 @@ fn ultra_slow_test_catchup_flat_storage_deletions() {
     let mut cluster = ClusterBuilder::new()
         .non_validators(1)
         .epoch_length(epoch_length)
-        .node_config(0, json!({ "tracked_shards_config": "AllShards" }))
-        .node_config(
-            1,
-            json!({
-                "tracked_shards_config": { "Schedule": [[0], [0], [], []] },
-                "consensus": { "state_sync_p2p_timeout": { "secs": 0, "nanos": 500_000_000 } },
-            }),
-        )
+        .node_config(0, |config| {
+            config.tracked_shards_config = Some(TrackedShardsConfig::AllShards)
+        })
+        .node_config(1, |config| {
+            let shard = ShardId::new(0);
+            config.tracked_shards_config =
+                Some(TrackedShardsConfig::Schedule(vec![vec![shard], vec![shard], vec![], vec![]]));
+            config.consensus.state_sync_p2p_timeout = near_async::time::Duration::milliseconds(500);
+        })
         .start();
     let validator_account = cluster.nodes[0].account_id();
     let observer_account = cluster.nodes[1].account_id();

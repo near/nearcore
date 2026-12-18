@@ -1,4 +1,5 @@
 use crate::cluster::{ClusterBuilder, Node, test_contract};
+use near_chain_configs::TrackedShardsConfig;
 use near_primitives::action::{Action, FunctionCallAction};
 use near_primitives::hash::CryptoHash;
 use near_primitives::transaction::SignedTransaction;
@@ -18,7 +19,9 @@ fn ultra_slow_test_slow_chunk() {
         .non_validators(1)
         .shards(4)
         .epoch_length(100)
-        .node_config(4, json!({ "tracked_shards_config": "AllShards" }))
+        .node_config(4, |config| {
+            config.tracked_shards_config = Some(TrackedShardsConfig::AllShards)
+        })
         .start();
     let rpc = &cluster.nodes[4];
     // The chain is slow to warm up, and missing blocks there would also cause missing chunks.

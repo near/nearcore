@@ -1,5 +1,7 @@
 use crate::cluster::{ClusterBuilder, Node, wait_for};
+use near_chain_configs::TrackedShardsConfig;
 use near_primitives::action::{Action, TransferAction};
+use near_primitives::num_rational::Rational32;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, Nonce};
 use serde_json::{Value, json};
@@ -22,24 +24,25 @@ fn ultra_slow_test_state_sync_routed() {
         .non_validators(3)
         .epoch_length(10)
         .genesis(|genesis| {
-            genesis["min_gas_price"] = json!("0");
-            genesis["max_inflation_rate"] = json!([0, 1]);
-            genesis["block_producer_kickout_threshold"] = json!(80);
+            genesis.config.min_gas_price = Balance::ZERO;
+            genesis.config.max_inflation_rate = Rational32::new(0, 1);
+            genesis.config.block_producer_kickout_threshold = 80;
         })
-        .config(json!({
-            "tracked_shards_config": "AllShards",
-            "consensus": { "state_sync_p2p_timeout": { "secs": 0, "nanos": 500_000_000 } },
+        .config(|config| {
+            config.tracked_shards_config = Some(TrackedShardsConfig::AllShards);
+            config.consensus.state_sync_p2p_timeout = near_async::time::Duration::milliseconds(500);
             // With short test epochs, the default of 100 puts the trigger past the last block a
             // node in state sync can verify.
-            "state_sync": { "stale_sync_hash_threshold": 5 },
-        }))
+            config.state_sync.get_or_insert_with(Default::default).stale_sync_hash_threshold = 5;
+        })
         .build();
     let addr = |index: usize| cluster.nodes[index].network_socket_addr().to_string();
     let (validator0, validator1, late) = (addr(0), addr(1), addr(4));
     for index in [0, 1] {
-        cluster.nodes[index].update_config(json!({ "network": { "blacklist": [late.clone()] } }));
+        cluster.nodes[index].update_config(|config| config.network.blacklist = vec![late.clone()]);
     }
-    cluster.nodes[4].update_config(json!({ "network": { "blacklist": [validator0, validator1] } }));
+    cluster.nodes[4]
+        .update_config(|config| config.network.blacklist = vec![validator0, validator1]);
     // Every node boots from the first observer, since the validators blacklist the late node.
     let boot_node = cluster.nodes[2].public_addr.clone();
     for index in [3, 0, 1, 4] {

@@ -1,6 +1,8 @@
 use crate::cluster::{ClusterBuilder, Node, test_contract};
+use near_chain_configs::TrackedShardsConfig;
 use near_crypto::{InMemorySigner, KeyType, Signer};
 use near_primitives::action::{Action, FunctionCallAction, TransferAction};
+use near_primitives::shard_layout::ShardLayout;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, Gas, Nonce};
 use serde_json::json;
@@ -23,28 +25,29 @@ fn ultra_slow_test_replay_chain_from_archive() {
         .shards(5)
         .epoch_length(epoch_length)
         .genesis(|genesis| {
-            genesis["genesis_height"] = json!(0);
-            genesis["shard_layout"] = json!({
-                "V1": {
-                    "boundary_accounts": ["fff", "kkk", "ppp", "uuu"],
-                    "version": 2,
-                    "shards_split_map": null,
-                    "to_parent_shard_map": null,
-                },
-            });
-            genesis["block_producer_kickout_threshold"] = json!(0);
-            genesis["chunk_producer_kickout_threshold"] = json!(0);
+            genesis.config.genesis_height = 0;
+            let boundaries = ["fff", "kkk", "ppp", "uuu"].map(|account| account.parse().unwrap());
+            #[allow(deprecated)]
+            let shard_layout = ShardLayout::v1(boundaries.to_vec(), None, 2);
+            genesis.config.shard_layout = shard_layout;
+            genesis.config.block_producer_kickout_threshold = 0;
+            genesis.config.chunk_producer_kickout_threshold = 0;
         })
-        .config(json!({
-            "consensus": { "state_sync_p2p_timeout": { "secs": 0, "nanos": 500_000_000 } },
-            "gc_num_epochs_to_keep": gc_num_epochs_to_keep,
-            "gc_blocks_limit": gc_blocks_limit,
-            "gc_step_period": { "secs": 0, "nanos": 100_000_000 },
-        }))
-        .node_config(0, json!({ "tracked_shards_config": "NoShards" }))
-        .node_config(1, json!({ "tracked_shards_config": "NoShards" }))
-        .node_config(2, json!({ "tracked_shards_config": "AllShards" }))
-        .node_config(3, json!({ "tracked_shards_config": "AllShards", "archive": true }))
+        .config(move |config| {
+            config.consensus.state_sync_p2p_timeout = near_async::time::Duration::milliseconds(500);
+            config.gc.gc_num_epochs_to_keep = gc_num_epochs_to_keep;
+            config.gc.gc_blocks_limit = gc_blocks_limit;
+            config.gc.gc_step_period = near_async::time::Duration::milliseconds(100);
+        })
+        .node_config(0, |config| config.tracked_shards_config = Some(TrackedShardsConfig::NoShards))
+        .node_config(1, |config| config.tracked_shards_config = Some(TrackedShardsConfig::NoShards))
+        .node_config(2, |config| {
+            config.tracked_shards_config = Some(TrackedShardsConfig::AllShards)
+        })
+        .node_config(3, |config| {
+            config.tracked_shards_config = Some(TrackedShardsConfig::AllShards);
+            config.archive = true;
+        })
         .start();
     let rpc = &cluster.nodes[2];
     rpc.wait_for_height(5, Duration::from_secs(60));

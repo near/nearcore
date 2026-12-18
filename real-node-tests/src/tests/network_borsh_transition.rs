@@ -1,13 +1,19 @@
 use crate::cluster::{Cluster, ClusterBuilder};
-use serde_json::{Value, json};
+use near_network::config::{ConnectionEncoding, SignedStructFormat};
+use nearcore::config::Config;
+use serde_json::json;
 use std::time::Duration;
 
 /// The protobuf to borsh transition spans four releases, see `NetworkTransitionConfig`. Each is
 /// simulated on the current binary by its `(connection_encoding, signed_struct_format)`.
-const RELEASE_2_14: (&str, &str) = ("ProtobufOnly", "ProtobufOnly");
-const RELEASE_2_15: (&str, &str) = ("PreferBorsh", "AcceptBorsh");
-const RELEASE_2_16: (&str, &str) = ("BorshOnly", "SendBorsh");
-const RELEASE_2_17: (&str, &str) = ("BorshOnly", "BorshOnly");
+const RELEASE_2_14: (ConnectionEncoding, SignedStructFormat) =
+    (ConnectionEncoding::ProtobufOnly, SignedStructFormat::ProtobufOnly);
+const RELEASE_2_15: (ConnectionEncoding, SignedStructFormat) =
+    (ConnectionEncoding::PreferBorsh, SignedStructFormat::AcceptBorsh);
+const RELEASE_2_16: (ConnectionEncoding, SignedStructFormat) =
+    (ConnectionEncoding::BorshOnly, SignedStructFormat::SendBorsh);
+const RELEASE_2_17: (ConnectionEncoding, SignedStructFormat) =
+    (ConnectionEncoding::BorshOnly, SignedStructFormat::BorshOnly);
 
 /// The transition can be rolled out without interrupting the network: after each node restarts
 /// with the next release, the cluster keeps producing blocks and every node stays connected to
@@ -16,7 +22,7 @@ const RELEASE_2_17: (&str, &str) = ("BorshOnly", "BorshOnly");
 fn ultra_slow_test_network_borsh_transition() {
     // Setup: three validators on release 2.14.
     let mut cluster =
-        ClusterBuilder::new().validators(3).shards(3).config(network_config(RELEASE_2_14)).start();
+        ClusterBuilder::new().validators(3).shards(3).config(set_release(RELEASE_2_14)).start();
     wait_for_all_blocks(&cluster, 10);
     wait_for_all_peers(&cluster);
 
@@ -28,7 +34,7 @@ fn ultra_slow_test_network_borsh_transition() {
             let boot_node = cluster.nodes[(index + 1) % cluster.nodes.len()].public_addr.clone();
             let node = &mut cluster.nodes[index];
             node.kill();
-            node.update_config(network_config(release));
+            node.update_config(set_release(release));
             node.set_boot_node(boot_node);
             node.start();
             wait_for_all_blocks(&cluster, target);
@@ -42,17 +48,14 @@ fn ultra_slow_test_network_borsh_transition() {
     wait_for_all_peers(&cluster);
 }
 
-fn network_config((connection_encoding, signed_struct_format): (&str, &str)) -> Value {
-    json!({
-        "network": {
-            "experimental": {
-                "network_config_overrides": {
-                    "connection_encoding": connection_encoding,
-                    "signed_struct_format": signed_struct_format,
-                },
-            },
-        },
-    })
+fn set_release(
+    (connection_encoding, signed_struct_format): (ConnectionEncoding, SignedStructFormat),
+) -> impl Fn(&mut Config) {
+    move |config| {
+        let overrides = &mut config.network.experimental.network_config_overrides;
+        overrides.connection_encoding = Some(connection_encoding);
+        overrides.signed_struct_format = Some(signed_struct_format);
+    }
 }
 
 fn max_height(cluster: &Cluster) -> u64 {

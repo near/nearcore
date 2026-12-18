@@ -1,4 +1,5 @@
 use crate::cluster::ClusterBuilder;
+use near_chain_configs::TrackedShardsConfig;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -13,10 +14,10 @@ fn ultra_slow_test_block_production() {
         .shards(4)
         .epoch_length(epoch_length)
         .genesis(|genesis| {
-            genesis["block_producer_kickout_threshold"] = json!(60);
-            genesis["chunk_producer_kickout_threshold"] = json!(60);
+            genesis.config.block_producer_kickout_threshold = 60;
+            genesis.config.chunk_producer_kickout_threshold = 60;
         })
-        .config(json!({ "tracked_shards_config": "AllShards" }))
+        .config(|config| config.tracked_shards_config = Some(TrackedShardsConfig::AllShards))
         .start();
 
     // Apply and check: poll every node's head until one reaches the target height. All nodes

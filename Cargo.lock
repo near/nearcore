@@ -6623,9 +6623,14 @@ name = "real-node-tests"
 version = "0.0.0"
 dependencies = [
  "borsh",
+ "near-async",
+ "near-chain-configs",
  "near-crypto",
+ "near-network",
  "near-primitives",
+ "near-store",
  "near-test-macros",
+ "nearcore",
  "reqwest 0.13.2",
  "serde_json",
  "tempfile",

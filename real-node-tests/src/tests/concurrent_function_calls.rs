@@ -1,4 +1,5 @@
 use crate::cluster::{ClusterBuilder, test_contract};
+use near_chain_configs::TrackedShardsConfig;
 use near_primitives::action::{Action, FunctionCallAction};
 use near_primitives::serialize::to_base64;
 use near_primitives::transaction::SignedTransaction;
@@ -14,8 +15,10 @@ fn ultra_slow_test_concurrent_function_calls() {
         .non_validators(1)
         .shards(4)
         .epoch_length(10)
-        .genesis(|genesis| genesis["block_producer_kickout_threshold"] = json!(80))
-        .node_config(4, json!({ "tracked_shards_config": "AllShards" }))
+        .genesis(|genesis| genesis.config.block_producer_kickout_threshold = 80)
+        .node_config(4, |config| {
+            config.tracked_shards_config = Some(TrackedShardsConfig::AllShards)
+        })
         .start();
     let observer = &cluster.nodes[4];
     let signer = cluster.nodes[0].signer();
