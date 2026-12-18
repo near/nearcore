@@ -121,16 +121,18 @@ impl ChainStoreAdapter {
 
     pub fn spice_final_execution_head(&self) -> Result<Arc<Tip>, Error> {
         option_to_not_found(
-            self.store.caching_get_ser(DBCol::BlockMisc, SPICE_FINAL_EXECUTION_HEAD_KEY),
+            self.spice_final_execution_head_if_exists(),
             "SPICE FINAL EXECUTION HEAD",
         )
     }
 
-    pub fn spice_execution_head(&self) -> Result<Arc<Tip>, Error> {
-        option_to_not_found(
-            self.store.caching_get_ser(DBCol::BlockMisc, SPICE_EXECUTION_HEAD_KEY),
-            "SPICE EXECUTION HEAD",
-        )
+    /// `None` if no final execution head is recorded yet, e.g. before spice starts.
+    pub fn spice_final_execution_head_if_exists(&self) -> Option<Arc<Tip>> {
+        self.store.caching_get_ser(DBCol::BlockMisc, SPICE_FINAL_EXECUTION_HEAD_KEY)
+    }
+
+    pub fn spice_execution_head(&self) -> Option<Arc<Tip>> {
+        self.store.caching_get_ser(DBCol::BlockMisc, SPICE_EXECUTION_HEAD_KEY)
     }
 
     /// The block that garbage collection counts the epochs to keep back from: the head or, for
@@ -139,11 +141,10 @@ impl ChainStoreAdapter {
     /// spice, e.g. for the base blocks of their transactions.
     pub fn gc_head(&self) -> Result<Arc<Tip>, Error> {
         let head = self.head()?;
-        match self.spice_final_execution_head() {
-            Ok(execution_head) if execution_head.height < head.height => Ok(execution_head),
-            Ok(_) | Err(Error::DBNotFoundErr(_)) => Ok(head),
-            Err(err) => Err(err),
-        }
+        Ok(self
+            .spice_final_execution_head_if_exists()
+            .filter(|execution_head| execution_head.height < head.height)
+            .unwrap_or(head))
     }
 
     /// Largest approval target height sent by us
@@ -295,11 +296,8 @@ impl ChainStoreAdapter {
         &self,
         block_hash: &CryptoHash,
         shard_id: ShardId,
-    ) -> Result<Arc<Vec<ReceiptProof>>, Error> {
-        option_to_not_found(
-            self.store.get_ser(DBCol::IncomingReceipts, &get_block_shard_id(block_hash, shard_id)),
-            format_args!("INCOMING RECEIPT: {} {}", block_hash, shard_id),
-        )
+    ) -> Option<Arc<Vec<ReceiptProof>>> {
+        self.store.get_ser(DBCol::IncomingReceipts, &get_block_shard_id(block_hash, shard_id))
     }
 
     pub fn get_blocks_to_catchup(&self, prev_hash: &CryptoHash) -> Vec<CryptoHash> {
@@ -382,13 +380,10 @@ impl ChainStoreAdapter {
     pub fn get_epoch_light_client_block(
         &self,
         hash: &CryptoHash,
-    ) -> Result<Arc<LightClientBlockView>, Error> {
-        option_to_not_found(
-            self.store
-                .get_ser::<StoredLightClientBlock>(DBCol::EpochLightClientBlocks, hash.as_ref())
-                .map(|stored| Arc::new(LightClientBlockView::from(stored))),
-            format_args!("EPOCH LIGHT CLIENT BLOCK: {}", hash),
-        )
+    ) -> Option<Arc<LightClientBlockView>> {
+        self.store
+            .get_ser::<StoredLightClientBlock>(DBCol::EpochLightClientBlocks, hash.as_ref())
+            .map(|stored| Arc::new(LightClientBlockView::from(stored)))
     }
 
     pub fn is_height_processed(&self, height: BlockHeight) -> bool {
@@ -466,16 +461,11 @@ impl ChainStoreAdapter {
         &self,
         block_hash: &CryptoHash,
         shard_uids: impl IntoIterator<Item = ShardUId>,
-    ) -> Result<bool, Error> {
+    ) -> bool {
         let chunk_store = self.chunk_store();
-        for shard_uid in shard_uids {
-            match chunk_store.get_chunk_extra(block_hash, &shard_uid) {
-                Ok(_) => {}
-                Err(Error::DBNotFoundErr(_)) => return Ok(false),
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(true)
+        shard_uids.into_iter().all(|shard_uid| {
+            chunk_store.get_chunk_extra_if_exists(block_hash, &shard_uid).is_some()
+        })
     }
 
     /// Hashes of every processed block descending from `start`, `start` excluded, in
@@ -508,11 +498,9 @@ impl ChainStoreAdapter {
         &self,
         shard_id: ShardId,
         block_hash: CryptoHash,
-    ) -> Result<ShardStateSyncResponseHeader, Error> {
+    ) -> Option<ShardStateSyncResponseHeader> {
         let key = borsh::to_vec(&StateHeaderKey(shard_id, block_hash)).unwrap();
-        self.store
-            .get_ser(DBCol::StateHeaders, &key)
-            .ok_or_else(|| Error::Other("Cannot get shard_state_header".into()))
+        self.store.get_ser(DBCol::StateHeaders, &key)
     }
 
     pub fn get_current_epoch_sync_hash(&self, epoch_id: &EpochId) -> Option<CryptoHash> {
@@ -730,11 +718,7 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
         block: &Block,
     ) -> Result<Option<Arc<Tip>>, Error> {
         let chain_store = self.store_update.store.chain_store();
-        let current = match chain_store.spice_final_execution_head() {
-            Ok(head) => Some(head),
-            Err(Error::DBNotFoundErr(_)) => None,
-            Err(err) => return Err(err),
-        };
+        let current = chain_store.spice_final_execution_head_if_exists();
         if block.header().last_final_block() == &CryptoHash::default() {
             return Ok(current);
         }
@@ -754,26 +738,20 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
     /// Forward-only: writes the SPICE execution head only when `tip` is higher
     /// than the current head (or none is set). The execution-head scan only moves
     /// forward by construction; this is belt-and-suspenders against an
-    /// out-of-order / fork re-run. Differs from
-    /// `Self::set_spice_execution_head`, which is unconditional.
+    /// out-of-order / fork re-run.
     ///
     /// Same intra-update caveat as `update_spice_final_execution_head`: the check
     /// reads the committed `Store`, not pending writes in this `StoreUpdate`. Safe
     /// because callers issue at most one write per `StoreUpdate`.
-    pub fn set_spice_execution_head(&mut self, tip: &Tip) -> Result<(), Error> {
-        let current_height = match self.store_update.store.chain_store().spice_execution_head() {
-            Ok(head) => Some(head.height),
-            Err(Error::DBNotFoundErr(_)) => None,
-            Err(err) => return Err(err),
-        };
-        let should_write = match current_height {
+    pub fn set_spice_execution_head(&mut self, tip: &Tip) {
+        let current_head = self.store_update.store.chain_store().spice_execution_head();
+        let should_write = match current_head {
             None => true,
-            Some(height) => height < tip.height,
+            Some(head) => head.height < tip.height,
         };
         if should_write {
             self.store_update.set_ser(DBCol::BlockMisc, SPICE_EXECUTION_HEAD_KEY, tip);
         }
-        Ok(())
     }
 
     pub fn set_receipt_proof(&mut self, block_hash: &CryptoHash, receipt_proof: &ReceiptProof) {

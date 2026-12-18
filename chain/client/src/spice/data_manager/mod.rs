@@ -666,7 +666,7 @@ impl SpiceDataManager {
     /// The lowest height whose pushed items of each kind may still be needed.
     fn lowest_needed_heights(&self) -> Result<LowestNeededHeights, Error> {
         Ok(LowestNeededHeights {
-            receipt_proofs: receipt_proof::lowest_needed_height(&self.chain_store)?,
+            receipt_proofs: receipt_proof::lowest_needed_height(&self.chain_store),
             witnesses: witness::lowest_needed_height(&self.chain_store)?,
         })
     }

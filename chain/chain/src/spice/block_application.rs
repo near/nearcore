@@ -37,9 +37,7 @@ pub fn apply_block_postprocessing(
 ) -> Result<(), Error> {
     let mut store_update = chain_store.store().store_update();
     let new_final = store_update.chain_store_update().update_spice_final_execution_head(block)?;
-    store_update
-        .chain_store_update()
-        .set_spice_execution_head(&Tip::from_header(block.header()))?;
+    store_update.chain_store_update().set_spice_execution_head(&Tip::from_header(block.header()));
     BLOCK_HEIGHT_SPICE_EXECUTION_HEAD.set(block.header().height() as i64);
     store_update.commit();
 

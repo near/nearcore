@@ -20,6 +20,7 @@ use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{BlockHeight, RawStateChangesWithTrieKey};
 use near_schema_checker_lib::ProtocolSchema;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Earlier value of each key changed in one block. `None` = key did not exist.
 /// A `BTreeMap` keeps entries ordered by key, so the serialized blob bytes are
@@ -207,11 +208,8 @@ fn build_shard_data(
     // one new chunk in `block` produces a receipt targeting `shard`;
     // tolerate absence.
     // TODO(cloud_archival): regression test for an all-chunks-missing block.
-    let incoming_receipts = match chain_store.get_incoming_receipts(&block_hash, shard_id) {
-        Ok(r) => Some(r.to_vec()),
-        Err(Error::DBNotFoundErr(_)) => None,
-        Err(e) => return Err(e),
-    };
+    let incoming_receipts =
+        chain_store.get_incoming_receipts(&block_hash, shard_id).map(Arc::unwrap_or_clone);
 
     // TODO(spice): a shard without a new chunk still applies receipts under spice, but its
     // `ProcessedReceiptIds` row and the receipt bodies it names are not uploaded here.

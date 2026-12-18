@@ -66,12 +66,10 @@ pub fn build_epoch_data(
         Err(EpochError::EpochOutOfBounds(_)) => None,
         Err(err) => return Err(err.into()),
     };
-    let prev_epoch_light_client_block =
-        match store.chain_store().get_epoch_light_client_block(&prev_epoch_id.0) {
-            Ok(view) => Some(LightClientBlockView::clone(&view).into()),
-            Err(Error::DBNotFoundErr(_)) => None,
-            Err(err) => return Err(err),
-        };
+    let prev_epoch_light_client_block = store
+        .chain_store()
+        .get_epoch_light_client_block(&prev_epoch_id.0)
+        .map(|view| LightClientBlockView::clone(&view).into());
 
     let next_epoch_id = EpochId(*epoch_first_block_info.prev_hash());
     let next_epoch_info = Arc::unwrap_or_clone(epoch_store.get_epoch_info(&next_epoch_id)?);

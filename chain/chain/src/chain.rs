@@ -1716,7 +1716,7 @@ impl Chain {
             let execution_head = Tip::from_header(&header);
             let mut store_update = self.chain_store.store().store_update();
             let mut adapter = store_update.chain_store_update();
-            adapter.set_spice_execution_head(&execution_head)?;
+            adapter.set_spice_execution_head(&execution_head);
             adapter.set_spice_final_execution_head(&execution_head);
             store_update.commit();
         }
