@@ -21,6 +21,9 @@ expensive real-node-tests real_node_tests tests::validator_switch_key_quick::ult
 expensive real-node-tests real_node_tests tests::validator_switch_key_quick::ultra_slow_test_validator_switch_key_quick --features nightly
 expensive real-node-tests real_node_tests tests::validator_switch_key_quick::ultra_slow_test_validator_switch_key_quick --features nightly,protocol_feature_spice
 
+expensive real-node-tests real_node_tests tests::large_messages::ultra_slow_test_large_messages
+expensive real-node-tests real_node_tests tests::large_messages::ultra_slow_test_large_messages --features nightly
+expensive real-node-tests real_node_tests tests::large_messages::ultra_slow_test_large_messages --features nightly,protocol_feature_spice
 # catchup tests
 expensive test-loop-tests test_loop_tests tests::catching_up::ultra_slow_test_catchup_random_single_part_sync
 expensive test-loop-tests test_loop_tests tests::catching_up::ultra_slow_test_catchup_random_single_part_sync --features nightly

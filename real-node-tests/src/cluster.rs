@@ -19,6 +19,9 @@ pub struct Cluster {
 
 pub struct Node {
     pub home: PathBuf,
+    /// The node's network address, as `<node public key>@<ip>:<port>`, which is also the form a
+    /// boot node takes.
+    pub public_addr: String,
     rpc_port: u16,
     /// One client per node, so its connections are reused. A new connection per call runs out
     /// of local ports when a test polls in a loop.
@@ -131,7 +134,7 @@ impl ClusterBuilder {
                 &json!({
                     "network": {
                         "addr": format!("127.0.0.1:{network_port}"),
-                        "public_addrs": [public_addr],
+                        "public_addrs": [public_addr.clone()],
                         "allow_private_ip_in_public_addrs": true,
                     },
                     "rpc": { "addr": format!("127.0.0.1:{rpc_port}") },
@@ -161,7 +164,7 @@ impl ClusterBuilder {
             write_json(&home.join("config.json"), &config);
             let boot_nodes = (index > 0).then(|| boot_node.clone());
             let rpc_client = reqwest::blocking::Client::new();
-            nodes.push(Node { home, rpc_port, rpc_client, boot_nodes, process: None });
+            nodes.push(Node { home, public_addr, rpc_port, rpc_client, boot_nodes, process: None });
         }
         // Built before the nodes start, so a failed start still kills them and keeps the logs.
         let mut cluster = Cluster { nodes, dir: Some(dir) };
@@ -227,6 +230,25 @@ impl Node {
         let pid = self.process.as_ref().expect("the node is not running").id();
         let status = Command::new("kill").args(["-HUP", &pid.to_string()]).status().unwrap();
         assert!(status.success(), "kill -HUP {pid} failed");
+    }
+
+    /// The `ip:port` the node listens on for peers.
+    pub fn network_socket_addr(&self) -> &str {
+        self.public_addr.split_once('@').unwrap().1
+    }
+
+    /// Makes the node use `boot_node` (a [`Self::public_addr`]) from its next start.
+    pub fn set_boot_node(&mut self, boot_node: String) {
+        self.boot_nodes = Some(boot_node);
+    }
+
+    /// Merges `changes` into the node's config file. A running node only sees some of them, after
+    /// [`Self::reload_config`]; the rest apply at its next start.
+    pub fn update_config(&self, changes: Value) {
+        let path = self.home.join("config.json");
+        let mut config = read_json(&path);
+        merge(&mut config, &changes);
+        write_json(&path, &config);
     }
 
     /// Kills the node and starts it again.
