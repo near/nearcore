@@ -505,6 +505,19 @@ fn test_gc_pine() {
         chains.push(SimpleChain { from: i, length: 11, is_removed: i < 50 });
     }
     gc_fork_common(chains, 1);
+
+    // The first and the last shape again, with larger tries.
+    let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
+    for i in 1..100 {
+        chains.push(SimpleChain { from: i, length: 1, is_removed: i < 60 });
+    }
+    gc_fork_common(chains, 20);
+
+    let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
+    for i in 1..90 {
+        chains.push(SimpleChain { from: i, length: 11, is_removed: i < 50 });
+    }
+    gc_fork_common(chains, 20);
 }
 
 #[test]
