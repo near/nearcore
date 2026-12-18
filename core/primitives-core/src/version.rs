@@ -157,6 +157,13 @@ pub enum ProtocolFeature {
     /// encoding of a SECP256K1 key (the Ed25519 key, then the hash). Before, only an Ed25519 key
     /// was accepted.
     PostQuantumCheckpoints,
+    /// Switch validator-signed messages (chunk endorsements, state-witness parts, contract
+    /// distribution messages, spice data requests and endorsements) to the
+    /// `SignedMessage<T: DomainSeparatedSignableMessage>` scheme from
+    /// `core/primitives/src/signing.rs`. Each migrated message grows a new wire variant whose
+    /// inner drops the per-struct `signature_differentiator` field, and the signing hash is
+    /// derived from a typed `SigningDomain` constant instead.
+    DomainSeparatedMessageSigning,
 }
 
 impl ProtocolFeature {
@@ -193,6 +200,7 @@ impl ProtocolFeature {
             ProtocolFeature::ChargeAllTrieNodesAsTouched => 89,
             ProtocolFeature::InstantDeleteAccountOnlyForSelf => 89,
             ProtocolFeature::ReadQueueKeysBeforePush => 89,
+            ProtocolFeature::DomainSeparatedMessageSigning => 89,
 
             // Nightly features:
             // TODO(#11201): When stabilizing this feature in mainnet, also remove the temporary code
