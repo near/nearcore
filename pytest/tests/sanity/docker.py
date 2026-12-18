@@ -138,6 +138,9 @@ class DockerNode(cluster.LocalNode):
     """A node run inside of a Docker container."""
 
     def __init__(self, ordinal: int, node_dir: pathlib.Path) -> None:
+        # The container gets no `ADVERSARY_CONSENT`, so neard refuses `Rpc`.
+        cluster.apply_config_changes(str(node_dir),
+                                     {'adversarial_mode': 'None'})
         super().__init__(port=24567 + 10 + ordinal,
                          rpc_port=3030 + 10 + ordinal,
                          near_root='',
