@@ -3,10 +3,8 @@ use near_async::multithread::MultithreadRuntimeHandle;
 use near_chain_configs::Genesis;
 use near_client::ViewClientActor;
 use near_primitives::action::delegate::{
-    DelegateAction, DelegateActionV2, SignedDelegateAction, VersionedDelegateActionPayload,
-    VersionedSignedDelegateAction,
+    DelegateAction, SignedDelegateAction, VersionedDelegateActionPayload,
 };
-use near_primitives::transaction::TransactionNonce;
 use near_primitives::types::Balance;
 use validated_operations::ValidatedOperation;
 
@@ -885,45 +883,17 @@ impl TryFrom<Vec<crate::models::Operation>> for NearActions {
                             }
                         },
                     };
+                    // A nonce index identifies a gas-key `DelegateV2`, which the protocol no
+                    // longer accepts in new transactions.
+                    if delegate_action_operation.nonce_index.is_some() {
+                        return Err(crate::errors::ErrorKind::InvalidInput(
+                            "Gas-key delegate actions (`nonce_index`) are not accepted".to_string(),
+                        ));
+                    }
                     let signature = signed_delegate_action_operation.signature;
-                    // a nonce index identifies a gas-key `DelegateV2`; without
-                    // one the action is a plain `Delegate`. A `DelegateV2` with
-                    // a plain nonce is reconstructed as the semantically
-                    // equivalent plain `Delegate`.
-                    let delegate_action = match delegate_action_operation.nonce_index {
-                        None => near_primitives::transaction::Action::Delegate(Box::new(
-                            SignedDelegateAction { delegate_action, signature },
-                        )),
-                        Some(nonce_index) => {
-                            let DelegateAction {
-                                sender_id,
-                                receiver_id,
-                                actions,
-                                nonce,
-                                max_block_height,
-                                public_key,
-                            } = delegate_action;
-                            near_primitives::transaction::Action::DelegateV2(Box::new(
-                                VersionedSignedDelegateAction {
-                                    delegate_action: DelegateActionV2 {
-                                        sender_id,
-                                        receiver_id,
-                                        actions,
-                                        nonce: TransactionNonce::from_nonce_and_index(
-                                            nonce,
-                                            nonce_index,
-                                        ),
-                                        max_block_height,
-                                        public_key,
-                                    }
-                                    .into(),
-                                    signature,
-                                },
-                            ))
-                        }
-                    };
-
-                    actions = vec![delegate_action];
+                    actions = vec![near_primitives::transaction::Action::Delegate(Box::new(
+                        SignedDelegateAction { delegate_action, signature },
+                    ))];
                 }
                 crate::models::OperationType::TransferToGasKey => {
                     let op =
@@ -1219,10 +1189,10 @@ mod tests {
     }
 
     #[test]
-    fn test_delegate_v2_actions_bijection() {
+    fn test_delegate_v2_actions_read_but_not_built() {
         let sk = SecretKey::from_seed(KeyType::ED25519, "");
 
-        let original_near_actions = NearActions {
+        let near_actions = NearActions {
             sender_account_id: "proxy.near".parse().unwrap(),
             receiver_account_id: "account.near".parse().unwrap(),
             actions: vec![Action::DelegateV2(Box::new(VersionedSignedDelegateAction {
@@ -1243,12 +1213,20 @@ mod tests {
             }))],
         };
 
-        let operations: Vec<crate::models::Operation> =
-            original_near_actions.clone().try_into().unwrap();
+        // Reading a gas-key `DelegateV2`, as in a historical block, keeps its nonce index.
+        let operations: Vec<crate::models::Operation> = near_actions.into();
+        let delegate_operation = operations
+            .iter()
+            .find(|operation| operation.type_ == crate::models::OperationType::DelegateAction)
+            .unwrap();
+        assert_eq!(delegate_operation.metadata.as_ref().unwrap().nonce_index, Some(5));
 
-        let converted_near_actions = NearActions::try_from(operations).unwrap();
-
-        assert_eq!(converted_near_actions, original_near_actions);
+        // Building one for a new transaction is refused.
+        assert!(matches!(
+            NearActions::try_from(operations),
+            Err(crate::errors::ErrorKind::InvalidInput(message))
+                if message == "Gas-key delegate actions (`nonce_index`) are not accepted"
+        ));
     }
 
     #[test]
