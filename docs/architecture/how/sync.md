@@ -127,6 +127,8 @@ A peer fails when:
 The threshold is `epoch_sync_horizon_num_epochs` (default 2, configurable). This
 must not exceed `gc_num_epochs_to_keep` (minimum 3, default 5) — otherwise a
 near-horizon node could need blocks that peers have already garbage collected.
+It must be at least 2, and a node with a lower value does not start. See
+[Stale node handling](#stale-node-handling) for the reason.
 
 The decision is based on the node's block head (last fully processed block),
 not header head. Archival nodes always take the near-horizon path regardless of
@@ -362,11 +364,59 @@ The node handles this by:
 2. Checking that the proof shows the head beyond the horizon
    (`EpochSync::proof_shows_head_beyond_horizon`). If not, the node keeps its
    store and continues with block sync.
-3. Writing a `.EPOCH_SYNC_DATA_RESET` marker file
-4. Shutting down actors and re-executing the process (via `exec` on Unix;
+3. Checking that the proof continues the chain the node has finalized
+4. Saving the anchor of that chain to the epoch sync anchor file
+5. Writing a `.EPOCH_SYNC_DATA_RESET` marker file
+6. Shutting down actors and re-executing the process (via `exec` on Unix;
    on non-Unix platforms, the operator must restart manually)
-5. On the new startup, the marker is detected, the data directory is wiped,
+7. On the new startup, the marker is detected, the data directory is wiped,
    and the node starts fresh on the far-horizon path from genesis
+8. Applying only an epoch sync proof that contains the saved anchor
+
+Steps 3, 4 and 8 exist because a valid proof is tied to genesis only. Block
+producers of an old epoch may have left long ago and stopped guarding their
+keys, and whoever holds those keys can sign another history from that epoch on.
+A proof of that history is valid too.
+
+The node's final head decides the block producers of the epoch after its own.
+Every block header carries the id of the next epoch and the hash of its block
+producers, and this pair from the final head's header is the anchor. A proof
+continues the node's chain if it has an entry for that epoch whose block
+producers hash to the same value. The epoch id alone would not do: proof
+validation compares epoch ids only between neighboring entries, so a forged
+proof can copy the ids of the real chain. A proof that fails the check is
+treated like any unusable proof. The node keeps its store and asks another
+peer.
+
+The proof of the node's own chain always has that entry. A proof ends at the
+first block of an epoch. The node considers a data reset only when its head
+plus the horizon is below that block plus
+`max(epoch_length, transaction_validity_period)`, which is at most two epochs.
+With a horizon of two epochs or more, such a proof ends above the head of the
+node, so it covers the epoch after the final head. This is why the horizon has
+a minimum.
+
+The proof applied after the wipe is a new one, possibly from another peer, and
+by then the node has no chain to compare it with. So before the wipe the node
+writes the anchor to a file outside the data directory, and every proof it
+validates afterwards has to contain it. The file is `epoch_sync_anchor.json` in
+the home directory, or the path set in `epoch_sync.anchor_path`. A path inside
+the data directory is rejected at startup. The file stays in place after the
+node has synced, since any later honest proof still contains that epoch, and
+the next data reset replaces it. A file from a chain with another genesis is
+ignored.
+
+The anchor is saved whether or not the process wipes its own data. Binaries
+built on `nearcore` as a library, such as an indexer, do not act on the reset
+signal and are wiped by their operator. They pick the anchor up on the next
+start as long as the file is left in place.
+
+If the node itself followed a chain the network abandoned, no honest proof
+passes these checks and the node keeps logging an error. Recovery is manual:
+delete the data directory and the anchor file.
+
+A node with no final block past genesis and no anchor file has nothing to hold
+a proof to. It takes the proof on the strength of genesis alone.
 
 ### Restart recovery
 
