@@ -841,6 +841,7 @@ pub async fn start_with_config_and_synchronization_impl(
     if let Some(rpc_config) = config.rpc_config {
         let sharded_rpc_pool = Arc::new(RwLock::new(ShardedRpcPool::new(
             rpc_config.sharded_rpc.clone(),
+            rpc_config.addr.port(),
             rpc_shard_tracker,
             maybe_split_store.chain_store(),
         )));

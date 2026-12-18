@@ -111,10 +111,13 @@ impl ShardedRpcPool {
     /// Create a new sharded rpc pool.
     /// When config is provided, HTTP clients are created for each configured node.
     /// When config is None, the pool starts with no remote nodes.
-    /// Any configured node whose address resolves to a local IP is detected as
-    /// a self-connection and excluded from the remote pool.
+    /// Any configured node whose address resolves to a local IP and uses this
+    /// node's RPC port `rpc_port` is detected as a self-connection and excluded
+    /// from the remote pool. Other nodes on the same host, which listen on other
+    /// ports, stay in the pool.
     pub fn new(
         config: Option<ShardedRpcConfig>,
+        rpc_port: u16,
         shard_tracker: ShardTracker,
         chain_store: ChainStoreAdapter,
     ) -> Self {
@@ -124,7 +127,7 @@ impl ShardedRpcPool {
                     .nodes
                     .iter()
                     .filter(|node_config| {
-                        if is_local_address(&node_config.address) {
+                        if is_self_address(&node_config.address, rpc_port) {
                             tracing::info!(
                                 target: "jsonrpc",
                                 address = %node_config.address,
@@ -450,17 +453,17 @@ fn is_local_ip(ip: IpAddr) -> bool {
     UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
-/// Checks if a node URL (e.g. "http://10.128.0.5:3030") points to the local machine.
-/// Resolves the host to IP addresses and returns true if any of them are local.
-fn is_local_address(node_url: &str) -> bool {
-    match try_resolve_is_local(node_url) {
-        Ok(is_local) => is_local,
+/// Checks if a node URL (e.g. "http://10.128.0.5:3030") points to this node: its port is
+/// `rpc_port` and its host resolves to an IP address of the local machine.
+fn is_self_address(node_url: &str, rpc_port: u16) -> bool {
+    match try_resolve_is_self(node_url, rpc_port) {
+        Ok(is_self) => is_self,
         Err(err) => {
             tracing::warn!(
                 target: "jsonrpc",
                 url = %node_url,
                 %err,
-                "sharded rpc pool: could not determine if address is local, treating as remote"
+                "sharded rpc pool: could not determine if address is this node, treating as remote"
             );
             false
         }
@@ -468,9 +471,13 @@ fn is_local_address(node_url: &str) -> bool {
 }
 
 /// Called once at pool init time, so synchronous DNS resolution is acceptable.
-fn try_resolve_is_local(node_url: &str) -> Result<bool, String> {
+fn try_resolve_is_self(node_url: &str, rpc_port: u16) -> Result<bool, String> {
     let parsed = Url::parse(node_url).map_err(|e| format!("failed to parse URL: {e}"))?;
     let port = parsed.port_or_known_default().unwrap_or(80);
+    // Another node on the same host listens on another port.
+    if port != rpc_port {
+        return Ok(false);
+    }
     let resolved: Vec<SocketAddr> = parsed
         .socket_addrs(|| Some(port))
         .map_err(|e| format!("failed to resolve {node_url}: {e}"))?;
@@ -495,20 +502,27 @@ mod tests {
     }
 
     #[test]
-    fn test_is_local_address_loopback() {
-        assert!(is_local_address("http://127.0.0.1:3030"));
-        assert!(is_local_address("http://127.0.0.1:4040"));
-        assert!(is_local_address("http://[::1]:3030"));
+    fn test_is_self_address_loopback() {
+        assert!(is_self_address("http://127.0.0.1:3030", 3030));
+        assert!(is_self_address("http://[::1]:3030", 3030));
+        assert!(is_self_address("http://127.0.0.1", 80));
     }
 
     #[test]
-    fn test_is_local_address_external() {
-        assert!(!is_local_address("http://10.99.99.99:3030"));
+    fn test_is_self_address_other_port_on_same_host() {
+        assert!(!is_self_address("http://127.0.0.1:4040", 3030));
+        assert!(!is_self_address("http://[::1]:4040", 3030));
+        assert!(!is_self_address("http://127.0.0.1", 3030));
     }
 
     #[test]
-    fn test_is_local_address_invalid_url() {
-        assert!(!is_local_address("not-a-url"));
-        assert!(!is_local_address(""));
+    fn test_is_self_address_external() {
+        assert!(!is_self_address("http://10.99.99.99:3030", 3030));
+    }
+
+    #[test]
+    fn test_is_self_address_invalid_url() {
+        assert!(!is_self_address("not-a-url", 3030));
+        assert!(!is_self_address("", 3030));
     }
 }

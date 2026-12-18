@@ -314,6 +314,7 @@ pub(crate) fn serve_store_while(
 
     let sharded_rpc_pool = Arc::new(RwLock::new(ShardedRpcPool::new(
         rpc_config.sharded_rpc.clone(),
+        rpc_config.addr.port(),
         shard_tracker,
         store.chain_store(),
     )));

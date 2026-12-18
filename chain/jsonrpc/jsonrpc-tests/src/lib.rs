@@ -309,6 +309,7 @@ pub fn create_test_setup_with_accounts_and_validity(
 
     let pool = Arc::new(RwLock::new(ShardedRpcPool::new(
         rpc_config.sharded_rpc.clone(),
+        rpc_config.addr.port(),
         shard_tracker,
         chain_store,
     )));
