@@ -91,8 +91,9 @@ impl ClusterBuilder {
         self
     }
 
-    /// Creates the node homes with `neard localnet`, applies the changes and starts the nodes.
-    pub fn start(self) -> Cluster {
+    /// Creates the node homes and applies the changes, like [`Self::start`], but leaves every
+    /// node stopped, so a test can change them and start them in its own order.
+    pub fn build(self) -> Cluster {
         let dir = tempfile::Builder::new().prefix("real-node-tests").tempdir().unwrap();
         let status = Command::new(neard_binary())
             .arg("--home")
@@ -166,8 +167,13 @@ impl ClusterBuilder {
             let rpc_client = reqwest::blocking::Client::new();
             nodes.push(Node { home, public_addr, rpc_port, rpc_client, boot_nodes, process: None });
         }
+        Cluster { nodes, dir: Some(dir) }
+    }
+
+    /// Creates the node homes with `neard localnet`, applies the changes and starts the nodes.
+    pub fn start(self) -> Cluster {
         // Built before the nodes start, so a failed start still kills them and keeps the logs.
-        let mut cluster = Cluster { nodes, dir: Some(dir) };
+        let mut cluster = self.build();
         for node in &mut cluster.nodes {
             node.start();
         }
@@ -230,6 +236,15 @@ impl Node {
         let pid = self.process.as_ref().expect("the node is not running").id();
         let status = Command::new("kill").args(["-HUP", &pid.to_string()]).status().unwrap();
         assert!(status.success(), "kill -HUP {pid} failed");
+    }
+
+    /// The node's Prometheus metrics, in the text format.
+    pub fn metrics(&self) -> String {
+        self.rpc_client
+            .get(format!("http://127.0.0.1:{}/metrics", self.rpc_port))
+            .send()
+            .and_then(|response| response.text())
+            .unwrap()
     }
 
     /// The `ip:port` the node listens on for peers.

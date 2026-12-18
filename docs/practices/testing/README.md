@@ -146,10 +146,6 @@ python tests/sanity/spin_up_cluster.py
 Use `pytest/tests/sanity/spin_up_cluster.py` as the basic example of starting a
 cluster with multiple nodes, and doing RPC calls.
 
-See `pytest/tests/sanity/state_sync_routed.py` to see how to delay the launch of the
-whole cluster by using `init_cluster` instead of `start_cluster`, and then
-launching nodes manually.
-
 ### Enabling adversarial behavior
 
 To allow testing adversarial behavior, or generally, behaviors that a node should

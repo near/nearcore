@@ -6,4 +6,5 @@ mod large_messages;
 mod network_borsh_transition;
 mod replay_chain_from_archive;
 mod slow_chunk;
+mod state_sync_routed;
 mod validator_switch_key_quick;

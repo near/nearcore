@@ -30,8 +30,7 @@ In the test specification path to the file needs to be given
 (excluding the `pytest/tests` prefix) and anything that follows is
 passed as arguments to the script.  For example:
 
-    pytest sanity/lightclient.py
-    pytest sanity/state_sync_routed.py manytx 115
+    pytest sanity/spin_up_cluster.py
 
 Note: NayDuck also handles `mocknet` test category.  It is now
 deprecated and is treated like `pytest` with `--skip-build` flag

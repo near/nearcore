@@ -1,9 +1,4 @@
 # python sanity tests
-# cspell:ignore manytx onetx notx
-pytest --timeout=10m sanity/state_sync_routed.py manytx 115
-pytest --timeout=10m sanity/state_sync_routed.py manytx 115 --features nightly
-# TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#pytest --timeout=10m sanity/state_sync_routed.py manytx 115 --features nightly,protocol_feature_spice
 
 
 # Rosetta RPC tests
