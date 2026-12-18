@@ -196,6 +196,18 @@ impl<'a> ChunkStoreUpdateAdapter<'a> {
         let value: Vec<CodeHash> = contract_accesses.iter().cloned().collect();
         self.store_update.set_ser(DBCol::contract_accesses(), &key, &value);
     }
+
+    /// A chunk's witness and contract accesses are always written together.
+    pub fn set_witness_and_contract_accesses(
+        &mut self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+        witness: &SpiceChunkStateWitness,
+        contract_accesses: &HashSet<CodeHash>,
+    ) {
+        self.set_witness(block_hash, shard_id, witness);
+        self.set_contract_accesses(block_hash, shard_id, contract_accesses);
+    }
 }
 
 fn option_to_not_found<T, F>(res: Option<T>, field_name: F) -> Result<T, Error>

@@ -87,8 +87,12 @@ pub(crate) fn save_witness_and_contract_accesses(
     contract_accesses: &HashSet<CodeHash>,
 ) {
     let mut store_update = chain_store.chunk_store().store_update();
-    store_update.set_witness(block_hash, shard_id, witness);
-    store_update.set_contract_accesses(block_hash, shard_id, contract_accesses);
+    store_update.set_witness_and_contract_accesses(
+        block_hash,
+        shard_id,
+        witness,
+        contract_accesses,
+    );
     store_update.commit();
 }
 

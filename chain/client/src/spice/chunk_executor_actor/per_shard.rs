@@ -759,8 +759,12 @@ impl PerShardChunkExecutor {
             self.create_chunk_execution_data(block, apply_result, shard_id)?;
 
         let mut store_update = self.chain_store.chunk_store().store_update();
-        store_update.set_witness(block.hash(), shard_id, &state_witness);
-        store_update.set_contract_accesses(block.hash(), shard_id, &contract_accesses);
+        store_update.set_witness_and_contract_accesses(
+            block.hash(),
+            shard_id,
+            &state_witness,
+            &contract_accesses,
+        );
         store_update.commit();
         self.data_distributor_adapter
             .send(SpiceDistributorStateWitness { state_witness, contract_accesses });
