@@ -11,6 +11,9 @@ expensive real-node-tests real_node_tests tests::concurrent_function_calls::ultr
 expensive real-node-tests real_node_tests tests::garbage_collection_intense::ultra_slow_test_garbage_collection_intense
 expensive real-node-tests real_node_tests tests::garbage_collection_intense::ultra_slow_test_garbage_collection_intense --features nightly
 expensive real-node-tests real_node_tests tests::garbage_collection_intense::ultra_slow_test_garbage_collection_intense --features nightly,protocol_feature_spice
+expensive real-node-tests real_node_tests tests::slow_chunk::ultra_slow_test_slow_chunk
+expensive real-node-tests real_node_tests tests::slow_chunk::ultra_slow_test_slow_chunk --features nightly
+expensive real-node-tests real_node_tests tests::slow_chunk::ultra_slow_test_slow_chunk --features nightly,protocol_feature_spice
 
 # catchup tests
 expensive test-loop-tests test_loop_tests tests::catching_up::ultra_slow_test_catchup_random_single_part_sync
