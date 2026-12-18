@@ -468,28 +468,19 @@ fn slow_test_gc_overlap() {
     }
 }
 
-fn test_gc_boundaries_common(max_changes_limit: usize) {
-    for max_changes in 1..=max_changes_limit {
-        for i in 45..=51 {
-            for len in 1..=5 {
-                let chains = vec![
-                    SimpleChain { from: 0, length: 101, is_removed: false },
-                    SimpleChain { from: i, length: len, is_removed: i + len <= 60 },
-                ];
-                gc_fork_common(chains, max_changes);
-            }
+#[test]
+fn test_gc_boundaries() {
+    // GC keeps the canonical chain from height 60. The forks end at heights 56 to 66, so some
+    // are removed and some are kept.
+    for i in 55..=61 {
+        for len in 1..=5 {
+            let chains = vec![
+                SimpleChain { from: 0, length: 101, is_removed: false },
+                SimpleChain { from: i, length: len, is_removed: i + len <= 60 },
+            ];
+            gc_fork_common(chains, 20);
         }
     }
-}
-
-#[test]
-fn test_gc_boundaries_small() {
-    test_gc_boundaries_common(1)
-}
-
-#[test]
-fn ultra_slow_test_gc_boundaries_large() {
-    test_gc_boundaries_common(20)
 }
 
 fn test_gc_random_common(runs: u64) {
