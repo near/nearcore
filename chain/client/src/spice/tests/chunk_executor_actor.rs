@@ -1367,6 +1367,18 @@ fn test_releasing_after_a_restart_the_receipts_into_a_shard_the_node_stops_apply
     );
     actor.actor.start_actor(&mut FakeDelayedActionRunner::default());
     actor.run_internal_events();
+    // While the final execution head is at the last block that applies the shard, behind the
+    // final head, the shard keeps its executor.
+    block = produce_spice_block_certifying_parent(&mut actor.chain, &block);
+    let last_applying_block =
+        actor.chain.get_block_header(stopping_block.header().prev_hash()).unwrap();
+    let mut store_update = actor.chain.chain_store.store().store_update();
+    store_update
+        .chain_store_update()
+        .set_spice_final_execution_head(&Tip::from_header(&last_applying_block));
+    store_update.commit();
+    actor.handle_with_internal_events(ProcessedBlock { block_hash: *block.hash() });
+    assert_eq!(released_shards(&mut outgoing_rc), Vec::<ShardId>::new());
     // The next move of the final execution head, past every block that applies the shard, evicts
     // it again.
     block = produce_spice_block_certifying_parent(&mut actor.chain, &block);
