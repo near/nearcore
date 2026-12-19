@@ -391,8 +391,8 @@ fn test_spice_tx_next_to_invalid_chunk_updates_pool_and_pending_transaction_queu
 
     // A non-validator tracks all shards and never produces chunks, so only block processing can
     // update its pool and pending transaction queue.
-    let sender = create_account_id("usera");
-    let receiver = create_account_id("userb");
+    let sender = create_account_id("user0");
+    let receiver = create_account_id("user1");
     let observer = create_account_id("observer");
     let mut env = TestLoopBuilder::new()
         .validators(2, 0)
@@ -408,7 +408,11 @@ fn test_spice_tx_next_to_invalid_chunk_updates_pool_and_pending_transaction_queu
     let shard_layout = epoch_manager.get_shard_layout(&epoch_id).unwrap();
     let invalid_shard_id = shard_layout.shard_ids().next().unwrap();
     let tx_shard_uid = shard_layout.account_id_to_shard_uid(&sender);
-    assert_ne!(tx_shard_uid.shard_id(), invalid_shard_id);
+    assert_ne!(
+        tx_shard_uid.shard_id(),
+        invalid_shard_id,
+        "the transaction must be in a valid chunk after the invalid chunk",
+    );
     let only_producer = |shard_id| {
         let producers =
             epoch_manager.get_epoch_chunk_producers_for_shard(&epoch_id, shard_id).unwrap();
