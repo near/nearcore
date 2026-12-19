@@ -17,6 +17,7 @@ use near_async::{MultiSend, MultiSenderFrom};
 use near_chain::spice::activation::{spice_enabled_at_head_on_startup, spice_enabled_for_block};
 use near_chain::spice::block_application::{
     apply_block_postprocessing, apply_shard_postprocessing,
+    shards_tracked_from_final_execution_head,
 };
 use near_chain::spice::chunk_application::ChunkPersistenceConfig;
 use near_chain::spice::core::SpiceCoreReader;
@@ -42,7 +43,6 @@ use near_store::Store;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::{HashMap, HashSet};
-use std::iter;
 use std::sync::Arc;
 use tracing::instrument;
 
@@ -267,19 +267,20 @@ impl ChunkExecutorActor {
     /// otherwise certification stalls at the rotation.
     ///
     /// When the final execution head moves, evict the executors of shards that no block from the
-    /// final execution head up to the head applies, and tell the data distributor that the receipt proofs into them are
-    /// no longer needed: the node applies them at no block from there on. A fork block can then
-    /// never evict an executor the canonical chain needs. The apply-done handler's graceful-drop
-    /// guard covers any in-flight apply that lands after eviction.
+    /// final execution head up to the head applies, and tell the data distributor that the
+    /// receipt proofs into them are no longer needed: the node applies them at no block from
+    /// there on. A fork block can then never evict an executor the canonical chain needs. The
+    /// apply-done handler's graceful-drop guard covers any in-flight apply that lands after
+    /// eviction.
     fn reconcile_tracked_shards(&mut self, prev_hash: &CryptoHash) -> Result<Vec<ShardUId>, Error> {
         let tracked = self.shard_tracker.tracked_shard_uids_this_or_next_epoch(prev_hash)?;
         for shard_uid in &tracked {
             self.get_or_create_per_shard_executor(*shard_uid);
         }
-        // Every block at or below the final execution head is executed in all its shards, so only
-        // the shards that some block above it applies are needed. The chain's final head can be
-        // past blocks this node has not executed yet. Before execution has a final head, keep
-        // every executor.
+        // Every block at or below the final execution head is executed in every shard tracked in
+        // its epoch, so only the shards that some block above it applies are needed. The chain's
+        // final head can be past blocks this node has not executed yet. Before execution has a
+        // final head, keep every executor.
         let final_execution_head = match self.chain_store.spice_final_execution_head() {
             Ok(head) => head,
             Err(Error::DBNotFoundErr(_)) => return Ok(tracked),
@@ -289,10 +290,15 @@ impl ChunkExecutorActor {
             return Ok(tracked);
         }
 
-        let mut applied = HashSet::new();
-        for block_hash in iter::once(final_execution_head.last_block_hash)
-            .chain(self.chain_store.get_processed_descendants(&final_execution_head)?)
-        {
+        let mut applied = shards_tracked_from_final_execution_head(
+            &self.chain_store,
+            self.epoch_manager.as_ref(),
+            &self.shard_tracker,
+            &final_execution_head,
+        )?;
+        // Forks above the chain's final head, whose epochs can differ from the canonical chain's.
+        let final_head = self.chain_store.final_head()?;
+        for block_hash in self.chain_store.get_processed_descendants(&final_head)? {
             applied.extend(self.shard_tracker.tracked_shard_uids_this_or_next_epoch(
                 self.chain_store.get_block_header(&block_hash)?.prev_hash(),
             )?);

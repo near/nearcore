@@ -9,6 +9,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardUId;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
+use std::collections::HashSet;
 
 /// Block-level postprocessing. Owns the entire commit lifecycle because the work
 /// straddles the commit boundary, unlike `apply_chunk_postprocessing` which
@@ -66,19 +67,41 @@ pub fn apply_block_postprocessing(
     gc_memtrie_roots(runtime_adapter, chain_store, &shard_uids_applied_up_to_new_final, &new_final);
     if prev_final_execution_head.is_none_or(|head| head.epoch_id != new_final.epoch_id) {
         // Every block of the previous epoch is final and applied by now, so keep only the memtries
-        // of the shards tracked this or next epoch at the final execution head or the chain head.
-        let mut shard_uids =
-            shard_tracker.tracked_shard_uids_this_or_next_epoch(&new_final.prev_block_hash)?;
-        for shard_uid in shard_tracker
-            .tracked_shard_uids_this_or_next_epoch(&chain_store.head()?.prev_block_hash)?
-        {
-            if !shard_uids.contains(&shard_uid) {
-                shard_uids.push(shard_uid);
-            }
-        }
-        runtime_adapter.get_tries().retain_memtries(&shard_uids);
+        // of the shards some block from the final execution head on still applies.
+        let shard_uids = shards_tracked_from_final_execution_head(
+            chain_store,
+            epoch_manager,
+            shard_tracker,
+            &new_final,
+        )?;
+        runtime_adapter.get_tries().retain_memtries(&shard_uids.into_iter().collect::<Vec<_>>());
     }
     Ok(())
+}
+
+/// The shards this node tracks this or next epoch in any epoch from the final execution head's up
+/// to the chain head's: those some canonical block from the final execution head on applies. The
+/// tracked shards change only at epoch boundaries, so this looks up one block per epoch.
+pub fn shards_tracked_from_final_execution_head(
+    chain_store: &ChainStoreAdapter,
+    epoch_manager: &dyn EpochManagerAdapter,
+    shard_tracker: &ShardTracker,
+    final_execution_head: &Tip,
+) -> Result<HashSet<ShardUId>, Error> {
+    let mut shard_uids = HashSet::new();
+    let mut block_hash = chain_store.head()?.last_block_hash;
+    loop {
+        let header = chain_store.get_block_header(&block_hash)?;
+        shard_uids.extend(shard_tracker.tracked_shard_uids_this_or_next_epoch(header.prev_hash())?);
+        if header.epoch_id() == &final_execution_head.epoch_id
+            || header.height() <= final_execution_head.height
+        {
+            return Ok(shard_uids);
+        }
+        // The last block of the previous epoch.
+        let epoch_first_block = *epoch_manager.get_block_info(&block_hash)?.epoch_first_block();
+        block_hash = *chain_store.get_block_header(&epoch_first_block)?.prev_hash();
+    }
 }
 
 /// Flat-storage advance and memtrie GC for `shard_uid` alone, which has just applied
