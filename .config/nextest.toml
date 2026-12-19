@@ -45,8 +45,8 @@ filter = 'test(/^(.*::slow_test|slow_test)/)'
 slow-timeout = { period = "30s", terminate-after = 3, grace-period = "1s" }
 
 # Tests with `fuzz` in the name draw new random inputs on each attempt, so a retry would likely pass
-# and hide a failure on a rare input. They are not retried; the failed attempt prints the seed to
-# replay it (`FUZZ_SEED`, or `BOLERO_RANDOM_SEED` for bolero tests).
+# and hide a failure on a rare input. They are not retried; the failed attempt prints the seed that
+# repeats its random draws (`FUZZ_SEED`, or `BOLERO_RANDOM_SEED` for bolero tests).
 [[profile.ci.overrides]]
 filter = 'test(/fuzz/)'
 retries = 0
