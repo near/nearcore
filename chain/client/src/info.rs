@@ -343,14 +343,15 @@ impl InfoHelper {
             InfoHelper::record_chunk_producers(&head, &client, shard_layout);
         }
         InfoHelper::record_block_producers(&head, &client);
-        if is_syncing {
-            // The validator production metrics are not updated while the node
-            // is syncing. Remove them, so that the node doesn't keep exporting
-            // the values from the last time it was in sync.
-            InfoHelper::reset_validator_metrics();
-        }
-        if let Some(validator_epoch_info) = &validator_epoch_info {
-            InfoHelper::record_chunk_endorsements_per_shard(validator_epoch_info);
+        match &validator_epoch_info {
+            Some(validator_epoch_info) => {
+                InfoHelper::record_chunk_endorsements_per_shard(validator_epoch_info);
+            }
+            // The validator production metrics can't be updated without the
+            // epoch info, which is missing while the node is syncing or when
+            // it failed to load. Remove them, so that the node doesn't keep
+            // exporting the values from the last time they were updated.
+            None => InfoHelper::reset_validator_metrics(),
         }
         let validator_production_status =
             validator_epoch_info.map(get_validator_production_status).unwrap_or_default();
