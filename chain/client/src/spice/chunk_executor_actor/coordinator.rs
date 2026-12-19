@@ -622,7 +622,6 @@ impl ChunkExecutorActor {
         #[cfg(test)]
         self.postprocessed_blocks.push(*block_hash);
         let block = self.chain_store.get_block(block_hash)?;
-        self.postprocessed_above_final_execution_head.insert(*block_hash, block.header().height());
         // Before `apply_block_postprocessing`, which is what advances the flat head: the
         // snapshot request freezes the flat heads where they are, at or below the sync block,
         // and once they have moved past it the snapshot could no longer reach the state it is
@@ -642,6 +641,7 @@ impl ChunkExecutorActor {
         for executor in self.per_shard_executors.values_mut() {
             executor.drop_forks_up_to(final_execution_head.height);
         }
+        self.postprocessed_above_final_execution_head.insert(*block_hash, block.header().height());
         self.postprocessed_above_final_execution_head
             .retain(|_, height| *height > final_execution_head.height);
 
