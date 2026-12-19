@@ -258,10 +258,13 @@ impl FramedStream {
         read_timeout: std::time::Duration,
     ) -> Result<(), RecvError> {
         const READ_BUFFER_CAPACITY: usize = 8 * 1024;
+        let connection_allowance_bytes = incoming_message_semaphores.connection_allowance_bytes;
+        let connection_allowance = Arc::new(Semaphore::new(connection_allowance_bytes));
         let mut recv = RecvLoop {
             read: tokio::io::BufReader::with_capacity(READ_BUFFER_CAPACITY, read),
             frame_sender,
             stats,
+            connection_allowance,
             incoming_message_semaphores,
             semaphore_kind_from_start,
             registered_tier1,
@@ -367,6 +370,9 @@ struct RecvLoop {
     read: tokio::io::BufReader<ReadHalf>,
     frame_sender: AsyncSender<IncomingFrame, ()>,
     stats: Arc<connection::Stats>,
+    /// Allowance of the connection, with as many permits as
+    /// `IncomingMessageSemaphores::connection_allowance_bytes`.
+    connection_allowance: Arc<Semaphore>,
     incoming_message_semaphores: IncomingMessageSemaphores,
     /// Semaphore which limits the incoming messages of the connection until
     /// the connection is a registered TIER1 connection.
@@ -512,12 +518,29 @@ impl RecvLoop {
     }
 
     /// Acquires a permit for an incoming message of `n` bytes, before it is read into memory.
+    ///
+    /// A message which fits in the allowance of the connection takes its
+    /// permit from the allowance if the allowance has room. Otherwise it
+    /// takes the permit from whichever of the allowance and the incoming
+    /// semaphore of the connection has room first. A larger message always
+    /// takes its permit from the incoming semaphore.
     async fn acquire_recv_permit(&self, n: usize) -> Result<RecvMessagePermit, RecvError> {
-        let incoming_semaphore_permit = self
-            .incoming_message_semaphore()
-            .acquire_many_owned(n as u32)
-            .await
-            .map_err(|_| RecvError::IncomingSemaphoreClosed)?;
+        let num_permits = n as u32;
+        let incoming_semaphore = self.incoming_message_semaphore();
+        let connection_allowance_bytes =
+            self.incoming_message_semaphores.connection_allowance_bytes;
+        let fits_in_allowance = n <= connection_allowance_bytes;
+        let acquired = if fits_in_allowance {
+            let connection_allowance = self.connection_allowance.clone();
+            tokio::select! {
+                biased;
+                acquired = connection_allowance.acquire_many_owned(num_permits) => acquired,
+                acquired = incoming_semaphore.acquire_many_owned(num_permits) => acquired,
+            }
+        } else {
+            incoming_semaphore.acquire_many_owned(num_permits).await
+        };
+        let incoming_semaphore_permit = acquired.map_err(|_| RecvError::IncomingSemaphoreClosed)?;
         Ok(RecvMessagePermit::new(incoming_semaphore_permit))
     }
 
@@ -755,7 +778,9 @@ mod tests {
     async fn connections_use_permits_of_their_own_semaphore() {
         near_o11y::testonly::init_test_logger();
         let total_permits = NETWORK_MESSAGE_MAX_SIZE_BYTES;
-        let semaphores = IncomingMessageSemaphores::new(total_permits);
+        // The connections have no allowance, so every frame needs permits of a
+        // semaphore.
+        let semaphores = IncomingMessageSemaphores::new(total_permits, 0);
         let frame = vec![0x20; 1000];
 
         let untrusted_registered_tier1 = Arc::new(AtomicBool::new(false));
@@ -826,5 +851,96 @@ mod tests {
         assert_eq!(delivered.message.body, frame);
         let available_tier1_permits = semaphores.trusted_tier1.available_permits();
         assert_eq!(available_tier1_permits, total_permits - frame.len());
+    }
+
+    /// A connection receives the frames which fit in its allowance while the
+    /// incoming semaphores have no permits left. The frames which it has
+    /// delivered and which are still alive count towards the allowance.
+    #[tokio::test]
+    async fn frames_within_allowance_dont_need_semaphore_permits() {
+        near_o11y::testonly::init_test_logger();
+        let total_permits = NETWORK_MESSAGE_MAX_SIZE_BYTES;
+        let connection_allowance_bytes = 4096;
+        let semaphores = IncomingMessageSemaphores::new(total_permits, connection_allowance_bytes);
+        let _tier1_permits = take_all_permits(&semaphores.trusted_tier1, total_permits).await;
+        let _outbound_permits = take_all_permits(&semaphores.trusted_outbound, total_permits).await;
+        let _untrusted_permits = take_all_permits(&semaphores.untrusted, total_permits).await;
+
+        let registered_tier1 = Arc::new(AtomicBool::new(false));
+        let semaphore_kind = IncomingMessageSemaphoreKind::Untrusted;
+        let (mut peer, mut frames, _recv_task) =
+            spawn_recv_loop(&semaphores, semaphore_kind, &registered_tier1).await;
+        send_first_frame(&mut peer, &mut frames).await;
+
+        // Two frames of 3000 bytes don't fit in the allowance together.
+        let frame = vec![0x20; 3000];
+        write_frame(&mut peer, frame.len(), &frame).await;
+        write_frame(&mut peer, frame.len(), &frame).await;
+        let first_delivered = frames.recv().await.unwrap();
+        assert_eq!(first_delivered.message.body, frame);
+        let second_delivered = recv_frame_soon(&mut frames).await;
+        assert!(second_delivered.is_none());
+
+        // The second frame is received once the first one is dropped.
+        drop(first_delivered);
+        let second_delivered = frames.recv().await.unwrap();
+        assert_eq!(second_delivered.message.body, frame);
+    }
+
+    /// A frame which doesn't fit in the allowance of its connection needs
+    /// permits of the incoming semaphore for all its bytes.
+    #[tokio::test]
+    async fn frame_larger_than_allowance_needs_semaphore_permits() {
+        near_o11y::testonly::init_test_logger();
+        let total_permits = NETWORK_MESSAGE_MAX_SIZE_BYTES;
+        let connection_allowance_bytes = 4096;
+        let semaphores = IncomingMessageSemaphores::new(total_permits, connection_allowance_bytes);
+        let untrusted_permits = take_all_permits(&semaphores.untrusted, total_permits).await;
+
+        let registered_tier1 = Arc::new(AtomicBool::new(false));
+        let semaphore_kind = IncomingMessageSemaphoreKind::Untrusted;
+        let (mut peer, mut frames, _recv_task) =
+            spawn_recv_loop(&semaphores, semaphore_kind, &registered_tier1).await;
+        send_first_frame(&mut peer, &mut frames).await;
+
+        let frame_len = connection_allowance_bytes + 1;
+        let frame = vec![0x20; frame_len];
+        write_frame(&mut peer, frame.len(), &frame).await;
+        let delivered = recv_frame_soon(&mut frames).await;
+        assert!(delivered.is_none());
+
+        drop(untrusted_permits);
+        let delivered = frames.recv().await.unwrap();
+        assert_eq!(delivered.message.body, frame);
+        let available_untrusted_permits = semaphores.untrusted.available_permits();
+        assert_eq!(available_untrusted_permits, total_permits - frame_len);
+    }
+
+    /// A frame which fits in the allowance takes permits of the incoming
+    /// semaphore when the allowance has no room and the semaphore has.
+    #[tokio::test]
+    async fn frame_within_allowance_falls_back_to_semaphore() {
+        near_o11y::testonly::init_test_logger();
+        let total_permits = NETWORK_MESSAGE_MAX_SIZE_BYTES;
+        let connection_allowance_bytes = 4096;
+        let semaphores = IncomingMessageSemaphores::new(total_permits, connection_allowance_bytes);
+
+        let registered_tier1 = Arc::new(AtomicBool::new(false));
+        let semaphore_kind = IncomingMessageSemaphoreKind::Untrusted;
+        let (mut peer, mut frames, _recv_task) =
+            spawn_recv_loop(&semaphores, semaphore_kind, &registered_tier1).await;
+        send_first_frame(&mut peer, &mut frames).await;
+
+        // The first frame takes its permits from the allowance, the second
+        // one doesn't fit in what is left of it.
+        let frame = vec![0x20; 3000];
+        write_frame(&mut peer, frame.len(), &frame).await;
+        write_frame(&mut peer, frame.len(), &frame).await;
+        let first_delivered = frames.recv().await.unwrap();
+        let second_delivered = frames.recv().await.unwrap();
+        assert_eq!(first_delivered.message.body, frame);
+        assert_eq!(second_delivered.message.body, frame);
+        let available_untrusted_permits = semaphores.untrusted.available_permits();
+        assert_eq!(available_untrusted_permits, total_permits - frame.len());
     }
 }

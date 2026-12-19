@@ -7,6 +7,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 ///
 /// The semaphores are independent, so the connections limited by one of them
 /// can't use up the permits of the connections limited by another.
+///
+/// Every connection also has an allowance of its own, which no other
+/// connection can use up. A message which fits in the allowance takes its
+/// permits from the allowance, or from the semaphore of its connection,
+/// whichever has room first. A larger message always takes its permits from
+/// the semaphore of its connection.
 #[derive(Clone, Debug)]
 pub(crate) struct IncomingMessageSemaphores {
     /// Limits the messages from the TIER1 connections, whose peers are
@@ -20,6 +26,8 @@ pub(crate) struct IncomingMessageSemaphores {
     /// connections, the TIER3 connections and the inbound connections which
     /// have not completed their handshake yet.
     pub untrusted: Arc<Semaphore>,
+    /// Number of permits in the allowance of every connection.
+    pub connection_allowance_bytes: usize,
 }
 
 /// Selects one of the `IncomingMessageSemaphores`.
@@ -31,12 +39,13 @@ pub(crate) enum IncomingMessageSemaphoreKind {
 }
 
 impl IncomingMessageSemaphores {
-    /// Creates the semaphores with `num_permits` permits each.
-    pub fn new(num_permits: usize) -> Self {
+    /// Creates the semaphores with `num_permits` permits each, for
+    /// connections with an allowance of `connection_allowance_bytes` permits.
+    pub fn new(num_permits: usize, connection_allowance_bytes: usize) -> Self {
         let trusted_tier1 = Arc::new(Semaphore::new(num_permits));
         let trusted_outbound = Arc::new(Semaphore::new(num_permits));
         let untrusted = Arc::new(Semaphore::new(num_permits));
-        Self { trusted_tier1, trusted_outbound, untrusted }
+        Self { trusted_tier1, trusted_outbound, untrusted, connection_allowance_bytes }
     }
 
     /// Returns the semaphore selected by `kind`.
