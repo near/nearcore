@@ -193,7 +193,8 @@ pub(crate) struct NetworkState {
 
     // Semaphores which limit the total size of incoming messages being handled at the same time.
     // Before reading a message into memory, we acquire a number of permits that's equal to the
-    // message size. Limits total memory usage.
+    // message size, from one of the semaphores or from the allowance of the connection. Limits
+    // total memory usage.
     pub incoming_message_semaphores: IncomingMessageSemaphores,
 
     /// Caps total bytes sitting in outgoing queues across all connections.
@@ -314,6 +315,9 @@ impl NetworkState {
         let ops_spawner = new_owned_future_spawner("NetworkState ops");
         let add_edges_demux =
             demux::Demux::new(config.routing_table_update_rate_limit, &*ops_spawner);
+        let connection_allowance_bytes = config.incoming_connection_allowance_bytes;
+        let incoming_message_semaphores =
+            IncomingMessageSemaphores::new(INCOMING_SEMAPHORE_PERMITS, connection_allowance_bytes);
         Self {
             ops_spawner,
             add_edges_demux,
@@ -362,7 +366,7 @@ impl NetworkState {
             tier1_advertise_proxies_mutex: tokio::sync::Mutex::new(()),
             spice_data_distributor_adapter,
             spice_core_writer_adapter,
-            incoming_message_semaphores: IncomingMessageSemaphores::new(INCOMING_SEMAPHORE_PERMITS),
+            incoming_message_semaphores,
         }
     }
 

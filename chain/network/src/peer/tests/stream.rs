@@ -1,6 +1,8 @@
 use crate::auto_stop::AutoStopActor;
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
-use crate::config::DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES;
+use crate::config::{
+    DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES, DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES,
+};
 use crate::network_protocol::testonly as data;
 use crate::network_protocol::{Encoding, PeerMessage, PeerMessageFrames, PeersRequest};
 use crate::peer::stream::{self, IncomingFrame};
@@ -60,7 +62,10 @@ impl Actor {
             &*handle.future_spawner(),
             s,
             Arc::default(),
-            IncomingMessageSemaphores::new(INCOMING_SEMAPHORE_PERMITS),
+            IncomingMessageSemaphores::new(
+                INCOMING_SEMAPHORE_PERMITS,
+                DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES,
+            ),
             &[Encoding::Borsh, Encoding::Proto],
             DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES,
         );

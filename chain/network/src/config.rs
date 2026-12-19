@@ -38,6 +38,8 @@ pub const DEFAULT_ROUTING_GRAPH_MAX_EDGES: usize = 1_000_000;
 pub const DEFAULT_OUTGOING_QUEUE_LIMITER_CAPACITY_BYTES: usize = 3 * GIB as usize;
 /// Default maximum capacity of the write buffer of a single connection.
 pub const DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES: usize = 700 * MIB as usize;
+/// Default size of the allowance for incoming messages of a single connection.
+pub const DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES: usize = 5 * MIB as usize;
 
 /// Maximum number of PeerAddrs in the ValidatorConfig::endpoints field.
 pub const MAX_PEER_ADDRS: usize = 10;
@@ -335,6 +337,10 @@ pub struct NetworkConfig {
     pub outgoing_queue_limiter_capacity_bytes: usize,
     /// Maximum capacity of the write buffer of a single connection.
     pub max_write_buffer_capacity_bytes: usize,
+    /// Size of the allowance for incoming messages of a single connection.
+    /// Incoming messages which fit in the allowance of their connection can
+    /// be received when the incoming semaphores have no permits left.
+    pub incoming_connection_allowance_bytes: usize,
     /// Controls the transition from protobuf to borsh serialization.
     pub transition: NetworkTransitionConfig,
 
@@ -560,6 +566,9 @@ impl NetworkConfig {
             max_write_buffer_capacity_bytes: cfg
                 .max_write_buffer_capacity_bytes
                 .unwrap_or(DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES),
+            incoming_connection_allowance_bytes: cfg
+                .incoming_connection_allowance_bytes
+                .unwrap_or(DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES),
             transition: NetworkTransitionConfig::default(),
             #[cfg(test)]
             event_sink: near_async::messaging::IntoSender::into_sender(
@@ -649,6 +658,7 @@ impl NetworkConfig {
             routing_graph_max_edges: DEFAULT_ROUTING_GRAPH_MAX_EDGES,
             outgoing_queue_limiter_capacity_bytes: DEFAULT_OUTGOING_QUEUE_LIMITER_CAPACITY_BYTES,
             max_write_buffer_capacity_bytes: DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES,
+            incoming_connection_allowance_bytes: DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES,
             transition: NetworkTransitionConfig::default(),
             #[cfg(test)]
             event_sink: near_async::messaging::IntoSender::into_sender(

@@ -198,15 +198,12 @@ async fn tier1_messages_use_only_tier1_incoming_permits() {
 
     let mut pms = vec![];
     for _ in 0..3 {
-        pms.push(
-            start_pm(
-                clock.clock(),
-                near_store::db::TestDB::new(),
-                chain.make_config(rng),
-                chain.clone(),
-            )
-            .await,
-        );
+        // The connections have no allowance, so every message needs permits
+        // of an incoming semaphore.
+        let mut cfg = chain.make_config(rng);
+        cfg.incoming_connection_allowance_bytes = 0;
+        let pm = start_pm(clock.clock(), near_store::db::TestDB::new(), cfg, chain.clone()).await;
+        pms.push(pm);
     }
     let pms: Vec<_> = pms.iter().collect();
 
