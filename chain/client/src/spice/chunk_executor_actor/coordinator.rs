@@ -17,7 +17,7 @@ use near_async::{MultiSend, MultiSenderFrom};
 use near_chain::spice::activation::{spice_enabled_at_head_on_startup, spice_enabled_for_block};
 use near_chain::spice::block_application::{
     apply_block_postprocessing, apply_shard_postprocessing,
-    shards_tracked_from_final_execution_head,
+    shards_execution_still_applies,
 };
 use near_chain::spice::chunk_application::ChunkPersistenceConfig;
 use near_chain::spice::core::SpiceCoreReader;
@@ -290,7 +290,7 @@ impl ChunkExecutorActor {
             return Ok(tracked);
         }
 
-        let mut applied = shards_tracked_from_final_execution_head(
+        let mut applied = shards_execution_still_applies(
             &self.chain_store,
             self.epoch_manager.as_ref(),
             &self.shard_tracker,

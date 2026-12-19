@@ -1374,6 +1374,7 @@ fn test_releasing_after_a_restart_the_receipts_into_a_shard_the_node_stops_apply
     block = produce_spice_block_certifying_parent(&mut actor.chain, &block);
     let last_applying_block =
         actor.chain.get_block_header(stopping_block.header().prev_hash()).unwrap();
+    assert!(actor.chain.chain_store.final_head().unwrap().height > last_applying_block.height());
     let mut store_update = actor.chain.chain_store.store().store_update();
     store_update
         .chain_store_update()
