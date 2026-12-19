@@ -1165,6 +1165,16 @@ impl ClientActor {
         #[cfg(feature = "sandbox")]
         {
             let latest_known = self.client.chain.mut_chain_store().get_latest_known()?;
+
+            // `produce_block` saves `latest_known` before the block is applied. Fast-forwarding
+            // in that window would set doomslug's tip ahead of the block, and once the block is
+            // applied `check_and_update_doomslug_tip` would reset the tip back to it. No block
+            // could be produced until doomslug's skip timer crawled up to the fast-forwarded
+            // height, one height at a time.
+            if self.client.chain.head()?.height < latest_known.height {
+                return Ok(());
+            }
+
             if let Some(new_latest_known) =
                 self.sandbox_process_fast_forward(latest_known.height)?
             {

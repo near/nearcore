@@ -103,3 +103,8 @@ nightly = [
     "nearcore/nightly",
     "testlib/nightly",
 ]
+sandbox = [
+    "near-chain/sandbox",
+    "near-client/sandbox",
+    "near-client-primitives/sandbox",
+]

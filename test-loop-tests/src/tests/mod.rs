@@ -85,6 +85,8 @@ mod resharding_v3;
 mod resharding_validator_proposals;
 mod rpc_tx;
 mod rpc_view;
+#[cfg(feature = "sandbox")]
+mod sandbox;
 mod sha3;
 mod shadow_validator_tracking;
 mod sharded_rpc;
