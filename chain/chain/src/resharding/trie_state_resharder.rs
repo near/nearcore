@@ -12,6 +12,7 @@ use near_primitives::types::{AccountId, BlockHeight};
 use near_store::adapter::trie_store::{TrieStoreUpdateAdapter, get_shard_uid_mapping};
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::db::TRIE_STATE_RESHARDING_STATUS_KEY;
+use near_store::flat::FlatStorageStatus;
 use near_store::metrics::resharding::trie_state_metrics;
 use near_store::trie::mem::loading::load_trie_from_flat_state_and_delta;
 use near_store::trie::mem::memtries::MemTries;
@@ -270,7 +271,7 @@ impl TrieStateResharder {
         store.get_ser::<TrieStateReshardingStatus>(DBCol::Misc, TRIE_STATE_RESHARDING_STATUS_KEY)
     }
 
-    pub(crate) fn load_pending_parent_shard_uid(store: &near_store::Store) -> Option<ShardUId> {
+    pub fn load_pending_parent_shard_uid(store: &near_store::Store) -> Option<ShardUId> {
         Self::load_status_from_store(store).map(|status| status.parent_shard_uid)
     }
 
@@ -396,6 +397,19 @@ impl TrieStateResharder {
                 "Resharding status shard UID {} does not match the provided shard UID {}.",
                 status.parent_shard_uid, parent_shard_uid
             )));
+        }
+
+        // Refuse to run trie state resharding (and subsequently delete parent flat storage)
+        // if any pending child has not finished flat storage resharding yet.
+        let flat_store = self.runtime.store().flat_store();
+        for child in [&status.left, &status.right].into_iter().flatten() {
+            let child_status = flat_store.get_flat_storage_status(child.shard_uid);
+            if !matches!(child_status, FlatStorageStatus::Ready(_)) {
+                return Err(Error::ReshardingError(format!(
+                    "Cannot resume trie state resharding for parent shard {parent_shard_uid}: child shard {} flat storage is not Ready ({child_status:?}).",
+                    child.shard_uid
+                )));
+            }
         }
 
         // Pin existing child memtrie roots covering `child.state_root` to prevent GC
@@ -596,7 +610,7 @@ mod tests {
     use near_primitives::trie_key::TrieKey;
     use near_primitives::types::chunk_extra::ChunkExtra;
     use near_store::Trie;
-    use near_store::flat::{FlatStorageReadyStatus, FlatStorageStatus};
+    use near_store::flat::FlatStorageReadyStatus;
     use near_store::test_utils::{
         TestTriesBuilder, create_test_store, simplify_changes, test_populate_trie,
     };
@@ -941,6 +955,23 @@ mod tests {
         // The resharding status should not have changed after cancellation.
         assert_eq!(got_status, update_status);
 
+        // Simulate flat storage resharding having completed for both children before trie resume.
+        let flat_store = test.runtime.store().flat_store();
+        let mut flat_update = flat_store.store_update();
+        for child in [test.left_shard, test.right_shard] {
+            flat_update.set_flat_storage_status(
+                child,
+                FlatStorageStatus::Ready(FlatStorageReadyStatus {
+                    flat_head: near_store::flat::BlockInfo {
+                        hash: test.parent_root,
+                        height: test.resharding_block_height,
+                        prev_hash: CryptoHash::default(),
+                    },
+                }),
+            );
+        }
+        flat_update.commit();
+
         // Test resuming the resharding operation.
         let config = ChainConfig::test().resharding_config;
         let resharder = TrieStateResharder::new(
@@ -983,6 +1014,65 @@ mod tests {
     #[test]
     fn test_trie_state_resharder_with_missing_memtries() {
         test_trie_state_resharder_interrupt_and_resume_impl(true);
+    }
+
+    #[test]
+    fn test_trie_state_resharder_resume_rejects_unready_children() {
+        let test = setup_test(false);
+        let store = test.runtime.store();
+        let status = test.as_status();
+        let mut store_update = store.store_update();
+        store_update.set(
+            DBCol::Misc,
+            TRIE_STATE_RESHARDING_STATUS_KEY,
+            &borsh::to_vec(&status).unwrap(),
+        );
+        store_update.commit();
+
+        let resharder = TrieStateResharder::new(
+            test.runtime.clone(),
+            ReshardingHandle::new(),
+            ChainConfig::test().resharding_config,
+            ResumeAllowed::Yes,
+        );
+
+        let err = resharder.resume(test.parent_shard).unwrap_err();
+        assert!(
+            matches!(err, Error::ReshardingError(ref msg) if msg.contains(&test.left_shard.to_string()) && msg.contains("not Ready")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(resharder.load_status().as_ref(), Some(&status));
+        assert!(matches!(
+            store.flat_store().get_flat_storage_status(test.parent_shard),
+            FlatStorageStatus::Ready(_)
+        ));
+        assert_eq!(2, store.iter(DBCol::StateShardUIdMapping).count());
+
+        // Mark only the left child Ready; resume must still reject because right is Empty.
+        let mut flat_update = store.flat_store().store_update();
+        flat_update.set_flat_storage_status(
+            test.left_shard,
+            FlatStorageStatus::Ready(FlatStorageReadyStatus {
+                flat_head: near_store::flat::BlockInfo {
+                    hash: test.parent_root,
+                    height: test.resharding_block_height,
+                    prev_hash: CryptoHash::default(),
+                },
+            }),
+        );
+        flat_update.commit();
+
+        let err = resharder.resume(test.parent_shard).unwrap_err();
+        assert!(
+            matches!(err, Error::ReshardingError(ref msg) if msg.contains(&test.right_shard.to_string()) && msg.contains("not Ready")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(resharder.load_status().as_ref(), Some(&status));
+        assert!(matches!(
+            store.flat_store().get_flat_storage_status(test.parent_shard),
+            FlatStorageStatus::Ready(_)
+        ));
+        assert_eq!(2, store.iter(DBCol::StateShardUIdMapping).count());
     }
 
     #[test]
