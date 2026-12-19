@@ -543,7 +543,8 @@ impl Client {
                 .shard_tracker
                 .cares_about_shard_this_or_next_epoch(block.header().prev_hash(), shard_id)
             {
-                // Otherwise the chunk must be in store, or the block would have been orphaned.
+                // An invalid chunk (SPICE) has no stored body and no transactions. Any other
+                // chunk is in store, or the block would have been orphaned.
                 let Some(chunk) =
                     get_chunk_if_valid(&self.chain.chain_store().chunk_store(), chunk_header)?
                 else {
@@ -580,7 +581,8 @@ impl Client {
                 .shard_tracker
                 .cares_about_shard_this_or_next_epoch(block.header().prev_hash(), shard_id)
             {
-                // Otherwise the chunk must be in store, or the block would have been orphaned.
+                // An invalid chunk (SPICE) has no stored body and no transactions. Any other
+                // chunk is in store, or the block would have been orphaned.
                 let Some(chunk) =
                     get_chunk_if_valid(&self.chain.chain_store().chunk_store(), chunk_header)?
                 else {
