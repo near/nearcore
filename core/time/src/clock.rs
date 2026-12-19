@@ -249,7 +249,13 @@ pub struct Interval {
 }
 
 impl Interval {
+    /// Creates a new `Interval` starting at `next` with the given positive `period`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `period <= time::Duration::ZERO`, matching `tokio::time::interval`.
     pub fn new(next: Instant, period: time::Duration) -> Self {
+        assert!(period > time::Duration::ZERO, "period must be positive");
         Self { next, period }
     }
 
@@ -275,5 +281,24 @@ impl Interval {
             // the error along to the user, so we just panic.
             .expect("too much time has elapsed since the interval was supposed to tick"),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "period must be positive")]
+    fn interval_rejects_zero_period_on_construction() {
+        let clock = FakeClock::default();
+        let _interval = Interval::new(clock.now(), time::Duration::ZERO);
+    }
+
+    #[test]
+    #[should_panic(expected = "period must be positive")]
+    fn interval_rejects_negative_period_on_construction() {
+        let clock = FakeClock::default();
+        let _interval = Interval::new(clock.now(), -time::Duration::seconds(1));
     }
 }
