@@ -343,6 +343,12 @@ impl InfoHelper {
             InfoHelper::record_chunk_producers(&head, &client, shard_layout);
         }
         InfoHelper::record_block_producers(&head, &client);
+        if is_syncing {
+            // The validator production metrics are not updated while the node
+            // is syncing. Remove them, so that the node doesn't keep exporting
+            // the values from the last time it was in sync.
+            InfoHelper::reset_validator_metrics();
+        }
         if let Some(validator_epoch_info) = &validator_epoch_info {
             InfoHelper::record_chunk_endorsements_per_shard(validator_epoch_info);
         }
@@ -564,6 +570,21 @@ impl InfoHelper {
                 .with_label_values(&[&shard_id])
                 .set(shard_stats.num_expected_endorsements as i64);
         }
+    }
+
+    /// Removes all the series of the metrics set by `update_validator_metrics`
+    /// and `record_chunk_endorsements_per_shard`.
+    fn reset_validator_metrics() {
+        metrics::VALIDATORS_BLOCKS_PRODUCED.reset();
+        metrics::VALIDATORS_BLOCKS_EXPECTED.reset();
+        metrics::VALIDATORS_CHUNKS_PRODUCED.reset();
+        metrics::VALIDATORS_CHUNKS_EXPECTED.reset();
+        metrics::VALIDATORS_CHUNKS_PRODUCED_BY_SHARD.reset();
+        metrics::VALIDATORS_CHUNKS_EXPECTED_BY_SHARD.reset();
+        metrics::VALIDATORS_CHUNK_ENDORSEMENTS_PRODUCED.reset();
+        metrics::VALIDATORS_CHUNK_ENDORSEMENTS_EXPECTED.reset();
+        metrics::CHUNK_ENDORSEMENTS_PRODUCED_BY_SHARD.reset();
+        metrics::CHUNK_ENDORSEMENTS_EXPECTED_BY_SHARD.reset();
     }
 
     fn telemetry_info(
@@ -951,6 +972,9 @@ mod tests {
     use near_epoch_manager::shard_tracker::ShardTracker;
     use near_epoch_manager::test_utils::*;
     use near_network::test_utils::peer_id_from_seed;
+    use near_o11y::metrics::IntGaugeVec;
+    use near_o11y::metrics::prometheus::core::Collector;
+    use near_primitives::views::ShardChunkEndorsementsView;
     use near_store::genesis::initialize_genesis_state;
     use num_rational::Rational32;
 
@@ -1103,5 +1127,78 @@ mod tests {
             num_validators,
             info_helper.get_num_validators(&epoch_manager_adapter, &epoch_id)
         );
+    }
+
+    /// Returns the number of series that the metric exports.
+    fn num_series(metric: &IntGaugeVec) -> usize {
+        let families = metric.collect();
+        let family = families.first().unwrap();
+        family.get_metric().len()
+    }
+
+    /// Tests that `reset_validator_metrics` removes the series set by
+    /// `update_validator_metrics` and `record_chunk_endorsements_per_shard`.
+    #[test]
+    fn test_reset_validator_metrics() {
+        let validator_metrics = [
+            &metrics::VALIDATORS_BLOCKS_PRODUCED,
+            &metrics::VALIDATORS_BLOCKS_EXPECTED,
+            &metrics::VALIDATORS_CHUNKS_PRODUCED,
+            &metrics::VALIDATORS_CHUNKS_EXPECTED,
+            &metrics::VALIDATORS_CHUNKS_PRODUCED_BY_SHARD,
+            &metrics::VALIDATORS_CHUNKS_EXPECTED_BY_SHARD,
+            &metrics::VALIDATORS_CHUNK_ENDORSEMENTS_PRODUCED,
+            &metrics::VALIDATORS_CHUNK_ENDORSEMENTS_EXPECTED,
+            &metrics::CHUNK_ENDORSEMENTS_PRODUCED_BY_SHARD,
+            &metrics::CHUNK_ENDORSEMENTS_EXPECTED_BY_SHARD,
+        ];
+        let shard_id = ShardId::new(0);
+
+        // One validator that produces chunks in one shard gives one series in
+        // each of the per-validator metrics.
+        let stats = ValidatorProductionStats {
+            account_id: "test1".parse().unwrap(),
+            num_produced_blocks: 9,
+            num_expected_blocks: 10,
+            num_produced_chunks: 19,
+            num_expected_chunks: 20,
+            num_produced_endorsements: 29,
+            num_expected_endorsements: 30,
+            shards_produced: vec![shard_id],
+            num_produced_chunks_per_shard: vec![19],
+            num_expected_chunks_per_shard: vec![20],
+        };
+        let validator_status = vec![ValidatorProductionStatus::Validator(stats)];
+        InfoHelper::update_validator_metrics(validator_status, None);
+
+        // One shard gives one series in each of the per-shard metrics.
+        let shard_endorsements = ShardChunkEndorsementsView {
+            shard_id,
+            num_produced_endorsements: 29,
+            num_expected_endorsements: 30,
+        };
+        let validator_epoch_info = EpochValidatorInfo {
+            current_validators: vec![],
+            next_validators: vec![],
+            current_fishermen: vec![],
+            next_fishermen: vec![],
+            current_proposals: vec![],
+            prev_epoch_kickout: vec![],
+            epoch_start_height: 0,
+            epoch_height: 0,
+            validator_reward_paid_prev_epoch: HashMap::new(),
+            chunk_endorsements_per_shard: vec![shard_endorsements],
+        };
+        InfoHelper::record_chunk_endorsements_per_shard(&validator_epoch_info);
+
+        for metric in validator_metrics {
+            assert_eq!(num_series(metric), 1);
+        }
+
+        InfoHelper::reset_validator_metrics();
+
+        for metric in validator_metrics {
+            assert_eq!(num_series(metric), 0);
+        }
     }
 }
