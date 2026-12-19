@@ -2,7 +2,7 @@ use super::arena::single_thread::STArena;
 use super::memtries::MemTries;
 use super::node::MemTrieNodeId;
 use crate::adapter::StoreAdapter;
-use crate::flat::{FlatStorageReshardingStatus, FlatStorageStatus};
+use crate::flat::{FlatStateDeltaMetadata, FlatStorageReshardingStatus, FlatStorageStatus};
 use crate::trie::AccessOptions;
 use crate::trie::mem::arena::Arena;
 use crate::trie::mem::construction::TrieConstructor;
@@ -13,9 +13,11 @@ use crate::{DBCol, NibbleSlice, Store};
 use near_primitives::errors::StorageError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::{ShardUId, get_block_shard_uid};
+use near_primitives::state::FlatStateValue;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{BlockHeight, StateRoot};
-use std::collections::BTreeSet;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 /// Loads a trie from the FlatState column. The returned `MemTries` contains
@@ -98,6 +100,155 @@ fn get_state_root(
     Ok(*chunk_extra.state_root())
 }
 
+/// Loads a single-root `MemTries` for `shard_uid` at `target_block_hash` using
+/// only `DBCol::FlatState`, `DBCol::FlatStateDeltaMetadata`, and
+/// `DBCol::FlatStateChanges` along the chain `flat_head -> target_block_hash`.
+///
+/// Unlike [`load_trie_from_flat_state_and_delta`], this never reads
+/// `DBCol::ChunkExtra` or `DBCol::Block`, so it can still rebuild parent
+/// memtries after a long resharding split outlives the GC history window.
+pub fn load_trie_from_flat_state_at_block(
+    store: &Store,
+    shard_uid: ShardUId,
+    target_block_hash: CryptoHash,
+    target_state_root: StateRoot,
+    target_block_height: BlockHeight,
+) -> Result<MemTries, StorageError> {
+    if target_state_root == StateRoot::default() {
+        return Ok(MemTries::new(shard_uid));
+    }
+
+    let flat_store = store.flat_store();
+    let flat_head = match flat_store.get_flat_storage_status(shard_uid) {
+        FlatStorageStatus::Ready(status) => status.flat_head,
+        FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(status)) => {
+            status.flat_head
+        }
+        other => {
+            return Err(StorageError::MemTrieLoadingError(format!(
+                "Cannot load memtries when flat storage is not ready for shard {}, actual status: {:?}",
+                shard_uid, other
+            )));
+        }
+    };
+
+    if target_block_hash == flat_head.hash {
+        return load_trie_from_flat_state(
+            store,
+            shard_uid,
+            target_state_root,
+            target_block_height,
+            false,
+        );
+    }
+
+    let deltas_by_hash: HashMap<CryptoHash, FlatStateDeltaMetadata> = flat_store
+        .get_all_deltas_metadata(shard_uid)
+        .into_iter()
+        .map(|meta| (meta.block.hash, meta))
+        .collect();
+
+    let mut path = Vec::new();
+    let mut curr = target_block_hash;
+    while curr != flat_head.hash {
+        let Some(meta) = deltas_by_hash.get(&curr) else {
+            return Err(StorageError::StorageInconsistentState(format!(
+                "Missing flat state delta metadata for block {} in shard {} while walking back to flat head {}",
+                curr, shard_uid, flat_head.hash
+            )));
+        };
+        if meta.block.height <= flat_head.height {
+            return Err(StorageError::StorageInconsistentState(format!(
+                "Flat state delta chain for block {} in shard {} passed flat head {} (height {}) without matching hash",
+                target_block_hash, shard_uid, flat_head.hash, flat_head.height
+            )));
+        }
+        path.push(meta);
+        curr = meta.block.prev_hash;
+    }
+    path.reverse();
+
+    let mut merged_deltas: BTreeMap<Vec<u8>, Option<FlatStateValue>> = BTreeMap::new();
+    for meta in path {
+        if !meta.has_changes() {
+            continue;
+        }
+        let Some(changes) = flat_store.get_delta(shard_uid, meta.block.hash) else {
+            return Err(StorageError::StorageInconsistentState(format!(
+                "Missing flat state delta for block {} in shard {}",
+                meta.block.hash, shard_uid
+            )));
+        };
+        merged_deltas.extend(changes.0);
+    }
+
+    if merged_deltas.is_empty() {
+        return load_trie_from_flat_state(
+            store,
+            shard_uid,
+            target_state_root,
+            target_block_height,
+            false,
+        );
+    }
+
+    let load_start = Instant::now();
+    let mut arena = STArena::new(shard_uid.to_string());
+    let mut recon = TrieConstructor::new(&mut arena);
+    let mut base_iter = flat_store.iter(shard_uid).peekable();
+    let mut delta_iter = merged_deltas.into_iter().peekable();
+    loop {
+        match (base_iter.peek(), delta_iter.peek()) {
+            (Some((bk, _)), Some((dk, _))) => match bk.cmp(dk) {
+                Ordering::Less => {
+                    let (key, value) = base_iter.next().unwrap();
+                    recon.add_leaf(NibbleSlice::new(&key), value);
+                }
+                Ordering::Equal => {
+                    base_iter.next();
+                    let (key, value) = delta_iter.next().unwrap();
+                    if let Some(value) = value {
+                        recon.add_leaf(NibbleSlice::new(&key), value);
+                    }
+                }
+                Ordering::Greater => {
+                    let (key, value) = delta_iter.next().unwrap();
+                    if let Some(value) = value {
+                        recon.add_leaf(NibbleSlice::new(&key), value);
+                    }
+                }
+            },
+            (Some(_), None) => {
+                let (key, value) = base_iter.next().unwrap();
+                recon.add_leaf(NibbleSlice::new(&key), value);
+            }
+            (None, Some(_)) => {
+                let (key, value) = delta_iter.next().unwrap();
+                if let Some(value) = value {
+                    recon.add_leaf(NibbleSlice::new(&key), value);
+                }
+            }
+            (None, None) => break,
+        }
+    }
+
+    let root_id = recon.finalize().ok_or_else(|| {
+        StorageError::StorageInconsistentState(format!(
+            "Reconstructed empty trie for shard {} at block {} (expected root {})",
+            shard_uid, target_block_hash, target_state_root
+        ))
+    })?;
+    tracing::info!(target: "memtrie", shard_uid=%shard_uid, duration = ?load_start.elapsed(), "done loading trie from flat state and deltas at block");
+    let got_root = root_id.as_ptr(arena.memory()).view().node_hash();
+    if got_root != target_state_root {
+        return Err(StorageError::StorageInconsistentState(format!(
+            "In-memory trie for shard {} at block {} has root {}, expected {}",
+            shard_uid, target_block_hash, got_root, target_state_root
+        )));
+    }
+    Ok(MemTries::new_from_arena_and_root(shard_uid, target_block_height, arena, root_id))
+}
+
 /// Constructs in-memory tries for the given shard, so that they represent the
 /// same information as the flat storage, including the final state and the
 /// deltas. The returned tries would contain a root for each block that the
@@ -116,13 +267,21 @@ pub fn load_trie_from_flat_state_and_delta(
 ) -> Result<(MemTries, BlockHeight, usize), StorageError> {
     tracing::debug!(target: "memtrie", %shard_uid, "loading base trie from flat state");
     let flat_store = store.flat_store();
-    let flat_head = match flat_store.get_flat_storage_status(shard_uid) {
-        FlatStorageStatus::Ready(status) => status.flat_head,
+    let (flat_head, is_catching_up) = match flat_store.get_flat_storage_status(shard_uid) {
+        FlatStorageStatus::Ready(status) => (status.flat_head, false),
         FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(status)) => {
             tracing::warn!(
                 "loading memtrie from parent flat storage which is marked as pending resharding"
             );
-            status.flat_head
+            (status.flat_head, false)
+        }
+        FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(flat_head)) => {
+            tracing::warn!(
+                %shard_uid,
+                ?flat_head,
+                "loading memtrie from flat storage that is catching up after resharding"
+            );
+            (flat_head, true)
         }
         other => {
             return Err(StorageError::MemTrieLoadingError(format!(
@@ -140,8 +299,13 @@ pub fn load_trie_from_flat_state_and_delta(
     let mut memtries =
         load_trie_from_flat_state(&store, shard_uid, state_root, flat_head.height, parallelize)?;
 
-    let (max_height, num_deltas) =
-        apply_deltas_to_memtries(store, shard_uid, &mut memtries, flat_head.height)?;
+    let (max_height, num_deltas) = if is_catching_up {
+        // Non-canonical fork deltas branching from at or before `flat_head` are not removed until
+        // catch-up finishes; skip any whose base state root is unreachable from `flat_head`.
+        apply_reachable_deltas_to_memtries(store, shard_uid, &mut memtries, flat_head.height)?
+    } else {
+        apply_deltas_to_memtries(store, shard_uid, &mut memtries, flat_head.height)?
+    };
 
     tracing::debug!(target: "memtrie", %shard_uid, "done loading memtries for shard");
     Ok((memtries, max_height, num_deltas))
@@ -161,6 +325,28 @@ pub fn apply_deltas_to_memtries(
     memtries: &mut MemTries,
     base_height: BlockHeight,
 ) -> Result<(BlockHeight, usize), StorageError> {
+    apply_deltas_to_memtries_impl(store, shard_uid, memtries, base_height, false)
+}
+
+/// Variant of [`apply_deltas_to_memtries`] that skips deltas whose `prev_hash`
+/// state root is not present in `memtries` (e.g. non-canonical fork blocks whose
+/// ancestor branched before a resharding split block).
+pub fn apply_reachable_deltas_to_memtries(
+    store: &Store,
+    shard_uid: ShardUId,
+    memtries: &mut MemTries,
+    base_height: BlockHeight,
+) -> Result<(BlockHeight, usize), StorageError> {
+    apply_deltas_to_memtries_impl(store, shard_uid, memtries, base_height, true)
+}
+
+fn apply_deltas_to_memtries_impl(
+    store: &Store,
+    shard_uid: ShardUId,
+    memtries: &mut MemTries,
+    base_height: BlockHeight,
+    skip_missing_base_root: bool,
+) -> Result<(BlockHeight, usize), StorageError> {
     let flat_store = store.flat_store();
 
     tracing::debug!(target: "memtrie", %shard_uid, %base_height, "loading flat state deltas");
@@ -175,13 +361,28 @@ pub fn apply_deltas_to_memtries(
         .collect();
 
     tracing::debug!(target: "memtrie", %shard_uid, num_deltas = sorted_deltas.len(), "deltas to apply");
-    let num_deltas = sorted_deltas.len();
-    let max_height = sorted_deltas.last().map(|(height, _, _)| *height).unwrap_or(base_height);
+    let mut num_deltas = 0;
+    let mut max_height = base_height;
     for (height, hash, prev_hash) in sorted_deltas {
         let Some(changes) = flat_store.get_delta(shard_uid, hash) else { continue };
 
         let new_state_root = get_state_root(store, hash, shard_uid)?;
         let old_state_root = get_state_root(store, prev_hash, shard_uid)?;
+
+        if skip_missing_base_root
+            && old_state_root != StateRoot::default()
+            && memtries.get_root(&old_state_root).is_err()
+        {
+            tracing::debug!(
+                target: "memtrie",
+                %shard_uid,
+                %height,
+                ?hash,
+                ?old_state_root,
+                "skipping delta from fork whose base state root is not in memtries"
+            );
+            continue;
+        }
 
         let mut trie_update = memtries.update(old_state_root, TrackingMode::None)?;
         for (key, value) in changes.0 {
@@ -196,6 +397,8 @@ pub fn apply_deltas_to_memtries(
         let memtrie_changes = trie_update.to_memtrie_changes_only();
         let new_root_after_apply = memtries.apply_memtrie_changes(height, &memtrie_changes);
         assert_eq!(new_root_after_apply, new_state_root);
+        num_deltas += 1;
+        max_height = height;
         tracing::debug!(target: "memtrie", %shard_uid, %height, "applied memtrie changes for height");
     }
 
@@ -212,7 +415,9 @@ mod tests {
         TestTriesBuilder, create_test_store, simplify_changes, test_populate_flat_storage,
         test_populate_trie,
     };
-    use crate::trie::mem::loading::load_trie_from_flat_state;
+    use crate::trie::mem::loading::{
+        load_trie_from_flat_state, load_trie_from_flat_state_at_block,
+    };
     use crate::trie::mem::lookup::memtrie_lookup;
     use crate::trie::mem::memtrie_update::TrackingMode;
     use crate::trie::mem::nibbles_utils::{all_two_nibble_nibbles, multi_hex_to_nibbles};
@@ -666,6 +871,140 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn test_load_trie_from_flat_state_at_block_without_chunk_extra() {
+        let key_a =
+            TrieKey::ContractData { account_id: "alice".parse().unwrap(), key: b"a".to_vec() };
+        let key_b =
+            TrieKey::ContractData { account_id: "alice".parse().unwrap(), key: b"b".to_vec() };
+        let key_c =
+            TrieKey::ContractData { account_id: "alice".parse().unwrap(), key: b"c".to_vec() };
+        let key_d =
+            TrieKey::ContractData { account_id: "alice".parse().unwrap(), key: b"d".to_vec() };
+
+        // 0 |-> 1 -> 3
+        //   --> 2 -> 4
+        let chain = MockChain::chain_with_two_forks(5);
+        let store = create_test_store();
+        let shard_tries = TestTriesBuilder::new().with_store(store.clone()).build();
+        let shard_uid = ShardUId { version: 1, shard_id: 1 };
+
+        // Populate flat state at block 0 without writing any ChunkExtra rows.
+        let mut store_update = shard_tries.store().flat_store().store_update();
+        store_update.set_flat_storage_status(
+            shard_uid,
+            FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head: chain.get_block(0) }),
+        );
+        store_update.set(shard_uid, key_a.to_vec(), Some(FlatStateValue::inlined(b"a0")));
+        store_update.set(shard_uid, key_b.to_vec(), Some(FlatStateValue::inlined(b"b0")));
+        store_update.commit();
+
+        let state_root_0 = test_populate_trie(
+            &shard_tries,
+            &Trie::EMPTY_ROOT,
+            shard_uid,
+            vec![(key_a.to_vec(), Some(b"a0".to_vec())), (key_b.to_vec(), Some(b"b0".to_vec()))],
+        );
+
+        let apply_opt = |old_root: StateRoot,
+                         block: BlockInfo,
+                         changes: Vec<(TrieKey, Option<Vec<u8>>)>|
+         -> StateRoot {
+            let mut trie_update = shard_tries.new_trie_update(shard_uid, old_root);
+            for (k, v) in changes {
+                match v {
+                    Some(v) => trie_update.set(k, v),
+                    None => trie_update.remove(k),
+                }
+            }
+            trie_update
+                .commit(StateChangeCause::TransactionProcessing { tx_hash: CryptoHash::default() });
+            let TrieUpdateResult { trie_changes, state_changes, .. } =
+                trie_update.finalize().unwrap();
+            let mut su = shard_tries.store_update();
+            shard_tries.apply_insertions(&trie_changes, shard_uid, &mut su);
+            su.store_update().merge(
+                shard_tries
+                    .get_flat_storage_manager()
+                    .save_flat_state_changes(
+                        block.hash,
+                        block.prev_hash,
+                        block.height,
+                        shard_uid,
+                        &state_changes,
+                    )
+                    .unwrap()
+                    .into(),
+            );
+            su.commit();
+            trie_changes.new_root
+        };
+
+        // Block 1 (canonical branch): update a, delete b, insert c.
+        let state_root_1 = apply_opt(
+            state_root_0,
+            chain.get_block(1),
+            vec![
+                (key_a.clone(), Some(b"a1".to_vec())),
+                (key_b.clone(), None),
+                (key_c.clone(), Some(b"c1".to_vec())),
+            ],
+        );
+        // Block 2 (competing fork): must be ignored when reconstructing block 3.
+        let _state_root_2 = apply_opt(
+            state_root_0,
+            chain.get_block(2),
+            vec![(key_a.clone(), Some(b"a_fork".to_vec()))],
+        );
+        // Block 3 (canonical branch on top of block 1): update a, insert d.
+        let state_root_3 = apply_opt(
+            state_root_1,
+            chain.get_block(3),
+            vec![(key_a.clone(), Some(b"a3".to_vec())), (key_d.clone(), Some(b"d3".to_vec()))],
+        );
+
+        let memtries_0 = load_trie_from_flat_state_at_block(
+            &store,
+            shard_uid,
+            chain.get_block(0).hash,
+            state_root_0,
+            0,
+        )
+        .unwrap();
+        let root_0 = memtries_0.get_root(&state_root_0).unwrap();
+        assert_eq!(
+            memtrie_lookup(root_0, &key_a.to_vec(), None).map(|v| v.to_flat_value()),
+            Some(FlatStateValue::inlined(b"a0"))
+        );
+        assert_eq!(
+            memtrie_lookup(root_0, &key_b.to_vec(), None).map(|v| v.to_flat_value()),
+            Some(FlatStateValue::inlined(b"b0"))
+        );
+
+        let memtries_3 = load_trie_from_flat_state_at_block(
+            &store,
+            shard_uid,
+            chain.get_block(3).hash,
+            state_root_3,
+            3,
+        )
+        .unwrap();
+        let root_3 = memtries_3.get_root(&state_root_3).unwrap();
+        assert_eq!(
+            memtrie_lookup(root_3, &key_a.to_vec(), None).map(|v| v.to_flat_value()),
+            Some(FlatStateValue::inlined(b"a3"))
+        );
+        assert!(memtrie_lookup(root_3, &key_b.to_vec(), None).is_none());
+        assert_eq!(
+            memtrie_lookup(root_3, &key_c.to_vec(), None).map(|v| v.to_flat_value()),
+            Some(FlatStateValue::inlined(b"c1"))
+        );
+        assert_eq!(
+            memtrie_lookup(root_3, &key_d.to_vec(), None).map(|v| v.to_flat_value()),
+            Some(FlatStateValue::inlined(b"d3"))
+        );
     }
 
     /// Writes the state root into chunk extra for the given block and shard,
