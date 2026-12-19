@@ -1,7 +1,7 @@
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::network_protocol::{Encoding, PeerMessageFrames, PeerMessageHeader, PeerMessageKind};
 use crate::peer_manager::connection;
-use crate::recv_permit::RecvMessagePermit;
+use crate::recv_permit::{IncomingMessageSemaphores, RecvMessagePermit};
 use crate::stats::metrics;
 use crate::tcp;
 use borsh::BorshDeserialize;
@@ -14,7 +14,7 @@ use near_o11y::metrics::Histogram;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::Semaphore;
@@ -135,6 +135,9 @@ pub(crate) struct FramedStream {
     error_sender: Sender<Error>,
     /// Maximum capacity of the write buffer in bytes.
     max_write_buffer_capacity_bytes: usize,
+    /// Whether the incoming messages of the connection are limited by the
+    /// trusted incoming semaphore, see `IncomingMessageSemaphores`.
+    incoming_trusted: Arc<AtomicBool>,
 }
 
 impl FramedStream {
@@ -144,10 +147,12 @@ impl FramedStream {
         future_spawner: &dyn FutureSpawner,
         stream: tcp::Stream,
         stats: Arc<connection::Stats>,
-        incoming_message_semaphore: Arc<Semaphore>,
+        incoming_message_semaphores: IncomingMessageSemaphores,
         accepted_encodings: &'static [Encoding],
         max_write_buffer_capacity_bytes: usize,
     ) -> Self {
+        let trusted_from_start = is_trusted_from_start(&stream.type_);
+        let incoming_trusted = Arc::new(AtomicBool::new(trusted_from_start));
         let (tcp_recv, tcp_send) = tokio::io::split(stream.stream);
         let (queue_send, queue_recv) = tokio::sync::mpsc::unbounded_channel();
         let send_buf_size_metric = Arc::new(metrics::MetricGuard::new(
@@ -169,13 +174,15 @@ impl FramedStream {
         future_spawner.spawn("run_recv_loop", {
             let error_sender = error_sender.clone();
             let stats = stats.clone();
+            let incoming_trusted = incoming_trusted.clone();
             async move {
                 if let Err(err) = Self::run_recv_loop(
                     stream.peer_addr,
                     tcp_recv,
                     frame_sender,
                     stats,
-                    incoming_message_semaphore,
+                    incoming_message_semaphores,
+                    incoming_trusted,
                     accepted_encodings,
                     READ_TIMEOUT,
                 )
@@ -191,7 +198,14 @@ impl FramedStream {
             send_buf_size_metric,
             error_sender,
             max_write_buffer_capacity_bytes,
+            incoming_trusted,
         }
+    }
+
+    /// Makes the incoming messages of the connection count towards the trusted
+    /// incoming semaphore from now on, see `IncomingMessageSemaphores`.
+    pub fn trust_incoming_messages(&self) {
+        self.incoming_trusted.store(true, Ordering::Relaxed);
     }
 
     /// Pushes `msg` to the send queue.
@@ -232,7 +246,8 @@ impl FramedStream {
         read: ReadHalf,
         frame_sender: AsyncSender<IncomingFrame, ()>,
         stats: Arc<connection::Stats>,
-        incoming_message_semaphore: Arc<Semaphore>,
+        incoming_message_semaphores: IncomingMessageSemaphores,
+        incoming_trusted: Arc<AtomicBool>,
         accepted_encodings: &'static [Encoding],
         read_timeout: std::time::Duration,
     ) -> Result<(), RecvError> {
@@ -241,7 +256,8 @@ impl FramedStream {
             read: tokio::io::BufReader::with_capacity(READ_BUFFER_CAPACITY, read),
             frame_sender,
             stats,
-            incoming_message_semaphore,
+            incoming_message_semaphores,
+            incoming_trusted,
             read_timeout,
             msg_size_metric: metrics::MetricGuard::new(
                 &metrics::PEER_MSG_SIZE_BYTES,
@@ -344,7 +360,8 @@ struct RecvLoop {
     read: tokio::io::BufReader<ReadHalf>,
     frame_sender: AsyncSender<IncomingFrame, ()>,
     stats: Arc<connection::Stats>,
-    incoming_message_semaphore: Arc<Semaphore>,
+    incoming_message_semaphores: IncomingMessageSemaphores,
+    incoming_trusted: Arc<AtomicBool>,
     read_timeout: std::time::Duration,
     msg_size_metric: metrics::MetricGuard<Histogram>,
     buf_size_metric: metrics::IntGaugeGuard,
@@ -470,11 +487,22 @@ impl RecvLoop {
         Ok(frame)
     }
 
+    /// Returns the semaphore which limits the incoming messages of the
+    /// connection at the moment: the trusted one if the connection is trusted,
+    /// the untrusted one otherwise.
+    fn incoming_message_semaphore(&self) -> Arc<Semaphore> {
+        let trusted = self.incoming_trusted.load(Ordering::Relaxed);
+        if trusted {
+            self.incoming_message_semaphores.trusted.clone()
+        } else {
+            self.incoming_message_semaphores.untrusted.clone()
+        }
+    }
+
     /// Acquires a permit for an incoming message of `n` bytes, before it is read into memory.
     async fn acquire_recv_permit(&self, n: usize) -> Result<RecvMessagePermit, RecvError> {
         let incoming_semaphore_permit = self
-            .incoming_message_semaphore
-            .clone()
+            .incoming_message_semaphore()
             .acquire_many_owned(n as u32)
             .await
             .map_err(|_| RecvError::IncomingSemaphoreClosed)?;
@@ -511,6 +539,24 @@ impl RecvLoop {
     }
 }
 
+/// Returns whether the incoming messages of a new connection of the given type
+/// are limited by the trusted incoming semaphore before the handshake, see
+/// `IncomingMessageSemaphores`.
+///
+/// This is the case for the TIER1 and TIER2 connections which this node has
+/// dialed. A TIER3 connection is dialed to an address supplied by the peer
+/// which asks for state, so it is not trusted, and neither is any inbound
+/// connection.
+fn is_trusted_from_start(stream_type: &tcp::StreamType) -> bool {
+    match stream_type {
+        tcp::StreamType::Inbound => false,
+        tcp::StreamType::Outbound { tier, .. } => match tier {
+            tcp::Tier::T1 | tcp::Tier::T2 => true,
+            tcp::Tier::T3 => false,
+        },
+    }
+}
+
 /// Runs `fut`, failing with a `TimedOut` error if it takes longer than `read_timeout`.
 async fn with_read_timeout<T>(
     read_timeout: std::time::Duration,
@@ -525,8 +571,10 @@ async fn with_read_timeout<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network_protocol::testonly as data;
     use crate::network_protocol::{PeerMessage, PeersRequest};
     use crate::stats::metrics;
+    use crate::testonly::make_rng;
 
     /// Simulates a half-open TCP connection by holding the receiver socket open without reading.
     /// The sender's TCP buffer fills up, writes block, and the write timeout fires.
@@ -581,5 +629,146 @@ mod tests {
 
         let err = result.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// Frames delivered by a receive loop under test.
+    type FrameReceiver = tokio::sync::mpsc::UnboundedReceiver<IncomingFrame>;
+
+    /// Task running a receive loop under test.
+    type RecvLoopTask = tokio::task::JoinHandle<Result<(), RecvError>>;
+
+    /// Spawns `FramedStream::run_recv_loop` on the accepting side of a new TCP
+    /// connection, with `incoming_message_semaphores` as its incoming
+    /// semaphores and `incoming_trusted` as the flag which tells whether the
+    /// connection is trusted. Returns the connecting side of the connection,
+    /// the frames delivered by the loop and the task running it.
+    async fn spawn_recv_loop(
+        incoming_message_semaphores: &IncomingMessageSemaphores,
+        incoming_trusted: &Arc<AtomicBool>,
+    ) -> (tokio::net::TcpStream, FrameReceiver, RecvLoopTask) {
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept(),);
+        let client = client.unwrap();
+        let (server, peer_addr) = server.unwrap();
+        let (tcp_recv, _tcp_send) = tokio::io::split(server);
+        let (frame_send, frame_recv) = tokio::sync::mpsc::unbounded_channel();
+        let frame_sender = AsyncSender::from_fn(move |frame: IncomingFrame| {
+            let _ = frame_send.send(frame);
+        });
+        let stats: Arc<connection::Stats> = Arc::default();
+        let recv_loop = FramedStream::run_recv_loop(
+            peer_addr,
+            tcp_recv,
+            frame_sender,
+            stats,
+            incoming_message_semaphores.clone(),
+            incoming_trusted.clone(),
+            &[Encoding::Borsh, Encoding::Proto],
+            READ_TIMEOUT,
+        );
+        let recv_task = tokio::spawn(recv_loop);
+        (client, frame_recv, recv_task)
+    }
+
+    /// Writes the length prefix of a frame of `frame_len` bytes, followed by
+    /// `sent`, which is the whole frame or only its beginning.
+    async fn write_frame(stream: &mut tokio::net::TcpStream, frame_len: usize, sent: &[u8]) {
+        let frame_len_prefix = (frame_len as u32).to_le_bytes();
+        tokio::io::AsyncWriteExt::write_all(stream, &frame_len_prefix).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(stream, sent).await.unwrap();
+    }
+
+    /// Sends the first frame of a connection and waits for it to be delivered.
+    /// The frame doesn't parse as a borsh header, so the connection is
+    /// protobuf-encoded and the next frames are opaque to the receive loop.
+    async fn send_first_frame(stream: &mut tokio::net::TcpStream, frames: &mut FrameReceiver) {
+        let first_frame = [0x20];
+        write_frame(stream, first_frame.len(), &first_frame).await;
+        let delivered = frames.recv().await.unwrap();
+        assert_eq!(delivered.message, PeerMessageFrames::proto(first_frame.to_vec()));
+    }
+
+    /// Only the TIER1 and TIER2 connections which this node has dialed are
+    /// trusted before the handshake.
+    #[test]
+    fn only_dialed_tier1_and_tier2_connections_are_trusted_from_start() {
+        let mut rng = make_rng(72649153);
+        let peer_id = data::make_peer_id(&mut rng);
+        let outbound = |tier| tcp::StreamType::Outbound { peer_id: peer_id.clone(), tier };
+        assert!(is_trusted_from_start(&outbound(tcp::Tier::T1)));
+        assert!(is_trusted_from_start(&outbound(tcp::Tier::T2)));
+        assert!(!is_trusted_from_start(&outbound(tcp::Tier::T3)));
+        assert!(!is_trusted_from_start(&tcp::StreamType::Inbound));
+    }
+
+    /// Waits for the next frame of `frames` for a short time and returns it,
+    /// or `None` if no frame is delivered in that time.
+    async fn recv_frame_soon(frames: &mut FrameReceiver) -> Option<IncomingFrame> {
+        let receive_timeout = std::time::Duration::from_millis(500);
+        let received = tokio::time::timeout(receive_timeout, frames.recv()).await;
+        received.ok().flatten()
+    }
+
+    /// When the untrusted semaphore has no permits left, an untrusted
+    /// connection stops receiving, while a trusted one is not affected. Once
+    /// the untrusted connection becomes trusted, its next frames are received
+    /// with permits of the trusted semaphore.
+    #[tokio::test]
+    async fn trusted_connection_receives_without_untrusted_permits() {
+        near_o11y::testonly::init_test_logger();
+        let total_permits = NETWORK_MESSAGE_MAX_SIZE_BYTES;
+        let semaphores = IncomingMessageSemaphores::new(total_permits);
+        let frame = vec![0x20; 1000];
+
+        let untrusted = Arc::new(AtomicBool::new(false));
+        let (mut untrusted_peer, mut untrusted_frames, _untrusted_task) =
+            spawn_recv_loop(&semaphores, &untrusted).await;
+        send_first_frame(&mut untrusted_peer, &mut untrusted_frames).await;
+        let trusted = Arc::new(AtomicBool::new(true));
+        let (mut trusted_peer, mut trusted_frames, _trusted_task) =
+            spawn_recv_loop(&semaphores, &trusted).await;
+        send_first_frame(&mut trusted_peer, &mut trusted_frames).await;
+
+        // Take all the permits of the untrusted semaphore.
+        let untrusted_semaphore = semaphores.untrusted.clone();
+        let all_untrusted_permits = total_permits as u32;
+        let untrusted_permits =
+            untrusted_semaphore.acquire_many_owned(all_untrusted_permits).await.unwrap();
+
+        // The frame of the untrusted connection waits for a permit and the
+        // connection reads nothing more.
+        write_frame(&mut untrusted_peer, frame.len(), &frame).await;
+        let delivered = recv_frame_soon(&mut untrusted_frames).await;
+        assert!(delivered.is_none());
+
+        // The trusted connection receives its frame with permits of the
+        // trusted semaphore.
+        write_frame(&mut trusted_peer, frame.len(), &frame).await;
+        let delivered = trusted_frames.recv().await.unwrap();
+        assert_eq!(delivered.message.body, frame);
+        let available_trusted_permits = semaphores.trusted.available_permits();
+        assert_eq!(available_trusted_permits, total_permits - frame.len());
+        drop(delivered);
+
+        // The pending frame of the untrusted connection is received once the
+        // untrusted semaphore has permits again.
+        drop(untrusted_permits);
+        let delivered = untrusted_frames.recv().await.unwrap();
+        assert_eq!(delivered.message.body, frame);
+        drop(delivered);
+
+        // After the connection becomes trusted, its frames don't need permits
+        // of the untrusted semaphore.
+        untrusted.store(true, Ordering::Relaxed);
+        let untrusted_semaphore = semaphores.untrusted.clone();
+        let _untrusted_permits =
+            untrusted_semaphore.acquire_many_owned(all_untrusted_permits).await.unwrap();
+        write_frame(&mut untrusted_peer, frame.len(), &frame).await;
+        let delivered = untrusted_frames.recv().await.unwrap();
+        assert_eq!(delivered.message.body, frame);
+        let available_trusted_permits = semaphores.trusted.available_permits();
+        assert_eq!(available_trusted_permits, total_permits - frame.len());
     }
 }

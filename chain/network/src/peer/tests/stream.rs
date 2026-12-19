@@ -5,6 +5,7 @@ use crate::network_protocol::testonly as data;
 use crate::network_protocol::{Encoding, PeerMessage, PeerMessageFrames, PeersRequest};
 use crate::peer::stream::{self, IncomingFrame};
 use crate::peer_manager::network_state::INCOMING_SEMAPHORE_PERMITS;
+use crate::recv_permit::IncomingMessageSemaphores;
 use crate::tcp;
 use crate::testonly::make_rng;
 use near_async::messaging::{CanSendAsync, IntoAsyncSender, IntoSender};
@@ -12,7 +13,7 @@ use near_async::tokio::TokioRuntimeHandle;
 use near_async::{ActorSystem, messaging, time};
 use rand::Rng as _;
 use std::sync::Arc;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 
 struct Actor {
     handle: TokioRuntimeHandle<Self>,
@@ -59,7 +60,7 @@ impl Actor {
             &*handle.future_spawner(),
             s,
             Arc::default(),
-            Arc::new(Semaphore::new(INCOMING_SEMAPHORE_PERMITS)),
+            IncomingMessageSemaphores::new(INCOMING_SEMAPHORE_PERMITS),
             &[Encoding::Borsh, Encoding::Proto],
             DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES,
         );
