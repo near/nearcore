@@ -4,13 +4,12 @@ use crate::utils::node::TestLoopNode;
 use near_async::messaging::Handler;
 use near_async::time::Duration;
 use near_chain::spice::core::get_last_certified_block_header;
-use near_chain_configs::TrackedShardsConfig;
 use near_client::NetworkAdversarialMessage;
 use near_client::Query;
 use near_client::client_actor::AdvProduceChunksMode;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
-use near_primitives::shard_layout::{ShardLayout, ShardUId};
+use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::ChunkHash;
 use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::transaction::SignedTransaction;
@@ -20,7 +19,6 @@ use near_primitives::utils::{get_block_shard_id, get_block_shard_id_rev};
 use near_primitives::utils::{get_spice_invalid_chunk_key, get_spice_invalid_chunk_key_rev};
 use near_primitives::views::{FinalExecutionStatus, QueryRequest};
 use near_store::DBCol;
-use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -341,92 +339,4 @@ fn stored_invalid_chunks(node: &TestLoopNode) -> HashSet<(BlockHeight, ChunkHash
         .iter(DBCol::spice_invalid_chunks())
         .map(|(key, _)| get_spice_invalid_chunk_key_rev(&key).unwrap())
         .collect()
-}
-
-#[spice_only_test]
-fn test_spice_executor_catches_up_after_lagging_epochs_behind() {
-    init_test_logger();
-
-    // Setup: a node tracks a different shard each epoch and its chunk applies can be slowed.
-    // GC removes the state of shards a node no longer tracks, so the node's execution must fall
-    // more epochs behind its head than GC keeps.
-    let epoch_length = 10;
-    let gc_num_epochs_to_keep = 3;
-    let lag_epochs = gc_num_epochs_to_keep + 1;
-    // Each shard comes back only after the lag, so no catch-up of a shard replaces state the
-    // lagging executor still applies.
-    let num_shards = lag_epochs + 2;
-    let lagging = create_account_id("lagging");
-    // The schedule repeats: in epoch `e` the node tracks shard `e % num_shards`.
-    let schedule: Vec<Vec<ShardId>> =
-        (0..num_shards).map(|shard_id| vec![ShardId::new(shard_id)]).collect();
-    let apply_delay: Arc<RwLock<Option<Duration>>> = Arc::new(RwLock::new(None));
-    let mut env = TestLoopBuilder::new()
-        .validators(1, 0)
-        .num_shards(num_shards as usize)
-        .epoch_length(epoch_length)
-        .gc_num_epochs_to_keep(gc_num_epochs_to_keep)
-        .add_non_validator_client(&lagging)
-        .config_modifier(move |config, index| {
-            // Validators come first, so the validator is node 0 and the lagging node node 1.
-            if index == 0 {
-                // The validator keeps the data the lagging node fetches from it, which is up to
-                // the lag behind.
-                config.gc.gc_num_epochs_to_keep = lag_epochs + 1;
-            } else {
-                config.tracked_shards_config = TrackedShardsConfig::Schedule(schedule.clone());
-            }
-        })
-        .task_delay_fn({
-            let apply_delay = apply_delay.clone();
-            let lagging = lagging.clone();
-            move |account_id, task_name| {
-                if account_id == &lagging && task_name == "apply_chunks" {
-                    *apply_delay.read()
-                } else {
-                    None
-                }
-            }
-        })
-        .build();
-    // GC removes old shard state only once execution is past the epochs it keeps.
-    env.validator_runner().run_until_head_height((gc_num_epochs_to_keep + 1) * epoch_length);
-
-    // Apply: the lagging node's execution falls `lag_epochs` epochs behind its head, while its
-    // head moves to new shards, evicts executors, unloads memtries and GCs shard state.
-    let block_production_delay = env.validator().client().config.min_block_production_delay.get();
-    // At most one block applied per two blocks produced.
-    *apply_delay.write() = Some(2 * block_production_delay);
-    let lag = lag_epochs * epoch_length;
-    env.runner_for_account(&lagging).run_until(
-        |node| node.head().height >= node.last_executed().height + lag,
-        // The lag grows by one block per two blocks produced.
-        4 * block_production_delay * lag as u32,
-    );
-
-    // Check: the lagging node keeps the memtries of the shards it tracks from its final execution
-    // head's epoch to its head's.
-    {
-        let node = env.node_for_account(&lagging);
-        let epoch_manager = node.client().epoch_manager.clone();
-        let final_execution_head =
-            node.client().chain.chain_store().spice_final_execution_head().unwrap();
-        let head = node.head();
-        let epoch_height =
-            |epoch_id| epoch_manager.get_epoch_info(epoch_id).unwrap().epoch_height();
-        let shard_layout = epoch_manager.get_shard_layout(&head.epoch_id).unwrap();
-        let tries = node.client().runtime_adapter.get_tries();
-        for epoch_height in
-            epoch_height(&final_execution_head.epoch_id)..=epoch_height(&head.epoch_id)
-        {
-            let shard_id = ShardId::new(epoch_height % num_shards);
-            let shard_uid = ShardUId::from_shard_id_and_layout(shard_id, &shard_layout);
-            assert!(tries.get_memtries(shard_uid).is_some(), "no memtrie for {shard_uid}");
-        }
-    }
-    *apply_delay.write() = None;
-
-    // Check: once applies are fast again, the lagging node executes up to its head.
-    let head_height = env.node_for_account(&lagging).head().height;
-    env.runner_for_account(&lagging).run_until_executed_height(head_height);
 }

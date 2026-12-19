@@ -2101,7 +2101,8 @@ impl Chain {
             self.maybe_start_memtrie_preload_for_resharding(&block)?;
             // Keep in memory only these tries that we care about this or next epoch. With spice,
             // chunks of the previous epoch may still be applied after this block, so the chunk
-            // executor drops the tries later, see `apply_block_postprocessing`.
+            // executor drops the tries once its final execution head enters this epoch, see
+            // `apply_block_postprocessing`.
             if !block.is_spice_block() {
                 self.runtime_adapter.get_tries().retain_memtries(&shards_cares_this_or_next_epoch);
             }

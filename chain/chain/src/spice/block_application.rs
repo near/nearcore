@@ -68,7 +68,7 @@ pub fn apply_block_postprocessing(
     if prev_final_execution_head.is_none_or(|head| head.epoch_id != new_final.epoch_id) {
         // Every block of the previous epoch is final and applied by now, so keep only the memtries
         // of the shards some block from the final execution head on still applies.
-        let shard_uids = shards_tracked_from_final_execution_head(
+        let shard_uids = shards_execution_still_applies(
             chain_store,
             epoch_manager,
             shard_tracker,
@@ -79,10 +79,11 @@ pub fn apply_block_postprocessing(
     Ok(())
 }
 
-/// The shards this node tracks this or next epoch in any epoch from the final execution head's up
-/// to the chain head's: those some canonical block from the final execution head on applies. The
-/// tracked shards change only at epoch boundaries, so this looks up one block per epoch.
-pub fn shards_tracked_from_final_execution_head(
+/// The shards this node tracks this or next epoch in any epoch from the final execution head's
+/// epoch up to the chain head's epoch: those some canonical block from the final execution head on
+/// applies. The tracked shards change only at epoch boundaries, so this looks up one block per
+/// epoch.
+pub fn shards_execution_still_applies(
     chain_store: &ChainStoreAdapter,
     epoch_manager: &dyn EpochManagerAdapter,
     shard_tracker: &ShardTracker,
