@@ -1,13 +1,13 @@
 use super::event_type::{ReshardingEventType, ReshardingSplitShardParams};
 use super::types::{ReshardingSender, ScheduleResharding};
-use crate::ChainStoreUpdate;
 use crate::metrics::RESHARDING_MEMTRIE_SPLIT_DURATION;
+use crate::{ChainStore, ChainStoreAccess, ChainStoreUpdate};
 use itertools::Itertools;
 use near_async::messaging::CanSend;
 use near_chain_primitives::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
-use near_primitives::block::Block;
+use near_primitives::block::{Block, Tip};
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
@@ -121,17 +121,7 @@ impl ReshardingManager {
             return Ok(Default::default());
         }
 
-        let tracked_children_shards = split_shard_event
-            .children_shards()
-            .iter()
-            .filter(|child_shard_uid| {
-                self.shard_tracker.cares_about_shard_this_or_next_epoch(
-                    &split_shard_event.resharding_block.hash,
-                    child_shard_uid.shard_id(),
-                )
-            })
-            .copied()
-            .collect_vec();
+        let tracked_children_shards = self.tracked_children_for_split(&split_shard_event);
 
         if tracked_children_shards.is_empty() {
             tracing::debug!(target: "resharding", "not tracking any child shards, skipping");
@@ -157,6 +147,100 @@ impl ReshardingManager {
         self.resharding_sender.send(ScheduleResharding { split_shard_event });
 
         Ok(trie_changes)
+    }
+
+    /// Re-runs the atomic shard split storage update on startup if the node crashed
+    /// after committing the resharding block `R` at `tip` but before committing `split_shard`.
+    /// Does not send `ScheduleResharding` because `resharding_sender` may still be unbound
+    /// during `Chain::new`; the persisted event is picked up by `ReshardingActor::resume_on_startup`.
+    pub fn recover_missing_split_on_startup(
+        &self,
+        chain_store: &mut ChainStore,
+        tip: &Tip,
+        parent_shard_uid: ShardUId,
+        tries: ShardTries,
+    ) -> Result<(), Error> {
+        let block_hash = &tip.last_block_hash;
+        if !self.epoch_manager.is_next_block_epoch_start(block_hash)? {
+            return Ok(());
+        }
+        let next_epoch_id = self.epoch_manager.get_next_epoch_id(block_hash)?;
+        let shard_layout = self.epoch_manager.get_shard_layout(&tip.epoch_id)?;
+        let next_shard_layout = self.epoch_manager.get_shard_layout(&next_epoch_id)?;
+        if shard_layout == next_shard_layout || !next_shard_layout.resharding_supported() {
+            return Ok(());
+        }
+        // Only recover if this node actually processed the parent shard at R.
+        match chain_store.get_chunk_extra(block_hash, &parent_shard_uid) {
+            Ok(_) => {}
+            Err(Error::DBNotFoundErr(_)) => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        let block_info =
+            BlockInfo { hash: *block_hash, height: tip.height, prev_hash: tip.prev_block_hash };
+        let Some(ReshardingEventType::SplitShard(split_shard_event)) =
+            ReshardingEventType::from_shard_layout(&next_shard_layout, block_info)?
+        else {
+            return Ok(());
+        };
+        if split_shard_event.parent_shard != parent_shard_uid {
+            return Ok(());
+        }
+        let tracked_children = self.tracked_children_for_split(&split_shard_event);
+        if tracked_children.is_empty() {
+            return Ok(());
+        }
+        let mut missing_child_chunk_extra = false;
+        for child_uid in &tracked_children {
+            match chain_store.get_chunk_extra(block_hash, child_uid) {
+                Ok(_) => {}
+                Err(Error::DBNotFoundErr(_)) => {
+                    missing_child_chunk_extra = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if !missing_child_chunk_extra {
+            return Ok(());
+        }
+        if tries.get_memtries(parent_shard_uid).is_none() {
+            tries.load_memtrie(&parent_shard_uid, None, true)?;
+        }
+        let block = chain_store.get_block(block_hash)?;
+        tracing::info!(
+            target: "resharding",
+            ?block_hash,
+            block_height = tip.height,
+            ?parent_shard_uid,
+            ?tracked_children,
+            "recovering missing shard split at resharding block on startup"
+        );
+        self.process_memtrie_resharding_storage_update(
+            chain_store.store_update(),
+            &block,
+            tries,
+            &split_shard_event,
+            &tracked_children,
+            false,
+        )?;
+        Ok(())
+    }
+
+    fn tracked_children_for_split(
+        &self,
+        split_shard_event: &ReshardingSplitShardParams,
+    ) -> Vec<ShardUId> {
+        split_shard_event
+            .children_shards()
+            .into_iter()
+            .filter(|child_shard_uid| {
+                self.shard_tracker.cares_about_shard_this_or_next_epoch(
+                    &split_shard_event.resharding_block.hash,
+                    child_shard_uid.shard_id(),
+                )
+            })
+            .collect_vec()
     }
 
     /// Creates temporary memtries for new shards to be able to process them in the next epoch.

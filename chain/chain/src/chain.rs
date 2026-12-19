@@ -620,6 +620,14 @@ impl Chain {
             shard_tracker.clone(),
             resharding_sender,
         );
+        if let Some(parent_shard_uid) = shard_uid_pending_resharding {
+            resharding_manager.recover_missing_split_on_startup(
+                &mut chain_store,
+                &tip,
+                parent_shard_uid,
+                runtime_adapter.get_tries(),
+            )?;
+        }
 
         // The number of shards for the binary's latest `PROTOCOL_VERSION` is used to compute the thread limit. This assumes that:
         // a) The number of shards will not grow above this limit without the binary being updated,

@@ -24,7 +24,7 @@ use near_primitives::utils::{
 };
 use near_store::adapter::trie_store::maybe_get_shard_uid_mapping;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
-use near_store::{DBCol, GcPolicy, KeyForStateChanges, ShardTries, ShardUId};
+use near_store::{DBCol, GcPolicy, KeyForStateChanges, ShardTries, ShardUId, Store};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -1500,6 +1500,8 @@ fn gc_state(
         current_block_hash = *epoch_first_block.prev_hash();
     }
 
+    filter_shards_without_active_mappings(&store, &mut shards_to_cleanup);
+
     // Delete State of `shards_to_cleanup` and associated ShardUId mapping.
     tracing::debug!(target: "garbage_collection", ?shards_to_cleanup, "state shards cleanup");
     let mut trie_store_update = store.trie_store().store_update();
@@ -1508,6 +1510,26 @@ fn gc_state(
     }
     chain_store_update.merge(trie_store_update.into());
     Ok(())
+}
+
+/// Drops any shard UID prefix that is still targeted by `DBCol::StateShardUIdMapping`
+/// so `gc_state` never deletes state belonging to a descendant whose flat-storage split
+/// has not completed (matching `gc_parent_shard_after_resharding`).
+fn filter_shards_without_active_mappings(store: &Store, shards_to_cleanup: &mut Vec<ShardUId>) {
+    let active_mapping_targets: HashSet<ShardUId> =
+        store.iter_ser::<ShardUId>(DBCol::StateShardUIdMapping).map(|(_, target)| target).collect();
+    shards_to_cleanup.retain(|shard_uid_prefix| {
+        if active_mapping_targets.contains(shard_uid_prefix) {
+            tracing::debug!(
+                target: "garbage_collection",
+                ?shard_uid_prefix,
+                "skipping state cleanup - active mappings exist"
+            );
+            false
+        } else {
+            true
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1577,5 +1599,25 @@ mod tests {
 
         let store = chain.chain_store().store();
         assert!(!store.exists(DBCol::spice_invalid_chunks(), &key));
+    }
+
+    #[test]
+    fn gc_state_skips_shard_prefixes_with_active_mappings() {
+        let chain = get_chain(Clock::real());
+        let store = chain.chain_store().store();
+        let parent = ShardUId { version: 3, shard_id: 6 };
+        let child = ShardUId { version: 3, shard_id: 7 };
+        let grandparent = ShardUId { version: 3, shard_id: 2 };
+        let grandchild = ShardUId { version: 3, shard_id: 9 };
+        let unreferenced = ShardUId { version: 3, shard_id: 5 };
+
+        let mut update = store.store_update();
+        update.trie_store_update().set_shard_uid_mapping(child, parent);
+        update.trie_store_update().set_shard_uid_mapping(grandchild, grandparent);
+        update.commit();
+
+        let mut shards_to_cleanup = vec![parent, grandparent, unreferenced];
+        filter_shards_without_active_mappings(&store, &mut shards_to_cleanup);
+        assert_eq!(shards_to_cleanup, vec![unreferenced]);
     }
 }
