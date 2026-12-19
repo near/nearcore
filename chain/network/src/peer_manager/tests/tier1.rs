@@ -6,6 +6,7 @@ use crate::network_protocol::{
 };
 use crate::peer::peer_actor::ClosingReason;
 use crate::peer_manager;
+use crate::peer_manager::network_state::INCOMING_SEMAPHORE_PERMITS;
 use crate::peer_manager::peer_manager_actor::Event;
 use crate::peer_manager::testonly::start as start_pm;
 use crate::stun;
@@ -182,6 +183,68 @@ async fn direct_connections() {
     establish_connections(&clock.clock(), &pms[..]).await;
     tracing::info!(target:"test", "test clique");
     test_clique(rng, &clock.clock(), &pms[..]).await;
+}
+
+/// TIER1 messages are delivered while only the trusted TIER1 incoming
+/// semaphores of the validators have permits, both over the TIER1 connections
+/// which the receiver has dialed and over the ones which the sender has dialed.
+#[tokio::test]
+async fn tier1_messages_use_only_tier1_incoming_permits() {
+    init_test_logger();
+    let mut rng = make_rng(921853233);
+    let rng = &mut rng;
+    let mut clock = time::FakeClock::default();
+    let chain = Arc::new(data::Chain::make(&mut clock, rng, 10));
+
+    let mut pms = vec![];
+    for _ in 0..3 {
+        pms.push(
+            start_pm(
+                clock.clock(),
+                near_store::db::TestDB::new(),
+                chain.make_config(rng),
+                chain.clone(),
+            )
+            .await,
+        );
+    }
+    let pms: Vec<_> = pms.iter().collect();
+
+    tracing::info!(target:"test", "connect peers serially");
+    for i in 1..pms.len() {
+        pms[i - 1].connect_to(&pms[i].peer_info(), tcp::Tier::T2).await;
+    }
+
+    tracing::info!(target:"test", "set chain info");
+    let chain_info = peer_manager::testonly::make_chain_info(
+        &chain,
+        &pms.iter().map(|pm| &pm.cfg).collect::<Vec<_>>(),
+    );
+    for pm in &pms {
+        pm.set_chain_info(chain_info.clone()).await;
+    }
+    tracing::info!(target:"test", "establish connections");
+    establish_connections(&clock.clock(), &pms[..]).await;
+
+    tracing::info!(target:"test", "take all the incoming permits which are not for TIER1");
+    for pm in &pms {
+        let semaphores =
+            pm.with_state(|s| async move { s.incoming_message_semaphores.clone() }).await;
+        let all_permits = INCOMING_SEMAPHORE_PERMITS as u32;
+        let untrusted_semaphore = semaphores.untrusted.clone();
+        let untrusted_permits = untrusted_semaphore.acquire_many_owned(all_permits).await.unwrap();
+        untrusted_permits.forget();
+        let outbound_semaphore = semaphores.trusted_outbound.clone();
+        let outbound_permits = outbound_semaphore.acquire_many_owned(all_permits).await.unwrap();
+        outbound_permits.forget();
+    }
+
+    tracing::info!(target:"test", "test clique");
+    let clique_timeout = std::time::Duration::from_secs(10);
+    let test_clock = clock.clock();
+    let clique = test_clique(rng, &test_clock, &pms[..]);
+    let clique_result = tokio::time::timeout(clique_timeout, clique).await;
+    clique_result.expect("TIER1 messages are not delivered");
 }
 
 /// Test which spawns N validators, each with 1 proxy.

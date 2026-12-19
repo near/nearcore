@@ -24,7 +24,7 @@ use crate::peer_manager::peer_manager_actor::Event;
 use crate::peer_manager::peer_store;
 use crate::private_messages::RegisterPeerError;
 use crate::public_addr;
-use crate::recv_permit::RecvMessagePermit;
+use crate::recv_permit::{IncomingMessageSemaphores, RecvMessagePermit};
 use crate::routing::route_back_cache::{ExpectedResponse, RouteBackCache};
 use crate::shards_manager::ShardsManagerRequestFromNetwork;
 use crate::snapshot_hosts::{SnapshotHostInfoError, SnapshotHostsCache};
@@ -64,7 +64,6 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
 
 mod forwarded_txs;
 mod routing;
@@ -89,8 +88,9 @@ pub(crate) const RECONNECT_ATTEMPT_INTERVAL: time::Duration = time::Duration::se
 /// older than this are cleaned up periodically.
 pub(crate) const PENDING_TIER3_REQUEST_TIMEOUT: time::Duration = time::Duration::seconds(60);
 
-/// Number of permits in the incoming semaphore - set to 1GB, meaning that neard will handle at most
-/// 1GB of incoming messages at the same time.
+/// Number of permits in each of the incoming semaphores - set to 1GB, meaning that neard will
+/// handle at most 1GB of incoming messages from the connections limited by each of the semaphores
+/// at the same time, see `IncomingMessageSemaphores`.
 pub(crate) const INCOMING_SEMAPHORE_PERMITS: usize = 1_000_000_000;
 
 /// Number of bytes reserved for the epoch sync response
@@ -191,10 +191,10 @@ pub(crate) struct NetworkState {
     /// be opened, by host. They are sent once the connection is ready, or dropped if it fails.
     pub queued_tier3_requests: Mutex<HashMap<PeerId, Vec<(ShardId, CryptoHash, PartOrHeader)>>>,
 
-    // Semaphore which limits the total size of incoming messages being handled at the same time.
+    // Semaphores which limit the total size of incoming messages being handled at the same time.
     // Before reading a message into memory, we acquire a number of permits that's equal to the
     // message size. Limits total memory usage.
-    pub incoming_message_semaphore: Arc<Semaphore>,
+    pub incoming_message_semaphores: IncomingMessageSemaphores,
 
     /// Caps total bytes sitting in outgoing queues across all connections.
     /// Permits are acquired when frames are enqueued and released as frames
@@ -362,7 +362,7 @@ impl NetworkState {
             tier1_advertise_proxies_mutex: tokio::sync::Mutex::new(()),
             spice_data_distributor_adapter,
             spice_core_writer_adapter,
-            incoming_message_semaphore: Arc::new(Semaphore::new(INCOMING_SEMAPHORE_PERMITS)),
+            incoming_message_semaphores: IncomingMessageSemaphores::new(INCOMING_SEMAPHORE_PERMITS),
         }
     }
 

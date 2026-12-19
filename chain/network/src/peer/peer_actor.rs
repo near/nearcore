@@ -350,7 +350,7 @@ impl PeerActor {
             &*handle.future_spawner(),
             stream,
             stats.clone(),
-            network_state.incoming_message_semaphore.clone(),
+            network_state.incoming_message_semaphores.clone(),
             network_state.config.transition.connection_encodings(),
             network_state.config.max_write_buffer_capacity_bytes,
         );
@@ -841,6 +841,11 @@ impl PeerActor {
                         Ok(()) => {
                             act.peer_info = Some(peer_info).into();
                             act.peer_status = PeerStatus::Ready(conn.clone());
+                            // The peer of a registered TIER1 connection is a
+                            // validator.
+                            if conn.tier == tcp::Tier::T1 {
+                                act.framed.mark_registered_tier1();
+                            }
                             // Respond to handshake if it's inbound and connection was consolidated.
                             if act.peer_type == PeerType::Inbound {
                                 act.send_handshake(HandshakeSpec{
