@@ -386,7 +386,7 @@ fn cold_head_height(node: &TestLoopNode) -> BlockHeight {
 /// update the pool and the pending transaction queue for a transaction included next to an invalid
 /// chunk, and a restart must rebuild the queue from the uncertified blocks.
 #[spice_only_test]
-fn test_spice_tx_next_to_invalid_chunk_updates_pool_and_pending_queue() {
+fn test_spice_tx_next_to_invalid_chunk_updates_pool_and_pending_transaction_queue() {
     init_test_logger();
 
     // A non-validator tracks all shards and never produces chunks, so only block processing can
@@ -450,6 +450,17 @@ fn test_spice_tx_next_to_invalid_chunk_updates_pool_and_pending_queue() {
             .map(|queue| queue.get_pending_constraints(&tx).max_nonce)
     };
     let node = env.node_for_account(&observer);
+    let block = node.head_block();
+    let chunks = block.chunks();
+    let first_new_chunk = chunks.iter_new().next().unwrap();
+    assert_eq!(first_new_chunk.shard_id(), invalid_shard_id);
+    assert!(
+        node.store()
+            .chunk_store()
+            .is_invalid_chunk(first_new_chunk.height_created(), first_new_chunk.chunk_hash())
+            .is_some(),
+        "the block with tx {tx_hash} has no invalid chunk before the tx chunk",
+    );
     let pooled = node
         .client()
         .chunk_producer
@@ -460,7 +471,7 @@ fn test_spice_tx_next_to_invalid_chunk_updates_pool_and_pending_queue() {
     assert_eq!(pooled, 0, "tx {tx_hash} is still in the pool of {observer}");
     assert_eq!(pending_nonce(&node), Some(nonce), "block processing dropped the pending nonce");
 
-    let identifier = env.node_datas[env.account_data_idx(&observer)].identifier.clone();
+    let identifier = env.get_node_data_by_account_id(&observer).identifier.clone();
     let node_state = env.kill_node(&identifier);
     env.restart_node(&format!("{identifier}-restart"), node_state);
     assert_eq!(
