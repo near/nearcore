@@ -156,6 +156,12 @@ pub fn sharded_contract_test_contract() -> &'static [u8] {
     include_bytes!(env!("CONTRACT_sharded_contract"))
 }
 
+/// Example account-abstraction wallet for external contract calls, checking WebAuthn passkey
+/// signatures. Not for production; see `ecc-wallet/README.md`.
+pub fn ecc_wallet_contract() -> &'static [u8] {
+    include_bytes!(env!("CONTRACT_ecc_wallet"))
+}
+
 #[test]
 fn smoke_test() {
     assert!(!rs_contract().is_empty());
@@ -167,6 +173,30 @@ fn smoke_test() {
     assert!(!ft_contract().is_empty());
     assert!(!compact_test_contract().is_empty());
     assert!(!sharded_contract_test_contract().is_empty());
+}
+
+#[test]
+fn encoder_built_contracts_pass_wasm_validation() {
+    let contracts = [
+        (
+            "LargeContract",
+            LargeContract { functions: 2, locals_per_function: 2, panic_imports: 2 }.make(),
+        ),
+        ("function_with_a_lot_of_nop", function_with_a_lot_of_nop(10)),
+        ("contract_with_num_globals", contract_with_num_globals(10)),
+        ("many_data_segments_contract", many_data_segments_contract(10)),
+        ("many_element_segments_contract", many_element_segments_contract(10)),
+        ("fallback_elements_contract", fallback_elements_contract(10, 2)),
+        ("max_blocks_contract", max_blocks_contract(2, 3)),
+        ("float_nan_loop_contract", float_nan_loop_contract()),
+        ("wide_arithmetic_loop_contract", wide_arithmetic_loop_contract()),
+        ("int_baseline_loop_contract", int_baseline_loop_contract()),
+    ];
+    let features = wasmparser_236::WasmFeatures::all();
+    for (name, code) in contracts {
+        let result = wasmparser_236::Validator::new_with_features(features).validate_all(&code);
+        assert!(result.is_ok(), "{name}: {:?}", result.err());
+    }
 }
 
 pub struct LargeContract {
@@ -300,21 +330,38 @@ pub fn many_data_segments_contract(num_segments: u32) -> Vec<u8> {
     let mut exports = ExportSection::new();
     exports.export("main", ExportKind::Func, 0);
     module.section(&exports);
-    let mut data = DataSection::new();
-    for i in 0..num_segments {
-        data.active(0, &ConstExpr::i32_const(0), [i as u8]);
-    }
-    module.section(&data);
     let mut code = CodeSection::new();
     let mut f = Function::new([]);
     f.instruction(&Instruction::End);
     code.function(&f);
     module.section(&code);
+    let mut data = DataSection::new();
+    for i in 0..num_segments {
+        data.active(0, &ConstExpr::i32_const(0), [i as u8]);
+    }
+    module.section(&data);
     module.finish()
 }
 
 /// Many active element segments, each writing function 0 into table slot 0.
 pub fn many_element_segments_contract(num_segments: u32) -> Vec<u8> {
+    element_segments_contract(num_segments, 1, Elements::Functions(Cow::Borrowed(&[0u32])))
+}
+
+/// Active expression-form element segments that bypass Wasmtime's precomputed table image.
+///
+/// Each segment writes `entries_per_segment` references to function 0 at offset 0.
+/// Repeated segments keep the table small while increasing compiled initialization work.
+pub fn fallback_elements_contract(num_segments: u32, entries_per_segment: u32) -> Vec<u8> {
+    let entries = vec![ConstExpr::ref_func(0); entries_per_segment as usize];
+    element_segments_contract(
+        num_segments,
+        entries_per_segment,
+        Elements::Expressions(RefType::FUNCREF, Cow::Borrowed(&entries)),
+    )
+}
+
+fn element_segments_contract(num_segments: u32, table_size: u32, entries: Elements<'_>) -> Vec<u8> {
     let mut module = Module::new();
     let mut types = TypeSection::new();
     types.ty().function([], []);
@@ -325,8 +372,8 @@ pub fn many_element_segments_contract(num_segments: u32) -> Vec<u8> {
     let mut tables = TableSection::new();
     tables.table(TableType {
         element_type: RefType::FUNCREF,
-        minimum: 1,
-        maximum: Some(1),
+        minimum: u64::from(table_size),
+        maximum: Some(u64::from(table_size)),
         table64: false,
         shared: false,
     });
@@ -336,11 +383,7 @@ pub fn many_element_segments_contract(num_segments: u32) -> Vec<u8> {
     module.section(&exports);
     let mut elements = ElementSection::new();
     for _ in 0..num_segments {
-        elements.active(
-            Some(0),
-            &ConstExpr::i32_const(0),
-            Elements::Functions(Cow::Borrowed(&[0u32])),
-        );
+        elements.active(Some(0), &ConstExpr::i32_const(0), entries.clone());
     }
     module.section(&elements);
     let mut code = CodeSection::new();

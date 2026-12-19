@@ -1,6 +1,6 @@
 use crate::state::{PARTIAL_STATE_HEADER_LEN, PartialState};
 use crate::state_sync::STATE_PART_MEMORY_LIMIT;
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
 use bytesize::MIB;
 use near_schema_checker_lib::ProtocolSchema;
 
@@ -54,16 +54,43 @@ impl StatePartId {
 }
 
 /// Serialized version of `PartialState`.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct StatePartV0(pub(crate) Vec<u8>);
 
 /// Similar to `StatePartV0`, but uses zstd compression.
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 pub struct StatePartV1 {
     bytes_compressed: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum StatePart {

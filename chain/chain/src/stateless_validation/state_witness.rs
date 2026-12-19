@@ -209,9 +209,7 @@ impl ChainStore {
                 let message = format!(
                     "Missing transition state proof for block {block_hash} and shard {shard_id}"
                 );
-                if !cfg!(feature = "shadow_chunk_validation") {
-                    log_assert_fail!("{message}");
-                }
+                log_assert_fail!("{message}");
                 Error::Other(message)
             })?;
         let StoredChunkStateTransitionData::V1(StoredChunkStateTransitionDataV1 {

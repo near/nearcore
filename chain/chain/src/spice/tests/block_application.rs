@@ -11,8 +11,7 @@ use near_store::flat::{
 };
 use std::sync::Arc;
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_postprocessing_follows_the_final_execution_head_only_for_applied_shards() {
     let (chain, blocks, shard_uids) = setup_with_flat_storage_and_memtries();
     let genesis = &blocks[0];
@@ -58,8 +57,7 @@ fn test_postprocessing_follows_the_final_execution_head_only_for_applied_shards(
     assert_eq!(num_memtrie_roots(&chain, lagging_shard), 1);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_shard_postprocessing_follows_a_final_block() {
     let (chain, blocks, shard_uids) = setup_with_flat_storage_and_memtries();
     let &[shard_uid, other_shard_uid, ..] = shard_uids.as_slice() else {

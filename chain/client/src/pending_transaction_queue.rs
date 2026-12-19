@@ -200,7 +200,7 @@ impl PendingTransactionQueue {
     }
 
     /// Add transactions from a newly accepted block's chunk.
-    // TODO(spice): track ECCs too, and allow one ECC in flight per contract. The
+    // TODO(spice-ecc): track ECCs too, and allow one ECC in flight per contract. The
     // producer's dry run of a second ECC to the same contract would see state that the first one
     // is about to change. Not reachable until the producer packs ECCs.
     pub fn add_chunk_transactions<'a>(
@@ -227,7 +227,7 @@ impl PendingTransactionQueue {
             let cost = match tx_cost(config, tx, gas_price) {
                 Ok(cost) => cost,
                 Err(e) => {
-                    tracing::warn!(
+                    tracing::error!(
                         target: "client",
                         ?e,
                         "tx_cost failed for block transaction in pending transaction queue"

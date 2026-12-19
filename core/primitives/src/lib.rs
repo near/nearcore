@@ -15,6 +15,9 @@ pub mod bandwidth_scheduler;
 pub mod block;
 pub mod block_body;
 pub mod block_header;
+pub mod borsh_bounded;
+#[cfg(test)]
+mod borsh_bounded_tests;
 pub mod challenge;
 pub mod chunk_apply_stats;
 pub mod congestion_info;
@@ -38,6 +41,7 @@ pub mod sandbox;
 pub mod shard_layout;
 pub mod sharding;
 pub mod signable_message;
+pub mod signing;
 pub mod spice;
 pub mod state;
 pub mod state_part;

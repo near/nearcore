@@ -16,11 +16,16 @@ mod metrics;
 pub mod prepare;
 mod profile;
 mod runner;
+#[cfg(all(test, feature = "wasmtime_vm"))]
+#[path = "wasmtime_runner/test_allocator.rs"]
+mod test_allocator;
 #[cfg(test)]
 mod tests;
 mod utils;
 #[cfg(feature = "wasmtime_vm")]
-mod wasmtime_runner;
+mod wasmtime_45_runner;
+#[cfg(feature = "wasmtime_vm")]
+mod wasmtime_48_runner;
 
 pub use crate::compile_priority::CompilePriority;
 pub use crate::logic::with_ext_cost_counter;

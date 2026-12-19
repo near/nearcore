@@ -1,13 +1,14 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
 use crate::utils::validators::get_epoch_all_validators;
+use assert_matches::assert_matches;
 use itertools::Itertools;
 use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
 use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::shard_layout::ShardLayout;
-use near_primitives::types::{AccountId, Balance};
+use near_primitives::types::{AccountId, Balance, ValidatorKickoutReason};
 
 const NUM_ACCOUNTS: usize = 8;
 const NUM_PRODUCER_ACCOUNTS: usize = 6;
@@ -143,12 +144,23 @@ fn run_test_chunk_validator_kickout(accounts: Vec<AccountId>, test_case: TestCas
         // Timeout at producing 5 epochs, approximately.
         Duration::seconds((5 * epoch_length) as i64),
     );
+
+    if let Some(account_id) = &account_to_kickout {
+        let client = env.node(0).client();
+        let epoch_id = client.chain.head().unwrap().epoch_id;
+        let epoch_info = client.epoch_manager.get_epoch_info(&epoch_id).unwrap();
+        assert_matches!(
+            epoch_info.validator_kickout().get(*account_id),
+            Some(ValidatorKickoutReason::NotEnoughChunkEndorsements { .. })
+        );
+    }
 }
 
 /// Checks that chunk validator with low endorsement stats is kicked out when the chunks it would validate are all dropped.
+#[ignore_spice(
+    "TODO(spice-test): spice applies a dropped chunk as empty and its validators still endorse it, so the validator is not kicked out. A spice version should assert that."
+)]
 #[test]
-// Spice doesn't count dropped chunks as expected endorsements.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_chunk_validator_kicked_out_when_chunks_dropped() {
     let accounts = create_accounts();
     let test_case = TestCase::DropChunksValidatedBy(accounts[NUM_PRODUCER_ACCOUNTS + 1].clone());

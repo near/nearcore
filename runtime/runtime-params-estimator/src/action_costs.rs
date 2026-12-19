@@ -892,10 +892,8 @@ fn create_transfer_action() -> Action {
 }
 
 fn stake_action() -> Action {
-    Action::Stake(Box::new(near_primitives::transaction::StakeAction {
-        stake: Balance::from_near(50_000), // some arbitrary positive number
-        public_key: PublicKey::from_seed(KeyType::ED25519, "seed"),
-    }))
+    // The stake is some arbitrary positive number.
+    Action::stake(Balance::from_near(50_000), PublicKey::from_seed(KeyType::ED25519, "seed"))
 }
 
 fn delete_account_action() -> Action {

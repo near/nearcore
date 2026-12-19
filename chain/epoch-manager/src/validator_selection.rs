@@ -420,7 +420,7 @@ impl Ord for OrderedValidatorStake {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use near_crypto::{KeyType, PublicKey};
+    use near_crypto::{KeyType, MlDsa65PublicKeyHandle, PublicKey};
     use near_primitives::account::id::AccountIdRef;
     use near_primitives::epoch_info::{EpochInfo, EpochInfoV3};
     use near_primitives::shard_layout::ShardLayout;
@@ -473,6 +473,62 @@ mod tests {
         // Validators are split between shards to balance number of validators.
         // Stakes don't matter for chunk producers.
         assert_eq!(epoch_info.chunk_producers_settlement(), &[vec![0, 2], vec![1]]);
+    }
+
+    #[test]
+    fn test_validator_selection_keeps_pq_key_hashes() {
+        // The hash of the post-quantum key must survive both new proposals and rollover of
+        // validators who did not stake again.
+        let shard_layout = ShardLayout::multi_shard(2, 0);
+        let epoch_config = create_epoch_config(shard_layout.clone(), 100, None, None, None);
+        let hybrid = |account: &str, hash: u8, stake: u128| {
+            ValidatorStake::new_v2(
+                account.parse().unwrap(),
+                PublicKey::empty(KeyType::ED25519),
+                MlDsa65PublicKeyHandle([hash; 32]),
+                Balance::from_yoctonear(stake),
+            )
+        };
+        let plain = |account: &str, stake: u128| {
+            ValidatorStake::new(
+                account.parse().unwrap(),
+                PublicKey::empty(KeyType::ED25519),
+                Balance::from_yoctonear(stake),
+            )
+        };
+
+        let mut prev_epoch_info: EpochInfoV3 = Default::default();
+        prev_epoch_info.validators = vec![hybrid("test1", 1, 1000), plain("test2", 2000)];
+        prev_epoch_info.validator_to_index = to_map(&prev_epoch_info.validators);
+        let proposals = vec![hybrid("test3", 3, 3000), plain("test4", 4000)];
+        let epoch_info = proposals_to_epoch_info(
+            &epoch_config,
+            [0; 32],
+            &EpochInfo::V3(prev_epoch_info),
+            proposals,
+            Default::default(),
+            Default::default(),
+            Balance::ZERO,
+            PROTOCOL_VERSION,
+            shard_layout,
+            &AssignmentStrategy::Fresh,
+            None,
+        )
+        .unwrap();
+
+        let pq_key_hashes: HashMap<_, _> = epoch_info
+            .validators_iter()
+            .map(|v| (v.account_id().to_string(), v.pq_key_hash().copied()))
+            .collect();
+        assert_eq!(
+            pq_key_hashes,
+            HashMap::from([
+                ("test1".to_string(), Some(MlDsa65PublicKeyHandle([1; 32]))),
+                ("test2".to_string(), None),
+                ("test3".to_string(), Some(MlDsa65PublicKeyHandle([3; 32]))),
+                ("test4".to_string(), None),
+            ])
+        );
     }
 
     #[test]

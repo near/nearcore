@@ -213,6 +213,8 @@ fn build_shard_data(
         Err(e) => return Err(e),
     };
 
+    // TODO(spice): a shard without a new chunk still applies receipts under spice, but its
+    // `ProcessedReceiptIds` row and the receipt bodies it names are not uploaded here.
     if !chunk_header.is_new_chunk(block_height) {
         return Ok(Some(ShardData::V1(ShardDataV1::Carried(CarriedData {
             block_hash,

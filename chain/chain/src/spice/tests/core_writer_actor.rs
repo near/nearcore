@@ -45,8 +45,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_chunk_endorsement_with_execution_result_already_present() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -67,8 +66,7 @@ fn test_process_chunk_endorsement_with_execution_result_already_present() {
     assert!(core_writer_actor.process_chunk_endorsement(endorsement).is_ok());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_chunk_endorsement_is_ok_with_unknown_block() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -79,8 +77,7 @@ fn test_process_chunk_endorsement_is_ok_with_unknown_block() {
     assert!(core_writer_actor.process_chunk_endorsement(endorsement).is_ok());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_chunk_endorsement_does_not_record_result_without_enough_endorsements() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -97,8 +94,7 @@ fn test_process_chunk_endorsement_does_not_record_result_without_enough_endorsem
     assert!(!execution_results.contains_key(&chunk_header.shard_id()));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_chunk_endorsement_does_not_record_result_with_enough_endorsements() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -117,8 +113,7 @@ fn test_process_chunk_endorsement_does_not_record_result_with_enough_endorsement
     assert!(execution_results.contains_key(&chunk_header.shard_id()));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_chunk_endorsement_results_endorsed_notification_is_sent() {
     let (executor_sc, mut executor_rc) = unbounded_channel();
     let (validator_sc, mut validator_rc) = unbounded_channel();
@@ -151,8 +146,7 @@ fn test_process_chunk_endorsement_results_endorsed_notification_is_sent() {
     assert_matches!(validator_rc.try_recv(), Err(TryRecvError::Empty));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_chunk_endorsement_fails_with_irrelevant_endorsement() {
     // We use a lot of validators to make sure that not all are required to validate all shards.
     let validators = (0..100).map(|i| format!("test{i}")).collect_vec();
@@ -190,8 +184,7 @@ fn test_process_chunk_endorsement_fails_with_irrelevant_endorsement() {
     ));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_chunk_endorsement_fails_bad_account_id() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -209,8 +202,7 @@ fn test_process_chunk_endorsement_fails_bad_account_id() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_chunk_endorsement_fails_bad_shard_id() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -232,8 +224,7 @@ fn test_process_chunk_endorsement_fails_bad_shard_id() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_chunk_endorsement_fails_bad_signature() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -255,8 +246,7 @@ fn test_process_chunk_endorsement_fails_bad_signature() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_chunk_endorsement_fails_with_unknown_block_and_bad_signature() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -279,8 +269,7 @@ fn test_process_chunk_endorsement_fails_with_unknown_block_and_bad_signature() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_chunk_endorsement_fails_with_unknown_block_and_non_validator_account() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -297,8 +286,7 @@ fn test_process_chunk_endorsement_fails_with_unknown_block_and_non_validator_acc
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_process_chunk_endorsement_fails_with_unknown_block_and_wrong_shard_id() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -321,8 +309,7 @@ fn test_process_chunk_endorsement_fails_with_unknown_block_and_wrong_shard_id() 
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handle_processed_block_for_block_without_endorsements() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -331,8 +318,7 @@ fn test_handle_processed_block_for_block_without_endorsements() {
     assert!(core_writer_actor.handle_processed_block(*block.hash()).is_ok());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handle_processed_block_for_block_with_endorsements() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -374,8 +360,7 @@ fn test_handle_processed_block_for_block_with_endorsements() {
     assert!(execution_results.contains_key(&chunk_header.shard_id()));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handle_processed_block_for_block_with_final_endorsement_and_no_execution_result() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -418,8 +403,7 @@ fn test_handle_processed_block_for_block_with_final_endorsement_and_no_execution
     assert!(execution_results.contains_key(&chunk_header.shard_id()));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handle_processed_block_with_endorsements_for_chunk_certified_on_another_fork() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -463,8 +447,7 @@ fn test_handle_processed_block_with_endorsements_for_chunk_certified_on_another_
     assert_eq!(execution_results.get(&chunk_header.shard_id()), Some(&Arc::new(execution_result)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn cross_fork_certification_without_a_received_result_waits_for_the_carrying_block() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -515,8 +498,7 @@ fn cross_fork_certification_without_a_received_result_waits_for_the_carrying_blo
     assert_eq!(execution_results.get(&chunk_header.shard_id()), Some(&Arc::new(execution_result)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handle_processed_block_for_block_with_execution_results() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -547,8 +529,7 @@ fn test_handle_processed_block_for_block_with_execution_results() {
     assert_eq!(execution_results.get(&chunk_header.shard_id()), Some(&Arc::new(execution_result)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handle_processed_block_processes_pending_endorsements() {
     let (mut chain, core_writer_actor) = setup();
     let genesis = chain.genesis_block();
@@ -579,8 +560,7 @@ fn test_handle_processed_block_processes_pending_endorsements() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handle_processed_block_processes_pending_endorsements_with_invalid_endorsement() {
     // We use a lot of validators to make sure that not all are required to validate all shards.
     let validators = (0..100).map(|i| format!("test{i}")).collect_vec();
@@ -672,14 +652,12 @@ fn records_pending_endorsement_across_key_rotation(sign_with_new_key: bool) -> b
 /// An endorsement of a chunk in epoch X may be signed with the endorser's key in X or X+1. One
 /// received before its block is known passes a first check against the keys of the final head's
 /// epoch and the next one, so it is checked again once the block shows its epoch.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_pending_endorsement_signed_with_key_rotated_out_by_its_block_is_dropped() {
     assert!(!records_pending_endorsement_across_key_rotation(false));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_pending_endorsement_signed_with_key_of_its_block_is_recorded() {
     assert!(records_pending_endorsement_across_key_rotation(true));
 }
@@ -687,24 +665,21 @@ fn test_pending_endorsement_signed_with_key_of_its_block_is_recorded() {
 /// Endorsements of the last pre-spice block's chunks that arrive before the block wait
 /// as pending like any spice endorsement, and are recorded once the block is processed
 /// even though the block itself is pre-spice.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_handle_processed_block_records_pending_endorsements_for_last_pre_spice_block() {
     check_records_pending_endorsements_for_last_pre_spice_block(TrackedShardsConfig::NoShards);
 }
 
 /// A tracked shard whose pre-spice artifacts are missing cannot be checked against local
 /// synthesis; its certified result is still recorded rather than failing the block.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_records_last_pre_spice_results_of_tracked_shards_without_local_artifacts() {
     check_records_pending_endorsements_for_last_pre_spice_block(TrackedShardsConfig::AllShards);
 }
 
 /// A certified result of a pre-spice chunk that contradicts this node's own pre-spice
 /// apply means the node's state diverged from the network's, so the node halts.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 #[should_panic(expected = "does not match local synthesis")]
 fn test_certified_last_pre_spice_result_mismatching_local_apply_panics() {
     init_test_logger();
@@ -734,7 +709,7 @@ fn test_certified_last_pre_spice_result_mismatching_local_apply_panics() {
         &shard_uid,
         ChunkExtra::new_with_only_state_root(&CryptoHash::hash_bytes(b"local")).into(),
     );
-    store_update.commit().unwrap();
+    store_update.commit();
 
     let chunks = last_pre_spice.chunks();
     let chunk_header =
@@ -812,8 +787,7 @@ fn check_records_pending_endorsements_for_last_pre_spice_block(
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_send_execution_result_endorsements_with_endorsements_but_without_execution_result() {
     let (executor_sc, mut executor_rc) = unbounded_channel();
     let (validator_sc, mut validator_rc) = unbounded_channel();
@@ -834,8 +808,7 @@ fn test_send_execution_result_endorsements_with_endorsements_but_without_executi
     assert_matches!(validator_rc.try_recv(), Err(TryRecvError::Empty));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_send_execution_result_endorsements_with_endorsements_and_execution_results() {
     let (executor_sc, mut executor_rc) = unbounded_channel();
     let (validator_sc, mut validator_rc) = unbounded_channel();
@@ -878,8 +851,7 @@ fn test_send_execution_result_endorsements_with_endorsements_and_execution_resul
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_send_execution_result_endorsements_with_execution_results_for_several_blocks() {
     let (executor_sc, mut executor_rc) = unbounded_channel();
     let (validator_sc, mut validator_rc) = unbounded_channel();
@@ -1098,8 +1070,7 @@ fn find_irrelevant_validator(
 
 // Checks the writer reads the fallback-only flag from the chunk's own block instead of from the
 // head's uncertified chunks, which never list a chunk whose block is off the head's chain.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_designated_endorsements_do_not_certify_a_fallback_only_chunk_off_the_head_chain() {
     let (validators, mut chain) = chain_with_minority_designated_stake();
     let mut core_writer_actor = new_core_writer_actor(&chain);

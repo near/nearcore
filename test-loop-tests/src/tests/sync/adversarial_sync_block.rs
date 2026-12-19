@@ -1,6 +1,6 @@
 use super::util::{TEST_EPOCH_SYNC_HORIZON, far_horizon_height};
 use crate::setup::builder::TestLoopBuilder;
-use crate::setup::peer_manager_actor::HandlerResult;
+use crate::setup::peer_manager_actor::{HandlerResult, Outgoing};
 use crate::utils::account::create_account_id;
 use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::transactions::{execute_money_transfers, make_accounts};
@@ -79,7 +79,7 @@ fn test_forged_sync_block_body_is_rejected() {
 
     // The victim publishes its sync hash on entering StateSync. The interceptor needs it to
     // tell the sync-hash request from the prev/extra block requests: only the sync-hash block
-    // goes to the orphan pool, and only the orphan pool body is ever read back.
+    // is kept in memory by the chain, and only that body is ever read back.
     let sync_hash: Arc<Mutex<Option<CryptoHash>>> = Arc::new(Mutex::new(None));
     let sync_hash_cell = sync_hash.clone();
     let sync_hash_reader = sync_hash.clone();
@@ -88,7 +88,7 @@ fn test_forged_sync_block_body_is_rejected() {
     let forged_chunks: Arc<Mutex<Option<Vec<ShardChunkHeader>>>> = Arc::new(Mutex::new(None));
     let forged_chunks_reader = forged_chunks.clone();
 
-    // Set if the forged body is ever seen inside the victim's orphan pool.
+    // Set if the forged body is ever kept as the victim's sync block.
     let forgery_stored = Arc::new(AtomicBool::new(false));
     let forgery_stored_writer = forgery_stored.clone();
 
@@ -101,10 +101,10 @@ fn test_forged_sync_block_body_is_rejected() {
         }
 
         let Some(sync_hash) = *sync_hash_cell.lock() else { return };
-        let Some(orphan) = client.chain.get_orphan(&sync_hash) else { return };
+        let Some(block) = client.chain.state_sync_block(&sync_hash) else { return };
         let forged_chunks = forged_chunks_reader.lock();
         let Some(forged_chunks) = forged_chunks.as_ref() else { return };
-        if orphan.chunks().iter_raw().eq(forged_chunks.iter()) {
+        if block.chunks().iter_raw().eq(forged_chunks.iter()) {
             forgery_stored_writer.store(true, Ordering::SeqCst);
         }
     });
@@ -122,36 +122,42 @@ fn test_forged_sync_block_body_is_rejected() {
     let victim_account_id = victim_data.account_id.clone();
     let future_spawner: Arc<dyn FutureSpawner> =
         Arc::new(env.test_loop.future_spawner(&victim_data.identifier));
-    victim_data.register_override_handler(&mut env.test_loop.data, move |request| match request {
-        NetworkRequests::BlockRequest { hash, peer_id }
-            if Some(hash) == *sync_hash.lock() && !forged_once.swap(true, Ordering::SeqCst) =>
-        {
-            let my_peer_id = network_shared_state.account_to_peer_id(&victim_account_id);
-            let responder =
-                network_shared_state.senders_for_peer(&peer_id, &my_peer_id).client_sender.clone();
-            let future = network_shared_state
-                .senders_for_peer(&my_peer_id, &peer_id)
-                .view_client_sender
-                .send_async(BlockRequest(hash));
-            let forged_counter = forged_counter.clone();
-            let forged_chunks = forged_chunks.clone();
-            future_spawner.spawn("forged sync block response", async move {
-                let Ok(Some(block)) = future.await else { return };
-                let forged = forge_block_body(&block);
-                // The whole point: the forgery keeps the honest hash, so a node that
-                // accepts it stores it under the hash it is waiting for.
-                assert_eq!(forged.hash(), block.hash());
-                *forged_chunks.lock() =
-                    Some(forged.chunks().iter_raw().cloned().collect::<Vec<_>>());
-                forged_counter.fetch_add(1, Ordering::SeqCst);
-                let future = responder.send_async(
-                    BlockResponse { block: forged, peer_id, was_requested: true }.span_wrap(),
-                );
-                drop(future);
-            });
-            HandlerResult::Handled(NetworkResponses::NoResponse)
+    victim_data.register_override_handler(&mut env.test_loop.data, move |request| {
+        let outgoing = network_shared_state.outgoing(&victim_account_id, &request);
+        match request {
+            NetworkRequests::BlockRequest { hash, peer_id }
+                if Some(hash) == *sync_hash.lock() && !forged_once.swap(true, Ordering::SeqCst) =>
+            {
+                let my_peer_id = network_shared_state.account_to_peer_id(&victim_account_id);
+                let answer = Outgoing::without_request(peer_id.clone());
+                let responder = network_shared_state
+                    .senders_for_peer(&answer, &my_peer_id)
+                    .client_sender
+                    .clone();
+                let future = network_shared_state
+                    .senders_for_peer(&outgoing, &peer_id)
+                    .view_client_sender
+                    .send_async(BlockRequest(hash));
+                let forged_counter = forged_counter.clone();
+                let forged_chunks = forged_chunks.clone();
+                future_spawner.spawn("forged sync block response", async move {
+                    let Ok(Some(block)) = future.await else { return };
+                    let forged = forge_block_body(&block);
+                    // The whole point: the forgery keeps the honest hash, so a node that
+                    // accepts it stores it under the hash it is waiting for.
+                    assert_eq!(forged.hash(), block.hash());
+                    *forged_chunks.lock() =
+                        Some(forged.chunks().iter_raw().cloned().collect::<Vec<_>>());
+                    forged_counter.fetch_add(1, Ordering::SeqCst);
+                    let future = responder.send_async(
+                        BlockResponse { block: forged, peer_id, was_requested: true }.span_wrap(),
+                    );
+                    drop(future);
+                });
+                HandlerResult::Handled(NetworkResponses::NoResponse)
+            }
+            other => HandlerResult::Unhandled(other),
         }
-        other => HandlerResult::Unhandled(other),
     });
 
     // Let the victim reject the forgery, wait out `block_request_timeout` (100 ms), re-request
@@ -181,7 +187,7 @@ fn test_forged_sync_block_body_is_rejected() {
     let sync_hash = sync_hash_reader.lock().expect("victim never entered state sync");
     assert!(
         !forgery_stored.load(Ordering::SeqCst),
-        "forged sync block was stored in the orphan pool under the honest hash {sync_hash}"
+        "forged sync block was kept as the sync block under the honest hash {sync_hash}"
     );
     // TODO(spice-test): the test network delivers spice data over direct links only, so once the
     // victim bans the forging peer it misses that producer's receipt proofs and stops executing.

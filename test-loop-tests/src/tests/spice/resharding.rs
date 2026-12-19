@@ -7,13 +7,15 @@ use near_async::messaging::CanSend as _;
 use near_async::time::Duration;
 use near_chain::spice::core::get_last_certified_block_header;
 use near_chain_configs::test_genesis::TestEpochConfigBuilder;
-use near_client::spice::data_distributor_actor::MalformedDataRequest;
+use near_client::spice::data_distributor_actor::RequesterFault;
 use near_network::recv_permit::RecvMessagePermit;
-use near_network::spice::data_distribution::{SpiceDataRequest, SpiceDataRequestMessage};
+use near_network::spice::data_distribution::SpiceDataRequestMessage;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::epoch_manager::EpochConfigStore;
 use near_primitives::shard_layout::ShardLayout;
-use near_primitives::spice::partial_data::SpiceDataIdentifier;
+use near_primitives::spice::data_request::SpiceDataRequest;
+use near_primitives::spice::partial_data::SpiceCodedDataIdentifier;
+use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, ShardId};
 use near_primitives::version::PROTOCOL_VERSION;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,8 +27,7 @@ use std::sync::Arc;
 /// to compute num_shards. With resharding and certification lag, this caused a
 /// panic when the shard count changed between the certified block's epoch and
 /// the current block's epoch.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_certified_results_across_resharding() {
     init_test_logger();
 
@@ -97,8 +98,7 @@ fn test_spice_certified_results_across_resharding() {
 /// A receipt proof from the last block before a resharding names its destination in that
 /// block's shard layout: its producer serves a request naming the split shard and refuses one
 /// naming a shard it splits into.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_receipt_proof_request_names_destination_in_the_source_blocks_layout() {
     init_test_logger();
 
@@ -163,14 +163,16 @@ fn test_spice_receipt_proof_request_names_destination_in_the_source_blocks_layou
     let request = |to_shard: ShardId| SpiceDataRequestMessage {
         request: SpiceDataRequest::new(
             BTreeMap::from([(
-                SpiceDataIdentifier::ReceiptProof {
+                SpiceCodedDataIdentifier::ReceiptProof {
                     block_hash: last_before,
                     from_shard_id: from_shard,
                     to_shard_id: to_shard,
                 },
                 BTreeSet::from([0]),
             )]),
-            "requester.near".parse().unwrap(),
+            BTreeSet::new(),
+            &producer,
+            &create_test_signer("requester.near"),
         ),
         recv_permit: RecvMessagePermit::none(),
     };
@@ -178,7 +180,7 @@ fn test_spice_receipt_proof_request_names_destination_in_the_source_blocks_layou
         env.test_loop
             .data
             .get(&distributor.actor_handle())
-            .malformed_data_request_count(MalformedDataRequest::UnknownShard)
+            .requester_fault_count(RequesterFault::UnknownShard)
     };
     let refused_before = refused(&env);
 

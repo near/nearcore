@@ -8,7 +8,7 @@ use near_primitives::types::AccountId;
 use near_store::adapter::StoreAdapter;
 use near_store::{ShardUId, Trie, TrieDBStorage};
 use nearcore::{load_config, open_storage};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -28,7 +28,9 @@ pub(crate) struct AnalyzeContractSizesCommand {
 
 struct ContractSizeStats {
     topn: usize,
-    top_accounts: BTreeMap<ByteSize, AccountId>,
+    /// The largest contracts seen so far, at most `topn`. The account is part of the key, so
+    /// that contracts of the same size are all kept.
+    top_accounts: BTreeSet<(ByteSize, AccountId)>,
     total_accounts: usize,
     shard_accounts: BTreeMap<ShardUId, usize>,
 }
@@ -37,7 +39,7 @@ impl ContractSizeStats {
     pub fn new(topn: usize) -> ContractSizeStats {
         ContractSizeStats {
             topn,
-            top_accounts: BTreeMap::new(),
+            top_accounts: BTreeSet::new(),
             total_accounts: 0,
             shard_accounts: BTreeMap::new(),
         }
@@ -47,7 +49,7 @@ impl ContractSizeStats {
         self.total_accounts += 1;
         *self.shard_accounts.entry(shard_uid).or_insert(0) += 1;
 
-        self.top_accounts.insert(ByteSize::b(contract_size as u64), account_id);
+        self.top_accounts.insert((ByteSize::b(contract_size as u64), account_id));
         if self.top_accounts.len() > self.topn {
             self.top_accounts.pop_first();
         }
@@ -130,5 +132,27 @@ impl AnalyzeContractSizesCommand {
 
         stats.print_stats(self.compressed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContractSizeStats;
+    use bytesize::ByteSize;
+    use near_primitives::types::AccountId;
+    use near_store::ShardUId;
+
+    #[test]
+    fn top_accounts_keeps_contracts_of_the_same_size() {
+        let mut stats = ContractSizeStats::new(3);
+        for (account_id, size) in [("a.near", 10), ("b.near", 30), ("c.near", 30), ("d.near", 20)] {
+            stats.add_info(ShardUId::single_shard(), account_id.parse().unwrap(), size);
+        }
+
+        let top: Vec<(ByteSize, AccountId)> = stats.top_accounts.iter().rev().cloned().collect();
+        let expected: [(ByteSize, AccountId); 3] = [(30, "c.near"), (30, "b.near"), (20, "d.near")]
+            .map(|(size, account_id)| (ByteSize::b(size), account_id.parse().unwrap()));
+        assert_eq!(top, expected);
+        assert_eq!(stats.total_accounts, 4);
     }
 }

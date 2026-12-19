@@ -3,7 +3,7 @@ use crate::concurrency::atomic_cell::AtomicCell;
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::config::PEERS_RESPONSE_MAX_PEERS;
 use crate::network_protocol::{
-    Edge, EdgeState, Encoding, MAX_TRACKED_SHARDS_PER_PEER, OwnedAccount, PartialEdgeInfo,
+    DecodedFrames, Edge, EdgeState, Encoding, OwnedAccount, ParsePeerMessageError, PartialEdgeInfo,
     PeerChainInfoV2, PeerIdOrHash, PeerInfo, PeerMessageFrames, PeerMessageHeader, PeersRequest,
     PeersResponse, RoutingTableUpdate, SnapshotHostInfoVerificationError, SyncAccountsData,
     SyncSnapshotHosts, T2MessageBody, TieredMessageBody, from_unix_nanos, to_unix_nanos,
@@ -40,6 +40,7 @@ use near_o11y::log_assert;
 use near_o11y::log_assert_fail;
 use near_o11y::span_wrapped_msg::SpanWrapped;
 use near_primitives::network::PeerId;
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::utils::DisplayOption;
 use near_primitives::version::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, ProtocolVersion};
 use parking_lot::Mutex;
@@ -428,7 +429,7 @@ impl PeerActor {
                 metrics::SYNC_SNAPSHOT_HOSTS.with_label_values(&["sent"]).inc()
             }
             PeerMessage::Routed(routed) => {
-                tracing::debug!(target: "network", source = ?routed.author(), target = ?routed.target(), message = ?routed.body(), "send routed message");
+                tracing::trace!(target: "network", source = ?routed.author(), target = ?routed.target(), message = ?near_fmt::AbbrDebug(routed.body()), "send routed message");
             }
             _ => (),
         };
@@ -479,7 +480,7 @@ impl PeerActor {
                 None => {
                     metrics::MessageDropped::OutgoingQueueLimitExceeded
                         .inc_msg_type(msg.msg_variant());
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "network",
                         msg_type = msg.msg_variant(),
                         bytes_len,
@@ -580,12 +581,12 @@ impl PeerActor {
     }
 
     fn process_handshake(&mut self, tier: tcp::Tier, handshake: Handshake) {
-        tracing::debug!(target: "network", my_node_id = ?self.my_node_info.id, ?handshake, "received handshake");
+        tracing::trace!(target: "network", my_node_id = ?self.my_node_info.id, ?handshake, "received handshake");
         let cs = match &self.peer_status {
             PeerStatus::Connecting(_, it) => it,
             _ => panic!("process_handshake called in non-connecting state"),
         };
-        if handshake.sender_chain_info.tracked_shards.len() > MAX_TRACKED_SHARDS_PER_PEER {
+        if handshake.sender_chain_info.tracked_shards.len() > MAX_SUPPORTED_SHARDS {
             tracing::debug!(
                 target: "network",
                 peer_id = %handshake.sender_peer_id,
@@ -598,17 +599,17 @@ impl PeerActor {
         match cs {
             ConnectingStatus::Outbound { handshake_spec: spec, .. } => {
                 if handshake.protocol_version != spec.protocol_version {
-                    tracing::warn!(target: "network", peer_id = %handshake.sender_peer_id, "protocol version mismatch, disconnecting peer");
+                    tracing::debug!(target: "network", peer_id = %handshake.sender_peer_id, "protocol version mismatch, disconnecting peer");
                     self.stop(ClosingReason::HandshakeFailed);
                     return;
                 }
                 if handshake.sender_chain_info.genesis_id != self.network_state.genesis_id {
-                    tracing::warn!(target: "network", peer_id = %handshake.sender_peer_id, "genesis mismatch, disconnecting peer");
+                    tracing::debug!(target: "network", peer_id = %handshake.sender_peer_id, "genesis mismatch, disconnecting peer");
                     self.stop(ClosingReason::HandshakeFailed);
                     return;
                 }
                 if handshake.sender_peer_id != spec.peer_id {
-                    tracing::warn!(target: "network", peer_id = %handshake.sender_peer_id, "peer id mismatch, disconnecting peer");
+                    tracing::debug!(target: "network", peer_id = %handshake.sender_peer_id, "peer id mismatch, disconnecting peer");
                     self.stop(ClosingReason::HandshakeFailed);
                     return;
                 }
@@ -616,12 +617,12 @@ impl PeerActor {
                 // Outbound peer requests a connection of a given TIER, the inbound peer can just
                 // confirm the TIER or drop connection. TIER is not negotiable during handshake.
                 if tier != spec.tier {
-                    tracing::warn!(target: "network", peer_id = %handshake.sender_peer_id, "connection tier mismatch, disconnecting peer");
+                    tracing::debug!(target: "network", peer_id = %handshake.sender_peer_id, "connection tier mismatch, disconnecting peer");
                     self.stop(ClosingReason::HandshakeFailed);
                     return;
                 }
                 if handshake.partial_edge_info.nonce != spec.partial_edge_info.nonce {
-                    tracing::warn!(target: "network", peer_id = %handshake.sender_peer_id, "nonce mismatch, disconnecting peer");
+                    tracing::debug!(target: "network", peer_id = %handshake.sender_peer_id, "nonce mismatch, disconnecting peer");
                     self.stop(ClosingReason::HandshakeFailed);
                     return;
                 }
@@ -757,13 +758,11 @@ impl PeerActor {
             archival: handshake.sender_chain_info.archival,
             last_block: Default::default(),
             peer_type: self.peer_type,
-            // Inbound Tier3 connections come from peers requesting state from us, or from hosts
-            // answering our own state requests. The pending request isn't removed, so that the
-            // host can connect again if the first connection was closed (e.g. idle) before a
-            // later response was ready.
-            tier3_requester: tier == tcp::Tier::T3
-                && self.peer_type == PeerType::Inbound
-                && !self.network_state.pending_tier3_requests.contains_key(&peer_info.id),
+            // The owned account was verified above.
+            validator: handshake
+                .owned_account
+                .as_ref()
+                .is_some_and(|account| self.network_state.is_validator_key(&account.account_key)),
             stats: self.stats.clone(),
             _peer_connections_metric: peer_connections_metric,
             last_time_peer_requested: AtomicCell::new(None),
@@ -951,7 +950,7 @@ impl PeerActor {
                             }));
                         },
                         Err(err) => {
-                            tracing::info!(target: "network", my_node_id = ?act.my_node_id(), peer_id = ?conn.peer_info.id, ?err, "connection rejected by peer manager");
+                            tracing::debug!(target: "network", my_node_id = ?act.my_node_id(), peer_id = ?conn.peer_info.id, ?err, "connection rejected by peer manager");
                             act.stop(ClosingReason::RejectedByPeerManager(err));
                         }
                     }
@@ -994,7 +993,7 @@ impl PeerActor {
             ) => {
                 match reason {
                     HandshakeFailureReason::GenesisMismatch(genesis) => {
-                        tracing::warn!(target: "network", %peer_info, our_genesis = ?self.network_state.genesis_id, their_genesis = ?genesis, "attempting to connect to a node with a different genesis block");
+                        tracing::debug!(target: "network", %peer_info, our_genesis = ?self.network_state.genesis_id, their_genesis = ?genesis, "attempting to connect to a node with a different genesis block");
                         self.stop(ClosingReason::HandshakeFailed);
                     }
                     HandshakeFailureReason::ProtocolVersionMismatch {
@@ -1006,7 +1005,7 @@ impl PeerActor {
                         if common_version < oldest_supported_version
                             || common_version < MIN_SUPPORTED_PROTOCOL_VERSION
                         {
-                            tracing::warn!(target: "network",
+                            tracing::debug!(target: "network",
                             %peer_info,
                             our_version.current = PROTOCOL_VERSION,
                             our_version.min = MIN_SUPPORTED_PROTOCOL_VERSION,
@@ -1052,7 +1051,7 @@ impl PeerActor {
                     edge.verify();
                 // Disconnect if neighbor sent an invalid edge.
                 if !ok {
-                    tracing::info!(target: "network", my_node_id = ?self.my_node_id(), peer_addr = %self.peer_addr, "peer sent invalid edge, disconnecting");
+                    tracing::debug!(target: "network", my_node_id = ?self.my_node_id(), peer_addr = %self.peer_addr, "peer sent invalid edge, disconnecting");
                     self.stop(ClosingReason::HandshakeFailed);
                     return;
                 }
@@ -1080,7 +1079,7 @@ impl PeerActor {
                 // peer disconnected while connecting, ignore.
             }
             (_, msg) => {
-                tracing::warn!(target:"network",%msg,"unexpected message during handshake")
+                tracing::debug!(target:"network",%msg,"unexpected message during handshake")
             }
         }
     }
@@ -1170,7 +1169,7 @@ impl PeerActor {
 
         match peer_msg {
             PeerMessage::Disconnect(d) => {
-                tracing::debug!(target: "network", my_node_id = ?self.my_node_info.id, peer_id = ?self.other_peer_id(), remove_from_store = %d.remove_from_connection_store, "disconnect signal");
+                tracing::trace!(target: "network", my_node_id = ?self.my_node_info.id, peer_id = ?self.other_peer_id(), remove_from_store = %d.remove_from_connection_store, "disconnect signal");
 
                 if d.remove_from_connection_store {
                     self.network_state
@@ -1204,7 +1203,7 @@ impl PeerActor {
                 }
 
                 if !peers.is_empty() || !direct_peers.is_empty() {
-                    tracing::debug!(target: "network", peer_info = %self.peer_info, peers_count = %peers.len(), direct_peers_count = %direct_peers.len(), "peers request, sending peers and direct peers");
+                    tracing::trace!(target: "network", peer_info = %self.peer_info, peers_count = %peers.len(), direct_peers_count = %direct_peers.len(), "peers request, sending peers and direct peers");
                     self.send_message(&PeerMessage::PeersResponse(PeersResponse {
                         peers,
                         direct_peers,
@@ -1214,7 +1213,7 @@ impl PeerActor {
                 message_processed_event();
             }
             PeerMessage::PeersResponse(PeersResponse { peers, direct_peers }) => {
-                tracing::debug!(target: "network", peer_info = %self.peer_info, peers_count = %peers.len(), direct_peers_count = %direct_peers.len(), "received peers and direct peers");
+                tracing::trace!(target: "network", peer_info = %self.peer_info, peers_count = %peers.len(), direct_peers_count = %direct_peers.len(), "received peers and direct peers");
 
                 // Check for abusive behavior (sending too many peers)
                 if peers.len() > PEERS_RESPONSE_MAX_PEERS.try_into().unwrap() {
@@ -1437,7 +1436,7 @@ impl PeerActor {
                         metrics::MessageDropped::Duplicate.inc(msg.body());
                         #[cfg(test)]
                         self.network_state.config.event_sink.send(Event::RoutedMessageDropped);
-                        tracing::debug!(target: "network", author = ?msg.author(), target = ?msg.target(), "dropping duplicated message");
+                        tracing::trace!(target: "network", author = ?msg.author(), target = ?msg.target(), "dropping duplicated message");
                         return;
                     }
                 }
@@ -1543,7 +1542,7 @@ impl PeerActor {
         // Ingress cap: check BEFORE dedup/verification to avoid wasted work.
         let max_edges = network_state.config.routing_graph_max_edges_per_message;
         if rtu.edges.len() > max_edges {
-            tracing::warn!(
+            tracing::debug!(
                 target: "network",
                 peer_id = %conn.peer_info.id,
                 edges_count = rtu.edges.len(),
@@ -1567,7 +1566,7 @@ impl PeerActor {
 impl messaging::Actor for PeerActor {
     fn start_actor(&mut self, _ctx: &mut dyn DelayedActionRunner<Self>) {
         metrics::PEER_CONNECTIONS_TOTAL.inc();
-        tracing::debug!(target: "network", my_node_id = ?self.my_node_info.id, peer_addr = %self.peer_addr, peer_type = ?self.peer_type, "peer started");
+        tracing::trace!(target: "network", my_node_id = ?self.my_node_info.id, peer_addr = %self.peer_addr, peer_type = ?self.peer_type, "peer started");
         // Set Handshake timeout for stopping actor if peer is not ready after given period of time.
 
         self.handle.run_later("handshake_timeout",
@@ -1575,7 +1574,7 @@ impl messaging::Actor for PeerActor {
             move |act, _| {
                 act.delay_if_registering(|act| {
                     if let PeerStatus::Connecting { .. } = act.peer_status {
-                        tracing::info!(target: "network", peer_info = %act.peer_info, "handshake timeout expired");
+                        tracing::debug!(target: "network", peer_info = %act.peer_info, "handshake timeout expired");
                         act.stop(ClosingReason::HandshakeFailed);
                     }
                 })
@@ -1698,15 +1697,9 @@ impl messaging::Handler<stream::Error> for PeerActor {
 
 /// Checks that the parsed header of a received borsh-encoded message matches its decoded body.
 fn check_header_matches_body(
-    encoding: Encoding,
-    header: Option<&PeerMessageHeader>,
+    header: &PeerMessageHeader,
     msg: &PeerMessage,
 ) -> Result<(), stream::NetworkProtocolViolation> {
-    if encoding != Encoding::Borsh {
-        return Ok(());
-    }
-    let header =
-        header.ok_or_else(|| stream::NetworkProtocolViolation::MissingHeader(msg.kind()))?;
     if header.kind() != msg.kind() {
         return Err(stream::NetworkProtocolViolation::KindMismatch {
             header: header.kind(),
@@ -1719,7 +1712,7 @@ fn check_header_matches_body(
 impl messaging::Handler<IncomingFrame> for PeerActor {
     fn handle(&mut self, IncomingFrame { message: msg, recv_permit }: IncomingFrame) {
         self.delay_if_registering(move |this| {
-            let _span = tracing::debug_span!(
+            let _span = tracing::trace_span!(
                 target: "network",
                 "handle",
                 handler = "bytes",
@@ -1729,7 +1722,7 @@ impl messaging::Handler<IncomingFrame> for PeerActor {
             .entered();
 
             if this.closing_reason.is_some() {
-                tracing::warn!(target: "network", peer_type = ?this.peer_type, "received message from closing connection, ignoring");
+                tracing::trace!(target: "network", peer_type = ?this.peer_type, "received message from closing connection, ignoring");
                 return;
             }
 
@@ -1740,20 +1733,51 @@ impl messaging::Handler<IncomingFrame> for PeerActor {
                 this.tracker.lock().increment_received(&this.clock, msg.len() as u64);
             }
 
-            let (header, mut peer_msg) = match PeerMessage::deserialize_frames(&msg) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    tracing::debug!(
-                        target: "network",
-                        header = %near_fmt::AbbrBytes(msg.header.as_ref().map(|h| h.as_slice())),
-                        body = %near_fmt::AbbrBytes(&msg.body),
-                        peer_info = %this.peer_info,
-                        %err,
-                        "can't parse PeerMessage frames");
-                    return;
-                }
+            let config_limits = this.network_state.config.decode_memory_limits;
+            let limits = match &this.peer_status {
+                PeerStatus::Connecting(..) => config_limits.low_only(),
+                PeerStatus::Ready(_) => config_limits,
             };
-            if let Err(err) = check_header_matches_body(msg.encoding, header.as_ref(), &peer_msg) {
+            let DecodedFrames { msg: mut peer_msg, header, charged_bytes } =
+                match PeerMessage::deserialize_frames(&msg, &limits) {
+                    Ok(decoded) => decoded,
+                    Err(ParsePeerMessageError::DecodeMemoryLimitExceeded { kind, exceeded }) => {
+                        metrics::MessageDropped::DecodeMemoryLimitExceeded
+                            .inc_msg_type(kind.variant());
+                        #[cfg(test)]
+                        this.network_state
+                            .config
+                            .event_sink
+                            .send(Event::DecodeMemoryLimitExceeded(kind));
+                        tracing::debug!(
+                            target: "network",
+                            peer_info = %this.peer_info,
+                            ?kind,
+                            %exceeded,
+                            "received a message exceeding the decode memory limit for its kind, dropping it",
+                        );
+                        return;
+                    }
+                    Err(ParsePeerMessageError::MissingHeader) => {
+                        let err = stream::NetworkProtocolViolation::MissingHeader;
+                        tracing::debug!(target: "network", peer_info = %this.peer_info, %err, "closing connection");
+                        this.stop(ClosingReason::StreamError);
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            target: "network",
+                            header = %near_fmt::AbbrBytes(msg.header.as_ref().map(|h| h.as_slice())),
+                            body = %near_fmt::AbbrBytes(&msg.body),
+                            peer_info = %this.peer_info,
+                            %err,
+                            "can't parse PeerMessage frames");
+                        return;
+                    }
+                };
+            if let Some(header) = &header
+                && let Err(err) = check_header_matches_body(header, &peer_msg)
+            {
                 tracing::debug!(target: "network", peer_info = %this.peer_info, %err, "header kind doesn't match body kind");
                 this.stop(ClosingReason::StreamError);
                 return;
@@ -1762,7 +1786,7 @@ impl messaging::Handler<IncomingFrame> for PeerActor {
                 // The stream accepts messages only in the encoding of the first one, see
                 // `FramedStream::run_recv_loop`.
                 this.encoding = Some(msg.encoding);
-                tracing::debug!(target: "network", encoding = ?msg.encoding, peer_info = %this.peer_info, "negotiated encoding");
+                tracing::trace!(target: "network", encoding = ?msg.encoding, peer_info = %this.peer_info, "negotiated encoding");
             }
 
             // Enforce a per-message-type size limit.
@@ -1791,6 +1815,11 @@ impl messaging::Handler<IncomingFrame> for PeerActor {
                 metrics::PEER_MESSAGE_RECEIVED_BY_TYPE_BYTES
                     .with_label_values(&labels)
                     .inc_by(msg.len() as u64);
+                if let Some(charged_bytes) = charged_bytes {
+                    metrics::PEER_MESSAGE_DECODE_CHARGED_BYTES
+                        .with_label_values(&[peer_msg.kind().size_class_name()])
+                        .observe(charged_bytes as f64);
+                }
                 if !this.received_messages_rate_limits.is_allowed(&peer_msg, now) {
                     metrics::PEER_MESSAGE_RATE_LIMITED_BY_TYPE_TOTAL.with_label_values(&labels).inc();
                     tracing::debug!(target: "network", peer_info = %this.peer_info, msg_variant = %peer_msg.msg_variant(), "peer is being rate limited for message");
@@ -1801,14 +1830,14 @@ impl messaging::Handler<IncomingFrame> for PeerActor {
                 PeerStatus::Connecting { .. } => this.handle_msg_connecting(peer_msg),
                 PeerStatus::Ready(conn) => {
                     if this.closing_reason.is_some() {
-                        tracing::warn!(target: "network", %peer_msg, peer_type = ?this.peer_type, "received message from closing connection, ignoring");
+                        tracing::trace!(target: "network", %peer_msg, peer_type = ?this.peer_type, "received message from closing connection, ignoring");
                         return;
                     }
                     conn.last_time_received_message.store(now);
                     // Check if the message type is allowed given the TIER of the connection:
                     // TIER1 connections are reserved exclusively for BFT consensus messages.
                     if !conn.tier.is_allowed_receive(&peer_msg) {
-                        tracing::warn!(target: "network", msg_variant = %peer_msg.msg_variant(), tier = ?conn.tier, "received message on connection, disconnecting");
+                        tracing::debug!(target: "network", msg_variant = %peer_msg.msg_variant(), tier = ?conn.tier, "received message on connection, disconnecting");
                         // TODO(gprusak): this is abusive behavior. Consider banning for it.
                         this.stop(ClosingReason::DisallowedMessage);
                         return;
@@ -1897,41 +1926,31 @@ enum PeerStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DecodeMemoryLimits;
+    use crate::network_protocol::PeerMessageKind;
+    use crate::network_protocol::testonly::borsh_frames_with_kind;
+    use assert_matches::assert_matches;
 
     /// The parsed header must match the decoded body.
     #[test]
     fn check_borsh_frames_matches_header_and_body() {
+        let limits = DecodeMemoryLimits::default();
         let msg =
             PeerMessage::PeersRequest(PeersRequest { max_peers: None, max_direct_peers: None });
         let frames = msg.serialize_with_encoding(Encoding::Borsh);
-        let (header, decoded) = PeerMessage::deserialize_frames(&frames).unwrap();
-        assert_eq!(decoded, msg);
-        assert!(check_header_matches_body(Encoding::Borsh, header.as_ref(), &decoded).is_ok());
+        let decoded = PeerMessage::deserialize_frames(&frames, &limits).unwrap();
+        assert_eq!(decoded.msg, msg);
+        check_header_matches_body(&decoded.header.unwrap(), &decoded.msg).unwrap();
 
-        let other = PeerMessage::Disconnect(Disconnect { remove_from_connection_store: false });
-        assert!(check_header_matches_body(Encoding::Borsh, header.as_ref(), &other).is_err());
-
-        // Make a bad message with PeersRequest header and Disconnect body.
-        // A header and body of different kinds parse fine, but the check rejects them.
-        let mut mismatched_frames = msg.serialize_with_encoding(Encoding::Borsh);
-        mismatched_frames.header = other.serialize_with_encoding(Encoding::Borsh).header;
-        let (header, decoded) = PeerMessage::deserialize_frames(&mismatched_frames).unwrap();
-        assert_eq!(decoded, msg);
-        assert!(matches!(
-            check_header_matches_body(Encoding::Borsh, header.as_ref(), &decoded),
-            Err(stream::NetworkProtocolViolation::KindMismatch { .. })
-        ));
-
-        let mut frames_without_header = frames;
-        frames_without_header.header = None;
-        let (header, decoded) = PeerMessage::deserialize_frames(&frames_without_header).unwrap();
-        assert!(header.is_none());
-        assert!(check_header_matches_body(Encoding::Borsh, header.as_ref(), &decoded).is_err());
-
-        // Protobuf messages have no header and are not checked.
-        let proto = msg.serialize_with_encoding(Encoding::Proto);
-        let (header, decoded) = PeerMessage::deserialize_frames(&proto).unwrap();
-        assert!(header.is_none());
-        assert!(check_header_matches_body(Encoding::Proto, header.as_ref(), &decoded).is_ok());
+        let mismatched_frames = borsh_frames_with_kind(&msg, PeerMessageKind::Disconnect);
+        let decoded = PeerMessage::deserialize_frames(&mismatched_frames, &limits).unwrap();
+        assert_eq!(decoded.msg, msg);
+        assert_matches!(
+            check_header_matches_body(&decoded.header.unwrap(), &decoded.msg),
+            Err(stream::NetworkProtocolViolation::KindMismatch {
+                header: PeerMessageKind::Disconnect,
+                body: PeerMessageKind::PeersRequest,
+            })
+        );
     }
 }

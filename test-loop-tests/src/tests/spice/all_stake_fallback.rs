@@ -1,7 +1,8 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
 use crate::setup::env::TestLoopEnv;
-use crate::utils::account::create_account_id;
+use crate::setup::network_rules::RuleHandle;
+use crate::utils::account::{create_account_id, create_validator_ids};
 use crate::utils::node::TestLoopNode;
 use itertools::Itertools;
 use near_async::time::Duration;
@@ -11,7 +12,8 @@ use near_chain::spice::all_stake_fallback::{
 use near_chain_configs::Genesis;
 use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
 use near_o11y::testonly::init_test_logger;
-use near_primitives::block::BlockHeader;
+use near_primitives::block::{Block, BlockHeader};
+use near_primitives::block_body::SpiceCoreStatement;
 use near_primitives::epoch_manager::EpochConfigStore;
 use near_primitives::gas::Gas;
 use near_primitives::shard_layout::ShardLayout;
@@ -123,11 +125,20 @@ fn assert_fallback_has_enough_stake(node: &TestLoopNode) {
 /// fallback: the present designated endorsements alone don't meet the designated 2/3 threshold, so
 /// the non-designated remainder must have carried it.
 fn assert_certified_via_fallback(node: &TestLoopNode, header: &BlockHeader) {
+    let core_reader = &node.client().chain.spice_core_reader;
+    assert!(core_reader.all_execution_results_exist(header).unwrap(), "block is not certified");
+    assert!(
+        chunks_certified_via_fallback(node, header) > 0,
+        "every chunk met the designated threshold; none certified via the fallback",
+    );
+}
+
+/// How many of the chunks of `header`'s block lack enough designated endorsements to have
+/// certified without the fallback.
+fn chunks_certified_via_fallback(node: &TestLoopNode, header: &BlockHeader) -> usize {
     let client = node.client();
     let core_reader = &client.chain.spice_core_reader;
     let epoch_manager = client.epoch_manager.as_ref();
-    assert!(core_reader.all_execution_results_exist(header).unwrap(), "block is not certified");
-
     let epoch_id = header.epoch_id();
     let mut fallback_certified_chunks = 0;
     for shard_id in epoch_manager.get_shard_layout(epoch_id).unwrap().shard_ids() {
@@ -147,14 +158,69 @@ fn assert_certified_via_fallback(node: &TestLoopNode, header: &BlockHeader) {
             fallback_certified_chunks += 1;
         }
     }
-    assert!(
-        fallback_certified_chunks > 0,
-        "every chunk met the designated threshold; none certified via the fallback",
+    fallback_certified_chunks
+}
+
+/// How many chunks `block` carries the execution result of with no endorsement for them, so that
+/// only endorsements already on chain certified them. Fallback-only chunks don't count: they
+/// certify on all stake from the start.
+fn chunks_certified_on_chain_endorsements_alone(node: &TestLoopNode, block: &Block) -> usize {
+    let client = node.client();
+    let statements = block.spice_core_statements();
+    let endorsed_chunks: HashSet<&SpiceChunkId> = statements
+        .iter()
+        .filter(|statement| matches!(statement, SpiceCoreStatement::Endorsement(_)))
+        .map(|statement| statement.chunk_id())
+        .collect();
+    statements
+        .iter()
+        .filter_map(|statement| match statement {
+            SpiceCoreStatement::ChunkExecutionResult { chunk_id, .. } => Some(chunk_id),
+            SpiceCoreStatement::Endorsement(_) => None,
+        })
+        .filter(|chunk_id| !endorsed_chunks.contains(chunk_id))
+        .filter(|chunk_id| {
+            let chunk_block =
+                client.chain.chain_store().get_block_header(&chunk_id.block_hash).unwrap();
+            !is_fallback_only_chunk(client.epoch_manager.as_ref(), &chunk_block, chunk_id.shard_id)
+                .unwrap()
+        })
+        .count()
+}
+
+/// Runs until the certified frontier moves four blocks past where it is, asserts the new
+/// frontier certified via the fallback, then removes `drop`, the designated endorsement drop, and
+/// runs until a block certifies on designated endorsements alone again.
+fn certify_via_fallback_then_recover(env: &mut TestLoopEnv, drop: RuleHandle) {
+    run_until_certification_advances_by(env, 4);
+    let frontier = env.node(0).last_certified_block_header();
+    assert_certified_via_fallback(&env.node(0), frontier.as_ref());
+    assert!(drop.matched() > 0, "no designated endorsement was dropped");
+
+    drop.remove();
+    let removed_at = env.node(0).head().height;
+    env.node_runner(0).run_until(
+        |node| {
+            let header = node.last_certified_block_header();
+            header.height() > removed_at && chunks_certified_via_fallback(node, &header) == 0
+        },
+        Duration::seconds(60),
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+/// Runs `env` until node 0's certified height advances by `heights`, which under a total outage
+/// of designated endorsements takes a fallback window per height.
+fn run_until_certification_advances_by(env: &mut TestLoopEnv, heights: BlockHeight) {
+    let target = env.node(0).last_certified_block_header().height() + heights;
+    env.node_runner(0).run_until(
+        |node| node.last_certified_block_header().height() >= target,
+        Duration::seconds(300),
+    );
+}
+
+/// The producers push the witness to the whole fallback set when the fallback opens, one block
+/// before anyone may pull it, so a network that loses nothing asks for no data.
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_without_designated_endorsements() {
     init_test_logger();
 
@@ -163,23 +229,18 @@ fn slow_test_spice_all_stake_fallback_certifies_without_designated_endorsements(
         .genesis(genesis)
         .epoch_config_store(epoch_config_store)
         .clients(accounts)
-        .build()
-        .drop(DropCondition::DesignatedSpiceEndorsements);
+        .build();
+    let drop = env.add_drop_condition(DropCondition::DesignatedSpiceEndorsements);
+    let (_faults, observed) = env.install_spice_partial_data_faults();
     assert_fallback_has_enough_stake(&env.node(0));
 
-    // The certified frontier must keep advancing via the all-stake fallback though every designated
-    // endorsement is dropped (slowly: ~1 block per fallback window under a total outage).
-    let target = env.node(0).last_certified_block_header().height() + 4;
-    env.node_runner(0).run_until(
-        |node| node.last_certified_block_header().height() >= target,
-        Duration::seconds(300),
-    );
-    let frontier = env.node(0).last_certified_block_header();
-    assert_certified_via_fallback(&env.node(0), frontier.as_ref());
+    // The certified frontier must advance via the all-stake fallback though every designated
+    // endorsement is dropped.
+    certify_via_fallback_then_recover(&mut env, drop);
+    assert!(observed.lock().data_requests.is_empty(), "a network losing nothing requested data");
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_without_witness_requests() {
     init_test_logger();
 
@@ -191,21 +252,14 @@ fn slow_test_spice_all_stake_fallback_certifies_without_witness_requests() {
         .epoch_config_store(epoch_config_store)
         .clients(accounts)
         .build()
-        .drop(DropCondition::DesignatedSpiceEndorsements)
         .drop(DropCondition::SpiceDataRequests);
+    let drop = env.add_drop_condition(DropCondition::DesignatedSpiceEndorsements);
     assert_fallback_has_enough_stake(&env.node(0));
 
-    let target = env.node(0).last_certified_block_header().height() + 4;
-    env.node_runner(0).run_until(
-        |node| node.last_certified_block_header().height() >= target,
-        Duration::seconds(300),
-    );
-    let frontier = env.node(0).last_certified_block_header();
-    assert_certified_via_fallback(&env.node(0), frontier.as_ref());
+    certify_via_fallback_then_recover(&mut env, drop);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_without_accesses_messages() {
     init_test_logger();
 
@@ -216,24 +270,17 @@ fn slow_test_spice_all_stake_fallback_certifies_without_accesses_messages() {
         .genesis(genesis)
         .epoch_config_store(epoch_config_store)
         .clients(accounts.clone())
-        .build()
-        .drop(DropCondition::DesignatedSpiceEndorsements);
+        .build();
+    let drop = env.add_drop_condition(DropCondition::DesignatedSpiceEndorsements);
     let (faults, observed) = env.install_spice_partial_data_faults();
     faults.lock().drop_contract_accesses_from.extend(accounts);
     assert_fallback_has_enough_stake(&env.node(0));
 
-    let target = env.node(0).last_certified_block_header().height() + 4;
-    env.node_runner(0).run_until(
-        |node| node.last_certified_block_header().height() >= target,
-        Duration::seconds(300),
-    );
-    let frontier = env.node(0).last_certified_block_header();
-    assert_certified_via_fallback(&env.node(0), frontier.as_ref());
+    certify_via_fallback_then_recover(&mut env, drop);
     assert!(observed.lock().dropped_contract_accesses > 0, "no accesses message was dropped");
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_across_epoch_boundary() {
     init_test_logger();
 
@@ -249,9 +296,9 @@ fn slow_test_spice_all_stake_fallback_certifies_across_epoch_boundary() {
 
     // Run normally up to just before the epoch boundary, then drop designated endorsements: the
     // all-stake fallback alone must carry certification across into the next epoch.
-    env.node_runner(0).run_until_head_height(epoch_length - 5);
+    env.node_runner(0).run_until_head_height(epoch_length - 3);
     let initial_epoch = env.node(0).head().epoch_id;
-    let mut env = env.drop(DropCondition::DesignatedSpiceEndorsements);
+    env.add_drop_condition(DropCondition::DesignatedSpiceEndorsements);
 
     // The certified frontier must reach the second epoch (height past the boundary, with a different
     // epoch id), proving the fallback certified the boundary chunks under the new assignments.
@@ -267,8 +314,7 @@ fn slow_test_spice_all_stake_fallback_certifies_across_epoch_boundary() {
     assert_certified_via_fallback(&env.node(0), frontier.as_ref());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_when_validators_track_all_shards() {
     init_test_logger();
 
@@ -281,21 +327,14 @@ fn slow_test_spice_all_stake_fallback_certifies_when_validators_track_all_shards
         .epoch_config_store(epoch_config_store)
         .clients(accounts)
         .track_all_shards()
-        .build()
-        .drop(DropCondition::DesignatedSpiceEndorsements);
+        .build();
+    let drop = env.add_drop_condition(DropCondition::DesignatedSpiceEndorsements);
     assert_fallback_has_enough_stake(&env.node(0));
 
-    let target = env.node(0).last_certified_block_header().height() + 4;
-    env.node_runner(0).run_until(
-        |node| node.last_certified_block_header().height() >= target,
-        Duration::seconds(300),
-    );
-    let frontier = env.node(0).last_certified_block_header();
-    assert_certified_via_fallback(&env.node(0), frontier.as_ref());
+    certify_via_fallback_then_recover(&mut env, drop);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_all_stake_fallback_certifies_chunk_accessing_contract_code() {
     init_test_logger();
 
@@ -306,23 +345,24 @@ fn slow_test_spice_all_stake_fallback_certifies_chunk_accessing_contract_code() 
         .user_account(contract_user.clone(), Balance::from_near(100))
         .build();
 
-    // The no-op compiled contract cache forces validators to fetch contract code via a
-    // SpiceContractCodeRequest; otherwise the fallback code-request gate is never exercised.
+    // The no-op compiled contract cache forces validators to fetch contract code; otherwise the
+    // fallback validators' code fetch is never exercised.
     let mut env = TestLoopBuilder::new()
         .genesis(genesis)
         .epoch_config_store(epoch_config_store)
         .clients(accounts)
         .enable_rpc()
         .disable_compiled_contract_cache()
-        .build()
-        .drop(DropCondition::DesignatedSpiceEndorsements);
+        .build();
     assert_fallback_has_enough_stake(&env.rpc_node());
 
     // Wait for the deploy to be included before submitting the call, so the call runs against an
-    // already-settled contract (`record_contract_call` skips newly-deployed code).
+    // already-settled contract (`record_contract_call` skips newly-deployed code). The deploy
+    // needs no fallback, so designated endorsements are only dropped from here on.
     let deploy_tx = env.rpc_node().tx_deploy_test_contract(&contract_user);
     let deploy_hash = env.rpc_node().submit_tx(deploy_tx);
     env.rpc_runner().run_until_included(&[deploy_hash]);
+    env.add_drop_condition(DropCondition::DesignatedSpiceEndorsements);
 
     // The call's chunk witness omits the code, so a cold non-designated fallback validator must
     // fetch it via a contract-code request.
@@ -349,8 +389,7 @@ fn slow_test_spice_all_stake_fallback_certifies_chunk_accessing_contract_code() 
 
 /// The protocol upgrade with every designated endorsement dropped: the last
 /// pre-spice block can only certify via the all-stake fallback.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_activation_boundary_all_stake_fallback() {
     init_test_logger();
 
@@ -476,8 +515,7 @@ fn assert_every_fallback_only_chunk_certifies(
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_fallback_only_chunk_certifies_on_a_healthy_network() {
     init_test_logger();
 
@@ -495,15 +533,14 @@ fn slow_test_spice_fallback_only_chunk_certifies_on_a_healthy_network() {
     assert_every_fallback_only_chunk_certifies(&mut env, epoch_length);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_fallback_only_chunk_certifies_when_execution_lags() {
     init_test_logger();
 
     let epoch_length = 25;
     let (accounts, genesis, epoch_config_store) =
         FallbackSetup::new().epoch_length(epoch_length).build();
-    let mut env = TestLoopBuilder::new()
+    let env = TestLoopBuilder::new()
         .genesis(genesis)
         .epoch_config_store(epoch_config_store)
         .clients(accounts)
@@ -518,8 +555,7 @@ fn slow_test_spice_fallback_only_chunk_certifies_when_execution_lags() {
     assert_every_fallback_only_chunk_certifies(&mut env, epoch_length);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn slow_test_spice_fallback_only_chunk_certifies_when_validators_track_all_shards() {
     init_test_logger();
 
@@ -536,4 +572,122 @@ fn slow_test_spice_fallback_only_chunk_certifies_when_validators_track_all_shard
         .build();
 
     assert_every_fallback_only_chunk_certifies(&mut env, epoch_length);
+}
+
+/// A validator that applies no shard moves its final execution head with consensus finality.
+/// The fallback opens long after that head passed the chunk, and the validator still receives
+/// the witness and endorses through the fallback.
+#[spice_only_test]
+fn slow_test_spice_all_stake_fallback_endorsed_by_a_validator_applying_no_shard() {
+    init_test_logger();
+
+    let (accounts, genesis, epoch_config_store) = FallbackSetup::new().build();
+    let mut env = TestLoopBuilder::new()
+        .genesis(genesis)
+        .epoch_config_store(epoch_config_store)
+        .clients(accounts)
+        .build()
+        .drop(DropCondition::DesignatedSpiceEndorsements);
+    let (_faults, observed) = env.install_spice_partial_data_faults();
+    let epoch_id = env.node(0).head().epoch_id;
+    let epoch_manager = env.node(0).client().epoch_manager.clone();
+    let producers: HashSet<AccountId> = epoch_manager
+        .get_epoch_chunk_producers(&epoch_id)
+        .unwrap()
+        .into_iter()
+        .map(|producer| producer.take_account_id())
+        .collect();
+    let validator = env
+        .node_datas
+        .iter()
+        .map(|node| node.account_id.clone())
+        .find(|account_id| !producers.contains(account_id))
+        .expect("every validator produces chunks");
+    assert!(
+        !env.node_for_account(&validator)
+            .client()
+            .shard_tracker
+            .tracks_non_empty_subset_of_shards(),
+        "{validator} tracks shards, so it applies chunks itself"
+    );
+
+    run_until_certification_advances_by(&mut env, 4);
+
+    let observed = observed.lock();
+    let endorsed = observed.endorsements.get(&validator).cloned().unwrap_or_default();
+    let fallback_endorsed = endorsed.iter().any(|chunk_id| {
+        let header = env.node(0).client().chain.get_block_header(&chunk_id.block_hash).unwrap();
+        !epoch_manager
+            .get_chunk_validator_assignments(header.epoch_id(), chunk_id.shard_id, header.height())
+            .unwrap()
+            .contains(&validator)
+    });
+    assert!(fallback_endorsed, "{validator} endorsed no chunk through the fallback");
+}
+
+/// The fallback window opens with no new endorsement: every validator is designated, so no
+/// non-designated endorsement arrives, and the offline validator never endorses. The block
+/// producer must certify the chunk on the endorsements already on chain.
+#[spice_only_test]
+fn slow_test_spice_all_stake_fallback_certifies_when_window_opens_without_new_endorsements() {
+    init_test_logger();
+
+    // Setup: two validators that are both designated for every chunk. validator1 holds 3/4 of
+    // the stake, enough for doomslug alone, but on some chunks less than 2/3 of the designated
+    // mandate stake.
+    let accounts = create_validator_ids(2);
+    let validators = accounts
+        .iter()
+        .zip([Balance::from_near(1_000_000), Balance::from_near(3_000_000)])
+        .map(|(account_id, amount)| AccountInfo {
+            account_id: account_id.clone(),
+            public_key: create_test_signer(account_id.as_str()).public_key(),
+            amount,
+        })
+        .collect();
+    let epoch_length = 10;
+    let genesis = TestLoopBuilder::new_genesis_builder()
+        .epoch_length(epoch_length)
+        .shard_layout(ShardLayout::multi_shard_custom(vec![create_account_id("account1")], 1))
+        .validators_spec(ValidatorsSpec::raw(validators, 2, 2, 2))
+        .build();
+    let epoch_config_store = TestEpochConfigBuilder::from_genesis(&genesis)
+        .kickouts_standard_80_percent()
+        .build_store_for_genesis_protocol_version();
+    let mut env = TestLoopBuilder::new()
+        .genesis(genesis)
+        .epoch_config_store(epoch_config_store)
+        .clients(accounts)
+        .track_all_shards()
+        .build();
+
+    // Apply: validator0 goes offline on the last block before an epoch start.
+    env.node_runner(0).run_until(
+        |node| {
+            let head = node.head().last_block_hash;
+            node.client().epoch_manager.is_next_block_epoch_start(&head).unwrap()
+        },
+        Duration::seconds(20),
+    );
+    let killed_at = env.node(0).head().height;
+    env.kill_node(&env.node_datas[0].identifier);
+
+    // Check: certification moves past a window, and a chunk certified via the fallback on the way.
+    let target = killed_at + 2 * SPICE_FALLBACK_CERTIFICATION_DELAY;
+    env.node_runner(1).run_until(
+        |node| node.last_certified_block_header().height() >= target,
+        Duration::seconds(300),
+    );
+
+    // Check: some block carries the execution result of a chunk that is not fallback-only, with no
+    // endorsement for that chunk. Only endorsements already on chain certified it.
+    let node = env.node(1);
+    let chain_store = node.client().chain.chain_store();
+    let certified_on_chain_endorsements_alone = (killed_at + 1..=node.head().height)
+        .filter_map(|height| chain_store.get_block_hash_by_height(height).ok())
+        .any(|hash| chunks_certified_on_chain_endorsements_alone(&node, &node.block(hash)) > 0);
+    assert!(
+        certified_on_chain_endorsements_alone,
+        "no chunk certified on endorsements already on chain"
+    );
 }

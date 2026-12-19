@@ -8,8 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The state sync dumper does not start an epoch whose sync block final blocks certify but this
 /// node has not applied yet, and dumps the epoch once execution catches up.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_state_sync_dumper_waits_for_execution() {
     init_test_logger();
     const NUM_VALIDATORS: usize = 2;

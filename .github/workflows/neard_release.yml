@@ -50,8 +50,6 @@ jobs:
           role-to-assume: arn:aws:iam::590184106962:role/GitHubActionsRunner
           aws-region: us-west-1
 
-      - uses: ./.github/actions/install-clang
-
       - name: Install cosign
         # Release and rc binaries are signed with Sigstore keyless signing.
         if: ${{ github.event_name == 'release' }}

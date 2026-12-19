@@ -1,7 +1,7 @@
 use crate::utils::runtime_utils::{TEST_SHARD_UID, get_runtime_and_trie, get_test_trie_viewer};
 use borsh::BorshDeserialize;
 use near_chain_configs::default_view_access_keys_limit;
-use near_crypto::{KeyType, PublicKey};
+use near_crypto::{KeyType, PublicKey, PublicKeyOrHandle};
 use near_parameters::RuntimeConfigStore;
 use near_primitives::{
     account::{Account, AccountContract},
@@ -771,7 +771,7 @@ fn test_view_state_pagination_rejects_after_key_outside_prefix() {
 #[test]
 fn test_view_access_key_missing_key_on_existing_account() {
     let (viewer, state_update) = get_test_trie_viewer();
-    let missing_key = PublicKey::empty(KeyType::ED25519);
+    let missing_key = PublicKeyOrHandle::from(PublicKey::empty(KeyType::ED25519));
 
     let result = viewer.view_access_key(&state_update, &alice_account(), &missing_key);
 
@@ -785,7 +785,7 @@ fn test_view_access_key_missing_key_on_existing_account() {
 fn test_view_access_key_missing_account() {
     let (viewer, state_update) = get_test_trie_viewer();
     let missing_account: AccountId = "missing.near".parse().unwrap();
-    let missing_key = PublicKey::empty(KeyType::ED25519);
+    let missing_key = PublicKeyOrHandle::from(PublicKey::empty(KeyType::ED25519));
 
     let result = viewer.view_access_key(&state_update, &missing_account, &missing_key);
 
@@ -840,7 +840,7 @@ fn test_view_access_keys_empty_for_existing_account() {
 fn test_view_gas_key_nonces_missing_account() {
     let (viewer, state_update) = get_test_trie_viewer();
     let missing_account: AccountId = "missing.near".parse().unwrap();
-    let missing_key = PublicKey::empty(KeyType::ED25519);
+    let missing_key = PublicKeyOrHandle::from(PublicKey::empty(KeyType::ED25519));
 
     let result = viewer.view_gas_key_nonces(&state_update, &missing_account, &missing_key);
 
@@ -855,7 +855,7 @@ fn test_view_gas_key_nonces_missing_account() {
 #[test]
 fn test_view_gas_key_nonces_missing_key_on_existing_account() {
     let (viewer, state_update) = get_test_trie_viewer();
-    let missing_key = PublicKey::empty(KeyType::ED25519);
+    let missing_key = PublicKeyOrHandle::from(PublicKey::empty(KeyType::ED25519));
 
     let result = viewer.view_gas_key_nonces(&state_update, &alice_account(), &missing_key);
 

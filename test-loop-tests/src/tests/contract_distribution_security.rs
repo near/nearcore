@@ -61,8 +61,10 @@ const NUM_CONTRACT_CALLS: usize = 5;
 /// the test would pass even without the fix. Using the *immediately
 /// preceding* chunk's `main_transition` keeps the forged key within the
 /// finality window.
+#[ignore_spice(
+    "TODO(spice-test): spice pulls contract code with `SpiceDataRequest`, so no `ContractCodeRequest` is sent. A spice version would forge that request."
+)]
 #[test]
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn test_contract_code_request_rejects_tampered_main_transition() {
     init_test_logger();
 

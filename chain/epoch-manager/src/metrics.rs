@@ -44,7 +44,7 @@ pub(crate) static EARLY_KICKOUT_CHUNK_PRODUCER_REASSIGNED: LazyLock<IntCounterVe
     LazyLock::new(|| {
         try_create_int_counter_vec(
             "near_early_kickout_chunk_producer_reassigned_total",
-            "Number of times the early-kickout seeder reassigned a chunk-producer slot away \
+            "Number of times the early-kickout row writer reassigned a chunk-producer slot away \
              from a blacklisted producer, by shard",
             &["shard_id"],
         )
@@ -55,7 +55,7 @@ pub(crate) static EARLY_KICKOUT_SAFETY_VALVE_FIRED: LazyLock<IntCounterVec> = La
     try_create_int_counter_vec(
         "near_early_kickout_safety_valve_fired_total",
         "Number of blocks whose early-kickout blacklist would have excluded every distinct \
-         chunk producer on a shard, so the least-bad producer was kept eligible",
+         chunk producer on a shard, so the best-ratio producer was kept eligible",
         &["shard_id"],
     )
     .unwrap()
@@ -64,9 +64,9 @@ pub(crate) static EARLY_KICKOUT_SAFETY_VALVE_FIRED: LazyLock<IntCounterVec> = La
 pub(crate) static EARLY_KICKOUT_BLACKLIST_SIZE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     try_create_int_gauge_vec(
         "near_early_kickout_blacklist_size",
-        "Raw pre-safety-valve count of chunk producers meeting the early-kickout blacklist \
+        "Raw pre-keep-one count of chunk producers meeting the early-kickout blacklist \
          criteria on a shard (differs from the applied blacklist size by one when the \
-         keep-one safety valve fires)",
+         keep-one rule fires)",
         &["shard_id"],
     )
     .unwrap()

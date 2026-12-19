@@ -192,10 +192,10 @@ impl ChunkValidationActor {
 
     fn send_state_witness_ack(&self, witness: &ChunkStateWitness) -> Result<(), Error> {
         let key = witness.chunk_production_key();
-        // Resolve anchored like production/verify: under skipped slots the canonical
+        // Resolve anchored like production/verify: under skipped slots the plain
         // height sampler diverges from the anchored producer and would ack the wrong
         // validator. The anchor is derived from the parent, which may be absent locally
-        // (a witness can race it); fall back to canonical then, as the ack is a
+        // (a witness can race it); fall back to plain sampling then, as the ack is a
         // best-effort latency signal and must never abort witness processing.
         let chunk_producer = match self.epoch_manager.get_chunk_producer_info_from_prev_block(
             witness.chunk_header().prev_block_hash(),

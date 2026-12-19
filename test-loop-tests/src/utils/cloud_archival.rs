@@ -14,7 +14,6 @@ use near_client::archive::cloud_reader_trie_utils::build_shard_tries;
 use near_primitives::block::Block;
 use near_primitives::chunk_apply_stats::ChunkApplyStats;
 use near_primitives::epoch_info::EpochInfo;
-use near_primitives::epoch_manager::AGGREGATOR_KEY;
 use near_primitives::gas::Gas;
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{ProcessedReceiptMetadata, ReceiptSource};
@@ -26,6 +25,7 @@ use near_primitives::types::{
     AccountId, Balance, BlockHeight, BlockHeightDelta, EpochHeight, EpochId, ShardId,
 };
 use near_primitives::utils::{get_block_shard_id, get_outcome_id_block_hash, index_to_bytes};
+use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::archive::cloud_storage::{
@@ -186,7 +186,7 @@ pub(crate) fn run_receipts_of_every_kind(
     // Without a receipt of each kind in the window, a walk over it passes vacuously.
     // `verify_store` must be a node that tracks every shard: the account above may live in
     // a shard the writer does not.
-    let (mut local, mut delayed, mut instant, mut receipt_to_tx_gc) = (0, 0, 0, 0);
+    let (mut local, mut delayed, mut instant, mut incoming, mut receipt_to_tx_gc) = (0, 0, 0, 0, 0);
     for height in genesis_height + epoch_length / 2..=genesis_height + 2 * epoch_length {
         let Ok(block_hash) = verify_store.chain_store().get_block_hash_by_height(height) else {
             continue;
@@ -203,6 +203,7 @@ pub(crate) fn run_receipts_of_every_kind(
                     ReceiptSource::Local => &mut local,
                     ReceiptSource::Delayed => &mut delayed,
                     ReceiptSource::Instant => &mut instant,
+                    ReceiptSource::Incoming => &mut incoming,
                     ReceiptSource::ReceiptToTxGc => &mut receipt_to_tx_gc,
                 };
                 *counter += 1;
@@ -212,6 +213,9 @@ pub(crate) fn run_receipts_of_every_kind(
     assert!(local > 0, "no local receipt");
     assert!(delayed > 0, "no delayed receipt");
     assert!(instant > 0, "no receipt applied instantly");
+    // Incoming receipts are recorded only under spice.
+    let expected = ProtocolFeature::Spice.enabled(PROTOCOL_VERSION);
+    assert_eq!(incoming > 0, expected, "incoming receipts recorded: {incoming}");
     assert!(receipt_to_tx_gc > 0, "no receipt-to-tx marker");
 }
 
@@ -565,9 +569,6 @@ pub fn snapshots_sanity_check(
     let mut epoch_heights_with_snapshot = HashSet::<EpochHeight>::new();
     let mut epoch_heights_with_epoch_data = HashSet::<EpochHeight>::new();
     for (epoch_id, epoch_info) in store.iter(DBCol::EpochInfo) {
-        if epoch_id.as_ref() == AGGREGATOR_KEY {
-            continue;
-        }
         let epoch_id = EpochId::try_from_slice(epoch_id.as_ref()).unwrap();
         let epoch_info = EpochInfo::try_from_slice(epoch_info.as_ref()).unwrap();
         let epoch_height = epoch_info.epoch_height();
@@ -748,8 +749,8 @@ pub(crate) fn add_reader_node(env: &mut TestLoopEnv, reader_id: &AccountId) -> S
     env.node_for_account(reader_id).store()
 }
 
-/// Bootstraps a reader node from cloud storage and checks it reconstructed every
-/// shard's state through `target_block_height`.
+/// Brings up a reader node and bootstraps it from cloud storage over
+/// `[start_height, target_block_height]`, as `bootstrap_reader_range` does.
 pub fn bootstrap_historical_reader(
     env: &mut TestLoopEnv,
     reader_id: &AccountId,
@@ -758,7 +759,19 @@ pub fn bootstrap_historical_reader(
     skip_state: bool,
 ) {
     add_reader_node(env, reader_id);
+    bootstrap_reader_range(env, reader_id, start_height, target_block_height, skip_state);
+}
 
+/// Bootstraps the reader node's store from cloud storage over `[start_height,
+/// target_block_height]` and checks it reconstructed every shard's state through
+/// `target_block_height`.
+pub fn bootstrap_reader_range(
+    env: &TestLoopEnv,
+    reader_id: &AccountId,
+    start_height: BlockHeight,
+    target_block_height: BlockHeight,
+    skip_state: bool,
+) {
     let cloud_storage = get_cloud_storage(env, reader_id);
     {
         let client = env.node_for_account(reader_id).client();

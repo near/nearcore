@@ -70,7 +70,7 @@ pub fn validate_partial_encoded_state_witness(
 ) -> Result<ChunkRelevance, Error> {
     let ChunkProductionKey { shard_id, epoch_id, height_created } =
         partial_witness.chunk_production_key();
-    let _span = tracing::debug_span!(
+    let _span = tracing::trace_span!(
         target: "client",
         "validate_partial_encoded_state_witness",
         height = %height_created,

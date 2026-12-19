@@ -128,7 +128,7 @@ mod tests {
 /// `DBCol::ChunkProducers` rows are copied to the cold store by the prefix-scan special
 /// case: a reshard-boundary anchor (keyed by the anchor's OWN pre-split layout), a mid-epoch
 /// anchor, and an injected legacy row keyed by a shard id outside its block's own layout
-/// (how DBs written before the own-epoch seeder keyed boundary rows). The legacy row is the
+/// (how DBs written before the own-epoch row writer keyed boundary rows). The legacy row is the
 /// case the generic own-epoch `combine_keys` copy would miss, so it guards the special case
 /// against removal.
 mod cold_storage_tests {
@@ -152,9 +152,10 @@ mod cold_storage_tests {
     const EPOCH_LENGTH: u64 = 6;
     const GC_NUM_EPOCHS_TO_KEEP: u64 = 3;
 
+    #[ignore_spice(
+        "TODO(spice-test, spice-resharding): Resharding under spice is not supported yet: the child shards never get a ChunkExtra, so execution stalls at the boundary and the cold copy stops there (`TrieChanges for <parent shard> not present in hot store`)."
+    )]
     #[test]
-    // TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-    #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     fn test_chunk_producers_copied_to_cold_store() {
         init_test_logger();
 
@@ -274,7 +275,7 @@ mod cold_storage_tests {
             expected
         };
 
-        // Legacy-row guard: DBs written before the own-epoch seeder hold reshard-boundary rows
+        // Legacy-row guard: DBs written before the own-epoch row writer hold reshard-boundary rows
         // keyed by the NEXT epoch's layout — shard ids the generic layout-derived cold copy
         // never enumerates. The prefix-scan special case must copy them regardless. Inject such
         // a row (a retired pre-split shard id, outside its block's own post-split layout) under
@@ -347,6 +348,8 @@ mod cold_storage_tests {
 /// the chain, so reaching the target height at all is the liveness check.
 mod hot_gc_tests {
     use crate::setup::builder::TestLoopBuilder;
+    use crate::utils::certification::assert_certification_kept_up;
+    use crate::utils::execution::assert_execution_kept_up;
     use crate::utils::setups::derive_new_epoch_config_from_boundary;
     use near_async::time::Duration;
     use near_chain_configs::test_genesis::TestEpochConfigBuilder;
@@ -366,8 +369,6 @@ mod hot_gc_tests {
     const GC_NUM_EPOCHS_TO_KEEP: u64 = 3;
 
     #[test]
-    // TODO(spice-test): assess relevance for spice.
-    #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     fn test_chunk_producers_garbage_collected() {
         init_test_logger();
 
@@ -424,16 +425,19 @@ mod hot_gc_tests {
             epoch_manager.get_chunk_producer_info_from_prev_block(&child_hash, shard_id).is_ok(),
             "retained in-window anchor must still resolve"
         );
+        assert_execution_kept_up(&env);
+        assert_certification_kept_up(&env);
     }
 
     /// Hot GC deletes a reshard-boundary anchor's rows, keyed by the anchor's OWN
     /// (pre-reshard) epoch's shard_ids. GC prefix-scans the block hash
     /// (gc_chunk_producers_for_block), so it is layout-agnostic; the test also injects a
     /// legacy row keyed by a NEXT-layout shard id (how DBs written before the own-epoch
-    /// seeder keyed boundary rows) and asserts the prefix scan drops it too.
+    /// row writer keyed boundary rows) and asserts the prefix scan drops it too.
+    #[ignore_spice(
+        "TODO(spice-test, spice-resharding): Resharding under spice is not supported yet: the child shards never get a ChunkExtra, so execution stalls at the boundary and GC never reaches the boundary block."
+    )]
     #[test]
-    // TODO(spice-test): assess relevance for spice.
-    #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     fn test_chunk_producers_garbage_collected_at_reshard_boundary() {
         init_test_logger();
 
@@ -518,7 +522,7 @@ mod hot_gc_tests {
                 keys.push(key);
             }
 
-            // Legacy row: DBs written before the own-epoch seeder keyed boundary rows by the
+            // Legacy row: DBs written before the own-epoch row writer keyed boundary rows by the
             // NEXT (post-reshard) layout. GC prefix-scans the block hash, so it must drop such
             // a row even though no layout-derived key set enumerates its shard id.
             let base_ids: HashSet<ShardId> = base_shard_layout.shard_ids().collect();

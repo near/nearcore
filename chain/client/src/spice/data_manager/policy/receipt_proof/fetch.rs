@@ -1,12 +1,12 @@
 use crate::spice::chunk_executor_actor::receipt_proof_exists;
-use crate::spice::data_manager::{DataId, ReceiptProofId};
+use crate::spice::data_manager::{CodedId, ReceiptProofId};
 use near_chain::spice::chunk_application::shards_applied_itself;
 use near_chain::{Block, Error};
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_primitives::block_header::BlockHeader;
 use near_primitives::hash::CryptoHash;
-use near_primitives::types::{AccountId, ShardId, SpiceChunkId};
+use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use near_store::Store;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::HashMap;
@@ -50,22 +50,55 @@ pub(crate) fn needed_items(
     shard_tracker: &ShardTracker,
     me: Option<&AccountId>,
     block: &BlockHeader,
-) -> Result<Vec<DataId>, Error> {
+) -> Result<Vec<CodedId>, Error> {
     let NeededShards { sources, destinations } =
         needed_shards(epoch_manager, shard_tracker, me, block)?;
     // TODO(spice-resharding): Handle resharding
     let mut ids = Vec::with_capacity(sources.len() * destinations.len());
     for from_shard in sources {
         for to_shard in &destinations {
-            ids.push(DataId::receipt_proof(*block.hash(), from_shard, *to_shard));
+            ids.push(CodedId::ReceiptProof(ReceiptProofId::new(
+                *block.hash(),
+                from_shard,
+                *to_shard,
+            )));
         }
     }
     Ok(ids)
 }
 
+/// Whether the proofs `id` names are pushed to `me`; never to a node without an account.
+pub(crate) fn is_pushed_to(
+    epoch_manager: &dyn EpochManagerAdapter,
+    me: Option<&AccountId>,
+    id: &ReceiptProofId,
+) -> Result<bool, Error> {
+    let Some(me) = me else {
+        return Ok(false);
+    };
+    Ok(super::recipients(epoch_manager, &id.source.block_hash, id.to_shard)?.contains(me))
+}
+
+/// The lowest height whose receipt proofs pushed to this node may still be needed: the final
+/// execution head's, whose proofs the next block applies. The genesis height before the first head
+/// is recorded.
+pub(crate) fn lowest_needed_height(chain_store: &ChainStoreAdapter) -> Result<BlockHeight, Error> {
+    match chain_store.spice_final_execution_head() {
+        Ok(head) => Ok(head.height),
+        Err(Error::DBNotFoundErr(_)) => Ok(chain_store.get_genesis_height()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Whether the proof from `source` into `to_shard` is persisted.
 pub(crate) fn is_done(store: &Store, source: &SpiceChunkId, to_shard: ShardId) -> bool {
     receipt_proof_exists(store, &source.block_hash, to_shard, source.shard_id)
+}
+
+/// Whether this node may start tracking an untracked proof of a processed block: never. A pushed
+/// proof is tracked at its block's trigger, a pull-only one before it is pulled.
+pub(crate) fn may_still_be_tracked() -> bool {
+    false
 }
 
 /// The proofs into every shard from every chunk `block` certifies, whether or not they are pushed
@@ -74,7 +107,7 @@ pub(crate) fn made_pullable_by(
     chain_store: &ChainStoreAdapter,
     epoch_manager: &dyn EpochManagerAdapter,
     block: &Block,
-) -> Result<Vec<DataId>, Error> {
+) -> Result<Vec<CodedId>, Error> {
     let mut shards_by_source_block: HashMap<CryptoHash, Vec<ShardId>> = HashMap::new();
     let mut ids = Vec::new();
     for (source, _) in block.spice_core_statements().iter_execution_results() {
@@ -92,7 +125,7 @@ pub(crate) fn made_pullable_by(
             }
         };
         for to_shard in to_shards.iter() {
-            ids.push(DataId::ReceiptProof(ReceiptProofId {
+            ids.push(CodedId::ReceiptProof(ReceiptProofId {
                 source: source.clone(),
                 to_shard: *to_shard,
             }));

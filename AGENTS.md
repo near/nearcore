@@ -2,9 +2,7 @@
 
 ## Rust
 
-- NEVER use fully qualified paths (e.g., `std::collections::HashMap::new()`). Always add a `use` declaration and reference the type directly. This applies to all Rust code — production, tests, and examples.
-- Don't capitalize string literal messages in logs, errors, `Option::expect`, `panic!`, etc.
-- To borrow from an `Arc<T>` / `Arc<dyn Trait>`, use `arc.as_ref()`, not `&*arc`. Both compile to the same thing; `as_ref()` is cleaner.
+- Follow the style guidelines in `docs/practices/style.md`.
 
 ## Pull Requests
 
@@ -21,6 +19,14 @@ formatting preferences before creating PRs.
 
 - To run specific tests, use `cargo test --package {package} --features test_features -- {path::to::test} --exact --show-output`. Include `--features test_features` only if the package defines it. Use `--features nightly` if needed.
 - For SPICE tests use `--features protocol_feature_spice,nightly,test_features`. Without it, they are skipped as ignored.
+- Ignore a test under SPICE with `#[ignore_spice("<reason>")]` above `#[test]`. The reason starts with one of two labels:
+  - `TODO(spice-test)` while a fix or SPICE support is pending. Add the area's tag when another area owns the fix, and what is missing after a colon, for example `#[ignore_spice("TODO(spice-test, spice-resharding): <what is missing>")]`.
+  - `intentional: <reason>` when SPICE does not apply to the test. Keep these ignores. For a test that pins a protocol version before SPICE, use exactly `#[ignore_spice("intentional: pins pre-spice version")]`.
+- A SPICE-only test uses `#[spice_only_test]` in place of `#[test]`.
+- The attributes come from `near-test-macros`. A crate that uses them for the first time needs it as a dev-dependency and `#[cfg(test)] #[macro_use] extern crate near_test_macros;` in its `lib.rs`.
+- In `nightly/*.txt`, a commented-out `protocol_feature_spice` line needs a `TODO(spice-test)` or `ignore-spice-intentional: <reason>` comment above it. Every pytest, expensive or mocknet line there also needs a SPICE version, or one of those comments above it. `scripts/check_spice_ignores.py` checks both in CI.
+- Do not skip a test at runtime with `if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) { return; }` or its `!` form: it passes without running. Use `#[ignore_spice]` or `#[spice_only_test]` instead. A test helper that should do nothing in one of the two builds needs `// spice-return-ok: <reason>` right above the `if`. The check catches only this spelling, so do not skip with `cfg!` or a local protocol version either.
+- Before removing a `TODO(spice-test)` ignore, check that the test runs SPICE blocks and fails when the SPICE path it covers is skipped. A test can pass under SPICE without exercising it.
 
 ## Formatting
 

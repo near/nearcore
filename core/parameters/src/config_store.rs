@@ -34,6 +34,7 @@ static CONFIG_DIFFS: &[(ProtocolVersion, &str)] = &[
     (88, include_config!("88.yaml")),
     (89, include_config!("89.yaml")),
     (157, include_config!("157.yaml")),
+    (158, include_config!("158.yaml")),
 ];
 
 /// Stores runtime config for each protocol version where it was updated.
@@ -103,16 +104,6 @@ impl RuntimeConfigStore {
                 let mut wasm_config = vm::Config::clone(&config.wasm_config);
                 wasm_config.limit_config.per_receipt_storage_proof_size_limit = usize::MAX;
                 config.wasm_config = Arc::new(wasm_config);
-                config_store.store.insert(PROTOCOL_VERSION, Arc::new(config));
-                config_store
-            }
-            near_primitives_core::chains::CONGESTION_CONTROL_TEST => {
-                let mut config_store = Self::new();
-
-                // The nayduck tests are tuned to the original congestion control config.
-                let mut config = RuntimeConfig::clone(config_store.get_config(PROTOCOL_VERSION));
-                config.congestion_control_config = CongestionControlConfig::test_original();
-
                 config_store.store.insert(PROTOCOL_VERSION, Arc::new(config));
                 config_store
             }
@@ -473,5 +464,37 @@ mod tests {
             min_config_protocol_version,
             MIN_SUPPORTED_PROTOCOL_VERSION
         );
+    }
+
+    /// External calls take the size of their contract's code from the loading fee's charge, which
+    /// only `fix_contract_loading_cost` makes, and apply fails without it.
+    #[test]
+    fn test_external_calls_have_contract_loading_cost_fix() {
+        let store = RuntimeConfigStore::new();
+        for version in MIN_SUPPORTED_PROTOCOL_VERSION..=PROTOCOL_VERSION {
+            if ProtocolFeature::ExternalContractCalls.enabled(version) {
+                let config = store.get_config(version);
+                assert!(
+                    config.wasm_config.fix_contract_loading_cost,
+                    "external calls without fix_contract_loading_cost at protocol version {version}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_largest_contract_fits_compilation_budget() {
+        let store = RuntimeConfigStore::new();
+        for version in MIN_SUPPORTED_PROTOCOL_VERSION..=PROTOCOL_VERSION {
+            let config = store.get_config(version);
+            assert!(
+                config.max_cold_contract_bytes_per_chunk
+                    >= config.wasm_config.limit_config.max_contract_size,
+                "{} >= {} failed for version {}",
+                config.max_cold_contract_bytes_per_chunk,
+                config.wasm_config.limit_config.max_contract_size,
+                version
+            );
+        }
     }
 }

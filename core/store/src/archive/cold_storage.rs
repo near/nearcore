@@ -58,7 +58,7 @@ pub trait ColdMigrationStore {
 /// 3. add new clause in `get_keys_from_store` for new key types used for this column (if there are any)
 /// The `get_keys_from_store` path derives the `ShardId` component from the copied block's own
 /// epoch layout. If a column may hold rows keyed by a different layout (e.g. `ChunkProducers`
-/// in DBs written before the own-epoch seeder, where reshard-boundary rows use the next
+/// in DBs written before the own-epoch row writer, where reshard-boundary rows use the next
 /// epoch's layout), that derivation misses those rows. Copy such a column by prefix-scanning
 /// the block hash instead (see `maybe_copy_chunk_producers` and
 /// `copy_state_changes_from_store`).
@@ -80,6 +80,10 @@ pub fn update_cold_db(
     let height_key = height.to_le_bytes();
     let block_hash_vec = hot_store.get_or_err_for_cold(DBCol::BlockHeight, &height_key)?;
     let block_hash_key = block_hash_vec.as_slice();
+
+    // Check before reading any keys: under spice the final head can be ahead of execution, and the
+    // keys of the rows an apply writes, such as `ProcessedReceiptIds`, must not be read before it.
+    check_tracked_shards_applied(hot_store, tracked_shards, block_hash_key)?;
 
     let key_type_to_keys =
         get_keys_from_store(&hot_store, shard_layout, tracked_shards, &height_key, block_hash_key)?;
@@ -152,8 +156,8 @@ fn maybe_copy_chunk_producers(
     if col != DBCol::ChunkProducers {
         return None;
     }
-    // Keyed (anchor_hash, shard_id). The live seeder uses the anchor's own epoch layout
-    // (matching `shard_layout`), but DBs written before the own-epoch seeder hold
+    // Keyed (anchor_hash, shard_id). The live row writer uses the anchor's own epoch layout
+    // (matching `shard_layout`), but DBs written before the own-epoch row writer hold
     // reshard-boundary rows keyed by the NEXT epoch's layout. Prefix-scan by block hash so
     // rows are copied whatever layout wrote them; the layout-derived key path would miss
     // those legacy boundary rows.
@@ -214,6 +218,23 @@ fn update_state_shard_uid_mapping(cold_db: &ColdDB, shard_layout: &ShardLayout) 
         }
     }
     update.commit();
+}
+
+/// Returns a `NotFound` error unless every tracked shard has `TrieChanges` for the block, which an
+/// apply writes in the same update as its other rows.
+fn check_tracked_shards_applied(
+    hot_store: &Store,
+    tracked_shards: &[ShardUId],
+    block_hash_key: &[u8],
+) -> io::Result<()> {
+    for tracked_shard in tracked_shards {
+        let key = join_two_keys(block_hash_key, &tracked_shard.to_bytes());
+        if !hot_store.exists(DBCol::TrieChanges, &key) {
+            let error_message = format!("TrieChanges for {tracked_shard} not present in hot store");
+            return Err(io::Error::new(io::ErrorKind::NotFound, error_message));
+        }
+    }
+    Ok(())
 }
 
 // A specialized version of copy_from_store for the State column. Finds all the
@@ -281,13 +302,7 @@ fn copy_state_from_store(
             }
         }
     }
-    for tracked_shard in tracked_shards {
-        if !copied_shards.contains(tracked_shard) {
-            let error_message = format!("TrieChanges for {tracked_shard} not present in hot store");
-            return Err(io::Error::new(io::ErrorKind::NotFound, error_message));
-        }
-    }
-    // We know that `copied_shards` includes all `tracked_shards`.
+    // `check_tracked_shards_applied` made sure `copied_shards` includes all `tracked_shards`.
     // Emit a warning if `copied_shards` contains any unexpected extra shards.
     if copied_shards.len() > tracked_shards.len() {
         tracing::warn!(target: "cold_store", ?copied_shards, ?tracked_shards, "copied state for shards while tracking");
@@ -440,12 +455,11 @@ pub fn get_cold_head(cold_db: &ColdDB) -> io::Result<Option<Tip>> {
 pub fn copy_state_to_cold(cold_db: &ColdDB, hot_store: &Store) {
     // Matches the historical `default_cold_store_initial_migration_batch_size`
     // from the pre-`e302517b8` BatchTransaction flow.
-    #[cfg(not(test))]
     const BATCH_SIZE_BYTES: usize = 500_000_000;
-    // Small batch in tests so the batching logic is actually exercised.
-    #[cfg(test)]
-    const BATCH_SIZE_BYTES: usize = 1024;
+    copy_state_to_cold_in_batches(cold_db, hot_store, BATCH_SIZE_BYTES);
+}
 
+fn copy_state_to_cold_in_batches(cold_db: &ColdDB, hot_store: &Store, batch_size_bytes: usize) {
     let _span = tracing::debug_span!(target: "cold_store", "copy_state_to_cold");
     let mut transaction = DBTransaction::new();
     let mut batch_bytes = 0;
@@ -453,7 +467,7 @@ pub fn copy_state_to_cold(cold_db: &ColdDB, hot_store: &Store) {
         metrics::COLD_MIGRATION_READS.with_label_values(&[<&str>::from(DBCol::State)]).inc();
         batch_bytes += key.len() + value.len();
         rc_aware_set(&mut transaction, DBCol::State, key.to_vec(), value.to_vec());
-        if batch_bytes >= BATCH_SIZE_BYTES {
+        if batch_bytes >= batch_size_bytes {
             let mut swap_tx = DBTransaction::new();
             std::mem::swap(&mut swap_tx, &mut transaction);
             cold_db.write(swap_tx);
@@ -486,10 +500,6 @@ pub fn test_copy_all_data_to_cold(cold_db: &ColdDB, hot_store: &Store) {
             hot_store.iter(col).map(|x| x.0.to_vec()).collect(),
         );
     }
-}
-
-pub fn test_get_store_reads(column: DBCol) -> u64 {
-    crate::metrics::COLD_MIGRATION_READS.with_label_values(&[<&str>::from(column)]).get()
 }
 
 /// Returns HashMap from DBKeyType to possible keys of that type for provided height.
@@ -579,22 +589,23 @@ fn get_keys_from_store(
                 DBKeyType::ReceiptHash => {
                     let mut receipt_ids = vec![];
                     for chunk in &chunks {
-                        let processed_receipts_metadata: Vec<ProcessedReceiptMetadata> = store
-                            .get_ser(
-                                DBCol::ProcessedReceiptIds,
-                                &join_two_keys(&block_hash_key, &chunk.shard_id().to_le_bytes()),
-                            )
-                            .unwrap_or_default();
                         receipt_ids.extend(
                             chunk
                                 .prev_outgoing_receipts()
                                 .iter()
-                                .map(|r| r.get_hash().as_bytes().to_vec())
-                                .chain(
-                                    processed_receipts_metadata
-                                        .iter()
-                                        .map(|m| m.receipt_id().as_bytes().to_vec()),
-                                ),
+                                .map(|r| r.get_hash().as_bytes().to_vec()),
+                        );
+                    }
+                    // Read by shard id, not by stored chunk: spice applies a shard whose chunk
+                    // is invalid and has no stored body.
+                    for shard_id in shard_layout.shard_ids() {
+                        let key = join_two_keys(&block_hash_key, &shard_id.to_le_bytes());
+                        let processed_receipts_metadata: Vec<ProcessedReceiptMetadata> =
+                            store.get_ser(DBCol::ProcessedReceiptIds, &key).unwrap_or_default();
+                        receipt_ids.extend(
+                            processed_receipts_metadata
+                                .iter()
+                                .map(|m| m.receipt_id().as_bytes().to_vec()),
                         );
                     }
                     receipt_ids
@@ -723,7 +734,7 @@ impl ColdMigrationStore for Store {
 
 #[cfg(test)]
 mod test {
-    use super::{StoreKey, combine_keys, copy_state_to_cold};
+    use super::{StoreKey, combine_keys, copy_state_to_cold_in_batches};
     use crate::columns::DBKeyType;
     use crate::db::{ColdDB, Database};
     use crate::metadata::{DB_VERSION, DbKind};
@@ -734,8 +745,7 @@ mod test {
 
     #[test]
     fn test_copy_state_to_cold_batches() {
-        // BATCH_SIZE_BYTES is 1024 in tests (see copy_state_to_cold). We write 50
-        // entries of ~100 bytes each so the batching loop fires multiple times.
+        // 50 entries of ~100 bytes each fill several 1024-byte batches.
         let (_storage, hot, cold) = create_test_node_storage_with_cold(DB_VERSION, DbKind::Hot);
         let hot_store = Store::new(hot as Arc<dyn Database>);
         let cold_db = ColdDB::new(cold as Arc<dyn Database>);
@@ -750,7 +760,7 @@ mod test {
         }
         update.commit();
 
-        copy_state_to_cold(&cold_db, &hot_store);
+        copy_state_to_cold_in_batches(&cold_db, &hot_store, 1024);
 
         // Every key should be present in cold storage with matching value.
         let mut cold_keys: HashSet<Vec<u8>> = HashSet::new();

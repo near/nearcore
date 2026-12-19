@@ -181,8 +181,8 @@ pub trait TrieQueue {
         Ok(())
     }
 
-    /// Remove up to `n` values from the end of the queue and return how many
-    /// were actually remove.
+    /// Remove up to `n` values from the front of the queue and return how many
+    /// were actually removed.
     ///
     /// Unlike `pop`, this method does not return the actual items or even
     /// check if they existed in state.
@@ -204,7 +204,7 @@ pub trait TrieQueue {
             self.indices_mut().first_index = indices
                 .first_index
                 .checked_add(to_remove)
-                .expect("first_index + to_remove should be < next_available_index");
+                .expect("first_index + to_remove should be <= next_available_index");
             self.write_indices(state_update);
         }
         Ok(to_remove)
@@ -253,6 +253,19 @@ impl DelayedReceiptQueue {
     pub fn load(trie: &dyn TrieAccess) -> Result<Self, StorageError> {
         let indices = crate::get_delayed_receipt_indices(trie)?;
         Ok(Self { indices: indices.into() })
+    }
+
+    /// Restores the item removed by the most recent `pop_front` call.
+    pub fn undo_last_pop(
+        &mut self,
+        state_update: &mut TrieUpdate,
+        item: &StateStoredReceipt<'_>,
+    ) -> Result<(), IntegerOverflowError> {
+        let index = self.indices.first_index.checked_sub(1).ok_or(IntegerOverflowError)?;
+        set(state_update, self.trie_key(index), item);
+        self.indices.first_index = index;
+        self.write_indices(state_update);
+        Ok(())
     }
 }
 

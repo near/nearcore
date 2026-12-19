@@ -1,5 +1,4 @@
 mod benchmarks;
-mod block_corruption;
 mod block_sync;
 mod chunks_management;
 mod cold_storage;
@@ -16,5 +15,3 @@ mod runtimes;
 mod sandbox;
 mod state_dump;
 mod state_snapshot;
-mod sync_state_nodes;
-mod undo_block;

@@ -6,7 +6,6 @@ use near_async::messaging::{CanSend, IntoMultiSender};
 use near_async::time::Clock;
 use near_async::time::{Duration, Instant};
 use near_chain::chain::ChunkStateWitnessMessage;
-use near_chain::near_chain_primitives::error::QueryError;
 use near_chain::spice::core_writer_actor::ProcessedBlock;
 use near_chain::stateless_validation::processing_tracker::{
     ProcessingDoneTracker, ProcessingDoneWaiter,
@@ -34,13 +33,11 @@ use near_network::types::{PartialEncodedChunkRequestMsg, PartialEncodedChunkResp
 use near_parameters::RuntimeConfig;
 use near_primitives::action::delegate::{DelegateAction, NonDelegateAction, SignedDelegateAction};
 use near_primitives::block::Block;
-use near_primitives::epoch_info::RngSeed;
 use near_primitives::errors::InvalidTxError;
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::{ChunkHash, PartialEncodedChunk};
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::state_witness::ChunkStateWitness;
-use near_primitives::test_utils::create_test_signer;
 use near_primitives::transaction::{Action, ExecutionOutcomeWithIdAndProof, SignedTransaction};
 use near_primitives::types::{
     AccountId, Balance, BlockHeight, EpochId, Gas, NumSeats, ShardId, StateRoot,
@@ -48,12 +45,10 @@ use near_primitives::types::{
 use near_primitives::utils::MaybeValidated;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
-    AccountView, FinalExecutionOutcomeView, QueryRequest, QueryResponse, QueryResponseKind,
-    StateItem,
+    AccountView, FinalExecutionOutcomeView, QueryRequest, QueryResponseKind, StateItem,
 };
 use near_store::ShardUId;
 use near_store::db::metadata::DbKind;
-use near_vm_runner::logic::ProtocolVersion;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use time::ext::InstantExt as _;
@@ -77,13 +72,13 @@ pub struct TestEnv {
     pub rpc_handlers: Vec<RpcHandlerActor>,
     pub spice_chunk_executors: Vec<TestonlySyncChunkExecutorActor>,
     pub(crate) account_indices: AccountIndices,
-    // random seed to be inject in each client according to AccountId
-    // if not set, a default constant TEST_SEED will be injected
-    pub(crate) seeds: HashMap<AccountId, RngSeed>,
     pub(crate) enable_split_store: bool,
     pub(crate) save_tx_outcomes: bool,
     pub(crate) save_receipt_to_tx: bool,
     pub(crate) protocol_version_check: ProtocolVersionCheckConfig,
+    // Must stay the last field: the home directories are removed after the
+    // clients and stores that use them are dropped.
+    pub(crate) _home_dir_guards: Vec<tempfile::TempDir>,
 }
 
 pub struct StateWitnessPropagationOutput {
@@ -113,7 +108,16 @@ impl TestEnv {
         self.clients[id]
             .process_block_test(MaybeValidated::from(block.clone()), provenance)
             .unwrap();
-        // runs gc
+        self.process_shards_manager_responses(id);
+        self.propagate_chunk_state_witnesses_and_endorsements(false);
+        let protocol_version = self.clients[id]
+            .epoch_manager
+            .get_epoch_protocol_version(block.header().epoch_id())
+            .unwrap();
+        if ProtocolFeature::Spice.enabled(protocol_version) {
+            self.spice_execute_block(id, *block.hash());
+        }
+        // Runs gc after spice execution, as GC does not pass the blocks a node has not executed.
         let runtime_adapter = self.clients[id].chain.runtime_adapter.clone();
         let epoch_manager = self.clients[id].chain.epoch_manager.clone();
         let shard_tracker = self.clients[id].chain.shard_tracker.clone();
@@ -149,15 +153,6 @@ impl TestEnv {
                     .clear_archive_data(gc_config.gc_blocks_limit, runtime_adapter)
                     .unwrap();
             }
-        }
-        self.process_shards_manager_responses(id);
-        self.propagate_chunk_state_witnesses_and_endorsements(false);
-        let protocol_version = self.clients[id]
-            .epoch_manager
-            .get_epoch_protocol_version(block.header().epoch_id())
-            .unwrap();
-        if ProtocolFeature::Spice.enabled(protocol_version) {
-            self.spice_execute_block(id, *block.hash());
         }
     }
 
@@ -460,6 +455,7 @@ impl TestEnv {
     }
 
     pub fn propagate_chunk_state_witnesses_and_endorsements(&mut self, allow_errors: bool) {
+        // spice-return-ok: spice distributes witnesses and endorsements through other actors.
         if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
             // State witnesses with spice follow completely different code paths compared to before
             // spice.
@@ -520,38 +516,6 @@ impl TestEnv {
         self.rpc_handlers[id].process_tx(tx, false, false)
     }
 
-    /// This function used to be able to upgrade to a specific protocol version
-    /// but due to <https://github.com/near/nearcore/issues/8590> that
-    /// functionality does not work currently.  Hence it is renamed to upgrade
-    /// to the latest version.
-    pub fn upgrade_protocol_to_latest_version(&mut self) {
-        assert_eq!(self.clients.len(), 1, "at the moment, this support only a single client");
-
-        let tip = self.clients[0].chain.head().unwrap();
-        let epoch_id = self.clients[0]
-            .epoch_manager
-            .get_epoch_id_from_prev_block(&tip.last_block_hash)
-            .unwrap();
-        let block_producer =
-            self.clients[0].epoch_manager.get_block_producer(&epoch_id, tip.height).unwrap();
-
-        let mut block = self.clients[0].produce_block(tip.height + 1).unwrap().unwrap();
-        Arc::make_mut(&mut block).mut_header().resign(&create_test_signer(block_producer.as_str()));
-
-        let _ = self.clients[0]
-            .process_block_test_no_produce_chunk(block.into(), Provenance::NONE)
-            .unwrap();
-
-        for i in 0..self.clients[0].chain.epoch_length * 2 {
-            self.produce_block(0, tip.height + i + 2);
-        }
-    }
-
-    pub fn get_head_protocol_version(&self) -> ProtocolVersion {
-        let tip = self.clients[0].chain.head().unwrap();
-        self.clients[0].epoch_manager.get_epoch_protocol_version(&tip.epoch_id).unwrap()
-    }
-
     pub fn get_final_transaction_result(
         &self,
         tx_hash: &CryptoHash,
@@ -609,22 +573,6 @@ impl TestEnv {
         panic!("No client tracks shard {}", shard_id);
     }
 
-    /// Passes the given query to the runtime adapter using the current head and returns a result.
-    pub fn query_view(&mut self, request: QueryRequest) -> Result<QueryResponse, QueryError> {
-        let head = self.clients[0].chain.head().unwrap();
-        let head_block = self.clients[0].chain.get_block(&head.last_block_hash).unwrap();
-        self.clients[0].runtime_adapter.query(
-            ShardUId::single_shard(),
-            &head_block.chunks()[0].prev_state_root(),
-            head.height,
-            0,
-            &head.prev_block_hash,
-            &head.last_block_hash,
-            head_block.header().epoch_id(),
-            &request,
-        )
-    }
-
     pub fn query_state(&mut self, account_id: AccountId) -> Vec<StateItem> {
         let client = &self.clients[0];
         let head = client.chain.head().unwrap();
@@ -669,11 +617,6 @@ impl TestEnv {
     /// Restarts client at given index. Note that the new client reuses runtime
     /// adapter of old client.
     pub fn restart(&mut self, idx: usize) {
-        let account_id = self.get_client_id(idx);
-        let rng_seed = match self.seeds.get(&account_id) {
-            Some(seed) => *seed,
-            None => TEST_SEED,
-        };
         let num_validator_seats = self.validators.len() as NumSeats;
         let (client, chunk_validation_inner) = setup_client_with_runtime(
             self.clock.clone(),
@@ -686,7 +629,7 @@ impl TestEnv {
             self.clients[idx].epoch_manager.clone(),
             self.clients[idx].shard_tracker.clone(),
             self.clients[idx].runtime_adapter.clone(),
-            rng_seed,
+            TEST_SEED,
             self.enable_split_store,
             self.save_tx_outcomes,
             self.save_receipt_to_tx,
@@ -883,6 +826,7 @@ impl TestEnv {
     }
 
     pub fn spice_execute_block(&mut self, id: usize, block_hash: CryptoHash) {
+        // spice-return-ok: without spice, block processing already executed the block.
         if !ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
             return;
         }

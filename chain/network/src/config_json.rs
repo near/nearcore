@@ -114,6 +114,11 @@ pub struct Config {
     /// Maximum number of inbound Tier3 connections.
     #[serde(default = "default_max_inbound_tier3_connections")]
     pub max_inbound_tier3_connections: u32,
+    /// Number of the inbound Tier3 connections from peers requesting state which are reserved for
+    /// validators. Other peers can take only the rest. If unset, a quarter of
+    /// `max_inbound_tier3_connections` is reserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_tier3_connections_reserved_for_validators: Option<u32>,
     #[serde(default = "default_so_recv_buffer_size")]
     pub so_recv_buffer_size: Option<u32>,
     #[serde(default = "default_so_send_buffer_size")]
@@ -308,10 +313,6 @@ impl Default for Tier1Config {
     }
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct ExperimentalConfig {
     // If true - don't allow any inbound connections.
@@ -333,9 +334,6 @@ pub struct ExperimentalConfig {
     /// state sync connections. Format: "IP:port" (e.g. "203.0.113.5:24567").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier3_public_addr: Option<SocketAddr>,
-
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub direct_state_requests_disabled: bool,
 
     /// See `NetworkConfig`.
     /// Fields set here will override the NetworkConfig fields.
@@ -385,6 +383,7 @@ impl Default for Config {
             ideal_connections_lo: default_ideal_connections_lo(),
             ideal_connections_hi: default_ideal_connections_hi(),
             max_inbound_tier3_connections: default_max_inbound_tier3_connections(),
+            inbound_tier3_connections_reserved_for_validators: None,
             so_recv_buffer_size: default_so_recv_buffer_size(),
             so_send_buffer_size: default_so_send_buffer_size(),
             peer_recent_time_window: default_peer_recent_time_window(),

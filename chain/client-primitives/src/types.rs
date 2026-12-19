@@ -1,3 +1,4 @@
+use near_crypto::PublicKeyOrHandle;
 use near_primitives::block::Block;
 use near_primitives::errors::ActionsValidationError;
 use near_primitives::hash::CryptoHash;
@@ -200,7 +201,7 @@ impl SyncStatus {
 
     pub fn update(&mut self, new_value: Self) {
         let _span =
-            tracing::debug_span!(target: "sync", "update_sync_status", old_value = ?self, ?new_value)
+            tracing::trace_span!(target: "sync", "update_sync_status", old_value = ?self, ?new_value)
                 .entered();
         *self = new_value;
     }
@@ -431,7 +432,7 @@ pub enum QueryError {
         "Access key for public key {public_key} does not exist while viewing at block #{block_height}"
     )]
     UnknownAccessKey {
-        public_key: near_crypto::PublicKey,
+        public_key: PublicKeyOrHandle,
         block_height: near_primitives::types::BlockHeight,
         block_hash: near_primitives::hash::CryptoHash,
     },
@@ -439,7 +440,7 @@ pub enum QueryError {
         "Gas key for public key {public_key} does not exist while viewing at block #{block_height}"
     )]
     UnknownGasKey {
-        public_key: near_crypto::PublicKey,
+        public_key: PublicKeyOrHandle,
         block_height: near_primitives::types::BlockHeight,
         block_hash: near_primitives::hash::CryptoHash,
     },

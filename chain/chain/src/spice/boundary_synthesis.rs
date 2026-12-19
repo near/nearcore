@@ -618,8 +618,7 @@ mod tests {
 
     /// The synthesized result must be the chunk extra the pre-spice apply wrote plus
     /// the receipts root a producer of the next block's chunk would compute.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_execution_result_from_pre_spice_apply_with_included_and_missing_chunk() {
         let mut chain = setup_pre_spice_chain(1);
         let epoch_manager = chain.epoch_manager.clone();
@@ -655,7 +654,7 @@ mod tests {
             &shard_uid,
             extra_missing_chunk.clone().into(),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let expected_root =
             merklize(&Chain::build_receipts_hashes(&receipts, &shard_layout).unwrap()).0;
@@ -690,8 +689,7 @@ mod tests {
     /// The consistency check accepts a certified pre-spice result equal to the local synthesis,
     /// reports one that differs as a mismatch, skips a shard this node does not track, and
     /// fails on a tracked shard it has no artifacts for.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_spice_execution_result_consistency_check() {
         let mut chain = setup_pre_spice_chain(1);
         let epoch_manager = chain.epoch_manager.clone();
@@ -713,7 +711,7 @@ mod tests {
             &shard_uid,
             ChunkExtra::new_with_only_state_root(&CryptoHash::hash_bytes(b"a")).into(),
         );
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let chain_store = chain.chain_store.store().chain_store();
         let tracking_all = ShardTracker::new(
@@ -786,8 +784,7 @@ mod tests {
 
     /// A block this node holds only the header of, as in the gap state sync leaves, has
     /// nothing to check against, whatever the tracking config.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_pre_spice_execution_result_check_header_only_block() {
         let mut chain = setup_pre_spice_chain(1);
         let epoch_manager = chain.epoch_manager.clone();
@@ -814,7 +811,7 @@ mod tests {
         let mut store_update = chain.chain_store.store_update();
         store_update.save_block_header(header.clone()).unwrap();
         store_update.merge(epoch_manager_update.store_update.into());
-        store_update.commit().unwrap();
+        store_update.commit();
 
         let chain_store = chain.chain_store.store().chain_store();
         let tracking_all = ShardTracker::new(
@@ -842,8 +839,7 @@ mod tests {
 
     /// Every field of the reconstructed result must come from the corresponding
     /// prev_* header field, and a missing chunk must yield `None` rather than the older chunk's stale fields.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_execution_result_from_pre_spice_child() {
         let signer = Arc::new(create_test_signer("test1"));
         let chain = setup_pre_spice_chain(1);
@@ -926,8 +922,7 @@ mod tests {
     /// The block walks a boundary witness covers: the old-chunk blocks after the last
     /// new chunk's block, oldest first, and the incoming receipt sources back to the
     /// previous chunk's block, newest first.
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn test_last_new_chunk_block_and_incoming_receipt_blocks() {
         let mut chain = setup_pre_spice_chain(1);
         let epoch_manager = chain.epoch_manager.clone();

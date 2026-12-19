@@ -470,6 +470,7 @@ impl TryFrom<&ParameterTable> for RuntimeConfig {
                     .map_err(InvalidConfigError::InvalidYaml)?,
                 fix_contract_loading_cost: params.get(Parameter::FixContractLoadingCost)?,
                 fix_contract_loading_error: params.get(Parameter::FixContractLoadingError)?,
+                wasmtime_48_0_11: params.get(Parameter::Wasmtime48_0_11)?,
                 universal_accounts: params.get(Parameter::UniversalAccounts)?,
                 canonical_universal_state_init: params
                     .get(Parameter::CanonicalUniversalStateInit)?,
@@ -511,6 +512,8 @@ impl TryFrom<&ParameterTable> for RuntimeConfig {
             },
             min_gas_purchase_price: params.get(Parameter::MinGasPurchasePrice)?,
             account_creation_charge: params.get(Parameter::AccountCreationCharge)?,
+            max_cold_contract_bytes_per_chunk: params
+                .get(Parameter::MaxColdContractBytesPerChunk)?,
         })
     }
 }

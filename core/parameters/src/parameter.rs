@@ -29,6 +29,8 @@ pub enum Parameter {
     /// How much creating an account should cost in NEAR. Taken into account when burning gas for
     /// account creation.
     AccountCreationCharge,
+    /// Limits access to uncached contracts in executed receipts per chunk.
+    MaxColdContractBytesPerChunk,
 
     /// Stateless validation config
     /// Size limit for storage proof generated while executing receipts in a chunk.
@@ -259,10 +261,14 @@ pub enum Parameter {
     MaxParamsPerContract,
     MaxOperandStackBytesPerFunction,
     MaxGlobalsPerContract,
+    MaxElementSegmentEntriesPerContract,
+    MaxElementSegmentsPerContract,
 
     // Contract runtime features
     FixContractLoadingCost,
     FixContractLoadingError,
+    #[strum(serialize = "wasmtime_48_0_11")]
+    Wasmtime48_0_11,
     VmKind,
     // TODO(universal-accounts): delete this once MIN_SUPPORTED_PROTOCOL_VERSION is
     // past protocol version 88, where the feature is enabled.
@@ -428,6 +434,8 @@ impl Parameter {
             Parameter::MaxParamsPerContract,
             Parameter::MaxOperandStackBytesPerFunction,
             Parameter::MaxGlobalsPerContract,
+            Parameter::MaxElementSegmentEntriesPerContract,
+            Parameter::MaxElementSegmentsPerContract,
         ]
         .iter()
     }

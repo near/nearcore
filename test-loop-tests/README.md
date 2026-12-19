@@ -13,6 +13,29 @@ This framework is an attempt to achieve the best of all our previous frameworks,
 - `src/examples/` — **start here** — minimal self-contained examples demonstrating the API
 - `src/tests/` — full integration tests
 
+## Features
+
+The crate builds only with `--features test_features` (see `src/lib.rs`). Use
+test hooks such as adversarial messages and `test_only_*` methods directly. Do
+not gate code in this crate with `#[cfg(feature = "test_features")]`.
+
+A test that does not run under SPICE has `#[ignore_spice("<reason>")]` above `#[test]`.
+The reason starts with a label:
+
+- `TODO(spice-test)` if it should run once SPICE supports it. Add `: <what is missing>`
+  when known, for example `#[ignore_spice("TODO(spice-test): <what is missing>")]`.
+- `intentional: <reason>` if SPICE does not apply to it. A test that pins a protocol version
+  before SPICE uses `#[ignore_spice("intentional: pins pre-spice version")]`.
+
+The macro rejects any other reason. `cargo test` prints the reason, and
+`git grep '"intentional: '` lists the intended ones.
+
+Do not return early from a test on the SPICE feature instead: it would pass without running.
+A SPICE-only test uses `#[spice_only_test]` in place of `#[test]`. A test helper that should
+do nothing in one of the two builds needs `// spice-return-ok: <reason>` right above its
+`if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION)`. `scripts/check_spice_ignores.py`
+checks these rules in CI.
+
 Here's a step-by-step guide on how to create a test.
 
 ## 1. Build the environment
@@ -147,6 +170,7 @@ The `src/examples/` directory contains minimal self-contained tests demonstratin
 | `archival.rs` | Archival node with cold storage |
 | `gas_limit.rs` | Gas limit behavior verification |
 | `delayed_receipts.rs` | Creating and observing delayed receipts |
+| `network_rules.rs` | Dropping, observing, delaying and holding back the requests a node sends or receives |
 | `missing_chunk.rs` | Triggering missing chunks using adversarial messages |
 | `validator_rotation.rs` | Validator rotation across epochs |
 | `resharding.rs` | Dynamic resharding (manual genesis setup) |
@@ -167,6 +191,49 @@ env.restart_node(&new_identifier, killed_state);
 let new_node_state = env.node_state_builder().account_id(&new_account_id).build();
 env.add_node(identifier, new_node_state);
 ```
+
+### Network rules
+
+A rule drops or observes the requests that match a `NetworkRequestsMatcher` until its
+`RuleHandle` is removed. Rules are added through `env.node_network(idx)` or
+`env.node_network_for_account(&account_id)`. They are keyed by account, so they survive a node
+restart. See `src/setup/network_rules.rs`.
+
+| Method | Applies to |
+| --- | --- |
+| `drop_messages` / `observe_messages` | what the node sends, once per request |
+| `drop_incoming` / `observe_incoming` | what reaches the node, once per sender |
+| `drop_messages_to(&to, ..)` | what the node sends `to` alone |
+| `disconnect(&peers)` | everything between the node and `peers`, both ways, answers included |
+
+```rust
+let rule = env.node_network(2).drop_messages(NetworkRequestsMatcher::new(|request| {
+    matches!(request, NetworkRequests::ChunkEndorsement(..))
+}));
+env.node_runner(0).run_for_number_of_blocks(5);
+assert!(rule.matched() > 0);
+rule.remove();
+
+// Delay node 1's approvals by a second: observe, then drop, then re-send the copy.
+let sender = env.node_network(1).sender();
+env.node_network(1).observe_messages(approvals(), move |request| {
+    sender.send_after(request.clone(), Duration::seconds(1))
+});
+env.node_network(1).drop_messages(approvals());
+```
+
+- Rules run in the order they were added: an observer added before a drop sees what it drops.
+- A rule never delays or holds a request. A test drops it and sends a copy later with
+  `node_network(i).sender()`, which sends as the node past its outgoing rules, through the
+  delivery rules of the recipients. The re-sent request gets no answer, so a state sync request
+  can't be delayed this way.
+- Neither incoming rules nor `drop_messages_to` affect the other recipients of a broadcast.
+- Dropping a block broadcast does not keep the block from the network: peers can still
+  fetch it by hash. To keep peers from fetching it, a test also drops the `BlockRequest`s for it.
+- `env.add_drop_condition` returns one handle for a drop condition on every account,
+  including nodes added later.
+- `register_override_handler` is still available for tests that deliver messages
+  themselves.
 
 ## Utilities
 

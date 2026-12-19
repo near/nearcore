@@ -13,7 +13,7 @@ use crate::utils::account::create_validator_ids;
 use near_chain_configs::test_genesis::ValidatorsSpec;
 use near_chain_configs::test_utils::{TESTING_INIT_BALANCE, TESTING_INIT_STAKE};
 use near_o11y::testonly::init_test_logger;
-use near_primitives::action::{Action, StakeAction};
+use near_primitives::action::Action;
 use near_primitives::num_rational::Rational32;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, AccountInfo, Balance, BlockHeight};
@@ -54,14 +54,12 @@ fn test_staking_stake_in_last_block_of_epoch() {
     test_staking_late_stake_impl(0, 1);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_staking_stake_in_last_block_of_epoch_delayed_execution() {
     test_staking_late_stake_impl(EXECUTION_DELAY, 1);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_staking_stake_in_second_to_last_block_of_epoch_delayed_execution() {
     test_staking_late_stake_impl(EXECUTION_DELAY, 2);
 }
@@ -204,7 +202,7 @@ fn setup_env(execution_delay: u64) -> (TestLoopEnv, Vec<AccountId>) {
             amount: TESTING_INIT_STAKE,
         })
         .collect();
-    let mut env = TestLoopBuilder::new()
+    let env = TestLoopBuilder::new()
         .epoch_length(EPOCH_LENGTH)
         .validators_spec(ValidatorsSpec::raw(validators, 3, 3, 0))
         .add_non_validator_client(&accounts[2])
@@ -232,7 +230,7 @@ fn send_stakes(
     let mut tx_hashes = Vec::new();
     for (account, stake) in accounts.iter().zip(stakes) {
         let public_key = create_test_signer(account.as_str()).public_key();
-        let action = Action::Stake(Box::new(StakeAction { stake: *stake, public_key }));
+        let action = Action::stake(*stake, public_key);
         let tx = rpc.tx_from_actions(account, account, vec![action]);
         tx_hashes.push(rpc.submit_tx(tx));
     }

@@ -3,7 +3,7 @@ use super::TrieCachingStorage;
 use crate::ShardTries;
 use crate::adapter::trie_store::TrieStoreAdapter;
 use crate::flat::{FlatStorageManager, FlatStorageStatus};
-use crate::{DBCol, metrics};
+use crate::{DBCol, Store, metrics};
 use near_primitives::block::Block;
 use near_primitives::errors::StorageError;
 use near_primitives::hash::CryptoHash;
@@ -12,6 +12,7 @@ use near_primitives::state::PartialState;
 use near_primitives::state_part::StatePartId;
 use near_primitives::types::ShardIndex;
 use near_primitives::types::StateRoot;
+use parking_lot::Mutex;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -140,12 +141,43 @@ impl StateSnapshot {
     }
 }
 
+/// Holds the state snapshot of a test node, whose stores are in memory. All clones share one
+/// snapshot, which is empty until the node takes one. The test framework keeps a clone and gives
+/// it to the node when it restarts, and the node reopens its snapshot from it.
+#[derive(Clone, Default)]
+pub struct InMemoryStateSnapshotHandle(Arc<Mutex<Option<Store>>>);
+
+impl InMemoryStateSnapshotHandle {
+    #[cfg(feature = "rocksdb")]
+    fn get(&self) -> Option<Store> {
+        self.0.lock().clone()
+    }
+
+    fn set(&self, store: Option<Store>) {
+        *self.0.lock() = store;
+    }
+}
+
+impl std::fmt::Debug for InMemoryStateSnapshotHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryStateSnapshotHandle")
+            .field("is_set", &self.0.lock().is_some())
+            .finish()
+    }
+}
+
 /// Information needed to make a state snapshot.
 #[derive(Debug)]
 pub enum StateSnapshotConfig {
     Disabled,
     Enabled {
         state_snapshots_dir: PathBuf,
+        /// Only epoch heights that are multiples of this value produce a snapshot.
+        snapshot_every_n_epochs: u64,
+    },
+    /// For test nodes: keeps the snapshot in `handle`, not on disk.
+    InMemory {
+        handle: InMemoryStateSnapshotHandle,
         /// Only epoch heights that are multiples of this value produce a snapshot.
         snapshot_every_n_epochs: u64,
     },
@@ -171,16 +203,23 @@ impl StateSnapshotConfig {
         }
     }
 
+    pub fn in_memory(handle: InMemoryStateSnapshotHandle, snapshot_every_n_epochs: u64) -> Self {
+        Self::InMemory { handle, snapshot_every_n_epochs }
+    }
+
+    /// The directory of the snapshots on disk. `None` if they are disabled or kept in memory.
     pub fn state_snapshots_dir(&self) -> Option<&Path> {
         match self {
-            StateSnapshotConfig::Disabled => None,
+            StateSnapshotConfig::Disabled | StateSnapshotConfig::InMemory { .. } => None,
             StateSnapshotConfig::Enabled { state_snapshots_dir, .. } => Some(state_snapshots_dir),
         }
     }
 
     /// Configured snapshot cadence in epochs. Defaults to `1`.
     pub fn snapshot_cadence(&self) -> u64 {
-        if let StateSnapshotConfig::Enabled { snapshot_every_n_epochs, .. } = self {
+        if let StateSnapshotConfig::Enabled { snapshot_every_n_epochs, .. }
+        | StateSnapshotConfig::InMemory { snapshot_every_n_epochs, .. } = self
+        {
             return *snapshot_every_n_epochs;
         }
         1
@@ -243,10 +282,10 @@ impl ShardTries {
         let _timer = metrics::DELETE_STATE_SNAPSHOT_ELAPSED.start_timer();
 
         // Checking if state snapshots are enabled is already done on actor level, hence the warning
-        let Some(state_snapshots_dir) = self.state_snapshots_dir() else {
+        if let StateSnapshotConfig::Disabled = self.state_snapshot_config() {
             tracing::warn!(target: "state_snapshot", "state snapshots are disabled");
             return;
-        };
+        }
 
         // get snapshot_hash after acquiring write lock
         let mut state_snapshot_lock = self.state_snapshot().write();
@@ -255,14 +294,20 @@ impl ShardTries {
             *state_snapshot_lock = None;
         }
 
-        // This will delete all existing snapshots from file system. Will retry 3 times
-        for _ in 0..3 {
-            match self.delete_all_state_snapshots(state_snapshots_dir) {
-                Ok(_) => break,
-                Err(err) => {
-                    tracing::error!(target: "state_snapshot", ?err, "failed to delete the old state snapshot from file system or from rocksdb")
+        match self.state_snapshot_config() {
+            StateSnapshotConfig::Disabled => unreachable!("checked above"),
+            StateSnapshotConfig::Enabled { state_snapshots_dir, .. } => {
+                // This will delete all existing snapshots from file system. Will retry 3 times
+                for _ in 0..3 {
+                    match self.delete_all_state_snapshots(state_snapshots_dir) {
+                        Ok(_) => break,
+                        Err(err) => {
+                            tracing::error!(target: "state_snapshot", ?err, "failed to delete the old state snapshot from file system or from rocksdb")
+                        }
+                    }
                 }
             }
+            StateSnapshotConfig::InMemory { handle, .. } => handle.set(None),
         }
 
         let mut store_update = self.store_update();

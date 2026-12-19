@@ -2070,6 +2070,7 @@ fn test_dry_run_ecc_matches_apply() {
             EccDryRun::Refused(error) => {
                 assert_eq!(outcome.status, ExecutionStatus::Failure(error), "{name}");
             }
+            EccDryRun::Deferred => panic!("unexpected deferral: {name}"),
         }
     }
 }
@@ -2111,6 +2112,7 @@ fn test_dry_run_ecc_recording_budget_matches_apply() {
                 assert_eq!(error, recorded_storage_exceeded(&apply_state.config), "{name}");
                 assert_eq!(status, &ExecutionStatus::Failure(error), "{name}");
             }
+            EccDryRun::Deferred => panic!("unexpected deferral: {name}"),
         }
     }
 }
@@ -2339,6 +2341,7 @@ fn test_dry_run_ecc_on_the_parent_nodes_matches_apply_of_the_next_chunk() {
                 assert_eq!(error, recorded_storage_exceeded(&apply_state.config), "{name}");
                 assert_eq!(outcome.status, ExecutionStatus::Failure(error), "{name}");
             }
+            EccDryRun::Deferred => panic!("unexpected deferral: {name}"),
         }
     }
 }
@@ -9693,8 +9696,7 @@ mod self_signed_state_init {
     use near_crypto::PublicKeyHandle;
     use near_primitives::account::Account;
     use near_primitives::action::{
-        AddKeyAction, GlobalContractIdentifier, StakeAction, UniversalStateInitAction,
-        UseGlobalContractAction,
+        AddKeyAction, GlobalContractIdentifier, UniversalStateInitAction, UseGlobalContractAction,
     };
     use near_primitives::types::Nonce;
     use near_primitives::universal_state_init::{UniversalStateInit, UniversalStateInitV1};
@@ -10353,10 +10355,7 @@ mod self_signed_state_init {
                 contract_identifier: GlobalContractIdentifier::CodeHash(CryptoHash::default()),
             })),
             // set_locked on an uninitialized account
-            Action::Stake(Box::new(StakeAction {
-                stake: Balance::from_yoctonear(1),
-                public_key: signer.public_key(),
-            })),
+            Action::stake(Balance::from_yoctonear(1), signer.public_key()),
             // Succeeds silently without the guard, installing a key the account
             // id does not commit to and double-counting its storage.
             Action::AddKey(Box::new(AddKeyAction {
@@ -12085,6 +12084,7 @@ mod ecc_state_init {
                     assert_eq!(outcome.outcome.status, ExecutionStatus::Failure(error), "{name}");
                     assert_eq!(after, before, "{name}");
                 }
+                EccDryRun::Deferred => panic!("unexpected deferral: {name}"),
             }
         }
     }

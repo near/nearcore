@@ -15,7 +15,8 @@ use near_network::types::{NetworkRequests, NetworkResponses};
 use near_primitives::hash::hash;
 use near_primitives::merkle::compute_root_from_path_and_item;
 use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataIdentifier, SpicePartialData,
+    SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent, SpiceDataIdentifier,
+    SpicePartialData,
 };
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, SpiceChunkId};
@@ -38,22 +39,21 @@ pub struct SpicePartialDataFaultState {
 /// takes effect on the next message.
 ///
 /// Keying by sender covers every way partial data leaves a node: the push, the all-stake fallback
-/// push, and the response to a data request. Contract accesses travel as their own message and
-/// are dropped separately by `drop_contract_accesses_from`; contract code is never faulted.
-// TODO(spice-data-distribution): fault contract code responses too, so a test can drop them or
-// answer with bytes that do not hash to the requested code.
+/// push, and the response to a data request, contract code included. Contract accesses travel as
+/// their own message and are dropped separately by `drop_contract_accesses_from`.
 #[derive(Default)]
 pub struct SpicePartialDataFaults {
     /// Partial data these accounts send never arrives.
     pub drop_from: HashSet<AccountId>,
     /// Partial data these accounts send arrives this much later than usual (test-loop time).
     pub delay_from: HashMap<AccountId, Duration>,
-    /// One byte of one part is flipped and the message re-signed, so the fault is attributable to
-    /// the sender rather than to a broken signature.
+    /// One byte of one part, or of the contract code, is flipped and the message re-signed, so the
+    /// fault is attributable to the sender rather than to a broken signature.
     pub corrupt_from: HashSet<AccountId>,
-    /// These accounts send their parts a second time under a conflicting commitment.
+    /// These accounts send their parts a second time under a conflicting commitment. Contract code
+    /// has no commitment and is left alone.
     pub equivocate_from: HashSet<AccountId>,
-    /// Limits every fault above to one kind of data. `None` faults both kinds.
+    /// Limits every fault above to one kind of data. `None` faults every kind.
     pub only_kind: Option<SpiceDataKind>,
     /// Contract accesses these accounts send never arrive. Partial data is unaffected.
     pub drop_contract_accesses_from: HashSet<AccountId>,
@@ -64,13 +64,17 @@ pub struct SpicePartialDataFaults {
 pub enum SpiceDataKind {
     Witness,
     ReceiptProof,
+    ContractCode,
 }
 
 impl SpiceDataKind {
     fn of(id: &SpiceDataIdentifier) -> Self {
         match id {
-            SpiceDataIdentifier::Witness { .. } => Self::Witness,
-            SpiceDataIdentifier::ReceiptProof { .. } => Self::ReceiptProof,
+            SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::Witness { .. }) => Self::Witness,
+            SpiceDataIdentifier::Coded(SpiceCodedDataIdentifier::ReceiptProof { .. }) => {
+                Self::ReceiptProof
+            }
+            SpiceDataIdentifier::ContractCode(_) => Self::ContractCode,
         }
     }
 }
@@ -189,7 +193,7 @@ fn install_spice_partial_data_fault_handler(
             return HandlerResult::Unhandled(request);
         };
         let sender = partial_data.sender().clone();
-        let kind = SpiceDataKind::of(partial_data.id());
+        let kind = SpiceDataKind::of(&partial_data.id());
         let (drop_it, delay, corrupt, equivocate) = {
             let faults = state.faults.lock();
             if faults.only_kind.is_some_and(|only| only != kind) {
@@ -199,7 +203,8 @@ fn install_spice_partial_data_fault_handler(
                 faults.drop_from.contains(&sender),
                 faults.delay_from.get(&sender).copied(),
                 faults.corrupt_from.contains(&sender),
-                faults.equivocate_from.contains(&sender),
+                // Contract code has no commitment to send a conflicting one under.
+                faults.equivocate_from.contains(&sender) && kind != SpiceDataKind::ContractCode,
             )
         };
         if drop_it {
@@ -228,12 +233,12 @@ fn install_spice_partial_data_fault_handler(
 
         // The peer manager would deliver a rewritten request, but it cannot delay one or turn one
         // request into two, which is what the delay and equivocate faults need. So these messages
-        // go out from here, which skips the routing — including its severed-link check, redone
+        // go out from here, which skips the routing — including its delivery rules, redone
         // below.
         // TODO(spice-data-distribution): count what each recipient is handed, so a test can assert
         // on delivery directly instead of inferring it from whether the recipient endorsed.
         let delay = NETWORK_DELAY + delay.unwrap_or(Duration::ZERO);
-        let reachable = network.reachable_from(&me, recipients);
+        let reachable = network.reachable_from(&network.outgoing(&me, &request), recipients);
         let recipient_actors: Vec<_> = {
             let wiring = state.wiring.lock();
             reachable
@@ -259,16 +264,22 @@ fn install_spice_partial_data_fault_handler(
 // TODO(spice-data-distribution): a pull response carries several parts, and how much of one the
 // receiver keeps depends on where the bad part sits. Corrupting a chosen ordinal is only worth
 // testing once the receiver verifies every part before inserting any.
+/// Contract code gets a flipped byte, so it no longer hashes to its code hash.
 fn with_corrupted_part(data: &SpicePartialData) -> SpicePartialData {
     let signer = create_test_signer(data.sender().as_str());
-    let mut verified = data
-        .clone()
-        .into_verified(&[signer.public_key()])
-        .expect("test-loop nodes sign with create_test_signer keys");
-    let part = verified.parts.first_mut().expect("pushed data carries a part");
-    let byte = part.part.first_mut().expect("part is not empty");
-    *byte ^= 1;
-    SpicePartialData::new(verified.id, verified.commitment, verified.parts, &signer)
+    let mut content = data.content().clone();
+    match &mut content {
+        SpiceDataContent::Coded { parts, .. } => {
+            let part = parts.first_mut().expect("pushed data carries a part");
+            let byte = part.part.first_mut().expect("part is not empty");
+            *byte ^= 1;
+        }
+        SpiceDataContent::ContractCode { bytes, .. } => {
+            let byte = bytes.first_mut().expect("contract code is not empty");
+            *byte ^= 1;
+        }
+    }
+    SpicePartialData::new(content, &signer)
 }
 
 /// Builds a second `SpicePartialData` carrying the sender's first part with a flipped byte, under a
@@ -276,17 +287,19 @@ fn with_corrupted_part(data: &SpicePartialData) -> SpicePartialData {
 /// the recipient tracks a second commitment for the item, holding parts under both.
 fn with_conflicting_commitment(data: &SpicePartialData) -> SpicePartialData {
     let signer = create_test_signer(data.sender().as_str());
-    let verified = data
-        .clone()
-        .into_verified(&[signer.public_key()])
-        .expect("test-loop nodes sign with create_test_signer keys");
-    let mut part = verified.parts.into_iter().next().expect("partial data carries a part");
+    let SpiceDataContent::Coded { id, commitment, parts } = data.content() else {
+        panic!("only coded data has a second commitment");
+    };
+    let mut part = parts.first().expect("partial data carries a part").clone();
     let byte = part.part.first_mut().expect("part is not empty");
     *byte ^= 1;
     let commitment = SpiceDataCommitment {
         root: compute_root_from_path_and_item(&part.merkle_proof, &part.part),
-        hash: hash(verified.commitment.hash.as_bytes()),
-        encoded_length: verified.commitment.encoded_length,
+        hash: hash(commitment.hash.as_bytes()),
+        encoded_length: commitment.encoded_length,
     };
-    SpicePartialData::new(verified.id, commitment, vec![part], &signer)
+    SpicePartialData::new(
+        SpiceDataContent::Coded { id: id.clone(), commitment, parts: vec![part] },
+        &signer,
+    )
 }

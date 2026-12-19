@@ -1,10 +1,9 @@
-use super::MAX_SHARDS_PER_SNAPSHOT_HOST_INFO;
 use crate::network_protocol::Arc;
 use near_crypto::SecretKey;
 use near_crypto::Signature;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
-use near_primitives::state_part::StatePartIndex;
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::types::EpochHeight;
 use near_primitives::types::ShardId;
 use near_schema_checker_lib::ProtocolSchema;
@@ -25,13 +24,15 @@ use std::net::SocketAddr;
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum SnapshotHostInfo {
     /// Published by an older host, or relayed by an older node, which drops the fields of V2
-    /// that it doesn't know.
+    /// that it doesn't know. Nodes drop such infos when they receive them.
+    // TODO(network-overhaul): Remove in the next release, when peers no longer relay them.
     V1(SnapshotHostInfoV1) = 0,
     V2(SnapshotHostInfoV2) = 1,
 }
@@ -44,6 +45,7 @@ pub enum SnapshotHostInfo {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct SnapshotHostInfoV1 {
@@ -69,6 +71,7 @@ pub struct SnapshotHostInfoV1 {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct SnapshotHostInfoV2 {
@@ -84,9 +87,9 @@ pub struct SnapshotHostInfoV2 {
     pub addr: SocketAddr,
     /// Signature on ("SnapshotHostInfoV2", sync_hash, epoch_height, shards, addr).
     pub signature: Signature,
-    /// Signature on (sync_hash, epoch_height, shards), the only one older nodes verify.
-    // TODO(network-overhaul): Stop sending it in the release after next. Nodes on this release
-    // drop infos without it, so the next release must still send it.
+    /// Signature on (sync_hash, epoch_height, shards). Hosts send it because nodes on the
+    /// previous release drop infos without it. Nodes verify it when it is present.
+    // TODO(network-overhaul): Stop sending it in the next release.
     pub legacy_signature: Option<Signature>,
 }
 
@@ -142,7 +145,6 @@ impl SnapshotHostInfo {
         addr: SocketAddr,
         secret_key: &SecretKey,
     ) -> Self {
-        #[cfg(not(test))]
         assert_eq!(&secret_key.public_key(), peer_id.public_key());
         let hash = SnapshotHostInfoV2::build_hash(&sync_hash, &epoch_height, &shards, &addr);
         let legacy_hash = SnapshotHostInfoV1::build_hash(&sync_hash, &epoch_height, &shards);
@@ -155,6 +157,16 @@ impl SnapshotHostInfo {
             signature: secret_key.sign(hash.as_ref()),
             legacy_signature: Some(secret_key.sign(legacy_hash.as_ref())),
         })
+    }
+
+    /// Replaces the peer id but keeps the signature, which then no longer verifies.
+    #[cfg(test)]
+    pub(crate) fn with_peer_id_unchecked(mut self, peer_id: PeerId) -> Self {
+        match &mut self {
+            Self::V1(info) => info.peer_id = peer_id,
+            Self::V2(info) => info.peer_id = peer_id,
+        }
+        self
     }
 
     pub fn peer_id(&self) -> &PeerId {
@@ -204,19 +216,21 @@ impl SnapshotHostInfo {
     /// Of two infos from the same host, only the one with the greater key is kept.
     /// A host publishes one info per snapshot, so the epoch height orders them. A V1 copy,
     /// such as one relayed by an older node, never replaces a V2 copy of the same epoch.
-    pub(crate) fn freshness(&self) -> (EpochHeight, u8) {
+    /// Of two V2 copies of the same epoch, the one with the legacy signature is kept, since
+    /// nodes on the previous release drop a copy without it.
+    pub(crate) fn freshness(&self) -> (EpochHeight, u8, bool) {
         let version = match self {
             Self::V1(_) => 1,
             Self::V2(_) => 2,
         };
-        (self.epoch_height(), version)
+        (self.epoch_height(), version, self.legacy_signature().is_some())
     }
 
     pub(crate) fn verify(&self) -> Result<(), SnapshotHostInfoVerificationError> {
         // Number of shards must be limited, otherwise it'd be possible to create malicious
         // messages with millions of shard ids.
         let num_shards = self.shards().len();
-        if num_shards > MAX_SHARDS_PER_SNAPSHOT_HOST_INFO {
+        if num_shards > MAX_SUPPORTED_SHARDS {
             return Err(SnapshotHostInfoVerificationError::TooManyShards(num_shards));
         }
 
@@ -244,6 +258,7 @@ impl SnapshotHostInfo {
     Hash,
     borsh::BorshSerialize,
     borsh::BorshDeserialize,
+    borsh::BorshDeserializeBounded,
     ProtocolSchema,
 )]
 pub struct SyncSnapshotHosts {
@@ -256,51 +271,7 @@ pub enum SnapshotHostInfoVerificationError {
     InvalidSignature,
     #[error(
         "SnapshotHostInfo contains more shards than allowed: \
-         {0} > {MAX_SHARDS_PER_SNAPSHOT_HOST_INFO} (MAX_SHARDS_PER_SNAPSHOT_HOST_INFO)"
+         {0} > {MAX_SUPPORTED_SHARDS} (MAX_SUPPORTED_SHARDS)"
     )]
     TooManyShards(usize),
-}
-
-/// Message used to request a state header.
-///
-#[derive(
-    Clone,
-    Debug,
-    Eq,
-    PartialEq,
-    Hash,
-    borsh::BorshSerialize,
-    borsh::BorshDeserialize,
-    ProtocolSchema,
-)]
-pub struct StateHeaderRequest {
-    /// Requested shard id
-    pub shard_id: ShardId,
-    /// Sync block hash
-    pub sync_hash: CryptoHash,
-    /// Public address of the node making the request
-    pub addr: std::net::SocketAddr,
-}
-
-/// Message used to request a state part.
-///
-#[derive(
-    Clone,
-    Debug,
-    Eq,
-    PartialEq,
-    Hash,
-    borsh::BorshSerialize,
-    borsh::BorshDeserialize,
-    ProtocolSchema,
-)]
-pub struct StatePartRequest {
-    /// Requested shard id
-    pub shard_id: ShardId,
-    /// Sync block hash
-    pub sync_hash: CryptoHash,
-    /// Requested part idx
-    pub part_idx: StatePartIndex,
-    /// Public address of the node making the request
-    pub addr: std::net::SocketAddr,
 }

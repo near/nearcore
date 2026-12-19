@@ -436,13 +436,13 @@
         "type": "string"
       },
       "AccountWithPublicKey": {
-        "description": "Account ID with its public key.",
+        "description": "Account ID with one of its keys, named by public key or by handle.",
         "properties": {
           "account_id": {
             "$ref": "#/components/schemas/AccountId"
           },
           "public_key": {
-            "$ref": "#/components/schemas/PublicKey"
+            "$ref": "#/components/schemas/PublicKeyOrHandle"
           }
         },
         "required": [
@@ -3676,16 +3676,6 @@
             "minimum": 0,
             "type": "integer"
           },
-          "num_expected_endorsements_per_shard": {
-            "default": [],
-            "description": "Number of chunks this validator was expected to validate and endorse in each shard.\nEach entry in the array corresponds to the shard in the `shards_endorsed` array.",
-            "items": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
-          },
           "num_produced_blocks": {
             "format": "uint64",
             "minimum": 0,
@@ -3712,28 +3702,11 @@
             "minimum": 0,
             "type": "integer"
           },
-          "num_produced_endorsements_per_shard": {
-            "default": [],
-            "items": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
-          },
           "public_key": {
             "$ref": "#/components/schemas/PublicKey"
           },
           "shards": {
             "description": "Shards this validator is assigned to as chunk producer in the current epoch.",
-            "items": {
-              "$ref": "#/components/schemas/ShardId"
-            },
-            "type": "array"
-          },
-          "shards_endorsed": {
-            "default": [],
-            "description": "Shards this validator is assigned to as chunk validator in the current epoch.",
             "items": {
               "$ref": "#/components/schemas/ShardId"
             },
@@ -7643,6 +7616,24 @@
             "minimum": 0,
             "type": "integer"
           },
+          "max_element_segment_entries_per_contract": {
+            "description": "If present, stores the maximum sum of entries across all element\nsegments in a contract. Repeated and overlapping entries are counted\nindividually.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_element_segments_per_contract": {
+            "description": "If present, stores max number of element segments in a contract,\nincluding empty segments.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "max_elements_per_contract_table": {
             "description": "If present, stores max number of elements in a single contract's table",
             "format": "uint",
@@ -7995,6 +7986,10 @@
           }
         ],
         "title": "MissingTrieValueContext"
+      },
+      "MlDsa65PublicKeyHandle": {
+        "title": "MlDsa65PublicKeyHandle",
+        "type": "string"
       },
       "MutableConfigValue": {
         "title": "MutableConfigValue",
@@ -8520,6 +8515,16 @@
             "const": "TooManyGlobals",
             "description": "Contract declares too many entries in the wasm global section.",
             "type": "string"
+          },
+          {
+            "const": "TooManyElementSegmentEntries",
+            "description": "Contract declares too many entries across all wasm element segments.",
+            "type": "string"
+          },
+          {
+            "const": "TooManyElementSegments",
+            "description": "Contract declares too many wasm element segments.",
+            "type": "string"
           }
         ],
         "title": "PrepareError"
@@ -8539,6 +8544,11 @@
       },
       "PublicKeyHandle": {
         "title": "PublicKeyHandle",
+        "type": "string"
+      },
+      "PublicKeyOrHandle": {
+        "description": "A public key, or its handle as listed by `view_access_key_list`, e.g. `ml-dsa-65-hash:...`.",
+        "title": "PublicKeyOrHandle",
         "type": "string"
       },
       "RawStateInit": {
@@ -9688,7 +9698,7 @@
             "type": "array"
           },
           "state_requests_per_throttle_period": {
-            "description": "Maximum number of state requests served per throttle period",
+            "description": "Maximum number of state requests admitted per throttle period, per state request server\nthread. All the threads share one window, which admits this value times\n`state_request_server_threads` requests.",
             "format": "uint",
             "minimum": 0,
             "type": "integer"
@@ -11080,6 +11090,14 @@
       "RpcValidatorResponse": {
         "description": "Information about this epoch validators and next epoch validators",
         "properties": {
+          "chunk_endorsements_per_shard": {
+            "default": [],
+            "description": "Chunk endorsements of each shard so far in the current epoch, summed over the shard's\nchunk validators, in shard id order. Empty for a finished epoch.",
+            "items": {
+              "$ref": "#/components/schemas/ShardChunkEndorsementsView"
+            },
+            "type": "array"
+          },
           "current_fishermen": {
             "description": "Fishermen for the current epoch",
             "items": {
@@ -11334,7 +11352,7 @@
                 "$ref": "#/components/schemas/BlockId"
               },
               "public_key": {
-                "$ref": "#/components/schemas/PublicKey"
+                "$ref": "#/components/schemas/PublicKeyOrHandle"
               }
             },
             "required": [
@@ -11354,7 +11372,7 @@
                 "$ref": "#/components/schemas/Finality"
               },
               "public_key": {
-                "$ref": "#/components/schemas/PublicKey"
+                "$ref": "#/components/schemas/PublicKeyOrHandle"
               }
             },
             "required": [
@@ -11371,7 +11389,7 @@
                 "$ref": "#/components/schemas/AccountId"
               },
               "public_key": {
-                "$ref": "#/components/schemas/PublicKey"
+                "$ref": "#/components/schemas/PublicKeyOrHandle"
               },
               "sync_checkpoint": {
                 "$ref": "#/components/schemas/SyncCheckpoint"
@@ -11898,6 +11916,13 @@
             },
             "description": "Limits on external contract calls, per call and per chunk."
           },
+          "max_cold_contract_bytes_per_chunk": {
+            "default": 0,
+            "description": "Maximum cold contract code bytes admitted for compilation per chunk.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "min_gas_purchase_price": {
             "allOf": [
               {
@@ -12008,6 +12033,33 @@
           }
         },
         "title": "RuntimeFeesConfigView",
+        "type": "object"
+      },
+      "ShardChunkEndorsementsView": {
+        "description": "Chunk endorsements of one shard, summed over its chunk validators.",
+        "properties": {
+          "num_expected_endorsements": {
+            "description": "Number of chunk endorsements expected for this shard: one per chunk validator per block,\nincluding blocks that miss the shard's chunk.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "num_produced_endorsements": {
+            "description": "Number of chunk endorsements the blocks recorded for this shard.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "shard_id": {
+            "$ref": "#/components/schemas/ShardId"
+          }
+        },
+        "required": [
+          "shard_id",
+          "num_produced_endorsements",
+          "num_expected_endorsements"
+        ],
+        "title": "ShardChunkEndorsementsView",
         "type": "object"
       },
       "ShardId": {
@@ -13294,6 +13346,13 @@
             "format": "int32",
             "type": "integer"
           },
+          "stale_sync_hash_threshold": {
+            "default": 100,
+            "description": "A syncing node restarts from epoch sync when a verified height is more than\n`epoch_length + stale_sync_hash_threshold` blocks above its sync hash.\nDuring state sync the node can verify blocks only up to the end of the\nepoch after its sync hash's epoch, so networks with short epochs must set\na lower value. Mainnet and testnet do not need to change it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "sync": {
             "$ref": "#/components/schemas/SyncConfig"
           }
@@ -14239,6 +14298,24 @@
             ],
             "title": "V1",
             "type": "object"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ValidatorStakeViewV2"
+              }
+            ],
+            "properties": {
+              "validator_stake_struct_version": {
+                "const": "V2",
+                "type": "string"
+              }
+            },
+            "required": [
+              "validator_stake_struct_version"
+            ],
+            "title": "V2",
+            "type": "object"
           }
         ],
         "title": "ValidatorStakeView"
@@ -14261,6 +14338,35 @@
           "stake"
         ],
         "title": "ValidatorStakeViewV1",
+        "type": "object"
+      },
+      "ValidatorStakeViewV2": {
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/AccountId"
+          },
+          "pq_key_hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MlDsa65PublicKeyHandle"
+              }
+            ],
+            "description": "Hash of the validator's ML-DSA-65 public key."
+          },
+          "public_key": {
+            "$ref": "#/components/schemas/PublicKey"
+          },
+          "stake": {
+            "$ref": "#/components/schemas/NearToken"
+          }
+        },
+        "required": [
+          "account_id",
+          "public_key",
+          "stake",
+          "pq_key_hash"
+        ],
+        "title": "ValidatorStakeViewV2",
         "type": "object"
       },
       "ValidatorStakeViews": {
@@ -15701,7 +15807,7 @@
           "name": "public_key",
           "required": false,
           "schema": {
-            "$ref": "#/components/schemas/PublicKey"
+            "$ref": "#/components/schemas/PublicKeyOrHandle"
           }
         },
         {

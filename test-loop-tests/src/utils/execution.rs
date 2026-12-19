@@ -27,6 +27,7 @@ pub(crate) fn assert_execution_kept_up(env: &TestLoopEnv) {
 /// its execution has moved past and whose first block has not yet been garbage collected, and
 /// that there was at least one such shard to check.
 pub(crate) fn assert_caught_up_shards_applied(env: &TestLoopEnv) {
+    // spice-return-ok: only spice syncs a shard at the epoch's first block.
     if !ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
         return;
     }
@@ -85,6 +86,7 @@ pub(crate) fn assert_caught_up_shards_applied(env: &TestLoopEnv) {
 /// Asserts that every chunk a live node applied, up to its last certified block, has the result
 /// certified for it, and that every live node that tracks a shard and is done syncing applied one.
 fn assert_execution_matches_certification(env: &TestLoopEnv) {
+    // spice-return-ok: only spice certifies execution results.
     if !ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
         return;
     }

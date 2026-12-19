@@ -152,7 +152,11 @@ peer requests a proof, the node returns the pre-computed proof directly without
 any on-the-fly derivation. The proof targets epoch T-2 (not T-1) because
 `transaction_validity_period` requires approximately two epochs worth of block
 headers for transaction validation. Proofs older than 3 epochs are rejected
-by the receiving node (this bound matches `MIN_GC_NUM_EPOCHS_TO_KEEP`).
+by the receiving node (this bound matches `MIN_GC_NUM_EPOCHS_TO_KEEP`). The
+receiving node also rejects a proof as too recent when the peer's advertised
+height is below the proof's epoch start plus
+`max(epoch_length, transaction_validity_period)`. A peer at exactly that height,
+such as a peer at the first block of an epoch, passes.
 
 Archival nodes skip epoch sync entirely, since they need the full history.
 
@@ -204,19 +208,21 @@ sends its requests over it, and the host sends the acknowledgements and the
 state headers and parts back over the same connection. Concurrent requests to a
 host share one connection. A host accepts up to
 `network.max_inbound_tier3_connections` (64 by default) connections from
-requesters at a time.
+requesters at a time. A quarter of them is reserved for requesters that prove
+in their handshake that they own the account key of a validator, and other
+requesters can take only the rest
+(`network.inbound_tier3_connections_reserved_for_validators` changes the
+number).
 
-Requests to hosts whose advertisement carries no address, such as hosts on
-older releases, are routed over Tier 2 along with the requester's own public
-address. A node routes its requests to all hosts this way if
-`network.experimental.direct_state_requests_disabled` is set. The hosts return
-acknowledgements over Tier 2, then connect back to the requester over Tier 3 to
-send the state headers and parts. State response payloads are accepted only on
-Tier 3 connections.
+A host admits up to `state_requests_per_throttle_period` (30 by default) times
+`state_request_server_threads` (4 by default) state requests per
+`state_request_throttle_period` (30 seconds by default). All the threads share
+one window. The host acknowledges the requests over the limit as busy and
+doesn't serve them.
 
-A node puts its own public address into the state requests it routes, so that
-hosts can connect back to it, and into its snapshot advertisements, described
-below. It is `network.experimental.tier3_public_addr` if configured. Otherwise
+A node puts its own public address into its snapshot advertisements, described
+below, so that requesters can connect to it. It is
+`network.experimental.tier3_public_addr` if configured. Otherwise
 the node learns it from its Tier 2 peers, each of which reports the IP at which
 it sees the node. Reports of non-public IPs are ignored, and so are reports of
 IPs in the other address family than the listen address, unless the node listens
@@ -234,14 +240,23 @@ once, so its address stays fixed until its next snapshot. A host that does not
 know its address yet when it creates a snapshot does not advertise that
 snapshot. Version 2 advertisements keep a legacy signature over the snapshot
 fields alone, which is the only one older nodes verify. Older nodes relay them
-as version 1, without the address, and a version 2 copy replaces a version 1
-copy of the same snapshot. Until every node accepts advertisements without the
-legacy signature, nodes drop them instead of relaying.
+as version 1, without the address. A node needs the address to request state
+from a host, so it keeps and relays version 2 advertisements and drops version
+1 advertisements when it receives them. Nodes on the previous release drop
+advertisements without the legacy signature, so hosts still add it. A node
+verifies it when it is present, and keeps and relays advertisements with or
+without it.
 
 State sync creates a gap in the chain data on this node — blocks between the
 epoch sync boundary and the sync point are not processed. This is fine for
 non-archival nodes, as that data would be garbage collected after a few epochs
 anyway.
+
+When state sync completes, the node deletes indexed block and chunk data below
+the new storage tails in the same database transaction that advances those
+tails. The garbage collection loops start at the tails, so skipped heights have
+to be collected before the tails advance past them; afterwards nothing would
+ever visit them again.
 
 This step never runs on archival nodes — they need the complete history and
 cannot have gaps.
@@ -249,6 +264,9 @@ cannot have gaps.
 State sync also downloads the sync hash block, its previous block, and extra
 blocks for incoming receipts. The node validates each block before it saves it.
 If the block hash or signature is invalid, the node bans the peer that sent it.
+The previous and extra blocks go to storage. The sync hash block stays in memory
+(`Chain::save_state_sync_block`) until state sync completes, and then the node
+processes it.
 
 State parts are limited in size and entry count. The chunk headers in the state
 header must be at the requested shard's index in their block. Receipt proofs in
@@ -257,8 +275,11 @@ merkle path index.
 
 If the network moves past the sync hash's epoch, peers no longer serve its state
 parts. When the verified highest height is above
-`sync_hash_height + epoch_length + STALE_SYNC_HASH_THRESHOLD` (100), state sync
-stops and the node returns to epoch sync.
+`sync_hash_height + epoch_length + stale_sync_hash_threshold`, state sync stops
+and the node returns to epoch sync. `stale_sync_hash_threshold` is the config
+field `state_sync.stale_sync_hash_threshold` (default 100). During state sync
+the node can verify blocks only up to the end of the epoch after the sync hash's
+epoch, so networks with short epochs must lower it.
 
 ##### State sync under spice
 

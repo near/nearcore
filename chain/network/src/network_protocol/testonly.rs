@@ -356,6 +356,22 @@ pub fn make_account_data(
     }
 }
 
+/// Makes an `OwnedAccount` with the account key of `signer` and `peer_id`, signed by `signer` using
+/// `encoding`.
+pub fn make_signed_owned_account(
+    signer: &ValidatorSigner,
+    clock: &time::Clock,
+    peer_id: PeerId,
+    encoding: Encoding,
+) -> SignedOwnedAccount {
+    OwnedAccount {
+        account_key: signer.public_key(),
+        peer_id,
+        timestamp: to_unix_nanos(clock.now_utc()),
+    }
+    .sign(signer, encoding)
+}
+
 pub fn make_signed_account_data(
     rng: &mut impl Rng,
     clock: &time::Clock,
@@ -366,6 +382,25 @@ pub fn make_signed_account_data(
     make_account_data(rng, 1, clock.now_utc(), signer.public_key(), peer_id)
         .sign(&signer, encoding)
         .unwrap()
+}
+
+pub fn uniform_decode_memory(limit: usize) -> DecodeMemoryLimits {
+    DecodeMemoryLimits { low_bytes: limit, medium_bytes: limit, high_bytes: limit }
+}
+
+pub fn decode_charged_bytes(msg: &PeerMessage) -> usize {
+    let frames = msg.serialize_with_encoding(Encoding::Borsh);
+    let decoded =
+        PeerMessage::deserialize_frames(&frames, &uniform_decode_memory(usize::MAX)).unwrap();
+    decoded.charged_bytes.unwrap()
+}
+
+pub fn borsh_frames_with_kind(msg: &PeerMessage, kind: PeerMessageKind) -> PeerMessageFrames {
+    PeerMessageFrames {
+        encoding: Encoding::Borsh,
+        header: Some(borsh::to_vec(&PeerMessageHeader::new(kind, None)).unwrap()),
+        body: borsh::to_vec(msg).unwrap(),
+    }
 }
 
 // Accessors for creating malformed SignedAccountData

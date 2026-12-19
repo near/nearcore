@@ -260,6 +260,8 @@ expression: config_view
       "max_blocks_per_contract": 50000,
       "max_types_per_contract": 1024,
       "max_globals_per_contract": 65536,
+      "max_element_segment_entries_per_contract": 10000,
+      "max_element_segments_per_contract": 1000,
       "yield_timeout_length_in_blocks": 200,
       "max_yield_payload_size": 1024,
       "per_receipt_storage_proof_size_limit": 4500000
@@ -305,5 +307,6 @@ expression: config_view
     "max_calls_per_chunk": 100
   },
   "min_gas_purchase_price": "1000000000",
-  "account_creation_charge": "7000000000000000000000"
+  "account_creation_charge": "7000000000000000000000",
+  "max_cold_contract_bytes_per_chunk": 2147483647
 }

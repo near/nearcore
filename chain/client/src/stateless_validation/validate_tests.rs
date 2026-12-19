@@ -466,9 +466,9 @@ fn v2_witness_with_default_anchor_above_genesis_plus_one_is_rejected() {
     );
 }
 
-/// A V1 contract-accesses message signed by the canonical producer is accepted.
+/// A V1 contract-accesses message signed by the plain-sampled producer is accepted.
 #[test]
-fn v1_accesses_from_canonical_producer_is_accepted() {
+fn v1_accesses_from_plain_sampled_producer_is_accepted() {
     let (chain, _epoch_manager, _runtime, signer) = setup(Clock::real());
     let genesis_hash = *chain.genesis().hash();
     let genesis_height = chain.genesis().height();
@@ -599,7 +599,7 @@ fn v2_accesses_with_wrong_signer_is_rejected() {
 
 /// A valid V2 accesses message at genesis + 1 is accepted (the happy path). Parent =
 /// genesis (known), so the tight path runs and the key matches the parent exactly; the
-/// default anchor routes the producer lookup through the canonical sampler. Acceptance
+/// default anchor routes the producer lookup through the plain sampler. Acceptance
 /// here does not isolate the known-parent branch (an unknown parent at this height with
 /// a default anchor is also accepted); the anchored DB-row branch has its own test.
 #[test]
@@ -760,7 +760,7 @@ fn v2_accesses_resolves_anchored_db_row() {
         "accesses signed by the anchored DB-row producer must validate"
     );
 
-    // Control: signed by the canonical producer (harness signer) must be rejected,
+    // Control: signed by the plain-sampled producer (harness signer) must be rejected,
     // because the anchored row points at `anchored_producer`.
     let rejected = make_accesses(
         ChunkProductionKey { shard_id, epoch_id, height_created },
@@ -779,7 +779,7 @@ fn v2_accesses_resolves_anchored_db_row() {
             ),
             Err(Error::Other(_))
         ),
-        "accesses signed by the non-anchored canonical producer must be rejected"
+        "accesses signed by the non-anchored plain-sampled producer must be rejected"
     );
 }
 
@@ -804,9 +804,9 @@ fn make_deploys(
     )
 }
 
-/// A V1 contract-deploys message signed by the canonical producer is accepted.
+/// A V1 contract-deploys message signed by the plain-sampled producer is accepted.
 #[test]
-fn v1_deploys_from_canonical_producer_is_accepted() {
+fn v1_deploys_from_plain_sampled_producer_is_accepted() {
     let (chain, _epoch_manager, _runtime, signer) = setup(Clock::real());
     let genesis_hash = *chain.genesis().hash();
     let genesis_height = chain.genesis().height();
@@ -920,7 +920,7 @@ fn v2_deploys_with_wrong_signer_is_rejected() {
 
 /// A valid V2 deploys message at genesis + 1 is accepted (the happy path). Parent =
 /// genesis (known), so the tight path runs and the key matches the parent exactly; the
-/// default anchor routes the producer lookup through the canonical sampler. Acceptance
+/// default anchor routes the producer lookup through the plain sampler. Acceptance
 /// here does not isolate the known-parent branch (an unknown parent at this height with
 /// a default anchor is also accepted); the anchored DB-row branch has its own test.
 #[test]
@@ -1083,7 +1083,7 @@ fn v2_deploys_resolves_anchored_db_row() {
             ),
             Err(Error::Other(_))
         ),
-        "deploys signed by the non-anchored canonical producer must be rejected"
+        "deploys signed by the non-anchored plain-sampled producer must be rejected"
     );
 }
 

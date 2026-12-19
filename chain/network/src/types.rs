@@ -13,7 +13,6 @@ pub use crate::network_protocol::{
 };
 use crate::recv_permit::RecvMessagePermit;
 use crate::routing::routing_table_view::RoutingTableInfo;
-use crate::spice::data_distribution::SpiceDataRequest;
 use near_async::messaging::{AsyncSender, Sender};
 use near_async::{MultiSend, MultiSenderFrom, time};
 use near_crypto::PublicKey;
@@ -25,14 +24,13 @@ use near_primitives::network::PeerId;
 use near_primitives::optimistic_block::OptimisticBlock;
 use near_primitives::sharding::PartialEncodedChunkWithArcReceipts;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
+use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::SpicePartialData;
 use near_primitives::state_part::StatePartIndex;
-use near_primitives::state_sync::{PartOrHeader, StateRequestAckBody};
 use near_primitives::stateless_validation::chunk_endorsement::ChunkEndorsement;
 use near_primitives::stateless_validation::contract_distribution::{
     ChunkContractAccesses, ContractCodeRequest, ContractCodeResponse,
-    PartialEncodedContractDeploys, SpiceChunkContractAccesses, SpiceContractCodeRequest,
-    SpiceContractCodeResponse,
+    PartialEncodedContractDeploys, SpiceChunkContractAccesses,
 };
 use near_primitives::stateless_validation::partial_witness::VersionedPartialEncodedStateWitness;
 use near_primitives::stateless_validation::state_witness::ChunkStateWitnessAck;
@@ -255,14 +253,6 @@ pub enum NetworkRequests {
         snapshot_hash: CryptoHash,
         part_idx: StatePartIndex,
     },
-    /// Respond to state header request or state part request.
-    StateRequestAck {
-        shard_id: ShardId,
-        sync_hash: CryptoHash,
-        part_or_header: PartOrHeader,
-        body: StateRequestAckBody,
-        peer_id: PeerId,
-    },
     /// Ban given peer.
     BanPeer { peer_id: PeerId, ban_reason: ReasonForBan },
     /// Broadcast information about a hosted snapshot.
@@ -319,10 +309,6 @@ pub enum NetworkRequests {
     SpiceDataRequest { request: SpiceDataRequest, producer: AccountId },
     /// SPICE: Message from chunk producer to chunk validators with code-hashes of accessed contracts.
     SpiceChunkContractAccesses(Vec<AccountId>, SpiceChunkContractAccesses),
-    /// SPICE: Message from chunk validator to chunk producer requesting missing contract code.
-    SpiceContractCodeRequest(AccountId, SpiceContractCodeRequest),
-    /// SPICE: Message from chunk producer to chunk validator with requested contract code.
-    SpiceContractCodeResponse(AccountId, SpiceContractCodeResponse),
 }
 
 /// Combines peer address info, chain.
@@ -394,9 +380,6 @@ pub struct NetworkInfo {
 pub enum NetworkResponses {
     NoResponse,
     RouteNotFound,
-    /// For some requests, it is necessary that the node has successfully
-    /// performed IP self-discovery
-    MyPublicAddrNotKnown,
     NoDestinationsAvailable,
     /// Occurs in response to NetworkRequests which do not specify a target peer;
     /// the network layer selects and returns the destination for the message.
@@ -532,14 +515,10 @@ pub struct AccountIdOrPeerTrackingShard {
 }
 
 #[derive(Debug)]
-/// An inbound request to which a response should be sent over Tier3
+/// An inbound request received over a Tier3 connection, which is answered over that connection.
 pub struct Tier3Request {
-    /// Target peer to send the response to
-    pub peer_info: PeerInfo,
-    /// Requests routed over Tier2 are acknowledged over Tier2, and the response is sent over a
-    /// Tier3 connection to `peer_info.addr`. Requests received directly over a Tier3 connection
-    /// opened by the requester are answered over that connection.
-    pub is_direct: bool,
+    /// Peer which sent the request.
+    pub peer_id: PeerId,
     /// Contents of the request
     pub body: Tier3RequestBody,
     pub recv_permit: RecvMessagePermit,

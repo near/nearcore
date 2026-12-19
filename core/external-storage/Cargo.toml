@@ -24,5 +24,8 @@ tracing.workspace = true
 
 near-chain-configs.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [package.metadata.cargo-machete]
 ignored = ["rust-s3"]
