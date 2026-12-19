@@ -15,7 +15,7 @@ use near_store::db::TRIE_STATE_RESHARDING_STATUS_KEY;
 use near_store::flat::{FlatStorageReshardingStatus, FlatStorageStatus};
 use near_store::metrics::resharding::trie_state_metrics;
 use near_store::trie::mem::loading::{
-    load_trie_from_flat_state, load_trie_from_flat_state_and_delta,
+    load_trie_from_flat_state_and_delta, load_trie_from_flat_state_at_block,
 };
 use near_store::trie::mem::memtries::MemTries;
 use near_store::trie::ops::resharding::RetainMode;
@@ -481,24 +481,27 @@ impl TrieStateResharder {
         let tries = self.runtime.get_tries();
         let store = self.runtime.store();
         let parent_shard_uid = status.parent_shard_uid;
-        let flat_head_matches_resharding_block =
-            match store.flat_store().get_flat_storage_status(parent_shard_uid) {
-                FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(
-                    split_params,
-                )) => split_params.flat_head.height == status.resharding_block_height,
-                _ => false,
-            };
+        let target_block_hash = match store.flat_store().get_flat_storage_status(parent_shard_uid) {
+            FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(
+                split_params,
+            )) => split_params
+                .resharding_blocks
+                .iter()
+                .find(|block| block.height == status.resharding_block_height)
+                .map(|block| block.hash),
+            _ => None,
+        };
         // Never parallelize here because ReshardingActor may run concurrently with chunk processing.
-        let parent_memtries = if flat_head_matches_resharding_block {
-            // When flat_head is already at the resharding block, load the persisted
-            // `parent_state_root` directly so resuming past the GC window does not depend
-            // on pruned `DBCol::ChunkExtra` rows (for flat_head or later deltas).
-            load_trie_from_flat_state(
+        let parent_memtries = if let Some(target_block_hash) = target_block_hash {
+            // Reconstruct directly from DBCol::FlatState and flat deltas up to the resharding
+            // block so resuming past the GC window does not depend on pruned DBCol::ChunkExtra
+            // or DBCol::Block rows (whether flat_head equals or lags behind the split block).
+            load_trie_from_flat_state_at_block(
                 &store,
                 parent_shard_uid,
+                target_block_hash,
                 status.parent_state_root,
                 status.resharding_block_height,
-                false,
             )?
         } else {
             load_trie_from_flat_state_and_delta(&store, parent_shard_uid, None, false)?.0
