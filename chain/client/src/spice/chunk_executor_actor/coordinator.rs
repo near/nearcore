@@ -16,8 +16,7 @@ use near_async::messaging::{CanSend, Handler, Sender};
 use near_async::{MultiSend, MultiSenderFrom};
 use near_chain::spice::activation::{spice_enabled_at_head_on_startup, spice_enabled_for_block};
 use near_chain::spice::block_application::{
-    apply_block_postprocessing, apply_shard_postprocessing,
-    shards_execution_still_applies,
+    apply_block_postprocessing, apply_shard_postprocessing, shards_execution_still_applies,
 };
 use near_chain::spice::chunk_application::ChunkPersistenceConfig;
 use near_chain::spice::core::SpiceCoreReader;

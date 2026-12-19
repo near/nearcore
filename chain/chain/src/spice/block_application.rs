@@ -68,12 +68,8 @@ pub fn apply_block_postprocessing(
     if prev_final_execution_head.is_none_or(|head| head.epoch_id != new_final.epoch_id) {
         // Every block of the previous epoch is final and applied by now, so keep only the memtries
         // of the shards some block from the final execution head on still applies.
-        let shard_uids = shards_execution_still_applies(
-            chain_store,
-            epoch_manager,
-            shard_tracker,
-            &new_final,
-        )?;
+        let shard_uids =
+            shards_execution_still_applies(chain_store, epoch_manager, shard_tracker, &new_final)?;
         runtime_adapter.get_tries().retain_memtries(&shard_uids.into_iter().collect::<Vec<_>>());
     }
     Ok(())
