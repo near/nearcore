@@ -39,7 +39,7 @@ pub const DEFAULT_OUTGOING_QUEUE_LIMITER_CAPACITY_BYTES: usize = 3 * GIB as usiz
 /// Default maximum capacity of the write buffer of a single connection.
 pub const DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES: usize = 700 * MIB as usize;
 /// Default size of the allowance for incoming messages of a single connection.
-pub const DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES: usize = 3 * MIB as usize;
+pub const DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES: usize = 5 * MIB as usize;
 
 /// Maximum number of PeerAddrs in the ValidatorConfig::endpoints field.
 pub const MAX_PEER_ADDRS: usize = 10;
