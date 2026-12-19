@@ -89,8 +89,8 @@ pub(crate) const RECONNECT_ATTEMPT_INTERVAL: time::Duration = time::Duration::se
 pub(crate) const PENDING_TIER3_REQUEST_TIMEOUT: time::Duration = time::Duration::seconds(60);
 
 /// Number of permits in each of the incoming semaphores - set to 1GB, meaning that neard will
-/// handle at most 1GB of incoming messages from the trusted connections and at most 1GB from the
-/// other connections at the same time.
+/// handle at most 1GB of incoming messages from the connections limited by each of the semaphores
+/// at the same time, see `IncomingMessageSemaphores`.
 pub(crate) const INCOMING_SEMAPHORE_PERMITS: usize = 1_000_000_000;
 
 /// Number of bytes reserved for the epoch sync response

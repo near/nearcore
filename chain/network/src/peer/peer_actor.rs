@@ -844,7 +844,7 @@ impl PeerActor {
                             // The peer of a registered TIER1 connection is a
                             // validator.
                             if conn.tier == tcp::Tier::T1 {
-                                act.framed.trust_incoming_messages();
+                                act.framed.mark_registered_tier1();
                             }
                             // Respond to handshake if it's inbound and connection was consolidated.
                             if act.peer_type == PeerType::Inbound {

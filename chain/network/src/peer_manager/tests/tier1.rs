@@ -185,11 +185,11 @@ async fn direct_connections() {
     test_clique(rng, &clock.clock(), &pms[..]).await;
 }
 
-/// TIER1 messages are delivered while the untrusted incoming semaphores of the
-/// validators have no permits, both over the TIER1 connections which the
-/// receiver has dialed and over the ones which the sender has dialed.
+/// TIER1 messages are delivered while only the trusted TIER1 incoming
+/// semaphores of the validators have permits, both over the TIER1 connections
+/// which the receiver has dialed and over the ones which the sender has dialed.
 #[tokio::test]
-async fn tier1_messages_dont_use_untrusted_incoming_permits() {
+async fn tier1_messages_use_only_tier1_incoming_permits() {
     init_test_logger();
     let mut rng = make_rng(921853233);
     let rng = &mut rng;
@@ -226,13 +226,17 @@ async fn tier1_messages_dont_use_untrusted_incoming_permits() {
     tracing::info!(target:"test", "establish connections");
     establish_connections(&clock.clock(), &pms[..]).await;
 
-    tracing::info!(target:"test", "take all the untrusted incoming permits");
+    tracing::info!(target:"test", "take all the incoming permits which are not for TIER1");
     for pm in &pms {
-        let untrusted_semaphore =
-            pm.with_state(|s| async move { s.incoming_message_semaphores.untrusted.clone() }).await;
+        let semaphores =
+            pm.with_state(|s| async move { s.incoming_message_semaphores.clone() }).await;
         let all_permits = INCOMING_SEMAPHORE_PERMITS as u32;
+        let untrusted_semaphore = semaphores.untrusted.clone();
         let untrusted_permits = untrusted_semaphore.acquire_many_owned(all_permits).await.unwrap();
         untrusted_permits.forget();
+        let outbound_semaphore = semaphores.trusted_outbound.clone();
+        let outbound_permits = outbound_semaphore.acquire_many_owned(all_permits).await.unwrap();
+        outbound_permits.forget();
     }
 
     tracing::info!(target:"test", "test clique");
