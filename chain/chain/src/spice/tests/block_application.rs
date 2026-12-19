@@ -40,6 +40,7 @@ fn test_postprocessing_follows_the_final_execution_head_only_for_applied_shards(
     apply_block_postprocessing(
         chain.runtime_adapter.as_ref(),
         chain.epoch_manager.as_ref(),
+        &chain.shard_tracker,
         &chain.chain_store().chain_store(),
         block,
     )

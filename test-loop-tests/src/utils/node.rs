@@ -606,6 +606,22 @@ impl<'a> NodeRunner<'a> {
         self.run_until(|node| node.final_head().height >= height, timeout);
     }
 
+    /// Spice only: runs until the final execution head is at `height` or above.
+    pub fn run_until_final_execution_head_height(&mut self, height: BlockHeight) {
+        let initial_height =
+            self.client().chain.chain_store().spice_final_execution_head().unwrap().height;
+        let height_diff = height.saturating_sub(initial_height) as usize;
+        let extra = self.node_data.expected_execution_delay() as usize;
+        let timeout = self.calculate_block_distance_timeout(height_diff + extra);
+        self.run_until(
+            |node| {
+                node.client().chain.chain_store().spice_final_execution_head().unwrap().height
+                    >= height
+            },
+            timeout,
+        );
+    }
+
     pub fn run_until_executed_height(&mut self, height: BlockHeight) {
         let initial_height = self.last_executed().height;
         let height_diff = height.saturating_sub(initial_height) as usize;
