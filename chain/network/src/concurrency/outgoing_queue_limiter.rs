@@ -1,3 +1,4 @@
+use crate::stats::metrics;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
@@ -9,7 +10,9 @@ pub(crate) struct OutgoingQueueLimiter {
 
 impl OutgoingQueueLimiter {
     pub fn new(capacity_bytes: usize) -> Self {
-        Self { semaphore: Arc::new(Semaphore::new(capacity_bytes)) }
+        let semaphore = Arc::new(Semaphore::new(capacity_bytes));
+        record_available_permits(&semaphore);
+        Self { semaphore }
     }
 
     /// Try to reserve `bytes` worth of permits. Returns `None` if not enough
@@ -19,15 +22,25 @@ impl OutgoingQueueLimiter {
         // counts we care about (hundreds of MB) are well within range.
         let n = u32::try_from(bytes).ok()?;
         match self.semaphore.clone().try_acquire_many_owned(n) {
-            Ok(permit) => Some(OutgoingPermit { permit }),
+            Ok(permit) => {
+                record_available_permits(&self.semaphore);
+                Some(OutgoingPermit { permit: Some(permit) })
+            }
             Err(TryAcquireError::NoPermits | TryAcquireError::Closed) => None,
         }
     }
 }
 
+/// Sets the metric of the outgoing semaphore to the number of permits it has
+/// available.
+fn record_available_permits(semaphore: &Semaphore) {
+    metrics::OUTGOING_QUEUE_AVAILABLE_PERMITS.set(semaphore.available_permits() as i64);
+}
+
 /// Memory permit taken from the outgoing messages semaphore.
 pub struct OutgoingPermit {
-    permit: OwnedSemaphorePermit,
+    /// Always `Some`, except in `drop`.
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl std::fmt::Debug for OutgoingPermit {
@@ -38,7 +51,10 @@ impl std::fmt::Debug for OutgoingPermit {
 
 impl OutgoingPermit {
     pub fn bytes(&self) -> usize {
-        self.permit.num_permits() as usize
+        let Some(permit) = &self.permit else {
+            return 0;
+        };
+        permit.num_permits() as usize
     }
 
     /// Reduce this reservation down to `new_bytes`, releasing the surplus
@@ -53,8 +69,12 @@ impl OutgoingPermit {
         let to_release = cur - new_bytes;
         // `split` peels `to_release` permits off into a fresh OwnedSemaphorePermit.
         // Dropping that returns the bytes to the semaphore.
-        if let Some(released) = self.permit.split(to_release) {
+        let Some(permit) = &mut self.permit else {
+            return;
+        };
+        if let Some(released) = permit.split(to_release) {
             drop(released);
+            record_available_permits(permit.semaphore());
         }
     }
 
@@ -62,7 +82,17 @@ impl OutgoingPermit {
     pub fn fake_for_test() -> Self {
         let sem = Arc::new(Semaphore::new(1));
         let permit = sem.try_acquire_owned().expect("fresh semaphore has capacity");
-        Self { permit }
+        Self { permit: Some(permit) }
+    }
+}
+
+impl Drop for OutgoingPermit {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            let semaphore = permit.semaphore().clone();
+            drop(permit);
+            record_available_permits(&semaphore);
+        }
     }
 }
 

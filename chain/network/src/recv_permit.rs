@@ -1,3 +1,4 @@
+use crate::stats::metrics;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -45,7 +46,12 @@ impl IncomingMessageSemaphores {
         let trusted_tier1 = Arc::new(Semaphore::new(num_permits));
         let trusted_outbound = Arc::new(Semaphore::new(num_permits));
         let untrusted = Arc::new(Semaphore::new(num_permits));
-        Self { trusted_tier1, trusted_outbound, untrusted, connection_allowance_bytes }
+        let semaphores =
+            Self { trusted_tier1, trusted_outbound, untrusted, connection_allowance_bytes };
+        for kind in IncomingMessageSemaphoreKind::ALL {
+            record_available_permits(kind, &semaphores.get(kind));
+        }
+        semaphores
     }
 
     /// Returns the semaphore selected by `kind`.
@@ -58,22 +64,69 @@ impl IncomingMessageSemaphores {
     }
 }
 
+impl IncomingMessageSemaphoreKind {
+    pub const ALL: [Self; 3] = [Self::TrustedTier1, Self::TrustedOutbound, Self::Untrusted];
+
+    /// Label of the semaphore in the metrics.
+    pub fn metric_label(self) -> &'static str {
+        match self {
+            Self::TrustedTier1 => "trusted_tier1",
+            Self::TrustedOutbound => "trusted_outbound",
+            Self::Untrusted => "untrusted",
+        }
+    }
+}
+
+/// Sets the metric of the semaphore of the given kind to the number of
+/// permits it has available.
+fn record_available_permits(kind: IncomingMessageSemaphoreKind, semaphore: &Semaphore) {
+    metrics::INCOMING_SEMAPHORE_AVAILABLE_PERMITS
+        .with_label_values(&[kind.metric_label()])
+        .set(semaphore.available_permits() as i64);
+}
+
 /// A permit obtained when receiving a message from the network.
 /// Held alive for as long as the message exists, to limit total
 /// memory consumed by incoming messages.
 #[derive(Debug)]
 #[must_use]
 pub struct RecvMessagePermit {
-    _permit: Option<OwnedSemaphorePermit>,
+    permit: Option<OwnedSemaphorePermit>,
+    /// Kind of the incoming semaphore the permit was taken from, or `None`
+    /// if it was taken from the allowance of the connection, which has no
+    /// metrics.
+    semaphore_kind: Option<IncomingMessageSemaphoreKind>,
 }
 
 impl RecvMessagePermit {
-    pub fn new(permit: OwnedSemaphorePermit) -> Self {
-        Self { _permit: Some(permit) }
+    /// Wraps `permit`, taken from the incoming semaphore of the kind
+    /// `semaphore_kind`, or from the allowance of the connection if `None`.
+    pub(crate) fn new(
+        permit: OwnedSemaphorePermit,
+        semaphore_kind: Option<IncomingMessageSemaphoreKind>,
+    ) -> Self {
+        if let Some(kind) = semaphore_kind {
+            record_available_permits(kind, permit.semaphore());
+        }
+        Self { permit: Some(permit), semaphore_kind }
     }
 
     /// For locally-generated messages that don't come from the network.
     pub fn none() -> Self {
-        Self { _permit: None }
+        Self { permit: None, semaphore_kind: None }
+    }
+}
+
+impl Drop for RecvMessagePermit {
+    fn drop(&mut self) {
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        let Some(kind) = self.semaphore_kind else {
+            return;
+        };
+        let semaphore = permit.semaphore().clone();
+        drop(permit);
+        record_available_permits(kind, &semaphore);
     }
 }

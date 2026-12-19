@@ -503,18 +503,17 @@ impl RecvLoop {
         Ok(frame)
     }
 
-    /// Returns the semaphore which limits the incoming messages of the
+    /// Returns the kind of the semaphore which limits the incoming messages of the
     /// connection at the moment: the trusted TIER1 one once the connection is
     /// a registered TIER1 connection, otherwise the one which has limited the
     /// connection from the start.
-    fn incoming_message_semaphore(&self) -> Arc<Semaphore> {
+    fn incoming_message_semaphore_kind(&self) -> IncomingMessageSemaphoreKind {
         let registered_tier1 = self.registered_tier1.load(Ordering::Relaxed);
-        let semaphore_kind = if registered_tier1 {
+        if registered_tier1 {
             IncomingMessageSemaphoreKind::TrustedTier1
         } else {
             self.semaphore_kind_from_start
-        };
-        self.incoming_message_semaphores.get(semaphore_kind)
+        }
     }
 
     /// Acquires a permit for an incoming message of `n` bytes, before it is read into memory.
@@ -526,22 +525,27 @@ impl RecvLoop {
     /// takes its permit from the incoming semaphore.
     async fn acquire_recv_permit(&self, n: usize) -> Result<RecvMessagePermit, RecvError> {
         let num_permits = n as u32;
-        let incoming_semaphore = self.incoming_message_semaphore();
+        let semaphore_kind = self.incoming_message_semaphore_kind();
+        let incoming_semaphore = self.incoming_message_semaphores.get(semaphore_kind);
         let connection_allowance_bytes =
             self.incoming_message_semaphores.connection_allowance_bytes;
         let fits_in_allowance = n <= connection_allowance_bytes;
-        let acquired = if fits_in_allowance {
+        let (acquired, acquired_semaphore_kind) = if fits_in_allowance {
             let connection_allowance = self.connection_allowance.clone();
             tokio::select! {
                 biased;
-                acquired = connection_allowance.acquire_many_owned(num_permits) => acquired,
-                acquired = incoming_semaphore.acquire_many_owned(num_permits) => acquired,
+                acquired = connection_allowance.acquire_many_owned(num_permits) => {
+                    (acquired, None)
+                }
+                acquired = incoming_semaphore.acquire_many_owned(num_permits) => {
+                    (acquired, Some(semaphore_kind))
+                }
             }
         } else {
-            incoming_semaphore.acquire_many_owned(num_permits).await
+            (incoming_semaphore.acquire_many_owned(num_permits).await, Some(semaphore_kind))
         };
-        let incoming_semaphore_permit = acquired.map_err(|_| RecvError::IncomingSemaphoreClosed)?;
-        Ok(RecvMessagePermit::new(incoming_semaphore_permit))
+        let permit = acquired.map_err(|_| RecvError::IncomingSemaphoreClosed)?;
+        Ok(RecvMessagePermit::new(permit, acquired_semaphore_kind))
     }
 
     /// Reads a frame of `n` bytes, which contains a message or its body.
