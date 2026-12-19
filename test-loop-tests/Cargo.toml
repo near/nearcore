@@ -107,4 +107,5 @@ sandbox = [
     "near-chain/sandbox",
     "near-client/sandbox",
     "near-client-primitives/sandbox",
+    "near-jsonrpc/sandbox",
 ]

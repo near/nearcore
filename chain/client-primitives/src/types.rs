@@ -1223,6 +1223,9 @@ pub enum SandboxMessage {
 pub enum SandboxResponse {
     SandboxPatchStateFinished(bool),
     SandboxFastForwardFinished(bool),
+    /// A `SandboxFastForward` request was rejected because an earlier fast-forward has not
+    /// reached its target yet.
+    SandboxFastForwardInProgress,
     SandboxFastForwardFailed(String),
     SandboxNoResponse,
 }
