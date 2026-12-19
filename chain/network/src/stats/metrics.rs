@@ -159,6 +159,23 @@ pub(crate) static PEER_DATA_READ_BUFFER_SIZE: LazyLock<IntGaugeVec> = LazyLock::
     )
     .unwrap()
 });
+pub(crate) static INCOMING_SEMAPHORE_AVAILABLE_PERMITS: LazyLock<IntGaugeVec> = LazyLock::new(
+    || {
+        try_create_int_gauge_vec(
+            "near_peer_incoming_semaphore_available_permits",
+            "Number of permits (bytes) remaining in each of the semaphores which limit the total size of incoming messages held in memory",
+            &["semaphore"],
+        )
+        .unwrap()
+    },
+);
+pub(crate) static OUTGOING_QUEUE_AVAILABLE_PERMITS: LazyLock<IntGauge> = LazyLock::new(|| {
+    try_create_int_gauge(
+        "near_peer_outgoing_queue_available_permits",
+        "Number of permits (bytes) remaining in the semaphore which limits the total size of messages in the outgoing queues",
+    )
+    .unwrap()
+});
 pub(crate) static PEER_DATA_WRITE_BUFFER_SIZE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     try_create_int_gauge_vec(
         "near_peer_write_buffer_size",
