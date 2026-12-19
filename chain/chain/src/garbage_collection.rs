@@ -1484,11 +1484,42 @@ fn gc_state(
             .cares_about_shard_this_or_next_epoch(&latest_block_hash, shard_uid.shard_id())
     });
 
+    // With spice, the chunk executor applies blocks behind the head. It still applies the shards
+    // tracked in any epoch from the final execution head's on, which may have no trie changes yet,
+    // so keep those too.
+    let final_execution_head =
+        match chain_store_update.store().chain_store().spice_final_execution_head() {
+            Ok(head) => Some(head),
+            Err(Error::DBNotFoundErr(_)) => None,
+            Err(err) => return Err(err),
+        };
+    if let Some(final_execution_head) = &final_execution_head {
+        shards_to_cleanup.retain(|shard_uid| {
+            !shard_tracker.cares_about_shard_this_or_next_epoch(
+                &final_execution_head.last_block_hash,
+                shard_uid.shard_id(),
+            )
+        });
+    }
+
     // reverse iterate over the epochs starting from epoch of latest_block_hash upto gc_epoch
     // The current_block_hash is the hash of the last block in the current iteration epoch.
     let store = chain_store_update.store();
     let mut current_block_hash = *epoch_manager.get_block_info(&latest_block_hash)?.hash();
     while &current_block_hash != last_block_hash_in_gc_epoch {
+        // An epoch the final execution head has not passed yet: keep the shards this node tracks
+        // after its last block.
+        if let Some(final_execution_head) = &final_execution_head {
+            let height = store.chain_store().get_block_header(&current_block_hash)?.height();
+            if height >= final_execution_head.height {
+                shards_to_cleanup.retain(|shard_uid| {
+                    !shard_tracker.cares_about_shard_this_or_next_epoch(
+                        &current_block_hash,
+                        shard_uid.shard_id(),
+                    )
+                });
+            }
+        }
         shards_to_cleanup.retain(|shard_uid| {
             // If shard_uid exists in the TrieChanges column, it means we were tracking the shard_uid in this epoch.
             // We would like to remove shard_uid from shards_to_cleanup

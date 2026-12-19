@@ -87,6 +87,10 @@ pub struct SharedState {
     /// test-loop default. Used by tests that need to slow specific tasks on
     /// specific nodes.
     pub task_delay_fn: Option<Arc<dyn Fn(&AccountId, &str) -> Option<Duration> + Send + Sync>>,
+    /// Optional per-account delay for delivering the spice chunk executor's apply results back to
+    /// it, after the apply ran. `None` delivers them right away.
+    pub spice_apply_result_delay_fn:
+        Option<Arc<dyn Fn(&AccountId) -> Option<Duration> + Send + Sync>>,
     /// Fault injection for spice data distribution, armed by tests.
     pub spice_partial_data_faults: SpicePartialDataFaultState,
 }

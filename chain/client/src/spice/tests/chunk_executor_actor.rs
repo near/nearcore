@@ -1272,7 +1272,7 @@ fn released_shards(outgoing_rc: &mut UnboundedReceiver<OutgoingMessage>) -> Vec<
 }
 
 #[spice_only_test]
-fn test_releasing_the_receipts_into_a_shard_whose_executor_is_evicted_once_the_final_head_moves() {
+fn test_releasing_the_receipts_into_a_shard_whose_executor_is_evicted_once_the_final_execution_head_moves() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
     let genesis = actors[0].chain.genesis_block();
@@ -1284,6 +1284,11 @@ fn test_releasing_the_receipts_into_a_shard_whose_executor_is_evicted_once_the_f
     let mut releases = Vec::new();
     let mut block = first_block.clone();
     for _ in 0..4 {
+        // Execution keeps up: the final execution head is at the final head.
+        let final_head = actors[0].chain.chain_store.final_head().unwrap();
+        let mut store_update = actors[0].chain.chain_store.store().store_update();
+        store_update.chain_store_update().set_spice_final_execution_head(&final_head);
+        store_update.commit();
         actors[0].handle_with_internal_events(ProcessedBlock { block_hash: *block.hash() });
         if released_shards(&mut outgoing_rc).contains(&stopped_shard.shard_id()) {
             releases.push(block.header().height());
@@ -1291,9 +1296,9 @@ fn test_releasing_the_receipts_into_a_shard_whose_executor_is_evicted_once_the_f
         block = produce_block(&mut actors, &block);
     }
 
-    // The final head first moves, to the first block, when the block two heights above it is
-    // processed. No block from it up to the head applies the shard, so the executor is evicted
-    // and the receipts into the shard released.
+    // The final execution head first moves, to the first block, when the block two heights above
+    // it is processed. No block from it up to the head applies the shard, so the executor is
+    // evicted and the receipts into the shard released.
     let first_height = first_block.header().height();
     assert_eq!(releases, vec![first_height + 2]);
 }
@@ -1362,8 +1367,13 @@ fn test_releasing_after_a_restart_the_receipts_into_a_shard_the_node_stops_apply
     );
     actor.actor.start_actor(&mut FakeDelayedActionRunner::default());
     actor.run_internal_events();
-    // The next move of the final head, past every block that applies the shard, evicts it again.
+    // The next move of the final execution head, past every block that applies the shard, evicts
+    // it again.
     block = produce_spice_block_certifying_parent(&mut actor.chain, &block);
+    let final_head = actor.chain.chain_store.final_head().unwrap();
+    let mut store_update = actor.chain.chain_store.store().store_update();
+    store_update.chain_store_update().set_spice_final_execution_head(&final_head);
+    store_update.commit();
     actor.handle_with_internal_events(ProcessedBlock { block_hash: *block.hash() });
 
     assert_eq!(released_shards(&mut outgoing_rc), vec![shard_id]);
